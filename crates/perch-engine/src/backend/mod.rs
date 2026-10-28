@@ -12038,6 +12038,7 @@ async fn open_branch_item(ctx: &Ctx, item: Item, navigation_id: u64) -> bool {
         }
     };
 
+    let churn = churn_from(ctx.preparer.git(), &git_checkout).await;
     // The row as it is now: the git work took a while, and a refresh may
     // have attached a pull request or a poll marked it since.
     let mut item = ctx.item(&item.id).unwrap_or(item);
@@ -12051,6 +12052,9 @@ async fn open_branch_item(ctx: &Ctx, item: Item, navigation_id: u64) -> bool {
         c.last_seen_head = Some(git_checkout.head_sha.clone()).filter(|h| !h.is_empty());
         c.head_sha = git_checkout.head_sha.clone();
         c.on_disk = true;
+        if c.churn.is_some() && churn.is_some() {
+            c.churn = churn;
+        }
     }
     item.archived_at = None;
     item.last_opened_at = Timestamp::now();
@@ -12956,11 +12960,15 @@ async fn refresh_scope(ctx: &Ctx, item_id: &str, navigation_id: u64, scope_revis
             gen = committed_gen;
         }
         // The row's head is what the view derives anchors and the menu
-        // from, so it follows too.
+        // from, so it follows too, and its churn with it.
         if moved {
+            let churn = churn_from(git, &checkout).await;
             if let Some(mut item) = ctx.item(item_id) {
                 if let Some(c) = item.checkout.as_mut() {
                     c.head_sha = head.clone();
+                    if c.churn.is_some() && churn.is_some() {
+                        c.churn = churn;
+                    }
                 }
                 count_divergence(ctx.preparer.git(), &mut item).await;
                 ctx.with_cache(|c| c.update_item(&item));
@@ -21464,6 +21472,23 @@ async fn catch_up_owned_branch(
             Ok(false)
         }
     }
+}
+
+/// The churn of a checkout's branch from the merge base the review shows
+/// it from, so the row's figures and the review's Branch scope agree.
+/// Callers write it only over a row that already counts its own: a pull
+/// request's checkout with none shows what GitHub counts. The scan skips
+/// Perch's own checkouts, so this is what moves theirs.
+async fn churn_from(
+    git: &perch_git::cmd::Git,
+    checkout: &perch_git::Checkout,
+) -> Option<(u32, u32)> {
+    if checkout.merge_base.is_empty() {
+        return None;
+    }
+    perch_git::branch_churn(git, &checkout.worktree, &checkout.merge_base)
+        .await
+        .ok()
 }
 
 /// Count the item's checkout head against its open pull request's, when
@@ -34134,6 +34159,45 @@ while True:
             blob().unwrap(),
             git(&worktree, &["hash-object", "made.txt"])
         );
+    }
+
+    /// A look that finds the head moved counts the row's churn again with
+    /// it, so the sidebar's figures move when the review's do rather than
+    /// at the next scan.
+    #[tokio::test]
+    async fn a_look_that_finds_a_commit_counts_the_rows_churn_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("notes");
+        let worktree = root_with_branch(&root, "feature").canonicalize().unwrap();
+        let mut entry = rooted(None, &root);
+        entry.resolve(None);
+        let (ctx, _received) = ctx_declaring(dir.path(), &nowhere(), vec![entry]);
+        assert!(scan_roots(&ctx).await);
+        let item = ctx
+            .with_cache(|c| c.load_items().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(item.checkout.as_ref().unwrap().churn, Some((1, 0)));
+        open_in_slot(&ctx, &item);
+        let navigation_id = ctx.navigation_requests.begin_item(&item.id);
+        {
+            let mut slot = ctx.slot.lock().unwrap();
+            let open = slot.as_mut().unwrap();
+            open.checkout.worktree = worktree.clone();
+            open.checkout.head_sha = git(&worktree, &["rev-parse", "HEAD"]);
+            open.navigation_id = navigation_id;
+        }
+
+        std::fs::write(worktree.join("three.txt"), "three\nfour\n").unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", "three"]);
+        let revision = ctx.scope_requests.stable_revision().unwrap();
+        refresh_scope(&ctx, &item.id, navigation_id, revision).await;
+
+        let item = ctx.item(&item.id).unwrap();
+        let checkout = item.checkout.as_ref().unwrap();
+        assert_eq!(checkout.head_sha, git(&worktree, &["rev-parse", "HEAD"]));
+        assert_eq!(checkout.churn, Some((3, 0)), "both commits, from main");
     }
 
     #[tokio::test]
