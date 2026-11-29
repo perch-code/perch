@@ -443,26 +443,49 @@ mod tests {
         assert!(models[3].speeds.is_empty());
     }
 
-    #[tokio::test]
-    async fn claude_fast_models_reads_supported_aliases_and_scrubs_secrets() {
+    /// Writes a fake CLI script at `dir/name`, and returns once it can be run.
+    ///
+    /// On Linux a file open for writing can't be executed ("Text file busy"),
+    /// and a process another test forks while the script is being written
+    /// holds the write handle until it execs. So the script is run once with
+    /// `PERCH_FAKE_PROBE` set, which ends it at once, until that works.
+    fn fake_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let good = dir.path().join("claude-good");
+        let path = dir.join(name);
         std::fs::write(
-            &good,
-            r#"#!/bin/sh
-if [ -n "$GITHUB_TOKEN" ]; then exit 2; fi
-read -r req
-echo '{"type":"control_response","response":{"response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","supportsFastMode":true},{"value":"fable","resolvedModel":"claude-fable-5-2","supportsFastMode":true},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","supportsFastMode":false},{"value":"haiku"}]}}}'
-"#,
+            &path,
+            format!("#!/bin/sh\n[ -n \"$PERCH_FAKE_PROBE\" ] && exit 0\n{body}\n"),
         )
         .unwrap();
-        let bad = dir.path().join("claude-bad");
-        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-        for b in [&good, &bad] {
-            std::fs::set_permissions(b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&path)
+                .env("PERCH_FAKE_PROBE", "1")
+                .status()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => {
+                    assert!(result.unwrap().success());
+                    return path;
+                }
+            }
         }
+        panic!("{} stayed busy", path.display());
+    }
+
+    #[tokio::test]
+    async fn claude_fast_models_reads_supported_aliases_and_scrubs_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = fake_binary(
+            dir.path(),
+            "claude-good",
+            r#"if [ -n "$GITHUB_TOKEN" ]; then exit 2; fi
+read -r req
+echo '{"type":"control_response","response":{"response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","supportsFastMode":true},{"value":"fable","resolvedModel":"claude-fable-5-2","supportsFastMode":true},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","supportsFastMode":false},{"value":"haiku"}]}}}'"#,
+        );
+        let bad = fake_binary(dir.path(), "claude-bad", "exit 1");
 
         // SAFETY: test checks scrub_env removes GITHUB_TOKEN in child process.
         unsafe { std::env::set_var("GITHUB_TOKEN", "ghp_secret_should_be_scrubbed") };
@@ -701,14 +724,12 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
     #[tokio::test]
     async fn the_catalog_comes_from_the_binary_and_a_failure_says_why() {
         let dir = tempfile::tempdir().unwrap();
-        let good = dir.path().join("codex");
-        std::fs::write(&good, format!("#!/bin/sh\ncat <<'EOF'\n{CATALOG}\nEOF\n")).unwrap();
-        let bad = dir.path().join("codex-bad");
-        std::fs::write(&bad, "#!/bin/sh\necho 'no such command' >&2\nexit 2\n").unwrap();
-        for b in [&good, &bad] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(b, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let good = fake_binary(dir.path(), "codex", &format!("cat <<'EOF'\n{CATALOG}\nEOF"));
+        let bad = fake_binary(
+            dir.path(),
+            "codex-bad",
+            "echo 'no such command' >&2\nexit 2",
+        );
 
         let models = codex_catalog(&good).await.unwrap();
         assert_eq!(models.len(), 2);
@@ -723,18 +744,13 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         assert!(err.contains("could not run"), "{err}");
 
         // AG-3: catalog probes scrub secret env vars like GITHUB_TOKEN.
-        let env_check = dir.path().join("codex-env");
-        std::fs::write(
-            &env_check,
-            format!(
-                "#!/bin/sh\nif [ -n \"$GITHUB_TOKEN\" ]; then echo \"leaked=$GITHUB_TOKEN\" >&2; exit 1; fi\ncat <<'EOF'\n{CATALOG}\nEOF\n"
+        let env_check = fake_binary(
+            dir.path(),
+            "codex-env",
+            &format!(
+                "if [ -n \"$GITHUB_TOKEN\" ]; then echo \"leaked=$GITHUB_TOKEN\" >&2; exit 1; fi\ncat <<'EOF'\n{CATALOG}\nEOF"
             ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&env_check, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         // SAFETY: test checks scrub_env removes GITHUB_TOKEN in child process.
         unsafe { std::env::set_var("GITHUB_TOKEN", "ghp_secret_should_be_scrubbed") };
         let res = codex_catalog(&env_check).await;
