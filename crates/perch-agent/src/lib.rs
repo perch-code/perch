@@ -1888,7 +1888,9 @@ impl Parser {
             ParserKind::Gemini(p) => {
                 let mut events = p.parse_value(value);
                 if more {
-                    events.retain(|event| !matches!(event, RunEvent::Finished { .. }));
+                    events.retain(|event| {
+                        !matches!(event, RunEvent::Finished { .. } | RunEvent::Failed { .. })
+                    });
                 }
                 events
             }

@@ -614,15 +614,20 @@ pub(crate) const UNSANDBOXED_SHELL_NOTE: &str = "Shell commands are restricted t
 /// later flags cannot be matched by prefix; as with Claude Code, turning
 /// the sandbox off is only for a machine that is itself the boundary.
 pub fn unsandboxed_read_only_settings(cwd: &Path, dirs: &[PathBuf]) -> String {
-    let real_cwd = crate::real_path(cwd);
-    let cwd_display = real_cwd.display();
+    let mut git_dirs = vec![crate::real_path(cwd)];
+    for dir in crate::linked_git_dirs(cwd) {
+        if !git_dirs.contains(&dir) {
+            git_dirs.push(dir);
+        }
+    }
     let allow: Vec<String> = UNSANDBOXED_GIT_SUBCOMMANDS
         .iter()
         .flat_map(|sub| {
-            [
-                format!("command(git {sub})"),
-                format!("command(git -C {cwd_display} {sub})"),
-            ]
+            std::iter::once(format!("command(git {sub})")).chain(
+                git_dirs
+                    .iter()
+                    .map(move |dir| format!("command(git -C {} {sub})", dir.display())),
+            )
         })
         .chain(
             UNSANDBOXED_SHELL_COMMANDS
@@ -636,10 +641,12 @@ pub fn unsandboxed_read_only_settings(cwd: &Path, dirs: &[PathBuf]) -> String {
             .map(|path| format!("write_file({})", crate::real_path(path).display())),
     );
     let deny_output = ["diff", "log", "show"].into_iter().flat_map(|sub| {
-        [
-            format!("command(git {sub} --output)"),
-            format!("command(git -C {cwd_display} {sub} --output)"),
-        ]
+        let git_dirs = &git_dirs;
+        std::iter::once(format!("command(git {sub} --output)")).chain(
+            git_dirs
+                .iter()
+                .map(move |dir| format!("command(git -C {} {sub} --output)", dir.display())),
+        )
     });
     let deny: Vec<String> = deny_write
         .chain(
@@ -915,6 +922,11 @@ pub struct GeminiParser {
     ended: HashSet<(Option<u64>, u64)>,
     /// First sandbox startup failure seen on a command in the current turn.
     sandbox_error: Option<String>,
+    /// Cumulative token usage and duration across turns in the same run.
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    duration_ms: u64,
 }
 
 impl Default for GeminiParser {
@@ -932,6 +944,10 @@ impl GeminiParser {
             started: HashSet::new(),
             ended: HashSet::new(),
             sandbox_error: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            duration_ms: 0,
         }
     }
 
@@ -1033,41 +1049,48 @@ impl GeminiParser {
         }
         // What agy refused without a step to show for it, like a read
         // outside the workspace. Without these a turn can end in silence.
-        let mut denied_tools = Vec::new();
+        let denied_tools = denied_tools_of(r);
         for denied in r
             .get("denied_actions")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            let tool = match str_of(denied, "display_name") {
-                name if name.is_empty() => str_of(denied, "action"),
-                name => name,
-            };
-            if !tool.is_empty() && !denied_tools.contains(&tool) {
-                denied_tools.push(tool.clone());
-            }
+            let tool = denied_action_name(denied);
             events.push(RunEvent::PermissionDenied {
                 tool: (!tool.is_empty()).then_some(tool),
                 message: "agy did not allow it".into(),
             });
         }
         if let Some(usage) = r.get("usage") {
+            add_opt_u64(
+                &mut self.input_tokens,
+                usage.get("input_tokens").and_then(Value::as_u64),
+            );
+            add_opt_u64(
+                &mut self.output_tokens,
+                usage.get("output_tokens").and_then(Value::as_u64),
+            );
+            add_opt_u64(
+                &mut self.cached_input_tokens,
+                usage.get("cache_read_tokens").and_then(Value::as_u64),
+            );
             events.push(RunEvent::Usage {
-                input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
-                output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
-                cached_input_tokens: usage.get("cache_read_tokens").and_then(Value::as_u64),
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cached_input_tokens: self.cached_input_tokens,
             });
         }
         let session_id = match str_of(r, "conversation_id") {
             id if id.is_empty() => self.session_id.clone(),
             id => id,
         };
-        let duration_ms = r
+        self.duration_ms += r
             .get("duration_seconds")
             .and_then(Value::as_f64)
             .map(|s| (s * 1000.0) as u64)
             .unwrap_or(0);
+        let duration_ms = self.duration_ms;
         match str_of(r, "status").as_str() {
             // Headless `agy` still exits 0 with status "SUCCESS" and an empty
             // response when a permission denial (including an unsandboxed
@@ -1106,21 +1129,79 @@ impl GeminiParser {
     }
 }
 
+fn add_opt_u64(total: &mut Option<u64>, next: Option<u64>) {
+    match (*total, next) {
+        (Some(a), Some(b)) => *total = Some(a + b),
+        (None, Some(b)) => *total = Some(b),
+        _ => {}
+    }
+}
+
+fn denied_action_name(denied: &Value) -> String {
+    match str_of(denied, "display_name") {
+        name if name.is_empty() => str_of(denied, "action"),
+        name => name,
+    }
+}
+
+fn denied_tools_of(r: &Value) -> Vec<String> {
+    let mut denied_tools = Vec::new();
+    for denied in r
+        .get("denied_actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let tool = denied_action_name(denied);
+        if !tool.is_empty() && !denied_tools.contains(&tool) {
+            denied_tools.push(tool);
+        }
+    }
+    denied_tools
+}
+
+/// Maximum consecutive denied-action recovery prompts sent in one print-mode
+/// session when `agy` ends a turn without answering because a read-only
+/// permission check refused a tool call.
+const MAX_DENIAL_RECOVERIES: usize = 3;
+
+fn denial_recovery_prompt(denied_tools: &[String]) -> String {
+    let what = if denied_tools.is_empty() {
+        "That tool action".to_string()
+    } else {
+        format!("Tool action ({})", denied_tools.join(", "))
+    };
+    format!(
+        "{what} was not allowed in this read-only session, which ended the turn. \
+         Do not retry the denied action or try to work around the restriction; \
+         continue and answer using only the allowed read-only tools and workspace directories."
+    )
+}
+
+enum SentTurn {
+    Steer(String),
+    Recovery,
+}
+
 /// A print-mode run held on stdin, `--input-format stream-json`: the
 /// prompt is the first user message, and the reader's steers wait for
 /// the turn to end, then go as the next. agy reads each as a new turn
-/// and says so with a `user_input` step.
+/// and says so with a `user_input` step. When agy ends a turn without
+/// answering solely because a tool call was refused by the read-only
+/// boundary, the host nudges it to finish answering within what is allowed.
 pub(crate) struct GeminiHost {
     prompt: String,
     /// Steers not yet sent, oldest first.
     queued: VecDeque<String>,
-    /// Steers sent and not yet read.
-    sent: VecDeque<String>,
+    /// Turns sent after the opening prompt and not yet echoed as `user_input`.
+    sent: VecDeque<SentTurn>,
     /// `user_input` steps seen; the first is the prompt.
     inputs: usize,
     /// Whether a command in the current turn failed because agy's
     /// sandbox could not start, which the parser fails the turn on.
     sandbox_error: bool,
+    /// Consecutive turns ended empty by a permission denial.
+    denial_recoveries: usize,
 }
 
 impl GeminiHost {
@@ -1131,6 +1212,7 @@ impl GeminiHost {
             sent: VecDeque::new(),
             inputs: 0,
             sandbox_error: false,
+            denial_recoveries: 0,
         }
     }
 
@@ -1165,35 +1247,52 @@ impl GeminiHost {
                 if self.inputs == 1 {
                     return Reply::default();
                 }
+                let events = match self.sent.pop_front() {
+                    Some(SentTurn::Steer(text)) => vec![RunEvent::Steered(text)],
+                    Some(SentTurn::Recovery) | None => Vec::new(),
+                };
                 Reply {
-                    events: self
-                        .sent
-                        .pop_front()
-                        .map(RunEvent::Steered)
-                        .into_iter()
-                        .collect(),
+                    events,
                     ..Reply::default()
                 }
             }
             Some("result") => {
                 let result = v.get("result").unwrap_or(&Value::Null);
                 let sandbox_error = std::mem::take(&mut self.sandbox_error);
-                let failed = str_of(result, "status") != "SUCCESS"
-                    || result_failed_without_output(result, sandbox_error);
-                match self.queued.pop_front() {
-                    Some(next) if !failed => {
+                let status_ok = str_of(result, "status") == "SUCCESS";
+                let denied_only =
+                    status_ok && !sandbox_error && result_failed_without_output(result, false);
+                let failed = !status_ok || result_failed_without_output(result, sandbox_error);
+                if !failed {
+                    self.denial_recoveries = 0;
+                }
+                if !failed || (denied_only && self.denial_recoveries < MAX_DENIAL_RECOVERIES) {
+                    if let Some(next) = self.queued.pop_front() {
+                        if denied_only {
+                            self.denial_recoveries += 1;
+                        }
                         let write = user_message(&next);
-                        self.sent.push_back(next);
-                        Reply {
+                        self.sent.push_back(SentTurn::Steer(next));
+                        return Reply {
                             writes: vec![write],
                             more: true,
                             ..Reply::default()
-                        }
+                        };
                     }
-                    _ => Reply {
-                        close: true,
-                        ..Reply::default()
-                    },
+                    if denied_only {
+                        self.denial_recoveries += 1;
+                        let write = user_message(&denial_recovery_prompt(&denied_tools_of(result)));
+                        self.sent.push_back(SentTurn::Recovery);
+                        return Reply {
+                            writes: vec![write],
+                            more: true,
+                            ..Reply::default()
+                        };
+                    }
+                }
+                Reply {
+                    close: true,
+                    ..Reply::default()
                 }
             }
             _ => Reply::default(),
@@ -3376,6 +3475,104 @@ mod tests {
         assert!(
             settings.contains(&format!("write_file({git_dir})")),
             "{settings}"
+        );
+
+        let unsandboxed = print_args(&wt, &[], false, "m", Some("low"));
+        let unsandboxed_settings =
+            &unsandboxed[unsandboxed.iter().position(|a| a == "--settings").unwrap() + 1];
+        assert!(
+            unsandboxed_settings.contains(&format!("command(git -C {git_dir} show)")),
+            "{unsandboxed_settings}"
+        );
+        assert!(
+            unsandboxed_settings.contains(&format!("command(git -C {git_dir} show --output)")),
+            "{unsandboxed_settings}"
+        );
+    }
+
+    #[test]
+    fn the_print_host_recovers_from_denied_actions_and_stops_after_budget() {
+        let denied_bash = r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"","duration_seconds":1.5,"denied_actions":[{"action":"command","display_name":"Bash"}],"usage":{"input_tokens":100,"output_tokens":10,"cache_read_tokens":50}}}"#;
+        let user_echo = r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"user_input"}}"#;
+        let answered = r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"Order does not matter.","duration_seconds":2.0,"usage":{"input_tokens":40,"output_tokens":20,"cache_read_tokens":120}}}"#;
+
+        let mut host = GeminiHost::new("Does this matter?".into());
+        let mut parser = GeminiParser::new();
+        host.opening();
+        let _ = host.after_line(&line(
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+        ));
+
+        let turn1 = host.after_line(&line(denied_bash));
+        assert!(
+            turn1.more && !turn1.close && turn1.writes.len() == 1,
+            "{turn1:?}"
+        );
+        let recovery: Value = serde_json::from_str(&turn1.writes[0]).unwrap();
+        assert!(
+            recovery["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Bash"),
+            "{recovery}"
+        );
+        let mut events1 = parser.parse_line(denied_bash);
+        if turn1.more {
+            events1.retain(|e| !matches!(e, RunEvent::Finished { .. } | RunEvent::Failed { .. }));
+        }
+        assert!(
+            events1.iter().any(
+                |e| matches!(e, RunEvent::PermissionDenied { tool: Some(t), .. } if t == "Bash")
+            ),
+            "{events1:?}"
+        );
+        assert!(
+            !events1.iter().any(|e| matches!(e, RunEvent::Failed { .. })),
+            "{events1:?}"
+        );
+
+        // Internal recovery turn does not emit a reader Steered event.
+        let echoed = host.after_line(&line(user_echo));
+        assert!(echoed.events.is_empty(), "{echoed:?}");
+
+        let turn2 = host.after_line(&line(answered));
+        assert!(
+            turn2.close && !turn2.more && turn2.writes.is_empty(),
+            "{turn2:?}"
+        );
+        let events2 = parser.parse_line(answered);
+        assert_eq!(
+            events2,
+            vec![
+                RunEvent::Usage {
+                    input_tokens: Some(140),
+                    output_tokens: Some(30),
+                    cached_input_tokens: Some(170),
+                },
+                RunEvent::Finished {
+                    session_id: "c-1".into(),
+                    cost_usd: None,
+                    duration_ms: 3500,
+                },
+            ]
+        );
+
+        // If every recovery turn still ends empty on a denial, stop once the
+        // recovery budget is spent so the run surfaces the denial failure.
+        let mut stuck = GeminiHost::new("Does this matter?".into());
+        stuck.opening();
+        let _ = stuck.after_line(&line(
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+        ));
+        for _ in 0..MAX_DENIAL_RECOVERIES {
+            let step = stuck.after_line(&line(denied_bash));
+            assert!(step.more && !step.close);
+            let _ = stuck.after_line(&line(user_echo));
+        }
+        let exhausted = stuck.after_line(&line(denied_bash));
+        assert!(
+            exhausted.close && !exhausted.more && exhausted.writes.is_empty(),
+            "{exhausted:?}"
         );
     }
 
