@@ -67,18 +67,18 @@ fn usage_tone(usage: &Usage) -> Tone {
         .unwrap_or(Tone::Calm)
 }
 
-/// The CLIs the reader has, by the name the popover gives them.
-fn installed(app: AppState) -> Vec<(&'static str, perch_agent::Backend)> {
+/// The CLIs the reader has, in the popover's order.
+fn installed(app: AppState) -> Vec<perch_agent::Backend> {
     app.agent.with(|agent| {
         let mut found = Vec::new();
         if !agent.models.is_empty() {
-            found.push(("Claude", perch_agent::Backend::ClaudeCode));
+            found.push(perch_agent::Backend::ClaudeCode);
         }
         if !agent.codex.models.is_empty() {
-            found.push(("Codex", perch_agent::Backend::Codex));
+            found.push(perch_agent::Backend::Codex);
         }
         if !agent.gemini.models.is_empty() {
-            found.push(("Gemini", perch_agent::Backend::Gemini));
+            found.push(perch_agent::Backend::Gemini);
         }
         found
     })
@@ -90,7 +90,7 @@ fn board_tone(app: AppState) -> Tone {
     app.usage.with(|board| {
         backends
             .iter()
-            .filter_map(|(_, backend)| board.account(*backend).usage.as_ref())
+            .filter_map(|backend| board.account(*backend).usage.as_ref())
             .map(usage_tone)
             .max()
             .unwrap_or(Tone::Calm)
@@ -209,7 +209,7 @@ pub fn close(review: ReviewState, restore_focus: bool) {
 /// every write to the board.
 #[derive(Clone, PartialEq)]
 struct Shown {
-    accounts: Vec<(&'static str, Account)>,
+    accounts: Vec<(perch_agent::Backend, Account)>,
     opencode: bool,
     now: Timestamp,
 }
@@ -225,7 +225,7 @@ fn popover(app: AppState) -> impl IntoView {
             app.usage.with(|board: &Board| {
                 backends
                     .into_iter()
-                    .map(|(name, backend)| (name, board.account(backend).clone()))
+                    .map(|backend| (backend, board.account(backend).clone()))
                     .collect()
             })
         },
@@ -254,7 +254,9 @@ fn popover(app: AppState) -> impl IntoView {
                 .accounts
                 .into_iter()
                 .enumerate()
-                .map(|(i, (name, account))| section(name, account, shown.now, i > 0).into_any())
+                .map(|(i, (backend, account))| {
+                    section(backend, account, shown.now, i > 0).into_any()
+                })
                 .collect::<Vec<_>>();
             Stack::vertical_from_iter(sections)
                 .style(|s| s.flex_col().width_full())
@@ -279,20 +281,39 @@ fn tick(now: RwSignal<Timestamp>) {
     });
 }
 
-/// One CLI: its name and plan, each window, what is wrong if anything is,
-/// and how old the numbers are.
-fn section(name: &'static str, account: Account, now: Timestamp, divided: bool) -> impl IntoView {
+/// One CLI: its mark, name and plan, each window, what is wrong if
+/// anything is, and how old the numbers are.
+fn section(
+    backend: perch_agent::Backend,
+    account: Account,
+    now: Timestamp,
+    divided: bool,
+) -> impl IntoView {
+    let name = backend.label();
     let plan = account
         .usage
         .as_ref()
         .and_then(|u| u.plan.clone())
         .unwrap_or_default();
     let mut rows: Vec<floem::AnyView> = vec![Stack::horizontal((
-        heading(name.to_string()),
+        logo(backend),
+        Label::derived(move || name.to_string()).style(|s| {
+            s.font_size(theme::TEXT_META)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg())
+                .selectable(false)
+                .flex_shrink(0.0_f32)
+        }),
         Empty::new().style(|s| s.flex_grow(1.0_f32)),
-        heading(plan),
+        Label::derived(move || plan.clone()).style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .color(theme::fg_subtle())
+                .selectable(false)
+                .text_ellipsis()
+                .min_width(0.0)
+        }),
     ))
-    .style(|s| s.width_full().items_center())
+    .style(|s| s.width_full().items_center().gap(6.0))
     .into_any()];
     match &account.usage {
         Some(usage) => {
@@ -404,13 +425,16 @@ fn window_row(window: Window, now: Timestamp) -> impl IntoView {
     .debug_name(format!("usage-window:{key}"))
 }
 
-fn heading(text: String) -> impl IntoView {
-    Label::derived(move || text.to_uppercase()).style(|s| {
-        s.font_size(theme::TEXT_SECTION)
-            .font_weight(theme::weight_emphasis())
-            .color(theme::fg_subtle())
-            .selectable(false)
-    })
+/// The CLI's mark, as tall as its name's capitals, drawn in the name's
+/// colour.
+fn logo(backend: perch_agent::Backend) -> floem::AnyView {
+    if icons::agent_logo(backend, theme::fg()).is_none() {
+        return Empty::new().into_any();
+    }
+    svg(move || icons::agent_logo(backend, theme::fg()).unwrap_or_default())
+        .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32).color(theme::fg()))
+        .debug_name(format!("usage-logo:{}", backend.name()))
+        .into_any()
 }
 
 fn line(text: String, color: impl theme::Ink) -> impl IntoView {
@@ -462,7 +486,7 @@ mod tests {
         app.usage.set(Board {
             claude: Account {
                 usage: Some(Usage {
-                    plan: None,
+                    plan: Some("Max 20x".into()),
                     windows: vec![
                         window("session", "5-hour", 3.0),
                         window("weekly", "Weekly", 50.0),
@@ -488,7 +512,7 @@ mod tests {
             },
             gemini: Account {
                 usage: Some(Usage {
-                    plan: None,
+                    plan: Some("Google AI Ultra".into()),
                     windows: vec![
                         window("session", "5-hour", 3.0),
                         window("weekly", "Weekly", 16.0),
@@ -553,11 +577,41 @@ mod tests {
         let gemini = rect(&harness, "usage-section:Gemini");
         assert!(claude.y1 <= codex.y0, "Claude before Codex");
         assert!(codex.y1 <= gemini.y0, "Codex before Gemini");
-        for name in ["usage-window:session", "usage-window:weekly:Fable"] {
+        for name in [
+            "usage-window:session",
+            "usage-window:weekly:Fable",
+            "usage-logo:claude-code",
+            "usage-logo:codex",
+            "usage-logo:gemini",
+        ] {
             assert!(named(harness.root_id(), name).is_some(), "no {name}");
         }
+        // The mark, then the name, and the plan against the right edge.
+        let logo = rect(&harness, "usage-logo:claude-code");
+        let name = rect(&harness, "\"Claude\"");
+        let plan = rect(&harness, "\"Max 20x\"");
+        assert!(
+            (logo.width() - 14.0).abs() < 0.5 && (logo.height() - 14.0).abs() < 0.5,
+            "{logo:?}"
+        );
+        assert!(
+            logo.x1 <= name.x0 && name.x1 < plan.x0,
+            "{logo:?} {name:?} {plan:?}"
+        );
+        assert!(
+            (logo.center().y - name.center().y).abs() < 1.5,
+            "{logo:?} {name:?}"
+        );
+        assert!(
+            (plan.x1 - (claude.x1 - 14.0)).abs() < 1.0,
+            "{plan:?} {claude:?}"
+        );
+        // Names and plans as they are spelled, not shouted.
         for text in [
-            "\"PRO\"",
+            "\"Claude\"",
+            "\"Max 20x\"",
+            "\"Pro\"",
+            "\"Google AI Ultra\"",
             "\"Limit reached\"",
             "\"1 free reset available\"",
             "the last check failed",

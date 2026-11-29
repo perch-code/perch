@@ -4494,6 +4494,7 @@ fn watch_usage(agent: &perch_github::AgentConfig, data_root: &Path, events: &Eve
         gemini: installed(&agent.gemini.binary, &agent.gemini.models),
         cwd: data_root.to_path_buf(),
         every: USAGE_POLL_INTERVAL,
+        plans: Some(data_root.join("agent-plans.json")),
     });
     let mut board = perch_agent::usage::subscribe();
     let events = events.clone();

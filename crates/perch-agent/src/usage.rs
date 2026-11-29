@@ -11,6 +11,15 @@
 //!
 //! The board is the process's, not a run's: the limits are the account's,
 //! and every run of one CLI reports the same account.
+//!
+//! Each CLI names its plan its own way. Codex puts it in every snapshot;
+//! Claude Code says it in `claude auth status`, asked beside `/usage`;
+//! Antigravity only as a session starts, in the `_meta` of `session/new`,
+//! so Gemini's plan is the one its last Work run named (ask and review
+//! runs print, and start no session). The plans are kept beside the
+//! board, and on disk when the poll says where, so a report that does
+//! not name one, and an engine that has not run Gemini yet, still has
+//! it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,7 +36,9 @@ use crate::Backend;
 /// One CLI's limits as it last reported them.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
-    /// "Pro", "Plus". Codex says; Claude's report does not.
+    /// "Pro Max", "Max 20x", "Google AI Ultra": the plan as the screen
+    /// names it. Filled from the last plan the CLI named when the report
+    /// itself does not say (see `remember_plan`).
     pub plan: Option<String>,
     pub windows: Vec<Window>,
     /// The CLI says work is refused until a window resets.
@@ -104,9 +115,13 @@ pub fn subscribe() -> watch::Receiver<Board> {
 
 /// Put what a CLI reported on the board. A poll is the whole picture and
 /// replaces what was there; a run's event may name only some windows, and
-/// the others stand.
-pub fn record(backend: Backend, usage: Usage, whole: bool) {
+/// the others stand. The plan is the one it names, or else the last one
+/// it named.
+pub fn record(backend: Backend, mut usage: Usage, whole: bool) {
+    // Under the board's lock, so a run naming a new plan and a poll
+    // naming none cannot cross and put the old one back.
     board().send_modify(|board| {
+        usage.plan = remember_plan(backend, usage.plan.take());
         let account = board.account_mut(backend);
         account.usage = Some(match account.usage.take() {
             Some(old) if !whole => merge(old, usage),
@@ -120,6 +135,110 @@ pub fn record(backend: Backend, usage: Usage, whole: bool) {
 
 fn record_error(backend: Backend, error: String) {
     board().send_modify(|board| board.account_mut(backend).error = Some(error));
+}
+
+/// Put a plan a CLI named outside its limits on the board, as a run
+/// starting names Gemini's.
+fn record_plan(backend: Backend, plan: String) {
+    board().send_if_modified(|board| {
+        let plan = remember_plan(backend, Some(plan));
+        match &mut board.account_mut(backend).usage {
+            Some(usage) if usage.plan != plan => {
+                usage.plan = plan;
+                true
+            }
+            _ => false,
+        }
+    });
+}
+
+/// The plan each CLI last named, as the screen names it.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Plans {
+    claude: Option<String>,
+    codex: Option<String>,
+    gemini: Option<String>,
+    opencode: Option<String>,
+}
+
+impl Plans {
+    fn slot(&mut self, backend: Backend) -> &mut Option<String> {
+        match backend {
+            Backend::ClaudeCode => &mut self.claude,
+            Backend::Codex => &mut self.codex,
+            Backend::Gemini => &mut self.gemini,
+            Backend::OpenCode => &mut self.opencode,
+        }
+    }
+}
+
+fn plans() -> &'static Mutex<Plans> {
+    static PLANS: OnceLock<Mutex<Plans>> = OnceLock::new();
+    PLANS.get_or_init(Mutex::default)
+}
+
+/// Where the plans are kept between engines, once `keep_fresh` says.
+fn plans_file() -> &'static OnceLock<PathBuf> {
+    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    &FILE
+}
+
+/// `named` when a report names the plan, which is then the one kept for
+/// `backend`; otherwise the one kept.
+fn remember_plan(backend: Backend, named: Option<String>) -> Option<String> {
+    let mut plans = plans().lock().unwrap_or_else(|p| p.into_inner());
+    let slot = plans.slot(backend);
+    match named {
+        Some(plan) if slot.as_ref() != Some(&plan) => {
+            *slot = Some(plan.clone());
+            if let Some(path) = plans_file().get() {
+                save_plans(path, &plans);
+            }
+            Some(plan)
+        }
+        Some(plan) => Some(plan),
+        None => slot.clone(),
+    }
+}
+
+fn save_plans(path: &Path, plans: &Plans) {
+    let saved = serde_json::to_vec_pretty(plans)
+        .map_err(std::io::Error::other)
+        .and_then(|json| {
+            let partial = path.with_extension("json.partial");
+            std::fs::write(&partial, json)?;
+            std::fs::rename(&partial, path)
+        });
+    if let Err(error) = saved {
+        tracing::warn!(path = %path.display(), %error, "could not keep the agents' plans");
+    }
+}
+
+/// The plans kept at `path`, or none when there is no file or it does
+/// not read.
+fn read_plans(path: &Path) -> Plans {
+    std::fs::read(path)
+        .ok()
+        .and_then(|json| serde_json::from_slice::<Plans>(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Take up the plans kept at `path`, under any named since this process
+/// started, and keep them there from now on.
+fn load_plans(path: &Path) {
+    let kept = read_plans(path);
+    let mut plans = plans().lock().unwrap_or_else(|p| p.into_inner());
+    let mut taken = kept.clone();
+    for backend in Backend::ALL {
+        let slot = plans.slot(backend);
+        if slot.is_none() {
+            *slot = taken.slot(backend).take();
+        }
+    }
+    if plans_file().set(path.to_path_buf()).is_ok() && *plans != kept {
+        save_plans(path, &plans);
+    }
 }
 
 /// `new` over `old`: its windows replace theirs by key, and what it does
@@ -142,8 +261,13 @@ fn merge(old: Usage, new: Usage) -> Usage {
     }
 }
 
-/// A line of a run's output, in case it reports limits.
+/// A line of a run's output, in case it reports limits or names the plan.
 pub(crate) fn observe(backend: Backend, line: &Value) {
+    if backend == Backend::Gemini {
+        if let Some(plan) = gemini_plan(line) {
+            record_plan(backend, plan);
+        }
+    }
     let usage = match backend {
         Backend::ClaudeCode => from_claude_event(line),
         Backend::Codex => (line.get("method").and_then(Value::as_str)
@@ -220,6 +344,37 @@ fn scoped(model: &str) -> (String, String) {
     (format!("weekly:{model}"), format!("Weekly · {model}"))
 }
 
+/// `claude auth status`: the subscription a claude.ai sign-in carries,
+/// "Max 20x" by its tier where that says more than its type does.
+pub fn from_claude_auth(status: &Value) -> Option<String> {
+    if status.get("loggedIn").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let named = |key: &str| {
+        status
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let kind = named("subscriptionType")?;
+    match named("planTier") {
+        Some(tier) if tier.starts_with(kind) => Some(words(tier)),
+        _ => Some(words(kind)),
+    }
+}
+
+/// The plan agy names as an ACP session starts:
+/// `result._meta.antigravity.tier.name` of `session/new` or
+/// `session/resume`.
+pub fn gemini_plan(line: &Value) -> Option<String> {
+    line.pointer("/result/_meta/antigravity/tier/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
 /// The `/usage` command's report, on the line of `claude -p /usage
 /// --output-format stream-json` that carries `usage_report`.
 pub fn from_claude_report(line: &Value) -> Option<Usage> {
@@ -291,7 +446,7 @@ pub fn from_codex_snapshot(snapshot: &Value) -> Option<Usage> {
         plan: snapshot
             .get("planType")
             .and_then(Value::as_str)
-            .map(capitalize),
+            .and_then(codex_plan),
         windows,
         limited: snapshot
             .get("rateLimitReachedType")
@@ -316,6 +471,39 @@ pub fn from_codex_read(result: &Value) -> Option<Usage> {
         usage.limited = true;
     }
     Some(usage)
+}
+
+/// A Codex `planType` as the screen names it. Most are one word, but the
+/// newer ones run words together, `promax`, or join them, `edu_plus`.
+fn codex_plan(plan: &str) -> Option<String> {
+    let named = match plan {
+        "" | "unknown" => return None,
+        "prolite" => "Pro Lite",
+        "promax" => "Pro Max",
+        "self_serve_business_usage_based" => "Business",
+        "ent26" | "enterprise_cbp_usage_based" | "enterprise_cbp_automation" => "Enterprise",
+        other => return Some(words(other)),
+    };
+    Some(named.to_string())
+}
+
+/// `max_20x` as "Max 20x": each word capitalized, but a multiplier.
+fn words(snake: &str) -> String {
+    snake
+        .split('_')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let multiplier = word
+                .strip_suffix('x')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if multiplier {
+                word.to_string()
+            } else {
+                capitalize(word)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A window named by its length, which is all Codex says of it.
@@ -428,10 +616,22 @@ fn capitalize(s: &str) -> String {
 /// How long a poll may take before it is given up on.
 const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Ask Claude Code for `/usage`. A local command: no model is called and
-/// nothing is billed. Run with no settings, hooks or MCP servers, since
-/// none of them bear on the answer and some would slow it down.
+/// Ask Claude Code for `/usage`, and beside it for the plan it is signed
+/// in with, which the report leaves out.
 pub async fn read_claude(binary: &Path, cwd: &Path) -> Result<Usage, String> {
+    let (usage, plan) = tokio::join!(
+        read_claude_usage(binary, cwd),
+        read_claude_plan(binary, cwd)
+    );
+    let mut usage = usage?;
+    usage.plan = plan;
+    Ok(usage)
+}
+
+/// `/usage`. A local command: no model is called and nothing is billed.
+/// Run with no settings, hooks or MCP servers, since none of them bear
+/// on the answer and some would slow it down.
+async fn read_claude_usage(binary: &Path, cwd: &Path) -> Result<Usage, String> {
     let mut command = Command::new(binary);
     command
         .args([
@@ -462,6 +662,29 @@ pub async fn read_claude(binary: &Path, cwd: &Path) -> Result<Usage, String> {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|line| from_claude_report(&line))
         .ok_or_else(|| "Claude Code reported no plan usage".to_string())
+}
+
+/// `claude auth status`: the subscription, which bills nothing either.
+/// Nothing when it cannot say, as an older Claude Code or an API key
+/// cannot; the usage stands without it.
+async fn read_claude_plan(binary: &Path, cwd: &Path) -> Option<String> {
+    let mut command = Command::new(binary);
+    command
+        .args(["auth", "status", "--json"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    crate::scrub_env(&mut command);
+    let output = tokio::time::timeout(POLL_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    serde_json::from_slice::<Value>(&output.stdout)
+        .ok()
+        .as_ref()
+        .and_then(from_claude_auth)
 }
 
 /// Ask Codex's app-server for the account's limits: initialize, one
@@ -571,6 +794,9 @@ pub struct Poll {
     pub gemini: Option<PathBuf>,
     pub cwd: PathBuf,
     pub every: Duration,
+    /// Where the plans the CLIs name are kept from one engine to the
+    /// next, if anywhere.
+    pub plans: Option<PathBuf>,
 }
 
 /// How soon after one poll `refresh_soon` may start another.
@@ -584,6 +810,9 @@ fn wake() -> &'static Arc<Notify> {
 /// Poll every CLI in `poll` now and then every `poll.every`, until the
 /// runtime ends. Must be called on a tokio runtime.
 pub fn keep_fresh(poll: Poll) {
+    if let Some(path) = &poll.plans {
+        load_plans(path);
+    }
     let last = Arc::new(Mutex::new(None::<Instant>));
     tokio::spawn(async move {
         loop {
@@ -759,6 +988,108 @@ mod tests {
             "a sparse update keeps the plan"
         );
         assert_eq!(merged.free_resets, Some(1));
+    }
+
+    #[test]
+    fn codexs_plans_are_named_as_the_screen_says_them() {
+        let plan = |raw: &str| codex_plan(raw);
+        assert_eq!(plan("promax").as_deref(), Some("Pro Max"));
+        assert_eq!(plan("prolite").as_deref(), Some("Pro Lite"));
+        assert_eq!(plan("pro").as_deref(), Some("Pro"));
+        assert_eq!(plan("edu_plus").as_deref(), Some("Edu Plus"));
+        assert_eq!(
+            plan("self_serve_business_usage_based").as_deref(),
+            Some("Business")
+        );
+        assert_eq!(plan("ent26").as_deref(), Some("Enterprise"));
+        assert_eq!(plan("unknown"), None);
+        let snapshot = from_codex_snapshot(&v(
+            r#"{"limitId":"codex","primary":{"usedPercent":53,"windowDurationMins":10080},"planType":"promax"}"#,
+        ))
+        .unwrap();
+        assert_eq!(snapshot.plan.as_deref(), Some("Pro Max"));
+    }
+
+    #[test]
+    fn claudes_plan_is_its_tier_or_its_subscription() {
+        let max = v(
+            r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","planTier":"max_20x"}"#,
+        );
+        assert_eq!(from_claude_auth(&max).as_deref(), Some("Max 20x"));
+        let pro = v(r#"{"loggedIn":true,"subscriptionType":"pro","planTier":null}"#);
+        assert_eq!(from_claude_auth(&pro).as_deref(), Some("Pro"));
+        // A tier that is not the subscription's says less than it does.
+        let odd = v(r#"{"loggedIn":true,"subscriptionType":"team","planTier":"default"}"#);
+        assert_eq!(from_claude_auth(&odd).as_deref(), Some("Team"));
+        let api_key = v(r#"{"loggedIn":true,"authMethod":"api_key","subscriptionType":null}"#);
+        assert_eq!(from_claude_auth(&api_key), None);
+        let out = v(r#"{"loggedIn":false,"subscriptionType":"max"}"#);
+        assert_eq!(from_claude_auth(&out), None);
+    }
+
+    #[test]
+    fn geminis_plan_comes_with_a_session() {
+        let started = v(
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","_meta":{"antigravity":{"tier":{"name":"Google AI Ultra","id":"g1-ultra-tier","upgradeUri":""}}}}}"#,
+        );
+        assert_eq!(gemini_plan(&started).as_deref(), Some("Google AI Ultra"));
+        assert_eq!(
+            gemini_plan(&v(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)),
+            None
+        );
+        assert_eq!(
+            gemini_plan(&v(r#"{"result":{"_meta":{"antigravity":{"tier":true}}}}"#)),
+            None
+        );
+    }
+
+    /// OpenCode's slot, which no CLI fills, so the board and the plans
+    /// other tests share are not touched.
+    #[test]
+    fn a_report_that_names_no_plan_keeps_the_last_one_named() {
+        let backend = Backend::OpenCode;
+        let report = |plan: Option<&str>| Usage {
+            plan: plan.map(str::to_string),
+            windows: vec![],
+            limited: false,
+            overage: false,
+            free_resets: None,
+            observed_at: Timestamp::now(),
+        };
+        let plan = || {
+            subscribe()
+                .borrow()
+                .account(backend)
+                .usage
+                .as_ref()
+                .and_then(|u| u.plan.clone())
+        };
+        // Named before any limits are: kept for them.
+        record_plan(backend, "First".into());
+        assert!(subscribe().borrow().account(backend).usage.is_none());
+        record(backend, report(None), true);
+        assert_eq!(plan().as_deref(), Some("First"));
+        record(backend, report(Some("Second")), true);
+        assert_eq!(plan().as_deref(), Some("Second"));
+        record(backend, report(None), false);
+        assert_eq!(plan().as_deref(), Some("Second"));
+        record_plan(backend, "Third".into());
+        assert_eq!(plan().as_deref(), Some("Third"));
+    }
+
+    #[test]
+    fn plans_are_kept_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-plans.json");
+        assert_eq!(read_plans(&path), Plans::default());
+        let plans = Plans {
+            gemini: Some("Google AI Ultra".into()),
+            ..Plans::default()
+        };
+        save_plans(&path, &plans);
+        assert_eq!(read_plans(&path), plans);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(read_plans(&path), Plans::default());
     }
 
     #[test]
