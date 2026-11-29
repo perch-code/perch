@@ -75,7 +75,10 @@ use crate::icons::{self, SidebarIcon};
 use crate::review::code_refs::{self, linked_run, Plan, Refs};
 use crate::review::emoji::emojify;
 use crate::review::images;
-use crate::review::linked_text::{linked_text, linked_text_with, passage, Inline, Strike, Target};
+use crate::review::linked_text::{
+    citation_box_id, follow_target, linked_line, linked_text, linked_text_citing, passage,
+    target_tip, Citation, Inline, Strike, Target,
+};
 use crate::review::math::{self, Formula};
 use crate::review::model::ReviewState;
 use crate::review::suggestion::Original;
@@ -104,6 +107,9 @@ pub struct Span {
     pub strike: bool,
     /// A footnote's mark: its number, raised.
     pub footnote: bool,
+    /// A citation's mark: its number in a pill, matching a numbered row
+    /// in [`Block::References`]. Its `link` holds the destination.
+    pub citation: Option<usize>,
     /// The picture the run names, when it is one: its text is the alt,
     /// shown where the picture cannot be.
     pub image: Option<Box<Image>>,
@@ -180,6 +186,20 @@ pub enum Block {
     /// The footnotes, in the order they were first referenced, drawn after
     /// everything else as GitHub draws them.
     Footnotes(Vec<Vec<Block>>),
+    /// Reference links gathered under a hairline: link-only footnotes
+    /// (numbered, paired with inline citation pills) and uncited trailing
+    /// links (unnumbered).
+    References(Vec<Reference>),
+}
+
+/// One reference row drawn under the prose: a cited footnote whose
+/// definition was a single link, or an uncited trailing link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    /// The citation number, when referenced inline by a pill.
+    pub number: Option<usize>,
+    pub title: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -258,17 +278,61 @@ pub fn parse_sourced(
         .collect();
     // GitHub numbers footnotes by first reference and drops a definition
     // nothing refers to. A reference with no definition never reaches
-    // here: the parser leaves it as text.
+    // here: the parser leaves it as text. A footnote whose definition is
+    // a single link becomes a numbered citation and reference row; any
+    // other stays an ordinary footnote.
+    let mut cited = Vec::new();
+    let mut ref_ranges = Vec::new();
     let mut notes = Vec::new();
-    let mut ranges = Vec::new();
-    for label in &builder.numbers {
-        if let Some(note) = builder.definitions.remove(label) {
-            notes.push(note);
-            ranges.extend(builder.note_sources.remove(label));
+    let mut note_ranges = Vec::new();
+    let mut remap: HashMap<usize, FootnoteKind> = HashMap::new();
+    for (idx, label) in builder.numbers.iter().enumerate() {
+        let raw_num = idx + 1;
+        let Some(def_blocks) = builder.definitions.remove(label) else {
+            continue;
+        };
+        if let Some((title, url)) = single_reference(&def_blocks) {
+            let num = cited.len() + 1;
+            remap.insert(raw_num, FootnoteKind::Citation(num, url.clone()));
+            cited.push(Reference {
+                number: Some(num),
+                title,
+                url,
+            });
+            ref_ranges.extend(builder.note_sources.remove(label));
+        } else {
+            let num = notes.len() + 1;
+            remap.insert(raw_num, FootnoteKind::Note(num));
+            notes.push(def_blocks);
+            note_ranges.extend(builder.note_sources.remove(label));
         }
     }
+    if !cited.is_empty() {
+        for (block, _) in &mut sourced {
+            rewrite_footnotes(block, &remap);
+        }
+        for note in &mut notes {
+            for block in note {
+                rewrite_footnotes(block, &remap);
+            }
+        }
+    }
+    let (trailing, trailing_ranges) = lift_trailing_references(&mut sourced);
+    for (title, url) in trailing {
+        if !cited.iter().any(|r| r.url == url) {
+            cited.push(Reference {
+                number: None,
+                title,
+                url,
+            });
+        }
+    }
+    ref_ranges.extend(trailing_ranges);
     if !notes.is_empty() {
-        sourced.push((Block::Footnotes(notes), ranges));
+        sourced.push((Block::Footnotes(notes), note_ranges));
+    }
+    if !cited.is_empty() {
+        sourced.push((Block::References(cited), ref_ranges));
     }
     sourced
 }
@@ -474,9 +538,11 @@ fn push_text(spans: &mut Vec<Span>, style: &Span, text: &str) {
     }
     match spans.last_mut() {
         // Two footnote numbers side by side stay two, not "12", and a
-        // picture's alt stays its own.
+        // picture's alt or a citation stays its own.
         Some(last)
             if !style.footnote
+                && style.citation.is_none()
+                && last.citation.is_none()
                 && style.image.is_none()
                 && last.image.is_none()
                 && style.math.is_none()
@@ -1071,10 +1137,10 @@ fn is_display(span: &Span) -> bool {
     span.math.as_ref().is_some_and(|formula| formula.display)
 }
 
-/// The text a run puts in the line: none for a formula, which is a box
-/// there.
+/// The text a run puts in the line: none for a formula or citation pill,
+/// which is a box there.
 fn shown(span: &Span) -> &str {
-    if span.math.is_some() {
+    if span.math.is_some() || span.citation.is_some() {
         ""
     } else {
         &span.text
@@ -1550,6 +1616,525 @@ fn superscript(number: usize) -> String {
         .collect()
 }
 
+/// The inverse of [`superscript`], for rewriting footnote marks once all
+/// definitions have been classified as citations or prose footnotes.
+fn from_superscript(text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut n: usize = 0;
+    for c in text.chars() {
+        let d = match c {
+            '\u{2070}' => 0,
+            '\u{b9}' => 1,
+            '\u{b2}' => 2,
+            '\u{b3}' => 3,
+            '\u{2074}' => 4,
+            '\u{2075}' => 5,
+            '\u{2076}' => 6,
+            '\u{2077}' => 7,
+            '\u{2078}' => 8,
+            '\u{2079}' => 9,
+            _ => return None,
+        };
+        n = n.checked_mul(10)?.checked_add(d)?;
+    }
+    (n > 0).then_some(n)
+}
+
+enum FootnoteKind {
+    Citation(usize, String),
+    Note(usize),
+}
+
+/// Whether `blocks` is just a single text link with no prose around it
+/// (e.g. a link-only footnote definition or list item): `(title, url)`.
+fn single_reference(blocks: &[Block]) -> Option<(String, String)> {
+    let [Block::Paragraph(spans)] = blocks else {
+        return None;
+    };
+    single_link_spans(spans)
+}
+
+fn single_link_spans(spans: &[Span]) -> Option<(String, String)> {
+    let trimmed: Vec<&Span> = spans
+        .iter()
+        .filter(|s| {
+            !(s.link.is_none()
+                && s.image.is_none()
+                && s.math.is_none()
+                && s.citation.is_none()
+                && !s.footnote
+                && s.text.trim().is_empty())
+        })
+        .collect();
+    let first = trimmed.first()?;
+    let url = first.link.as_deref()?;
+    if url.is_empty() {
+        return None;
+    }
+    let mut title = String::new();
+    for s in &trimmed {
+        if !is_ref_link_span(s) || s.link.as_deref() != Some(url) {
+            return None;
+        }
+        title.push_str(&s.text);
+    }
+    let title = title.trim().to_string();
+    (!title.is_empty()).then_some((title, url.to_string()))
+}
+
+fn is_ref_link_span(span: &Span) -> bool {
+    span.link.is_some()
+        && span.image.is_none()
+        && span.math.is_none()
+        && span.citation.is_none()
+        && !span.footnote
+}
+
+fn is_plain_text_span(span: &Span) -> bool {
+    span.link.is_none()
+        && span.image.is_none()
+        && span.math.is_none()
+        && span.citation.is_none()
+        && !span.footnote
+        && !span.code
+        && !span.strike
+}
+
+/// Whether a link is an auto-linked `@login` or `@org/team` mention,
+/// which stays prose rather than becoming a reference row.
+fn is_mention_link(title: &str, url: &str) -> bool {
+    if !title.starts_with('@') {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    if let Some(after) = rest.strip_prefix("orgs/") {
+        return after.contains("/teams/");
+    }
+    !rest.is_empty() && !rest.contains('/')
+}
+
+fn is_link_separator(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '\u{b7}' | '\u{2022}' | '|' | ',' | ';'))
+}
+
+fn is_sources_label(text: &str) -> bool {
+    let trimmed = text.trim();
+    let core = trimmed.strip_suffix(':').unwrap_or(trimmed).trim();
+    core.eq_ignore_ascii_case("sources") || core.eq_ignore_ascii_case("references")
+}
+
+fn is_sources_block(block: &Block) -> bool {
+    let spans = match block {
+        Block::Heading { spans, .. } | Block::Paragraph(spans) => spans,
+        _ => return false,
+    };
+    if spans.is_empty() || !spans.iter().all(is_plain_text_span) {
+        return false;
+    }
+    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+    is_sources_label(&text)
+}
+
+fn rewrite_footnotes(block: &mut Block, remap: &HashMap<usize, FootnoteKind>) {
+    match block {
+        Block::Paragraph(spans) | Block::Heading { spans, .. } => {
+            rewrite_footnote_spans(spans, remap);
+        }
+        Block::Quote { blocks, .. } => {
+            for b in blocks {
+                rewrite_footnotes(b, remap);
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for b in &mut item.blocks {
+                    rewrite_footnotes(b, remap);
+                }
+            }
+        }
+        Block::Details { summary, blocks } => {
+            rewrite_footnote_spans(summary, remap);
+            for b in blocks {
+                rewrite_footnotes(b, remap);
+            }
+        }
+        Block::Table { head, rows, .. } => {
+            for cell in head {
+                rewrite_footnote_spans(cell, remap);
+            }
+            for row in rows {
+                for cell in row {
+                    rewrite_footnote_spans(cell, remap);
+                }
+            }
+        }
+        Block::Image(_)
+        | Block::Math(_)
+        | Block::Code { .. }
+        | Block::Suggestion { .. }
+        | Block::Rule
+        | Block::Footnotes(_)
+        | Block::References(_) => {}
+    }
+}
+
+fn rewrite_footnote_spans(spans: &mut [Span], remap: &HashMap<usize, FootnoteKind>) {
+    for span in spans {
+        if !span.footnote {
+            continue;
+        }
+        let Some(raw) = from_superscript(&span.text) else {
+            continue;
+        };
+        match remap.get(&raw) {
+            Some(FootnoteKind::Citation(num, url)) => {
+                span.footnote = false;
+                span.citation = Some(*num);
+                span.text = num.to_string();
+                span.link = Some(url.clone());
+                span.bold = false;
+                span.italic = false;
+                span.code = false;
+                span.strike = false;
+            }
+            Some(FootnoteKind::Note(num)) => {
+                span.text = superscript(*num);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Lift an uncited trailing run of reference links from the end of
+/// `sourced`, leaving any prose before it intact.
+///
+/// Recognises:
+/// - a trailing list of link-only items (no task boxes),
+/// - a trailing paragraph of only links (optionally prefixed `Sources:`
+///   or `References:`), or
+/// - a trailing run of links at the end of the last paragraph (after a
+///   line break, a `Sources:` / `References:` label, or a sentence ending
+///   followed by two or more separator-delimited links).
+fn lift_trailing_references(
+    sourced: &mut Vec<(Block, Vec<Range<usize>>)>,
+) -> (Vec<(String, String)>, Vec<Range<usize>>) {
+    let Some((last_block, _)) = sourced.last() else {
+        return (Vec::new(), Vec::new());
+    };
+
+    // Case 1: trailing list of link-only items.
+    if let Block::List { items, .. } = last_block {
+        if !items.is_empty() && items.iter().all(|item| item.checked.is_none()) {
+            let links: Option<Vec<(String, String)>> = items
+                .iter()
+                .map(|item| {
+                    let (title, url) = single_reference(&item.blocks)?;
+                    (!is_mention_link(&title, &url)).then_some((title, url))
+                })
+                .collect();
+            if let Some(links) = links {
+                if let Some(ranges) = pop_trailing_block(sourced) {
+                    return (links, ranges);
+                }
+            }
+        }
+        return (Vec::new(), Vec::new());
+    }
+
+    // Case 2: trailing paragraph containing only links or ending in a link run.
+    let Block::Paragraph(spans) = last_block else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some((start, links)) = trailing_link_run(spans) else {
+        return (Vec::new(), Vec::new());
+    };
+
+    // Subcase 2a: whole paragraph is links (optionally prefixed `Sources:` / `References:`).
+    if is_empty_or_sources_prefix(&spans[..start]) {
+        if let Some(ranges) = pop_trailing_block(sourced) {
+            return (links, ranges);
+        }
+        return (Vec::new(), Vec::new());
+    }
+
+    // Subcase 2b: paragraph has prose followed by a trailing run of links.
+    let mut prefix = spans[..start].to_vec();
+    if !strip_trailing_link_boundary(&mut prefix, links.len()) {
+        return (Vec::new(), Vec::new());
+    }
+    let has_content = prefix.iter().any(|s| {
+        s.math.is_some() || s.citation.is_some() || s.image.is_some() || !s.text.trim().is_empty()
+    });
+    if !has_content {
+        return (Vec::new(), Vec::new());
+    }
+    let ranges = if let Some((Block::Paragraph(p), ranges)) = sourced.last_mut() {
+        *p = prefix;
+        ranges.clone()
+    } else {
+        Vec::new()
+    };
+    (links, ranges)
+}
+
+/// Pop the last block (and an immediately preceding `Sources:` /
+/// `References:` heading or label, if present), only when at least one
+/// content block remains above it and we are not emptying an unrelated
+/// heading.
+fn pop_trailing_block(sourced: &mut Vec<(Block, Vec<Range<usize>>)>) -> Option<Vec<Range<usize>>> {
+    let len = sourced.len();
+    if len < 2 {
+        return None;
+    }
+    let prev = &sourced[len - 2].0;
+    if is_sources_block(prev) {
+        if len < 3 {
+            return None;
+        }
+        let (_, mut ranges) = sourced.pop()?;
+        let (_, prev_ranges) = sourced.pop()?;
+        ranges.extend(prev_ranges);
+        Some(ranges)
+    } else if matches!(prev, Block::Heading { .. }) {
+        None
+    } else {
+        let (_, ranges) = sourced.pop()?;
+        Some(ranges)
+    }
+}
+
+/// Find a contiguous run of one or more reference links (separated only by
+/// whitespace / `·` / `•` / `|` / `,` / `;`) at the end of `spans`.
+/// Returns `(start_index, links)`.
+fn trailing_link_run(spans: &[Span]) -> Option<(usize, Vec<(String, String)>)> {
+    let mut i = spans.len();
+    // Skip trailing whitespace-only plain spans.
+    while i > 0 && is_plain_text_span(&spans[i - 1]) && spans[i - 1].text.trim().is_empty() {
+        i -= 1;
+    }
+    let mut links_rev: Vec<(String, String)> = Vec::new();
+    let mut run_start = i;
+    while i > 0 {
+        if !is_ref_link_span(&spans[i - 1]) {
+            break;
+        }
+        let url = spans[i - 1].link.as_deref()?;
+        if url.is_empty() {
+            break;
+        }
+        let link_end = i;
+        while i > 0 && is_ref_link_span(&spans[i - 1]) && spans[i - 1].link.as_deref() == Some(url)
+        {
+            i -= 1;
+        }
+        let title: String = spans[i..link_end].iter().map(|s| s.text.as_str()).collect();
+        let title = title.trim().to_string();
+        if title.is_empty() || is_mention_link(&title, url) {
+            break;
+        }
+        links_rev.push((title, url.to_string()));
+        run_start = i;
+
+        // Look past any separator spans to see if another link precedes this one.
+        let mut sep = i;
+        while sep > 0
+            && is_plain_text_span(&spans[sep - 1])
+            && is_link_separator(&spans[sep - 1].text)
+        {
+            sep -= 1;
+        }
+        if sep > 0 && is_ref_link_span(&spans[sep - 1]) {
+            i = sep;
+        } else {
+            break;
+        }
+    }
+    if links_rev.is_empty() {
+        return None;
+    }
+    links_rev.reverse();
+    Some((run_start, links_rev))
+}
+
+fn is_empty_or_sources_prefix(spans: &[Span]) -> bool {
+    if !spans.iter().all(is_plain_text_span) {
+        return false;
+    }
+    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+    let trimmed = text.trim();
+    trimmed.is_empty() || is_sources_label(trimmed)
+}
+
+fn ends_with_sentence_boundary(text: &str) -> bool {
+    matches!(
+        text.trim_end().chars().next_back(),
+        Some('.' | '!' | '?' | ')')
+    )
+}
+
+fn trim_end_whitespace(spans: &mut Vec<Span>) {
+    while let Some(last) = spans.last_mut() {
+        if !is_plain_text_span(last) {
+            break;
+        }
+        let trimmed = last.text.trim_end();
+        if trimmed.is_empty() {
+            spans.pop();
+        } else {
+            last.text = trimmed.to_string();
+            break;
+        }
+    }
+}
+
+/// Check whether `prefix` ends on a valid boundary before `link_count`
+/// trailing links, and if so trim the boundary (whitespace, line break, or
+/// `Sources:` / `References:` label) off the end of `prefix`.
+fn strip_trailing_link_boundary(prefix: &mut Vec<Span>, link_count: usize) -> bool {
+    // 1. Check for a standalone `Sources:` / `References:` span (e.g. `**Sources:** `).
+    let mut probe = prefix.clone();
+    while probe
+        .last()
+        .is_some_and(|s| is_plain_text_span(s) && s.text.trim().is_empty())
+    {
+        probe.pop();
+    }
+    if probe
+        .last()
+        .is_some_and(|s| is_plain_text_span(s) && is_sources_label(&s.text))
+    {
+        probe.pop();
+        let after_boundary = match probe.last() {
+            Some(s) if s.citation.is_some() => true,
+            Some(s) if is_plain_text_span(s) => {
+                s.text.ends_with('\n')
+                    || s.text.trim_end_matches([' ', '\t']).ends_with('\n')
+                    || ends_with_sentence_boundary(&s.text)
+            }
+            _ => false,
+        };
+        if after_boundary {
+            trim_end_whitespace(&mut probe);
+            *prefix = probe;
+            return true;
+        }
+    }
+
+    // 2. Check for a `Sources:` / `References:` suffix inside the last plain text span.
+    if let Some(last) = prefix.last() {
+        if is_plain_text_span(last) {
+            let after_citation = prefix.len() >= 2 && prefix[prefix.len() - 2].citation.is_some();
+            if let Some(rest) = strip_sources_suffix(&last.text, after_citation) {
+                let mut candidate = prefix.clone();
+                if rest.is_empty() {
+                    candidate.pop();
+                } else if let Some(l) = candidate.last_mut() {
+                    l.text = rest.to_string();
+                }
+                trim_end_whitespace(&mut candidate);
+                *prefix = candidate;
+                return true;
+            }
+        }
+    }
+
+    // 3. Check for a line break (`\n`) right before the trailing link run.
+    let has_newline = prefix
+        .iter()
+        .rev()
+        .take_while(|s| is_plain_text_span(s))
+        .any(|s| {
+            if s.text.trim().is_empty() {
+                s.text.contains('\n')
+            } else {
+                s.text.trim_end_matches([' ', '\t']).ends_with('\n')
+            }
+        });
+    if has_newline {
+        // Verify nothing non-whitespace sits after the last newline.
+        let mut after_nl_empty = true;
+        for s in prefix.iter().rev() {
+            if !is_plain_text_span(s) {
+                after_nl_empty = false;
+                break;
+            }
+            if let Some(pos) = s.text.rfind('\n') {
+                after_nl_empty = s.text[pos + 1..].trim().is_empty();
+                break;
+            }
+            if !s.text.trim().is_empty() {
+                after_nl_empty = false;
+                break;
+            }
+        }
+        if after_nl_empty {
+            trim_end_whitespace(prefix);
+            return true;
+        }
+    }
+
+    // 4. Two or more links on the same line after sentence-ending punctuation
+    //    or a citation pill, separated by whitespace.
+    if link_count >= 2 {
+        let mut probe = prefix.clone();
+        let had_ws = probe.last().is_some_and(|s| {
+            is_plain_text_span(s) && s.text.chars().next_back().is_some_and(char::is_whitespace)
+        });
+        trim_end_whitespace(&mut probe);
+        let at_boundary = match probe.last() {
+            Some(s) if s.citation.is_some() => true,
+            Some(s) if is_plain_text_span(s) => had_ws && ends_with_sentence_boundary(&s.text),
+            _ => false,
+        };
+        if at_boundary {
+            *prefix = probe;
+            return true;
+        }
+    }
+
+    false
+}
+
+/// If `text` ends with `Sources:` or `References:` (preceded by a newline,
+/// sentence-ending punctuation + whitespace, or a citation pill), return
+/// the prefix before it.
+fn strip_sources_suffix(text: &str, after_citation: bool) -> Option<&str> {
+    let trimmed = text.trim_end_matches([' ', '\t']);
+    let without_colon = trimmed.strip_suffix(':')?.trim_end_matches([' ', '\t']);
+    let word_len = if without_colon
+        .get(without_colon.len().saturating_sub(7)..)
+        .is_some_and(|w| w.eq_ignore_ascii_case("sources"))
+    {
+        7
+    } else if without_colon
+        .get(without_colon.len().saturating_sub(10)..)
+        .is_some_and(|w| w.eq_ignore_ascii_case("references"))
+    {
+        10
+    } else {
+        return None;
+    };
+    let before = &without_colon[..without_colon.len() - word_len];
+    if before.trim().is_empty() {
+        return after_citation.then_some("");
+    }
+    if before.trim_end_matches([' ', '\t']).ends_with('\n')
+        || (before.chars().next_back().is_some_and(char::is_whitespace)
+            && ends_with_sentence_boundary(before))
+    {
+        Some(before.trim_end())
+    } else {
+        None
+    }
+}
+
 /// Split `text` into runs, marking the ones GitHub would link: a bare
 /// `http://`, `https://` or `www.` address, as the GFM autolink
 /// extension reads it. An address runs to whitespace or `<`, sheds
@@ -1920,6 +2505,7 @@ fn linked_body(text: &str, state: ReviewState, quiet: bool) -> AnyView {
         refs: Refs::of(state),
         foot: None,
         quiet,
+        hovered_citation: Some(RwSignal::new(None)),
     };
     passage(review_body(text, state, move |blocks| stack(blocks, ctx))).into_any()
 }
@@ -1991,6 +2577,7 @@ pub fn render_marked(
         refs: Refs::of(state),
         foot: None,
         quiet: false,
+        hovered_citation: Some(RwSignal::new(None)),
     };
     let repo = state
         .item
@@ -2118,6 +2705,7 @@ pub fn render_suggesting(
         refs: Refs::of(state),
         foot,
         quiet: false,
+        hovered_citation: Some(RwSignal::new(None)),
     };
     passage(review_body(text, state, move |blocks| {
         stack(suggesting(blocks, &original), ctx)
@@ -2191,6 +2779,7 @@ pub fn render_blocks(blocks: Vec<Block>, size: f32) -> impl IntoView {
             refs: None,
             foot: None,
             quiet: false,
+            hovered_citation: Some(RwSignal::new(None)),
         },
     ))
 }
@@ -2210,6 +2799,9 @@ struct Ctx {
     /// description's `## Summary` beside the item's title, and its tables
     /// ruled between the rows with no box. See `render_document`.
     quiet: bool,
+    /// The citation number currently hovered in this markdown body,
+    /// shared across inline citation pills and reference rows.
+    hovered_citation: Option<RwSignal<Option<usize>>>,
 }
 
 /// Codex's unit of vertical rhythm: a quarter of the prose size, 3.5px
@@ -2235,6 +2827,7 @@ fn small_size(size: f32) -> f32 {
 /// break, and one under, close over what it heads.
 fn gap_before(prev: &Block, block: &Block, quiet: bool) -> f64 {
     match (prev, block) {
+        (_, Block::References(_)) => 3.5,
         (Block::Rule, _) | (_, Block::Rule) => 7.0,
         (Block::Code { .. } | Block::Suggestion { .. }, _)
         | (_, Block::Code { .. } | Block::Suggestion { .. }) => 5.0,
@@ -2299,6 +2892,7 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             ctx.color,
             prose_leading(),
             ctx.refs,
+            ctx.hovered_citation,
         ),
         Block::Image(image) => image_view(image, ctx),
         Block::Math(formula) => {
@@ -2347,6 +2941,7 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             .into_any(),
         Block::Details { summary, blocks } => details_view(summary, blocks, ctx),
         Block::Footnotes(notes) => footnotes_view(notes, ctx),
+        Block::References(references) => references_view(references, ctx),
     }
 }
 
@@ -2390,6 +2985,7 @@ fn image_view(image: Image, ctx: Ctx) -> AnyView {
                 ctx.color,
                 prose_leading(),
                 ctx.refs,
+                ctx.hovered_citation,
             ),
         },
     )
@@ -2458,6 +3054,7 @@ fn details_view(summary: Vec<Span>, blocks: Vec<Block>, ctx: Ctx) -> AnyView {
             ctx.color,
             prose_leading(),
             None,
+            ctx.hovered_citation,
             false,
         )
         .style(|s| s.min_width(0.0).flex_shrink(1.0_f32)),
@@ -2535,6 +3132,7 @@ fn heading_view(level: u8, spans: Vec<Span>, ctx: Ctx) -> AnyView {
         ctx.color,
         leading,
         ctx.refs,
+        ctx.hovered_citation,
     )
     .debug_name(format!("heading:{level}"))
     .into_any()
@@ -2925,7 +3523,16 @@ fn cell_view(spans: Vec<Span>, align: Align, ctx: Ctx, kind: Cell) -> AnyView {
     // a width of its own, even a percentage, would throw the column's
     // measure off. A table is set a step under the prose, as Codex sets it.
     let size = small_size(ctx.size);
-    let text = prose_view(spans, size, weight, color, prose_leading(), ctx.refs, false);
+    let text = prose_view(
+        spans,
+        size,
+        weight,
+        color,
+        prose_leading(),
+        ctx.refs,
+        ctx.hovered_citation,
+        false,
+    );
     let quiet = ctx.quiet;
     Container::new(text)
         .style(move |s| {
@@ -2974,6 +3581,260 @@ fn footnotes_view(notes: Vec<Vec<Block>>, ctx: Ctx) -> AnyView {
     .into_any()
 }
 
+/// Reference rows under a hairline: optional citation number pill, a kind
+/// icon, the single-line title (ellipsised if long), and a muted
+/// destination label (`owner/repo#N`, host, or file path). Hovering a row
+/// highlights both the row and any matching inline citation pill; clicking
+/// follows the link.
+fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
+    let any_numbered = references.iter().any(|r| r.number.is_some());
+    let title_size = (ctx.size - 1.5).max(theme::TEXT_SECTION);
+    let where_size = (ctx.size - 2.5).max(11.0);
+    let pill_h = (ctx.size + 1.0).clamp(13.0, 15.0) as f64;
+    let pill_font = (ctx.size * 0.72).round().max(9.0);
+    let shared = ctx.hovered_citation;
+
+    let rows: Vec<AnyView> = references
+        .into_iter()
+        .map(|reference| {
+            let target = resolve_url(&reference.url, ctx.refs);
+            let tip = target_tip(&target);
+            let (icon, dest) = reference_meta(&reference.url, &reference.title, ctx.refs);
+            let row_hovered = RwSignal::new(false);
+            let number = reference.number;
+            let is_on = move || {
+                row_hovered.get()
+                    || number.is_some_and(|n| shared.is_some_and(|s| s.get() == Some(n)))
+            };
+
+            let mut parts: Vec<AnyView> = Vec::new();
+            if any_numbered {
+                let badge: AnyView = match number {
+                    Some(n) => Container::new(Label::new(n.to_string()).style(move |s| {
+                        s.font_size(pill_font)
+                            .font_weight(theme::weight_strong())
+                            .color(if is_on() {
+                                theme::canvas()
+                            } else {
+                                theme::fg_muted()
+                            })
+                            .selectable(false)
+                    }))
+                    .debug_name(format!("reference:pill:{n}"))
+                    .style(move |s| {
+                        s.min_width(pill_h)
+                            .height(pill_h)
+                            .padding_horiz(4.0)
+                            .border_radius(999.0)
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink(0.0_f32)
+                            .background(if is_on() {
+                                theme::link()
+                            } else {
+                                theme::fg().with_alpha(0.11)
+                            })
+                    })
+                    .into_any(),
+                    None => Empty::new()
+                        .style(move |s| s.width(pill_h).height(pill_h).flex_shrink(0.0_f32))
+                        .into_any(),
+                };
+                parts.push(badge);
+            }
+
+            parts.push(
+                sidebar_glyph(icon, theme::fg_muted)
+                    .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32))
+                    .into_any(),
+            );
+
+            let title = reference.title.clone();
+            let title_view = linked_line(title, Vec::new(), move || {
+                let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::FONT_STACK).collect();
+                let ink = if is_on() { theme::link() } else { theme::fg() };
+                let attrs = AttrsList::new(
+                    Attrs::new()
+                        .color(ink)
+                        .font_size(title_size)
+                        .weight(theme::weight_body())
+                        .family(&family)
+                        .line_height(LineHeightValue::Normal(1.3)),
+                );
+                (attrs, Vec::new())
+            })
+            .debug_name("reference:title")
+            .style(|s| s.selectable(false).min_width(0.0).flex_shrink(1.0_f32));
+            parts.push(title_view.into_any());
+
+            if let Some(dest) = dest {
+                parts.push(
+                    Label::new(dest)
+                        .debug_name("reference:where")
+                        .style(move |s| {
+                            s.font_size(where_size)
+                                .color(theme::fg_muted())
+                                .flex_shrink(0.0_f32)
+                                .selectable(false)
+                        })
+                        .into_any(),
+                );
+            }
+
+            let row = Stack::horizontal_from_iter(parts)
+                .on_event_stop(el::Click, move |_, _| follow_target(&target))
+                .debug_name(match number {
+                    Some(n) => format!("reference:row:{n}"),
+                    None => "reference:row".to_string(),
+                })
+                .style(move |s| {
+                    clickable(s)
+                        .flex_grow(1.0_f32)
+                        .items_center()
+                        .gap(7.0)
+                        .padding_vert(3.0)
+                        .padding_horiz(6.0)
+                        .border_radius(5.0)
+                        .min_width(0.0)
+                        .apply_if(is_on(), |s| s.background(theme::fg().with_alpha(0.06)))
+                });
+            let row = track_reference_hover(row, row_hovered, number, shared);
+            crate::review::cards::tip(row, tip)
+                .style(|s| s.margin_horiz(-6.0).min_width(0.0))
+                .into_any()
+        })
+        .collect();
+
+    Stack::vertical_from_iter(rows)
+        .debug_name("references")
+        .style(|s| {
+            s.flex_col()
+                .width_full()
+                .gap(1.0)
+                .padding_top(9.0)
+                .border_top(1.0)
+                .border_color(theme::border())
+        })
+        .into_any()
+}
+
+/// Track pointer hover on a reference row and sync it with the body's
+/// shared citation hover signal so inline pills light up with the row.
+fn track_reference_hover<V: IntoView + 'static>(
+    view: V,
+    hovered: RwSignal<bool>,
+    number: Option<usize>,
+    shared: Option<RwSignal<Option<usize>>>,
+) -> impl IntoView {
+    let view = view.into_intermediate();
+    let id = view.view_id();
+    let follow = move |cx: &mut floem::event::EventCx| {
+        let over = cx.window_state.is_hovered(id);
+        if hovered.get_untracked() != over {
+            hovered.set(over);
+            if let (Some(n), Some(shared)) = (number, shared) {
+                if over {
+                    shared.set(Some(n));
+                } else if shared.get_untracked() == Some(n) {
+                    shared.set(None);
+                }
+            }
+        }
+    };
+    view.on_event_cont(el::PointerEnter, move |cx, _| follow(cx))
+        .on_event_cont(el::PointerLeave, move |cx, _| follow(cx))
+        .on_cleanup(move || {
+            if let (Some(n), Some(shared)) = (number, shared) {
+                if hovered.get_untracked() && shared.get_untracked() == Some(n) {
+                    shared.set(None);
+                }
+            }
+        })
+}
+
+/// Kind icon and muted destination label for a reference row, derived
+/// from what Perch recognises (GitHub pull request, issue, discussion,
+/// commit, repository, worktree file, chat host, or generic host).
+fn reference_meta(url: &str, title: &str, refs: Option<Refs>) -> (SidebarIcon, Option<String>) {
+    let dedup = |dest: String| -> Option<String> {
+        (!dest.is_empty() && !title.trim().eq_ignore_ascii_case(&dest)).then_some(dest)
+    };
+    if let Some(link) = refs.and_then(|r| r.file_for_url(url)) {
+        let dest = match link.line {
+            Some(line) => format!("{}:{line}", link.path),
+            None => link.path,
+        };
+        return (SidebarIcon::File, dedup(dest));
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| lower.starts_with(scheme).then(|| &url[scheme.len()..]));
+    let Some(rest) = rest else {
+        return (SidebarIcon::File, dedup(url.to_string()));
+    };
+    let (raw_host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (rest.split(['?', '#']).next().unwrap_or(rest), ""),
+    };
+    let host_lower = raw_host.to_ascii_lowercase();
+    let host = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
+
+    if host == "github.com" {
+        let clean = path.split(['?', '#']).next().unwrap_or_default();
+        let parts: Vec<&str> = clean.split('/').filter(|p| !p.is_empty()).collect();
+        match parts.as_slice() {
+            [owner, repo, "pull" | "pulls", num, ..]
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                return (
+                    SidebarIcon::PullRequest,
+                    dedup(format!("{owner}/{repo}#{num}")),
+                );
+            }
+            [owner, repo, "issues", num, ..]
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                return (SidebarIcon::Issue, dedup(format!("{owner}/{repo}#{num}")));
+            }
+            [owner, repo, "discussions", num, ..]
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                return (SidebarIcon::Comment, dedup(format!("{owner}/{repo}#{num}")));
+            }
+            [owner, repo, "commit", sha, ..]
+                if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                return (
+                    SidebarIcon::Branch,
+                    dedup(format!("{owner}/{repo}@{}", &sha[..7])),
+                );
+            }
+            [owner, repo, "blob" | "tree", _, ..] => {
+                return (SidebarIcon::File, dedup(format!("{owner}/{repo}")));
+            }
+            [owner, repo] => {
+                return (SidebarIcon::Repository, dedup(format!("{owner}/{repo}")));
+            }
+            _ => {
+                return (SidebarIcon::Link, dedup("github.com".to_string()));
+            }
+        }
+    }
+
+    let is_chat = matches!(
+        host,
+        "discord.com" | "discord.gg" | "slack.com" | "matrix.to" | "gitter.im"
+    ) || host.ends_with(".slack.com")
+        || host.ends_with(".zulipchat.com");
+    let icon = if is_chat {
+        SidebarIcon::Comment
+    } else {
+        SidebarIcon::Link
+    };
+    (icon, dedup(host.to_string()))
+}
+
 /// One wrapped run of text with inline styles, across its container.
 fn text_view(
     spans: Vec<Span>,
@@ -2982,16 +3843,27 @@ fn text_view(
     color: fn() -> Color,
     leading: LineHeightValue,
     refs: Option<Refs>,
+    hovered_citation: Option<RwSignal<Option<usize>>>,
 ) -> AnyView {
-    prose_view(spans, size, weight, color, leading, refs, true)
-        .style(|s| s.width_full())
-        .into_any()
+    prose_view(
+        spans,
+        size,
+        weight,
+        color,
+        leading,
+        refs,
+        hovered_citation,
+        true,
+    )
+    .style(|s| s.width_full())
+    .into_any()
 }
 
 /// The run, sized by whoever places it, or across its container when
 /// `fill` is set: rich text wrapped so that it can be dragged over and
 /// copied, its links followed and its struck spans ruled through, none of
 /// which floem's own view does.
+#[allow(clippy::too_many_arguments)]
 fn prose_view(
     spans: Vec<Span>,
     size: f32,
@@ -2999,20 +3871,48 @@ fn prose_view(
     color: fn() -> Color,
     leading: LineHeightValue,
     refs: Option<Refs>,
+    hovered_citation: Option<RwSignal<Option<usize>>>,
     fill: bool,
 ) -> AnyView {
     let plan = plan(&spans, refs);
     linked_run(plan, refs, move |links| {
-        let (text, _, links, _, formulas) = layout(&spans, size, weight, color, leading, links);
+        let (text, _, links, _, formulas, citations) =
+            layout(&spans, size, weight, color, leading, links, refs);
         let (spans, styled_links) = (spans.clone(), links.clone());
-        linked_text_with(text, links, formulas, move || {
-            let (_, attrs, _, strikes, _) =
-                layout(&spans, size, weight, color, leading, styled_links.clone());
-            (attrs, strikes)
-        })
+        linked_text_citing(
+            text,
+            links,
+            formulas,
+            citations,
+            hovered_citation,
+            move || {
+                let (_, attrs, _, strikes, _, _) = layout(
+                    &spans,
+                    size,
+                    weight,
+                    color,
+                    leading,
+                    styled_links.clone(),
+                    refs,
+                );
+                (attrs, strikes)
+            },
+        )
         .style(move |s| if fill { s.width_full() } else { s })
         .into_any()
     })
+}
+
+/// Where a link's destination opens: a commit or file in the worktree
+/// opens in Files; anything else opens as a URL.
+fn resolve_url(url: &str, refs: Option<Refs>) -> Target {
+    refs.and_then(|refs| {
+        refs.commit_target(url).or_else(|| {
+            let file = refs.file_target(refs.file_for_url(url)?);
+            Some(file.written_as(url.to_string()))
+        })
+    })
+    .unwrap_or_else(|| Target::Url(url.to_string()))
 }
 
 /// What a run of spans links: every link's destination, one that is a
@@ -3041,15 +3941,7 @@ fn plan(spans: &[Span], refs: Option<Refs>) -> Plan {
         }
     }
     for (range, url) in urls {
-        let target = refs
-            .and_then(|refs| {
-                refs.commit_target(&url).or_else(|| {
-                    let file = refs.file_target(refs.file_for_url(&url)?);
-                    Some(file.written_as(url.clone()))
-                })
-            })
-            .unwrap_or(Target::Url(url));
-        plan.links.push((range, target));
+        plan.links.push((range, resolve_url(&url, refs)));
     }
     plan.links.sort_by_key(|(range, _)| range.start);
     plan
@@ -3057,9 +3949,10 @@ fn plan(spans: &[Span], refs: Option<Refs>) -> Plan {
 
 /// The text of `spans` run together, the attributes over each styled
 /// byte range, the links as `links` has them, the ranges to strike
-/// through in their text's colour, and the formulas in the line, each an
-/// inline box in the attributes. A link is drawn in the links' colour
-/// wherever it runs, a part of a code span as well as a whole span.
+/// through in their text's colour, the formulas in the line, and the
+/// citation pills, each an inline box in the attributes. A link is drawn
+/// in the links' colour wherever it runs, a part of a code span as well
+/// as a whole span.
 #[allow(clippy::type_complexity)]
 fn layout(
     spans: &[Span],
@@ -3068,12 +3961,14 @@ fn layout(
     color: fn() -> Color,
     leading: LineHeightValue,
     links: Vec<(Range<usize>, Target)>,
+    refs: Option<Refs>,
 ) -> (
     String,
     AttrsList,
     Vec<(Range<usize>, Target)>,
     Vec<Strike>,
     Vec<Inline>,
+    Vec<Citation>,
 ) {
     let body: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::FONT_STACK).collect();
     let code: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
@@ -3088,6 +3983,7 @@ fn layout(
     let mut list = AttrsList::new(base());
     let mut strikes: Vec<Strike> = Vec::new();
     let mut formulas: Vec<Inline> = Vec::new();
+    let mut citations: Vec<Citation> = Vec::new();
 
     let mut text = String::new();
     for span in spans {
@@ -3110,6 +4006,31 @@ fn layout(
                 formula: formula.clone(),
                 em,
                 ink,
+            });
+            continue;
+        }
+        if let Some(number) = span.citation {
+            let pill_h = (size + 1.0).clamp(13.0, 15.0) as f64;
+            let font_size = (size * 0.72).round().max(9.0);
+            let pill_w = (theme::text_width(&number.to_string(), font_size) + 8.0)
+                .ceil()
+                .max(pill_h);
+            let gap = 2.5;
+            list.add_inline_box(InlineBox {
+                id: citation_box_id(citations.len()),
+                index: text.len(),
+                width: (gap + pill_w) as f32,
+                height: (pill_h - 1.0) as f32,
+            });
+            let url = span.link.as_deref().unwrap_or_default();
+            citations.push(Citation {
+                index: text.len(),
+                number,
+                target: resolve_url(url, refs),
+                gap,
+                width: pill_w,
+                height: pill_h,
+                font_size,
             });
             continue;
         }
@@ -3165,7 +4086,7 @@ fn layout(
             }
         }
     }
-    (text, list, links, strikes, formulas)
+    (text, list, links, strikes, formulas, citations)
 }
 
 #[cfg(test)]
@@ -3195,13 +4116,14 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn laid(spans: &[Span]) -> (String, Vec<(Range<usize>, Target)>, Vec<Strike>) {
         let links = plan(spans, None).links;
-        let (text, _, links, strikes, _) = layout(
+        let (text, _, links, strikes, _, _) = layout(
             spans,
             14.0,
             theme::weight_body(),
             theme::fg,
             prose_leading(),
             links,
+            None,
         );
         (text, links, strikes)
     }
@@ -3379,13 +4301,14 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(&text[links[0].0.clone()], "it");
         let plan = plan(&spans, None);
-        let (_, attrs, _, _, formulas) = layout(
+        let (_, attrs, _, _, formulas, _) = layout(
             &spans,
             14.0,
             theme::weight_body(),
             theme::fg,
             prose_leading(),
             plan.links,
+            None,
         );
         assert_eq!(formulas.len(), 1);
         assert_eq!(formulas[0].index, 4);
@@ -4039,6 +4962,241 @@ mod tests {
     }
 
     #[test]
+    fn link_only_footnotes_become_citations_and_prose_footnotes_stay_footnotes() {
+        let pr = "https://github.com/slatedb/slatedb/pull/1234";
+        let discord = "https://discord.com/channels/1/2/3";
+        let blocks = parse(&format!(
+            "First claim.[^1] Aside.[^note] Second claim.[^2] Again.[^1]\n\n\
+             [^1]: [Writer cleanup]({pr})\n\
+             [^note]: Real prose footnote.\n\
+             [^2]: [Discord thread]({discord})"
+        ));
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Paragraph(vec![
+                    plain("First claim."),
+                    Span {
+                        text: "1".into(),
+                        link: Some(pr.into()),
+                        citation: Some(1),
+                        ..Default::default()
+                    },
+                    plain(" Aside."),
+                    Span {
+                        text: "\u{b9}".into(),
+                        footnote: true,
+                        ..Default::default()
+                    },
+                    plain(" Second claim."),
+                    Span {
+                        text: "2".into(),
+                        link: Some(discord.into()),
+                        citation: Some(2),
+                        ..Default::default()
+                    },
+                    plain(" Again."),
+                    Span {
+                        text: "1".into(),
+                        link: Some(pr.into()),
+                        citation: Some(1),
+                        ..Default::default()
+                    },
+                ]),
+                Block::Footnotes(vec![vec![paragraph("Real prose footnote.")]]),
+                Block::References(vec![
+                    Reference {
+                        number: Some(1),
+                        title: "Writer cleanup".into(),
+                        url: pr.into(),
+                    },
+                    Reference {
+                        number: Some(2),
+                        title: "Discord thread".into(),
+                        url: discord.into(),
+                    },
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn trailing_links_are_lifted_into_uncited_reference_rows() {
+        let pr = "https://github.com/slatedb/slatedb/pull/1234";
+        let discord = "https://discord.com/channels/1/2/3";
+        let expected_refs = Block::References(vec![
+            Reference {
+                number: None,
+                title: "Writer cleanup".into(),
+                url: pr.into(),
+            },
+            Reference {
+                number: None,
+                title: "Discord thread".into(),
+                url: discord.into(),
+            },
+        ]);
+
+        // Trailing run in the last paragraph separated by middle dot.
+        let same_line = parse(&format!(
+            "The PR surfaces the error. [Writer cleanup]({pr}) \u{b7} [Discord thread]({discord})"
+        ));
+        assert_eq!(
+            same_line,
+            vec![
+                paragraph("The PR surfaces the error."),
+                expected_refs.clone()
+            ]
+        );
+
+        // Soft break before a final line of links.
+        let final_line = parse(&format!(
+            "The PR surfaces the error.\n[Writer cleanup]({pr}) \u{b7} [Discord thread]({discord})"
+        ));
+        assert_eq!(
+            final_line,
+            vec![
+                paragraph("The PR surfaces the error."),
+                expected_refs.clone()
+            ]
+        );
+
+        // Separate trailing paragraph, optionally prefixed `Sources:`.
+        let sep_para = parse(&format!(
+            "The PR surfaces the error.\n\n**Sources:** [Writer cleanup]({pr}) | [Discord thread]({discord})"
+        ));
+        assert_eq!(
+            sep_para,
+            vec![
+                paragraph("The PR surfaces the error."),
+                expected_refs.clone()
+            ]
+        );
+
+        // Trailing bullet list under a `## Sources` heading.
+        let bullet_list = parse(&format!(
+            "The PR surfaces the error.\n\n## Sources\n\n- [Writer cleanup]({pr})\n- [Discord thread]({discord})"
+        ));
+        assert_eq!(
+            bullet_list,
+            vec![
+                paragraph("The PR surfaces the error."),
+                expected_refs.clone()
+            ]
+        );
+
+        // Cited footnote and uncited trailing link coexist in one References block.
+        let mixed = parse(&format!(
+            "Claim one.[^1]\n[Discord thread]({discord})\n\n[^1]: [Writer cleanup]({pr})"
+        ));
+        assert_eq!(
+            mixed,
+            vec![
+                Block::Paragraph(vec![
+                    plain("Claim one."),
+                    Span {
+                        text: "1".into(),
+                        link: Some(pr.into()),
+                        citation: Some(1),
+                        ..Default::default()
+                    },
+                ]),
+                Block::References(vec![
+                    Reference {
+                        number: Some(1),
+                        title: "Writer cleanup".into(),
+                        url: pr.into(),
+                    },
+                    Reference {
+                        number: None,
+                        title: "Discord thread".into(),
+                        url: discord.into(),
+                    },
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_prose_links_mentions_and_unrelated_lists_stay_inline() {
+        let a = "https://example.com/a";
+        let b = "https://example.com/b";
+        for text in [
+            format!("See [the docs]({a}) for more."),
+            format!("Check [the docs]({a})."),
+            format!("Fixed in [PR 1]({a}) and [PR 2]({b})."),
+            format!("[the docs]({a})"),
+            format!("## Related\n\n- [One]({a})\n- [Two]({b})"),
+            format!("Summary.\n\n- [x] [One]({a})\n- [ ] [Two]({b})"),
+        ] {
+            let blocks = parse(&text);
+            assert!(
+                !blocks.iter().any(|b| matches!(b, Block::References(_))),
+                "should not lift references from {text:?}: {blocks:?}"
+            );
+        }
+
+        // Trailing @mentions must stay inline prose, not become reference rows.
+        let mentions = parse_in("Looks good!\n\n@alice, @bob", Some("acme/repo"));
+        assert!(
+            !mentions.iter().any(|b| matches!(b, Block::References(_))),
+            "{mentions:?}"
+        );
+    }
+
+    #[test]
+    fn reference_meta_recognises_destinations() {
+        assert_eq!(
+            reference_meta(
+                "https://github.com/slatedb/slatedb/pull/1234",
+                "Writer cleanup",
+                None
+            ),
+            (
+                SidebarIcon::PullRequest,
+                Some("slatedb/slatedb#1234".into())
+            )
+        );
+        // When the title already equals the shorthand, omit the duplicate label.
+        assert_eq!(
+            reference_meta(
+                "https://github.com/slatedb/slatedb/pull/1234",
+                "slatedb/slatedb#1234",
+                None
+            ),
+            (SidebarIcon::PullRequest, None)
+        );
+        assert_eq!(
+            reference_meta(
+                "https://github.com/slatedb/slatedb/issues/42",
+                "Shutdown bug",
+                None
+            ),
+            (SidebarIcon::Issue, Some("slatedb/slatedb#42".into()))
+        );
+        assert_eq!(
+            reference_meta(
+                "https://github.com/slatedb/slatedb/commit/89af92ef12345678",
+                "Flush on close",
+                None
+            ),
+            (SidebarIcon::Branch, Some("slatedb/slatedb@89af92e".into()))
+        );
+        assert_eq!(
+            reference_meta(
+                "https://discord.com/channels/1/2/3",
+                "Earlier Discord discussion",
+                None
+            ),
+            (SidebarIcon::Comment, Some("discord.com".into()))
+        );
+        assert_eq!(
+            reference_meta("https://www.docs.rs/tokio/latest", "Tokio docs", None),
+            (SidebarIcon::Link, Some("docs.rs".into()))
+        );
+    }
+
+    #[test]
     fn html_comments_vanish_and_tags_leave_their_text() {
         let blocks = parse(
             "<!-- Thanks for the PR! -->\n\n<details>\n<summary>More</summary>\n\ninside\n\n</details>\n\nline<br>break <kbd>Ctrl</kbd> &amp; <img src=\"x.png\" alt=\"pic\">",
@@ -4525,13 +5683,14 @@ mod tests {
     fn a_link_inside_a_code_span_is_drawn_as_a_link_and_the_rest_as_code() {
         let spans = spans_of("A `regular: Option<WalGcPolicy>` field");
         let links = vec![(18..29, local("src/gc.rs:3"))];
-        let (text, attrs, links, _, _) = layout(
+        let (text, attrs, links, _, _, _) = layout(
             &spans,
             14.0,
             theme::weight_body(),
             theme::fg,
             prose_leading(),
             links,
+            None,
         );
         assert_eq!(&text[18..29], "WalGcPolicy");
         assert_eq!(links.len(), 1);
@@ -5397,6 +6556,7 @@ mod tests {
                 refs: None,
                 foot: None,
                 quiet: true,
+                hovered_citation: Some(RwSignal::new(None)),
             };
             let view = Container::new(passage(stack(parse(markdown), ctx)))
                 .style(|s| s.width(WIDTH).padding(0.0));
@@ -5441,6 +6601,160 @@ mod tests {
             let alert = rect(&h, "alert:note");
             assert!((alert.width() - WIDTH).abs() < 0.5, "{alert:?}");
             assert!(alert.y0 >= three.y1, "{three:?} {alert:?}");
+        }
+
+        #[test]
+        fn citation_pills_and_reference_rows_hover_click_and_copy() {
+            use crate::ui::widgets::{copied, opened};
+            use crate::ui::OS_MOD;
+            use floem::style::{Background, Cursor as CursorProp};
+            use floem::ui_events::keyboard::{Code, Key, KeyState, KeyboardEvent};
+
+            let pr = "https://github.com/slatedb/slatedb/pull/1234";
+            let discord = "https://discord.com/channels/1/2/3";
+            let docs = "https://docs.rs/slatedb";
+            let md = format!(
+                "Flush error.[^1] Close error.[^2]\n[Extra docs]({docs})\n\n\
+                 [^1]: [Writer cleanup]({pr})\n\
+                 [^2]: [Earlier Discord discussion on what close should report]({discord})"
+            );
+            let mut h = harness(&md);
+
+            let refs_box = rect(&h, "references");
+            let row1 = rect(&h, "reference:row:1");
+            let row2 = rect(&h, "reference:row:2");
+            let mut all_rows = Vec::new();
+            find_all(h.root_id(), "reference:row", &mut all_rows);
+            assert_eq!(all_rows.len(), 3, "two cited rows plus one uncited row");
+            assert!(
+                row2.y0 >= row1.y1,
+                "rows stack vertically: {row1:?} {row2:?}"
+            );
+            assert!(
+                (row1.width() - (WIDTH + 12.0)).abs() < 0.5,
+                "row hover band spans the full column plus its 6px outset: {row1:?}"
+            );
+            assert!(refs_box.height() > 40.0, "{refs_box:?}");
+
+            // Inline citation pills sit inside the first LinkedText view.
+            let mut runs = Vec::new();
+            find_all(h.root_id(), "LinkedText", &mut runs);
+            let prose_id = runs[0];
+            let prose_origin = prose_id.get_visual_rect_no_clip().origin().to_vec2();
+            let pills = crate::review::linked_text::citation_rects_of(prose_id);
+            assert_eq!(pills.len(), 2, "{pills:?}");
+            assert_eq!(pills[0].0, 1);
+            assert_eq!(pills[1].0, 2);
+
+            // Find the row-2 pill view so we can check its highlight colour.
+            let mut pill2_views = Vec::new();
+            find_all(h.root_id(), "reference:pill:2", &mut pill2_views);
+            assert_eq!(pill2_views.len(), 1);
+            let pill2_id = pill2_views[0];
+            let pill2_bg = |h: &mut HeadlessHarness| {
+                h.recompute_styles();
+                h.get_computed_style(pill2_id).get(Background)
+            };
+            let rest_bg = pill2_bg(&mut h);
+
+            // Hovering inline pill 2 sets Pointer cursor and fills row 2's pill blue.
+            let inline_pill2 = pills[1].1.center() + prose_origin;
+            h.pointer_move(inline_pill2.x, inline_pill2.y);
+            h.recompute_styles();
+            assert_eq!(
+                h.get_computed_style(prose_id).get(CursorProp),
+                Some(floem::style::CursorStyle::Pointer)
+            );
+            assert_ne!(
+                pill2_bg(&mut h),
+                rest_bg,
+                "hovering inline citation 2 should light up reference row 2's pill"
+            );
+
+            // Moving off clears the highlight.
+            h.pointer_move(WIDTH - 1.0, 1.0);
+            assert_eq!(pill2_bg(&mut h), rest_bg);
+
+            // Clicking inline citation 1 opens the PR URL.
+            opened();
+            let inline_pill1 = pills[0].1.center() + prose_origin;
+            h.click(inline_pill1.x, inline_pill1.y);
+            assert_eq!(opened(), vec![pr.to_string()]);
+
+            // Clicking reference row 2 opens the Discord URL.
+            h.click(row2.center().x, row2.center().y);
+            assert_eq!(opened(), vec![discord.to_string()]);
+
+            // Dragging across the paragraph copies clean prose without pill digits.
+            copied();
+            let prose_rect = prose_id.get_visual_rect();
+            let y = prose_rect.y0 + 10.0;
+            h.pointer_down(prose_rect.x0 + 1.0, y);
+            h.pointer_move(prose_rect.x0 + 6.0, y);
+            h.pointer_move(prose_rect.x1 - 1.0, y);
+            h.pointer_up(prose_rect.x1 - 1.0, y);
+            h.dispatch_event(floem::event::Event::Key(KeyboardEvent {
+                state: KeyState::Down,
+                key: Key::Character("c".into()),
+                code: Code::KeyC,
+                location: Default::default(),
+                modifiers: OS_MOD,
+                repeat: false,
+                is_composing: false,
+            }));
+            assert_eq!(copied(), vec!["Flush error. Close error.".to_string()]);
+        }
+
+        #[test]
+        fn uncited_reference_rows_omit_pills_and_keep_destination_within_column() {
+            let url = "https://discord.com/channels/1/2/3";
+            let md = format!(
+                "Summary sentence.\n\n\
+                 [An extraordinarily long reference title that definitely cannot fit on a single four hundred pixel wide row without ellipsis]({url})"
+            );
+            let h = harness(&md);
+            assert!(
+                rects(&h, "reference:pill").is_empty(),
+                "uncited reference rows have no number pills"
+            );
+            let where_rect = rect(&h, "reference:where");
+            assert!(
+                where_rect.x1 <= WIDTH + 0.5,
+                "destination stays inside the column without overflowing: {where_rect:?}"
+            );
+            assert!(where_rect.width() > 20.0, "{where_rect:?}");
+        }
+
+        #[test]
+        fn citation_pill_and_reference_row_open_local_worktree_file() {
+            use crate::review::model::ItemTab;
+            let md = "See the writer.[^1]\n\n[^1]: [WAL writer](src/wal.rs#L12)";
+            let (mut h, state) = linked_harness(md, &["src/wal.rs"]);
+
+            let mut runs = Vec::new();
+            find_all(h.root_id(), "LinkedText", &mut runs);
+            let prose_id = runs[0];
+            let pills = crate::review::linked_text::citation_rects_of(prose_id);
+            assert_eq!(pills.len(), 1);
+            let at = pills[0].1.center() + prose_id.get_visual_rect_no_clip().origin().to_vec2();
+            h.click(at.x, at.y);
+            assert_eq!(state.tab.get(), ItemTab::Code);
+            assert_eq!(state.pending_jump.get(), Some(("src/wal.rs".into(), 11, 0)));
+
+            state.pending_jump.set(None);
+            state.tab.set(ItemTab::Conversation);
+            let row = rect(&h, "reference:row:1");
+            h.click(row.center().x, row.center().y);
+            assert_eq!(state.tab.get(), ItemTab::Code);
+            assert_eq!(state.pending_jump.get(), Some(("src/wal.rs".into(), 11, 0)));
+        }
+
+        #[test]
+        fn reference_rows_and_pills_switch_to_dark_mode() {
+            let md = "Claim.[^1]\n\n[^1]: [Writer cleanup](https://github.com/slatedb/slatedb/pull/1234)";
+            let mut h = harness(md);
+            let left = crate::theme::dark_check::light_left(&mut h);
+            assert!(left.is_empty(), "{left:?}");
         }
     }
 }

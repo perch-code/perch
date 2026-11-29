@@ -161,10 +161,10 @@ impl Diff {
         let mut out = Vec::new();
         let mut loose = loose.into_iter().peekable();
         for (index, ((block, _), spans)) in sourced.into_iter().zip(&spans).enumerate() {
-            // The footnotes come last whatever lines they were written
-            // on; anything taken out goes before them.
+            // Footnotes and references come last whatever lines their
+            // definitions were written on; anything taken out goes before them.
             let first = match block {
-                Block::Footnotes(_) => usize::MAX,
+                Block::Footnotes(_) | Block::References(_) => usize::MAX,
                 _ => spans.first().map_or(usize::MAX, |s| *s.start()),
             };
             while let Some((_, text)) = loose.next_if(|(at, _)| *at <= first) {
@@ -241,6 +241,7 @@ mod tests {
                 .join("|"),
             Block::Code { text, .. } => text.trim_end().to_string(),
             Block::Footnotes(_) => "footnotes".to_string(),
+            Block::References(_) => "references".to_string(),
             other => format!("{other:?}"),
         }
     }
@@ -368,6 +369,16 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0].1, Mark::Same);
         assert_eq!(got[1], ("footnotes".to_string(), Mark::Changed));
+    }
+
+    #[test]
+    fn citation_references_are_marked_by_their_definitions() {
+        let base = "Claim.[^1]\n\n[^1]: [Old PR](https://github.com/a/b/pull/1)\n";
+        let head = "Claim.[^1]\n\n[^1]: [New PR](https://github.com/a/b/pull/2)\n";
+        let got = marks(base, head);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].1, Mark::Same);
+        assert_eq!(got[1], ("references".to_string(), Mark::Changed));
     }
 
     #[test]

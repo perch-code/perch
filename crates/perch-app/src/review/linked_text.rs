@@ -65,10 +65,11 @@ use floem::context::{EventCx, PaintCx, UpdateCx};
 use floem::event::{Event, EventPropagation, FocusEvent, Phase};
 use floem::kurbo::{Point, Rect};
 use floem::peniko::Color;
-use floem::reactive::{RwSignal, SignalGet, SignalUpdate};
+use floem::reactive::{Effect, RwSignal, SignalGet, SignalTrack, SignalUpdate};
 use floem::style::{CursorStyle, NoWrapOverflow, Selectable, TextOverflow};
 use floem::text::{
-    AttrsList, Cursor, OverflowWrap, Selection, TextLayout, TextSelection, TextWrapMode,
+    Attrs, AttrsList, Cursor, FamilyOwned, OverflowWrap, Selection, TextLayout, TextSelection,
+    TextWrapMode,
 };
 use floem::ui_events::keyboard::{Code, KeyState, KeyboardEvent};
 use floem::ui_events::pointer::{PointerButton, PointerButtonEvent, PointerEvent, PointerId};
@@ -95,6 +96,15 @@ struct Link {
     target: Target,
 }
 
+/// High bit marking an `InlineBox` id as a citation pill rather than a
+/// math formula, so both can share one layout pass in any order.
+const CITATION_BIT: u64 = 1 << 63;
+
+/// The `InlineBox::id` for the `index`-th citation in a view's list.
+pub const fn citation_box_id(index: usize) -> u64 {
+    CITATION_BIT | (index as u64)
+}
+
 /// A formula in the line: the byte of the text it sits before, the
 /// formula, the size of its em, and its colour. Its inline box in the
 /// attributes has its index in the view's list as its id.
@@ -104,6 +114,47 @@ pub struct Inline {
     pub formula: Rc<Formula>,
     pub em: f64,
     pub ink: fn() -> Color,
+}
+
+/// A citation mark in the line: its number in a pill, sitting before
+/// `index` in the text, with where a click goes. Its inline box in the
+/// attributes has [`citation_box_id`] of its index in the view's list.
+#[derive(Clone)]
+pub struct Citation {
+    pub index: usize,
+    pub number: usize,
+    pub target: Target,
+    /// Leading space before the pill inside the inline box, in logical pixels.
+    pub gap: f64,
+    pub width: f64,
+    pub height: f64,
+    pub font_size: f32,
+}
+
+/// What the pointer is over in a [`LinkedText`]: a text link or a citation pill.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Link(usize),
+    Citation(usize),
+}
+
+/// Follow a link target: open a URL (in Perch for GitHub items, else in
+/// the browser) or run a local worktree action.
+pub fn follow_target(target: &Target) {
+    match target {
+        Target::Url(url) => follow_link(url),
+        Target::Local { open, .. } => open(),
+    }
+}
+
+/// The tooltip text for a link target: its destination URL (or a refusal
+/// note for non-HTTP(S) schemes) or local path tip.
+pub fn target_tip(target: &Target) -> String {
+    match target {
+        Target::Url(url) if opens(url) => url.clone(),
+        Target::Url(url) => format!("{url} (not opened: only http and https links open)"),
+        Target::Local { tip, .. } => tip.clone(),
+    }
 }
 
 /// Where a link goes.
@@ -265,6 +316,8 @@ struct Leaf {
     found: RefCell<(Vec<Range<usize>>, Option<usize>)>,
     /// The formulas in the text.
     formulas: Vec<Inline>,
+    /// The citation pills in the text.
+    citations: Vec<Citation>,
     /// Whether the text keeps to one line, cut short with an ellipsis.
     one_line: bool,
     /// Where the shadow cut a line too long for its width: the bytes of
@@ -441,19 +494,37 @@ pub(crate) fn found_in(id: ViewId) -> (Vec<Range<usize>>, Option<usize>) {
         .unwrap_or_default()
 }
 
+/// The citation pills drawn in the linked text view `id`, in the view's
+/// own coordinates, as `(citation_number, rect)`.
+#[cfg(test)]
+pub(crate) fn citation_rects_of(id: ViewId) -> Vec<(usize, Rect)> {
+    leaf(id)
+        .map(|leaf| {
+            leaf.citation_rects()
+                .into_iter()
+                .map(|(i, rect)| (leaf.citations[i].number, rect))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A rich text view with links, see the module.
 pub struct LinkedText {
     id: ViewId,
     leaf: Rc<Leaf>,
     links: Vec<Link>,
-    /// The link under the pointer, as an index into `links`. A signal so
-    /// the cursor style can follow it.
-    hovered: RwSignal<Option<usize>>,
-    /// The link the primary button went down on, until it comes up.
-    pressed: Option<usize>,
-    /// A timer that will show the tooltip for the link it names, unless
+    /// The link or citation under the pointer. A signal so the cursor
+    /// style can follow it.
+    hovered: RwSignal<Option<Hit>>,
+    /// The citation number hovered anywhere in the same markdown body,
+    /// shared with the reference rows underneath so pill and row light
+    /// up together.
+    shared_citation: Option<RwSignal<Option<usize>>>,
+    /// The link or citation the primary button went down on, until it comes up.
+    pressed: Option<Hit>,
+    /// A timer that will show the tooltip for the hit it names, unless
     /// the pointer moves first, and where the pointer was.
-    pending_tip: Option<(usize, Point, TimerToken)>,
+    pending_tip: Option<(Hit, Point, TimerToken)>,
     tip: Rc<RefCell<Option<ViewId>>>,
     selecting: Selecting,
     /// The bytes the press took: the glyph edge it went down by, or the
@@ -496,7 +567,29 @@ pub fn linked_text_with(
     formulas: Vec<Inline>,
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
 ) -> impl IntoView {
-    linked(text, links, formulas, false, styled)
+    linked(text, links, formulas, Vec::new(), None, false, styled)
+}
+
+/// [`linked_text_with`] with inline citation pills too, sharing
+/// `shared_citation` with the reference rows underneath so hovering
+/// either lights up both.
+pub fn linked_text_citing(
+    text: String,
+    links: Vec<(Range<usize>, Target)>,
+    formulas: Vec<Inline>,
+    citations: Vec<Citation>,
+    shared_citation: Option<RwSignal<Option<usize>>>,
+    styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
+) -> impl IntoView {
+    linked(
+        text,
+        links,
+        formulas,
+        citations,
+        shared_citation,
+        false,
+        styled,
+    )
 }
 
 /// [`linked_text`] on one line, cut short with an ellipsis where it runs
@@ -506,13 +599,15 @@ pub fn linked_line(
     links: Vec<(Range<usize>, Target)>,
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
 ) -> impl IntoView {
-    linked(text, links, Vec::new(), true, styled)
+    linked(text, links, Vec::new(), Vec::new(), None, true, styled)
 }
 
 fn linked(
     text: String,
     links: Vec<(Range<usize>, Target)>,
     formulas: Vec<Inline>,
+    citations: Vec<Citation>,
+    shared_citation: Option<RwSignal<Option<usize>>>,
     one_line: bool,
     styled: impl Fn() -> (AttrsList, Vec<Strike>) + 'static,
 ) -> impl IntoView {
@@ -520,6 +615,7 @@ fn linked(
     let (attrs, strikes) = styled();
     let hovered = RwSignal::new(None);
     let tip = Rc::new(RefCell::new(None));
+    let has_citations = !citations.is_empty();
     let leaf = Rc::new(Leaf {
         id,
         text: text.clone(),
@@ -530,6 +626,7 @@ fn linked(
         selectable: Cell::new(true),
         found: RefCell::new((Vec::new(), None)),
         formulas,
+        citations,
         one_line,
         cut: Cell::new(None),
     });
@@ -537,17 +634,26 @@ fn linked(
         leaves.retain(|_, leaf| leaf.strong_count() > 0);
         leaves.insert(id, Rc::downgrade(&leaf));
     });
-    // The first run has what was just built. Subscribe to palette changes
-    // before skipping that first restyle.
+    if has_citations {
+        if let Some(shared) = shared_citation {
+            Effect::new(move |_| {
+                shared.track();
+                id.request_paint();
+            });
+        }
+    }
+    // The first run has what was just built for multi-line prose; single-
+    // line views subscribe on mount too so reactive hover ink updates them.
     let restyle = {
         let leaf = leaf.clone();
-        let built = Cell::new(true);
+        let built = Cell::new(!one_line);
         move || {
             theme::current_palette();
             if !built.replace(false) {
                 let (attrs, strikes) = styled();
                 *leaf.attrs.borrow_mut() = attrs;
                 *leaf.strikes.borrow_mut() = strikes;
+                *leaf.shadow.borrow_mut() = None;
             }
             (leaf.text.clone(), leaf.attrs.borrow().clone())
         }
@@ -562,12 +668,13 @@ fn linked(
     id.set_children([child]);
     let view = LinkedText {
         id,
-        leaf,
+        leaf: leaf.clone(),
         links: links
             .into_iter()
             .map(|(range, target)| Link { range, target })
             .collect(),
         hovered,
+        shared_citation,
         pressed: None,
         pending_tip: None,
         tip: tip.clone(),
@@ -598,6 +705,13 @@ fn linked(
     .on_cleanup(move || {
         if let Some(overlay) = tip.borrow_mut().take() {
             remove_overlay(overlay);
+        }
+        if let (Some(shared), Some(Hit::Citation(i))) = (shared_citation, hovered.get_untracked()) {
+            if let Some(cite) = leaf.citations.get(i) {
+                if shared.get_untracked() == Some(cite.number) {
+                    shared.set(None);
+                }
+            }
         }
         SELECTED.with_borrow_mut(|selected| {
             if selected.as_ref().is_some_and(|(owner, _)| *owner == id) {
@@ -713,6 +827,9 @@ impl Leaf {
                 .inline_boxes()
                 .into_iter()
                 .filter_map(|placed| {
+                    if placed.id & CITATION_BIT != 0 {
+                        return None;
+                    }
                     let i = placed.id as usize;
                     let inline = self.formulas.get(i)?;
                     let (width, height, depth) = inline.formula.size_at(inline.em);
@@ -722,6 +839,36 @@ impl Leaf {
                     );
                     let rect =
                         Rect::new(x, top, x + width, top + height + depth) + origin.to_vec2();
+                    Some((i, rect))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Where the citation pills are drawn, in the view's coordinates, by
+    /// each citation's index in `citations`.
+    fn citation_rects(&self) -> Vec<(usize, Rect)> {
+        if self.citations.is_empty() {
+            return Vec::new();
+        }
+        self.with_shadow(|layout, origin| {
+            layout
+                .inline_boxes()
+                .into_iter()
+                .filter_map(|placed| {
+                    if placed.id & CITATION_BIT == 0 {
+                        return None;
+                    }
+                    let i = (placed.id & !CITATION_BIT) as usize;
+                    let cite = self.citations.get(i)?;
+                    let x0 = f64::from(placed.x) + cite.gap;
+                    // `placed.y + placed.height` sits on the line's baseline;
+                    // raise the pill slightly above it so it reads as a
+                    // citation mark without stretching the line box.
+                    let y1 = f64::from(placed.y + placed.height) - 0.5;
+                    let y0 = y1 - cite.height;
+                    let rect = Rect::new(x0, y0, x0 + cite.width, y1) + origin.to_vec2();
                     Some((i, rect))
                 })
                 .collect()
@@ -776,14 +923,30 @@ impl LinkedText {
         self.leaf.with_shadow(with)
     }
 
-    /// The link under `point`, in this view's coordinates.
-    fn link_at(&self, point: Point) -> Option<usize> {
+    /// The link or citation pill under `point`, in this view's coordinates.
+    fn hit_at(&self, point: Point) -> Option<Hit> {
+        if let Some((i, _)) = self
+            .leaf
+            .citation_rects()
+            .into_iter()
+            .find(|(_, rect)| rect.contains(point))
+        {
+            return Some(Hit::Citation(i));
+        }
         self.with_shadow(|layout, origin| {
             link_under(layout, &self.links, point - origin.to_vec2(), |range| {
                 self.leaf.shadow_range(range.clone())
             })
         })
         .flatten()
+        .map(Hit::Link)
+    }
+
+    fn target_of(&self, hit: Hit) -> Option<&Target> {
+        match hit {
+            Hit::Link(i) => self.links.get(i).map(|l| &l.target),
+            Hit::Citation(i) => self.leaf.citations.get(i).map(|c| &c.target),
+        }
     }
 }
 
@@ -878,9 +1041,28 @@ fn is_copy(key: &KeyboardEvent) -> bool {
 }
 
 impl LinkedText {
-    fn set_hovered(&mut self, link: Option<usize>) {
-        if self.hovered.get() != link {
-            self.hovered.set(link);
+    fn set_hovered(&mut self, hit: Option<Hit>) {
+        let prev = self.hovered.get_untracked();
+        if prev != hit {
+            self.hovered.set(hit);
+            if let Some(shared) = self.shared_citation {
+                match hit {
+                    Some(Hit::Citation(i)) => {
+                        if let Some(cite) = self.leaf.citations.get(i) {
+                            shared.set(Some(cite.number));
+                        }
+                    }
+                    _ => {
+                        if let Some(Hit::Citation(prev_i)) = prev {
+                            if let Some(cite) = self.leaf.citations.get(prev_i) {
+                                if shared.get_untracked() == Some(cite.number) {
+                                    shared.set(None);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             self.id.request_paint();
         }
     }
@@ -1184,19 +1366,19 @@ impl LinkedText {
                     }
                     return EventPropagation::Continue;
                 }
-                let hit = self.link_at(point);
+                let hit = self.hit_at(point);
                 if hit != self.hovered.get() {
                     self.dismiss_tip();
                     self.set_hovered(hit);
                     cx.window_state.request_paint(self.id);
                 }
-                if let Some(link) = hit {
+                if let Some(hit) = hit {
                     if self.tip.borrow().is_none() {
                         // The tip appears once the pointer has rested on
                         // the link; every move starts the wait again.
                         let id = self.id;
                         let token = exec_after(TIP_DELAY, move |token| id.update_state(token));
-                        self.pending_tip = Some((link, point, token));
+                        self.pending_tip = Some((hit, point, token));
                     }
                 }
                 EventPropagation::Continue
@@ -1213,8 +1395,8 @@ impl LinkedText {
                     // selected as it was.
                     let point = state.logical_point();
                     let menu = self
-                        .link_at(point)
-                        .and_then(|link| self.links[link].target.menu());
+                        .hit_at(point)
+                        .and_then(|hit| self.target_of(hit)?.menu());
                     let Some(menu) = menu else {
                         return EventPropagation::Continue;
                     };
@@ -1242,7 +1424,7 @@ impl LinkedText {
                 self.publish();
                 cx.window_state.request_paint(self.id);
                 let point = state.logical_point();
-                self.pressed = self.link_at(point);
+                self.pressed = self.hit_at(point);
                 if self.pressed.is_some() {
                     return EventPropagation::Stop;
                 }
@@ -1272,10 +1454,9 @@ impl LinkedText {
                 self.publish();
                 cx.window_state.request_paint(self.id);
                 match pressed {
-                    Some(link) if self.link_at(state.logical_point()) == Some(link) => {
-                        match &self.links[link].target {
-                            Target::Url(url) => follow_link(url),
-                            Target::Local { open, .. } => open(),
+                    Some(hit) if self.hit_at(state.logical_point()) == Some(hit) => {
+                        if let Some(target) = self.target_of(hit) {
+                            follow_target(target);
                         }
                         EventPropagation::Stop
                     }
@@ -1360,6 +1541,7 @@ impl View for LinkedText {
                 .filter(|_| cx.window_state.is_focused(self.id) || held(self.id)),
         };
         let formulas = self.leaf.formula_rects();
+        let citations = self.leaf.citation_rects();
         if let Some(selection) = selection {
             let (mut rects, range) = self
                 .with_shadow(|layout, origin| {
@@ -1374,12 +1556,18 @@ impl View for LinkedText {
                     )
                 })
                 .unwrap_or_default();
-            // A formula has no glyphs to be selected; it is shaded whole
-            // when the selection takes it.
+            // A formula or citation pill has no glyphs to be selected; it is
+            // shaded whole when the selection takes it.
             rects.extend(
                 formulas
                     .iter()
                     .filter(|(i, _)| self.leaf.takes(&range, self.leaf.formulas[*i].index))
+                    .map(|(_, rect)| *rect),
+            );
+            rects.extend(
+                citations
+                    .iter()
+                    .filter(|(i, _)| self.leaf.takes(&range, self.leaf.citations[*i].index))
                     .map(|(_, rect)| *rect),
             );
             for rect in rects {
@@ -1389,6 +1577,19 @@ impl View for LinkedText {
         for (i, rect) in &formulas {
             let inline = &self.leaf.formulas[*i];
             inline.formula.draw(cx, *rect, (inline.ink)());
+        }
+        let active_citation = self
+            .hovered
+            .get_untracked()
+            .and_then(|hit| match hit {
+                Hit::Citation(i) => self.leaf.citations.get(i).map(|c| c.number),
+                Hit::Link(_) => None,
+            })
+            .or_else(|| self.shared_citation.and_then(|s| s.get_untracked()));
+        for (i, rect) in &citations {
+            let cite = &self.leaf.citations[*i];
+            let on = active_citation == Some(cite.number);
+            draw_citation_pill(cx, *rect, cite.number, cite.font_size, on);
         }
         let drawn: Vec<Rect> = formulas.into_iter().map(|(_, rect)| rect).collect();
         if drawn != self.painted {
@@ -1400,7 +1601,10 @@ impl View for LinkedText {
         let underline: Vec<Strike> = self
             .hovered
             .get_untracked()
-            .and_then(|i| self.links.get(i))
+            .and_then(|hit| match hit {
+                Hit::Link(i) => self.links.get(i),
+                Hit::Citation(_) => None,
+            })
             .map(|link| {
                 let ink = self
                     .leaf
@@ -1456,18 +1660,17 @@ impl View for LinkedText {
         let Ok(token) = state.downcast::<TimerToken>() else {
             return;
         };
-        let Some((link, point, pending)) = self.pending_tip else {
+        let Some((hit, point, pending)) = self.pending_tip else {
             return;
         };
         if pending != *token {
             return;
         }
         self.pending_tip = None;
-        let text = match &self.links[link].target {
-            Target::Url(url) if opens(url) => url.clone(),
-            Target::Url(url) => format!("{url} (not opened: only http and https links open)"),
-            Target::Local { tip, .. } => tip.clone(),
+        let Some(target) = self.target_of(hit) else {
+            return;
         };
+        let text = target_tip(target);
         let at = self.id.get_visual_origin() + point.to_vec2() + (0.0, 14.0);
         let overlay = add_overlay(
             within_window(tip_body(move || text.clone()))
@@ -1541,6 +1744,42 @@ impl View for LinkedText {
         }
         EventPropagation::Continue
     }
+}
+
+/// Paint a citation's rounded pill and its centred number: quiet grey at
+/// rest, filled blue with light/dark canvas ink while the pill or its
+/// reference row is under the pointer.
+fn draw_citation_pill(cx: &mut PaintCx, rect: Rect, number: usize, font_size: f32, on: bool) {
+    if rect.is_zero_area() {
+        return;
+    }
+    let bg = if on {
+        theme::link()
+    } else {
+        theme::fg().with_alpha(0.11)
+    };
+    let fg = if on {
+        theme::canvas()
+    } else {
+        theme::fg_muted()
+    };
+    cx.fill(&rect.to_rounded_rect(rect.height() / 2.0), bg, 0.0);
+    let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::FONT_STACK).collect();
+    let attrs = AttrsList::new(
+        Attrs::new()
+            .color(fg)
+            .font_size(font_size)
+            .weight(theme::weight_strong())
+            .family(&family),
+    );
+    let mut layout = TextLayout::new();
+    layout.set_text(&number.to_string(), attrs, None);
+    let size = layout.size();
+    let pos = Point::new(
+        rect.x0 + (rect.width() - size.width) / 2.0,
+        rect.y0 + (rect.height() - size.height) / 2.0,
+    );
+    layout.draw(cx, pos);
 }
 
 /// One rule per run of glyphs a strike crosses, at that run's strikeout
@@ -2494,6 +2733,7 @@ mod tests {
                     index: 5,
                     ..inline()
                 }],
+                citations: Vec::new(),
                 one_line: false,
                 cut: Cell::new(None),
             };
