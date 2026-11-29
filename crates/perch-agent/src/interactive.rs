@@ -354,8 +354,10 @@ pub(crate) struct CodexThread {
     /// Who approval requests go to: `user`, which is Perch, or Codex's
     /// own `auto_review`. `None` for a thread that never asks.
     pub reviewer: Option<String>,
-    /// The sandbox mode, for a question: `read-only`. Work's sandbox is
-    /// its permission profile, which Codex will not take beside a mode.
+    /// The sandbox mode, for a run without Perch's sandbox:
+    /// `danger-full-access`. With it, the sandbox is the thread's
+    /// permission profile, Work's or the read-only one, which Codex will
+    /// not take beside a mode.
     pub sandbox: Option<String>,
 }
 

@@ -258,7 +258,8 @@ pub fn claude_settings(cwd: &std::path::Path) -> String {
 
 /// [`claude_settings`] for a run also given `dirs` with `--add-dir`. That
 /// opens them to the shell's writes as well as its reads, so they are
-/// denied writes like the worktree.
+/// denied writes like the worktree. The shell may not read the
+/// [`private_dirs`].
 pub fn claude_settings_with_dirs(cwd: &std::path::Path, dirs: &[PathBuf]) -> String {
     let deny_write: Vec<PathBuf> = std::iter::once(cwd)
         .chain(dirs.iter().map(PathBuf::as_path))
@@ -271,6 +272,7 @@ pub fn claude_settings_with_dirs(cwd: &std::path::Path, dirs: &[PathBuf]) -> Str
             "allowUnsandboxedCommands": false,
             "failIfUnavailable": true,
             "filesystem": {
+                "denyRead": private_dirs(cwd, dirs),
                 "denyWrite": deny_write,
             },
             "network": {
@@ -547,6 +549,87 @@ pub fn alternate_object_dirs(worktree: &std::path::Path) -> Vec<PathBuf> {
     found
 }
 
+/// The folders in the home directory that macOS guards with a privacy
+/// prompt: Desktop, Documents and Downloads, the Photos, Music and TV
+/// libraries, iCloud Drive and other cloud storage, and other apps' data.
+/// macOS charges a read by an agent to the app that started it, so an
+/// agent's `ls ~/Downloads/*instantclient*` asked the reader to let Perch
+/// into Downloads. A question or a review does not need them. A Work run
+/// keeps them: the reader directs it, and may point it at a file there.
+const PRIVATE_HOME_DIRS: [&str; 10] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Library/Mobile Documents",
+    "Library/CloudStorage",
+    "Library/Containers",
+    "Library/Group Containers",
+];
+
+/// The private folders (see [`PRIVATE_HOME_DIRS`]) a run in `cwd` is
+/// denied, so that a read there fails in the sandbox and macOS never asks.
+/// A folder that holds what the run needs stays open: the worktree, the
+/// `keep` paths, and the git directories and alternates the worktree
+/// uses, as a repository can live in Documents. Each folder comes as
+/// given and, if a symlink, resolved, since Claude Code matches its
+/// `Read` rules on the path the agent names. Each path comes once, as two
+/// folders can resolve to one and Codex refuses a profile that names a
+/// path twice. Empty off macOS, where these folders are not guarded.
+pub(crate) fn private_dirs(cwd: &std::path::Path, keep: &[PathBuf]) -> Vec<PathBuf> {
+    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        Some(home) if cfg!(target_os = "macos") => {
+            private_dirs_in(std::path::Path::new(&home), cwd, keep)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn private_dirs_in(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    keep: &[PathBuf],
+) -> Vec<PathBuf> {
+    let needed: Vec<PathBuf> = std::iter::once(real_path(cwd))
+        .chain(keep.iter().map(|path| real_path(path)))
+        .chain(linked_git_dirs(cwd))
+        .chain(alternate_object_dirs(cwd))
+        .collect();
+    let mut dirs = Vec::new();
+    for name in PRIVATE_HOME_DIRS {
+        let given = home.join(name);
+        let real = real_path(&given);
+        if needed
+            .iter()
+            .any(|path| path.starts_with(&given) || path.starts_with(&real))
+        {
+            continue;
+        }
+        for dir in [real, given] {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// Claude Code's `Read` deny rules for `dirs`, the folders and all below
+/// them. They hold `Read`, and `Glob` and `Grep` on a path in them; the
+/// sandbox's `denyRead` holds the shell. `Glob` and `Grep` run outside the
+/// sandbox, and one given a folder above these (the home directory, say)
+/// still walks into them, which macOS can still ask about.
+pub(crate) fn private_read_rules(dirs: &[PathBuf]) -> impl Iterator<Item = String> + '_ {
+    dirs.iter().flat_map(|dir| {
+        [
+            format!("Read(/{})", dir.display()),
+            format!("Read(/{}/**)", dir.display()),
+        ]
+    })
+}
+
 /// What in a git directory steers git rather than holding the history,
 /// which a run that may commit still may not write. `modules/` holds the
 /// submodules' repositories, whose config git obeys when it looks inside
@@ -769,6 +852,34 @@ pub fn codex_work_entries(cwd: &std::path::Path, grant: &WorkGrant) -> Vec<(Stri
     }
     entries.push((nested_git(&real).to_string_lossy().into_owned(), "deny"));
     entries
+}
+
+/// The permission profile a read-only Codex run (a question, a review or
+/// a verifier) runs under. Codex's own `read-only` mode reads everywhere,
+/// the private folders too.
+pub const CODEX_READ_PROFILE: &str = "perch_read";
+
+/// Codex's read-only profile, path by path: everything readable but the
+/// [`private_dirs`], and nothing writable. A profile without a network
+/// has none.
+pub(crate) fn codex_read_entries(
+    cwd: &std::path::Path,
+    keep: &[PathBuf],
+) -> Vec<(String, &'static str)> {
+    std::iter::once((":root".to_string(), "read"))
+        .chain(codex_private_entries(cwd, keep))
+        .collect()
+}
+
+/// The [`private_dirs`] as Codex profile entries. `deny` stops reads as
+/// well as writes.
+fn codex_private_entries(
+    cwd: &std::path::Path,
+    keep: &[PathBuf],
+) -> impl Iterator<Item = (String, &'static str)> {
+    private_dirs(cwd, keep)
+        .into_iter()
+        .map(|dir| (dir.to_string_lossy().into_owned(), "deny"))
 }
 
 /// The MCP servers the user's own Codex config declares, which a Work
@@ -1181,7 +1292,12 @@ impl RunSpec {
                 args.extend(isolation_args_with(claude_speed_settings(settings, speed)));
                 (
                     READ_ONLY_TOOLS.iter().map(|t| t.to_string()).collect(),
-                    read_only_denied(self.sandbox).collect(),
+                    read_only_denied(self.sandbox)
+                        .chain(private_read_rules(&private_dirs(
+                            &self.cwd,
+                            &self.read_dirs,
+                        )))
+                        .collect(),
                 )
             }
             Mode::Work(grant) => {
@@ -1344,26 +1460,29 @@ impl RunSpec {
         let (model, speed) = ModelSpeed::split(&self.model);
         config["service_tier"] = serde_json::json!(speed.map_or("default", ModelSpeed::codex_tier));
         if self.sandbox {
-            if let Some(grant) = grant {
-                let filesystem: serde_json::Map<String, serde_json::Value> =
-                    codex_work_entries(&self.cwd, grant)
-                        .into_iter()
-                        .chain(
-                            self.read_dirs.iter().map(|path| {
-                                (real_path(path).to_string_lossy().into_owned(), "read")
-                            }),
-                        )
-                        .map(|(path, access)| (path, serde_json::json!(access)))
-                        .collect();
-                config["default_permissions"] = serde_json::json!(CODEX_WORK_PROFILE);
-                config["permissions"] =
-                    serde_json::json!({CODEX_WORK_PROFILE: {"filesystem": filesystem}});
-            }
+            let (profile, entries) = match grant {
+                Some(grant) => (CODEX_WORK_PROFILE, codex_work_entries(&self.cwd, grant)),
+                None => (
+                    CODEX_READ_PROFILE,
+                    codex_read_entries(&self.cwd, &self.read_dirs),
+                ),
+            };
+            let filesystem: serde_json::Map<String, serde_json::Value> = entries
+                .into_iter()
+                .chain(
+                    self.read_dirs
+                        .iter()
+                        .map(|path| (real_path(path).to_string_lossy().into_owned(), "read")),
+                )
+                .map(|(path, access)| (path, serde_json::json!(access)))
+                .collect();
+            config["default_permissions"] = serde_json::json!(profile);
+            config["permissions"] = serde_json::json!({profile: {"filesystem": filesystem}});
         }
         let (approval_policy, sandbox) = match (grant.is_some(), self.sandbox) {
             (true, true) => ("on-request", None),
             (true, false) => ("untrusted", Some("danger-full-access".to_string())),
-            (false, true) => ("never", Some("read-only".to_string())),
+            (false, true) => ("never", None),
             (false, false) => ("never", Some("danger-full-access".to_string())),
         };
         CodexThread {
@@ -3394,15 +3513,20 @@ mod tests {
                 unreachable!()
             };
             let thread = server_thread(&server);
-            assert_eq!(thread.sandbox.as_deref(), Some("read-only"));
+            assert_eq!(thread.sandbox, None, "a profile, not a mode");
             assert_eq!(thread.approval_policy, "never");
             assert_eq!(thread.reviewer, None);
             assert_eq!(thread.resume.as_deref(), resume);
+            assert_eq!(thread.config["default_permissions"], CODEX_READ_PROFILE);
+            let filesystem = &thread.config["permissions"][CODEX_READ_PROFILE]["filesystem"];
+            let entries = filesystem.as_object().unwrap();
+            assert_eq!(entries[":root"], "read");
             assert!(
-                thread.config.get("default_permissions").is_none(),
-                "no Work profile"
+                entries
+                    .values()
+                    .all(|access| access == "read" || access == "deny"),
+                "nothing writable: {entries:?}"
             );
-            assert!(thread.config.get("permissions").is_none());
             assert_eq!(
                 thread.config["projects"][root.as_str()]["trust_level"],
                 "untrusted",
@@ -4113,14 +4237,15 @@ mod tests {
 
             spec.backend = Backend::Codex;
             let thread = spec.codex_thread();
-            if work {
-                assert_eq!(
-                    thread.config["permissions"][CODEX_WORK_PROFILE]["filesystem"][path.as_ref()],
-                    "read"
-                );
+            let profile = if work {
+                CODEX_WORK_PROFILE
             } else {
-                assert_eq!(thread.sandbox.as_deref(), Some("read-only"));
-            }
+                CODEX_READ_PROFILE
+            };
+            assert_eq!(
+                thread.config["permissions"][profile]["filesystem"][path.as_ref()],
+                "read"
+            );
 
             spec.backend = Backend::OpenCode;
             assert_eq!(spec.args(), ["acp"]);
@@ -4313,5 +4438,130 @@ mod tests {
         assert_eq!(status.code(), Some(2));
         assert!(tail.contains("final error"), "{tail:?}");
         assert!(tail.contains("bad \u{FFFD} byte"), "{tail:?}");
+    }
+
+    #[test]
+    fn private_dirs_cover_the_guarded_folders_but_those_a_run_needs() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(
+            private_dirs_in(&home, elsewhere.path(), &[]),
+            PRIVATE_HOME_DIRS.map(|name| home.join(name))
+        );
+
+        // A repository in Documents keeps Documents open, and only it.
+        let repo = home.join("Documents/code/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let dirs = private_dirs_in(&home, &repo, &[]);
+        assert!(!dirs.contains(&home.join("Documents")), "{dirs:?}");
+        assert_eq!(dirs.len(), PRIVATE_HOME_DIRS.len() - 1, "{dirs:?}");
+
+        // So does a folder the run reads or may write.
+        let dirs = private_dirs_in(&home, elsewhere.path(), &[home.join("Downloads/logs")]);
+        assert!(!dirs.contains(&home.join("Downloads")), "{dirs:?}");
+        assert!(dirs.contains(&home.join("Desktop")), "{dirs:?}");
+    }
+
+    #[test]
+    fn a_linked_worktree_keeps_its_repositorys_folder_open() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let common = home.join("Desktop/repo/.git");
+        let own = common.join("worktrees/wt");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("commondir"), "../..").unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            worktree.path().join(".git"),
+            format!("gitdir: {}", own.display()),
+        )
+        .unwrap();
+        let dirs = private_dirs_in(&home, worktree.path(), &[]);
+        assert!(!dirs.contains(&home.join("Desktop")), "{dirs:?}");
+        assert!(dirs.contains(&home.join("Documents")), "{dirs:?}");
+    }
+
+    #[test]
+    fn a_symlinked_private_folder_is_denied_as_named_and_as_resolved() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let cloud = home.join("Library/Mobile Documents/com~apple~CloudDocs/Documents");
+        std::fs::create_dir_all(&cloud).unwrap();
+        std::os::unix::fs::symlink(&cloud, home.join("Documents")).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dirs = private_dirs_in(&home, elsewhere.path(), &[]);
+        assert!(dirs.contains(&home.join("Documents")), "{dirs:?}");
+        assert!(dirs.contains(&cloud), "{dirs:?}");
+    }
+
+    #[test]
+    fn two_private_folders_on_one_directory_name_it_once() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let shared = home.join("Sync");
+        std::fs::create_dir_all(&shared).unwrap();
+        for name in ["Desktop", "Documents"] {
+            std::os::unix::fs::symlink(&shared, home.join(name)).unwrap();
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dirs = private_dirs_in(&home, elsewhere.path(), &[]);
+        assert_eq!(
+            dirs.iter().filter(|dir| **dir == shared).count(),
+            1,
+            "{dirs:?}"
+        );
+        assert!(dirs.contains(&home.join("Desktop")), "{dirs:?}");
+        assert!(dirs.contains(&home.join("Documents")), "{dirs:?}");
+        let mut unique = dirs.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), dirs.len(), "{dirs:?}");
+    }
+
+    #[test]
+    fn a_question_denies_the_private_folders_and_work_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let private = private_dirs(&cwd, &[]);
+        assert_eq!(private.is_empty(), !cfg!(target_os = "macos"));
+        let rules: Vec<String> = private_read_rules(&private).collect();
+        for mode in [Mode::Ask, Mode::Work(WorkGrant::default())] {
+            let ask = mode == Mode::Ask;
+            let spec = RunSpec {
+                cwd: cwd.clone(),
+                mode,
+                ..work(Backend::ClaudeCode, WorkGrant::default(), None)
+            };
+            let args = spec.args();
+            let deny_read = &settings_of(&args)["sandbox"]["filesystem"]["denyRead"];
+            if ask {
+                assert_eq!(deny_read, &serde_json::json!(private));
+            } else {
+                assert!(deny_read.is_null(), "{deny_read}");
+            }
+            let denied = args.iter().position(|a| a == "--disallowedTools").unwrap();
+            for rule in &rules {
+                assert_eq!(args[denied..].contains(rule), ask, "{rule}");
+            }
+
+            let spec = RunSpec {
+                backend: Backend::Codex,
+                ..spec
+            };
+            let thread = spec.codex_thread();
+            let profile = thread.config["default_permissions"].as_str().unwrap();
+            let filesystem = thread.config["permissions"][profile]["filesystem"]
+                .as_object()
+                .unwrap();
+            for dir in &private {
+                let access = filesystem.get(dir.to_str().unwrap());
+                if ask {
+                    assert_eq!(access, Some(&serde_json::json!("deny")), "{dir:?}");
+                } else {
+                    assert_eq!(access, None, "{dir:?}");
+                }
+            }
+        }
     }
 }

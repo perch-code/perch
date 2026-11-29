@@ -15,8 +15,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    claude_settings_with_dirs, claude_unsandboxed_settings_for, read_only_denied, toml_string,
-    Backend, Transcript, ORCHESTRATION_TOOLS, READ_ONLY_BASH_RULES, READ_ONLY_TOOLS,
+    claude_settings_with_dirs, claude_unsandboxed_settings_for, codex_read_entries, private_dirs,
+    private_read_rules, read_only_denied, toml_string, Backend, Transcript, CODEX_READ_PROFILE,
+    ORCHESTRATION_TOOLS, READ_ONLY_BASH_RULES, READ_ONLY_TOOLS,
 };
 
 /// Bumped when the extractor learns a format. 2 reads the report Claude
@@ -524,6 +525,8 @@ impl ReviewSpec {
         .join("\n\n");
         let mut args = vec!["exec".into(), "review".into(), "--json".into()];
         args.extend(codex_isolation_args(
+            &self.cwd,
+            &self.read_dirs(),
             Some(&self.merge_base_ref),
             &self.model,
             self.effort,
@@ -723,6 +726,8 @@ impl ReviewVerificationSpec {
     fn codex_args(&self) -> Vec<String> {
         let mut args = vec!["exec".into(), "--json".into()];
         args.extend(codex_isolation_args(
+            &self.cwd,
+            &[],
             None,
             &self.model,
             self.effort,
@@ -750,8 +755,12 @@ impl ReviewVerificationSpec {
 /// The Codex flags shared by a native review and a verifier, after `exec`'s
 /// own: a read-only (or `danger-full-access` when `[agent.codex] sandbox =
 /// false`), never-asking run with no user or repository configuration. A
-/// native review passes the base it reviews against.
+/// native review passes the base it reviews against. Read-only is
+/// [`CODEX_READ_PROFILE`], which keeps the run in `cwd` out of the private
+/// folders but those holding `keep` (see [`crate::private_dirs`]).
 fn codex_isolation_args(
+    cwd: &Path,
+    keep: &[PathBuf],
     base: Option<&str>,
     model: &str,
     effort: Option<ReviewEffort>,
@@ -781,19 +790,29 @@ fn codex_isolation_args(
         args.push("--base".into());
         args.push(base.to_string());
     }
-    let sandbox_mode = if sandbox {
-        "sandbox_mode=\"read-only\""
+    args.extend(["--model".into(), model.to_string()]);
+    if sandbox {
+        // Codex takes a profile only without a sandbox mode.
+        let entries: Vec<String> = codex_read_entries(cwd, keep)
+            .into_iter()
+            .map(|(path, access)| format!("{}={}", toml_string(&path), toml_string(access)))
+            .collect();
+        args.extend([
+            "--config".into(),
+            format!("default_permissions={}", toml_string(CODEX_READ_PROFILE)),
+            "--config".into(),
+            format!(
+                "permissions.{CODEX_READ_PROFILE}.filesystem={{{}}}",
+                entries.join(",")
+            ),
+        ]);
     } else {
-        "sandbox_mode=\"danger-full-access\""
-    };
-    args.extend([
-        "--model".into(),
-        model.to_string(),
-        "--config".into(),
-        sandbox_mode.into(),
-        "--config".into(),
-        "approval_policy=\"never\"".into(),
-    ]);
+        args.extend([
+            "--config".into(),
+            "sandbox_mode=\"danger-full-access\"".into(),
+        ]);
+    }
+    args.extend(["--config".into(), "approval_policy=\"never\"".into()]);
     if let Some(effort) = effort {
         args.push("--config".into());
         args.push(format!("model_reasoning_effort={}", effort.name()));
@@ -906,6 +925,7 @@ fn claude_isolation_args(
     );
     args.push("--disallowedTools".into());
     args.extend(read_only_denied(sandbox));
+    args.extend(private_read_rules(&private_dirs(cwd, dirs)));
     args.push("--".into());
     args.push(prompt);
     args
@@ -2612,9 +2632,36 @@ mod tests {
         }
     }
 
+    /// The path entries of a `permissions.<profile>.filesystem={...}`
+    /// argument, read the way Codex reads it: as TOML, which refuses a key
+    /// named twice.
+    fn codex_profile_entries(arg: &str) -> std::collections::BTreeMap<String, String> {
+        let table: toml::Table = arg.parse().expect("the profile is valid TOML");
+        let profiles = table["permissions"].as_table().unwrap();
+        let (_, profile) = profiles.iter().next().unwrap();
+        profile["filesystem"]
+            .as_table()
+            .unwrap()
+            .iter()
+            .map(|(path, access)| (path.clone(), access.as_str().unwrap().to_string()))
+            .collect()
+    }
+
     #[test]
     fn codex_verifier_uses_the_exact_fail_closed_invocation() {
-        let args = verification_spec(Backend::Codex).args();
+        let spec = verification_spec(Backend::Codex);
+        let args = spec.args();
+        let profile = args
+            .iter()
+            .find(|arg| arg.starts_with("permissions.perch_read.filesystem="))
+            .unwrap();
+        assert_eq!(
+            codex_profile_entries(profile),
+            codex_read_entries(&spec.cwd, &[])
+                .into_iter()
+                .map(|(path, access)| (path, access.to_string()))
+                .collect()
+        );
         assert_eq!(
             args,
             vec![
@@ -2631,7 +2678,9 @@ mod tests {
                 "--model".into(),
                 "review-model".into(),
                 "--config".into(),
-                "sandbox_mode=\"read-only\"".into(),
+                "default_permissions=\"perch_read\"".into(),
+                "--config".into(),
+                profile.clone(),
                 "--config".into(),
                 "approval_policy=\"never\"".into(),
                 "--config".into(),
@@ -2686,6 +2735,7 @@ mod tests {
         expected.extend(READ_ONLY_TOOLS.iter().map(|tool| (*tool).to_string()));
         expected.push("--disallowedTools".into());
         expected.extend(crate::denied_tools());
+        expected.extend(private_read_rules(&private_dirs(&spec.cwd, &[])));
         expected.extend(["--".into(), "--structured verifier prompt".into()]);
         assert_eq!(args, expected);
         assert!(!args.iter().any(|arg| {
@@ -2773,7 +2823,9 @@ mod tests {
                 "{args:?}"
             );
             assert!(
-                !args.iter().any(|arg| arg == "sandbox_mode=\"read-only\""),
+                !args
+                    .iter()
+                    .any(|arg| arg.starts_with("default_permissions=")),
                 "{args:?}"
             );
         }
@@ -2790,7 +2842,13 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--model", "review-model"]));
-        assert!(args.iter().any(|arg| arg == "sandbox_mode=\"read-only\""));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--config", "default_permissions=\"perch_read\""]));
+        assert!(args
+            .iter()
+            .any(|arg| arg.starts_with("permissions.perch_read.filesystem={\":root\"=\"read\"")));
+        assert!(!args.iter().any(|arg| arg.starts_with("sandbox_mode=")));
         assert!(args.iter().any(|arg| arg == "approval_policy=\"never\""));
         for flag in [
             "--ignore-user-config",
