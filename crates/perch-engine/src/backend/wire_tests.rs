@@ -1169,3 +1169,47 @@ async fn a_hung_notification_poll_does_not_block_open_reference() {
     engine.shutdown();
     server.abort();
 }
+
+#[tokio::test]
+async fn a_stopping_engine_declines_new_connections_and_answers_stopping() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _item_id) = engine(dir.path());
+
+    // Ask the engine to stop for another build: it answers Stopping and wakes
+    // stop_asked().
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(wire::serve(engine.clone(), server));
+    let answer = wire::ask_to_stop(client, false, Some("other-build".into()))
+        .await
+        .unwrap();
+    assert!(matches!(answer, wire::Answer::Stopping(_)), "{answer:?}");
+    served.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), engine.stop_asked())
+        .await
+        .expect("stop_asked should be notified");
+
+    // Once stopping, a Connect handshake accepted before shutdown finishes is
+    // closed instead of welcomed.
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(wire::serve(engine.clone(), server));
+    assert!(matches!(
+        wire::connect(client).await,
+        Err(wire::WireError::Closed)
+    ));
+    assert!(matches!(
+        served.await.unwrap(),
+        Err(wire::WireError::Closed)
+    ));
+
+    // Another Stop hello — even for the engine's own build or with if_idle —
+    // hears Stopping rather than Staying or Busy.
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(wire::serve(engine.clone(), server));
+    let answer = wire::ask_to_stop(client, true, Some(wire::build().to_string()))
+        .await
+        .unwrap();
+    assert!(matches!(answer, wire::Answer::Stopping(_)), "{answer:?}");
+    served.await.unwrap().unwrap();
+
+    engine.shutdown();
+}

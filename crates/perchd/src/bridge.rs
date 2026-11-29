@@ -110,7 +110,7 @@ fn make_way(
     since: SystemTime,
 ) -> Result<UnixStream, Ended> {
     let own = wire::build().to_string();
-    let asked = Socket::of(socket);
+    let asked = peer_pid(&stream);
     let answer = ask_to_stop(stream, replace == Replace::IfIdle, own.clone())
         .map_err(|why| Ended::Failed(format!("could not ask the engine to stop: {why}")))?;
     match answer {
@@ -162,33 +162,84 @@ fn ask_to_stop(stream: UnixStream, if_idle: bool, own: String) -> Result<Answer,
     })
 }
 
-/// Which socket file an engine listens on. A stopping engine removes its
-/// socket at once, and the next one makes a new file at the same path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Socket {
-    inode: u64,
-    changed: (i64, i64),
+/// The process listening at the other end of `stream`, read from the
+/// connected socket itself rather than the path it was reached by. Checking
+/// the path by `stat` after `connect` can mistake the stopping engine's own
+/// socket for a new one (its `unlink` bumps the inode's `ctime` before the
+/// path stops resolving, and a new engine can bind between `connect` and
+/// `stat`). This pid is only compared to tell processes apart, never
+/// signalled.
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is initialized and `len` is its byte size; the fd stays
+    // open for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && len as usize == std::mem::size_of::<libc::ucred>() && cred.pid > 0)
+        .then_some(cred.pid)
 }
 
-impl Socket {
-    fn of(path: &Path) -> Option<Socket> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Socket {
-            inode: meta.ino(),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        })
-    }
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `pid` is initialized and `len` is its byte size; the fd stays
+    // open for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && len as usize == std::mem::size_of::<libc::pid_t>() && pid > 0).then_some(pid)
 }
 
-/// Wait up to `within` for an engine stopping, which listened on `asked`,
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_pid(_stream: &UnixStream) -> Option<libc::pid_t> {
+    None
+}
+
+/// Whether `stream` reached a process other than `asked`. Unknown on either
+/// side is never taken for another engine.
+fn different_peer(stream: &UnixStream, asked: Option<libc::pid_t>) -> bool {
+    matches!((asked, peer_pid(stream)), (Some(asked), Some(now)) if now != asked)
+}
+
+/// Whether a connect failure means the stopping engine's listener is gone
+/// from the path, rather than a passing error.
+fn socket_gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Wait up to `within` for an engine stopping, whose process was `asked`,
 /// to let the home go: its socket no longer answering, and `held` false.
 /// Or for another engine to answer in its place, the one another bridge
 /// started once the home was free, which this one joins rather than
 /// waiting out the minute: `Some` of a stream to it.
 fn wait_let_go(
     socket: &Path,
-    asked: Option<Socket>,
+    asked: Option<libc::pid_t>,
     within: Duration,
     held: impl Fn() -> bool,
 ) -> Result<Option<UnixStream>, ()> {
@@ -196,12 +247,13 @@ fn wait_let_go(
     let mut gone = false;
     loop {
         match UnixStream::connect(socket) {
-            Ok(stream) if gone || Socket::of(socket).is_some_and(|now| Some(now) != asked) => {
+            Ok(stream) if gone || different_peer(&stream, asked) => {
                 return Ok(Some(stream));
             }
             Ok(_) => {}
             Err(_) if !held() => return Ok(None),
-            Err(_) => gone = true,
+            Err(error) if socket_gone(&error) => gone = true,
+            Err(_) => {}
         }
         if Instant::now() >= deadline {
             return Err(());
@@ -362,15 +414,28 @@ mod tests {
 
     #[test]
     fn a_replacing_bridge_joins_an_engine_started_in_the_old_one_s_place() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("engine.sock");
         let quick = Duration::from_millis(400);
+        let own_pid = std::process::id() as libc::pid_t;
 
         // The old engine still listening: the wait runs out.
         let old = UnixListener::bind(&socket).unwrap();
-        let asked = Socket::of(&socket);
-        assert!(asked.is_some());
+        let probe = UnixStream::connect(&socket).unwrap();
+        let asked = peer_pid(&probe);
+        drop(probe);
+        assert_eq!(asked, Some(own_pid));
         assert!(wait_let_go(&socket, asked, quick, || true).is_err());
+
+        // Bumping the socket file's ctime (as an in-flight unlink does before
+        // its dentry is unhashed) must not make the same process look new.
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(wait_let_go(&socket, asked, quick, || true).is_err());
+
+        // Unknown peer identity is never taken for another engine either.
+        assert!(wait_let_go(&socket, None, quick, || true).is_err());
 
         // Gone, and the home let go: this bridge starts its own.
         drop(old);
@@ -380,12 +445,20 @@ mod tests {
             Ok(None)
         ));
 
-        // Gone, and another bridge's engine already listening at the same
-        // path, holding the home: joined, though the gap was never seen.
+        // Gone, and another bridge's engine (a different process) already
+        // listening at the same path, holding the home: joined, though the
+        // gap was never seen.
         let next = UnixListener::bind(&socket).unwrap();
-        assert_ne!(Socket::of(&socket), asked);
-        let joined = wait_let_go(&socket, asked, quick, || true).unwrap();
-        assert!(joined.is_some());
+        let other_pid = if own_pid == libc::pid_t::MAX {
+            1
+        } else {
+            own_pid + 1
+        };
+        let joined = wait_let_go(&socket, Some(other_pid), quick, || true)
+            .unwrap()
+            .expect("should join the engine of a different process");
+        assert_eq!(peer_pid(&joined), Some(own_pid));
+        drop(joined);
         drop(next);
     }
 
@@ -394,7 +467,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("engine.sock");
         let old = UnixListener::bind(&socket).unwrap();
-        let asked = Socket::of(&socket);
+        let probe = UnixStream::connect(&socket).unwrap();
+        let asked = peer_pid(&probe);
+        drop(probe);
         drop(old);
         std::fs::remove_file(&socket).unwrap();
         let path = socket.clone();
@@ -403,7 +478,8 @@ mod tests {
             UnixListener::bind(&path).unwrap()
         });
         // The home stays held throughout, by the old engine and then the
-        // next: only the socket coming back ends the wait.
+        // next: only the socket coming back ends the wait (even if the new
+        // process happened to reuse the same pid).
         let joined = wait_let_go(&socket, asked, Duration::from_secs(5), || true).unwrap();
         assert!(joined.is_some());
         drop(next.join().unwrap());

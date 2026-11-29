@@ -29,6 +29,7 @@
 //! connected, as the app's own is.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -80,6 +81,7 @@ impl Engine {
 
     /// Stop the engine as quitting the app does.
     pub fn shutdown(&self) {
+        self.begin_stopping();
         let _ = self.hub.commands.send(Inbound::Shutdown);
     }
 
@@ -88,10 +90,22 @@ impl Engine {
         self.hub.lifetime
     }
 
+    /// Mark the engine as stopping so connections accepted just before the
+    /// listener closes are not welcomed.
+    pub fn begin_stopping(&self) {
+        self.hub.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the engine has begun stopping.
+    pub fn is_stopping(&self) -> bool {
+        self.hub.stopping.load(Ordering::SeqCst)
+    }
+
     /// A client asked over the wire for the engine to stop: tell whoever
     /// runs it as a service, which stops it as it would for SIGTERM. The
     /// engine does not stop itself, so there is one way to stop.
     pub fn ask_to_stop(&self) {
+        self.begin_stopping();
         self.hub.stop_asked.notify_one();
     }
 
@@ -211,6 +225,9 @@ pub(super) struct Hub {
     pub(super) stopped: Stopped,
     /// Told when a client asks the engine to stop.
     stop_asked: tokio::sync::Notify,
+    /// Set once the engine has committed to stopping, so handshakes in
+    /// flight do not welcome new clients.
+    stopping: AtomicBool,
 }
 
 #[derive(Default)]
@@ -247,6 +264,7 @@ impl Hub {
             runs: OnceLock::new(),
             stopped: Stopped::default(),
             stop_asked: tokio::sync::Notify::new(),
+            stopping: AtomicBool::new(false),
         }
     }
 

@@ -639,18 +639,30 @@ where
             if_idle,
             unless_build,
         }) => {
-            let answer = answer_stop(
-                about(&engine),
-                engine.lifetime(),
-                if_idle,
-                unless_build.as_deref(),
-            );
+            let answer = if engine.is_stopping() {
+                Answer::Stopping(about(&engine))
+            } else {
+                answer_stop(
+                    about(&engine),
+                    engine.lifetime(),
+                    if_idle,
+                    unless_build.as_deref(),
+                )
+            };
             tracing::info!(?answer, "a client asked the engine to stop");
-            write_line(&mut write, &answer).await?;
+            let stopping = matches!(answer, Answer::Stopping(_));
+            if stopping {
+                // Reject concurrent Connect handshakes before the Stopping
+                // answer reaches the caller, without tearing down the
+                // runtime before the answer is written.
+                engine.begin_stopping();
+            }
+            let written = write_line(&mut write, &answer).await;
             let _ = write.shutdown().await;
-            if matches!(answer, Answer::Stopping(_)) {
+            if stopping {
                 engine.ask_to_stop();
             }
+            written?;
             return Ok(());
         }
         Err(WireError::Refused(reason, _)) => {
@@ -679,6 +691,10 @@ where
             return Err(error);
         }
     };
+    if engine.is_stopping() {
+        tracing::info!(app = hello.app_version, "declining a client while stopping");
+        return Err(WireError::Closed);
+    }
     tracing::info!(app = hello.app_version, "client said hello");
 
     // Connected before the welcome, so a client that has it is already

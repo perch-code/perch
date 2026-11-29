@@ -298,7 +298,13 @@ fn serve(idle: Option<Duration>) -> Result<(), Failed> {
     stay_awake();
     let _ = std::fs::remove_file(failed_path());
     let taken = Arc::new(Taken::default());
-    runtime.spawn(accept(listener, engine.clone(), taken.clone()));
+    let (stop_accept, accept_stopped) = tokio::sync::oneshot::channel();
+    let accepting = runtime.spawn(accept(
+        listener,
+        engine.clone(),
+        taken.clone(),
+        accept_stopped,
+    ));
 
     // An engine that stops by itself has failed: its thread panicked. The
     // exit says so, and the next bridge starts another.
@@ -314,13 +320,24 @@ fn serve(idle: Option<Duration>) -> Result<(), Failed> {
     // its own engine, stops it as a signal does; and so does having had
     // nobody and nothing to run for as long as it was told to wait.
     let signal = runtime.block_on(async {
-        tokio::select! {
+        let signal = tokio::select! {
             biased;
             _ = stopped_by_itself => None,
             signal = signals.next() => Some(signal.unwrap_or("no signal; the runtime went")),
             () = engine.stop_asked() => Some("a stop asked for over the wire"),
             () = gone_idle(engine.clone(), taken, idle) => Some("no client and no run for long enough"),
+        };
+        // Stop welcoming already-accepted handshakes and close the listening
+        // socket before unlinking its path, so nobody can connect to this
+        // engine while the socket goes away.
+        if signal.is_some() {
+            engine.begin_stopping();
         }
+        let _ = stop_accept.send(());
+        if signal.is_some() {
+            let _ = accepting.await;
+        }
+        signal
     });
     let Some(signal) = signal else {
         let _ = std::fs::remove_file(&socket);
@@ -386,8 +403,14 @@ impl Signals {
     }
 }
 
-/// Serve each client that connects, for as long as the engine runs.
-async fn accept(listener: UnixListener, engine: Engine, taken: Arc<Taken>) {
+/// Serve each client that connects, until `stop` ends the loop and drops the
+/// listener.
+async fn accept(
+    listener: UnixListener,
+    engine: Engine,
+    taken: Arc<Taken>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
     /// One stream, counted open until it is done with however it ends.
     struct Open(Arc<Taken>);
     impl Drop for Open {
@@ -396,7 +419,12 @@ async fn accept(listener: UnixListener, engine: Engine, taken: Arc<Taken>) {
         }
     }
     loop {
-        match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut stop => return,
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
             Ok((stream, _)) => {
                 taken.open.fetch_add(1, Ordering::SeqCst);
                 taken.ever.fetch_add(1, Ordering::SeqCst);
@@ -412,7 +440,11 @@ async fn accept(listener: UnixListener, engine: Engine, taken: Arc<Taken>) {
             // Out of descriptors, most likely: the next try may do better.
             Err(error) => {
                 tracing::warn!(%error, "could not accept a client");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => return,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                }
             }
         }
     }
