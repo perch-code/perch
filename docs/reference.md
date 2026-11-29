@@ -226,6 +226,12 @@ Choose **Open issue and close** to create the issue, comment on the PR, and
 close it. If GitHub refuses the comment or close after creating the issue, Perch
 reports which step failed. It won’t create a second issue.
 
+A PR that was closed without merging can still become an issue. Choose **Convert
+to issue…** from the **Closed** state menu, under the title. The form is the same,
+and its comment just points at the new issue. **Open issue** creates the issue
+and comments on the PR, which stays closed. With an empty comment, only the
+issue opens.
+
 ### Review threads and Perch-only replies
 
 Hover over a GitHub comment and choose **Ask about this** for a private
@@ -289,7 +295,8 @@ the action.
   Perch manages.
 - `Pull requests: write` lets you open a pull request, comment, approve,
   request changes, resolve a thread, or add a reaction to a PR or its comments.
-- `Issues: write` lets you react to an issue, close it, or use **Close as issue**.
+- `Issues: write` lets you react to an issue, close it, or use **Close as issue**
+  or **Convert to issue**.
 
 ## Configuration
 

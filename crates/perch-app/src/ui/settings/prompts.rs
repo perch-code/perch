@@ -110,8 +110,8 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
                     page,
                     PromptKind::IssueDraft,
                     "prompt-issue-draft",
-                    "Close as issue",
-                    "Editorial instructions when drafting a GitHub issue from a pull request being closed.",
+                    "Close or convert to issue",
+                    "Editorial instructions when drafting a GitHub issue from a pull request being closed, or already closed.",
                     "Built-in default",
                     ADDITIVE_HEIGHT,
                     &[
@@ -119,6 +119,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
                         "issue",
                         "draft",
                         "close as issue",
+                        "convert to issue",
                         "prompts.issue_draft",
                     ],
                 ),

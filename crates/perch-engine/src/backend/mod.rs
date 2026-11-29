@@ -858,13 +858,15 @@ pub enum Command {
         reason: perch_github::IssueCloseReason,
     },
     /// Open an issue from the item's pull request, comment on the pull
-    /// request with `comment`, where `{issue}` is the issue's number, and
-    /// close it. `ClosedAsIssue` answers.
+    /// request with `comment`, where `{issue}` is the issue's number, and,
+    /// with `close`, close it. Without, the pull request is left as it is,
+    /// as for one already closed. `ClosedAsIssue` answers.
     CloseAsIssue {
         item_id: String,
         title: String,
         body: String,
         comment: String,
+        close: bool,
     },
     /// Have an agent write the issue from the pull request, reading its
     /// checkout and changing nothing. `IssueDraft` answers.
@@ -1724,7 +1726,8 @@ pub enum Event {
     },
     /// The issue's number once it is open, whatever came after it, or why
     /// nothing happened. A comment or close GitHub refused after the issue
-    /// opened is told as a notice.
+    /// opened is told as a notice. Answers `CloseAsIssue`, whether or not
+    /// it closed the pull request.
     ClosedAsIssue {
         item_id: String,
         result: Result<u64, String>,
@@ -4204,12 +4207,22 @@ impl Backend {
         token
     }
 
-    pub fn close_as_issue(&self, item_id: &str, title: &str, body: &str, comment: &str) {
+    /// Open an issue from the item's pull request and comment on it, and,
+    /// with `close`, close it.
+    pub fn close_as_issue(
+        &self,
+        item_id: &str,
+        title: &str,
+        body: &str,
+        comment: &str,
+        close: bool,
+    ) {
         let _ = self.commands.send(Command::CloseAsIssue {
             item_id: item_id.to_string(),
             title: title.to_string(),
             body: body.to_string(),
             comment: comment.to_string(),
+            close,
         });
     }
 
@@ -6153,10 +6166,15 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 title,
                 body,
                 comment,
+                close,
             } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    close_as_issue(&ctx, &item_id, &title, &body, &comment).await;
+                    if close {
+                        close_as_issue(&ctx, &item_id, &title, &body, &comment).await;
+                    } else {
+                        open_issue_from_pull(&ctx, &item_id, &title, &body, &comment).await;
+                    }
                 });
             }
             Command::WriteIssueDraft {
@@ -13910,6 +13928,72 @@ async fn close_as_issue(ctx: &Ctx, item_id: &str, title: &str, body: &str, comme
             answer(Ok(number));
         }
     }
+}
+
+/// Open an issue for what the item's pull request found, as Close as
+/// issue does, and say so in its conversation with `comment`, leaving the
+/// pull request as it is: for one already closed without merging. The
+/// answer is a refusal only while nothing has happened on GitHub; a
+/// comment GitHub refuses after the issue opens is told as a notice.
+async fn open_issue_from_pull(ctx: &Ctx, item_id: &str, title: &str, body: &str, comment: &str) {
+    let answer = |result: Result<u64, String>| {
+        if let Err(message) = &result {
+            tracing::info!(item = item_id, %message, "no issue opened from a pull request");
+        }
+        let _ = ctx.events.send(Event::ClosedAsIssue {
+            item_id: item_id.to_string(),
+            result,
+        });
+    };
+    let Some(pull_request) = ctx
+        .item(item_id)
+        .and_then(|item| item.pull_request().cloned())
+    else {
+        return answer(Err(
+            "Only a pull request can be made an issue from here".into()
+        ));
+    };
+    let title = title.trim();
+    if title.is_empty() {
+        return answer(Err("The issue needs a title".into()));
+    }
+    let Some(github) = ctx.github() else {
+        return answer(Err("GitHub is unavailable while Perch is offline".into()));
+    };
+    let repo_full_name = pull_request.repo_full_name.clone();
+    let issue = match github
+        .create_issue(&repo_full_name, title, body.trim())
+        .await
+    {
+        Ok(issue) => issue,
+        Err(error) => return answer(Err(format!("GitHub could not open the issue: {error}"))),
+    };
+    let number = issue.number;
+    tracing::info!(
+        item = item_id,
+        issue = number,
+        "opened an issue from a pull request"
+    );
+    let comment = comment.trim().replace("{issue}", &format!("#{number}"));
+    if !comment.is_empty() {
+        match github
+            .create_issue_comment(&repo_full_name, pull_request.number, &comment)
+            .await
+        {
+            Ok(posted) => show_posted_comment(ctx, item_id, &pull_request, &posted).await,
+            Err(error) => {
+                ctx.notice(format!(
+                    "Opened {repo_full_name}#{number}, but GitHub could not post the comment: {error}"
+                ));
+                return answer(Ok(number));
+            }
+        }
+    }
+    ctx.done(format!(
+        "Opened {repo_full_name}#{number} from #{}",
+        pull_request.number
+    ));
+    answer(Ok(number));
 }
 
 /// The item's pull request, while it is open and GitHub is reachable.
@@ -32316,6 +32400,120 @@ read eof || true
         assert!(events
             .iter()
             .any(|e| matches!(e, Event::ClosedAsIssue { result: Ok(58), .. })));
+    }
+
+    /// From a pull request already closed, the issue opens and the
+    /// comment goes up with its number, and nothing closes or reopens the
+    /// pull request. A comment GitHub refuses after the issue opens is a
+    /// notice, and the answer is still the issue.
+    #[tokio::test]
+    async fn an_issue_opens_from_a_closed_pull_request_and_comments_without_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let refuse_comment = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refusing = refuse_comment.clone();
+        let sent = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = sent.clone();
+        let (base, paths) = serve_by_body(move |method, path, _, body| {
+            seen.lock()
+                .unwrap()
+                .push((path.to_string(), body.to_string()));
+            match (method, path) {
+                ("POST", "/repos/a/b/issues") => ("201 Created", created_issue_json(58)),
+                ("POST", "/repos/a/b/issues/7/comments")
+                    if refusing.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    (
+                        "403 Forbidden",
+                        r#"{"message":"Unable to create comment because issue is locked."}"#
+                            .to_string(),
+                    )
+                }
+                ("POST", "/repos/a/b/issues/7/comments") => {
+                    ("201 Created", issue_comment_json(915, "Tracked in #58."))
+                }
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let mut item = Item::new("a/b", "2026-09-10T00:00:00Z".parse().unwrap());
+        let mut closed = pull_request(7);
+        closed.state = "closed".into();
+        item.subject = Some(ItemSubject::PullRequest(closed));
+        ctx.with_cache(|c| c.insert_item(&item)).unwrap().unwrap();
+        store_commented_discussion(&ctx, &item);
+        open_in_slot(&ctx, &item);
+
+        open_issue_from_pull(
+            &ctx,
+            &item.id,
+            " Bug ",
+            "Found in #7.",
+            " Tracked in {issue}. ",
+        )
+        .await;
+
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            ["/repos/a/b/issues", "/repos/a/b/issues/7/comments"]
+        );
+        let sent = sent.lock().unwrap().clone();
+        let issue: serde_json::Value = serde_json::from_str(&sent[0].1).unwrap();
+        assert_eq!(
+            issue,
+            serde_json::json!({ "title": "Bug", "body": "Found in #7." })
+        );
+        let comment: serde_json::Value = serde_json::from_str(&sent[1].1).unwrap();
+        assert_eq!(comment, serde_json::json!({ "body": "Tracked in #58." }));
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Done(m) if m == "Opened a/b#58 from #7")));
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::ClosedAsIssue { result: Ok(58), .. })
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            ctx.item(&item.id).unwrap().pull_request().unwrap().state,
+            "closed"
+        );
+
+        // With no comment, only the issue opens.
+        paths.lock().unwrap().clear();
+        open_issue_from_pull(&ctx, &item.id, "Bug", "", "  ").await;
+        assert_eq!(paths.lock().unwrap().as_slice(), ["/repos/a/b/issues"]);
+        assert!(matches!(
+            received.try_iter().last(),
+            Some(Event::ClosedAsIssue { result: Ok(58), .. })
+        ));
+
+        // A refused comment is a notice once the issue is open.
+        paths.lock().unwrap().clear();
+        refuse_comment.store(true, std::sync::atomic::Ordering::SeqCst);
+        open_issue_from_pull(&ctx, &item.id, "Bug", "", "Tracked in {issue}.").await;
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice(m) if m.starts_with("Opened a/b#58, but GitHub could not post the comment")
+            )),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Event::ClosedAsIssue { result: Ok(58), .. })
+        ));
+
+        // A title of nothing never reaches GitHub.
+        paths.lock().unwrap().clear();
+        open_issue_from_pull(&ctx, &item.id, "  ", "Body", "").await;
+        assert!(paths.lock().unwrap().is_empty());
+        assert!(matches!(
+            received.try_iter().collect::<Vec<_>>().as_slice(),
+            [Event::ClosedAsIssue { result: Err(_), .. }]
+        ));
     }
 
     /// An issue GitHub refuses is the form's refusal, and nothing else is

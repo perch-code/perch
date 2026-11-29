@@ -1749,11 +1749,13 @@ pub(crate) fn change_state(state: ReviewState, backend: &Backend, change: StateC
 
 /// The state pill's menu: what the state can become. An open pull
 /// request converts to a draft and a draft is marked ready, when the
-/// reader may; either closes, and a closed one reopens. An open issue
+/// reader may; either closes, and a closed one reopens or unfolds the
+/// form that opens an issue from it. An open issue
 /// closes in GitHub's three ways, the last by a search for the issue it
 /// repeats, and a closed one reopens. A change under way is the one row,
 /// greyed.
 fn state_menu(
+    app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
     subject: SubjectState,
@@ -1806,6 +1808,18 @@ fn state_menu(
         }
         SubjectState::PrClosed if may_state => {
             menu = change("Reopen pull request", StateChange::Reopen)(menu);
+            menu = menu
+                .separator()
+                .item("Convert to issue\u{2026}", move |item| {
+                    item.action(move || {
+                        let item_id = state
+                            .item
+                            .with_untracked(|i| i.as_ref().map(|i| i.id.clone()));
+                        if let Some(item_id) = item_id {
+                            crate::review::close_as_issue::unfold(app, state, &item_id);
+                        }
+                    })
+                });
         }
         SubjectState::IssueOpen if may_state => {
             use perch_github::IssueCloseReason;
@@ -1919,7 +1933,7 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                 if changes {
                     let backend = backend.clone();
                     let id = pill.view_id();
-                    pill.dropdown(move || state_menu(state, backend.clone(), subject, may, id))
+                    pill.dropdown(move || state_menu(app, state, backend.clone(), subject, may, id))
                         .into_any()
                 } else {
                     pill.into_any()
@@ -5584,7 +5598,8 @@ pub(crate) mod tests {
         let (backend, mut commands) = Backend::recording();
         let backend = Rc::new(backend);
         let pill = floem::ViewId::new();
-        let menu = |subject| state_menu(state, backend.clone(), subject, (true, false), pill);
+        let app = AppState::new();
+        let menu = |subject| state_menu(app, state, backend.clone(), subject, (true, false), pill);
 
         assert_eq!(menu(SubjectState::PrDraft).outline(), ["Ready for review"]);
         menu(SubjectState::PrDraft).choose("Ready for review");
@@ -5624,7 +5639,8 @@ pub(crate) mod tests {
         let (backend, mut commands) = Backend::recording();
         let backend = Rc::new(backend);
         let pill = floem::ViewId::new();
-        let menu = |subject, may| state_menu(state, backend.clone(), subject, may, pill);
+        let app = AppState::new();
+        let menu = |subject, may| state_menu(app, state, backend.clone(), subject, may, pill);
         let mut sent = move || match commands.try_recv() {
             Ok(Command::ChangeState { item_id, change }) if item_id == "it" => change,
             other => panic!("{other:?}"),
@@ -5648,7 +5664,7 @@ pub(crate) mod tests {
         state.state_pending.set(None);
         assert_eq!(
             menu(SubjectState::PrClosed, (false, true)).outline(),
-            ["Reopen pull request"]
+            ["Reopen pull request", "—", "Convert to issue…"]
         );
         menu(SubjectState::PrClosed, (false, true)).choose("Reopen pull request");
         assert_eq!(sent(), StateChange::Reopen);
@@ -5693,6 +5709,39 @@ pub(crate) mod tests {
         state.state_pending.set(None);
         assert!(menu(SubjectState::IssueOpen, (false, false)).is_empty());
         assert!(menu(SubjectState::PrClosed, (true, false)).is_empty());
+    }
+
+    /// A closed pull request's menu unfolds the form that opens an issue
+    /// from it, sending nothing and changing no state.
+    #[test]
+    fn the_state_pill_s_menu_converts_a_closed_pull_request_to_an_issue() {
+        let _root = floem::headless::TestRoot::new();
+        let app = AppState::new();
+        let state = ReviewState::new();
+        let mut item = Item::new("slatedb/slatedb", "2026-09-20T09:00:00Z".parse().unwrap());
+        item.id = "pr".into();
+        state.item.set(Some(Arc::new(item)));
+        let mut closed = pull_request(7);
+        closed.state = "closed".into();
+        state.pull_request.set(Some(Arc::new(closed)));
+        let (backend, mut commands) = Backend::recording();
+        let menu = state_menu(
+            app,
+            state,
+            Rc::new(backend),
+            SubjectState::PrClosed,
+            (false, true),
+            floem::ViewId::new(),
+        );
+
+        menu.choose("Convert to issue…");
+        assert!(commands.try_recv().is_err(), "nothing goes from the menu");
+        assert_eq!(state.state_pending.get_untracked(), None);
+        let draft = app
+            .issue_drafts
+            .with_untracked(|d| d.get("pr").cloned())
+            .expect("no form");
+        assert!(draft.unfolded && !draft.closes);
     }
 
     #[test]

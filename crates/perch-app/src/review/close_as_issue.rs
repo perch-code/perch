@@ -1,13 +1,15 @@
 //! Closing a pull request as an issue, for a pull request that found a
-//! real bug but isn't worth merging.
+//! real bug but isn't worth merging, and opening an issue from one
+//! already closed without merging.
 //!
-//! Close as issue… beside Close pull request unfolds a form on
-//! Conversation, over the description: the issue's title and body, and the comment the pull
-//! request gets as it closes. An agent can write the issue from the pull
-//! request into the form. What is typed is kept per item in `AppState`
-//! until Perch quits or the issue opens. Nothing goes to GitHub until
-//! the button, and then the backend opens the issue, comments and closes
-//! (`backend::close_as_issue`).
+//! Close as issue… beside Close pull request, or Convert to issue… in a
+//! closed pull request's state menu, unfolds a form on Conversation,
+//! over the description: the issue's title and body, and the comment the
+//! pull request gets. An agent can write the issue from the pull request
+//! into the form. What is typed is kept per item in `AppState` until
+//! Perch quits or the issue opens. Nothing goes to GitHub until the
+//! button, and then the backend opens the issue, comments and, for an
+//! open pull request, closes it (`backend::close_as_issue`).
 
 use std::rc::Rc;
 
@@ -29,6 +31,26 @@ use crate::ui::widgets::{self, action_button, editor_box, prose_editor};
 pub const DEFAULT_COMMENT: &str =
     "Thanks for finding this. I've opened {issue} for the bug, so I'm closing this pull request.";
 
+/// Why a form that closes can't, once its pull request has closed without
+/// merging, and where to go instead.
+const CLOSED_REFUSAL: &str =
+    "This pull request is closed. Convert to issue… in its state menu opens the issue without closing.";
+
+/// What the comment says on a pull request already closed, until the
+/// reader changes it.
+pub const DEFAULT_CLOSED_COMMENT: &str =
+    "Thanks for finding this. I've opened {issue} for the bug.";
+
+/// The comment the form starts with, for a form that closes the pull
+/// request or one that leaves it closed.
+fn default_comment(closes: bool) -> &'static str {
+    if closes {
+        DEFAULT_COMMENT
+    } else {
+        DEFAULT_CLOSED_COMMENT
+    }
+}
+
 /// What the reader has put into one pull request's form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueDraft {
@@ -36,6 +58,9 @@ pub struct IssueDraft {
     pub body: String,
     pub comment: String,
     pub unfolded: bool,
+    /// The form closes the pull request as the issue opens. It doesn't
+    /// for one closed already, which it was unfolded on.
+    pub closes: bool,
     /// Perch's fills have been put in, which happens once.
     pub filled: bool,
     /// The reader has typed in the title or the body since Perch last put
@@ -88,20 +113,31 @@ fn pull_of(state: ReviewState) -> Option<(String, u64)> {
 }
 
 /// Open the form, filling it the first time from the pull request: its
-/// title, a body that says where the bug was found, and the comment.
+/// title, a body that says where the bug was found, and the comment. An
+/// open pull request's form closes it; a closed one's only opens the
+/// issue. Unfolded the other way than it was, what was typed stays, but
+/// a comment left as it started takes the other way's.
 pub fn unfold(app: AppState, state: ReviewState, item_id: &str) {
-    let pull = state
-        .pull_request
-        .with_untracked(|p| p.as_ref().map(|p| (p.title.clone(), p.number)));
-    let Some((title, number)) = pull else {
+    let pull = state.pull_request.with_untracked(|p| {
+        p.as_ref()
+            .map(|p| (p.title.clone(), p.number, p.is_open() && !p.merged))
+    });
+    let Some((title, number, closes)) = pull else {
         return;
     };
     update_draft(app, item_id, |draft| {
         if !draft.filled {
             draft.title = title;
             draft.body = crate::backend::with_found_in("", number);
-            draft.comment = DEFAULT_COMMENT.to_string();
+            draft.comment = default_comment(closes).to_string();
+            draft.closes = closes;
             draft.filled = true;
+            draft.generation += 1;
+        } else if draft.closes != closes {
+            if draft.comment == default_comment(draft.closes) {
+                draft.comment = default_comment(closes).to_string();
+            }
+            draft.closes = closes;
             draft.generation += 1;
         }
         draft.unfolded = true;
@@ -114,16 +150,22 @@ fn fold(app: AppState, item_id: &str) {
 }
 
 /// Why the issue can't be opened now, in the words the form uses. `None`
-/// when it can.
-pub(crate) fn refusal(state: ReviewState, title: &str) -> Option<String> {
+/// when it can. A form that `closes` the pull request needs it open; one
+/// closed since without merging is pointed at Convert to issue….
+pub(crate) fn refusal(state: ReviewState, closes: bool, title: &str) -> Option<String> {
     if state.offline.get() {
         return Some("GitHub is unavailable while Perch is offline.".into());
     }
-    let open = state
-        .pull_request
-        .with(|p| p.as_ref().is_some_and(|p| p.is_open() && !p.merged));
-    if !open {
-        return Some("This pull request is no longer open.".into());
+    let (open, merged) = state.pull_request.with(|p| {
+        p.as_ref()
+            .map_or((false, false), |p| (p.is_open() && !p.merged, p.merged))
+    });
+    if closes && !open {
+        return Some(if merged {
+            "This pull request is no longer open.".into()
+        } else {
+            CLOSED_REFUSAL.into()
+        });
     }
     if title.trim().is_empty() {
         return Some("The issue needs a title.".into());
@@ -172,6 +214,7 @@ fn form(
     number: u64,
 ) -> impl IntoView {
     let start = draft_of(app, &item_id);
+    let closes = start.closes;
     let title = RwSignal::new(start.title.clone());
     {
         let item_id = item_id.clone();
@@ -190,14 +233,20 @@ fn form(
         let (backend, item_id) = (backend.clone(), item_id.clone());
         Rc::new(move || {
             if floem::reactive::Effect::untrack(|| {
-                pending() || refusal(state, &title.get_untracked()).is_some()
+                pending() || refusal(state, closes, &title.get_untracked()).is_some()
             }) {
                 return;
             }
             let draft = draft_of(app, &item_id);
             state.issue_error.set(None);
             state.issue_closing.set(true);
-            backend.close_as_issue(&item_id, &draft.title, &draft.body, &draft.comment);
+            backend.close_as_issue(
+                &item_id,
+                &draft.title,
+                &draft.body,
+                &draft.comment,
+                draft.closes,
+            );
         })
     };
 
@@ -270,16 +319,15 @@ fn form(
                 move || fold(app, &cancel_id),
             ),
             action_button(
-                move || {
-                    if state.issue_closing.get() {
-                        "Closing…".to_string()
-                    } else {
-                        "Open issue and close".to_string()
-                    }
+                move || match (state.issue_closing.get(), closes) {
+                    (true, true) => "Closing…".to_string(),
+                    (true, false) => "Opening…".to_string(),
+                    (false, true) => "Open issue and close".to_string(),
+                    (false, false) => "Open issue".to_string(),
                 },
                 "close-as-issue-submit",
                 true,
-                move || !pending() && refusal(state, &title.get()).is_none(),
+                move || !pending() && refusal(state, closes, &title.get()).is_none(),
                 move || submit(),
             ),
         ))
@@ -293,16 +341,24 @@ fn form(
 
     let escape_id = item_id.clone();
     Stack::vertical((
-        heading(format!("Close #{number} as an issue")),
+        heading(if closes {
+            format!("Close #{number} as an issue")
+        } else {
+            format!("Open an issue from #{number}")
+        }),
         title_input,
         body,
         heading(format!("Comment on #{number}")),
         comment,
-        note(|| {
-            "{issue} becomes the new issue's number. With no comment, the pull request just closes."
-                .to_string()
+        note(move || {
+            if closes {
+                "{issue} becomes the new issue's number. With no comment, the pull request just closes."
+            } else {
+                "{issue} becomes the new issue's number. With no comment, only the issue opens."
+            }
+            .to_string()
         }),
-        refused(state, title),
+        refused(state, closes, title),
         offer(app, state, item_id.clone()),
         error_line(state),
         controls,
@@ -338,12 +394,12 @@ fn note(text: impl Fn() -> String + 'static) -> impl IntoView {
 }
 
 /// Why the button is off, while it is.
-fn refused(state: ReviewState, title: RwSignal<String>) -> impl IntoView {
+fn refused(state: ReviewState, closes: bool, title: RwSignal<String>) -> impl IntoView {
     let reason = move || {
         if state.issue_closing.get() {
             return None;
         }
-        refusal(state, &title.get())
+        refusal(state, closes, &title.get())
     };
     Label::derived(move || reason().unwrap_or_default())
         .debug_name("close-as-issue-refusal")
@@ -737,7 +793,7 @@ mod tests {
         assert!(
             matches!(
                 sent.as_slice(),
-                [Command::CloseAsIssue { item_id, title, body, comment }]
+                [Command::CloseAsIssue { item_id, title, body, comment, close: true }]
                     if item_id == "item-7"
                         && title == "Empty manifests crash the loader"
                         && body == "It panics.\n\nFound in #12."
@@ -794,7 +850,7 @@ mod tests {
         commands_of(&mut commands);
 
         assert_eq!(
-            refusal(state, "  ").as_deref(),
+            refusal(state, true, "  ").as_deref(),
             Some("The issue needs a title.")
         );
         assert!(find(harness.root_id(), "The issue needs a title.").is_some());
@@ -802,15 +858,105 @@ mod tests {
         assert!(commands_of(&mut commands).is_empty());
 
         state.offline.set(true);
-        assert!(refusal(state, "Bug").unwrap().contains("offline"));
+        assert!(refusal(state, true, "Bug").unwrap().contains("offline"));
+        assert!(refusal(state, false, "Bug").unwrap().contains("offline"));
         state.offline.set(false);
         let mut closed = pull();
         closed.state = "closed".into();
         state.pull_request.set(Some(Arc::new(closed)));
+        assert_eq!(refusal(state, true, "Bug").as_deref(), Some(CLOSED_REFUSAL));
         assert_eq!(
-            refusal(state, "Bug").as_deref(),
+            refusal(state, false, "Bug"),
+            None,
+            "a form that leaves it closed"
+        );
+        let mut merged = pull();
+        merged.state = "closed".into();
+        merged.merged = true;
+        state.pull_request.set(Some(Arc::new(merged)));
+        assert_eq!(
+            refusal(state, true, "Bug").as_deref(),
             Some("This pull request is no longer open.")
         );
+    }
+
+    fn close_pull(state: ReviewState) {
+        let mut closed = pull();
+        closed.state = "closed".into();
+        state.pull_request.set(Some(Arc::new(closed)));
+    }
+
+    /// On a closed pull request the form opens the issue and comments,
+    /// and says it closes nothing.
+    #[test]
+    fn a_closed_pull_requests_form_opens_the_issue_without_closing() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_on_pull();
+        close_pull(state);
+        let (backend, mut commands) = Backend::recording();
+        let view = surface(app, state, Rc::new(backend));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 900.0);
+        unfold(app, state, "item-7");
+        settle(&mut harness);
+        assert!(find(harness.root_id(), "Open an issue from #12").is_some());
+        assert!(find(harness.root_id(), "Close #12 as an issue").is_none());
+        assert!(find(harness.root_id(), "only the issue opens").is_some());
+        let draft = draft_of(app, "item-7");
+        assert!(!draft.closes);
+        assert_eq!(draft.title, "Fix the crash on empty manifests");
+        assert_eq!(draft.body, "Found in #12.");
+        assert_eq!(draft.comment, DEFAULT_CLOSED_COMMENT);
+        assert!(find(harness.root_id(), "no longer open").is_none());
+        commands_of(&mut commands);
+
+        click(&mut harness, "close-as-issue-submit");
+        let sent = commands_of(&mut commands);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Command::CloseAsIssue { item_id, comment, close: false, .. }]
+                    if item_id == "item-7" && comment == DEFAULT_CLOSED_COMMENT
+            ),
+            "{sent:?}"
+        );
+        assert!(find(harness.root_id(), "Opening…").is_some());
+    }
+
+    /// A form unfolded to close, on a pull request closed since, unfolds
+    /// again to open the issue alone, keeping the typing and swapping a
+    /// comment left as it started.
+    #[test]
+    fn unfolding_the_other_way_keeps_the_typing_and_swaps_an_untouched_comment() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_on_pull();
+        let view = surface(app, state, Rc::new(Backend::detached()));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 900.0);
+        unfold(app, state, "item-7");
+        update_draft(app, "item-7", |d| d.title = "Typed".into());
+        settle(&mut harness);
+        assert!(draft_of(app, "item-7").closes);
+
+        close_pull(state);
+        settle(&mut harness);
+        assert!(find(harness.root_id(), "Convert to issue… in its state menu").is_some());
+        unfold(app, state, "item-7");
+        settle(&mut harness);
+        let draft = draft_of(app, "item-7");
+        assert!(!draft.closes);
+        assert_eq!(draft.title, "Typed");
+        assert_eq!(draft.comment, DEFAULT_CLOSED_COMMENT);
+        assert!(find(harness.root_id(), "Open an issue from #12").is_some());
+        assert!(find(harness.root_id(), "This pull request is closed.").is_none());
+
+        // A comment the reader wrote stays as they wrote it.
+        update_draft(app, "item-7", |d| d.comment = "Mine.".into());
+        state.pull_request.set(Some(Arc::new(pull())));
+        unfold(app, state, "item-7");
+        let draft = draft_of(app, "item-7");
+        assert!(draft.closes);
+        assert_eq!(draft.comment, "Mine.");
     }
 
     fn written(title: &str, body: &str) -> Event {
