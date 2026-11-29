@@ -6,7 +6,9 @@
 //! nothing reliable about where it goes. Nothing happens on hover but an
 //! underline and a tooltip with the whole destination, and a click opens
 //! a pull request or an issue on GitHub in Perch, another address in the
-//! browser, HTTP(S) only, or a place in the worktree in Files. floem's
+//! browser, HTTP(S) only, or a place in the worktree in Files. A
+//! right-click on a link offers Open Link and Copy Link, which copies the
+//! address the text wrote, even for one a click follows in Perch. floem's
 //! rich text view keeps its layout to itself, so this wraps one and lays
 //! the same text out again for hit-testing, at the width the wrapped view
 //! was given.
@@ -73,9 +75,11 @@ use floem::ui_events::pointer::{PointerButton, PointerButtonEvent, PointerEvent,
 use floem::views::{rich_text, Decorators};
 use floem::{IntoView, Renderer, View, ViewId};
 
+use crate::icons::SidebarIcon;
 use crate::review::cards::{tip_body, within_window};
 use crate::review::math::Formula;
 use crate::theme;
+use crate::ui::menu::{open_at, Menu};
 use crate::ui::widgets::{copy_to_clipboard, follow_link};
 use crate::ui::OS_MOD;
 
@@ -109,17 +113,80 @@ pub enum Target {
     /// or another opened in the browser when it is HTTP(S).
     Url(String),
     /// A file, a line of one, or a symbol's definitions in the worktree,
-    /// which `open` goes to in Files. `tip` says where.
-    Local { tip: String, open: Rc<dyn Fn()> },
+    /// which `open` goes to in Files. `tip` says where, and `link` is the
+    /// address the text wrote, for a link Perch follows here in place of
+    /// the address: what Copy Link copies.
+    Local {
+        tip: String,
+        open: Rc<dyn Fn()>,
+        link: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Target::Url(url) => f.debug_tuple("Url").field(url).finish(),
-            Target::Local { tip, .. } => f.debug_struct("Local").field("tip", tip).finish(),
+            Target::Local { tip, link, .. } => f
+                .debug_struct("Local")
+                .field("tip", tip)
+                .field("link", link)
+                .finish(),
         }
     }
+}
+
+impl Target {
+    /// The same place, written in the text as `url`: what Copy Link
+    /// copies for a link Perch follows here in place of the address.
+    pub fn written_as(self, url: String) -> Target {
+        match self {
+            Target::Local { tip, open, .. } => Target::Local {
+                tip,
+                open,
+                link: Some(url),
+            },
+            target => target,
+        }
+    }
+
+    /// What a right-click on the link offers: Open Link, which goes where
+    /// a click goes, while a click goes anywhere, and Copy Link, the
+    /// address the text wrote. None for a link with no address, whose
+    /// only row would do what a click does.
+    fn menu(&self) -> Option<Menu> {
+        let (address, open): (&str, Option<Rc<dyn Fn()>>) = match self {
+            Target::Url(url) if url.is_empty() => return None,
+            Target::Url(url) => {
+                let to = url.clone();
+                let open = opens(url).then(|| Rc::new(move || follow_link(&to)) as Rc<dyn Fn()>);
+                (url, open)
+            }
+            Target::Local {
+                link: Some(link),
+                open,
+                ..
+            } => (link, Some(open.clone())),
+            Target::Local { link: None, .. } => return None,
+        };
+        let mut menu = Menu::new();
+        if let Some(open) = open {
+            menu = menu.item("Open Link", |item| {
+                item.icon(SidebarIcon::External).action(move || open())
+            });
+        }
+        let copy = address.to_string();
+        Some(menu.item("Copy Link", |item| {
+            item.icon(SidebarIcon::Link)
+                .action(move || copy_to_clipboard(copy.clone()))
+        }))
+    }
+}
+
+/// Whether a click on an address opens it: a pull request or an issue
+/// in Perch, another HTTP(S) address in the browser.
+fn opens(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || crate::windows::opens_link(url)
 }
 
 /// Two links are the same when they go to the same address, or say they
@@ -1140,6 +1207,32 @@ impl LinkedText {
                 pointer,
             }) => {
                 self.dismiss_tip();
+                if *button == Some(PointerButton::Secondary) {
+                    // A right-click on a link offers to open it or copy
+                    // its address, at the pointer, and leaves what was
+                    // selected as it was.
+                    let point = state.logical_point();
+                    let menu = self
+                        .link_at(point)
+                        .and_then(|link| self.links[link].target.menu());
+                    let Some(menu) = menu else {
+                        return EventPropagation::Continue;
+                    };
+                    // The menu takes the keyboard while it is up; what
+                    // was selected stays through that, and the text
+                    // that had it has the focus back once it goes.
+                    let held = hold_under(self.id.root());
+                    let menu = menu.on_close(move || {
+                        if let Some(owner) = held {
+                            owner.request_focus();
+                            release(owner);
+                        }
+                    });
+                    self.set_hovered(None);
+                    let at = cx.world_transform.inverse() * point;
+                    open_at(cx, self.id, at, menu);
+                    return EventPropagation::Stop;
+                }
                 if *button != Some(PointerButton::Primary) {
                     return EventPropagation::Continue;
                 }
@@ -1371,9 +1464,7 @@ impl View for LinkedText {
         }
         self.pending_tip = None;
         let text = match &self.links[link].target {
-            Target::Url(url) if url.starts_with("https://") || url.starts_with("http://") => {
-                url.clone()
-            }
+            Target::Url(url) if opens(url) => url.clone(),
             Target::Url(url) => format!("{url} (not opened: only http and https links open)"),
             Target::Local { tip, .. } => tip.clone(),
         };
@@ -2002,6 +2093,124 @@ mod tests {
             assert_eq!(cursor(&mut h, id, fox.center()), Some(CursorStyle::Pointer));
         }
 
+        /// The row of the menu that is up named `label`, clicked.
+        fn pick(h: &mut HeadlessHarness, label: &str) {
+            let row = find_named(h.root_id(), &format!("menu-row:{label}"))
+                .unwrap_or_else(|| panic!("the menu offers {label}"));
+            let c = row.get_visual_rect_no_clip().center();
+            h.click(c.x, c.y);
+            h.rebuild();
+            h.paint();
+        }
+
+        fn find_named(id: ViewId, name: &str) -> Option<ViewId> {
+            if id.debug_name().contains(name) {
+                return Some(id);
+            }
+            id.children()
+                .into_iter()
+                .find_map(|child| find_named(child, name))
+        }
+
+        fn right_click(h: &mut HeadlessHarness, at: Point) {
+            h.secondary_pointer_down(at.x, at.y);
+            h.rebuild();
+            h.paint();
+        }
+
+        #[test]
+        fn a_right_click_on_a_link_offers_to_copy_its_address() {
+            let start = TEXT.find("fox").unwrap();
+            let link = (
+                start..start + 3,
+                Target::Url("https://example.com/fox".into()),
+            );
+            let (mut h, _) = harness(vec![link], true);
+            let (fox, quick) = (glyphs("fox"), glyphs("quick"));
+            // Off the link there is no menu of the link's.
+            right_click(&mut h, quick.center());
+            assert!(!crate::ui::menu::is_open());
+            right_click(&mut h, fox.center());
+            assert!(crate::ui::menu::is_open(), "the link's menu is up");
+            let panel = find_named(h.root_id(), "menu-panel:0")
+                .unwrap()
+                .get_visual_rect_no_clip();
+            assert_eq!(
+                (panel.x0, panel.y0),
+                (fox.center().x, fox.center().y),
+                "at the pointer"
+            );
+            pick(&mut h, "Copy Link");
+            assert_eq!(copied(), vec!["https://example.com/fox".to_string()]);
+            assert_eq!(opened(), Vec::<String>::new(), "copying opened nothing");
+            assert!(!crate::ui::menu::is_open());
+            right_click(&mut h, fox.center());
+            pick(&mut h, "Open Link");
+            assert_eq!(opened(), vec!["https://example.com/fox".to_string()]);
+        }
+
+        #[test]
+        fn what_was_selected_stays_through_a_links_menu() {
+            let start = TEXT.find("fox").unwrap();
+            let link = (
+                start..start + 3,
+                Target::Url("https://example.com/fox".into()),
+            );
+            let (mut h, id) = harness(vec![link], true);
+            let (quick, brown, fox) = (glyphs("quick"), glyphs("brown"), glyphs("fox"));
+            let y = quick.center().y;
+            drag(
+                &mut h,
+                Point::new(quick.x0 + 2.0, y),
+                Point::new(brown.x1 - 2.0, y),
+            );
+            right_click(&mut h, fox.center());
+            assert!(crate::ui::menu::is_open());
+            assert!(!h.is_focused(id), "the menu has the keyboard");
+            crate::ui::menu::close();
+            h.rebuild();
+            h.paint();
+            assert!(h.is_focused(id), "the text has it back");
+            assert_eq!(copy(&mut h), vec!["quick brown".to_string()]);
+            // And after a row is picked.
+            right_click(&mut h, fox.center());
+            pick(&mut h, "Copy Link");
+            assert_eq!(copied(), vec!["https://example.com/fox".to_string()]);
+            assert_eq!(copy(&mut h), vec!["quick brown".to_string()]);
+        }
+
+        #[test]
+        fn a_links_menu_copies_the_address_the_text_wrote() {
+            let went = Rc::new(Cell::new(0));
+            let counted = went.clone();
+            let local = |link: Option<&str>| {
+                let counted = counted.clone();
+                Target::Local {
+                    tip: "Fix the fox".into(),
+                    open: Rc::new(move || counted.set(counted.get() + 1)),
+                    link: link.map(str::to_string),
+                }
+            };
+            let url = "https://github.com/o/r/commit/abc123";
+            let menu = local(Some(url)).menu().expect("a menu for a written link");
+            assert_eq!(menu.outline(), vec!["Open Link", "Copy Link"]);
+            menu.choose("Copy Link");
+            assert_eq!(copied(), vec![url.to_string()]);
+            menu.choose("Open Link");
+            assert_eq!(went.get(), 1, "Open Link goes where a click goes");
+            assert_eq!(opened(), Vec::<String>::new());
+            // `written_as` gives a place found from an address that address.
+            let found = local(None).written_as("README.md#L3".into());
+            found.menu().unwrap().choose("Copy Link");
+            assert_eq!(copied(), vec!["README.md#L3".to_string()]);
+            // A place the text named without an address has nothing to copy.
+            assert!(local(None).menu().is_none());
+            // An address a click does not open can still be copied.
+            let mail = Target::Url("mailto:fox@example.com".into()).menu().unwrap();
+            assert_eq!(mail.outline(), vec!["Copy Link"]);
+            assert!(Target::Url(String::new()).menu().is_none());
+        }
+
         #[test]
         fn a_click_on_a_local_link_goes_there_and_not_to_the_browser() {
             let start = TEXT.find("fox").unwrap();
@@ -2010,6 +2219,7 @@ mod tests {
             let target = Target::Local {
                 tip: "src/fox.rs:3".into(),
                 open: Rc::new(move || counted.set(counted.get() + 1)),
+                link: None,
             };
             let (mut h, id) = harness(vec![(start..start + 3, target)], true);
             let (fox, lazy) = (glyphs("fox"), glyphs("lazy"));
@@ -2123,6 +2333,7 @@ mod tests {
                 Target::Local {
                     tip: "dog".into(),
                     open: Rc::new(move || went.set(true)),
+                    link: None,
                 },
             )]);
             let rect = id.get_visual_rect();

@@ -2902,17 +2902,23 @@ fn event_target(
     match goes {
         Goes::Browser(url) => Target::Local {
             tip: url.clone(),
+            link: Some(url.clone()),
             open: Rc::new(move || open_in_browser(&url)),
         },
         Goes::Url(url) => Target::Url(url),
         Goes::Commit(sha) => {
-            let tip = match floem::reactive::Effect::untrack(|| pull_url(state)) {
-                Some(url) if !has_commit(state, &sha) => format!("{url}/commits/{sha}"),
+            // The commit on GitHub, which Copy Link copies even when a
+            // click shows it here.
+            let link = floem::reactive::Effect::untrack(|| pull_url(state))
+                .map(|url| format!("{url}/commits/{sha}"));
+            let tip = match &link {
+                Some(link) if !has_commit(state, &sha) => link.clone(),
                 _ => sha.clone(),
             };
             Target::Local {
                 tip,
                 open: Rc::new(move || open_commit(state, &sha)),
+                link,
             }
         }
         Goes::File(link) => match refs {

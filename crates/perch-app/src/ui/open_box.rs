@@ -178,6 +178,20 @@ fn submit(state: AppState, backend: &Backend) {
     }
 }
 
+/// Whether `url` is a link to a pull request or an issue that
+/// [`open_link`] opens here.
+pub fn opens_here(state: AppState, url: &str) -> bool {
+    item_link(state, url).is_some()
+}
+
+/// The repository, number and kind of a pull request's or an issue's
+/// link on one of the GitHub hosts.
+fn item_link(state: AppState, url: &str) -> Option<(String, u64, ItemKind)> {
+    let hosts = state.github_hosts.get_untracked();
+    let reference = reference::parse(url, &hosts)?;
+    Some((reference.repo?, reference.number, reference.kind?))
+}
+
 /// Follow a link to a pull request or an issue on GitHub by opening it
 /// here, as Open… would. Whether `url` is one: anything else is left for
 /// the browser.
@@ -186,15 +200,11 @@ fn submit(state: AppState, backend: &Backend) {
 /// there on to `/pull/N` and a `#N` in text is written as the former, so
 /// GitHub is asked which it is.
 pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
-    let hosts = state.github_hosts.get_untracked();
-    let Some(reference) = reference::parse(url, &hosts) else {
-        return false;
-    };
-    let (Some(repo), Some(kind)) = (reference.repo, reference.kind) else {
+    let Some((repo, number, kind)) = item_link(state, url) else {
         return false;
     };
     let kind = (kind == ItemKind::PullRequest).then_some(kind);
-    let navigation_id = backend.open_reference(&repo, reference.number, kind);
+    let navigation_id = backend.open_reference(&repo, number, kind);
     if let Some(kind) = kind {
         state.open_box.link.set(None);
         state.begin_open(reading(kind), navigation_id);

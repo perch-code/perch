@@ -3043,8 +3043,10 @@ fn plan(spans: &[Span], refs: Option<Refs>) -> Plan {
     for (range, url) in urls {
         let target = refs
             .and_then(|refs| {
-                refs.commit_target(&url)
-                    .or_else(|| Some(refs.file_target(refs.file_for_url(&url)?)))
+                refs.commit_target(&url).or_else(|| {
+                    let file = refs.file_target(refs.file_for_url(&url)?);
+                    Some(file.written_as(url.clone()))
+                })
             })
             .unwrap_or(Target::Url(url));
         plan.links.push((range, target));
@@ -4482,6 +4484,7 @@ mod tests {
         Target::Local {
             tip: tip.into(),
             open: std::rc::Rc::new(|| {}),
+            link: None,
         }
     }
 

@@ -1158,22 +1158,27 @@ pub fn show_settings() {
 /// the keyboard, which is the one it was clicked in. Whether it was one:
 /// anything else, or a link with no window to open it, is the browser's.
 pub fn open_link(url: &str) -> bool {
-    let Some(app) = app() else {
-        return false;
-    };
+    link_window()
+        .is_some_and(|window| crate::ui::open_box::open_link(window.state, &window.backend, url))
+}
+
+/// Whether [`open_link`] would open `url` here rather than leave it for
+/// the browser.
+pub fn opens_link(url: &str) -> bool {
+    link_window().is_some_and(|window| crate::ui::open_box::opens_here(window.state, url))
+}
+
+/// The window that last had the keyboard, or the first, which opens a
+/// link to a pull request or an issue.
+fn link_window() -> Option<Window> {
+    let app = app()?;
     let focused = app.focused.get();
-    let window = {
-        let windows = app.windows.borrow();
-        windows
-            .iter()
-            .find(|w| Some(w.raise) == focused)
-            .or(windows.first())
-            .cloned()
-    };
-    match window {
-        Some(window) => crate::ui::open_box::open_link(window.state, &window.backend, url),
-        None => false,
-    }
+    let windows = app.windows.borrow();
+    windows
+        .iter()
+        .find(|w| Some(w.raise) == focused)
+        .or(windows.first())
+        .cloned()
 }
 
 /// Download a picture a comment shows, for every window.

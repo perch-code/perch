@@ -693,6 +693,7 @@ impl Refs {
         Target::Local {
             tip,
             open: Rc::new(move || refs.go(&link)),
+            link: None,
         }
     }
 
@@ -711,6 +712,7 @@ impl Refs {
             .commit_subject(&sha)
             .unwrap_or_else(|| url.to_string());
         let url = url.to_string();
+        let link = Some(url.clone());
         Some(Target::Local {
             tip,
             open: Rc::new(move || {
@@ -718,6 +720,7 @@ impl Refs {
                     crate::ui::widgets::open_in_browser(&url);
                 }
             }),
+            link,
         })
     }
 
@@ -747,6 +750,7 @@ impl Refs {
         Target::Local {
             tip,
             open: Rc::new(move || state.go_to_definitions(&name, &locations)),
+            link: None,
         }
     }
 
