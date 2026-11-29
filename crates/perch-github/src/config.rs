@@ -195,10 +195,10 @@ pub struct CodexConfig {
     /// Maximum top-level Codex processes.
     #[serde(default = "default_max_concurrent_runs")]
     pub max_concurrent_runs: usize,
-    /// Whether Codex's commands run in its sandbox (`read-only` /
-    /// `workspace-write`). Off uses `danger-full-access` (`untrusted`
-    /// approvals in Work; unrestricted shell in read-only runs because
-    /// Codex has no command allowlist).
+    /// Whether Codex's commands run in its sandbox, under Perch's
+    /// read-only or Work permission profile. Off uses `danger-full-access`
+    /// (`untrusted` approvals in Work; unrestricted shell in read-only
+    /// runs because Codex has no command allowlist).
     #[serde(default = "default_sandbox")]
     pub sandbox: bool,
     /// The effort names each model takes, from the catalog, keyed by

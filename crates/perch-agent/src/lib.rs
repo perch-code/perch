@@ -497,6 +497,16 @@ fn nested_git(worktree: &std::path::Path) -> PathBuf {
 /// repository's, which that one's `commondir` names. Empty for a
 /// checkout whose `.git` is a directory inside it.
 pub fn linked_git_dirs(worktree: &std::path::Path) -> Vec<PathBuf> {
+    linked_git_dir_names(worktree)
+        .into_iter()
+        .map(|(_, real)| real)
+        .collect()
+}
+
+/// [`linked_git_dirs`], each beside the path as written: the `.git`
+/// file's and `commondir`'s own words, which is the name git reaches the
+/// directory by.
+fn linked_git_dir_names(worktree: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
     let Ok(pointer) = std::fs::read_to_string(worktree.join(".git")) else {
         return Vec::new();
     };
@@ -504,9 +514,10 @@ pub fn linked_git_dirs(worktree: &std::path::Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let gitdir = worktree.join(gitdir.trim());
-    let mut dirs = vec![real_path(&gitdir)];
+    let mut dirs = vec![(lexical_path(&gitdir), real_path(&gitdir))];
     if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
-        dirs.push(real_path(&gitdir.join(common.trim())));
+        let common = gitdir.join(common.trim());
+        dirs.push((lexical_path(&common), real_path(&common)));
     }
     dirs
 }
@@ -518,11 +529,24 @@ pub fn linked_git_dirs(worktree: &std::path::Path) -> Vec<PathBuf> {
 /// are as written, relative ones against the objects directory naming
 /// them.
 pub fn alternate_object_dirs(worktree: &std::path::Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for (_, real) in alternate_object_dir_names(worktree) {
+        if !dirs.contains(&real) {
+            dirs.push(real);
+        }
+    }
+    dirs
+}
+
+/// [`alternate_object_dirs`], each beside the path as its alternates
+/// file writes it. A directory two files name differently comes under
+/// each name.
+fn alternate_object_dir_names(worktree: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
     let common = match linked_git_dirs(worktree).pop() {
         Some(dir) => dir,
         None => worktree.join(".git"),
     };
-    let mut found: Vec<PathBuf> = Vec::new();
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut next = vec![common.join("objects")];
     for _ in 0..=5 {
         let mut borrowed = Vec::new();
@@ -534,10 +558,17 @@ pub fn alternate_object_dirs(worktree: &std::path::Path) -> Vec<PathBuf> {
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                let dir = real_path(&objects.join(line));
-                if dir.is_dir() && !found.contains(&dir) {
-                    found.push(dir.clone());
-                    borrowed.push(dir);
+                let written = objects.join(line);
+                let dir = real_path(&written);
+                if !dir.is_dir() {
+                    continue;
+                }
+                if !found.iter().any(|(_, real)| *real == dir) {
+                    borrowed.push(dir.clone());
+                }
+                let name = (lexical_path(&written), dir);
+                if !found.contains(&name) {
+                    found.push(name);
                 }
             }
         }
@@ -576,8 +607,8 @@ const PRIVATE_HOME_DIRS: [&str; 10] = [
 /// uses, as a repository can live in Documents. Each folder comes as
 /// given and, if a symlink, resolved, since Claude Code matches its
 /// `Read` rules on the path the agent names. Each path comes once, as two
-/// folders can resolve to one and Codex refuses a profile that names a
-/// path twice. Empty off macOS, where these folders are not guarded.
+/// folders can resolve to one. Empty off macOS, where these folders are
+/// not guarded, or when `HOME` is not an absolute path.
 pub(crate) fn private_dirs(cwd: &std::path::Path, keep: &[PathBuf]) -> Vec<PathBuf> {
     match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
         Some(home) if cfg!(target_os = "macos") => {
@@ -592,28 +623,98 @@ fn private_dirs_in(
     cwd: &std::path::Path,
     keep: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let needed: Vec<PathBuf> = std::iter::once(real_path(cwd))
-        .chain(keep.iter().map(|path| real_path(path)))
-        .chain(linked_git_dirs(cwd))
-        .chain(alternate_object_dirs(cwd))
-        .collect();
     let mut dirs = Vec::new();
-    for name in PRIVATE_HOME_DIRS {
-        let given = home.join(name);
-        let real = real_path(&given);
-        if needed
-            .iter()
-            .any(|path| path.starts_with(&given) || path.starts_with(&real))
-        {
-            continue;
-        }
-        for dir in [real, given] {
+    for (given, real) in private_folders(home, cwd, keep) {
+        for dir in real.into_iter().chain([given]) {
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }
         }
     }
     dirs
+}
+
+/// The [`PRIVATE_HOME_DIRS`] as Codex's sandbox takes them: resolved
+/// targets only (never a symlink, which bubblewrap refuses to mount over,
+/// and Seatbelt matches resolved vnodes), each path once, and none nested
+/// inside another denied folder (bubblewrap refuses to create mount
+/// parents inside a read-only deny mount, such as `Documents` moved into
+/// `Library/Mobile Documents`).
+fn codex_private_dirs(cwd: &std::path::Path, keep: &[PathBuf]) -> Vec<PathBuf> {
+    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        Some(home) if cfg!(target_os = "macos") => {
+            codex_private_dirs_in(std::path::Path::new(&home), cwd, keep)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn codex_private_dirs_in(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    keep: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for real in private_folders(home, cwd, keep)
+        .into_iter()
+        .filter_map(|(_, real)| real)
+    {
+        if !dirs.contains(&real) {
+            dirs.push(real);
+        }
+    }
+    let all = dirs.clone();
+    dirs.retain(|dir| !all.iter().any(|anc| dir != anc && dir.starts_with(anc)));
+    dirs
+}
+
+/// The [`PRIVATE_HOME_DIRS`] under `home` that hold nothing a run in
+/// `cwd` with `keep` needs: each as named and, beside it, resolved. A
+/// folder that is a symlink to nowhere has no resolved path; one that
+/// does not exist resolves under the resolved `home`. None when `home`
+/// is not absolute, as a relative path would be read against `cwd`.
+fn private_folders(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    keep: &[PathBuf],
+) -> Vec<(PathBuf, Option<PathBuf>)> {
+    if !home.is_absolute() {
+        return Vec::new();
+    }
+    let home = lexical_path(home);
+    let real_home = real_path(&home);
+    let needed = needed_paths(cwd, keep);
+    PRIVATE_HOME_DIRS
+        .iter()
+        .filter_map(|name| {
+            let given = home.join(name);
+            let dangling = || {
+                std::fs::symlink_metadata(&given).is_ok_and(|meta| meta.file_type().is_symlink())
+            };
+            let real = match std::fs::canonicalize(&given) {
+                Ok(real) => Some(real),
+                Err(_) if dangling() => None,
+                Err(_) => Some(real_home.join(name)),
+            };
+            let kept = needed.iter().any(|path| {
+                path.starts_with(&given) || real.as_ref().is_some_and(|real| path.starts_with(real))
+            });
+            (!kept).then_some((given, real))
+        })
+        .collect()
+}
+
+/// Every spelling, as given and with symlinks resolved, of the paths a
+/// run in `cwd` with `keep` reads: a symlink in a private folder pointing
+/// outside it is still traversed under that private folder's name.
+fn needed_paths(cwd: &std::path::Path, keep: &[PathBuf]) -> Vec<PathBuf> {
+    std::iter::once(cwd)
+        .chain(keep.iter().map(PathBuf::as_path))
+        .map(|path| (lexical_path(path), real_path(path)))
+        .chain(linked_git_dir_names(cwd))
+        .chain(alternate_object_dir_names(cwd))
+        .flat_map(|(written, real)| [written, real])
+        .collect()
 }
 
 /// Claude Code's `Read` deny rules for `dirs`, the folders and all below
@@ -871,13 +972,13 @@ pub(crate) fn codex_read_entries(
         .collect()
 }
 
-/// The [`private_dirs`] as Codex profile entries. `deny` stops reads as
-/// well as writes.
+/// The [`codex_private_dirs`] as Codex profile entries. `deny` stops
+/// reads as well as writes.
 fn codex_private_entries(
     cwd: &std::path::Path,
     keep: &[PathBuf],
 ) -> impl Iterator<Item = (String, &'static str)> {
-    private_dirs(cwd, keep)
+    codex_private_dirs(cwd, keep)
         .into_iter()
         .map(|dir| (dir.to_string_lossy().into_owned(), "deny"))
 }
@@ -957,6 +1058,26 @@ fn isolation_args_with(settings: String) -> Vec<String> {
 /// the path as given when it cannot be resolved.
 fn real_path(path: &std::path::Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` with `.`, `..` and trailing separators folded without following
+/// symlinks.
+fn lexical_path(path: &std::path::Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                _ => out.push(component),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Whether an optional directory can be advertised and granted together.
@@ -1176,8 +1297,8 @@ pub struct RunSpec {
     pub mode: Mode,
     /// Directories outside `cwd` the run is given to read.
     pub read_dirs: Vec<PathBuf>,
-    /// Whether Claude Code's and Gemini's shell runs in its sandbox:
-    /// `[agent] sandbox`. Codex and OpenCode keep their own.
+    /// Whether the backend's OS sandbox is enabled (per-agent `sandbox`
+    /// setting for Claude Code, Codex, and Gemini). OpenCode has none.
     pub sandbox: bool,
 }
 
@@ -4520,11 +4641,156 @@ mod tests {
     }
 
     #[test]
+    fn a_symlink_inside_a_private_folder_keeps_that_folder_open() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+
+        let real_repo = outside.join("repo");
+        std::fs::create_dir_all(real_repo.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(real_repo.join(".git/worktrees/wt/commondir"), "../..").unwrap();
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        let repo_link = home.join("Documents/repo");
+        std::os::unix::fs::symlink(&real_repo, &repo_link).unwrap();
+
+        // A worktree named through a symlink in Documents keeps Documents open.
+        for dirs in [
+            private_dirs_in(&home, &repo_link, &[]),
+            codex_private_dirs_in(&home, &repo_link, &[]),
+        ] {
+            assert!(!dirs.contains(&home.join("Documents")), "{dirs:?}");
+            assert!(dirs.contains(&home.join("Desktop")), "{dirs:?}");
+        }
+
+        // So does a shared read directory named through a symlink in Downloads.
+        let real_logs = outside.join("logs");
+        std::fs::create_dir_all(&real_logs).unwrap();
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        let logs_link = home.join("Downloads/logs");
+        std::os::unix::fs::symlink(&real_logs, &logs_link).unwrap();
+        for dirs in [
+            private_dirs_in(&home, &outside, std::slice::from_ref(&logs_link)),
+            codex_private_dirs_in(&home, &outside, std::slice::from_ref(&logs_link)),
+        ] {
+            assert!(!dirs.contains(&home.join("Downloads")), "{dirs:?}");
+            assert!(dirs.contains(&home.join("Documents")), "{dirs:?}");
+        }
+
+        // And a linked worktree whose .git file or alternates traverse a
+        // symlink in Pictures or Movies keeps those folders open for git.
+        let wt = outside.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(home.join("Pictures")).unwrap();
+        let git_link = home.join("Pictures/repo");
+        std::os::unix::fs::symlink(&real_repo, &git_link).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}", git_link.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+        let real_alt = outside.join("alt-objects");
+        std::fs::create_dir_all(&real_alt).unwrap();
+        std::fs::create_dir_all(home.join("Movies")).unwrap();
+        let alt_link = home.join("Movies/alt-objects");
+        std::os::unix::fs::symlink(&real_alt, &alt_link).unwrap();
+        std::fs::create_dir_all(real_repo.join(".git/objects/info")).unwrap();
+        std::fs::write(
+            real_repo.join(".git/objects/info/alternates"),
+            format!("{}\n", alt_link.display()),
+        )
+        .unwrap();
+        for dirs in [
+            private_dirs_in(&home, &wt, &[]),
+            codex_private_dirs_in(&home, &wt, &[]),
+        ] {
+            assert!(!dirs.contains(&home.join("Pictures")), "{dirs:?}");
+            assert!(!dirs.contains(&home.join("Movies")), "{dirs:?}");
+            assert!(dirs.contains(&home.join("Music")), "{dirs:?}");
+        }
+    }
+
+    #[test]
+    fn codex_private_dirs_resolve_symlinks_and_drop_nested_denies() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let real_home = root.join("real-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        let home_link = root.join("home-link");
+        std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        // Relative HOME produces nothing rather than relative profile keys.
+        assert!(private_dirs_in(std::path::Path::new("rel/home"), &work, &[]).is_empty());
+        assert!(codex_private_dirs_in(std::path::Path::new("rel/home"), &work, &[]).is_empty());
+
+        // Documents and Desktop moved into iCloud Drive, Pictures a dangling
+        // symlink, and Music + Movies pointing at one external folder.
+        let cloud_docs = real_home.join("Library/Mobile Documents/com~apple~CloudDocs/Documents");
+        let cloud_desk = real_home.join("Library/Mobile Documents/com~apple~CloudDocs/Desktop");
+        std::fs::create_dir_all(&cloud_docs).unwrap();
+        std::fs::create_dir_all(&cloud_desk).unwrap();
+        std::os::unix::fs::symlink(&cloud_docs, real_home.join("Documents")).unwrap();
+        std::os::unix::fs::symlink(&cloud_desk, real_home.join("Desktop")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), real_home.join("Pictures")).unwrap();
+        let media = root.join("external-media");
+        std::fs::create_dir_all(&media).unwrap();
+        for name in ["Movies", "Music"] {
+            std::os::unix::fs::symlink(&media, real_home.join(name)).unwrap();
+        }
+
+        // Outside iCloud Drive: Library/Mobile Documents covers cloud_docs and
+        // cloud_desk, symlinks and dangling links are omitted, and non-existent
+        // folders under a symlinked HOME still resolve under real_home.
+        let dirs = codex_private_dirs_in(&home_link, &work, &[]);
+        assert!(
+            dirs.contains(&real_home.join("Library/Mobile Documents")),
+            "{dirs:?}"
+        );
+        assert!(!dirs.contains(&cloud_docs), "{dirs:?}");
+        assert!(!dirs.contains(&cloud_desk), "{dirs:?}");
+        assert!(
+            dirs.contains(&real_home.join("Library/CloudStorage")),
+            "{dirs:?}"
+        );
+        assert_eq!(
+            dirs.iter().filter(|dir| **dir == media).count(),
+            1,
+            "{dirs:?}"
+        );
+        for dir in &dirs {
+            assert!(
+                !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()),
+                "symlink in Codex deny list: {dir:?}"
+            );
+            assert!(
+                !dirs.iter().any(|anc| dir != anc && dir.starts_with(anc)),
+                "nested deny in Codex list: {dir:?} in {dirs:?}"
+            );
+        }
+
+        // Working inside iCloud-synced Desktop opens Desktop and
+        // Library/Mobile Documents, leaving cloud_docs itself denied.
+        let desk_repo = real_home.join("Desktop/repo");
+        std::fs::create_dir_all(&desk_repo).unwrap();
+        let dirs = codex_private_dirs_in(&real_home, &desk_repo, &[]);
+        assert!(
+            !dirs.contains(&real_home.join("Library/Mobile Documents")),
+            "{dirs:?}"
+        );
+        assert!(!dirs.contains(&cloud_desk), "{dirs:?}");
+        assert!(dirs.contains(&cloud_docs), "{dirs:?}");
+    }
+
+    #[test]
     fn a_question_denies_the_private_folders_and_work_keeps_them() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let private = private_dirs(&cwd, &[]);
+        let codex_private = codex_private_dirs(&cwd, &[]);
         assert_eq!(private.is_empty(), !cfg!(target_os = "macos"));
+        assert_eq!(codex_private.is_empty(), !cfg!(target_os = "macos"));
         let rules: Vec<String> = private_read_rules(&private).collect();
         for mode in [Mode::Ask, Mode::Work(WorkGrant::default())] {
             let ask = mode == Mode::Ask;
@@ -4554,7 +4820,7 @@ mod tests {
             let filesystem = thread.config["permissions"][profile]["filesystem"]
                 .as_object()
                 .unwrap();
-            for dir in &private {
+            for dir in &codex_private {
                 let access = filesystem.get(dir.to_str().unwrap());
                 if ask {
                     assert_eq!(access, Some(&serde_json::json!("deny")), "{dir:?}");

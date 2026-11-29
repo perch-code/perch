@@ -1058,7 +1058,7 @@ during an Ask run.
   and Codex cannot read Desktop, Documents, Downloads, Movies, Music, Pictures,
   iCloud Drive and other cloud storage, or other apps’ data, so macOS does not
   ask you to let Perch into them. A folder stays readable when it holds the
-  repository, its git directories, or a directory Perch shares with the run.
+  repository, its Git directories, or a directory Perch shares with the run.
   Work runs keep access to these folders.
 - **Shell commands.** By default, Claude’s and Gemini’s (`agy`) sandboxes block
   network access and file writes, including writes inside the worktree. If the
@@ -1087,7 +1087,8 @@ during an Ask run.
   Code.
 
 These controls limit writes and tool use. An agent can still read files
-accessible to your account outside the worktree. The CLIs may also read
+accessible to your account outside the worktree, other than the private
+folders above on macOS. The CLIs may also read
 instructions in `CLAUDE.md`, `AGENTS.md`, and your user settings.
 
 ### Work
