@@ -1052,7 +1052,14 @@ during an Ask run.
   and `LS`. It can use `Bash` for `git diff`, `git log`, `git show`, and
   `git blame`. Perch explicitly denies `Edit`, `Write`, `MultiEdit`,
   `NotebookEdit`, `WebFetch`, and `WebSearch`. Other unapproved tools are
-  refused and show up in the activity log. Codex uses its `read-only` sandbox.
+  refused and show up in the activity log. Codex runs under a read-only
+  permission profile: it can read files and write nothing.
+- **Private folders (macOS).** Ask runs, reviews, and verifiers by Claude Code
+  and Codex cannot read Desktop, Documents, Downloads, Movies, Music, Pictures,
+  iCloud Drive and other cloud storage, or other apps’ data, so macOS does not
+  ask you to let Perch into them. A folder stays readable when it holds the
+  repository, its git directories, or a directory Perch shares with the run.
+  Work runs keep access to these folders.
 - **Shell commands.** By default, Claude’s and Gemini’s (`agy`) sandboxes block
   network access and file writes, including writes inside the worktree. If the
   sandbox cannot start, the run stops. Perch does not retry outside it. See

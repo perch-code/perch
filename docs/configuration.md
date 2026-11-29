@@ -48,7 +48,7 @@ change `token`, `worktrees_dir`, or an existing repository’s `github` and
 | `[agent.codex] effort` | `"high"` | Codex's default effort |
 | `[agent.codex] models` | Codex's own list | Codex models the picker offers |
 | `[agent.codex] max_concurrent_runs` | `4` | Maximum simultaneous Codex runs |
-| `[agent.codex] sandbox` | `true` | Run Codex commands in its sandbox (`read-only` / `workspace-write`). Off uses `danger-full-access`. |
+| `[agent.codex] sandbox` | `true` | Run Codex commands in its sandbox, under Perch's read-only or Work permission profile. Off uses `danger-full-access`. |
 | `[agent.gemini] binary` | `"agy"` | Antigravity CLI executable, a name on `PATH` or a path |
 | `[agent.gemini] effort` | `"high"` | Gemini's default effort |
 | `[agent.gemini] models` | `agy`'s own list | Gemini models the picker offers |
