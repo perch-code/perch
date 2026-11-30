@@ -505,7 +505,8 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 state,
                 objc2_app_kit::NSEvent::modifierFlags_class(),
             );
-            focus_backend.set_window_key(true)
+            focus_backend.set_window_key(true);
+            focus_backend.reconnect_if_waiting();
         })
         .on_event_cont(el::WindowLostFocus, move |_, _| {
             // A key given to a shortcut, still down, comes up elsewhere.

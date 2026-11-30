@@ -11,10 +11,13 @@
 //! something it can't work without, with a button to Settings, where each
 //! check says what to run.
 
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
+use floem::action::TimerToken;
 use floem::prelude::*;
-use floem::reactive::SignalWith;
+use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, Container, Decorators, Empty, Stack};
 
 use crate::backend::{Backend, EngineLink};
@@ -25,11 +28,28 @@ use crate::ui::widgets::{action_button, sidebar_glyph};
 use perch_engine::host::HostCheck;
 use perch_engine::wire::remote::other_said;
 
+/// Ceiling to whole seconds so sub-second waits display as 1s rather than 0s.
+fn retry_seconds(remaining: Duration) -> u64 {
+    if remaining.is_zero() {
+        return 0;
+    }
+    remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+}
+
 /// What the strip says, and the line under it, for how the connection
 /// stands and what the host's engine found missing; `None` while it is up
 /// to the app's own build with nothing required missing, or with the
 /// engine in process.
+#[cfg(test)]
 pub fn said(link: &EngineLink, checks: &[HostCheck]) -> Option<(String, Option<String>)> {
+    said_with_countdown(link, checks, None)
+}
+
+fn said_with_countdown(
+    link: &EngineLink,
+    checks: &[HostCheck],
+    remaining: Option<Duration>,
+) -> Option<(String, Option<String>)> {
     match link {
         EngineLink::Up {
             host, other: None, ..
@@ -77,11 +97,25 @@ pub fn said(link: &EngineLink, checks: &[HostCheck]) -> Option<(String, Option<S
             retry_in,
             ever,
             other: None,
+            retrying,
         } => {
-            let headline = match (ever, retry_in) {
-                (_, None) => format!("Perch can't connect to {host}."),
-                (true, Some(_)) => format!("Disconnected from {host}. Reconnecting…"),
-                (false, Some(_)) => format!("Can't connect to {host}. Trying again…"),
+            let secs = (!*retrying)
+                .then(|| retry_in.map(|w| retry_seconds(remaining.unwrap_or(w))))
+                .flatten();
+            let headline = match (ever, *retrying, secs) {
+                (true, true, _) | (true, false, Some(0)) => {
+                    format!("Disconnected from {host}. Reconnecting…")
+                }
+                (false, true, _) | (false, false, Some(0)) => {
+                    format!("Can't connect to {host}. Trying again…")
+                }
+                (true, false, Some(secs)) => {
+                    format!("Disconnected from {host}. Retrying in {secs}s…")
+                }
+                (false, false, Some(secs)) => {
+                    format!("Can't connect to {host}. Retrying in {secs}s…")
+                }
+                (_, false, None) => format!("Perch can't connect to {host}."),
             };
             Some((headline, Some(why.clone()).filter(|why| !why.is_empty())))
         }
@@ -109,13 +143,81 @@ fn can_restart(link: &EngineLink) -> bool {
     )
 }
 
+fn schedule_countdown(
+    deadline: Instant,
+    expected_gen: u64,
+    generation: Rc<Cell<u64>>,
+    timer: Rc<Cell<Option<TimerToken>>>,
+    remaining: RwSignal<Option<Duration>>,
+) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return;
+    }
+    let step = if left.subsec_nanos() == 0 {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_nanos(u64::from(left.subsec_nanos())) + Duration::from_millis(5)
+    };
+    let next_timer = timer.clone();
+    let token = floem::action::exec_after(step, move |_| {
+        if generation.get() != expected_gen || remaining.try_get_untracked().is_none() {
+            return;
+        }
+        next_timer.set(None);
+        let now_left = deadline.saturating_duration_since(Instant::now());
+        remaining.set(Some(now_left));
+        if !now_left.is_zero() {
+            schedule_countdown(deadline, expected_gen, generation, next_timer, remaining);
+        }
+    });
+    if token != TimerToken::INVALID {
+        timer.set(Some(token));
+    }
+}
+
 /// The strip, hidden while there is nothing to say.
 pub fn banner(state: AppState, backend: Rc<Backend>) -> impl IntoView {
+    let remaining = RwSignal::new(None::<Duration>);
+    let timer = Rc::new(Cell::new(None::<TimerToken>));
+    let generation = Rc::new(Cell::new(0u64));
+    Effect::new({
+        let timer = timer.clone();
+        let generation = generation.clone();
+        move |_| {
+            if let Some(pending) = timer.take() {
+                pending.cancel();
+            }
+            let expected_gen = generation.get().wrapping_add(1);
+            generation.set(expected_gen);
+            let wait = state.link.with(|link| match link {
+                Some(EngineLink::Down {
+                    retry_in: Some(wait),
+                    retrying: false,
+                    other: None,
+                    ..
+                }) => Some(*wait),
+                _ => None,
+            });
+            remaining.set(wait);
+            if let Some(wait) = wait.filter(|w| !w.is_zero()) {
+                schedule_countdown(
+                    Instant::now() + wait,
+                    expected_gen,
+                    generation.clone(),
+                    timer.clone(),
+                    remaining,
+                );
+            }
+        }
+    });
     let said_now = move || {
+        let left = remaining.get();
         state.host_checks.with(|checks| {
-            state
-                .link
-                .with(|link| link.as_ref().and_then(|link| said(link, checks)))
+            state.link.with(|link| {
+                link.as_ref()
+                    .and_then(|link| said_with_countdown(link, checks, left))
+            })
         })
     };
     let setup = move || {
@@ -189,6 +291,12 @@ pub fn banner(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         )
         .style(move |s| s.margin_left(12.0).apply_if(!setup(), |s| s.hide())),
     ))
+    .on_cleanup(move || {
+        generation.set(generation.get().wrapping_add(1));
+        if let Some(pending) = timer.take() {
+            pending.cancel();
+        }
+    })
     .debug_name("link-banner")
     .style(move |s| {
         s.items_center()
@@ -266,7 +374,6 @@ fn install_progress(state: AppState) -> impl IntoView {
 mod tests {
     use super::*;
     use floem::headless::{HeadlessHarness, TestRoot};
-    use floem::reactive::SignalUpdate;
     use std::time::Duration;
 
     /// What the strip says with no host checks heard.
@@ -336,6 +443,7 @@ mod tests {
             retry_in: Some(Duration::from_secs(1)),
             ever: true,
             other: None,
+            retrying: false,
         };
         assert!(!needs_setup(&down, &missing));
 
@@ -395,6 +503,7 @@ mod tests {
             retry_in: Some(Duration::from_secs(1)),
             ever: true,
             other: None,
+            retrying: false,
         }));
         assert!(shown(&mut harness, "link-banner-why"));
         assert!(shown(&mut harness, "link-reconnect"));
@@ -462,6 +571,7 @@ mod tests {
             retry_in: None,
             ever: false,
             other: None,
+            retrying: false,
         }));
         assert!(shown(&mut harness, "link-reconnect"));
         assert!(!shown(&mut harness, "link-install-progress"));
@@ -480,28 +590,72 @@ mod tests {
 
     #[test]
     fn the_strip_says_what_happened_and_why() {
-        let down = |ever, retry_in| EngineLink::Down {
+        let down = |ever, retry_in, retrying| EngineLink::Down {
             host: "halo".into(),
             why: "ssh: connect to host halo port 22: Operation timed out".into(),
             retry_in,
             ever,
             other: None,
+            retrying,
         };
         assert_eq!(
-            said_(&down(true, Some(Duration::from_secs(2)))),
+            said_(&down(true, Some(Duration::from_secs(2)), false)),
+            Some((
+                "Disconnected from halo. Retrying in 2s…".to_string(),
+                Some("ssh: connect to host halo port 22: Operation timed out".to_string())
+            ))
+        );
+        assert_eq!(
+            said_(&down(false, Some(Duration::from_secs(1)), false))
+                .unwrap()
+                .0,
+            "Can't connect to halo. Retrying in 1s…"
+        );
+        // Sub-second waits round up to 1s; zero or active retrying says it is retrying now.
+        assert_eq!(
+            said_(&down(true, Some(Duration::from_millis(20)), false))
+                .unwrap()
+                .0,
+            "Disconnected from halo. Retrying in 1s…"
+        );
+        assert_eq!(
+            said_(&down(true, Some(Duration::ZERO), false)).unwrap().0,
+            "Disconnected from halo. Reconnecting…"
+        );
+        assert_eq!(
+            said_(&down(true, None, true)),
             Some((
                 "Disconnected from halo. Reconnecting…".to_string(),
                 Some("ssh: connect to host halo port 22: Operation timed out".to_string())
             ))
         );
         assert_eq!(
-            said_(&down(false, Some(Duration::from_secs(1)))).unwrap().0,
+            said_(&down(false, None, true)).unwrap().0,
             "Can't connect to halo. Trying again…"
+        );
+        assert!(can_retry(&down(true, None, true)));
+        // Halted state ignores any stale countdown override.
+        assert_eq!(
+            said_with_countdown(&down(true, None, false), &[], Some(Duration::from_secs(5)))
+                .unwrap()
+                .0,
+            "Perch can't connect to halo."
+        );
+        // Countdown override replaces the initial retry_in while waiting.
+        assert_eq!(
+            said_with_countdown(
+                &down(true, Some(Duration::from_secs(10)), false),
+                &[],
+                Some(Duration::from_millis(3200)),
+            )
+            .unwrap()
+            .0,
+            "Disconnected from halo. Retrying in 4s…"
         );
         // A refused protocol says which side to update, in its reason, and
         // that no more tries are coming.
         assert_eq!(
-            said_(&down(true, None)).unwrap().0,
+            said_(&down(true, None, false)).unwrap().0,
             "Perch can't connect to halo."
         );
         assert_eq!(
@@ -528,7 +682,7 @@ mod tests {
                 None
             ))
         );
-        assert!(can_retry(&down(true, None)));
+        assert!(can_retry(&down(true, None, false)));
         assert!(!can_retry(&EngineLink::Connecting {
             host: "halo".into()
         }));
@@ -542,6 +696,7 @@ mod tests {
             retry_in: None,
             ever: false,
             other: Some(older(1)),
+            retrying: false,
         };
         let (headline, why) = said_(&refused).unwrap();
         assert_eq!(

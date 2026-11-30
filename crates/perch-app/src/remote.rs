@@ -41,6 +41,37 @@ pub fn stay_awake_for_the_host() {
     }
 }
 
+/// Notifies `woke` whenever macOS wakes from sleep so remote connections
+/// waiting in backoff can retry right away.
+#[cfg(target_os = "macos")]
+pub fn watch_wake(woke: floem::ext_event::ExtSendTrigger) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};
+
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    let block = RcBlock::new(move |_| floem::ext_event::register_ext_trigger(woke));
+    // SAFETY: no object filter or queue, and the block only hands a
+    // `Send` trigger to floem, from whichever thread AppKit posts on.
+    let observer = unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+                None,
+                &block,
+            )
+    };
+    // The center holds the block until the observer is removed, which is
+    // never.
+    std::mem::forget(observer);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn watch_wake(_woke: floem::ext_event::ExtSendTrigger) {}
+
 impl Place {
     /// The SSH destination for a remote environment.
     pub fn host(&self) -> Option<String> {

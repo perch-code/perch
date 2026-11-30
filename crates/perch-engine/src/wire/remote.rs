@@ -14,8 +14,9 @@
 //!   window told off for what the reader did not do: which window has the
 //!   keyboard is kept and said once connected, and a comment's picture is
 //!   asked for again by the app.
-//! - Tries are made 1 s apart at first, doubling to 30 s between, and the
-//!   reader can ask for one now, which gives up a try under way. A try
+//! - Tries are made immediately once when a steady connection drops, then
+//!   1 s apart at first, doubling to 10 s between, and the reader can ask
+//!   for one now, which gives up a try under way. A try
 //!   that has no answer in [`Backoff::answer`] is given up: a host that
 //!   does not answer, or a login shell that ate the hello. A connection
 //!   that ends within [`Backoff::steady`] of being made does not start the
@@ -148,7 +149,7 @@ impl Default for Backoff {
     fn default() -> Self {
         Backoff {
             first: Duration::from_secs(1),
-            last: Duration::from_secs(30),
+            last: Duration::from_secs(10),
             answer: Duration::from_secs(30),
             steady: Duration::from_secs(60),
         }
@@ -198,6 +199,9 @@ struct Linked {
     /// The build the reader asked a restart for, while it is not yet
     /// under way.
     restart: Option<String>,
+    /// Wakes an active backoff sleep without cancelling an in-flight dial or
+    /// waking a halted error: set only while sleeping in backoff.
+    waiting: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Default for Linked {
@@ -209,6 +213,7 @@ impl Default for Linked {
             starting: Some(Vec::new()),
             offer: None,
             restart: None,
+            waiting: None,
         }
     }
 }
@@ -332,6 +337,14 @@ impl Link {
         }
     }
 
+    /// Wake a backoff sleep, if one is currently waiting. Never cancels an
+    /// in-flight dial/handshake and never wakes a halted link.
+    pub(crate) fn retry_if_waiting(&self) {
+        if let Some(wake) = self.linked().waiting.take() {
+            let _ = wake.send(());
+        }
+    }
+
     /// Restart the engine offered, unless none is: the strip's Restart.
     pub(crate) fn restart_now(&self) {
         let mut linked = self.linked();
@@ -408,6 +421,7 @@ impl Link {
         let mut linked = self.linked();
         linked.to = None;
         linked.offer = None;
+        linked.waiting = None;
         let dropped = linked.starting.take().unwrap_or_default();
         let windows: BTreeSet<WindowId> = dropped.into_iter().map(|(window, _)| window).collect();
         for window in windows {
@@ -423,24 +437,42 @@ impl Link {
 
     /// Not connected for `why`, which trying again cannot help: no more
     /// tries until the reader asks for one, or for the restart of `other`
-    /// offered. False once nobody is listening.
-    async fn halt(&self, why: String, ever: bool, other: Option<OtherEngine>) -> bool {
+    /// offered. `None` once nobody is listening.
+    async fn halt(&self, why: String, ever: bool, other: Option<OtherEngine>) -> Option<Replace> {
         self.down();
         self.offering(&mut self.linked(), other.as_ref());
         if !self.say(EngineLink::Down {
             host: self.host.clone(),
-            why,
+            why: why.clone(),
             retry_in: None,
             ever,
             other,
+            retrying: false,
         }) {
-            return false;
+            return None;
         }
-        tokio::select! {
+        let woken = tokio::select! {
             () = self.disconnected() => false,
             () = self.retry.notified() => true,
             () = self.restart.notified() => true,
+        };
+        if !woken {
+            return None;
         }
+        let next = self.after_wake();
+        if next != Replace::Always
+            && !self.say(EngineLink::Down {
+                host: self.host.clone(),
+                why,
+                retry_in: None,
+                ever,
+                other: None,
+                retrying: true,
+            })
+        {
+            return None;
+        }
+        Some(next)
     }
 }
 
@@ -543,6 +575,7 @@ async fn keep_connected(
             None => {
                 tracing::info!(host, "trying again now, as asked");
                 (replace, installed) = (asked, just_installed);
+                wait = backoff.first;
                 continue;
             }
             Some(Err(why)) => {
@@ -570,6 +603,7 @@ async fn keep_connected(
                         let _ = hang_up().await;
                         tracing::info!(host, "trying again now, as asked");
                         (replace, installed) = (asked, just_installed);
+                        wait = backoff.first;
                         continue;
                     }
                     Some(Err(_)) => {
@@ -655,10 +689,12 @@ async fn keep_connected(
                                 }
                             }
                         };
-                        // A connection that lasted starts the waits again;
-                        // one that ended at once, an engine failing as it
-                        // is asked for everything say, keeps doubling them.
-                        if since.elapsed() >= backoff.steady {
+                        // A connection that lasted starts the waits again and
+                        // tries at once; one that ended at once, an engine
+                        // failing as it is asked for everything say, keeps
+                        // doubling them.
+                        let was_steady = since.elapsed() >= backoff.steady;
+                        if was_steady {
                             wait = backoff.first;
                         }
                         link.down();
@@ -669,9 +705,24 @@ async fn keep_connected(
                             let _ = hang_up().await;
                             continue;
                         }
-                        hang_up()
+                        let why = hang_up()
                             .await
-                            .unwrap_or_else(|| "The connection was lost.".to_string())
+                            .unwrap_or_else(|| "The connection was lost.".to_string());
+                        if was_steady {
+                            tracing::warn!(host, %why, "lost connection to the engine; reconnecting now");
+                            if !link.say(EngineLink::Down {
+                                host: host.clone(),
+                                why,
+                                retry_in: None,
+                                ever: true,
+                                other: None,
+                                retrying: true,
+                            }) {
+                                return;
+                            }
+                            continue;
+                        }
+                        why
                     }
                     Some(Ok(Err(WireError::Refused(reason, about)))) => {
                         let _ = hang_up().await;
@@ -714,10 +765,10 @@ async fn keep_connected(
                             ),
                             Judged::Use => (reason, None),
                         };
-                        if !link.halt(why, ever, other).await {
+                        let Some(next) = link.halt(why, ever, other).await else {
                             return;
-                        }
-                        (replace, replaced) = (link.after_wake(), false);
+                        };
+                        (replace, replaced) = (next, false);
                         wait = backoff.first;
                         continue;
                     }
@@ -747,10 +798,10 @@ async fn keep_connected(
                 ..seen.other.clone()
             };
             let why = "Perch would have restarted it to run its own, but it is in use.".to_string();
-            if !link.halt(why, ever, Some(other)).await {
+            let Some(next) = link.halt(why, ever, Some(other)).await else {
                 return;
-            }
-            (replace, replaced) = (link.after_wake(), false);
+            };
+            (replace, replaced) = (next, false);
             wait = backoff.first;
             continue;
         }
@@ -779,10 +830,10 @@ async fn keep_connected(
             }
             Some(Err(Failed { why, lasting: true })) => {
                 tracing::warn!(host, %why, "perchd could not be put on the host");
-                if !link.halt(why, ever, None).await {
+                let Some(next) = link.halt(why, ever, None).await else {
                     return;
-                }
-                (replace, replaced) = (link.after_wake(), false);
+                };
+                (replace, replaced) = (next, false);
                 wait = backoff.first;
                 continue;
             }
@@ -790,27 +841,54 @@ async fn keep_connected(
         };
         tracing::warn!(host, %why, ?wait, "not connected to the engine");
         link.down();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+        link.linked().waiting = Some(wake_tx);
         if !link.say(EngineLink::Down {
             host: host.clone(),
-            why,
+            why: why.clone(),
             retry_in: Some(wait),
             ever,
             other: None,
+            retrying: false,
         }) {
+            link.linked().waiting = None;
             return;
         }
         let asked_now = tokio::select! {
-            () = link.disconnected() => return,
+            () = link.disconnected() => {
+                link.linked().waiting = None;
+                return;
+            }
             () = tokio::time::sleep(wait) => false,
             () = link.retry.notified() => true,
+            Ok(()) = wake_rx => true,
             () = link.restart.notified() => true,
         };
-        if asked_now {
-            (replace, replaced) = (link.after_wake(), false);
-        } else if unanswered {
-            (replace, replacing) = (asked, seen);
+        link.linked().waiting = None;
+        let restarting = if asked_now {
+            let next = link.after_wake();
+            (replace, replaced) = (next, false);
+            wait = backoff.first;
+            next == Replace::Always
+        } else {
+            if unanswered {
+                (replace, replacing) = (asked, seen);
+            }
+            wait = backoff.after(wait);
+            false
+        };
+        if !restarting
+            && !link.say(EngineLink::Down {
+                host: host.clone(),
+                why,
+                retry_in: None,
+                ever,
+                other: None,
+                retrying: true,
+            })
+        {
+            return;
         }
-        wait = backoff.after(wait);
     }
 }
 
@@ -1449,7 +1527,7 @@ mod tests {
     use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 
     #[test]
-    fn the_wait_doubles_from_a_second_to_half_a_minute() {
+    fn the_wait_doubles_from_a_second_to_ten_seconds() {
         let backoff = Backoff::default();
         let mut wait = backoff.first;
         let mut waits = vec![wait];
@@ -1459,7 +1537,7 @@ mod tests {
         }
         assert_eq!(
             waits.iter().map(Duration::as_secs).collect::<Vec<_>>(),
-            [1, 2, 4, 8, 16, 30, 30]
+            [1, 2, 4, 8, 10, 10, 10]
         );
     }
 
@@ -1571,6 +1649,10 @@ mod tests {
         /// Let the client in as the engine `about` says.
         async fn welcome_as(&mut self, connection: u64, about: &About) {
             self.hello().await;
+            self.send_welcome(connection, about).await;
+        }
+
+        async fn send_welcome(&mut self, connection: u64, about: &About) {
             self.answer(Answer::Welcome(Welcome {
                 protocol: PROTOCOL,
                 engine_version: about.engine_version.clone(),
@@ -2119,7 +2201,12 @@ mod tests {
             far.command().await;
             drop(far);
             loop {
-                if let EngineLink::Down { retry_in, .. } = next_link(&events).await {
+                if let EngineLink::Down {
+                    retrying: false,
+                    retry_in,
+                    ..
+                } = next_link(&events).await
+                {
                     waits.push(retry_in.unwrap());
                     break;
                 }
@@ -2442,7 +2529,12 @@ mod tests {
         // The next try asks again, and installs again.
         drop(pipes.next().await);
         loop {
-            if let EngineLink::Down { retry_in, .. } = next_link(&events).await {
+            if let EngineLink::Down {
+                retrying: false,
+                retry_in,
+                ..
+            } = next_link(&events).await
+            {
                 assert_eq!(retry_in, Some(QUICK.first * 2));
                 break;
             }
@@ -2617,11 +2709,14 @@ mod tests {
         (backend, events, pipes)
     }
 
-    /// The next link that is not Connecting.
+    /// The next link that is not Connecting or actively dialing a retry.
     async fn next_said(events: &std::sync::mpsc::Receiver<(WindowId, Event)>) -> EngineLink {
         loop {
             let link = next_link(events).await;
-            if !matches!(link, EngineLink::Connecting { .. }) {
+            if !matches!(
+                link,
+                EngineLink::Connecting { .. } | EngineLink::Down { retrying: true, .. }
+            ) {
                 return link;
             }
         }
@@ -3118,6 +3213,211 @@ mod tests {
             EngineLink::Up { other: None, .. }
         ));
         assert_eq!(*pipes.asked.lock().unwrap(), [Replace::No]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steady_connection_that_drops_retries_at_once() {
+        let (dial, mut pipes) = pipes();
+        let backoff = Backoff {
+            first: Duration::from_secs(30),
+            last: Duration::from_secs(30),
+            answer: Duration::from_secs(10),
+            steady: Duration::from_millis(30),
+        };
+        let (_backend, events) = link(
+            "halo",
+            dial,
+            None,
+            backoff,
+            &tokio::runtime::Handle::current(),
+        );
+        let mut far = pipes.next().await;
+        far.welcome(1).await;
+        while !matches!(next_link(&events).await, EngineLink::Up { .. }) {}
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(far);
+
+        let EngineLink::Down {
+            ever,
+            retrying,
+            retry_in,
+            ..
+        } = next_link(&events).await
+        else {
+            panic!("expected Down");
+        };
+        assert!(ever);
+        assert!(retrying);
+        assert_eq!(retry_in, None);
+
+        // Second dial starts at once rather than waiting 30s.
+        let dial2 = pipes.next().await;
+        assert_eq!(pipes.dials(), 2);
+        drop(dial2);
+
+        let EngineLink::Down {
+            ever,
+            retrying,
+            retry_in,
+            ..
+        } = next_link(&events).await
+        else {
+            panic!("expected Down backoff");
+        };
+        assert!(ever);
+        assert!(!retrying);
+        assert_eq!(retry_in, Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_from_sleep_resets_backoff_and_marks_retrying() {
+        let (dial, pipes) = pipes();
+        *pipes.failing.lock().unwrap() = Some("offline".into());
+        let backoff = Backoff {
+            first: Duration::from_millis(400),
+            last: Duration::from_secs(30),
+            answer: Duration::from_secs(10),
+            steady: Duration::from_secs(10),
+        };
+        let (backend, events) = link(
+            "halo",
+            dial,
+            None,
+            backoff,
+            &tokio::runtime::Handle::current(),
+        );
+        // Fail #1 -> sleep first (400ms).
+        assert!(matches!(
+            next_said(&events).await,
+            EngineLink::Down {
+                retrying: false,
+                retry_in: Some(d),
+                ..
+            } if d == backoff.first
+        ));
+        // Auto-wake -> retrying: true.
+        assert!(matches!(
+            next_link(&events).await,
+            EngineLink::Down {
+                retrying: true,
+                retry_in: None,
+                ..
+            }
+        ));
+        // Fail #2 -> sleep 800ms.
+        assert!(matches!(
+            next_link(&events).await,
+            EngineLink::Down {
+                retrying: false,
+                retry_in: Some(d),
+                ..
+            } if d == backoff.first * 2
+        ));
+
+        backend.reconnect();
+        // Immediate wake emits retrying: true, dials #3, and resets next wait to first.
+        assert!(matches!(
+            next_link(&events).await,
+            EngineLink::Down {
+                retrying: true,
+                retry_in: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            next_link(&events).await,
+            EngineLink::Down {
+                retrying: false,
+                retry_in: Some(d),
+                ..
+            } if d == backoff.first
+        ));
+        assert_eq!(pipes.dials(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_if_waiting_wakes_backoff_without_cancelling_dials_or_halted_links() {
+        let (dial, mut pipes) = pipes();
+        *pipes.failing.lock().unwrap() = Some("offline".into());
+        let backoff = Backoff {
+            first: Duration::from_secs(30),
+            last: Duration::from_secs(30),
+            answer: Duration::from_secs(10),
+            steady: Duration::from_secs(10),
+        };
+        let (backend, events) = link(
+            "halo",
+            dial,
+            None,
+            backoff,
+            &tokio::runtime::Handle::current(),
+        );
+        assert!(matches!(
+            next_said(&events).await,
+            EngineLink::Down {
+                retrying: false,
+                retry_in: Some(d),
+                ..
+            } if d == backoff.first
+        ));
+
+        // While sleeping in backoff, reconnect_if_waiting wakes immediately.
+        *pipes.failing.lock().unwrap() = None;
+        backend.reconnect_if_waiting();
+        assert!(matches!(
+            next_link(&events).await,
+            EngineLink::Down {
+                retrying: true,
+                retry_in: None,
+                ..
+            }
+        ));
+        let mut stuck = pipes.next().await;
+        stuck.hello().await;
+        assert_eq!(pipes.dials(), 2);
+
+        // While handshake is in flight, reconnect_if_waiting does not cancel it.
+        backend.reconnect_if_waiting();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pipes.dials(), 2);
+
+        stuck.send_welcome(1, &engine(VERSION, VERSION, 0, 0)).await;
+        assert!(matches!(next_link(&events).await, EngineLink::Up { .. }));
+
+        // While connected, reconnect_if_waiting is a no-op.
+        backend.reconnect_if_waiting();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pipes.dials(), 2);
+        drop(stuck);
+
+        // While halted (protocol refused), reconnect_if_waiting does not retry.
+        let (dial, mut halted_pipes) = super::tests::pipes();
+        let (halted_backend, halted_events) = link(
+            "halo",
+            dial,
+            None,
+            QUICK,
+            &tokio::runtime::Handle::current(),
+        );
+        let mut far = halted_pipes.next().await;
+        far.hello().await;
+        far.answer(Answer::Refused {
+            reason: "Update the app.".into(),
+            about: About::default(),
+        })
+        .await;
+        assert!(matches!(
+            next_said(&halted_events).await,
+            EngineLink::Down {
+                retrying: false,
+                retry_in: None,
+                ..
+            }
+        ));
+        halted_backend.reconnect_if_waiting();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(halted_pipes.dials(), 1);
     }
 
     /// The connection script, run as ssh would have the login shell run

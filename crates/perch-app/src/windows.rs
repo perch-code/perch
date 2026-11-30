@@ -238,6 +238,8 @@ fn start(session: Rc<Session>) {
         // which is the one under the pointer as a rule.
         let swiped = floem::ext_event::create_trigger();
         crate::swipes::watch(swiped);
+        let woke = floem::ext_event::create_trigger();
+        crate::remote::watch_wake(woke);
         #[cfg(target_os = "macos")]
         watch_command_key();
         Effect::new(move |_| {
@@ -247,6 +249,13 @@ fn start(session: Rc<Session>) {
                     travel_in_focused(back);
                 }
             });
+        });
+        Effect::new(move |ran: Option<()>| {
+            woke.track();
+            if ran.is_none() {
+                return;
+            }
+            Effect::untrack(reconnect_waiting_remotes);
         });
         floem::action::exec_after(STAR_ASK_AFTER, |_| star_due());
         watch_client_file(None);
@@ -494,6 +503,22 @@ pub fn client_settings_written() {
         for env in remote {
             refresh_client_settings(&env);
         }
+    }
+}
+
+fn reconnect_waiting_remotes() {
+    let Some(app) = app() else {
+        return;
+    };
+    let remote: Vec<_> = app
+        .environments
+        .borrow()
+        .values()
+        .filter(|env| env.host.is_some())
+        .cloned()
+        .collect();
+    for env in remote {
+        env.backend.reconnect_if_waiting();
     }
 }
 
@@ -1923,6 +1948,7 @@ mod tests {
                 retry_in: None,
                 ever: true,
                 other: None,
+                retrying: false,
             },
         ));
         assert!(matches!(

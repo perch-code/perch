@@ -1855,9 +1855,11 @@ home directory on that host.
 - **Copy Path** copies the path on the host.
 
 If the connection drops, the window keeps your place and shows the last SSH
-error. Click **Reconnect** to retry immediately. Perch also retries after one
-second, then two, doubling the delay up to 30 seconds. An attempt times out
-after 30 seconds. A connection that drops within a minute keeps its retry delay.
+error. After a steady connection drops, Perch retries immediately in the
+background while showing the bar, then backs off from one second up to 10
+seconds. It also retries right away when a window gains focus, when macOS wakes
+from sleep, or when you click **Reconnect**. An attempt times out after 30
+seconds. A connection that drops within a minute keeps its retry delay.
 
 While disconnected, Perch tells you when it cannot send a comment or command. If
 you ask to open an item during the first connection attempt, Perch opens it if

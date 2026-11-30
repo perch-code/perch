@@ -2027,10 +2027,14 @@ pub enum EngineLink {
         #[serde(default)]
         other: Option<OtherEngine>,
     },
-    /// Not connected, and why. The next try is in `retry_in`; `None` when
-    /// no more are made until the reader asks, as after the engine refused
-    /// the app's protocol. `ever` when it had been connected. `other` when
-    /// the engine that refused is another build than the app's.
+    /// Not connected, and why.
+    /// - `retrying: true, retry_in: None`: actively dialing a retry right now.
+    /// - `retrying: false, retry_in: Some(d)`: waiting `d` before the next retry.
+    /// - `retrying: false, retry_in: None`: halted until the reader asks, as
+    ///   after the engine refused the app's protocol.
+    ///
+    /// `ever` when it had been connected. `other` when the engine that refused
+    /// is another build than the app's.
     Down {
         host: String,
         why: String,
@@ -2038,6 +2042,9 @@ pub enum EngineLink {
         ever: bool,
         #[serde(default)]
         other: Option<OtherEngine>,
+        /// True while a background retry dial/handshake is actively in flight.
+        #[serde(default)]
+        retrying: bool,
     },
 }
 
@@ -3079,6 +3086,14 @@ impl Backend {
     pub fn reconnect(&self) {
         if let Some(link) = &self.link {
             link.retry_now();
+        }
+    }
+
+    /// Retry now if the remote link is sleeping between backoff tries.
+    /// Does nothing when connected, already dialing, halted, or in process.
+    pub fn reconnect_if_waiting(&self) {
+        if let Some(link) = &self.link {
+            link.retry_if_waiting();
         }
     }
 

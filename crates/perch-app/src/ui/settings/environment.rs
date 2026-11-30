@@ -82,6 +82,7 @@ fn current_environment(state: crate::state::AppState, host: Option<String>) -> R
             use crate::backend::EngineLink;
             state.link.with(|link| {
                 match link {
+                    Some(EngineLink::Down { retrying: true, .. }) => "Reconnecting over SSH…",
                     Some(EngineLink::Down { .. }) => "Disconnected",
                     Some(EngineLink::Installing { .. }) => "Installing the remote engine…",
                     Some(EngineLink::Restarting { .. }) => "Restarting the remote engine…",
