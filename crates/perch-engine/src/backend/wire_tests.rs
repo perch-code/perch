@@ -47,6 +47,22 @@ fn commands_cross_the_wire_whole() {
             name: Some("mine".into()),
         },
         Command::RevokeGrants { repo: "a/b".into() },
+        Command::WantGitHubPreview {
+            key: "subject:a/b#7".into(),
+            target: perch_github::GitHubLink::Subject {
+                repo: "a/b".into(),
+                number: 7,
+            },
+        },
+        Command::WantCodePreview {
+            key: "k".into(),
+            item_id: "i".into(),
+            path: "src/lib.rs".into(),
+            outside: None,
+            line: Some(12),
+            end_line: Some(15),
+            base: false,
+        },
     ] {
         round_trip(&command);
     }
@@ -154,6 +170,45 @@ fn events_cross_the_wire_whole() {
         panic!("not a picture");
     };
     assert_eq!(&*picture, b"png");
+
+    let Event::GitHubPreview { key, answer } = round_trip(&Event::GitHubPreview {
+        key: "subject:a/b#7".into(),
+        answer: LinkPreviewAnswer::Found(perch_github::GitHubPreview::Issue {
+            repo: "a/b".into(),
+            number: 7,
+            title: "Fix bug".into(),
+            state: perch_github::SubjectState::IssueOpen,
+            author_login: "alice".into(),
+            author_avatar_url: String::new(),
+            created_at: None,
+            closed_at: None,
+            body_excerpt: "Details".into(),
+            labels: Vec::new(),
+            comments: 2,
+        }),
+    }) else {
+        panic!("not a github preview");
+    };
+    assert_eq!(key, "subject:a/b#7");
+    assert!(matches!(answer, LinkPreviewAnswer::Found(_)));
+
+    let Event::CodePreview { key, answer } = round_trip(&Event::CodePreview {
+        key: "k".into(),
+        answer: CodePreviewAnswer::Found(CodePreview {
+            path: "src/lib.rs".into(),
+            outside: None,
+            start_line: 10,
+            focus_start: Some(12),
+            focus_end: Some(12),
+            lines: vec!["fn main() {}".into()],
+            total_lines: 20,
+            binary: false,
+        }),
+    }) else {
+        panic!("not a code preview");
+    };
+    assert_eq!(key, "k");
+    assert!(matches!(answer, CodePreviewAnswer::Found(_)));
 }
 
 #[test]
@@ -1212,4 +1267,105 @@ async fn a_stopping_engine_declines_new_connections_and_answers_stopping() {
     served.await.unwrap().unwrap();
 
     engine.shutdown();
+}
+
+#[tokio::test]
+async fn code_preview_reads_worktree_lines_rejects_traversal_and_flags_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().join("wt");
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    let content = (1..=20)
+        .map(|n| format!("pub fn f_{n}() {{}}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(wt.join("src/mem_table.rs"), &content).unwrap();
+    std::fs::write(wt.join("src/bin.dat"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+
+    let slot = Arc::new(std::sync::Mutex::new(Some(ReviewContext {
+        checkout: perch_git::Checkout {
+            worktree: wt.clone(),
+            bare: dir.path().join("bare"),
+            branch: "main".into(),
+            head_sha: "HEAD".into(),
+            stale: None,
+            merge_base: "HEAD".into(),
+        },
+        checkout_state: CheckoutState::Ready,
+        files: Arc::new(Vec::new()),
+        scope: perch_git::Scope::Branch,
+        since: None,
+        scope_gen: 1,
+        navigation_id: 1,
+        item_id: "item-1".into(),
+        pull_request: None,
+        body: None,
+        issue: None,
+        review_snapshot_id: None,
+        review_group_id: None,
+        review_request_id: None,
+    })));
+    let preparer = Arc::new(Preparer::new(Store::new(dir.path().join("store")), None));
+    let servers: Servers = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+    // Valid file with target line returns windowed snippet.
+    let answer = load_code_preview(
+        preparer.clone(),
+        slot.clone(),
+        servers.clone(),
+        "item-1",
+        "src/mem_table.rs",
+        None,
+        Some(10),
+        None,
+        false,
+    )
+    .await;
+    match answer {
+        CodePreviewAnswer::Found(preview) => {
+            assert_eq!(preview.path, "src/mem_table.rs");
+            assert_eq!(preview.start_line, 8);
+            assert_eq!(preview.focus_start, Some(10));
+            assert_eq!(preview.focus_end, Some(10));
+            assert_eq!(preview.total_lines, 20);
+            assert!(!preview.binary);
+            assert_eq!(preview.lines[2], "pub fn f_10() {}");
+        }
+        other => panic!("expected Found, got {other:?}"),
+    }
+
+    // Path traversal is refused.
+    let traversal = load_code_preview(
+        preparer.clone(),
+        slot.clone(),
+        servers.clone(),
+        "item-1",
+        "../secret.txt",
+        None,
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(traversal, CodePreviewAnswer::Unavailable);
+
+    // Binary files are flagged without returning garbage text.
+    let binary = load_code_preview(
+        preparer,
+        slot,
+        servers,
+        "item-1",
+        "src/bin.dat",
+        None,
+        None,
+        None,
+        false,
+    )
+    .await;
+    match binary {
+        CodePreviewAnswer::Found(preview) => {
+            assert!(preview.binary);
+            assert!(preview.lines.is_empty());
+        }
+        other => panic!("expected binary Found, got {other:?}"),
+    }
 }

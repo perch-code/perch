@@ -7,6 +7,7 @@ pub mod feedback;
 pub mod history;
 pub mod items;
 pub mod link;
+pub mod link_preview;
 pub mod menu;
 pub mod nav_row;
 pub mod new_work;

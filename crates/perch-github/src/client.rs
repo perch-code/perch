@@ -2878,6 +2878,122 @@ impl GitHub {
             .map_err(|e| Error::Decode(e.to_string()))
     }
 
+    /// Lightweight preview for a GitHub URL (issue, pull request, commit,
+    /// discussion, release, blob or repository). Returns `Ok(None)` when
+    /// GitHub has no resource at that address.
+    pub async fn link_preview(
+        &self,
+        target: &crate::link_preview::GitHubLink,
+    ) -> Result<Option<crate::link_preview::GitHubPreview>, Error> {
+        use crate::link_preview::{
+            CommitData, DiscussionData, GitHubLink, GitHubPreview, ReleaseData, RepositoryData,
+            SubjectData, COMMIT_QUERY, DISCUSSION_QUERY, PREVIEW_CODE_LINES, RELEASE_QUERY,
+            REPOSITORY_QUERY, SUBJECT_QUERY,
+        };
+        let repo = target.repo();
+        let (owner, name) = repo_parts(repo)?;
+        match target {
+            GitHubLink::Subject { number, .. } => {
+                let Ok(num) = i64::try_from(*number) else {
+                    return Ok(None);
+                };
+                let payload = serde_json::json!({
+                    "query": SUBJECT_QUERY,
+                    "variables": { "owner": owner, "name": name, "number": num },
+                });
+                let (data, _) = self
+                    .graphql_partial::<SubjectData>(&payload, "link_preview:subject")
+                    .await?;
+                Ok(data.and_then(|d| d.into_preview(repo)))
+            }
+            GitHubLink::Commit { sha, .. } => {
+                let payload = serde_json::json!({
+                    "query": COMMIT_QUERY,
+                    "variables": { "owner": owner, "name": name, "expression": sha },
+                });
+                let (data, _) = self
+                    .graphql_partial::<CommitData>(&payload, "link_preview:commit")
+                    .await?;
+                Ok(data.and_then(|d| d.into_preview(repo)))
+            }
+            GitHubLink::Discussion { number, .. } => {
+                let Ok(num) = i64::try_from(*number) else {
+                    return Ok(None);
+                };
+                let payload = serde_json::json!({
+                    "query": DISCUSSION_QUERY,
+                    "variables": { "owner": owner, "name": name, "number": num },
+                });
+                let (data, _) = self
+                    .graphql_partial::<DiscussionData>(&payload, "link_preview:discussion")
+                    .await?;
+                Ok(data.and_then(|d| d.into_preview(repo)))
+            }
+            GitHubLink::Release { tag, .. } => {
+                let payload = serde_json::json!({
+                    "query": RELEASE_QUERY,
+                    "variables": { "owner": owner, "name": name, "tag": tag },
+                });
+                let (data, _) = self
+                    .graphql_partial::<ReleaseData>(&payload, "link_preview:release")
+                    .await?;
+                Ok(data.and_then(|d| d.into_preview(repo)))
+            }
+            GitHubLink::Repository { .. } => {
+                let payload = serde_json::json!({
+                    "query": REPOSITORY_QUERY,
+                    "variables": { "owner": owner, "name": name },
+                });
+                let (data, _) = self
+                    .graphql_partial::<RepositoryData>(&payload, "link_preview:repo")
+                    .await?;
+                Ok(data.and_then(|d| d.into_preview(repo)))
+            }
+            GitHubLink::Blob {
+                rev,
+                path,
+                line,
+                end_line,
+                ..
+            } => match self.file_text(repo, rev, path).await? {
+                Ok(text) => {
+                    let (start_line, focus_start, focus_end, lines, total_lines) =
+                        crate::link_preview::slice_lines(
+                            &text,
+                            *line,
+                            *end_line,
+                            PREVIEW_CODE_LINES,
+                        );
+                    Ok(Some(GitHubPreview::Blob {
+                        repo: repo.to_string(),
+                        rev: rev.clone(),
+                        path: path.clone(),
+                        start_line,
+                        focus_start,
+                        focus_end,
+                        lines,
+                        total_lines,
+                        binary: false,
+                    }))
+                }
+                Err(crate::commits::Unreadable::Binary) => Ok(Some(GitHubPreview::Blob {
+                    repo: repo.to_string(),
+                    rev: rev.clone(),
+                    path: path.clone(),
+                    start_line: 1,
+                    focus_start: None,
+                    focus_end: None,
+                    lines: Vec::new(),
+                    total_lines: 0,
+                    binary: true,
+                })),
+                Err(crate::commits::Unreadable::Missing | crate::commits::Unreadable::TooLarge) => {
+                    Ok(None)
+                }
+            },
+        }
+    }
+
     /// Download a release's file, whole, into memory.
     ///
     /// It's asked of the API, with the token when that's api.github.com,

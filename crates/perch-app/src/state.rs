@@ -3523,6 +3523,12 @@ impl AppState {
             }
             Event::Picture { url, downloaded } => crate::review::images::received(url, downloaded),
             Event::Profile { login, answer } => crate::ui::profile_card::arrived(login, answer),
+            Event::GitHubPreview { key, answer } => {
+                crate::ui::link_preview::github_arrived(key, answer)
+            }
+            Event::CodePreview { key, answer } => {
+                crate::ui::link_preview::code_arrived(key, answer)
+            }
             Event::Participants(found) => {
                 self.participants.update(|m| m.extend(found));
             }

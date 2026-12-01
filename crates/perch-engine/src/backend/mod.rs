@@ -663,6 +663,22 @@ pub enum Command {
     WantProfile {
         login: String,
     },
+    /// Ask GitHub for a hover preview of a link, for every window.
+    WantGitHubPreview {
+        key: String,
+        target: perch_github::GitHubLink,
+    },
+    /// Read a short code snippet around a file or symbol link in the open
+    /// checkout for its hover preview card.
+    WantCodePreview {
+        key: String,
+        item_id: String,
+        path: String,
+        outside: Option<String>,
+        line: Option<usize>,
+        end_line: Option<usize>,
+        base: bool,
+    },
 
     /// Who decides an item's Work requests from now on, over config.
     SetApprovals {
@@ -1066,6 +1082,39 @@ pub enum ProfileAnswer {
     Failed,
 }
 
+/// What came of asking GitHub for a hover preview of a link.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LinkPreviewAnswer {
+    Found(perch_github::GitHubPreview),
+    /// GitHub has no resource at that address.
+    NotFound,
+    /// It could not be asked: to ask again the next time.
+    Failed,
+}
+
+/// A short snippet of code from a file in or outside the checkout, for
+/// hovering a code link.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodePreview {
+    pub path: String,
+    pub outside: Option<String>,
+    /// 1-based line number of `lines[0]`.
+    pub start_line: usize,
+    /// 1-based inclusive range of the target line(s) to highlight.
+    pub focus_start: Option<usize>,
+    pub focus_end: Option<usize>,
+    pub lines: Vec<String>,
+    pub total_lines: usize,
+    pub binary: bool,
+}
+
+/// What came of reading a code snippet for a hover preview.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CodePreviewAnswer {
+    Found(CodePreview),
+    Unavailable,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Avatar {
@@ -1077,6 +1126,16 @@ pub enum Event {
     Profile {
         login: String,
         answer: ProfileAnswer,
+    },
+    /// What GitHub said of a link's hover preview.
+    GitHubPreview {
+        key: String,
+        answer: LinkPreviewAnswer,
+    },
+    /// What came of reading a code snippet for a hovered code link.
+    CodePreview {
+        key: String,
+        answer: CodePreviewAnswer,
     },
     /// What came of downloading a picture a comment shows.
     Picture {
@@ -1927,6 +1986,7 @@ impl Event {
                 | Event::IssueHome { .. }
                 | Event::FileLoaded { .. }
                 | Event::FileFailed { .. }
+                | Event::CodePreview { .. }
                 | Event::CommitsReady { .. }
                 | Event::ScopeReady { .. }
                 | Event::CommentThreads { .. }
@@ -3937,6 +3997,36 @@ impl Backend {
         });
     }
 
+    /// Ask GitHub for a hover preview of a link.
+    pub fn want_github_preview(&self, key: String, target: perch_github::GitHubLink) {
+        let _ = self
+            .commands
+            .send(Command::WantGitHubPreview { key, target });
+    }
+
+    /// Read a short code snippet for a hovered code link.
+    #[allow(clippy::too_many_arguments)]
+    pub fn want_code_preview(
+        &self,
+        key: String,
+        item_id: String,
+        path: String,
+        outside: Option<String>,
+        line: Option<usize>,
+        end_line: Option<usize>,
+        base: bool,
+    ) {
+        let _ = self.commands.send(Command::WantCodePreview {
+            key,
+            item_id,
+            path,
+            outside,
+            line,
+            end_line,
+            base,
+        });
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) {
         let _ = self.commands.send(Command::SetMeta {
             key: key.to_string(),
@@ -5935,6 +6025,36 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             }
             Command::WantPicture { url } => ctx.want_picture(url),
             Command::WantProfile { login } => ctx.want_profile(login),
+            Command::WantGitHubPreview { key, target } => ctx.want_github_preview(key, target),
+            Command::WantCodePreview {
+                key,
+                item_id,
+                path,
+                outside,
+                line,
+                end_line,
+                base,
+            } => {
+                let preparer = ctx.preparer.clone();
+                let checkout = checkout.clone();
+                let language_servers = language_servers.clone();
+                let events = ctx.events.clone();
+                tokio::spawn(async move {
+                    let answer = load_code_preview(
+                        preparer,
+                        checkout,
+                        language_servers,
+                        &item_id,
+                        &path,
+                        outside,
+                        line,
+                        end_line,
+                        base,
+                    )
+                    .await;
+                    let _ = events.send(Event::CodePreview { key, answer });
+                });
+            }
             Command::SetApprovals { item_id, approvals } => {
                 if let Ok(mut picks) = ctx.approval_picks.lock() {
                     picks.insert(item_id, approvals);
@@ -7637,6 +7757,40 @@ impl Ctx {
                 }
             };
             let _ = ctx.events.send(Event::Profile { login, answer });
+        });
+    }
+
+    /// Ask GitHub for a lightweight preview of `target`, and fetch the
+    /// author's avatar when one is returned.
+    fn want_github_preview(&self, key: String, target: perch_github::GitHubLink) {
+        let Some(github) = self.github() else {
+            let _ = self.events.send(Event::GitHubPreview {
+                key,
+                answer: LinkPreviewAnswer::Failed,
+            });
+            return;
+        };
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let Ok(permit) = ctx.avatars.acquire().await else {
+                return;
+            };
+            let found = github.link_preview(&target).await;
+            drop(permit);
+            let answer = match found {
+                Ok(Some(preview)) => {
+                    if let Some(avatar) = preview.avatar_url() {
+                        ctx.want_avatars([avatar.to_string()]);
+                    }
+                    LinkPreviewAnswer::Found(preview)
+                }
+                Ok(None) => LinkPreviewAnswer::NotFound,
+                Err(e) => {
+                    tracing::debug!(error = %e, key, "github link preview fetch failed");
+                    LinkPreviewAnswer::Failed
+                }
+            };
+            let _ = ctx.events.send(Event::GitHubPreview { key, answer });
         });
     }
 
@@ -22085,6 +22239,164 @@ struct Shown {
     text: Option<String>,
     /// The scope generation it was loaded under.
     scope_gen: u64,
+}
+
+/// Read a short code snippet for a hovered file or symbol link without
+/// opening a tab or starting a language server.
+#[allow(clippy::too_many_arguments)]
+async fn load_code_preview(
+    preparer: Arc<Preparer>,
+    slot: Arc<std::sync::Mutex<Option<ReviewContext>>>,
+    servers: Servers,
+    item_id: &str,
+    path: &str,
+    outside: Option<String>,
+    line: Option<usize>,
+    end_line: Option<usize>,
+    base: bool,
+) -> CodePreviewAnswer {
+    if outside.is_some() {
+        let read = if perch_lsp::server::is_class_file(path) {
+            let jdtls = servers
+                .lock()
+                .await
+                .get(&perch_lsp::ServerKind::Jdtls)
+                .cloned();
+            match jdtls {
+                Some(jdtls) => match jdtls.class_file_contents(path).await {
+                    Some(text) => Ok(text.into_bytes()),
+                    None => return CodePreviewAnswer::Unavailable,
+                },
+                None => return CodePreviewAnswer::Unavailable,
+            }
+        } else {
+            tokio::fs::read(path).await
+        };
+        let Ok(bytes) = read else {
+            return CodePreviewAnswer::Unavailable;
+        };
+        if bytes.len() > MAX_FILE_BYTES {
+            return CodePreviewAnswer::Unavailable;
+        }
+        return match String::from_utf8(bytes) {
+            Ok(text) => {
+                let (start_line, focus_start, focus_end, lines, total_lines) =
+                    perch_github::link_preview::slice_lines(
+                        &text,
+                        line,
+                        end_line,
+                        perch_github::link_preview::PREVIEW_CODE_LINES,
+                    );
+                CodePreviewAnswer::Found(CodePreview {
+                    path: path.to_string(),
+                    outside,
+                    start_line,
+                    focus_start,
+                    focus_end,
+                    lines,
+                    total_lines,
+                    binary: false,
+                })
+            }
+            Err(_) => CodePreviewAnswer::Found(CodePreview {
+                path: path.to_string(),
+                outside,
+                start_line: 1,
+                focus_start: None,
+                focus_end: None,
+                lines: Vec::new(),
+                total_lines: 0,
+                binary: true,
+            }),
+        };
+    }
+
+    // Refuse paths that could escape the worktree.
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|part| part.is_empty() || part == "..")
+    {
+        return CodePreviewAnswer::Unavailable;
+    }
+
+    let snapshot = slot.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .filter(|context| context.item_id == item_id)
+            .map(|context| {
+                (
+                    context.checkout.clone(),
+                    context.files.clone(),
+                    context.scope.clone(),
+                )
+            })
+    });
+    let Some((checkout, changed, scope)) = snapshot else {
+        return CodePreviewAnswer::Unavailable;
+    };
+
+    let entry = changed.iter().find(|f| f.path == path);
+    let (base_rev, head_rev) = scope.sides(&checkout.merge_base, &checkout.head_sha);
+    let git = preparer.git();
+
+    let text = if base {
+        match perch_git::read_side(git, &checkout.worktree, &base_rev, path).await {
+            Ok(Some(text)) if text.len() <= MAX_FILE_BYTES => Ok(text),
+            _ => return CodePreviewAnswer::Unavailable,
+        }
+    } else if let Some(entry) = entry {
+        if entry.status == perch_git::ChangeStatus::Deleted {
+            match perch_git::read_side(git, &checkout.worktree, &base_rev, path).await {
+                Ok(Some(text)) if text.len() <= MAX_FILE_BYTES => Ok(text),
+                _ => return CodePreviewAnswer::Unavailable,
+            }
+        } else {
+            match perch_git::read_side(git, &checkout.worktree, &head_rev, path).await {
+                Ok(Some(text)) if text.len() <= MAX_FILE_BYTES => Ok(text),
+                _ => return CodePreviewAnswer::Unavailable,
+            }
+        }
+    } else {
+        let Ok(bytes) = tokio::fs::read(checkout.worktree.join(path)).await else {
+            return CodePreviewAnswer::Unavailable;
+        };
+        if bytes.len() > MAX_FILE_BYTES {
+            return CodePreviewAnswer::Unavailable;
+        }
+        String::from_utf8(bytes).map_err(|_| ())
+    };
+
+    match text {
+        Ok(text) => {
+            let (start_line, focus_start, focus_end, lines, total_lines) =
+                perch_github::link_preview::slice_lines(
+                    &text,
+                    line,
+                    end_line,
+                    perch_github::link_preview::PREVIEW_CODE_LINES,
+                );
+            CodePreviewAnswer::Found(CodePreview {
+                path: path.to_string(),
+                outside: None,
+                start_line,
+                focus_start,
+                focus_end,
+                lines,
+                total_lines,
+                binary: false,
+            })
+        }
+        Err(()) => CodePreviewAnswer::Found(CodePreview {
+            path: path.to_string(),
+            outside: None,
+            start_line: 1,
+            focus_start: None,
+            focus_end: None,
+            lines: Vec::new(),
+            total_lines: 0,
+            binary: true,
+        }),
+    }
 }
 
 /// Load one file of the open checkout under its scope and send it to the

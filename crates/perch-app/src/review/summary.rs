@@ -867,6 +867,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                     .unwrap_or_default();
                 chips(closes, move |n| {
                     let (backend, repo) = (backend.clone(), repo.clone());
+                    let preview_url = format!("https://github.com/{repo}/issues/{n}");
                     let open = move || {
                         crate::ui::agents::dropdown::close(state, false);
                         // By number rather than by row: the issue may
@@ -874,11 +875,14 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                         let navigation_id = backend.open_subject(&repo, ItemKind::Issue, n);
                         app.begin_open("Reading the issue", navigation_id);
                     };
-                    chip(
-                        format!("#{n}"),
-                        theme::badge_bg,
-                        theme::fg_muted,
-                        Some(Rc::new(open)),
+                    crate::ui::link_preview::with_link_preview(
+                        chip(
+                            format!("#{n}"),
+                            theme::badge_bg,
+                            theme::fg_muted,
+                            Some(Rc::new(open)),
+                        ),
+                        crate::review::linked_text::Target::Url(preview_url),
                     )
                 })
             },

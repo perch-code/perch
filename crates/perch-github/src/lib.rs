@@ -14,6 +14,7 @@ pub mod config;
 mod config_edit;
 pub mod discussion;
 pub mod items;
+pub mod link_preview;
 pub mod mentions;
 pub mod model;
 pub mod pulls;
@@ -69,6 +70,7 @@ pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,
     Label, Subject as ItemSubject, SubjectKind as ItemKind,
 };
+pub use link_preview::{GitHubLink, GitHubPreview};
 pub use mentions::MentionableUser;
 pub use model::{
     is_app_avatar, Participant, Reason, Repository, RunSnapshot, Subject, SubjectKind,

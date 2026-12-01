@@ -37,17 +37,20 @@ pub use perch_engine::review::code_refs::{Found, NameAsk};
 
 use crate::review::linked_text::Target;
 use crate::review::model::{Located, ReviewState};
+use crate::ui::link_preview::Preview;
 
 // ---------------------------------------------------------------------
 // What is written
 // ---------------------------------------------------------------------
 
-/// A file someone named, as they wrote it, with the line and column after
-/// it when there are any, counted from one as an editor counts them.
+/// A file someone named, as they wrote it, with the line, optional end line,
+/// and column after it when there are any, counted from one as an editor
+/// counts them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenPlace {
     pub path: String,
     pub line: Option<usize>,
+    pub end_line: Option<usize>,
     pub column: Option<usize>,
 }
 
@@ -56,22 +59,23 @@ pub struct WrittenPlace {
 /// `#L17-L20`. A range opens at its start. `None` for anything a path
 /// would not be: a sentence, a URL, a type with its generics.
 pub fn written_place(text: &str) -> Option<WrittenPlace> {
-    let (path, line, column) = match text.split_once("#L") {
+    let (path, line, end_line, column) = match text.split_once("#L") {
         Some((path, anchor)) => {
-            let (line, column) = github_lines(anchor)?;
-            (path, Some(line), column)
+            let (line, end_line, column) = github_lines(anchor)?;
+            (path, Some(line), end_line, column)
         }
         None => match text.split_once(':') {
             Some((path, rest)) => {
-                let (line, column) = colon_lines(rest)?;
-                (path, Some(line), column)
+                let (line, end_line, column) = colon_lines(rest)?;
+                (path, Some(line), end_line, column)
             }
-            None => (text, None, None),
+            None => (text, None, None, None),
         },
     };
     is_path(path).then(|| WrittenPlace {
         path: path.to_string(),
         line,
+        end_line,
         column,
     })
 }
@@ -95,25 +99,31 @@ fn number(text: &str) -> Option<usize> {
 
 /// `17`, `17:5`, `17-20` or `17:5-20:3` after a path's colon, and a colon
 /// after that, as grep and the compiler leave one.
-fn colon_lines(rest: &str) -> Option<(usize, Option<usize>)> {
+fn colon_lines(rest: &str) -> Option<(usize, Option<usize>, Option<usize>)> {
     let rest = rest.strip_suffix(':').unwrap_or(rest);
     let (start, end) = match rest.split_once('-') {
         Some((start, end)) => (start, Some(end)),
         None => (rest, None),
     };
-    if let Some(end) = end {
-        if !end.split(':').all(|n| number(n).is_some()) {
-            return None;
+    let end_line = match end {
+        Some(end) => {
+            if !end.split(':').all(|n| number(n).is_some()) {
+                return None;
+            }
+            let first = end.split(':').next()?;
+            number(first)
         }
-    }
-    match start.split_once(':') {
-        Some((line, column)) => Some((number(line)?, Some(number(column)?))),
-        None => Some((number(start)?, None)),
-    }
+        None => None,
+    };
+    let (line, column) = match start.split_once(':') {
+        Some((line, column)) => (number(line)?, Some(number(column)?)),
+        None => (number(start)?, None),
+    };
+    Some((line, end_line.filter(|&e| e >= line), column))
 }
 
 /// `17`, `17-L20`, `17-20` or `17C5-L20C3` after GitHub's `#L`.
-fn github_lines(anchor: &str) -> Option<(usize, Option<usize>)> {
+fn github_lines(anchor: &str) -> Option<(usize, Option<usize>, Option<usize>)> {
     let one = |text: &str| -> Option<(usize, Option<usize>)> {
         match text.split_once('C') {
             Some((line, column)) => Some((number(line)?, Some(number(column)?))),
@@ -122,10 +132,14 @@ fn github_lines(anchor: &str) -> Option<(usize, Option<usize>)> {
     };
     match anchor.split_once('-') {
         Some((start, end)) => {
-            one(end.strip_prefix('L').unwrap_or(end))?;
-            one(start)
+            let (end_line, _) = one(end.strip_prefix('L').unwrap_or(end))?;
+            let (line, col) = one(start)?;
+            Some((line, (end_line >= line).then_some(end_line), col))
         }
-        None => one(anchor),
+        None => {
+            let (line, col) = one(anchor)?;
+            Some((line, None, col))
+        }
     }
 }
 
@@ -640,12 +654,13 @@ pub struct Refs {
     state: ReviewState,
 }
 
-/// A file a link opens, relative to the worktree, and the line and column
-/// it opens at, counted from one as written.
+/// A file a link opens, relative to the worktree, and the line, optional end
+/// line, and column it opens at, counted from one as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileLink {
     pub path: String,
     pub line: Option<usize>,
+    pub end_line: Option<usize>,
     pub column: Option<usize>,
 }
 
@@ -661,6 +676,7 @@ impl Refs {
         Some(FileLink {
             path,
             line: place.line,
+            end_line: place.end_line,
             column: place.column,
         })
     }
@@ -685,15 +701,25 @@ impl Refs {
 
     /// A link to a file: its tip says where it goes, and a click goes.
     pub fn file_target(&self, link: FileLink) -> Target {
-        let tip = match link.line {
-            Some(line) => format!("{}:{line}", link.path),
-            None => link.path.clone(),
+        let tip = match (link.line, link.end_line) {
+            (Some(line), Some(end)) if end > line => format!("{}:{line}-{end}", link.path),
+            (Some(line), _) => format!("{}:{line}", link.path),
+            (None, _) => link.path.clone(),
         };
+        let preview = Some(Preview::File {
+            state: self.state,
+            path: link.path.clone(),
+            outside: None,
+            line: link.line,
+            end_line: link.end_line,
+            base: false,
+        });
         let refs = *self;
         Target::Local {
             tip,
             open: Rc::new(move || refs.go(&link)),
             link: None,
+            preview,
         }
     }
 
@@ -713,6 +739,12 @@ impl Refs {
             .unwrap_or_else(|| url.to_string());
         let url = url.to_string();
         let link = Some(url.clone());
+        let preview = Some(Preview::Commit {
+            state,
+            repo,
+            sha: sha.clone(),
+            url: Some(url.clone()),
+        });
         Some(Target::Local {
             tip,
             open: Rc::new(move || {
@@ -721,6 +753,7 @@ impl Refs {
                 }
             }),
             link,
+            preview,
         })
     }
 
@@ -742,15 +775,33 @@ impl Refs {
 
     /// A link to a name's definitions: one opens, several open the panel.
     pub fn name_target(&self, name: String, locations: Arc<Vec<Located>>) -> Target {
-        let tip = match locations.as_slice() {
-            [one] => format!("{}:{}", one.path, one.line),
-            several => format!("{} definitions", several.len()),
+        let (tip, preview) = match locations.as_slice() {
+            [one] => (
+                format!("{}:{}", one.path, one.line),
+                Some(Preview::File {
+                    state: self.state,
+                    path: one.path.clone(),
+                    outside: one.outside.clone(),
+                    line: Some(one.line),
+                    end_line: None,
+                    base: one.base,
+                }),
+            ),
+            several => (
+                format!("{} definitions", several.len()),
+                Some(Preview::Definitions {
+                    state: self.state,
+                    name: name.clone(),
+                    locations: locations.clone(),
+                }),
+            ),
         };
         let state = self.state;
         Target::Local {
             tip,
             open: Rc::new(move || state.go_to_definitions(&name, &locations)),
             link: None,
+            preview,
         }
     }
 
@@ -898,10 +949,16 @@ pub(crate) fn located(path: &str, line: usize, character: usize) -> Located {
 mod tests {
     use super::*;
 
-    fn place(path: &str, line: Option<usize>, column: Option<usize>) -> Option<WrittenPlace> {
+    fn place(
+        path: &str,
+        line: Option<usize>,
+        end_line: Option<usize>,
+        column: Option<usize>,
+    ) -> Option<WrittenPlace> {
         Some(WrittenPlace {
             path: path.into(),
             line,
+            end_line,
             column,
         })
     }
@@ -941,35 +998,41 @@ mod tests {
     fn a_path_is_read_with_the_line_and_column_after_it() {
         assert_eq!(
             written_place("slatedb/src/gc.rs"),
-            place("slatedb/src/gc.rs", None, None)
+            place("slatedb/src/gc.rs", None, None, None)
         );
-        assert_eq!(written_place("gc.rs:17"), place("gc.rs", Some(17), None));
+        assert_eq!(
+            written_place("gc.rs:17"),
+            place("gc.rs", Some(17), None, None)
+        );
         assert_eq!(
             written_place("src/gc.rs:17:5"),
-            place("src/gc.rs", Some(17), Some(5))
+            place("src/gc.rs", Some(17), None, Some(5))
         );
         assert_eq!(
             written_place("src/gc.rs:17-20"),
-            place("src/gc.rs", Some(17), None)
+            place("src/gc.rs", Some(17), Some(20), None)
         );
         assert_eq!(
             written_place("src/gc.rs:17:"),
-            place("src/gc.rs", Some(17), None),
+            place("src/gc.rs", Some(17), None, None),
             "grep's"
         );
         assert_eq!(
             written_place("src/gc.rs#L17"),
-            place("src/gc.rs", Some(17), None)
+            place("src/gc.rs", Some(17), None, None)
         );
         assert_eq!(
             written_place("src/gc.rs#L17-L20"),
-            place("src/gc.rs", Some(17), None)
+            place("src/gc.rs", Some(17), Some(20), None)
         );
         assert_eq!(
             written_place("src/gc.rs#L17C5-L20C3"),
-            place("src/gc.rs", Some(17), Some(5))
+            place("src/gc.rs", Some(17), Some(20), Some(5))
         );
-        assert_eq!(written_place("./Makefile"), place("./Makefile", None, None));
+        assert_eq!(
+            written_place("./Makefile"),
+            place("./Makefile", None, None, None)
+        );
         for not in [
             "https://example.com/x",
             "seqnum = 10",
@@ -1081,7 +1144,7 @@ mod tests {
     fn a_code_span_is_one_mention_when_it_is_a_path_or_a_name() {
         let whole = in_code_span("wal/mod.rs:303");
         assert_eq!(whole.len(), 1);
-        assert_eq!(whole[0].place, place("wal/mod.rs", Some(303), None));
+        assert_eq!(whole[0].place, place("wal/mod.rs", Some(303), None, None));
         assert_eq!(whole[0].name, None);
         // A bare word could be either, and is looked up as a file first.
         let word = in_code_span("Db");

@@ -79,13 +79,22 @@ use floem::{IntoView, Renderer, View, ViewId};
 use crate::icons::SidebarIcon;
 use crate::review::cards::{tip_body, within_window};
 use crate::review::math::Formula;
+use crate::state::AppState;
 use crate::theme;
+use crate::ui::link_preview::{self, Preview};
 use crate::ui::menu::{open_at, Menu};
 use crate::ui::widgets::{copy_to_clipboard, follow_link};
 use crate::ui::OS_MOD;
 
-/// How long the pointer rests on a link before its destination shows.
-const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long the pointer rests on a link before its destination or preview
+/// card shows.
+const TIP_DELAY: std::time::Duration = link_preview::REST;
+
+/// Timer message sent to [`LinkedText::update`].
+enum TipTimer {
+    Prefetch(TimerToken),
+    Open(TimerToken),
+}
 
 /// How far the pointer moves with the button down before that is a drag
 /// and not a click, in logical pixels.
@@ -164,13 +173,15 @@ pub enum Target {
     /// or another opened in the browser when it is HTTP(S).
     Url(String),
     /// A file, a line of one, or a symbol's definitions in the worktree,
-    /// which `open` goes to in Files. `tip` says where, and `link` is the
+    /// which `open` goes to in Files. `tip` says where, `link` is the
     /// address the text wrote, for a link Perch follows here in place of
-    /// the address: what Copy Link copies.
+    /// the address: what Copy Link copies, and `preview` carries the
+    /// structured info for its hover preview card.
     Local {
         tip: String,
         open: Rc<dyn Fn()>,
         link: Option<String>,
+        preview: Option<Preview>,
     },
 }
 
@@ -178,10 +189,13 @@ impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Target::Url(url) => f.debug_tuple("Url").field(url).finish(),
-            Target::Local { tip, link, .. } => f
+            Target::Local {
+                tip, link, preview, ..
+            } => f
                 .debug_struct("Local")
                 .field("tip", tip)
                 .field("link", link)
+                .field("preview", preview)
                 .finish(),
         }
     }
@@ -192,10 +206,13 @@ impl Target {
     /// copies for a link Perch follows here in place of the address.
     pub fn written_as(self, url: String) -> Target {
         match self {
-            Target::Local { tip, open, .. } => Target::Local {
+            Target::Local {
+                tip, open, preview, ..
+            } => Target::Local {
                 tip,
                 open,
                 link: Some(url),
+                preview,
             },
             target => target,
         }
@@ -522,10 +539,14 @@ pub struct LinkedText {
     shared_citation: Option<RwSignal<Option<usize>>>,
     /// The link or citation the primary button went down on, until it comes up.
     pressed: Option<Hit>,
-    /// A timer that will show the tooltip for the hit it names, unless
-    /// the pointer moves first, and where the pointer was.
+    /// A timer that will prefetch a local code snippet for the hovered hit.
+    pending_prefetch: Option<(Hit, TimerToken)>,
+    /// A timer that will show the tooltip or preview card for the hit it
+    /// names, unless the pointer moves first, and where the pointer was.
     pending_tip: Option<(Hit, Point, TimerToken)>,
     tip: Rc<RefCell<Option<ViewId>>>,
+    /// The window's app state, captured when built, for GitHub link previews.
+    app_state: Option<AppState>,
     selecting: Selecting,
     /// The bytes the press took: the glyph edge it went down by, or the
     /// word or the whole text a double or triple click took. A drag into
@@ -676,8 +697,10 @@ fn linked(
         hovered,
         shared_citation,
         pressed: None,
+        pending_prefetch: None,
         pending_tip: None,
         tip: tip.clone(),
+        app_state: floem::reactive::Context::get(),
         selecting: Selecting::None,
         origin: 0..0,
         unit: Unit::Glyph,
@@ -706,6 +729,7 @@ fn linked(
         if let Some(overlay) = tip.borrow_mut().take() {
             remove_overlay(overlay);
         }
+        link_preview::close_if_owner(id);
         if let (Some(shared), Some(Hit::Citation(i))) = (shared_citation, hovered.get_untracked()) {
             if let Some(cite) = leaf.citations.get(i) {
                 if shared.get_untracked() == Some(cite.number) {
@@ -948,6 +972,46 @@ impl LinkedText {
             Hit::Citation(i) => self.leaf.citations.get(i).map(|c| &c.target),
         }
     }
+
+    /// Bounding rectangle of `hit` in window coordinates, for anchoring a
+    /// hover preview card directly under the link or citation pill.
+    fn hit_rect(&self, hit: Hit, fallback_point: Point) -> Rect {
+        let view_origin = self.id.get_visual_origin().to_vec2();
+        let local = match hit {
+            Hit::Citation(i) => self
+                .leaf
+                .citation_rects()
+                .into_iter()
+                .find(|(idx, _)| *idx == i)
+                .map(|(_, rect)| rect),
+            Hit::Link(i) => self.links.get(i).and_then(|link| {
+                self.with_shadow(|layout, origin| {
+                    let range = self.leaf.shadow_range(link.range.clone());
+                    let selection = layout.selection_from_byte_range(range.start, range.end);
+                    let mut first: Option<Rect> = None;
+                    let mut containing: Option<Rect> = None;
+                    layout.selection_geometry_with_line_metrics(&selection, |x0, y0, x1, y1| {
+                        let rect = Rect::new(x0, y0, x1, y1) + origin.to_vec2();
+                        if first.is_none() {
+                            first = Some(rect);
+                        }
+                        if rect.contains(fallback_point) {
+                            containing = Some(rect);
+                        }
+                    });
+                    containing.or(first)
+                })
+                .flatten()
+            }),
+        };
+        match local {
+            Some(rect) => rect + view_origin,
+            None => {
+                let p = fallback_point + view_origin;
+                Rect::new(p.x, p.y, p.x, p.y + 14.0)
+            }
+        }
+    }
 }
 
 /// The width the rich text view laid its text out for: that of the leaf
@@ -1067,11 +1131,26 @@ impl LinkedText {
         }
     }
 
+    /// Cancel pending tip timers and close any plain tip or rich preview
+    /// card owned by this view immediately.
     fn dismiss_tip(&mut self) {
+        self.pending_prefetch = None;
         self.pending_tip = None;
         if let Some(overlay) = self.tip.borrow_mut().take() {
             remove_overlay(overlay);
         }
+        link_preview::close_if_owner(self.id);
+    }
+
+    /// Cancel pending tip timers and plain tip, and start the grace period
+    /// on any open rich preview card so the pointer can cross into it.
+    fn leave_tip(&mut self) {
+        self.pending_prefetch = None;
+        self.pending_tip = None;
+        if let Some(overlay) = self.tip.borrow_mut().take() {
+            remove_overlay(overlay);
+        }
+        link_preview::trigger_left(self.id);
     }
 
     /// The selection, while there is one with something in it and it is
@@ -1367,17 +1446,42 @@ impl LinkedText {
                     return EventPropagation::Continue;
                 }
                 let hit = self.hit_at(point);
-                if hit != self.hovered.get() {
-                    self.dismiss_tip();
+                let prev = self.hovered.get();
+                if hit != prev {
+                    match hit {
+                        None => self.leave_tip(),
+                        Some(h) => {
+                            let kept = self
+                                .target_of(h)
+                                .is_some_and(|t| link_preview::trigger_entered(self.id, t));
+                            if !kept {
+                                self.dismiss_tip();
+                            }
+                        }
+                    }
                     self.set_hovered(hit);
                     cx.window_state.request_paint(self.id);
                 }
                 if let Some(hit) = hit {
-                    if self.tip.borrow().is_none() {
-                        // The tip appears once the pointer has rested on
-                        // the link; every move starts the wait again.
+                    let already_open = self
+                        .target_of(hit)
+                        .is_some_and(|t| link_preview::trigger_entered(self.id, t));
+                    if !already_open && self.tip.borrow().is_none() {
+                        // Prefetch local code snippets slightly ahead of
+                        // opening so disk reads finish before the card shows.
+                        if self.pending_prefetch.is_none_or(|(h, _)| h != hit) {
+                            let id = self.id;
+                            let token = exec_after(link_preview::CODE_PREFETCH, move |token| {
+                                id.update_state(TipTimer::Prefetch(token));
+                            });
+                            self.pending_prefetch = Some((hit, token));
+                        }
+                        // The tip or preview card appears once the pointer
+                        // has rested on the link; every move resets the wait.
                         let id = self.id;
-                        let token = exec_after(TIP_DELAY, move |token| id.update_state(token));
+                        let token = exec_after(TIP_DELAY, move |token| {
+                            id.update_state(TipTimer::Open(token));
+                        });
                         self.pending_tip = Some((hit, point, token));
                     }
                 }
@@ -1464,7 +1568,7 @@ impl LinkedText {
                 }
             }
             PointerEvent::Leave(_) => {
-                self.dismiss_tip();
+                self.leave_tip();
                 self.pressed = None;
                 self.set_hovered(None);
                 EventPropagation::Continue
@@ -1657,27 +1761,47 @@ impl View for LinkedText {
             }
             return;
         }
-        let Ok(token) = state.downcast::<TimerToken>() else {
+        let Ok(timer) = state.downcast::<TipTimer>() else {
             return;
         };
-        let Some((hit, point, pending)) = self.pending_tip else {
-            return;
-        };
-        if pending != *token {
-            return;
+        match *timer {
+            TipTimer::Prefetch(token) => {
+                let Some((hit, pending)) = self.pending_prefetch else {
+                    return;
+                };
+                if pending != token {
+                    return;
+                }
+                self.pending_prefetch = None;
+                if let Some(target) = self.target_of(hit) {
+                    link_preview::prefetch_if_local(target);
+                }
+            }
+            TipTimer::Open(token) => {
+                let Some((hit, point, pending)) = self.pending_tip else {
+                    return;
+                };
+                if pending != token {
+                    return;
+                }
+                self.pending_tip = None;
+                let Some(target) = self.target_of(hit).cloned() else {
+                    return;
+                };
+                let rect = self.hit_rect(hit, point);
+                if link_preview::open_for_target(self.id, rect, &target, self.app_state) {
+                    return;
+                }
+                let text = target_tip(&target);
+                let at = self.id.get_visual_origin() + point.to_vec2() + (0.0, 14.0);
+                let overlay = add_overlay(
+                    within_window(tip_body(move || text.clone()))
+                        .style(move |s| s.inset_left(at.x).inset_top(at.y)),
+                );
+                overlay.set_style_parent(self.id);
+                *self.tip.borrow_mut() = Some(overlay);
+            }
         }
-        self.pending_tip = None;
-        let Some(target) = self.target_of(hit) else {
-            return;
-        };
-        let text = target_tip(target);
-        let at = self.id.get_visual_origin() + point.to_vec2() + (0.0, 14.0);
-        let overlay = add_overlay(
-            within_window(tip_body(move || text.clone()))
-                .style(move |s| s.inset_left(at.x).inset_top(at.y)),
-        );
-        overlay.set_style_parent(self.id);
-        *self.tip.borrow_mut() = Some(overlay);
     }
 
     fn style_pass(&mut self, cx: &mut floem::context::StyleCx<'_>) {
@@ -1692,7 +1816,7 @@ impl View for LinkedText {
             self.publish();
             cx.window_state.request_paint(self.id);
         }
-        if self.tip.borrow().is_some() && self.id.is_hidden() {
+        if self.id.is_hidden() {
             self.dismiss_tip();
         }
     }
@@ -2428,6 +2552,7 @@ mod tests {
                     tip: "Fix the fox".into(),
                     open: Rc::new(move || counted.set(counted.get() + 1)),
                     link: link.map(str::to_string),
+                    preview: None,
                 }
             };
             let url = "https://github.com/o/r/commit/abc123";
@@ -2459,6 +2584,7 @@ mod tests {
                 tip: "src/fox.rs:3".into(),
                 open: Rc::new(move || counted.set(counted.get() + 1)),
                 link: None,
+                preview: None,
             };
             let (mut h, id) = harness(vec![(start..start + 3, target)], true);
             let (fox, lazy) = (glyphs("fox"), glyphs("lazy"));
@@ -2573,6 +2699,7 @@ mod tests {
                     tip: "dog".into(),
                     open: Rc::new(move || went.set(true)),
                     link: None,
+                    preview: None,
                 },
             )]);
             let rect = id.get_visual_rect();

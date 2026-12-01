@@ -77,7 +77,7 @@ use crate::review::emoji::emojify;
 use crate::review::images;
 use crate::review::linked_text::{
     citation_box_id, follow_target, linked_line, linked_text, linked_text_citing, passage,
-    target_tip, Citation, Inline, Strike, Target,
+    Citation, Inline, Strike, Target,
 };
 use crate::review::math::{self, Formula};
 use crate::review::model::ReviewState;
@@ -3598,7 +3598,7 @@ fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
         .into_iter()
         .map(|reference| {
             let target = resolve_url(&reference.url, ctx.refs);
-            let tip = target_tip(&target);
+            let preview_target = target.clone();
             let (icon, dest) = reference_meta(&reference.url, &reference.title, ctx.refs);
             let row_hovered = RwSignal::new(false);
             let number = reference.number;
@@ -3699,7 +3699,7 @@ fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
                         .apply_if(is_on(), |s| s.background(theme::fg().with_alpha(0.06)))
                 });
             let row = track_reference_hover(row, row_hovered, number, shared);
-            crate::review::cards::tip(row, tip)
+            crate::ui::link_preview::with_link_preview(row, preview_target)
                 .style(|s| s.margin_horiz(-6.0).min_width(0.0))
                 .into_any()
         })
@@ -5643,6 +5643,7 @@ mod tests {
             tip: tip.into(),
             open: std::rc::Rc::new(|| {}),
             link: None,
+            preview: None,
         }
     }
 

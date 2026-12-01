@@ -52,8 +52,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// 14: edit the local summary of an issue-linked worktree. 15: optional review
 /// effort for models without configurable effort. 16: revoke all of a
 /// repository's grants at once. 17: Close as issue says whether it closes,
-/// so an issue can be opened from a closed pull request.
-pub const PROTOCOL: u32 = 17;
+/// so an issue can be opened from a closed pull request. 18: hover preview
+/// commands and events for GitHub links and code links.
+pub const PROTOCOL: u32 = 18;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

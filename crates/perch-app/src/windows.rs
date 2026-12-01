@@ -49,6 +49,7 @@ struct Environment {
     scope: Scope,
     pictures: Rc<crate::review::images::Store>,
     profiles: Rc<crate::ui::profile_card::Profiles>,
+    link_previews: Rc<crate::ui::link_preview::LinkPreviews>,
     host: Option<String>,
     /// The handle windows are opened from. It sends nothing itself.
     backend: Backend,
@@ -344,11 +345,14 @@ fn register_environment(
         }
         let pictures = Rc::new(crate::review::images::Store::new(scope));
         let profiles = Rc::new(crate::ui::profile_card::Profiles::default());
+        let link_previews = Rc::new(crate::ui::link_preview::LinkPreviews::default());
         scope.provide_context(pictures.clone());
         scope.provide_context(profiles.clone());
+        scope.provide_context(link_previews.clone());
         let env = Rc::new(Environment {
             pictures,
             profiles,
+            link_previews,
             scope,
             backend,
             model,
@@ -707,6 +711,7 @@ fn view(
             floem::reactive::Context::provide(state);
             floem::reactive::Context::provide(env.pictures.clone());
             floem::reactive::Context::provide(env.profiles.clone());
+            floem::reactive::Context::provide(env.link_previews.clone());
             if let Some(app) = app() {
                 let window = Window {
                     frame: window_frame.clone(),
@@ -1217,6 +1222,40 @@ pub fn want_picture(url: &str) {
 pub fn want_profile(state: Option<AppState>, login: &str) {
     if let Some(app) = state.and_then(for_state) {
         app.backend.want_profile(login);
+    }
+}
+
+/// Ask GitHub for a hover preview of a link, for every window.
+pub fn want_github_preview(state: Option<AppState>, key: String, target: perch_github::GitHubLink) {
+    if let Some(app) = state.and_then(for_state) {
+        app.backend.want_github_preview(key, target);
+    }
+}
+
+/// Ask the engine holding `review`'s window for a short code snippet for
+/// a hovered code link.
+#[allow(clippy::too_many_arguments)]
+pub fn want_code_preview(
+    review: ReviewState,
+    key: String,
+    item_id: String,
+    path: String,
+    outside: Option<String>,
+    line: Option<usize>,
+    end_line: Option<usize>,
+    base: bool,
+) {
+    let Some(app) = app() else {
+        return;
+    };
+    let backend = app
+        .windows
+        .borrow()
+        .iter()
+        .find(|w| w.review.item == review.item)
+        .map(|w| w.backend.clone());
+    if let Some(backend) = backend {
+        backend.want_code_preview(key, item_id, path, outside, line, end_line, base);
     }
 }
 

@@ -2899,11 +2899,13 @@ fn event_target(
     goes: Goes,
 ) -> crate::review::linked_text::Target {
     use crate::review::linked_text::Target;
+    use crate::ui::link_preview::Preview;
     match goes {
         Goes::Browser(url) => Target::Local {
             tip: url.clone(),
             link: Some(url.clone()),
             open: Rc::new(move || open_in_browser(&url)),
+            preview: None,
         },
         Goes::Url(url) => Target::Url(url),
         Goes::Commit(sha) => {
@@ -2915,10 +2917,21 @@ fn event_target(
                 Some(link) if !has_commit(state, &sha) => link.clone(),
                 _ => sha.clone(),
             };
+            let repo = state
+                .item
+                .with_untracked(|i| i.as_ref().map(|i| i.repo_full_name.clone()))
+                .unwrap_or_default();
+            let preview = (!repo.is_empty()).then(|| Preview::Commit {
+                state,
+                repo,
+                sha: sha.clone(),
+                url: link.clone(),
+            });
             Target::Local {
                 tip,
                 open: Rc::new(move || open_commit(state, &sha)),
                 link,
+                preview,
             }
         }
         Goes::File(link) => match refs {
