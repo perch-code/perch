@@ -3673,8 +3673,10 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "perch-agent"
 version = "0.13.0"
 dependencies = [
+ "bitflags 2.13.2",
  "jiff",
  "libc",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -3704,6 +3706,7 @@ dependencies = [
  "perch-agent",
  "perch-core",
  "perch-engine",
+ "perch-forge",
  "perch-git",
  "perch-github",
  "perch-knowledge",
@@ -3753,6 +3756,10 @@ dependencies = [
  "libc",
  "perch-agent",
  "perch-core",
+ "perch-forge",
+ "perch-forge-bitbucket",
+ "perch-forge-github",
+ "perch-forge-gitlab",
  "perch-git",
  "perch-github",
  "perch-knowledge",

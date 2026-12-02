@@ -37,6 +37,44 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
         }
         Group::new(title(backend), rows)
     }));
+    let custom_providers = page.with_config(|c| c.agent.providers.clone());
+    if !custom_providers.is_empty() {
+        let rows: Vec<Row> = custom_providers
+            .into_iter()
+            .map(|(id, cfg)| {
+                let target = cfg
+                    .binary
+                    .as_deref()
+                    .or(cfg.base_url.as_deref())
+                    .unwrap_or("(unconfigured)");
+                let desc = format!(
+                    "adapter = {} · {} · {} env_passthrough",
+                    cfg.adapter,
+                    target,
+                    cfg.env_passthrough.len()
+                );
+                let page_c = page.clone();
+                let key = format!("agent-provider-{id}");
+                Row::new(
+                    key,
+                    format!("[agent.providers.{id}]"),
+                    move || desc.clone(),
+                    move || {
+                        super::controls::open_in_editor_button(
+                            page_c.clone(),
+                            "settings-agent-provider-open-config",
+                        )
+                        .into_any()
+                    },
+                )
+                .keywords(&["provider", "acp", "gateway", "http", "pi"])
+            })
+            .collect();
+        groups.push(
+            Group::new("Custom providers", rows)
+                .subtitle("Configured under [agent.providers.<id>] in config.toml."),
+        );
+    }
     groups
 }
 

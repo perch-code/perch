@@ -25,7 +25,7 @@ use perch_github::Config;
 /// in the popup. Then repeated identities are dropped: a root-only
 /// entry may have turned out to be a repository declared above it.
 pub async fn resolve(config: &mut Config, git: &Git) {
-    let hosts = config.github_hosts();
+    let hosts = config.configured_hosts();
     let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
     for entry in config.repo.iter_mut().filter(|r| !r.is_resolved()) {
         // `parse` keeps no entry with neither `github` nor root, so an
@@ -37,7 +37,14 @@ pub async fn resolve(config: &mut Config, git: &Git) {
         };
         match perch_git::remotes(git, &root).await {
             Ok(remotes) => {
-                entry.resolve(perch_git::github_remote(&remotes, &hosts).map(|(_, slug)| slug))
+                let resolved = perch_git::forge_remote(&remotes, &hosts).map(|(_, key)| {
+                    if key.host() == perch_core::GITHUB_COM {
+                        key.path().to_string()
+                    } else {
+                        key.canonical()
+                    }
+                });
+                entry.resolve(resolved);
             }
             Err(e) => {
                 config.warnings.push(format!(

@@ -84,6 +84,9 @@ struct Inner {
     codex: Pool,
     gemini: Pool,
     opencode: Pool,
+    /// Dynamic concurrency pools for custom `[agent.providers.<id>]` entries.
+    #[allow(dead_code)]
+    custom_pools: Mutex<HashMap<String, Arc<Pool>>>,
     /// One Work run at a time in a worktree, in the order they came. A
     /// Work run takes its worktree's lock before a slot, so one waiting
     /// on another Work run does not hold a slot from anyone else.
@@ -223,6 +226,7 @@ impl RunManager {
                 codex: Pool::new(limits.codex),
                 gemini: Pool::new(limits.gemini),
                 opencode: Pool::new(limits.opencode),
+                custom_pools: Mutex::new(HashMap::new()),
                 worktrees: Mutex::new(HashMap::new()),
                 admission: Mutex::new(AdmissionGate::default()),
                 entries: Mutex::new(HashMap::new()),
@@ -230,6 +234,23 @@ impl RunManager {
                 cache,
                 events,
             }),
+        }
+    }
+
+    /// Register or update the concurrency limit for a custom
+    /// `[agent.providers.<id>]` provider.
+    #[allow(dead_code)]
+    pub(crate) fn set_provider_limit(&self, provider_id: &str, limit: usize) {
+        let mut pools = self
+            .inner
+            .custom_pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = provider_id.to_ascii_lowercase();
+        if let Some(pool) = pools.get(&key) {
+            pool.set_limit(limit);
+        } else {
+            pools.insert(key, Arc::new(Pool::new(limit)));
         }
     }
 

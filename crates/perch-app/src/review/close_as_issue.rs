@@ -154,7 +154,10 @@ fn fold(app: AppState, item_id: &str) {
 /// closed since without merging is pointed at Convert to issue….
 pub(crate) fn refusal(state: ReviewState, closes: bool, title: &str) -> Option<String> {
     if state.offline.get() {
-        return Some("GitHub is unavailable while Perch is offline.".into());
+        return Some(format!(
+            "{} is unavailable while Perch is offline.",
+            state.forge_name()
+        ));
     }
     let (open, merged) = state.pull_request.with(|p| {
         p.as_ref()

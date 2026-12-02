@@ -28,6 +28,18 @@ pub fn parse(text: &str, hosts: &[String]) -> Option<Reference> {
     if let Some(reference) = url(text, hosts) {
         return Some(reference);
     }
+    if let Some((repo, number)) = text.split_once('!') {
+        let repo = repo.trim();
+        let number = positive(number)?;
+        if is_repo(repo) {
+            return Some(Reference {
+                repo: Some(repo.to_string()),
+                number,
+                kind: Some(ItemKind::PullRequest),
+            });
+        }
+        return None;
+    }
     if let Some((repo, number)) = text.split_once('#') {
         let number = positive(number)?;
         let repo = repo.trim();
@@ -67,9 +79,50 @@ fn url(text: &str, hosts: &[String]) -> Option<Reference> {
         return None;
     }
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    let mut parts = path.split('/').filter(|p| !p.is_empty());
-    let (owner, repo, what, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    let kind = match what {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+
+    // GitLab: /<group>/[sub/...]/<project>/-/merge_requests/<n> or /-/issues/<n>
+    if let Some(dash_idx) = parts.iter().position(|p| *p == "-") {
+        if dash_idx >= 2 {
+            let what = *parts.get(dash_idx + 1)?;
+            let number = positive(parts.get(dash_idx + 2)?)?;
+            let kind = match what {
+                "merge_requests" => ItemKind::PullRequest,
+                "issues" => ItemKind::Issue,
+                _ => return None,
+            };
+            let repo_path = parts[..dash_idx].join("/");
+            return Some(Reference {
+                repo: Some(format!("{host}/{repo_path}")),
+                number,
+                kind: Some(kind),
+            });
+        }
+    }
+
+    // Bitbucket Data Center: /projects/<PROJ>/repos/<slug>/pull-requests/<n>
+    if let ["projects", proj, "repos", slug, "pull-requests", number, ..] = parts.as_slice() {
+        return Some(Reference {
+            repo: Some(format!("{host}/{proj}/{slug}")),
+            number: positive(number)?,
+            kind: Some(ItemKind::PullRequest),
+        });
+    }
+
+    // Bitbucket Cloud: /<workspace>/<slug>/pull-requests/<n>
+    if let [ws, slug, "pull-requests", number, ..] = parts.as_slice() {
+        return Some(Reference {
+            repo: Some(format!("{host}/{ws}/{slug}")),
+            number: positive(number)?,
+            kind: Some(ItemKind::PullRequest),
+        });
+    }
+
+    // GitHub / GHE: /<owner>/<repo>/pull/<n> or /issues/<n>
+    let [owner, repo, what, number, ..] = parts.as_slice() else {
+        return None;
+    };
+    let kind = match *what {
         "pull" | "pulls" => ItemKind::PullRequest,
         "issues" => ItemKind::Issue,
         _ => return None,
@@ -95,17 +148,13 @@ fn positive(digits: &str) -> Option<u64> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
-/// `owner/repo`: two non-empty parts, no spaces.
+/// `owner/repo` or nested `group/subgroup/repo`: at least two non-empty parts, no spaces.
 fn is_repo(text: &str) -> bool {
-    match text.split_once('/') {
-        Some((owner, repo)) => {
-            !owner.is_empty()
-                && !repo.is_empty()
-                && !repo.contains('/')
-                && !text.contains(char::is_whitespace)
-        }
-        None => false,
-    }
+    let parts: Vec<&str> = text.split('/').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && !part.contains(char::is_whitespace))
 }
 
 #[cfg(test)]
@@ -181,9 +230,59 @@ mod tests {
         assert_eq!(parse(" # 57 ", none), bare(57));
         assert_eq!(parse("#0", none), None);
         assert_eq!(parse("slatedb#57", none), None, "not owner/repo");
-        assert_eq!(parse("a/b/c#57", none), None);
+        assert_eq!(parse("a/b/c#57", none), named("a/b/c", 57, None));
+        assert_eq!(
+            parse("org/sub/repo!42", none),
+            named("org/sub/repo", 42, Some(ItemKind::PullRequest))
+        );
         assert_eq!(parse("a b/c#57", none), None);
         assert_eq!(parse("fence", none), None);
         assert_eq!(parse("", none), None);
+    }
+
+    #[test]
+    fn urls_on_gitlab_and_bitbucket_parse_with_host_and_nested_groups() {
+        let hosts = vec![
+            "gitlab.internal.example".to_string(),
+            "bitbucket.org".to_string(),
+            "bb.internal.example".to_string(),
+        ];
+        assert_eq!(
+            parse(
+                "https://gitlab.internal.example/org/storage/r2/worker/-/merge_requests/42#note_9",
+                &hosts
+            ),
+            named(
+                "gitlab.internal.example/org/storage/r2/worker",
+                42,
+                Some(ItemKind::PullRequest)
+            )
+        );
+        assert_eq!(
+            parse(
+                "https://gitlab.internal.example/org/sub/repo/-/issues/17",
+                &hosts
+            ),
+            named(
+                "gitlab.internal.example/org/sub/repo",
+                17,
+                Some(ItemKind::Issue)
+            )
+        );
+        assert_eq!(
+            parse("https://bitbucket.org/my-ws/api/pull-requests/5", &hosts),
+            named("bitbucket.org/my-ws/api", 5, Some(ItemKind::PullRequest))
+        );
+        assert_eq!(
+            parse(
+                "https://bb.internal.example/projects/PROJ/repos/api/pull-requests/9",
+                &hosts
+            ),
+            named(
+                "bb.internal.example/PROJ/api",
+                9,
+                Some(ItemKind::PullRequest)
+            )
+        );
     }
 }

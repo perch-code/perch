@@ -1486,9 +1486,24 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
             .composer
             .with(|c| c.as_ref().and_then(|c| c.destination.agent_choice()))
     };
+    let forge_label = move || {
+        state
+            .pull_request
+            .with(|pr| {
+                pr.as_ref()
+                    .map(|p| app.forge_name_for_repo(&p.repo_full_name))
+            })
+            .or_else(|| {
+                state.issue.with(|i| {
+                    i.as_ref()
+                        .map(|issue| app.forge_name_for_repo(&issue.repo_full_name))
+                })
+            })
+            .unwrap_or("GitHub")
+    };
     let name = move || match choice() {
         Some((_, model, _)) => model_label(&model),
-        None => "GitHub".to_string(),
+        None => forge_label().to_string(),
     };
     let effort = move || {
         choice()
@@ -1522,8 +1537,9 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
             },
         );
         let github_offered = state.github_offered(&composer);
+        let destination_label = forge_label();
         menu.separator()
-            .item("GitHub", move |item| {
+            .item(destination_label, move |item| {
                 item.checked(composer.destination.is_github())
                     .enabled(github_offered)
                     .action(move || state.set_destination(Destination::GitHub))
@@ -2282,7 +2298,7 @@ pub(crate) fn local_chip(shown: bool) -> floem::AnyView {
             None,
         )
         .style(|s| s.margin_left(8.0)),
-        "This thread is on this machine and is not on GitHub.".to_string(),
+        "This thread is on this machine and has not been posted.".to_string(),
     )
     .into_any()
 }

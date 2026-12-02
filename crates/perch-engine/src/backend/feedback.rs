@@ -294,7 +294,10 @@ async fn diagnose(
     // agy's sandbox reads only what it is given; the logs are the point.
     spec.read_dirs.push(crate::log_file::dir());
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let run = match perch_agent::Run::spawn(spec, events) {
+    let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
+        .resolve_async()
+        .await;
+    let run = match perch_agent::Run::spawn_with_env(spec, &env_cfg, events) {
         Ok(run) => Arc::new(run),
         Err(e) => return Err(crate::ask::spawn_failure(&e, backend)),
     };

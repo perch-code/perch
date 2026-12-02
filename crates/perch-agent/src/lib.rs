@@ -7,9 +7,11 @@
 mod codex;
 mod discover;
 mod gemini;
+pub mod http_completion;
 mod interactive;
 mod opencode;
 mod parse;
+pub mod provider;
 mod review;
 pub mod usage;
 
@@ -38,10 +40,15 @@ pub use gemini::{
     read_only_settings as gemini_read_only_settings, GeminiParser,
     CONFIG_DIRS as GEMINI_CONFIG_DIRS,
 };
+pub use http_completion::{HttpCompletionConfig, HttpCompletionProvider, HttpDialect};
 pub use interactive::{ApprovalKind, ApprovalRequest, Decision};
 use interactive::{ClaudeHost, CodexServer, CodexThread, Conversation};
-pub use opencode::{opencode_catalog, MIN_OPENCODE_VERSION};
+pub use opencode::{opencode_catalog, opencode_catalog_with_env, MIN_OPENCODE_VERSION};
 pub use parse::{parse_line, summarize_tool_call};
+pub use provider::{
+    AgentCapabilities, AgentProvider, ProviderDiscovery, ProviderError, ProviderFuture, ProviderId,
+    ProviderRegistry, SingleShotSpec,
+};
 pub use review::{
     assess_review_capability, detect_review_capability, extract_review, preserve_native_response,
     review_output_schema, review_verification_schema, CliVersion, EvidenceSpan, ReviewCapability,
@@ -50,7 +57,7 @@ pub use review::{
     MIN_CLAUDE_VERSION, REPORT_DELIMITER, REVIEW_ADAPTER_VERSION, REVIEW_OUTPUT_FORMAT_VERSION,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Backend {
     ClaudeCode,
     Codex,
@@ -1112,10 +1119,30 @@ pub fn can_add_read_dir(
 /// tokens, the one Perch's own git commands carry, and anything named
 /// like a secret: the process runs a model on text nobody vetted, and
 /// what it cannot see it cannot be talked into repeating. The credentials
+/// Forge credentials that are never passed to agent subprocesses, even if
+/// listed in `env_passthrough`.
+pub fn is_hard_scrubbed_env(name: &str) -> bool {
+    const ALWAYS: &[&str] = &[
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        "PERCH_GIT_TOKEN",
+    ];
+    let upper = name.to_ascii_uppercase();
+    ALWAYS.contains(&upper.as_str())
+}
+
 /// the CLIs themselves sign in with are the exception, since without them
 /// there is no run; other providers' credentials are not, so a CLI
 /// configured that way has to be signed in instead.
 pub fn is_scrubbed_env(name: &str) -> bool {
+    is_scrubbed_env_with_passthrough(name, &[])
+}
+
+/// Like [`is_scrubbed_env`], but permits variables explicitly listed in
+/// `passthrough` (such as corporate AI gateway tokens), while keeping forge
+/// credentials unconditionally blocked.
+pub fn is_scrubbed_env_with_passthrough(name: &str, passthrough: &[String]) -> bool {
     const KEPT: &[&str] = &[
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -1125,7 +1152,6 @@ pub fn is_scrubbed_env(name: &str) -> bool {
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
     ];
-    const ALWAYS: &[&str] = &["GITHUB_TOKEN", "GH_TOKEN", "PERCH_GIT_TOKEN"];
     const SUFFIXES: &[&str] = &[
         "_TOKEN",
         "_SECRET",
@@ -1138,18 +1164,114 @@ pub fn is_scrubbed_env(name: &str) -> bool {
         "_CREDENTIAL",
         "_CREDENTIALS",
     ];
-    let name = name.to_ascii_uppercase();
-    if KEPT.contains(&name.as_str()) {
+    if is_hard_scrubbed_env(name) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    if KEPT.contains(&upper.as_str())
+        || passthrough
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    {
         return false;
     }
-    ALWAYS.contains(&name.as_str()) || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+    SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
 }
 
 /// Drop every scrubbed variable from a command's inherited environment.
 fn scrub_env(command: &mut Command) {
+    apply_agent_env(command, &[], &std::collections::BTreeMap::new());
+}
+
+/// Per-backend environment overrides applied whenever Perch spawns an agent
+/// CLI subprocess (for corporate AI gateways, custom base URLs, and dynamic
+/// header commands). Forge tokens remain unconditionally scrubbed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentEnvConfig {
+    pub env_passthrough: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub env_commands: std::collections::BTreeMap<String, Vec<String>>,
+    pub respect_user_config: bool,
+}
+
+impl AgentEnvConfig {
+    /// Resolve all `env_commands` asynchronously on the Tokio runtime with a
+    /// bounded timeout, returning a pre-resolved `AgentEnvConfig` with empty
+    /// `env_commands` so synchronous `Run::spawn_with_env` never blocks a
+    /// Tokio worker thread.
+    pub async fn resolve_async(&self) -> Self {
+        if self.env_commands.is_empty() {
+            return self.clone();
+        }
+        let merged =
+            resolve_env_with_commands_async(&self.env, &self.env_commands, ENV_COMMAND_TIMEOUT)
+                .await;
+        Self {
+            env_passthrough: self.env_passthrough.clone(),
+            env: merged,
+            env_commands: std::collections::BTreeMap::new(),
+            respect_user_config: self.respect_user_config,
+        }
+    }
+}
+
+const ENV_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Resolve `env_commands` asynchronously using `tokio::process::Command` and
+/// `tokio::time::timeout` (matching `perch-forge/src/auth.rs`), skipping
+/// hard-scrubbed forge tokens.
+pub async fn resolve_env_with_commands_async(
+    env: &std::collections::BTreeMap<String, String>,
+    env_commands: &std::collections::BTreeMap<String, Vec<String>>,
+    timeout: std::time::Duration,
+) -> std::collections::BTreeMap<String, String> {
+    let mut merged = env.clone();
+    for (var, argv) in env_commands {
+        if is_hard_scrubbed_env(var) {
+            continue;
+        }
+        let Some((program, args)) = argv.split_first() else {
+            continue;
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let Ok(child) = cmd.spawn() else {
+            continue;
+        };
+        if let Ok(Ok(out)) = tokio::time::timeout(timeout, child.wait_with_output()).await {
+            if out.status.success() {
+                let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !value.is_empty() {
+                    merged.insert(var.clone(), value);
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// Scrub sensitive variables while honoring explicit `passthrough` names and
+/// applying non-secret `extra_env` overrides (never allowing forge tokens).
+pub fn apply_agent_env(
+    command: &mut Command,
+    passthrough: &[String],
+    extra_env: &std::collections::BTreeMap<String, String>,
+) {
     for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(is_scrubbed_env) {
+        if name
+            .to_str()
+            .is_some_and(|n| is_scrubbed_env_with_passthrough(n, passthrough))
+        {
             command.env_remove(name);
+        }
+    }
+    for (key, value) in extra_env {
+        if !is_hard_scrubbed_env(key) {
+            command.env(key, value);
         }
     }
 }
@@ -2298,6 +2420,16 @@ impl Run {
     /// Must be called on a tokio runtime. Exactly one of `Finished`,
     /// `Failed`, and `Stopped` is the last event sent.
     pub fn spawn(spec: RunSpec, events: UnboundedSender<RunEvent>) -> Result<Run, Error> {
+        Self::spawn_with_env(spec, &AgentEnvConfig::default(), events)
+    }
+
+    /// Like [`spawn`](Self::spawn) with explicit per-backend gateway
+    /// environment configuration (no global mutable state).
+    pub fn spawn_with_env(
+        spec: RunSpec,
+        env_cfg: &AgentEnvConfig,
+        events: UnboundedSender<RunEvent>,
+    ) -> Result<Run, Error> {
         if let Some(why) = spec.refusal() {
             return Err(Error::Refused(why));
         }
@@ -2320,6 +2452,7 @@ impl Run {
             None,
             conversation,
             external_reads,
+            env_cfg,
             events,
         )
     }
@@ -2350,6 +2483,16 @@ impl Run {
     /// the same process-tree lifetime, cancellation, event parsing, and
     /// watchdog guarantees as an ordinary question.
     pub fn spawn_review(spec: ReviewSpec, events: UnboundedSender<RunEvent>) -> Result<Run, Error> {
+        Self::spawn_review_with_env(spec, &AgentEnvConfig::default(), events)
+    }
+
+    /// Like [`spawn_review`](Self::spawn_review) with explicit per-backend
+    /// gateway environment configuration.
+    pub fn spawn_review_with_env(
+        spec: ReviewSpec,
+        env_cfg: &AgentEnvConfig,
+        events: UnboundedSender<RunEvent>,
+    ) -> Result<Run, Error> {
         spec.validate().map_err(Error::InvalidReview)?;
         let args = spec.args();
         let transcript = spec.transcript.clone();
@@ -2379,6 +2522,7 @@ impl Run {
             transcript,
             conversation,
             external_reads,
+            env_cfg,
             events,
         )?;
         // The ACP transport needs stdin, but a review has no interactive inputs.
@@ -2390,6 +2534,16 @@ impl Run {
     /// repository instructions, hooks, plugins, MCP servers, or approvals.
     pub fn spawn_review_verification(
         spec: ReviewVerificationSpec,
+        events: UnboundedSender<RunEvent>,
+    ) -> Result<Run, Error> {
+        Self::spawn_review_verification_with_env(spec, &AgentEnvConfig::default(), events)
+    }
+
+    /// Like [`spawn_review_verification`](Self::spawn_review_verification) with
+    /// explicit per-backend gateway environment configuration.
+    pub fn spawn_review_verification_with_env(
+        spec: ReviewVerificationSpec,
+        env_cfg: &AgentEnvConfig,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
         spec.validate().map_err(Error::InvalidReview)?;
@@ -2419,6 +2573,7 @@ impl Run {
             transcript,
             conversation,
             external_reads,
+            env_cfg,
             events,
         )?;
         // The ACP transport needs stdin, but a review has no interactive inputs.
@@ -2435,6 +2590,7 @@ impl Run {
         transcript: Option<Transcript>,
         mut conversation: Option<Conversation>,
         external_reads: Vec<PathBuf>,
+        env_cfg: &AgentEnvConfig,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
         let started_at = Instant::now();
@@ -2452,13 +2608,14 @@ impl Run {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        scrub_env(&mut command);
+        apply_agent_env(&mut command, &env_cfg.env_passthrough, &env_cfg.env);
         if let (Backend::OpenCode, Some(Conversation::Acp(client))) = (backend, &conversation) {
-            opencode::configure(
+            opencode::configure_with_user_config(
                 &mut command,
                 client.opencode_work(),
                 &external_reads,
                 client.read_only_dirs(),
+                env_cfg.respect_user_config,
             )
             .map_err(Error::Refused)?;
         }

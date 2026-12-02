@@ -38,7 +38,13 @@ change `token`, `worktrees_dir`, or an existing repository’s `github` and
 | `token` | none | GitHub token to use if the process environment and `gh` provide none. Perch checks again if the token is missing or GitHub rejects it. |
 | `poll_interval_secs` | `60` | Shortest time between inbox polls; GitHub can ask for longer |
 | `github_host` | none | A GitHub Enterprise host whose remotes count as GitHub |
+| `[forge.providers.<id>]` | none | Additional source forge (`kind`: `github`, `gitlab`, `bitbucket_cloud`, `bitbucket_data_center`; `host`, `git_protocol`, `.auth`, `.access`, `.tls`) |
+| `[[repo]] forge`, `path` | none | Forge provider id and arbitrary-depth repository path (for example `org/group/sub/repo`) |
 | `[agent] binary` | `"claude"` | Claude Code executable, a name on `PATH` or a path |
+| `[agent] summary_provider` | none | Optional `[agent.providers.<id>]` HTTP provider for single-shot description rewrites |
+| `[agent] env_passthrough` | `[]` | Env var names kept through secret scrubbing for gateway auth (forge tokens remain unconditionally scrubbed; also supported on `codex`, `gemini`, `opencode`) |
+| `[agent.env]`, `[agent.env_commands]` | `{}` | Static env vars and bounded-timeout command outputs injected into agent runs (also supported on `codex`, `gemini`, `opencode`) |
+| `[agent.providers.<id>]` | none | Custom single-shot HTTP gateway provider (`adapter`: `http_openai`, `http_anthropic`) |
 | `[agent] model` | `"opus"` | Model the composer's picker starts on |
 | `[agent] effort` | `"high"` | Claude Code's default effort: `low`, `medium`, `high`, `xhigh`, `max` or `ultra` |
 | `[agent] models` | `["fable", "opus", "sonnet", "haiku"]` | Claude models the picker offers |
@@ -58,6 +64,7 @@ change `token`, `worktrees_dir`, or an existing repository’s `github` and
 | `[agent.opencode] effort` | `"high"` | OpenCode's default effort |
 | `[agent.opencode] models` | OpenCode's own list | Provider-qualified IDs from `opencode models` |
 | `[agent.opencode] max_concurrent_runs` | `4` | Maximum simultaneous OpenCode runs |
+| `[agent.opencode] respect_user_config` | `false` | Preserve the user's `OPENCODE_CONFIG` / `OPENCODE_CONFIG_DIR` instead of isolating OpenCode under `~/.perch/opencode` |
 | `[work] branch_prefix` | `""` | Put before branch names Perch fills in, such as `"chris/"` |
 | `[work] approvals` | `"auto"` | Who answers a Work run's requests outside its sandbox: `"auto"` (the CLI's auto-reviewer, then you) or `"ask"` (you) |
 | `[work] approval_timeout_mins` | `15` in the app, `480` under `perchd` | Minutes a request to you waits before it is denied |
@@ -186,3 +193,78 @@ shell commands through Perch's approval controls. Perch disables project
 configuration, plugins and MCP servers for these sessions. When the model
 offers the selected effort variant, Perch uses it. Otherwise OpenCode uses
 the model's default.
+
+To keep your existing OpenCode provider and gateway configuration instead of
+Perch's isolated config directory, set `respect_user_config = true`:
+
+```toml
+[agent.opencode]
+respect_user_config = true
+```
+
+## Source forges (`[forge.providers.<id>]`)
+
+Perch connects to `github.com` by default. Add `[forge.providers.<id>]` tables
+to work with self-hosted GitLab, `gitlab.com`, Bitbucket Cloud, Bitbucket Data
+Center, or GitHub Enterprise alongside `github.com` in the same window.
+
+```toml
+[forge.providers.work-gitlab]
+kind = "gitlab"                     # github | gitlab | bitbucket_cloud | bitbucket_data_center
+host = "gitlab.internal.example"
+git_protocol = "ssh"                # ssh | https
+
+[forge.providers.work-gitlab.auth]
+token_env = ["GITLAB_TOKEN"]
+token_command = [
+  "sh",
+  "-c",
+  "glab api user --hostname gitlab.internal.example >/dev/null 2>&1; glab config get token --host gitlab.internal.example",
+]
+
+# Optional reverse-proxy / zero-trust access header (non-interactive, cached for ttl_secs)
+[forge.providers.work-gitlab.access]
+header_name = "cf-access-token"
+header_command = ["cloudflared", "access", "token", "-app", "https://gitlab.internal.example"]
+ttl_secs = 300
+
+# Optional custom CA bundle or mTLS client certificate
+# [forge.providers.work-gitlab.tls]
+# ca_cert = "~/.config/certs/corp-root.pem"
+# client_cert = "~/.config/certs/client.pem"
+# client_key = "~/.config/certs/client.key"
+
+[[repo]]
+forge = "work-gitlab"
+path = "org/group/subgroup/service" # arbitrary subgroup depth supported
+root = "~/Workspace/service"
+```
+
+## Agent providers and corporate AI gateways
+
+Symmetric with `[forge.providers.<id>]`, you can pass gateway environment
+variables and dynamic header commands to built-in CLIs, or declare custom
+`[agent.providers.<id>]` entries (for single-shot OpenAI/Anthropic-compatible
+HTTP gateways used by `summary_provider`).
+
+```toml
+[agent]
+summary_provider = "corp-http"
+env_passthrough = ["MY_GATEWAY_TOKEN"]
+
+[agent.env]
+ANTHROPIC_BASE_URL = "https://gateway.internal.example/anthropic"
+
+[agent.env_commands]
+ANTHROPIC_CUSTOM_HEADERS = ["my-access-helper", "--format", "headers"]
+
+[agent.providers.corp-http]
+adapter = "http_openai"             # http_openai | http_anthropic
+base_url = "https://gateway.internal.example/v1"
+model = "claude-sonnet-4-6"
+token_env = ["MY_GATEWAY_TOKEN"]
+```
+
+Forge credentials (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, and
+`PERCH_GIT_TOKEN`) remain unconditionally scrubbed from every agent subprocess,
+even if listed in `env_passthrough` or `env_commands`.

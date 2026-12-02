@@ -393,6 +393,8 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     ctx.send_work_approvals();
     let _ = ctx.events.send(Event::WorkDefaults(running.work.clone()));
     let _ = ctx.events.send(Event::GithubHosts(running.github_hosts()));
+    let summaries = ctx.refresh_forges();
+    let _ = ctx.events.send(Event::Forges(summaries));
     if running.agent != before.agent {
         let _ = ctx.events.send(Event::AgentConfig(running.agent.clone()));
     }

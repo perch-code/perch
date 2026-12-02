@@ -1770,6 +1770,27 @@ impl Default for ReviewState {
 }
 
 impl ReviewState {
+    /// Human-readable forge name (`"GitLab"`, `"Bitbucket"`, or `"GitHub"`)
+    /// for the currently open pull/merge request or issue.
+    pub fn forge_name(&self) -> &'static str {
+        let repo = self
+            .pull_request
+            .with_untracked(|pr| pr.as_ref().map(|p| p.repo_full_name.clone()))
+            .or_else(|| {
+                self.issue
+                    .with_untracked(|i| i.as_ref().map(|issue| issue.repo_full_name.clone()))
+            });
+        if let Some(repo) = repo {
+            let lower = repo.to_ascii_lowercase();
+            if lower.contains("gitlab") {
+                return "GitLab";
+            }
+            if lower.contains("bitbucket") {
+                return "Bitbucket";
+            }
+        }
+        "GitHub"
+    }
     /// Keep what the server of `kind` last said.
     pub fn set_server_status(&self, kind: perch_lsp::ServerKind, status: perch_lsp::Status) {
         self.lsp_status
