@@ -143,11 +143,19 @@ pub(crate) fn agents_section(
     let foot_run = run.clone();
 
     let head = Stack::horizontal((
-        Label::derived(|| "Agents".to_string()).style(|s| {
+        Label::derived(|| "Agents".to_string()).style(move |s| {
             s.font_size(theme::TEXT_BODY)
                 .font_weight(theme::weight_emphasis())
                 .color(theme::fg())
                 .flex_shrink(0.0_f32)
+                .apply_if(submitting.get(), |s| s.hide())
+        }),
+        Label::derived(|| "Review settings".to_string()).style(move |s| {
+            s.font_size(theme::TEXT_META)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg())
+                .flex_shrink(0.0_f32)
+                .apply_if(!submitting.get() || !expanded.get(), |s| s.hide())
         }),
         Label::derived(move || reviewers_summary(app, state))
             .debug_name("review-agents-summary")
@@ -169,7 +177,7 @@ pub(crate) fn agents_section(
                 Container::new(
                     Label::derived(move || {
                         if state.review_agents_expanded.get() {
-                            "Hide".to_string()
+                            "Done".to_string()
                         } else {
                             "Settings".to_string()
                         }
@@ -345,11 +353,12 @@ fn reviewers_summary(app: AppState, state: ReviewState) -> String {
     }
 }
 
-/// Folded, why Run cannot go.
+/// Folded, why Run cannot go—except while a review is already running or
+/// starting, since the active review row right underneath already shows it.
 fn agents_status(app: AppState, state: ReviewState, expanded: Memo<bool>) -> impl IntoView {
     dyn_container(
         move || {
-            if expanded.get() {
+            if expanded.get() || active_group(app, state).is_some() || launching(app, state) {
                 None
             } else {
                 launch_validation(app, state).reason

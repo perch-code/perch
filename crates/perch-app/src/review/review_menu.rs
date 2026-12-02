@@ -1,17 +1,16 @@
 //! Review in the bar: one button, and one popover under it.
 //!
-//! The popover is the reader's review in the making. On top, the agents
-//! who can review the branch, folded to one line with Run beside it, and
-//! under them the reviews they have done, newest first, each opening in
-//! place to its reviewers and what it found; their findings arrive as the
-//! reader's drafts. Under them, on an open pull request, those drafts, a
-//! summary and a verdict for GitHub. Unfolding the agents' settings, or
-//! opening one of their reviews, folds the reader's review to a line. A
-//! branch with no pull request has only the agents, unfolded.
+//! On an open pull request, a switch at the top picks between `Your review`
+//! (the drafts, summary, verdict and Submit for GitHub) and `Agents` (the
+//! reviewers chosen to run and the reviews they have done, newest first,
+//! each opening in place to what it found). Keeping the two on tabs means
+//! expanding an agent review or its settings never hides the way back to
+//! your review. A branch with no pull request has no GitHub review to
+//! submit, so it shows `Agents` alone with no tabs.
 //!
 //! `review_launch` draws the agents' part and `submit_review` the rest;
-//! this module is the button, the popover around them, and opening and
-//! shutting it.
+//! this module is the button, the popover and its tabs around them, and
+//! opening and shutting it.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,7 +23,7 @@ use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
-use crate::review::model::ReviewState;
+use crate::review::model::{ReviewPopoverTab, ReviewState};
 use crate::review::{review_launch, submit_review};
 use crate::state::AppState;
 use crate::theme;
@@ -212,6 +211,7 @@ pub(crate) fn cancel(state: ReviewState, restore_focus: bool) {
 /// Reopening shows a submission's outcome all the same.
 pub(crate) fn close(state: ReviewState, restore_focus: bool) {
     state.review_open.set(false);
+    state.review_tab.set(ReviewPopoverTab::YourReview);
     state.review_agents_expanded.set(false);
     state.review_expanded.set(None);
     state.review_older_shown.set(false);
@@ -229,18 +229,35 @@ pub(crate) fn close(state: ReviewState, restore_focus: bool) {
 
 fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let submitting = Memo::new(move |_| submit_review::is_shown(state));
+    // Revealing a specific agent review (from the Agents dropdown, a toast,
+    // or programmatically) switches to the Agents tab, while still letting
+    // the reader click back to Your review right afterward.
+    Effect::new(move |was: Option<Option<String>>| {
+        let expanded = state.review_expanded.get();
+        if expanded.is_some()
+            && was.as_ref() != Some(&expanded)
+            && state.review_tab.get_untracked() != ReviewPopoverTab::Agents
+        {
+            state.review_tab.set(ReviewPopoverTab::Agents);
+        }
+        expanded
+    });
+
     let close_button = icon_action(
         SidebarIcon::Close,
         "review-close",
         move || state.submit_review_pending.with(Option::is_none),
         move || cancel(state, true),
     );
-    // The keyboard goes to the summary on a pull request, and to the
-    // close control on a branch, where there is no text to start on.
+    // The keyboard goes to the summary on Your review, and to the close
+    // control on a branch or on Agents, where there is no summary editor.
     let close_id = close_button.view_id();
     let asked = Rc::new(Cell::new(false));
     let close_button = close_button.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-        if !asked.replace(true) && !submitting.get_untracked() {
+        if !asked.replace(true)
+            && (!submitting.get_untracked()
+                || state.review_tab.get_untracked() == ReviewPopoverTab::Agents)
+        {
             close_id.request_focus();
         }
     });
@@ -249,7 +266,8 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
         .with_untracked(|item| item.as_ref().map(|item| item.title().to_string()))
         .unwrap_or_default();
 
-    let submit_backend = backend.clone();
+    let agents_backend = backend.clone();
+    let submit_backend = backend;
     let content = Stack::vertical((
         Stack::horizontal((
             Stack::vertical((
@@ -270,41 +288,33 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
             close_button,
         ))
         .style(|s| s.items_start().width_full().gap(8.0)),
-        review_launch::agents_section(app, state, backend, submitting),
-        // One of the two parts unfolds at a time, so the popover stays
-        // the height of either alone: the agents' settings or one of
-        // their reviews open folds the reader's review to its line. The
-        // review is built anew on each submission that comes back with
-        // something left to say, so the summary box starts empty: what
-        // was in it posted.
+        tabs(app, state, submitting),
+        // The review is built anew on each submission that comes back with
+        // something left to say, so the summary box starts empty: what was
+        // in it posted.
         dyn_container(
             move || {
                 (
                     submitting.get(),
-                    state.review_agents_expanded.get()
-                        || state.review_expanded.with(Option::is_some),
+                    state.review_tab.get(),
                     state.submit_review_generation.get(),
                 )
             },
-            move |(shown, agents, _)| match (shown, agents) {
-                (false, _) => Empty::new().into_any(),
-                (true, true) => submit_review::folded(state).into_any(),
-                (true, false) => {
+            move |(shown, tab, _)| match (shown, tab) {
+                (true, ReviewPopoverTab::YourReview) => {
                     submit_review::section(app, state, submit_backend.clone()).into_any()
+                }
+                (false, _) | (true, ReviewPopoverTab::Agents) => {
+                    review_launch::agents_section(app, state, agents_backend.clone(), submitting)
+                        .into_any()
                 }
             },
         )
-        // Unfolded, it gives up the popover's lack before the agents'
-        // reviews do: shrinking goes by factor times size, and a factor
-        // under 1 would leave the rest unshrunk once this one is spent.
-        // Folded to its line, it keeps it, and the reviews scroll instead.
-        .style(move |s| {
-            let folded =
-                state.review_agents_expanded.get() || state.review_expanded.with(Option::is_some);
+        .style(|s| {
             s.flex_col()
                 .width_full()
                 .min_height(0.0)
-                .flex_shrink(if folded { 0.0_f32 } else { 100.0_f32 })
+                .flex_shrink(1.0_f32)
         }),
     ))
     .style(|s| {
@@ -312,11 +322,11 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
             .width_full()
             .min_height(0.0)
             .flex_shrink(1.0_f32)
-            .gap(14.0)
+            .gap(12.0)
     });
 
-    // No taller than the window under the bar, with a margin; the drafts
-    // scroll to make up the difference.
+    // No taller than the window under the bar, with a margin; the active
+    // tab's list (drafts or reviews) scrolls to make up the difference.
     Container::new(content)
         .style(move |s| {
             let room = app.window_height.get() - theme::REVIEW_HEADER_HEIGHT - 12.0;
@@ -328,4 +338,143 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
                 .apply(crate::ui::menu::panel_surface(floem::style::Style::new()))
         })
         .debug_name("review-popover")
+}
+
+/// Top switch between `Your review` and `Agents` on an open pull request.
+/// Each tab carries a quiet live cue—draft count on `Your review`, spinner
+/// or review count on `Agents`—so neither tab hides what the other holds.
+fn tabs(app: AppState, state: ReviewState, submitting: Memo<bool>) -> impl IntoView {
+    let drafts_count = Memo::new(move |_| state.drafts().len());
+    let agents_active = Memo::new(move |_| {
+        review_launch::active_group(app, state).is_some() || review_launch::launching(app, state)
+    });
+    let reviews_count = Memo::new(move |_| crate::ui::agents::reviews::entries(app, state).len());
+
+    let segment = move |which: ReviewPopoverTab,
+                        debug: &'static str,
+                        inner: floem::AnyView|
+          -> floem::AnyView {
+        let other = match which {
+            ReviewPopoverTab::YourReview => ReviewPopoverTab::Agents,
+            ReviewPopoverTab::Agents => ReviewPopoverTab::YourReview,
+        };
+        let pill = Container::new(inner);
+        let pill_id = pill.view_id();
+        pill.on_event_stop(el::Click, move |_, _| state.review_tab.set(which))
+            .on_event(el::KeyDown, move |_, key: &KeyboardEvent| match key.code {
+                Code::Enter | Code::Space => {
+                    state.review_tab.set(which);
+                    EventPropagation::Stop
+                }
+                Code::ArrowLeft | Code::ArrowRight => {
+                    state.review_tab.set(other);
+                    pill_id.request_focus();
+                    EventPropagation::Stop
+                }
+                _ => EventPropagation::Continue,
+            })
+            .debug_name(debug)
+            .style(move |s| {
+                let on = state.review_tab.get() == which;
+                clickable(s)
+                    .flex_grow(1.0_f32)
+                    .flex_basis(0.0)
+                    .height(28.0)
+                    .padding_horiz(10.0)
+                    .items_center()
+                    .justify_center()
+                    .border_radius(6.0)
+                    .keyboard_navigable()
+                    .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
+                    .apply_if(on, |s| s.background(theme::canvas()))
+                    .apply_if(!on, |s| s.hover(|s| s.background(theme::canvas_hover())))
+            })
+            .into_any()
+    };
+
+    let your_review_inner = Label::derived(move || match drafts_count.get() {
+        0 => "Your review".to_string(),
+        n => format!("Your review \u{b7} {n}"),
+    })
+    .style(move |s| {
+        let on = state.review_tab.get() == ReviewPopoverTab::YourReview;
+        s.font_size(theme::TEXT_META)
+            .font_weight(if on {
+                theme::weight_emphasis()
+            } else {
+                theme::weight_body()
+            })
+            .color(if on { theme::fg() } else { theme::fg_muted() })
+            .selectable(false)
+            .pointer_events_none()
+    })
+    .into_any();
+
+    let agents_inner = Stack::horizontal((
+        dyn_container(
+            move || agents_active.get(),
+            |active| {
+                if active {
+                    crate::review::run_view::spinner(theme::running)
+                        .style(|s| {
+                            s.size(11.0, 11.0)
+                                .flex_shrink(0.0_f32)
+                                .pointer_events_none()
+                        })
+                        .into_any()
+                } else {
+                    Empty::new().into_any()
+                }
+            },
+        ),
+        Label::derived(move || {
+            if agents_active.get() {
+                return "Agents".to_string();
+            }
+            match reviews_count.get() {
+                0 => "Agents".to_string(),
+                n => format!("Agents \u{b7} {n}"),
+            }
+        })
+        .style(move |s| {
+            let on = state.review_tab.get() == ReviewPopoverTab::Agents;
+            s.font_size(theme::TEXT_META)
+                .font_weight(if on {
+                    theme::weight_emphasis()
+                } else {
+                    theme::weight_body()
+                })
+                .color(if on { theme::fg() } else { theme::fg_muted() })
+                .selectable(false)
+                .pointer_events_none()
+        }),
+    ))
+    .style(|s| s.items_center().gap(6.0).pointer_events_none())
+    .into_any();
+
+    Stack::horizontal((
+        segment(
+            ReviewPopoverTab::YourReview,
+            "review-popover-tab:your-review",
+            your_review_inner,
+        ),
+        segment(
+            ReviewPopoverTab::Agents,
+            "review-popover-tab:agents",
+            agents_inner,
+        ),
+    ))
+    .debug_name("review-popover-tabs")
+    .style(move |s| {
+        s.items_center()
+            .width_full()
+            .flex_shrink(0.0_f32)
+            .padding(2.0)
+            .gap(2.0)
+            .background(theme::canvas_subtle())
+            .border(1.0)
+            .border_color(theme::border())
+            .border_radius(8.0)
+            .apply_if(!submitting.get(), |s| s.hide())
+    })
 }

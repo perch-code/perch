@@ -46,6 +46,15 @@ pub enum ItemTab {
     Code,
 }
 
+/// Which tab the bar's Review popover shows on an open pull request: the
+/// reader's own review for GitHub, or the agents' reviews of the branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReviewPopoverTab {
+    #[default]
+    YourReview,
+    Agents,
+}
+
 /// An item's pane as it was left: which of Conversation and Code was
 /// showing, the file tabs, the files shown whole, where the reader was on
 /// each tab. The item opens on it again; the first time, on Conversation
@@ -1131,14 +1140,16 @@ pub struct ReviewState {
     pub review_opener: RwSignal<Option<floem::ViewId>>,
     /// The button and popover together, so a press anywhere else shuts it.
     pub review_anchor: RwSignal<Option<floem::ViewId>>,
-    /// Whether the popover shows the agents' settings. On a pull request
-    /// they fold to one line under the reader's review; a branch has
+    /// Which tab the popover shows on an open pull request (`Your review`
+    /// by default; `Agents` when opened from a review run or picked).
+    pub review_tab: RwSignal<ReviewPopoverTab>,
+    /// Whether the `Agents` tab shows its launcher settings. On a pull
+    /// request they fold to one line above the reviews; a branch has
     /// nothing else to show, and always shows them.
     pub review_agents_expanded: RwSignal<bool>,
     /// The agents' review the popover has open to its reviewers and
     /// findings, by its key in the run list (`AgentReviewRunGroup::key`).
-    /// One open folds the reader's own review to its line, as the
-    /// settings do. Forgotten as the popover shuts.
+    /// Forgotten as the popover shuts.
     pub review_expanded: RwSignal<Option<String>>,
     /// Whether the popover lists every review of the item, not only the
     /// latest. Forgotten as it shuts.
@@ -1791,6 +1802,7 @@ impl ReviewState {
             review_open: RwSignal::new(false),
             review_anchor: RwSignal::new(None),
             review_opener: RwSignal::new(None),
+            review_tab: RwSignal::new(ReviewPopoverTab::YourReview),
             review_agents_expanded: RwSignal::new(false),
             review_expanded: RwSignal::new(None),
             review_older_shown: RwSignal::new(false),
@@ -2061,6 +2073,7 @@ impl ReviewState {
         self.offline.set(false);
         self.review_open.set(false);
         self.review_opener.set(None);
+        self.review_tab.set(ReviewPopoverTab::YourReview);
         self.review_agents_expanded.set(false);
         self.review_expanded.set(None);
         self.review_older_shown.set(false);
@@ -2610,6 +2623,7 @@ impl ReviewState {
                 None => {
                     self.submit_review_outcome.set(None);
                     self.review_open.set(false);
+                    self.review_tab.set(ReviewPopoverTab::YourReview);
                     self.review_agents_expanded.set(false);
                     self.review_expanded.set(None);
                     self.review_older_shown.set(false);

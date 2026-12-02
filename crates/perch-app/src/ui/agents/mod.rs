@@ -113,10 +113,12 @@ pub(crate) fn reveal(app: AppState, review: ReviewState, backend: &Backend, run:
     }
 }
 
-/// Open the Review popover with the agents' review `key` open in it, which
-/// folds the reader's own review to its line.
+/// Open the Review popover on its `Agents` tab with review `key` open.
 pub(crate) fn open_review(review: ReviewState, key: String) {
     floem::reactive::Effect::batch(|| {
+        review
+            .review_tab
+            .set(crate::review::model::ReviewPopoverTab::Agents);
         review.review_expanded.set(Some(key));
         crate::review::review_menu::open(review, None);
     });

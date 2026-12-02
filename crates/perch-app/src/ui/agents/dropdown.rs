@@ -1213,10 +1213,14 @@ mod tests {
         click(&mut harness, "agents-dropdown-review:group-2");
         assert!(!review.agents_dropdown_open.get());
         assert!(review.review_open.get());
+        assert_eq!(
+            review.review_tab.get(),
+            crate::review::model::ReviewPopoverTab::Agents
+        );
         assert_eq!(review.review_expanded.get().as_deref(), Some("group-2"));
         assert!(
-            shown(&harness, "submit-review-folded"),
-            "your review is open"
+            shown(&harness, "review-popover-tab:your-review"),
+            "your review tab is missing"
         );
         let body = named(
             rect_id(&harness, "agent-review:group-2"),

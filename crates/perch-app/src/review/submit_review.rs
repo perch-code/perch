@@ -68,9 +68,9 @@ pub(crate) fn is_shown(state: ReviewState) -> bool {
             }))
 }
 
-/// The drafts, the summary, the verdict and Submit, under a rule. While
-/// drafts are held for a pull request that cannot take them now, it says
-/// why and submits nothing.
+/// The drafts, the summary, the verdict and Submit, in the `Your review`
+/// tab. While drafts are held for a pull request that cannot take them now,
+/// it says why and submits nothing.
 pub(crate) fn section(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let submit_backend = backend.clone();
     let submit: Rc<dyn Fn()> = Rc::new(move || submit(state, &submit_backend));
@@ -92,11 +92,6 @@ pub(crate) fn section(app: AppState, state: ReviewState, backend: Rc<Backend>) -
     };
 
     Stack::vertical((
-        Label::derived(|| "Your review".to_string()).style(|s| {
-            s.font_size(theme::TEXT_BODY)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-        }),
         dyn_container(
             move || note.get(),
             move |note| match note {
@@ -169,63 +164,8 @@ pub(crate) fn section(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             .min_height(0.0)
             .flex_shrink(1.0_f32)
             .gap(12.0)
-            .padding_top(14.0)
-            .border_top(1.0)
-            .border_color(theme::border_muted())
     })
     .debug_name("submit-review")
-}
-
-/// The section folded to a line while the agents' settings or one of
-/// their reviews are open over it: what it holds, and Open to go back to
-/// it, which folds them.
-pub(crate) fn folded(state: ReviewState) -> impl IntoView {
-    let drafts = Memo::new(move |_| state.drafts());
-    Stack::horizontal((
-        Label::derived(|| "Your review".to_string()).style(|s| {
-            s.font_size(theme::TEXT_BODY)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-                .flex_shrink(0.0_f32)
-        }),
-        Label::derived(move || {
-            drafts.with(|d| {
-                if d.is_empty() {
-                    "No drafts".to_string()
-                } else {
-                    drafts_summary(d)
-                }
-            })
-        })
-        .style(|s| {
-            s.font_size(theme::TEXT_META)
-                .color(theme::fg_muted())
-                .text_ellipsis()
-                .min_width(0.0)
-                .flex_grow(1.0_f32)
-        }),
-        action_button(
-            || "Open".to_string(),
-            "submit-review-unfold",
-            false,
-            || true,
-            move || {
-                floem::reactive::Effect::batch(|| {
-                    state.review_agents_expanded.set(false);
-                    state.review_expanded.set(None);
-                })
-            },
-        ),
-    ))
-    .style(|s| {
-        s.items_center()
-            .width_full()
-            .gap(8.0)
-            .padding_top(14.0)
-            .border_top(1.0)
-            .border_color(theme::border_muted())
-    })
-    .debug_name("submit-review-folded")
 }
 
 /// Why drafts held for an open pull request cannot go now, and whether

@@ -694,8 +694,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// On a pull request, Review is the agents folded to a line over the
-    /// reader's own review; Settings unfolds them and folds the review.
+    /// On a pull request, Review opens on `Your review` with top tabs to
+    /// switch to `Agents` (and its `Settings`) and right back to `Your review`.
     #[test]
     fn review_opens_from_the_bar_over_the_item() {
         let (mut harness, _, state) = pull_request_harness();
@@ -706,23 +706,29 @@ pub(crate) mod tests {
         assert!(state.review_open.get(), "the click did not open it");
         let popover = named(harness.root_id(), "review-popover").unwrap();
         popover_covers_the_item(&harness, popover);
-        let agents = rect(&harness, "review-agents");
+        let tabs = rect(&harness, "review-popover-tabs");
         let submit = rect(&harness, "submit-review");
-        assert!(agents.y1 <= submit.y0, "the agents are not over the review");
+        assert!(tabs.y1 <= submit.y0, "the tabs are not over the review");
+        assert!(named(harness.root_id(), "submit-review-editor").is_some());
+
+        let agents_tab = rect(&harness, "review-popover-tab:agents").center();
+        harness.click(agents_tab.x, agents_tab.y);
+        harness.rebuild();
+        harness.paint();
         assert!(rect(&harness, "review-agents-summary").width() > 0.0);
         assert_eq!(rect(&harness, "review-instructions").height(), 0.0);
+        assert!(named(harness.root_id(), "submit-review-editor").is_none());
 
         let settings = rect(&harness, "review-agents-toggle").center();
         harness.click(settings.x, settings.y);
         harness.rebuild();
         harness.paint();
         assert!(rect(&harness, "review-instructions").height() > 0.0);
-        assert!(named(harness.root_id(), "submit-review-editor").is_none());
-        let unfold = rect(&harness, "submit-review-unfold").center();
-        harness.click(unfold.x, unfold.y);
+
+        let your_review_tab = rect(&harness, "review-popover-tab:your-review").center();
+        harness.click(your_review_tab.x, your_review_tab.y);
         harness.rebuild();
         harness.paint();
-        assert_eq!(rect(&harness, "review-instructions").height(), 0.0);
         assert!(named(harness.root_id(), "submit-review-editor").is_some());
 
         let close = rect(&harness, "review-close").center();
