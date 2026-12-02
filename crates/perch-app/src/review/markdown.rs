@@ -1812,6 +1812,53 @@ fn rewrite_footnote_spans(spans: &mut [Span], remap: &HashMap<usize, FootnoteKin
     }
 }
 
+/// Whether `block` is a finding's trailing `_Reported by <agent>._` byline.
+fn is_reported_by_block(block: &Block) -> bool {
+    let Block::Paragraph(spans) = block else {
+        return false;
+    };
+    if spans.is_empty()
+        || !spans
+            .iter()
+            .all(|s| is_plain_text_span(s) && s.italic && !s.bold)
+    {
+        return false;
+    }
+    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+    let trimmed = text.trim();
+    !trimmed.contains('\n')
+        && trimmed
+            .strip_prefix("Reported by ")
+            .and_then(|rest| rest.strip_suffix('.'))
+            .is_some_and(|who| !who.trim().is_empty())
+}
+
+/// Whether `block` is a reported finding's trailing `Category: ... · Verdict: ...` line.
+fn is_finding_provenance_block(block: &Block) -> bool {
+    let Block::Paragraph(spans) = block else {
+        return false;
+    };
+    if spans.is_empty()
+        || !spans
+            .iter()
+            .all(|s| is_plain_text_span(s) && !s.italic && !s.bold)
+    {
+        return false;
+    }
+    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split(" \u{b7} ").collect();
+    (1..=2).contains(&parts.len())
+        && parts.iter().all(|part| {
+            part.strip_prefix("Category: ")
+                .or_else(|| part.strip_prefix("Verdict: "))
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+}
+
 /// Lift an uncited trailing run of reference links from the end of
 /// `sourced`, leaving any prose before it intact.
 ///
@@ -1823,6 +1870,36 @@ fn rewrite_footnote_spans(spans: &mut [Span], remap: &HashMap<usize, FootnoteKin
 ///   line break, a `Sources:` / `References:` label, or a sentence ending
 ///   followed by two or more separator-delimited links).
 fn lift_trailing_references(
+    sourced: &mut Vec<(Block, Vec<Range<usize>>)>,
+) -> (Vec<(String, String)>, Vec<Range<usize>>) {
+    // A finding message appends `_Reported by <agent>._` (and sometimes
+    // `Category: ... · Verdict: ...`) after the finding body; peel those
+    // footers temporarily so trailing source links before them still lift.
+    let mut footers = Vec::new();
+    if sourced
+        .last()
+        .is_some_and(|(block, _)| is_reported_by_block(block))
+    {
+        if let Some(footer) = sourced.pop() {
+            footers.push(footer);
+        }
+    }
+    if sourced
+        .last()
+        .is_some_and(|(block, _)| is_finding_provenance_block(block))
+    {
+        if let Some(footer) = sourced.pop() {
+            footers.push(footer);
+        }
+    }
+    let result = lift_trailing_references_at_end(sourced);
+    while let Some(footer) = footers.pop() {
+        sourced.push(footer);
+    }
+    result
+}
+
+fn lift_trailing_references_at_end(
     sourced: &mut Vec<(Block, Vec<Range<usize>>)>,
 ) -> (Vec<(String, String)>, Vec<Range<usize>>) {
     let Some((last_block, _)) = sourced.last() else {
@@ -5142,6 +5219,146 @@ mod tests {
             !mentions.iter().any(|b| matches!(b, Block::References(_))),
             "{mentions:?}"
         );
+    }
+
+    #[test]
+    fn finding_messages_render_footnote_citations_and_trailing_references_past_footers() {
+        let discord = "https://discord.com/channels/1/2/3";
+        let pr = "https://github.com/slatedb/slatedb/pull/1234";
+
+        // 1. Footnote definitions inside a finding with Category/Verdict and `_Reported by ..._`,
+        //    including a citation marker inside the bold title.
+        let footnoted = format!(
+            "**High \u{b7} Missing flush on close[^1]**\n\n\
+             Failure scenario: Buffered writes are lost.[^2]\n\n\
+             [^1]: [Discord discussion]({discord})\n\
+             [^2]: [Writer cleanup]({pr})\n\n\
+             Category: correctness \u{b7} Verdict: confirmed\n\n\
+             _Reported by Claude Fable._"
+        );
+        let blocks = parse(&footnoted);
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Paragraph(vec![
+                    Span {
+                        text: "High \u{b7} Missing flush on close".into(),
+                        bold: true,
+                        ..Default::default()
+                    },
+                    Span {
+                        text: "1".into(),
+                        link: Some(discord.into()),
+                        citation: Some(1),
+                        ..Default::default()
+                    },
+                ]),
+                Block::Paragraph(vec![
+                    plain("Failure scenario: Buffered writes are lost."),
+                    Span {
+                        text: "2".into(),
+                        link: Some(pr.into()),
+                        citation: Some(2),
+                        ..Default::default()
+                    },
+                ]),
+                paragraph("Category: correctness \u{b7} Verdict: confirmed"),
+                Block::Paragraph(vec![Span {
+                    text: "Reported by Claude Fable.".into(),
+                    italic: true,
+                    ..Default::default()
+                }]),
+                Block::References(vec![
+                    Reference {
+                        number: Some(1),
+                        title: "Discord discussion".into(),
+                        url: discord.into(),
+                    },
+                    Reference {
+                        number: Some(2),
+                        title: "Writer cleanup".into(),
+                        url: pr.into(),
+                    },
+                ]),
+            ]
+        );
+
+        // 2. Trailing `Sources:` list before Category/Verdict and `_Reported by ..._` still lifts.
+        let with_sources = format!(
+            "**High \u{b7} Missing flush on close**\n\n\
+             Failure scenario: Buffered writes are lost.\n\n\
+             Sources:\n\
+             - [Discord discussion]({discord})\n\
+             - [Writer cleanup]({pr})\n\n\
+             Category: correctness \u{b7} Verdict: confirmed\n\n\
+             _Reported by Claude Fable._"
+        );
+        let blocks = parse(&with_sources);
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Paragraph(vec![Span {
+                    text: "High \u{b7} Missing flush on close".into(),
+                    bold: true,
+                    ..Default::default()
+                }]),
+                paragraph("Failure scenario: Buffered writes are lost."),
+                paragraph("Category: correctness \u{b7} Verdict: confirmed"),
+                Block::Paragraph(vec![Span {
+                    text: "Reported by Claude Fable.".into(),
+                    italic: true,
+                    ..Default::default()
+                }]),
+                Block::References(vec![
+                    Reference {
+                        number: None,
+                        title: "Discord discussion".into(),
+                        url: discord.into(),
+                    },
+                    Reference {
+                        number: None,
+                        title: "Writer cleanup".into(),
+                        url: pr.into(),
+                    },
+                ]),
+            ]
+        );
+
+        // 3. Trailing middle-dot link line before `_Reported by ..._` lifts too.
+        let trailing_line = format!(
+            "**High \u{b7} Missing flush on close**\n\n\
+             Buffered writes are lost.\n\
+             [Discord discussion]({discord}) \u{b7} [Writer cleanup]({pr})\n\n\
+             _Reported by Codex._"
+        );
+        let blocks = parse(&trailing_line);
+        assert_eq!(
+            blocks.last(),
+            Some(&Block::References(vec![
+                Reference {
+                    number: None,
+                    title: "Discord discussion".into(),
+                    url: discord.into(),
+                },
+                Reference {
+                    number: None,
+                    title: "Writer cleanup".into(),
+                    url: pr.into(),
+                },
+            ]))
+        );
+        assert_eq!(blocks.len(), 4);
+
+        // 4. Draft finding without `_Reported by ..._` still lifts past `Category: ...`.
+        let draft = format!(
+            "**High \u{b7} Missing flush on close**\n\n\
+             Failure scenario: Buffered writes are lost.\n\n\
+             [Discord discussion]({discord}) \u{b7} [Writer cleanup]({pr})\n\n\
+             Category: correctness \u{b7} Verdict: confirmed"
+        );
+        let blocks = parse(&draft);
+        assert_eq!(blocks.len(), 4);
+        assert!(matches!(blocks.last(), Some(Block::References(_))));
     }
 
     #[test]
