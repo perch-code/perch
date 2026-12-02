@@ -17,7 +17,7 @@ use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, TextInput};
-use perch_github::Item;
+use perch_core::Item;
 
 use crate::backend::{Backend, OpenStep, PullRequestReadiness};
 use crate::icons::SidebarIcon;
@@ -76,7 +76,7 @@ pub(crate) fn take_description(app: AppState, item_id: &str, title: String, body
 /// subject, a worktree on disk, a repository on GitHub.
 pub(crate) fn is_branch(item: &Item) -> bool {
     item.subject.is_none()
-        && !perch_github::is_local(&item.repo_full_name)
+        && !perch_core::is_local(&item.repo_full_name)
         && item.checkout.as_ref().is_some_and(|c| c.on_disk)
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn refusal(app: AppState, state: ReviewState, title: &str) -> Option<
     let working = app.agent_runs.with(|runs| {
         runs.iter().any(|run| {
             run.item_id.as_deref() == Some(item_id.as_str())
-                && run.mode == perch_github::RunMode::Work
+                && run.mode == perch_core::RunMode::Work
                 && run.status.is_active()
         })
     });
@@ -845,7 +845,7 @@ mod tests {
     use super::*;
     use crate::backend::Command;
     use floem::headless::{HeadlessHarness, TestRoot};
-    use perch_github::ItemCheckout;
+    use perch_core::ItemCheckout;
     use std::sync::Arc;
 
     fn named(id: floem::ViewId, name: &str) -> Option<floem::ViewId> {
@@ -909,8 +909,8 @@ mod tests {
         }
     }
 
-    fn pull() -> perch_github::PullRequest {
-        perch_github::PullRequest {
+    fn pull() -> perch_core::PullRequest {
+        perch_core::PullRequest {
             number: 12,
             title: "Add the gate".into(),
             html_url: "https://github.com/acme/repo/pull/12".into(),
@@ -986,7 +986,7 @@ mod tests {
 
         // A branch that became a pull request has Merge there instead.
         let mut pulled = branch();
-        pulled.subject = Some(perch_github::ItemSubject::PullRequest(pull()));
+        pulled.subject = Some(perch_core::ItemSubject::PullRequest(pull()));
         state.item.set(Some(Arc::new(pulled)));
         settle(&mut harness);
         assert!(named(harness.root_id(), "open-pull-request").is_none());
@@ -1136,7 +1136,7 @@ mod tests {
             backend: "claude-code".into(),
             model: "model".into(),
             effort: "high".into(),
-            mode: perch_github::RunMode::Work,
+            mode: perch_core::RunMode::Work,
             status: crate::ui::agents::model::AgentRunStatus::Running,
             terminal_reason: None,
             queue_position: None,
@@ -1413,9 +1413,9 @@ mod tests {
         click(&mut harness, "open-pull-request-unfold");
         harness.clear_paint_request();
 
-        let run = perch_github::RunRecord {
+        let run = perch_core::RunRecord {
             id: "other-run".into(),
-            owner: perch_github::RunOwner::Discussion {
+            owner: perch_core::RunOwner::Discussion {
                 item_id: "other-item".into(),
                 thread_id: "t-other".into(),
                 request_id: "r-other".into(),
@@ -1424,12 +1424,12 @@ mod tests {
             model: "sonnet".into(),
             effort: "high".into(),
             original_request: "Explain".into(),
-            status: perch_github::RunStatus::Running,
+            status: perch_core::RunStatus::Running,
             queued_at: "2026-09-20T09:00:00Z".parse().unwrap(),
             started_at: Some("2026-09-20T09:00:01Z".parse().unwrap()),
             latest_activity: Some("Reading".into()),
             last_event_sequence: 1,
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         };
         app.update_agent_run(&run);
         harness.rebuild();

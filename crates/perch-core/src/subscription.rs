@@ -17,7 +17,7 @@ pub struct IssueViewerState {
 
 /// One query for several issues of one repository, each under an alias
 /// of its number.
-pub(crate) fn issues_query(numbers: &[u64]) -> String {
+pub fn issues_query(numbers: &[u64]) -> String {
     let fields = numbers
         .iter()
         .map(|n| {
@@ -33,12 +33,12 @@ pub(crate) fn issues_query(numbers: &[u64]) -> String {
     )
 }
 
-pub(crate) const SUBSCRIPTION_MUTATION: &str = "mutation($id: ID!, $state: SubscriptionState!) { \
+pub const SUBSCRIPTION_MUTATION: &str = "mutation($id: ID!, $state: SubscriptionState!) { \
     updateSubscription(input: { subscribableId: $id, state: $state }) { \
     subscribable { viewerSubscription } } }";
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct IssuesData {
+pub struct IssuesData {
     repository: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -71,7 +71,7 @@ struct Count {
 impl IssuesData {
     /// The issues found, in the order asked; one GitHub couldn't find is
     /// left out.
-    pub(crate) fn into_states(self, numbers: &[u64]) -> Vec<IssueViewerState> {
+    pub fn into_states(self, numbers: &[u64]) -> Vec<IssueViewerState> {
         let Some(repository) = self.repository else {
             return Vec::new();
         };
@@ -102,7 +102,7 @@ impl IssuesData {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SubscriptionData {
+pub struct SubscriptionData {
     update_subscription: Option<SubscriptionPayload>,
 }
 
@@ -118,7 +118,7 @@ struct Subscribable {
 }
 
 impl SubscriptionData {
-    pub(crate) fn state(self) -> Option<String> {
+    pub fn state(self) -> Option<String> {
         self.update_subscription?.subscribable?.viewer_subscription
     }
 }

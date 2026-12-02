@@ -911,9 +911,9 @@ pub fn linked_run(
 pub(crate) fn review_of(files: &[&str]) -> ReviewState {
     let state = ReviewState::new();
     let mut item =
-        perch_github::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
     item.id = "wt".into();
-    item.checkout = Some(perch_github::ItemCheckout {
+    item.checkout = Some(perch_core::ItemCheckout {
         branch: "perch/pr-1".into(),
         base_ref: "main".into(),
         head_sha: "h".into(),

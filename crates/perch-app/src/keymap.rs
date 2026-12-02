@@ -548,7 +548,7 @@ pub fn take_up(table: &BTreeMap<String, toml::Value>) {
 
 /// Add what's wrong with `config`'s `[keybindings]` to its warnings, so
 /// they are said as the file's other warnings are.
-pub fn add_warnings(config: &mut perch_github::Config) {
+pub fn add_warnings(config: &mut perch_core::Config) {
     let (_, warnings) = Keymap::from_config(&config.keybindings);
     config.warnings.extend(warnings);
 }

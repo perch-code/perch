@@ -149,14 +149,14 @@ impl Reference {
 /// the first and the newest. GitHub lists the oldest first, so a longer
 /// timeline loses the pages between, where nobody reads, and keeps its
 /// latest close, merge or push.
-pub(crate) const TIMELINE_MAX_PAGES: usize = 10;
+pub const TIMELINE_MAX_PAGES: usize = 10;
 
 /// The wire shape: one struct for every kind GitHub sends, since the list
 /// is heterogeneous and only the keys the kind carries are present. Each
 /// element is read on its own, so one shape Perch does not expect costs
 /// its own line and not the page.
 #[derive(Debug, Deserialize)]
-pub(crate) struct TimelineEventPayload {
+pub struct TimelineEventPayload {
     #[serde(default)]
     pub event: String,
     /// The event's GraphQL id, which a deleted comment's author is read
@@ -197,7 +197,7 @@ pub(crate) struct TimelineEventPayload {
 /// A commit's author, as git records one: a name, an email, and the date
 /// it was written.
 #[derive(Debug, Deserialize)]
-pub(crate) struct GitActorRef {
+pub struct GitActorRef {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -207,7 +207,7 @@ pub(crate) struct GitActorRef {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct TeamRef {
+pub struct TeamRef {
     #[serde(default)]
     pub name: String,
 }
@@ -215,19 +215,19 @@ pub(crate) struct TeamRef {
 /// GitHub names the review that was thrown out by its id and not by who
 /// wrote it; the caller has the reviews and looks the author up.
 #[derive(Debug, Deserialize)]
-pub(crate) struct DismissedReviewRef {
+pub struct DismissedReviewRef {
     #[serde(default)]
     pub review_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct MilestoneRef {
+pub struct MilestoneRef {
     #[serde(default)]
     pub title: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct RenameRef {
+pub struct RenameRef {
     #[serde(default)]
     pub from: String,
     #[serde(default)]
@@ -236,13 +236,13 @@ pub(crate) struct RenameRef {
 
 /// A cross-reference's other end, which GitHub nests one level deeper.
 #[derive(Debug, Deserialize)]
-pub(crate) struct SourceRef {
+pub struct SourceRef {
     #[serde(default)]
     pub issue: Option<SourceIssueRef>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct SourceIssueRef {
+pub struct SourceIssueRef {
     #[serde(default)]
     pub number: u64,
     #[serde(default)]
@@ -257,7 +257,7 @@ pub(crate) struct SourceIssueRef {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct SourceRepositoryRef {
+pub struct SourceRepositoryRef {
     #[serde(default)]
     pub full_name: String,
 }
@@ -268,7 +268,7 @@ impl TimelineEventPayload {
     /// does not know. An event GitHub sent without the parts its own kind
     /// needs is dropped the same way. `reviewer` answers who wrote the
     /// review with a given id, which is all a dismissal names.
-    pub(crate) fn into_event(self, reviewer: &dyn Fn(u64) -> Option<String>) -> Option<PullEvent> {
+    pub fn into_event(self, reviewer: &dyn Fn(u64) -> Option<String>) -> Option<PullEvent> {
         let actor = self.actor.map(|u| u.login).unwrap_or_default();
         if self.event == "committed" {
             let author = self.author?;
@@ -369,10 +369,10 @@ impl TimelineEventPayload {
 
 /// Who wrote each deleted comment, by the deletion's node id, a hundred
 /// to a query.
-pub(crate) const DELETED_AUTHORS_QUERY: &str = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on CommentDeletedEvent { deletedCommentAuthor { login } } } }";
+pub const DELETED_AUTHORS_QUERY: &str = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on CommentDeletedEvent { deletedCommentAuthor { login } } } }";
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct DeletedAuthorsData {
+pub struct DeletedAuthorsData {
     #[serde(default)]
     nodes: Vec<Option<DeletedNode>>,
 }
@@ -386,7 +386,7 @@ struct DeletedNode {
 impl DeletedAuthorsData {
     /// The authors in the order the ids were asked for; empty for a node
     /// GitHub did not answer for, or a comment whose author is gone.
-    pub(crate) fn authors(self) -> Vec<String> {
+    pub fn authors(self) -> Vec<String> {
         self.nodes
             .into_iter()
             .map(|node| {
@@ -401,7 +401,7 @@ impl DeletedAuthorsData {
 /// Whether two stamps are one thing as GitHub records it. A merge's
 /// `merged_at`, its timeline event and the close that comes with it are
 /// written separately and can land a second or two apart.
-pub(crate) fn same_moment(a: Timestamp, b: Timestamp) -> bool {
+pub fn same_moment(a: Timestamp, b: Timestamp) -> bool {
     a.duration_since(b).abs() <= jiff::SignedDuration::from_secs(5)
 }
 
@@ -412,7 +412,7 @@ pub(crate) fn same_moment(a: Timestamp, b: Timestamp) -> bool {
 /// pushed, so the list as GitHub sends it is not in time order. And a
 /// merge closes the pull request, which GitHub sends as a second event at
 /// the same moment; only the merge is a line.
-pub(crate) fn tidy(mut events: Vec<PullEvent>) -> Vec<PullEvent> {
+pub fn tidy(mut events: Vec<PullEvent>) -> Vec<PullEvent> {
     events.sort_by_key(|e| e.at);
     let merges: Vec<Timestamp> = events
         .iter()
@@ -428,7 +428,7 @@ pub(crate) fn tidy(mut events: Vec<PullEvent>) -> Vec<PullEvent> {
 /// A commit as a pull request's commit list sends one: the account GitHub
 /// tied its author's email to, which the timeline leaves out.
 #[derive(Debug, Deserialize)]
-pub(crate) struct PullCommitPayload {
+pub struct PullCommitPayload {
     #[serde(default)]
     pub sha: String,
     #[serde(default)]
@@ -437,7 +437,7 @@ pub(crate) struct PullCommitPayload {
 
 /// Whether a commit line waits on its account: the timeline sent no email
 /// that says whose it is.
-pub(crate) fn wants_login(events: &[PullEvent]) -> bool {
+pub fn wants_login(events: &[PullEvent]) -> bool {
     events
         .iter()
         .any(|e| matches!(&e.kind, PullEventKind::Committed { login, .. } if login.is_empty()))
@@ -445,7 +445,7 @@ pub(crate) fn wants_login(events: &[PullEvent]) -> bool {
 
 /// Give each commit line that has no account the one `commits` names for
 /// its sha.
-pub(crate) fn fill_logins(events: &mut [PullEvent], commits: &[PullCommitPayload]) {
+pub fn fill_logins(events: &mut [PullEvent], commits: &[PullCommitPayload]) {
     for event in events {
         let PullEventKind::Committed { sha, login, .. } = &mut event.kind else {
             continue;

@@ -7,8 +7,8 @@ use std::rc::Rc;
 use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet};
 use floem::views::{ClipExt, Decorators, Label, Stack};
-use perch_github::config::{Appearance, Theme};
-use perch_github::Setting;
+use perch_core::config::{Appearance, Theme};
+use perch_core::Setting;
 
 use super::controls::{choices, dropdown, select, setting_text};
 use super::{Group, Page, Row};

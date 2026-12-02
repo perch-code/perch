@@ -10,7 +10,7 @@ use std::rc::Rc;
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, SignalGet, SignalWith};
 use floem::views::{dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack};
-use perch_github::{ItemKind, SearchHit, SubjectState};
+use perch_core::{ItemKind, SearchHit, SubjectState};
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
@@ -125,7 +125,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             if query.get().is_none() {
                 let local = state
                     .item_filters
-                    .with(|f| f.repository.as_deref().is_some_and(perch_github::is_local));
+                    .with(|f| f.repository.as_deref().is_some_and(perch_core::is_local));
                 return if local {
                     "Not a repository on GitHub"
                 } else {
@@ -351,7 +351,7 @@ mod tests {
     use crate::items::{BrowseView, ItemSort, SidebarTab, StateFilter};
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::reactive::SignalUpdate;
-    use perch_github::DeclaredRepo;
+    use perch_core::DeclaredRepo;
 
     fn find(id: floem::ViewId, text: &str) -> Option<floem::ViewId> {
         if id.debug_name().contains(text) {
@@ -435,7 +435,7 @@ mod tests {
             query: query.clone(),
             page: 1,
             poll: false,
-            result: Ok(perch_github::SearchPage {
+            result: Ok(perch_core::SearchPage {
                 hits: vec![hit(1, "Fence"), hit(2, "Spans")],
                 more: true,
             }),
@@ -493,7 +493,7 @@ mod tests {
     /// Browse can mark active notifications Done and restore Done or snoozed ones.
     #[test]
     fn a_put_away_result_moves_back_to_the_inbox() {
-        use perch_github::{Reason, Repository, Subject, SubjectKind, Thread};
+        use perch_core::{Reason, Repository, Subject, SubjectKind, Thread};
         let thread = |id: &str, number: u64| Thread {
             id: id.into(),
             unread: false,

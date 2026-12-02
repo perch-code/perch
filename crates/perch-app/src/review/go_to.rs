@@ -1959,7 +1959,7 @@ mod tests {
     /// and each item keeps its own.
     #[test]
     fn the_recent_files_follow_the_active_file_per_item() {
-        use perch_github::Item;
+        use perch_core::Item;
         let state = ReviewState::new();
         let item = |id: &str| {
             let mut item = Item::new("slatedb/slatedb", "2026-09-22T09:00:00Z".parse().unwrap());
@@ -1997,8 +1997,8 @@ mod window {
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::*;
     use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
+    use perch_core::{Item, ItemCheckout};
     use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
-    use perch_github::{Item, ItemCheckout};
 
     use super::{Pick, Section};
     use crate::review::model::{ItemTab, Phase, ReviewState};

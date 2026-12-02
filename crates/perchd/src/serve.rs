@@ -151,7 +151,7 @@ pub fn run(idle: Option<Duration>) -> ExitCode {
 /// a host's has nobody to tell, and would run with its runs unrecorded, so
 /// it does not start. The bridge that started it passes the reason on.
 fn newer_database(path: &std::path::Path, found: Option<&str>) -> Result<(), String> {
-    let current = perch_github::cache::SCHEMA_VERSION;
+    let current = perch_core::cache::SCHEMA_VERSION;
     match found.and_then(|found| found.parse::<u32>().ok()) {
         Some(found) if found > current => Err(format!(
             "{} was moved on by a newer Perch (schema {found}), and perchd {} reads up to schema {current}. Update Perch on the Mac, or start the newer perchd",
@@ -170,7 +170,7 @@ fn link_for_agents() {
     let Ok(exe) = crate::own_exe() else {
         return;
     };
-    let bin = perch_github::config::perch_home().join("bin");
+    let bin = perch_core::config::perch_home().join("bin");
     if let Err(error) = link_in(&bin, &exe) {
         tracing::warn!(%error, bin = %bin.display(), "could not link perchd for agents");
     }
@@ -265,8 +265,8 @@ fn serve(idle: Option<Duration>) -> Result<(), Failed> {
             Failed::Other(error.to_string())
         }
     })?;
-    if let Some(path) = perch_github::config::db_path() {
-        let found = perch_github::Cache::peek_meta(&path, "schema_version");
+    if let Some(path) = perch_core::config::db_path() {
+        let found = perch_core::Cache::peek_meta(&path, "schema_version");
         newer_database(&path, found.as_deref()).map_err(Failed::Other)?;
     }
     let engine = unstarted.engine().clone();
@@ -546,7 +546,7 @@ mod tests {
     #[test]
     fn a_database_from_a_newer_perch_is_refused() {
         let path = std::path::Path::new("/home/c/.perch/perch.db");
-        let current = perch_github::cache::SCHEMA_VERSION;
+        let current = perch_core::cache::SCHEMA_VERSION;
         assert!(newer_database(path, None).is_ok());
         assert!(newer_database(path, Some(&current.to_string())).is_ok());
         assert!(newer_database(path, Some("3")).is_ok());

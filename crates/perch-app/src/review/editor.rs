@@ -48,7 +48,7 @@ use floem::views::{
     dyn_container, dyn_stack, text_editor, ClipExt, Container, Decorators, Empty, Label, Stack,
     TextEditor,
 };
-use perch_github::CommentThread;
+use perch_core::CommentThread;
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
@@ -2465,7 +2465,7 @@ fn wire_page(
 // Split
 // ---------------------------------------------------------------------------
 
-/// Which half of a split. Not `perch_github::Side`: that one is where a
+/// Which half of a split. Not `perch_core::Side`: that one is where a
 /// GitHub comment sits in a diff, and this one is only ever a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -2717,7 +2717,7 @@ mod window {
     use floem::peniko::Brush;
     use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
     use floem::views::editor::core::cursor::{Cursor, CursorAffinity};
-    use perch_github::{Item, ItemCheckout};
+    use perch_core::{Item, ItemCheckout};
 
     use crate::review::model::{ItemTab, Layout, LiveDoc, LiveLayout, Phase, ReviewState};
     use crate::state::AppState;
@@ -3707,8 +3707,8 @@ mod window {
     }
 
     /// A pull request for the item, so the window draws the review.
-    fn pull_request() -> perch_github::PullRequest {
-        perch_github::PullRequest {
+    fn pull_request() -> perch_core::PullRequest {
+        perch_core::PullRequest {
             number: 812,
             html_url: "https://github.com/slatedb/slatedb/pull/812".into(),
             title: "Fold the diff".into(),
@@ -5216,15 +5216,15 @@ mod window {
 
     /// A question and its answer on head lines `start` to `line` of the
     /// open file, one-based, both finished.
-    fn thread_on(id: &str, start: u32, line: u32, outdated: bool) -> perch_github::CommentThread {
-        use perch_github::{
+    fn thread_on(id: &str, start: u32, line: u32, outdated: bool) -> perch_core::CommentThread {
+        use perch_core::{
             Anchor, Author, CommentMessage, CommentThread, RunRecord, RunStatus, RunStep, Side,
             ThreadOrigin,
         };
         let created_at = "2026-09-18T09:59:00Z".parse().unwrap();
         let run = RunRecord {
             id: format!("{id}-run"),
-            owner: perch_github::RunOwner::Discussion {
+            owner: perch_core::RunOwner::Discussion {
                 item_id: "wt".into(),
                 thread_id: id.into(),
                 request_id: format!("{id}-q"),
@@ -5298,13 +5298,8 @@ mod window {
     /// A thread of the given message bodies, the reader's and the agent's
     /// in turn with no runs, on head lines `start` to `line` of the open
     /// file, one-based.
-    fn thread_with(
-        id: &str,
-        start: u32,
-        line: u32,
-        bodies: &[&str],
-    ) -> perch_github::CommentThread {
-        use perch_github::{Anchor, Author, CommentMessage, CommentThread, Side, ThreadOrigin};
+    fn thread_with(id: &str, start: u32, line: u32, bodies: &[&str]) -> perch_core::CommentThread {
+        use perch_core::{Anchor, Author, CommentMessage, CommentThread, Side, ThreadOrigin};
         let created_at = "2026-09-18T09:59:00Z".parse().unwrap();
         CommentThread {
             id: id.into(),
@@ -5612,7 +5607,7 @@ mod window {
         let anchor = composer.anchor.expect("on the line");
         assert_eq!(
             (anchor.side, anchor.start_line, anchor.line),
-            (perch_github::Side::Right, 7, 7)
+            (perch_core::Side::Right, 7, 7)
         );
         assert_eq!(state.focus_card.get(), None, "nothing was focused");
 
@@ -5714,7 +5709,7 @@ mod window {
         // base side: under its row, the second, on the left, with fillers
         // beside it on the right, and drawn over the base side.
         let mut on_base = thread_on("t2", 2, 2, false);
-        on_base.anchor.as_mut().unwrap().side = perch_github::Side::Left;
+        on_base.anchor.as_mut().unwrap().side = perch_core::Side::Left;
         state.set_comment_threads(Arc::new(vec![on_base]));
         harness.rebuild();
         harness.paint();
@@ -5798,11 +5793,11 @@ mod window {
         let composer = state.composer.get().expect("the composer opened");
         assert_eq!(
             composer.anchor,
-            Some(perch_github::Anchor {
+            Some(perch_core::Anchor {
                 path: "src/x.rs".into(),
                 start_line: 2,
                 line: 2,
-                side: perch_github::Side::Left,
+                side: perch_core::Side::Left,
                 commit_sha: "h".into(),
             })
         );
@@ -5828,7 +5823,7 @@ mod window {
     /// base's, and a selection on the head is the head's again.
     #[test]
     fn a_selection_on_the_base_side_anchors_a_question_on_its_base_lines() {
-        use perch_github::Side::{Left, Right};
+        use perch_core::Side::{Left, Right};
         let (mut harness, state) = harness();
         state.layout.set(Layout::Split);
         harness.rebuild();
@@ -5839,7 +5834,7 @@ mod window {
         let code = gutter_width() + crate::theme::CODE_GUTTER_GAP + 2.0;
         let slot = crate::theme::GUTTER_SLOT_INSET + crate::theme::GUTTER_SLOT / 2.0;
         let row = |n: f64| top + n * line_height + line_height / 2.0;
-        let lines = |a: Option<perch_github::Anchor>| a.map(|a| (a.side, a.start_line, a.line));
+        let lines = |a: Option<perch_core::Anchor>| a.map(|a| (a.side, a.start_line, a.line));
         let plus = |harness: &mut HeadlessHarness, x: f64, y: f64| {
             harness.pointer_move(x, y);
             harness.rebuild();
@@ -5917,7 +5912,7 @@ mod window {
         let anchor = composer.anchor.expect("on the ghost's line");
         assert_eq!(
             (anchor.side, anchor.start_line, anchor.line),
-            (perch_github::Side::Left, 2, 2)
+            (perch_core::Side::Left, 2, 2)
         );
         assert!(
             state.composer_is_inline(),
@@ -5932,9 +5927,9 @@ mod window {
                 .anchor_for_display_range(&file, first, last)
                 .map(|a| (a.side, a.start_line, a.line))
         };
-        assert_eq!(on(1, 1), Some((perch_github::Side::Left, 2, 2)));
-        assert_eq!(on(1, 2), Some((perch_github::Side::Right, 2, 2)));
-        assert_eq!(on(0, 2), Some((perch_github::Side::Right, 1, 2)));
+        assert_eq!(on(1, 1), Some((perch_core::Side::Left, 2, 2)));
+        assert_eq!(on(1, 2), Some((perch_core::Side::Right, 2, 2)));
+        assert_eq!(on(0, 2), Some((perch_core::Side::Right, 1, 2)));
     }
 
     // The height correction.
@@ -6253,11 +6248,11 @@ mod window {
             "sonnet".to_string(),
             perch_agent::Effort::Medium,
         );
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "src/x.rs".into(),
             start_line: 20,
             line: 20,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let boxes = |harness: &mut HeadlessHarness, tab: ItemTab| {
@@ -6432,11 +6427,11 @@ mod window {
 
         // A question on it: its card is under it, and its line is an
         // anchor as a thread's would be.
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "src/x.rs".into(),
             start_line: 46,
             line: 46,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let choice = (
@@ -6504,8 +6499,8 @@ mod window {
     /// One of GitHub's threads on head line `line` of the open file,
     /// one-based, on the head side: a comment by octocat and, for each
     /// body after the first, a reply by hubot.
-    fn github_thread(id: u64, line: u32, bodies: &[&str]) -> perch_github::CommentThread {
-        use perch_github::{Anchor, Author, CommentMessage, CommentThread, Side, ThreadOrigin};
+    fn github_thread(id: u64, line: u32, bodies: &[&str]) -> perch_core::CommentThread {
+        use perch_core::{Anchor, Author, CommentMessage, CommentThread, Side, ThreadOrigin};
         let created_at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
         let thread_id = format!("gh-{id}");
         CommentThread {
@@ -6720,7 +6715,7 @@ mod window {
     /// code, where neither the editor's scroll nor its layers reach it.
     #[test]
     fn the_reaction_picker_opens_over_the_code_from_a_card_in_it() {
-        use perch_github::{ReactionGroup, ReactionKind, Reactions};
+        use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (mut harness, state) = harness();
         state.set_comment_threads(Arc::new(vec![github_thread(100, 7, &["nit: name this"])]));
         let hearts = Reactions {
@@ -6933,11 +6928,11 @@ mod window {
         let viewport = super::STACKED_VIEWPORT
             .with(|v| v.get())
             .expect("a stacked editor was built");
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "src/x.rs".into(),
             start_line: 5,
             line: 7,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let choice = (
@@ -7014,15 +7009,15 @@ mod window {
         let inline = thread_with("t1", 5, 7, &["why?"]);
         let mut elsewhere = thread_with("t-conv", 5, 7, &["explain"]);
         elsewhere.anchor = None;
-        elsewhere.messages[0].run = Some(perch_github::RunRecord {
+        elsewhere.messages[0].run = Some(perch_core::RunRecord {
             id: "run-conv".into(),
-            status: perch_github::RunStatus::Running,
+            status: perch_core::RunStatus::Running,
             backend: "claude-code".into(),
             model: "sonnet".into(),
             effort: "high".into(),
             queued_at: "2026-09-19T10:00:00Z".parse().unwrap(),
             started_at: Some("2026-09-19T10:00:01Z".parse().unwrap()),
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         });
         state.set_comment_threads(Arc::new(vec![inline, elsewhere]));
         for _ in 0..3 {

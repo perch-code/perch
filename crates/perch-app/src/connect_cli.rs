@@ -23,7 +23,7 @@ pub fn run(args: &[String]) -> i32 {
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .try_init();
-    let remote = perch_github::Config::load().remote;
+    let remote = perch_core::Config::load().remote;
     let host = match args {
         [] => match remote.host() {
             Some(host) => host.to_string(),
@@ -32,7 +32,7 @@ pub fn run(args: &[String]) -> i32 {
                 return 2;
             }
         },
-        [host] => perch_github::config::normalize_host(host).to_string(),
+        [host] => perch_core::config::normalize_host(host).to_string(),
         _ => {
             eprintln!("usage: perch --connect <host>");
             return 2;

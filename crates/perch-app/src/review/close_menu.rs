@@ -26,7 +26,7 @@ use floem::views::{
     dyn_container, Container, Decorators, Empty, Label, PlaceholderTextClass, ScrollExt, Stack,
     TextInput,
 };
-use perch_github::{IssueCloseReason, SubjectState};
+use perch_core::{IssueCloseReason, SubjectState};
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};

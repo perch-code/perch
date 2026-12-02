@@ -121,7 +121,7 @@ impl IssueCloseReason {
 /// them together; such a payload carries a `pull_request` key, and a caller
 /// must refuse it rather than file a pull request as an issue.
 #[derive(Debug, Deserialize)]
-pub(crate) struct IssuePayload {
+pub struct IssuePayload {
     /// The database id, which a close as a duplicate names the original by.
     #[serde(default)]
     pub id: u64,
@@ -156,7 +156,7 @@ pub(crate) struct IssuePayload {
 /// A label as GitHub sends it. `color` is nullable there, which `Label`
 /// does not allow.
 #[derive(Debug, Deserialize)]
-pub(crate) struct LabelRef {
+pub struct LabelRef {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -164,11 +164,11 @@ pub(crate) struct LabelRef {
 }
 
 impl IssuePayload {
-    pub(crate) fn is_pull_request(&self) -> bool {
+    pub fn is_pull_request(&self) -> bool {
         self.pull_request.is_some()
     }
 
-    pub(crate) fn into_issue(self, repo_full_name: &str) -> Issue {
+    pub fn into_issue(self, repo_full_name: &str) -> Issue {
         let (author_login, author_avatar_url) = self
             .user
             .map(|u| (u.login, u.avatar_url))
@@ -270,7 +270,9 @@ impl Subject {
 }
 
 /// The two kinds of subject an item can have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SubjectKind {
     PullRequest,
     Issue,

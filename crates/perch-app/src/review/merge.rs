@@ -16,7 +16,7 @@ use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, TextInput};
 use floem::AnyView;
-use perch_github::{
+use perch_core::{
     Check, CheckRunState, CheckState, Checks, CommitMessage, Item, MergeMethod, MergeMethods,
     MergeState, MergeableState, PullRequest, PullRequestOverview, RepositoryPermission,
     ReviewDecision, SubjectState,
@@ -709,7 +709,7 @@ fn moved_content(
 fn merge_status(
     decision: MergeDecision,
     overview: Option<&PullRequestOverview>,
-    diverged: Option<perch_github::Diverged>,
+    diverged: Option<perch_core::Diverged>,
     conflicts: String,
 ) -> impl IntoView {
     let (icon, color, title, detail): (_, fn() -> Color, _, _) = match decision {
@@ -1551,7 +1551,7 @@ fn blocker_detail(overview: Option<&PullRequestOverview>) -> String {
 fn disabled_copy(
     reason: DisabledReason,
     overview: Option<&PullRequestOverview>,
-    diverged: Option<perch_github::Diverged>,
+    diverged: Option<perch_core::Diverged>,
 ) -> (String, String) {
     let title = "Merging is unavailable".to_string();
     if let (DisabledReason::StaleCheckout, Some(diverged)) = (reason, diverged) {
@@ -1637,7 +1637,7 @@ mod tests {
             url: None,
             started_at: None,
             completed_at: None,
-            kind: perch_github::CheckKind::CheckRun,
+            kind: perch_core::CheckKind::CheckRun,
         }
     }
 
@@ -1698,7 +1698,7 @@ mod tests {
         let state = ReviewState::new();
         let mut item = Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-42".into();
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "feature".into(),
             base_ref: "main".into(),
             head_sha: "head-42".into(),
@@ -1833,10 +1833,10 @@ mod tests {
         let state = review_state(MergeState::Dirty, false);
         let pull = pull_request("head-42");
         let mut item = (*state.item.get_untracked().unwrap()).clone();
-        item.subject = Some(perch_github::ItemSubject::PullRequest((*pull).clone()));
+        item.subject = Some(perch_core::ItemSubject::PullRequest((*pull).clone()));
         let checkout = item.checkout.as_mut().unwrap();
         checkout.head_sha = "head-43".into();
-        checkout.divergence = Some(perch_github::Divergence {
+        checkout.divergence = Some(perch_core::Divergence {
             head: "head-43".into(),
             pr_head: "head-42".into(),
             ahead: 1,
@@ -1873,7 +1873,7 @@ mod tests {
 
     #[test]
     fn a_diverged_worktree_says_how_in_the_reason() {
-        let diverged = perch_github::Diverged {
+        let diverged = perch_core::Diverged {
             ahead: Some(1),
             behind: Some(0),
         };
@@ -1977,12 +1977,12 @@ mod tests {
         let state = review_state(MergeState::Clean, false);
         state.item.update(|slot| {
             let mut item = (**slot.as_ref().unwrap()).clone();
-            item.subject = Some(perch_github::ItemSubject::PullRequest(
+            item.subject = Some(perch_core::ItemSubject::PullRequest(
                 (*pull_request("head-42")).clone(),
             ));
             let checkout = item.checkout.as_mut().unwrap();
             checkout.head_sha = "head-43".into();
-            checkout.divergence = Some(perch_github::Divergence {
+            checkout.divergence = Some(perch_core::Divergence {
                 head: "head-43".into(),
                 pr_head: "head-42".into(),
                 ahead: 2,
@@ -2047,7 +2047,7 @@ mod tests {
         let state = review_state(MergeState::Clean, false);
         state.item.update(|slot| {
             let mut item = (**slot.as_ref().unwrap()).clone();
-            item.subject = Some(perch_github::ItemSubject::PullRequest(
+            item.subject = Some(perch_core::ItemSubject::PullRequest(
                 (*pull_request("head-42")).clone(),
             ));
             item.checkout.as_mut().unwrap().head_sha = "head-41".into();
@@ -2089,7 +2089,7 @@ mod tests {
         state.update_pending.set(false);
         state.item.update(|slot| {
             let mut item = (**slot.as_ref().unwrap()).clone();
-            item.checkout.as_mut().unwrap().divergence = Some(perch_github::Divergence {
+            item.checkout.as_mut().unwrap().divergence = Some(perch_core::Divergence {
                 head: "head-41".into(),
                 pr_head: "head-42".into(),
                 ahead: 1,

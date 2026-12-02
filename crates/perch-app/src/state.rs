@@ -11,7 +11,7 @@ use std::time::Duration;
 use floem::action::TimerToken;
 use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
 use jiff::Timestamp;
-use perch_github::{AgentConfig, DeclaredRepo, Item, ItemSubject, Thread};
+use perch_core::{AgentConfig, DeclaredRepo, Item, ItemSubject, Thread};
 
 use crate::backend::{Event, Status};
 use crate::items::{InboxView, SidebarTab};
@@ -227,7 +227,7 @@ pub enum ToastOpen {
     /// A pull request or issue, opened as anything is.
     Subject {
         repo_full_name: String,
-        kind: perch_github::ItemKind,
+        kind: perch_core::ItemKind,
         number: u64,
     },
     /// Send Feedback's preview, dropped down from the feedback icon.
@@ -246,7 +246,7 @@ pub struct AppState {
     /// most recent first, by repository and number: the faces an item's
     /// or a search hit's row stacks. A notification keeps its own on its
     /// snapshot.
-    pub participants: RwSignal<HashMap<(String, u64), Vec<perch_github::Participant>>>,
+    pub participants: RwSignal<HashMap<(String, u64), Vec<perch_core::Participant>>>,
     /// Declared repository identities and display names, also offered by
     /// the sidebar's Repository filter when they have no cached items.
     pub repos: RwSignal<Vec<DeclaredRepo>>,
@@ -295,10 +295,10 @@ pub struct AppState {
     pub pending_notifications: RwSignal<Option<Vec<Thread>>>,
     /// Each item's latest local activity, by item id: the run or review
     /// that last ended there.
-    pub item_activity: RwSignal<HashMap<String, perch_github::ItemActivity>>,
+    pub item_activity: RwSignal<HashMap<String, perch_core::ItemActivity>>,
     /// Activity that happened on its own and would move the inbox's rows,
     /// held back as a poll's notifications are.
-    pub pending_item_activity: RwSignal<Option<HashMap<String, perch_github::ItemActivity>>>,
+    pub pending_item_activity: RwSignal<Option<HashMap<String, perch_core::ItemActivity>>>,
     /// Whether a poll's notifications have arrived since launch. The first
     /// replaces the cached list outright rather than waiting to be asked.
     notifications_polled: RwSignal<bool>,
@@ -341,8 +341,7 @@ pub struct AppState {
     pub description_rewrites: RwSignal<HashMap<String, crate::backend::DescriptionRewrite>>,
     /// Ordered persisted events for details the reader has opened. The first
     /// history page does not pull every transcript into memory.
-    pub agent_run_events:
-        RwSignal<HashMap<String, Arc<Vec<perch_github::comments::RunEventRecord>>>>,
+    pub agent_run_events: RwSignal<HashMap<String, Arc<Vec<perch_core::comments::RunEventRecord>>>>,
     /// Per-detail pagination state. Event pages are retained only for runs
     /// the reader has opened, and fetched from newest toward oldest.
     pub agent_run_events_pages: RwSignal<HashMap<String, HistoryPage>>,
@@ -429,7 +428,7 @@ pub struct AppState {
     /// errors are keyed by their stable item id so opening another item never
     /// lets a late dashboard response replace the visible one.
     pub review_capabilities: RwSignal<Arc<Vec<perch_agent::ReviewCapability>>>,
-    pub review_preferences: RwSignal<Arc<Vec<perch_github::ReviewPreference>>>,
+    pub review_preferences: RwSignal<Arc<Vec<perch_core::ReviewPreference>>>,
     pub review_base_refs: RwSignal<HashMap<String, Arc<Vec<String>>>>,
     pub review_groups:
         RwSignal<HashMap<String, Arc<Vec<crate::review::model::ReviewGroupSummary>>>>,
@@ -725,7 +724,7 @@ impl AppState {
                         })
                         .filter_map(|run| run.ended_at.map(|ended_at| (ended_at, run.id.clone())))
                         .min()
-                        .map(|(ended_at, id)| perch_github::RunHistoryCursor { ended_at, id })
+                        .map(|(ended_at, id)| perch_core::RunHistoryCursor { ended_at, id })
                 })
             })
             .flatten();
@@ -738,7 +737,7 @@ impl AppState {
     fn merge_item_runs(
         &self,
         item_id: String,
-        runs: impl IntoIterator<Item = perch_github::RunSummary>,
+        runs: impl IntoIterator<Item = perch_core::RunSummary>,
         has_more: bool,
     ) {
         self.merge_agent_runs(runs);
@@ -758,7 +757,7 @@ impl AppState {
     /// Every run there is to show, in place of what the window has: what
     /// startup and a resync send. A row's transcript, read when it was
     /// opened, stays.
-    pub fn replace_agent_runs(&self, runs: impl IntoIterator<Item = perch_github::RunSummary>) {
+    pub fn replace_agent_runs(&self, runs: impl IntoIterator<Item = perch_core::RunSummary>) {
         self.agent_runs.update(|current| {
             let replaced = runs
                 .into_iter()
@@ -844,7 +843,7 @@ impl AppState {
         }
     }
 
-    pub fn merge_agent_runs(&self, runs: impl IntoIterator<Item = perch_github::RunSummary>) {
+    pub fn merge_agent_runs(&self, runs: impl IntoIterator<Item = perch_core::RunSummary>) {
         self.agent_runs.update(|current| {
             let mut merged = current.as_ref().clone();
             for run in runs {
@@ -897,7 +896,7 @@ impl AppState {
         &self,
         item_id: String,
         capabilities: Vec<perch_agent::ReviewCapability>,
-        preferences: Vec<perch_github::ReviewPreference>,
+        preferences: Vec<perch_core::ReviewPreference>,
         base_refs: Vec<String>,
         mut groups: Vec<crate::review::model::ReviewGroupSummary>,
         findings: Vec<crate::review::model::ReviewFindingSummary>,
@@ -1015,7 +1014,7 @@ impl AppState {
     }
 
     /// Apply one authoritative record after an event was persisted.
-    pub fn update_agent_run(&self, run: &perch_github::RunRecord) {
+    pub fn update_agent_run(&self, run: &perch_core::RunRecord) {
         let summary = AgentRunSummary::from_record(run);
         // Where it goes and whether it just finished, or nothing for an
         // older snapshot or the same one again.
@@ -1489,8 +1488,8 @@ impl AppState {
 
     pub fn set_agent_run_detail(
         &self,
-        run: &perch_github::RunRecord,
-        mut events: Vec<perch_github::comments::RunEventRecord>,
+        run: &perch_core::RunRecord,
+        mut events: Vec<perch_core::comments::RunEventRecord>,
         has_more: bool,
     ) {
         self.update_agent_run(run);
@@ -1517,7 +1516,7 @@ impl AppState {
     pub fn merge_agent_run_events(
         &self,
         run_id: &str,
-        events: Vec<perch_github::comments::RunEventRecord>,
+        events: Vec<perch_core::comments::RunEventRecord>,
         has_more: bool,
     ) {
         self.agent_run_events.update(|all| {
@@ -1562,31 +1561,27 @@ impl AppState {
     /// comes from AgentRunUpdated.
     fn append_open_agent_event(&self, run_id: &str, event: &perch_agent::RunEvent) {
         let event = match event {
-            perch_agent::RunEvent::Started { session_id, model } => {
-                perch_github::RunEvent::Started {
-                    session_id: session_id.clone(),
-                    model: Some(model.clone()),
-                }
-            }
-            perch_agent::RunEvent::Text(text) => {
-                perch_github::RunEvent::Text { text: text.clone() }
-            }
+            perch_agent::RunEvent::Started { session_id, model } => perch_core::RunEvent::Started {
+                session_id: session_id.clone(),
+                model: Some(model.clone()),
+            },
+            perch_agent::RunEvent::Text(text) => perch_core::RunEvent::Text { text: text.clone() },
             perch_agent::RunEvent::Steered(text) => {
-                perch_github::RunEvent::SteerLanded { text: text.clone() }
+                perch_core::RunEvent::SteerLanded { text: text.clone() }
             }
             perch_agent::RunEvent::ToolCall {
                 id,
                 name,
                 summary,
                 parent_id,
-            } => perch_github::RunEvent::ToolCall {
+            } => perch_core::RunEvent::ToolCall {
                 id: id.clone(),
                 name: name.clone(),
                 summary: summary.clone(),
                 parent_id: parent_id.clone(),
             },
             perch_agent::RunEvent::ToolResult { id, ok, summary } => {
-                perch_github::RunEvent::ToolResult {
+                perch_core::RunEvent::ToolResult {
                     id: id.clone(),
                     ok: *ok,
                     summary: summary.clone(),
@@ -1596,8 +1591,8 @@ impl AppState {
                 input_tokens,
                 output_tokens,
                 cached_input_tokens,
-            } => perch_github::RunEvent::Usage {
-                usage: perch_github::RunUsage {
+            } => perch_core::RunEvent::Usage {
+                usage: perch_core::RunUsage {
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
                     cached_input_tokens: *cached_input_tokens,
@@ -1606,7 +1601,7 @@ impl AppState {
                 duration_ms: None,
             },
             perch_agent::RunEvent::PermissionDenied { tool, message } => {
-                perch_github::RunEvent::PermissionDenied {
+                perch_core::RunEvent::PermissionDenied {
                     tool: tool.clone(),
                     message: message.clone(),
                 }
@@ -1622,7 +1617,7 @@ impl AppState {
 
     /// Add `event` to the open detail of run `run_id`, if it is open, at
     /// the sequence its summary has reached.
-    fn append_open_agent_record(&self, run_id: &str, event: perch_github::RunEvent) {
+    fn append_open_agent_record(&self, run_id: &str, event: perch_core::RunEvent) {
         if !self
             .agent_run_events
             .with_untracked(|events| events.contains_key(run_id))
@@ -1632,7 +1627,7 @@ impl AppState {
         let Some(sequence) = self.agent_run(run_id).map(|run| run.last_event_sequence) else {
             return;
         };
-        let record = perch_github::RunEventRecord {
+        let record = perch_core::RunEventRecord {
             run_id: run_id.to_string(),
             sequence,
             event_id: format!("live-{sequence}"),
@@ -1807,7 +1802,7 @@ impl AppState {
         self.open_item.set(Some(item_id.clone()));
         self.agent_archived_owner.set(
             self.item(&item_id)
-                .filter(perch_github::Item::is_archived)
+                .filter(perch_core::Item::is_archived)
                 .map(|_| item_id.clone()),
         );
         self.pending_agent_navigation
@@ -2224,7 +2219,7 @@ impl AppState {
             Event::AgentSteer { run_id, text } => {
                 self.append_open_agent_record(
                     &run_id,
-                    perch_github::RunEvent::Steer { text: text.clone() },
+                    perch_core::RunEvent::Steer { text: text.clone() },
                 );
                 review.apply_steer(&run_id, &text);
             }
@@ -2948,7 +2943,7 @@ impl AppState {
                     // The row's checkout is not the view's until the files
                     // it is waiting on arrive.
                     let item = if review.files_pending.with_untracked(Option::is_some) {
-                        Arc::new(perch_github::Item {
+                        Arc::new(perch_core::Item {
                             checkout: None,
                             ..(*item).clone()
                         })
@@ -4087,7 +4082,7 @@ impl AppState {
     pub fn subject_unread(
         &self,
         repo_full_name: &str,
-        kind: perch_github::ItemKind,
+        kind: perch_core::ItemKind,
         number: u64,
     ) -> bool {
         self.notifications.with(|threads| {
@@ -4103,7 +4098,7 @@ impl AppState {
     pub fn unread_thread(
         &self,
         repo_full_name: &str,
-        kind: perch_github::ItemKind,
+        kind: perch_core::ItemKind,
         number: u64,
     ) -> Option<Thread> {
         self.notifications.with_untracked(|threads| {
@@ -4120,7 +4115,7 @@ impl AppState {
     pub fn put_away_thread(
         &self,
         repo_full_name: &str,
-        kind: perch_github::ItemKind,
+        kind: perch_core::ItemKind,
         number: u64,
     ) -> Option<String> {
         [self.done_notifications, self.snoozed_notifications]
@@ -4202,7 +4197,7 @@ impl AppState {
 
     /// Whether activity that happened on its own would add, remove or
     /// move rows of the inbox on screen.
-    fn holds_item_activity(&self, incoming: &HashMap<String, perch_github::ItemActivity>) -> bool {
+    fn holds_item_activity(&self, incoming: &HashMap<String, perch_core::ItemActivity>) -> bool {
         self.item_filters.with_untracked(|f| f.tab) == SidebarTab::Inbox
             && self.notifications.with_untracked(|threads| {
                 let shown = self
@@ -4212,7 +4207,7 @@ impl AppState {
             })
     }
 
-    fn set_item_activity(&self, activity: HashMap<String, perch_github::ItemActivity>) {
+    fn set_item_activity(&self, activity: HashMap<String, perch_core::ItemActivity>) {
         self.pending_item_activity.set(None);
         if self.item_activity.with_untracked(|now| *now != activity) {
             self.item_activity.set(activity);
@@ -4273,7 +4268,7 @@ impl AppState {
     fn visible_inbox_keys(
         &self,
         threads: &[Thread],
-        activity: &HashMap<String, perch_github::ItemActivity>,
+        activity: &HashMap<String, perch_core::ItemActivity>,
     ) -> Vec<String> {
         let (inbox, repository) = self
             .item_filters
@@ -4460,7 +4455,7 @@ impl AppState {
 /// A Browse view's results so far.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BrowsePage {
-    pub hits: Vec<perch_github::SearchHit>,
+    pub hits: Vec<perch_core::SearchHit>,
     /// Whether Show more has anything to show.
     pub more: bool,
     /// How many pages `hits` is.
@@ -4469,7 +4464,7 @@ pub struct BrowsePage {
     pub error: Option<String>,
     /// A refetch's first page that would move the rows, and its `more`,
     /// until the reader asks for it.
-    pub held: Option<(Vec<perch_github::SearchHit>, bool)>,
+    pub held: Option<(Vec<perch_core::SearchHit>, bool)>,
 }
 
 impl BrowsePage {
@@ -4477,7 +4472,7 @@ impl BrowsePage {
     /// shown, unless a poll's refetch would add, remove or reorder the
     /// rows, which waits behind the pill; a change inside a row goes
     /// straight in. A later page is added when it is the next one.
-    fn take(&mut self, page: u32, poll: bool, result: Result<perch_github::SearchPage, String>) {
+    fn take(&mut self, page: u32, poll: bool, result: Result<perch_core::SearchPage, String>) {
         let found = match result {
             Ok(found) => found,
             Err(message) => {
@@ -4528,14 +4523,12 @@ impl BrowsePage {
 }
 
 /// A search result's identity: its repository and number.
-fn hit_key(hit: &perch_github::SearchHit) -> (String, u64) {
+fn hit_key(hit: &perch_core::SearchHit) -> (String, u64) {
     (hit.repo_full_name.to_lowercase(), hit.number)
 }
 
 /// Activity as the backend sends it, by item.
-fn by_item(
-    activity: Vec<perch_github::ItemActivity>,
-) -> HashMap<String, perch_github::ItemActivity> {
+fn by_item(activity: Vec<perch_core::ItemActivity>) -> HashMap<String, perch_core::ItemActivity> {
     activity
         .into_iter()
         .map(|a| (a.item_id.clone(), a))
@@ -4628,7 +4621,7 @@ fn slide_on(
 mod tests {
     use super::*;
     use crate::review::model::ReviewState;
-    use perch_github::{
+    use perch_core::{
         CheckState, Checks, MergeMethods, MergeState, MergeableState, PullRequest,
         PullRequestOverview, PullReviewEvent, Reason, Repository, RepositoryPermission, Review,
         Subject, SubjectKind,
@@ -4774,12 +4767,12 @@ mod tests {
     fn historical_summary(group_id: &str) -> crate::review::model::ReviewGroupSummary {
         let created_at = "2026-09-19T12:00:00Z".parse().unwrap();
         crate::review::model::ReviewGroupSummary {
-            group: perch_github::ReviewGroup {
+            group: perch_core::ReviewGroup {
                 id: group_id.into(),
                 item_id: "wt".into(),
                 snapshot_id: "snapshot".into(),
                 number: 2,
-                status: perch_github::ReviewGroupStatus::Completed,
+                status: perch_core::ReviewGroupStatus::Completed,
                 new_findings: 0,
                 still_present: 0,
                 verified_fixed: 0,
@@ -4789,7 +4782,7 @@ mod tests {
                 ended_at: Some(created_at),
                 instructions: None,
             },
-            snapshot: perch_github::ReviewSnapshot {
+            snapshot: perch_core::ReviewSnapshot {
                 id: "snapshot".into(),
                 item_id: "wt".into(),
                 repository: "slatedb/slatedb".into(),
@@ -4924,9 +4917,9 @@ mod tests {
         assert_eq!(ids(&app.notifications.get()), ["2", "1"]);
     }
 
-    fn hit(number: u64, title: &str) -> perch_github::SearchHit {
-        perch_github::SearchHit {
-            kind: perch_github::ItemKind::PullRequest,
+    fn hit(number: u64, title: &str) -> perch_core::SearchHit {
+        perch_core::SearchHit {
+            kind: perch_core::ItemKind::PullRequest,
             repo_full_name: "a/b".into(),
             number,
             title: title.into(),
@@ -4942,10 +4935,10 @@ mod tests {
     }
 
     fn found(
-        hits: Vec<perch_github::SearchHit>,
+        hits: Vec<perch_core::SearchHit>,
         more: bool,
-    ) -> Result<perch_github::SearchPage, String> {
-        Ok(perch_github::SearchPage { hits, more })
+    ) -> Result<perch_core::SearchPage, String> {
+        Ok(perch_core::SearchPage { hits, more })
     }
 
     fn numbers(page: &BrowsePage) -> Vec<u64> {
@@ -5103,7 +5096,7 @@ mod tests {
         let issue = |repo: &str, number: u64| {
             let now = "2026-09-19T12:00:00Z".parse().unwrap();
             let mut item = Item::new(repo, now);
-            item.subject = Some(perch_github::ItemSubject::Issue(perch_github::Issue {
+            item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
                 viewer_can_update: false,
                 node_id: String::new(),
                 reactions: Default::default(),
@@ -6052,7 +6045,7 @@ mod tests {
              by @u. Trusting it covers later pushes too."
         );
         item.subject = None;
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "perch/pr-57-work".into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -7012,10 +7005,10 @@ mod tests {
     }
 
     /// A discussion with one comment, `IC_1`, carrying `reactions`.
-    fn discussion_with_reactions(reactions: perch_github::Reactions) -> perch_github::Discussion {
-        perch_github::Discussion {
+    fn discussion_with_reactions(reactions: perch_core::Reactions) -> perch_core::Discussion {
+        perch_core::Discussion {
             node_id: "PR_7".into(),
-            comments: vec![perch_github::IssueComment {
+            comments: vec![perch_core::IssueComment {
                 id: 1,
                 node_id: "IC_1".into(),
                 user: "chris".into(),
@@ -7033,9 +7026,9 @@ mod tests {
     }
 
     /// Somebody else's reaction, `count` of them, none the reader's.
-    fn theirs(kind: perch_github::ReactionKind, count: u32) -> perch_github::Reactions {
-        perch_github::Reactions {
-            groups: vec![perch_github::ReactionGroup {
+    fn theirs(kind: perch_core::ReactionKind, count: u32) -> perch_core::Reactions {
+        perch_core::Reactions {
+            groups: vec![perch_core::ReactionGroup {
                 kind,
                 count,
                 viewer_reacted: false,
@@ -7046,7 +7039,7 @@ mod tests {
 
     #[test]
     fn a_reaction_is_toggled_where_it_is_shown_and_github_settles_or_reverts_it() {
-        use perch_github::{ReactionKind, Reactions};
+        use perch_core::{ReactionKind, Reactions};
         let app = AppState::new();
         let review = review_of_pull("wt", 7, "head");
         app.apply_with_review(
@@ -7154,11 +7147,11 @@ mod tests {
 
     /// One of GitHub's threads on the item, `resolved` or not, which the
     /// reader may resolve.
-    fn github_thread(resolved: bool) -> perch_github::CommentThread {
-        perch_github::CommentThread {
+    fn github_thread(resolved: bool) -> perch_core::CommentThread {
+        perch_core::CommentThread {
             id: "gh-31".into(),
             worktree_id: "wt".into(),
-            origin: perch_github::ThreadOrigin::GitHub,
+            origin: perch_core::ThreadOrigin::GitHub,
             github_id: Some(31),
             anchor: None,
             outdated: false,
@@ -7229,7 +7222,7 @@ mod tests {
     fn an_issues_closability_and_its_closed_self_land_only_on_that_issue() {
         let app = AppState::new();
         let review = review_of("wt");
-        let issue = |state: &str| perch_github::Issue {
+        let issue = |state: &str| perch_core::Issue {
             viewer_can_update: false,
             number: 42,
             node_id: "I_42".into(),
@@ -7252,7 +7245,7 @@ mod tests {
             item_id: item_id.into(),
             repo_full_name: "slatedb/slatedb".into(),
             number,
-            rights: perch_github::IssueRights {
+            rights: perch_core::IssueRights {
                 close: true,
                 reopen: false,
             },
@@ -7278,11 +7271,11 @@ mod tests {
 
     #[test]
     fn an_issue_lands_with_the_reactions_on_its_body_and_comments() {
-        use perch_github::{ReactionKind, Reactions};
+        use perch_core::{ReactionKind, Reactions};
         let app = AppState::new();
         let review = review_of("wt");
         let thumbs = theirs(ReactionKind::ThumbsUp, 4);
-        let issue = perch_github::Issue {
+        let issue = perch_core::Issue {
             viewer_can_update: false,
             number: 42,
             node_id: "I_42".into(),
@@ -7347,7 +7340,7 @@ mod tests {
             .set(PullReviewEvent::RequestChanges);
         review
             .discussion
-            .set(Some(Arc::new(perch_github::Discussion::default())));
+            .set(Some(Arc::new(perch_core::Discussion::default())));
         // Submission registration is synchronous in the UI; Started only
         // acknowledges the attempt already owning this surface.
         review.begin_submit_review(10);
@@ -7424,7 +7417,7 @@ mod tests {
         app.apply_with_review(
             Event::DiscussionReady {
                 item_id: "wt".into(),
-                discussion: Arc::new(perch_github::Discussion::default()),
+                discussion: Arc::new(perch_core::Discussion::default()),
                 fetched_at: None,
             },
             review,
@@ -7507,7 +7500,7 @@ mod tests {
         let review = review_of_pull("wt", 7, "head");
         review
             .discussion
-            .set(Some(Arc::new(perch_github::Discussion::default())));
+            .set(Some(Arc::new(perch_core::Discussion::default())));
         review.review_open.set(true);
         review.begin_submit_review(6);
 
@@ -7582,7 +7575,7 @@ mod tests {
                 item_id: item_id.into(),
                 token,
                 result: result.map(|()| {
-                    Arc::new(perch_github::IssueComment {
+                    Arc::new(perch_core::IssueComment {
                         id: 910,
                         node_id: "IC_910".into(),
                         user: "reader".into(),
@@ -7679,7 +7672,7 @@ mod tests {
         review.submit_review_draft.set("A second thought".into());
         review
             .discussion
-            .set(Some(Arc::new(perch_github::Discussion::default())));
+            .set(Some(Arc::new(perch_core::Discussion::default())));
 
         // The delayed acknowledgement belongs to the surface that navigation
         // reset. It must not claim the new draft.
@@ -7902,14 +7895,14 @@ mod tests {
         let review = review_of("wt");
         let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
         let dismissed = crate::review::model::ReviewFindingSummary {
-            finding: perch_github::Finding {
+            finding: perch_core::Finding {
                 id: "f-1".into(),
                 item_id: "wt".into(),
                 stable_key: "lock".into(),
                 thread_id: "finding-1".into(),
                 created_group_id: None,
-                disposition: perch_github::FindingDisposition::Dismissed,
-                verification: perch_github::FindingVerification::Unverified,
+                disposition: perch_core::FindingDisposition::Dismissed,
+                verification: perch_core::FindingVerification::Unverified,
                 dismissal_reason: None,
                 possible_duplicate_of: None,
                 duplicate_of: None,
@@ -7920,7 +7913,7 @@ mod tests {
                 created_at: at,
                 updated_at: at,
             },
-            severity: perch_github::FindingSeverity::High,
+            severity: perch_core::FindingSeverity::High,
             attributions: Vec::new(),
             seen_in_reviews: Vec::new(),
             backend: None,
@@ -8028,10 +8021,10 @@ mod tests {
                 binary: false,
                 head_blob: Some("current".into()),
             }]));
-        review.set_comment_threads(Arc::new(vec![perch_github::CommentThread {
+        review.set_comment_threads(Arc::new(vec![perch_core::CommentThread {
             id: "current-thread".into(),
             worktree_id: "wt".into(),
-            origin: perch_github::ThreadOrigin::Local,
+            origin: perch_core::ThreadOrigin::Local,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -8098,16 +8091,16 @@ mod tests {
     fn a_past_reviews_threads_keep_the_runs_on_later_threads() {
         let app = AppState::new();
         let review = review_of("wt");
-        app.update_agent_run(&perch_github::RunRecord {
+        app.update_agent_run(&perch_core::RunRecord {
             id: "run".into(),
-            owner: perch_github::RunOwner::Discussion {
+            owner: perch_core::RunOwner::Discussion {
                 item_id: "wt".into(),
                 thread_id: "later-thread".into(),
                 request_id: "request".into(),
             },
-            status: perch_github::RunStatus::Running,
+            status: perch_core::RunStatus::Running,
             queued_at: "2026-09-19T10:00:00Z".parse().unwrap(),
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         });
         let threads = |group: Option<&str>, request: Option<u64>| Event::CommentThreads {
             item_id: "wt".into(),
@@ -8231,11 +8224,11 @@ mod tests {
         review.active.set(Some("src/x.rs".into()));
         // Lines are picked on Code.
         review.show_tab(crate::review::model::ItemTab::Code);
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "src/x.rs".into(),
             start_line: 3,
             line: 3,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         review.open_composer(
@@ -8381,7 +8374,7 @@ mod tests {
             .set(vec![notification("snoozed", false)]);
         data.participants.set(HashMap::from([(
             ("slatedb/slatedb".to_string(), 7),
-            vec![perch_github::Participant {
+            vec![perch_core::Participant {
                 login: "u".into(),
                 avatar_url: "https://example.com/u.png".into(),
             }],
@@ -8398,15 +8391,15 @@ mod tests {
     #[test]
     fn a_summary_refresh_keeps_already_hydrated_detail() {
         let app = AppState::new();
-        let run = perch_github::RunRecord {
+        let run = perch_core::RunRecord {
             id: "run".into(),
-            status: perch_github::RunStatus::Completed,
-            terminal_reason: Some(perch_github::TerminalReason::Completed),
+            status: perch_core::RunStatus::Completed,
+            terminal_reason: Some(perch_core::TerminalReason::Completed),
             queued_at: "2026-09-19T10:00:00Z".parse().unwrap(),
             ended_at: Some("2026-09-19T10:00:01Z".parse().unwrap()),
             final_result: Some("hydrated answer".into()),
             final_result_truncated: true,
-            steps: vec![perch_github::RunStep {
+            steps: vec![perch_core::RunStep {
                 summary: "Read src/lib.rs".into(),
                 ok: true,
                 note: false,
@@ -8414,11 +8407,11 @@ mod tests {
                 user: false,
             }],
             last_event_sequence: 3,
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         };
         app.update_agent_run(&run);
 
-        app.merge_agent_runs([perch_github::RunSummary::from(&run)]);
+        app.merge_agent_runs([perch_core::RunSummary::from(&run)]);
 
         let retained = app.agent_run("run").unwrap();
         assert_eq!(retained.response, "hydrated answer");

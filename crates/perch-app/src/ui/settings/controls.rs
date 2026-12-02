@@ -12,7 +12,7 @@ use floem::style::Position;
 use floem::views::editor::SelectionColor;
 use floem::views::{Container, Decorators, Empty, Label, PlaceholderTextClass, Stack, TextInput};
 use floem::AnyView;
-use perch_github::Setting;
+use perch_core::Setting;
 
 use super::{Page, Row};
 use crate::icons::SidebarIcon;

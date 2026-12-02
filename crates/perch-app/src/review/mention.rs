@@ -40,7 +40,7 @@ use floem::views::editor::core::cursor::{Cursor, CursorAffinity, CursorMode};
 use floem::views::editor::core::selection::Selection;
 use floem::views::editor::Editor;
 use floem::views::{dyn_container, Container, Decorators, Empty, ScrollExt, Stack};
-use perch_github::{IssueReference, MentionableUser};
+use perch_core::{IssueReference, MentionableUser};
 
 use crate::backend::Backend;
 use crate::review::emoji::{self, EmojiHit};
@@ -454,7 +454,7 @@ pub(crate) fn duplicate_candidates(
     query: &str,
     number: u64,
 ) -> Vec<ReferenceHit> {
-    use perch_github::SubjectState;
+    use perch_core::SubjectState;
 
     let issue = |r: &IssueReference| {
         r.number != number
@@ -485,7 +485,7 @@ pub(crate) fn ask_references(state: ReviewState, backend: Rc<Backend>, query: &s
     let Some((item_id, repo)) = repo else {
         return;
     };
-    if perch_github::is_local(&repo)
+    if perch_core::is_local(&repo)
         || !names_a_reference(query)
         || state.mentions.is_asked(Trigger::Hash, query)
     {
@@ -823,7 +823,7 @@ pub fn attach(
             Trigger::Colon => false,
         };
         let ask = repo.filter(|(_, repo)| {
-            askable && !perch_github::is_local(repo) && !state.mentions.is_asked(trigger, query)
+            askable && !perch_core::is_local(repo) && !state.mentions.is_asked(trigger, query)
         });
         match ask {
             Some((item_id, repo)) => {
@@ -1236,7 +1236,7 @@ mod tests {
         IssueReference {
             number,
             title: title.into(),
-            state: perch_github::SubjectState::IssueOpen,
+            state: perch_core::SubjectState::IssueOpen,
         }
     }
 

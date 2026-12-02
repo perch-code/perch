@@ -3,6 +3,7 @@
 
 mod support;
 
+mod multi_forge;
 mod new_work;
 mod scan;
 mod scope;

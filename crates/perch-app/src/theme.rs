@@ -7,7 +7,7 @@ use floem::peniko::Color;
 use floem::reactive::{RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
 use floem::text::{FontWeight, FONT_CONTEXT};
 use fontique::{FallbackKey, FamilyId, FontInfoOverride, Script};
-use perch_github::config::Theme;
+use perch_core::config::Theme;
 
 mod palette;
 pub use palette::*;
@@ -75,7 +75,7 @@ pub fn system_appearance(to: Appearance) {
 /// go of an appearance it was told to keep, so the windows are kept in
 /// the system's present one, and a switch of the system's later isn't
 /// followed until Perch starts again.
-pub fn choose(choice: perch_github::config::Appearance) {
+pub fn choose(choice: perch_core::config::Appearance) {
     let chosen = Appearance::chosen(choice);
     if chosen == PREFERRED.get() {
         return;
@@ -135,11 +135,11 @@ pub fn set_appearance(to: Appearance) {
 
 impl Appearance {
     /// The one `[ui] appearance` names, or `None` for the system's.
-    pub fn chosen(choice: perch_github::config::Appearance) -> Option<Self> {
+    pub fn chosen(choice: perch_core::config::Appearance) -> Option<Self> {
         match choice {
-            perch_github::config::Appearance::System => None,
-            perch_github::config::Appearance::Light => Some(Appearance::Light),
-            perch_github::config::Appearance::Dark => Some(Appearance::Dark),
+            perch_core::config::Appearance::System => None,
+            perch_core::config::Appearance::Light => Some(Appearance::Light),
+            perch_core::config::Appearance::Dark => Some(Appearance::Dark),
         }
     }
 }
@@ -579,21 +579,20 @@ pub fn syntax_color(capture: usize) -> Color {
 }
 
 /// `[display]` from config.toml, set once at startup before any window.
-static DISPLAY: std::sync::OnceLock<perch_github::config::DisplayConfig> =
-    std::sync::OnceLock::new();
+static DISPLAY: std::sync::OnceLock<perch_core::config::DisplayConfig> = std::sync::OnceLock::new();
 
-pub fn set_display(display: perch_github::config::DisplayConfig) {
+pub fn set_display(display: perch_core::config::DisplayConfig) {
     let _ = DISPLAY.set(display);
 }
 
-fn display() -> perch_github::config::DisplayConfig {
+fn display() -> perch_core::config::DisplayConfig {
     DISPLAY.get().cloned().unwrap_or_default()
 }
 
 /// `[display]` as Perch started with it. Zoom and the code font size
 /// don't change while Perch runs, so a file that says otherwise waits
 /// for a restart.
-pub fn started_display() -> perch_github::config::DisplayConfig {
+pub fn started_display() -> perch_core::config::DisplayConfig {
     display()
 }
 
@@ -1328,7 +1327,7 @@ mod tests {
     /// the system's is taken.
     #[test]
     fn a_chosen_appearance_holds_against_the_systems() {
-        use perch_github::config::Appearance as Choice;
+        use perch_core::config::Appearance as Choice;
         prefer(Appearance::chosen(Choice::Dark));
         assert_eq!(appearance(), Appearance::Dark);
         system_appearance(Appearance::Light);

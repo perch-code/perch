@@ -96,7 +96,7 @@ impl Place {
     /// said, and none before.
     pub fn home(&self) -> Option<PathBuf> {
         match self {
-            Place::ThisMac => Some(perch_github::config::home_dir()),
+            Place::ThisMac => Some(perch_core::config::home_dir()),
             Place::Host { home, .. } => (!home.as_os_str().is_empty()).then(|| home.clone()),
         }
     }
@@ -115,10 +115,10 @@ impl Place {
 
     /// A repository's checkout as the engine's machine has it: a `~` in the
     /// file is that machine's home.
-    pub fn root_path(&self, repo: &perch_github::RepoConfig) -> Option<PathBuf> {
+    pub fn root_path(&self, repo: &perch_core::RepoConfig) -> Option<PathBuf> {
         let root = repo.root.as_deref()?;
         Some(match self.home() {
-            Some(home) => perch_github::config::expand_home_in(root, &home),
+            Some(home) => perch_core::config::expand_home_in(root, &home),
             None => PathBuf::from(root),
         })
     }
@@ -506,13 +506,13 @@ mod tests {
             "~/Code/perch"
         );
         assert_eq!(place.tilde(Path::new("/home/chris")), "~");
-        let mut repo = perch_github::RepoConfig::default();
+        let mut repo = perch_core::RepoConfig::default();
         repo.root = Some("~/Code/perch".into());
         assert_eq!(
             place.root_path(&repo),
             Some(PathBuf::from("/home/chris/Code/perch"))
         );
         place = Place::ThisMac;
-        assert_eq!(place.home(), Some(perch_github::config::home_dir()));
+        assert_eq!(place.home(), Some(perch_core::config::home_dir()));
     }
 }

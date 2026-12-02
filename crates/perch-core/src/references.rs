@@ -18,7 +18,7 @@ pub struct IssueReference {
 
 /// The search for `query` in `repo_full_name`: the most recently updated
 /// with nothing typed, and the titles that have the words otherwise.
-pub(crate) fn search_terms(repo_full_name: &str, query: &str) -> String {
+pub fn search_terms(repo_full_name: &str, query: &str) -> String {
     if query.is_empty() {
         format!("repo:{repo_full_name} sort:updated-desc")
     } else {
@@ -28,7 +28,7 @@ pub(crate) fn search_terms(repo_full_name: &str, query: &str) -> String {
 
 /// The search, and the issue or pull request with the number when the
 /// query is one.
-pub(crate) fn issue_references_query() -> &'static str {
+pub fn issue_references_query() -> &'static str {
     "query($owner: String!, $name: String!, $search: String!, $first: Int!, $number: Int!, $byNumber: Boolean!) {
   repository(owner: $owner, name: $name) {
     issueOrPullRequest(number: $number) @include(if: $byNumber) {
@@ -47,7 +47,7 @@ fragment Reference on IssueOrPullRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct IssueReferencesData {
+pub struct IssueReferencesData {
     #[serde(default)]
     repository: Option<RepositoryNode>,
     #[serde(default)]
@@ -107,7 +107,7 @@ impl ReferenceNode {
 impl IssueReferencesData {
     /// The one with the number first, then the search's in GitHub's
     /// order, each once. A node GitHub could not resolve is left out.
-    pub(crate) fn into_references(self) -> Vec<IssueReference> {
+    pub fn into_references(self) -> Vec<IssueReference> {
         let by_number = self.repository.and_then(|r| r.issue_or_pull_request);
         let found = self.search.map(|s| s.nodes).unwrap_or_default();
         let mut out: Vec<IssueReference> = Vec::new();

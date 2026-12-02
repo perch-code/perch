@@ -121,7 +121,7 @@ const DRAG_STRIP: f64 = 40.0;
 /// Read where the last window was left. Before the backend starts, so
 /// that it is not opening the database, a migration say, at the time.
 pub fn load_frame() {
-    LEFT_AT.set(read_frame(&perch_github::config::perch_home()));
+    LEFT_AT.set(read_frame(&perch_core::config::perch_home()));
 }
 
 /// The frame kept in `home`: the file, else the old meta key in this
@@ -130,7 +130,7 @@ fn read_frame(home: &std::path::Path) -> Option<Rect> {
     if let Ok(value) = std::fs::read_to_string(home.join(FRAME_FILE)) {
         return parse_frame(value.trim());
     }
-    perch_github::Cache::peek_meta(&home.join("perch.db"), FRAME_KEY)
+    perch_core::Cache::peek_meta(&home.join("perch.db"), FRAME_KEY)
         .and_then(|value| parse_frame(&value))
 }
 
@@ -176,7 +176,7 @@ pub fn restore(
     legacy_host: Option<&str>,
 ) -> floem::Application {
     let session = Rc::new(Session::load(
-        &perch_github::config::perch_home(),
+        &perch_core::config::perch_home(),
         legacy_host,
     ));
     let saved = session.last.borrow().clone();
@@ -262,7 +262,7 @@ fn start(session: Rc<Session>) {
         watch_client_file(None);
         APP.set(Some(Rc::new(App {
             session: Some(session),
-            hosts: Some(Hosts::load(&perch_github::config::perch_home())),
+            hosts: Some(Hosts::load(&perch_core::config::perch_home())),
             ..Default::default()
         })));
     });
@@ -310,7 +310,7 @@ fn environment(host: Option<String>) -> Rc<Environment> {
     if let Some(existing) = app.environments.borrow().get(&host) {
         return existing.clone();
     }
-    let mut remote = perch_github::Config::load().remote;
+    let mut remote = perch_core::Config::load().remote;
     if remote.host().is_some() && host.as_deref() != remote.host() {
         remote.command = None;
     }
@@ -531,7 +531,7 @@ fn refresh_client_settings(app: &Environment) {
     match engine {
         Some(engine) => deliver(app, crate::backend::NO_WINDOW, Event::Settings(engine)),
         None => {
-            let Some(path) = perch_github::config::config_path() else {
+            let Some(path) = perch_core::config::config_path() else {
                 return;
             };
             let local = crate::client_settings::Local::read_kept();
@@ -564,7 +564,7 @@ const CLIENT_FILE_CHECK: Duration = Duration::from_secs(2);
 /// its tables in again when it has changed since `seen`.
 fn watch_client_file(seen: Option<(Option<std::time::SystemTime>, u64)>) {
     floem::action::exec_after(CLIENT_FILE_CHECK, move |_| {
-        let now = perch_github::config::config_path()
+        let now = perch_core::config::config_path()
             .and_then(|path| std::fs::metadata(path).ok())
             .map(|meta| (meta.modified().ok(), meta.len()));
         if now != seen {
@@ -773,7 +773,7 @@ fn view(
                 saved_frame.set(at);
                 save_windows();
                 LEFT_AT.set(Some(at));
-                let home = perch_github::config::perch_home();
+                let home = perch_core::config::perch_home();
                 if let Err(error) = write_frame(&home, at) {
                     tracing::warn!(%error, "could not keep where the window is");
                 }
@@ -1768,7 +1768,7 @@ mod tests {
         assert!(waiting.state.open_item.get_untracked().is_none());
         let navigation = opening
             .backend
-            .open_subject("a/b", perch_github::ItemKind::Issue, 7);
+            .open_subject("a/b", perch_core::ItemKind::Issue, 7);
         opening.state.begin_open("Reading the issue", navigation);
         crate::ui::new_work::open(composing.state, &composing.backend);
         composing.state.new_work.open.set(false);
@@ -1870,7 +1870,7 @@ mod tests {
         assert_eq!(read_frame(home.path()), None);
         // Kept in the database, as before the file.
         let old = Rect::new(10.0, 20.0, 1010.0, 820.0);
-        let cache = perch_github::Cache::open(&home.path().join("perch.db"), None).unwrap();
+        let cache = perch_core::Cache::open(&home.path().join("perch.db"), None).unwrap();
         cache.set_meta(FRAME_KEY, &format_frame(old)).unwrap();
         drop(cache);
         assert_eq!(read_frame(home.path()), Some(old));
@@ -1927,7 +1927,7 @@ mod tests {
         reopen_item(state, review, &backend, "halo");
         assert!(commands.try_recv().is_err());
 
-        let mut item = perch_github::Item::new("a/b", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("a/b", "2026-09-18T09:59:00Z".parse().unwrap());
         item.id = "pr".into();
         review.item.set(Some(std::sync::Arc::new(item)));
         // What the reader was typing into it stays.

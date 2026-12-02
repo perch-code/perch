@@ -121,7 +121,7 @@ fn make_way(
         },
         Answer::Busy(about) => Err(Ended::Busy(about)),
         Answer::Stopping(about) => {
-            let home = perch_github::config::perch_home();
+            let home = perch_core::config::perch_home();
             let held = || EngineLock::holder(&home).is_some();
             match wait_let_go(socket, asked, STOPPING, held) {
                 Ok(Some(next)) => Ok(next),
@@ -350,7 +350,7 @@ fn start_and_connect(socket: &Path, since: SystemTime) -> Result<UnixStream, Str
             last_start = Some(Instant::now());
         }
         if Instant::now() >= deadline {
-            let home = perch_github::config::perch_home();
+            let home = perch_core::config::perch_home();
             let holder = match EngineLock::holder(&home) {
                 Some(holder) => format!(
                     "; {} holds {} without listening: an engine still stopping, or the Perch app running on this machine, which Perch can't replace (quit it there)",

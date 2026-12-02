@@ -3,8 +3,8 @@
 use rusqlite::{params, OptionalExtension};
 
 use super::{Cache, CacheError};
-use crate::client::HistorySubject;
 use crate::discussion::Discussion;
+use crate::history::HistorySubject;
 use crate::items::{Subject, SubjectKind};
 
 pub(super) const HISTORY_SCHEMA: &str = r#"
@@ -27,6 +27,16 @@ pub fn history_subject_id(repo: &str, number: u64) -> String {
     format!(
         "{HISTORY_SUBJECT_ID_PREFIX}{}:{number}",
         repo.to_ascii_lowercase()
+    )
+}
+
+/// Forge-neutral archive key that separates issues and change requests with
+/// the same number (required by GitLab and Bitbucket).
+pub fn history_subject_id_for_kind(repo: &str, kind: SubjectKind, number: u64) -> String {
+    format!(
+        "history:{}:{}:{number}",
+        repo.to_ascii_lowercase(),
+        kind.column()
     )
 }
 

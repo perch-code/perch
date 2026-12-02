@@ -211,7 +211,7 @@ pub(crate) fn page(state: ReviewState) -> Option<String> {
 
 /// The name Copy Branch Name copies: the pull request's head, or the
 /// checkout's branch.
-fn branch_name(item: &perch_github::Item) -> Option<String> {
+fn branch_name(item: &perch_core::Item) -> Option<String> {
     item.pull_request()
         .map(|pull| pull.head_ref.clone())
         .or_else(|| item.checkout.as_ref().map(|c| c.branch.clone()))
@@ -341,7 +341,7 @@ pub(crate) mod tests {
 
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::kurbo::Rect;
-    use perch_github::{CheckState, Item, ItemSubject};
+    use perch_core::{CheckState, Item, ItemSubject};
 
     use crate::review::model::ItemTab;
 
@@ -361,8 +361,8 @@ pub(crate) mod tests {
             .get_visual_rect_no_clip()
     }
 
-    fn checkout() -> perch_github::ItemCheckout {
-        perch_github::ItemCheckout {
+    fn checkout() -> perch_core::ItemCheckout {
+        perch_core::ItemCheckout {
             branch: "perch/pr-812".into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -395,7 +395,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn pull_request_harness_with(
-        pull: perch_github::PullRequest,
+        pull: perch_core::PullRequest,
     ) -> (HeadlessHarness, AppState, ReviewState) {
         let app = AppState::new();
         let (harness, state) = pull_request_window(app, pull, Backend::detached());
@@ -406,7 +406,7 @@ pub(crate) mod tests {
     /// app up first and see what the window asks for.
     pub(crate) fn pull_request_window(
         app: AppState,
-        pull: perch_github::PullRequest,
+        pull: perch_core::PullRequest,
         backend: Backend,
     ) -> (HeadlessHarness, ReviewState) {
         let state = ReviewState::new();
@@ -417,7 +417,7 @@ pub(crate) mod tests {
         item.checkout = Some(checkout());
         state.item.set(Some(Arc::new(item)));
         state.pull_request.set(Some(Arc::new(pull)));
-        state.checks.set(Some(Arc::new(perch_github::Checks {
+        state.checks.set(Some(Arc::new(perch_core::Checks {
             state: CheckState::Passing,
             url: None,
             runs: Vec::new(),
@@ -441,7 +441,7 @@ pub(crate) mod tests {
         let app = AppState::new();
         let state = ReviewState::new();
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let issue = perch_github::Issue {
+        let issue = perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),

@@ -4,8 +4,9 @@
 
 use std::time::Duration;
 
+use perch_core::Config;
 use perch_git::{diff, Preparer, RepoId, Step, Store};
-use perch_github::{resolve_token, Config, GitHub};
+use perch_github::{resolve_token, GitHub};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,8 +37,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let root =
-        perch_github::config::data_dir().ok_or_else(|| anyhow::anyhow!("no data directory"))?;
-    let worktrees_dir = config.worktrees_dir_in(&root, &perch_github::config::home_dir());
+        perch_core::config::data_dir().ok_or_else(|| anyhow::anyhow!("no data directory"))?;
+    let worktrees_dir = config.worktrees_dir_in(&root, &perch_core::config::home_dir());
     let store = Store::new(root).with_worktrees_dir(worktrees_dir);
     let preparer = Preparer::new(store, Some(token.value.clone()));
 

@@ -10,7 +10,7 @@
 //! how `items::local_items` is checked against real data without a
 //! window.
 
-use perch_github::{Cache, CheckStatus, Item, ItemSubject};
+use perch_core::{Cache, CheckStatus, Item, ItemSubject};
 
 use crate::items::{self, ItemFilters, RowKind};
 
@@ -60,7 +60,7 @@ fn worktrees_unless_said(spec: &str) -> String {
 }
 
 fn print(filters: &ItemFilters) -> Result<(), String> {
-    let path = perch_github::config::db_path().ok_or("no data dir")?;
+    let path = perch_core::config::db_path().ok_or("no data dir")?;
     if !path.exists() {
         return Err(format!("no cache at {}; run the app once", path.display()));
     }
@@ -150,7 +150,7 @@ fn pr_status(item: &Item) -> Option<String> {
 mod tests {
     use super::*;
     use jiff::Timestamp;
-    use perch_github::{ItemCheckout, PullRequest, ReviewDecision};
+    use perch_core::{ItemCheckout, PullRequest, ReviewDecision};
 
     fn at(s: &str) -> Timestamp {
         s.parse().unwrap()

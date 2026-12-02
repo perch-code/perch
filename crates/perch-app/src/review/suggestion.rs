@@ -10,7 +10,7 @@
 //! them, on an open pull request, it has Apply suggestion, which commits
 //! it on the head branch as github.com does.
 
-use perch_github::{Anchor, CommentThread, Side};
+use perch_core::{Anchor, CommentThread, Side};
 
 pub use perch_engine::review::suggestion::{Commit, Original};
 

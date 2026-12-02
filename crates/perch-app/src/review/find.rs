@@ -1187,7 +1187,7 @@ mod window {
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::*;
     use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
-    use perch_github::{Item, ItemCheckout};
+    use perch_core::{Item, ItemCheckout};
 
     use super::Match;
     use crate::review::model::{ItemTab, Layout, LiveDoc, Phase, ReviewState};

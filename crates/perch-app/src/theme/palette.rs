@@ -1,6 +1,6 @@
 use floem::peniko::Color;
 use floem::reactive::{RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
-use perch_github::config::Theme;
+use perch_core::config::Theme;
 
 #[cfg(test)]
 use super::pick;

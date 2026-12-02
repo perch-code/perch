@@ -168,6 +168,48 @@ pub async fn remotes(git: &Git, root: &Path) -> Result<Vec<(String, String)>, Er
     Ok(parse_remotes(&listing))
 }
 
+use perch_core::RepoKey;
+
+/// Canonical `RepoKey` from a remote URL on one of `hosts`, supporting
+/// arbitrary subgroup nesting (`https://gitlab.example/a/b/c.git`,
+/// `git@gitlab.example:a/b/c.git`, `ssh://git@gitlab.example:2222/a/b/c`).
+pub fn repo_key_from_remote(url: &str, hosts: &[&str]) -> Option<RepoKey> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+
+    let (authority, path) = if let Some((_, rest)) = url.split_once("://") {
+        rest.split_once('/')?
+    } else if url.starts_with('/') || url.starts_with('.') {
+        return None;
+    } else {
+        url.split_once(':')?
+    };
+
+    let host = host_of(authority);
+    if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+        return None;
+    }
+
+    RepoKey::new(host, path).ok()
+}
+
+/// The preferred remote matching any configured forge host: `upstream`, then
+/// `origin`, then the first other matching remote.
+pub fn forge_remote(remotes: &[(String, String)], hosts: &[&str]) -> Option<(String, RepoKey)> {
+    const PREFERRED: [&str; 2] = ["upstream", "origin"];
+    let named = PREFERRED
+        .iter()
+        .filter_map(|preferred| remotes.iter().find(|(name, _)| name == preferred));
+    let others = remotes
+        .iter()
+        .filter(|(name, _)| !PREFERRED.contains(&name.as_str()));
+    named
+        .chain(others)
+        .find_map(|(name, url)| repo_key_from_remote(url, hosts).map(|key| (name.clone(), key)))
+}
+
 /// `owner/repo` from a remote URL on one of `hosts`, in any of the shapes
 /// GitHub hands out: `https://github.com/o/r.git`, `git@github.com:o/r.git`,
 /// `ssh://git@github.com/o/r`. The host is compared without regard to case,

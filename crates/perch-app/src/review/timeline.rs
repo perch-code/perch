@@ -10,11 +10,11 @@
 //! with no body, and that empty review is the noise that gets dropped.
 
 use jiff::Timestamp;
-use perch_git::Commit;
-use perch_github::{
+use perch_core::{
     CommentThread, Discussion, Issue, IssueComment, Label, PullEvent, PullEventKind, PullRequest,
     Reference, Review,
 };
+use perch_git::Commit;
 
 pub use perch_engine::review::timeline::{count_of, short_sha};
 
@@ -439,7 +439,7 @@ fn review_cards(reviews: &[Review]) -> Vec<Card> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use perch_github::{Anchor, Author, CommentMessage, ReviewComment, Side, ThreadOrigin};
+    use perch_core::{Anchor, Author, CommentMessage, ReviewComment, Side, ThreadOrigin};
 
     pub(crate) fn at(s: &str) -> Timestamp {
         s.parse().unwrap()

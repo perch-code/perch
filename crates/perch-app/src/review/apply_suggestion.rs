@@ -18,7 +18,7 @@ use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, TextInput};
 use floem::{AnyView, View, ViewId};
-use perch_github::{CommentThread, Side};
+use perch_core::{CommentThread, Side};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
@@ -505,7 +505,7 @@ mod tests {
     use std::sync::Arc;
 
     use floem::headless::{HeadlessHarness, TestRoot};
-    use perch_github::{
+    use perch_core::{
         Anchor, Author, CommentMessage, Item, ItemSubject, PullRequest, ThreadOrigin,
     };
 
@@ -792,16 +792,16 @@ mod tests {
 
         let root = TestRoot::new();
         let fork = state_with_suggestion("```suggestion\nlet c = 3;\n```");
-        let overview = |maintainer_can_modify| perch_github::PullRequestOverview {
+        let overview = |maintainer_can_modify| perch_core::PullRequestOverview {
             head_sha: "h".into(),
-            mergeable: perch_github::MergeableState::Mergeable,
-            merge_state: perch_github::MergeState::Clean,
+            mergeable: perch_core::MergeableState::Mergeable,
+            merge_state: perch_core::MergeState::Clean,
             review_decision: None,
             viewer_can_merge_as_admin: false,
-            viewer_permission: Some(perch_github::RepositoryPermission::Admin),
+            viewer_permission: Some(perch_core::RepositoryPermission::Admin),
             allowed_merge_methods: Default::default(),
-            checks: perch_github::Checks {
-                state: perch_github::CheckState::Passing,
+            checks: perch_core::Checks {
+                state: perch_core::CheckState::Passing,
                 url: None,
                 runs: Vec::new(),
             },

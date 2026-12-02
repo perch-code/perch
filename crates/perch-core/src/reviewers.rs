@@ -24,7 +24,7 @@ pub struct RequestedReviewers {
 /// The reader's login and permission on the repository, the pull
 /// request's state, author and GitHub's suggested reviewers, and the
 /// repository's assignable users, at most `first` of those.
-pub(crate) fn requestable_query() -> &'static str {
+pub fn requestable_query() -> &'static str {
     "query($owner: String!, $name: String!, $number: Int!, $first: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -44,7 +44,7 @@ pub(crate) fn requestable_query() -> &'static str {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct RequestableData {
+pub struct RequestableData {
     #[serde(default)]
     viewer: Option<ActorNode>,
     #[serde(default)]
@@ -105,7 +105,7 @@ impl RequestableData {
     /// access and up, or the pull request's author, may request reviews.
     /// GitHub's suggested reviewers come first, then the repository's
     /// assignable users, each once, excluding the pull request's author.
-    pub(crate) fn into_requestable(self) -> Option<Vec<MentionableUser>> {
+    pub fn into_requestable(self) -> Option<Vec<MentionableUser>> {
         let repository = self.repository?;
         let pr = repository.pull_request?;
         if !pr.state.eq_ignore_ascii_case("open") {
@@ -167,7 +167,7 @@ impl RequestableData {
 /// The fields of GitHub's pull request response that `POST` and `DELETE
 /// /pulls/{number}/requested_reviewers` update.
 #[derive(Debug, Deserialize)]
-pub(crate) struct RequestedReviewersPayload {
+pub struct RequestedReviewersPayload {
     #[serde(default)]
     requested_reviewers: Vec<ReviewerRef>,
     #[serde(default)]
@@ -185,7 +185,7 @@ struct ReviewerRef {
 }
 
 impl RequestedReviewersPayload {
-    pub(crate) fn into_requested(self) -> RequestedReviewers {
+    pub fn into_requested(self) -> RequestedReviewers {
         let requested_reviewers: Vec<Reviewer> = self
             .requested_reviewers
             .into_iter()

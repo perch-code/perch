@@ -1016,11 +1016,11 @@ mod tests {
             );
         }
         state.show_tab(ItemTab::Code);
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "bindings/uniffi/src/config.rs".into(),
             start_line: 3,
             line: 3,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let choice = (
@@ -1119,7 +1119,7 @@ mod tests {
     fn show_whole_is_the_open_tabs_alone_and_goes_with_the_tab() {
         let state = ReviewState::new();
         let mut item =
-            perch_github::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+            perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
         item.id = "wt".into();
         state.item.set(Some(Arc::new(item)));
 

@@ -24,7 +24,7 @@ pub struct Assigned {
 /// `first` of each, in GitHub's order. The suggestions are who took part
 /// in it, collaborators or not, which `assignableUsers` leaves out; a bot
 /// among them (Copilot) has no `User` fields and comes back empty.
-pub(crate) fn assignable_query() -> &'static str {
+pub fn assignable_query() -> &'static str {
     "query($owner: String!, $name: String!, $number: Int!, $first: Int!) {
   repository(owner: $owner, name: $name) {
     viewer_permission: viewerPermission
@@ -48,7 +48,7 @@ pub(crate) fn assignable_query() -> &'static str {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct AssignableData {
+pub struct AssignableData {
     repository: Option<RepositoryNode>,
 }
 
@@ -89,7 +89,7 @@ impl AssignableData {
     /// they may not: triage access is the least that can. The item's
     /// suggestions come first, as the people it is about, then the
     /// repository's assignable users, each once.
-    pub(crate) fn into_assignable(self) -> Option<Vec<MentionableUser>> {
+    pub fn into_assignable(self) -> Option<Vec<MentionableUser>> {
         let repository = self.repository?;
         let permission = crate::pulls::repository_permission(
             repository.viewer_permission.as_deref().unwrap_or_default(),

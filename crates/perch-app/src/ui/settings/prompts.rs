@@ -6,7 +6,7 @@
 //! untrusted-data, and output-format wrappers.
 
 use floem::prelude::*;
-use perch_github::{PromptKind, Setting};
+use perch_core::{PromptKind, Setting};
 
 use super::controls::setting_multiline;
 use super::{Group, Page, Row};

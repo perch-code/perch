@@ -17,7 +17,7 @@ use crate::config::{
 
 /// Remote windows write app preferences on the UI thread while the local
 /// engine or `perchd` can edit the same file from another thread or process.
-pub(crate) struct ConfigWriteGuard {
+pub struct ConfigWriteGuard {
     #[cfg(unix)]
     lock_file: Option<std::fs::File>,
     _mutex: std::sync::MutexGuard<'static, ()>,
@@ -27,7 +27,7 @@ impl ConfigWriteGuard {
     /// Acquire the cross-process flock if the parent directory didn't exist
     /// when the guard was first constructed. Returns `Ok(true)` if a new
     /// cross-process lock was just acquired (so callers can re-read).
-    pub(crate) fn ensure_locked(&mut self, path: &Path) -> std::io::Result<bool> {
+    pub fn ensure_locked(&mut self, path: &Path) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
             if self.lock_file.is_some() {
@@ -81,7 +81,7 @@ fn acquire_flock(target: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-pub(crate) fn config_write_guard(path: &Path) -> std::io::Result<ConfigWriteGuard> {
+pub fn config_write_guard(path: &Path) -> std::io::Result<ConfigWriteGuard> {
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let mutex = WRITE
         .lock()
@@ -1218,7 +1218,7 @@ fn resolve_write_target(path: &Path) -> std::io::Result<std::path::PathBuf> {
 /// never sees half of it. The new file has the old one's permissions, or
 /// is the owner's alone when there was none. A symlinked config (including a
 /// dangling symlink) is written through to its target, so the link stays.
-pub(crate) fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -35,7 +35,7 @@ use floem::views::{
     TextInput,
 };
 use floem::AnyView;
-use perch_github::{Config, Setting};
+use perch_core::{Config, Setting};
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
@@ -342,7 +342,7 @@ impl Page {
         self.state
             .settings_file
             .with(|file| file.as_ref().map(|file| file.path.clone()))
-            .or_else(perch_github::config::config_path)
+            .or_else(perch_core::config::config_path)
     }
 }
 
@@ -1270,7 +1270,7 @@ mod tests {
 
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::kurbo::Rect;
-    use perch_github::{KnowledgeSetting, RepoSetting};
+    use perch_core::{KnowledgeSetting, RepoSetting};
 
     use super::*;
     use crate::backend::{Command, SettingsFile};
@@ -1303,7 +1303,7 @@ mod tests {
     fn the_client_s_rows_go_by_this_machine_s_file() {
         let file = |error: Option<&str>| SettingsFile {
             path: "/x".into(),
-            config: Some(Arc::new(perch_github::Config::parse_text("").unwrap())),
+            config: Some(Arc::new(perch_core::Config::parse_text("").unwrap())),
             error: error.map(str::to_string),
             present: Default::default(),
             warnings: Vec::new(),
@@ -1408,7 +1408,7 @@ mod tests {
         let config = Config::parse_text(text).unwrap();
         SettingsFile {
             path: PathBuf::from("/srv/perch/config.toml"),
-            present: perch_github::present_keys(text, &config.repo),
+            present: perch_core::present_keys(text, &config.repo),
             warnings: config.warnings.clone(),
             config: Some(Arc::new(config)),
             error: None,
@@ -1666,7 +1666,7 @@ mod tests {
     #[test]
     fn the_theme_picker_writes_previews_and_resets_the_palette() {
         use floem::style::Background;
-        use perch_github::config::Theme;
+        use perch_core::config::Theme;
 
         let (mut harness, state, mut commands) =
             window(1400.0, 900.0, "[ui]\ntheme = \"classic\"\n");

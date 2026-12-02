@@ -12,7 +12,7 @@ use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::Position;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 
-use perch_github::{Item, ItemKind, ItemSubject, SubjectKind, SubjectState, Thread};
+use perch_core::{Item, ItemKind, ItemSubject, SubjectKind, SubjectState, Thread};
 
 use crate::backend::Backend;
 use crate::state::AppState;
@@ -26,9 +26,9 @@ pub fn can_start_work(item: &Item) -> bool {
         return false;
     }
     match &item.subject {
-        Some(ItemSubject::Issue(_)) => !perch_github::is_local(&item.repo_full_name),
+        Some(ItemSubject::Issue(_)) => !perch_core::is_local(&item.repo_full_name),
         Some(ItemSubject::PullRequest(pr)) => {
-            !pr.merged && !perch_github::is_local(&item.repo_full_name)
+            !pr.merged && !perch_core::is_local(&item.repo_full_name)
         }
         None => item.checkout.is_some(),
     }

@@ -631,8 +631,8 @@ mod tests {
 
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::reactive::{SignalGet, SignalUpdate};
+    use perch_core::{Item, ItemCheckout};
     use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
-    use perch_github::{Item, ItemCheckout};
 
     use crate::review::model::{ItemTab, Phase, ReviewState};
     use crate::state::AppState;

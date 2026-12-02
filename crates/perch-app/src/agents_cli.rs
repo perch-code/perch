@@ -5,7 +5,7 @@
 //! command never discovers a CLI or starts work, so it is safe in scripts and
 //! useful when the window cannot be opened.
 
-use perch_github::{Cache, RunHistoryFilter, RunOwner, RunSummary};
+use perch_core::{Cache, RunHistoryFilter, RunOwner, RunSummary};
 
 pub fn run(args: &[String]) {
     let limit = match args {
@@ -29,7 +29,7 @@ pub fn run(args: &[String]) {
 }
 
 fn print(limit: usize) -> Result<(), String> {
-    let path = perch_github::config::db_path().ok_or("no data dir")?;
+    let path = perch_core::config::db_path().ok_or("no data dir")?;
     if !path.exists() {
         return Err(format!("no cache at {}; run the app once", path.display()));
     }
@@ -119,7 +119,7 @@ fn row(run: &RunSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perch_github::{RunLabels, RunPurpose, RunRecord, RunStatus};
+    use perch_core::{RunLabels, RunPurpose, RunRecord, RunStatus};
 
     #[test]
     fn a_summary_names_its_durable_owner_and_activity() {

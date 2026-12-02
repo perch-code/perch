@@ -7,13 +7,13 @@ use std::sync::Arc;
 use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::editor::core::cursor::Cursor;
 use floem::views::editor::text::Document;
-use perch_git::{
-    ChangeStatus, ChangedFile, Commit, Dirt, DisplayBuffer, LineStatus, Row, Scope, TreeEntry,
-};
-use perch_github::{
+use perch_core::{
     Anchor, Checks, CommentPlace, CommentThread, Discussion, Issue, IssueComment, Item, PullEvent,
     PullEventKind, PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind, Reactions,
     Review,
+};
+use perch_git::{
+    ChangeStatus, ChangedFile, Commit, Dirt, DisplayBuffer, LineStatus, Row, Scope, TreeEntry,
 };
 
 pub use perch_engine::review::model::{
@@ -97,7 +97,7 @@ struct Page {
     pull_request: Option<Arc<PullRequest>>,
     issue: Option<Arc<Issue>>,
     issue_comments: Arc<Vec<IssueComment>>,
-    issue_events: Arc<Vec<perch_github::PullEvent>>,
+    issue_events: Arc<Vec<perch_core::PullEvent>>,
     issue_closable: Option<bool>,
     issue_reopenable: Option<bool>,
     home: Option<Arc<crate::backend::HomeCode>>,
@@ -622,9 +622,9 @@ pub fn default_destination(
     agent_last: Option<AgentChoice>,
     defaults: AgentChoice,
     editing: bool,
-    agent: &perch_github::AgentConfig,
+    agent: &perch_core::AgentConfig,
 ) -> Destination {
-    use perch_github::{Author, ThreadOrigin};
+    use perch_core::{Author, ThreadOrigin};
 
     let last_agent = || Destination::agent(agent_last.clone().unwrap_or(defaults.clone()));
     if editing {
@@ -866,7 +866,7 @@ pub struct Composer {
     /// opening is one write.
     pub opening: u64,
     /// Ask or Work, where the item allows Work; see `composer_mode`.
-    pub mode: perch_github::RunMode,
+    pub mode: perch_core::RunMode,
     /// Where a new thread's lines were picked, when that was a diff GitHub
     /// does not number them by; see `Picked`.
     pub picked: Option<Picked>,
@@ -1090,7 +1090,7 @@ pub struct ReviewState {
     pub issue_comments: RwSignal<Arc<Vec<IssueComment>>>,
     /// What GitHub's timeline says was done to the issue. A pull
     /// request's are in its discussion instead.
-    pub issue_events: RwSignal<Arc<Vec<perch_github::PullEvent>>>,
+    pub issue_events: RwSignal<Arc<Vec<perch_core::PullEvent>>>,
     /// Whether GitHub says the reader may close the issue: `None` until
     /// it answers, when only the issue's author is offered the close.
     pub issue_closable: RwSignal<Option<bool>>,
@@ -1528,7 +1528,7 @@ pub struct ReviewState {
     pub agent_last: RwSignal<Option<AgentChoice>>,
     /// Ask or Work, as last picked on each item, by item id. A new
     /// question on the item starts on it.
-    pub work_modes: RwSignal<HashMap<String, perch_github::RunMode>>,
+    pub work_modes: RwSignal<HashMap<String, perch_core::RunMode>>,
     /// What each Work run changed, by run id, as the backend counted it:
     /// files, lines added, lines removed.
     pub run_changes: RwSignal<HashMap<String, (u32, u32, u32)>>,
@@ -1536,17 +1536,17 @@ pub struct ReviewState {
     /// whichever item they are on.
     pub approvals: RwSignal<Vec<crate::backend::ApprovalView>>,
     /// Each repository's grants, by its identity in lower case.
-    pub grants: RwSignal<HashMap<String, Vec<perch_github::WorkGrantRecord>>>,
+    pub grants: RwSignal<HashMap<String, Vec<perch_core::WorkGrantRecord>>>,
     /// Who each issue or pull request can be assigned to, by
     /// `assignable_key`, when the reader may assign them; none when they
     /// may not, and absent until GitHub says. Kept per item, not per
     /// repository, since whoever took part in one can be assigned to it.
-    pub assignable: RwSignal<HashMap<String, Option<Arc<Vec<perch_github::MentionableUser>>>>>,
+    pub assignable: RwSignal<HashMap<String, Option<Arc<Vec<perch_core::MentionableUser>>>>>,
     /// Who each open pull request can request a review from, by
     /// `assignable_key`, when the reader may request reviewers; none when
     /// they may not, and absent until GitHub says.
     pub requestable_reviewers:
-        RwSignal<HashMap<String, Option<Arc<Vec<perch_github::MentionableUser>>>>>,
+        RwSignal<HashMap<String, Option<Arc<Vec<perch_core::MentionableUser>>>>>,
     /// The destination last sent from each face, by `ThreadFace::index`:
     /// inline in the code, and on Conversation. A new composer on lines
     /// starts on its face's. Kept for the app's life, as `agent_last` is.
@@ -1554,7 +1554,7 @@ pub struct ReviewState {
     /// The agent section of config, `AppState::agent`'s own signal once
     /// the app has wired it, so a follow-up under an agent's answer opens
     /// on a model config offers, at an effort it takes.
-    pub agent: RwSignal<perch_github::AgentConfig>,
+    pub agent: RwSignal<perch_core::AgentConfig>,
     /// The display line the pointer is over in the gutter, for the `+`,
     /// or the first row of a divider, for its Fold again.
     pub hovered_line: RwSignal<Option<usize>>,
@@ -1604,7 +1604,7 @@ pub struct ReviewState {
     /// Why an issue closed from the composer is closed: what was last
     /// picked in the close menu, completed until then. It stays with the
     /// item, as github.com's pick stays with the page.
-    pub composer_close_reason: RwSignal<perch_github::IssueCloseReason>,
+    pub composer_close_reason: RwSignal<perch_core::IssueCloseReason>,
     /// The menu under the close button's arrow, while it is up.
     pub close_menu: RwSignal<Option<crate::review::close_menu::CloseMenu>>,
     /// What is typed into the close menu's search for the issue a
@@ -1945,7 +1945,7 @@ impl ReviewState {
             assignable: RwSignal::new(HashMap::new()),
             requestable_reviewers: RwSignal::new(HashMap::new()),
             last_destination: [RwSignal::new(None), RwSignal::new(None)],
-            agent: RwSignal::new(perch_github::AgentConfig::default()),
+            agent: RwSignal::new(perch_core::AgentConfig::default()),
             hovered_line: RwSignal::new(None),
             hovered_base: RwSignal::new(false),
             hovered_by: RwSignal::new(None),
@@ -2795,7 +2795,7 @@ impl ReviewState {
     fn line_comment_allows(
         &self,
         node_id: &str,
-        allows: impl Fn(&perch_github::ReviewComment) -> bool,
+        allows: impl Fn(&perch_core::ReviewComment) -> bool,
     ) -> bool {
         self.discussion.with(|d| {
             d.as_ref().is_some_and(|d| {
@@ -4250,7 +4250,7 @@ impl ReviewState {
                         .iter()
                         .filter_map(|thread| thread.anchor.as_ref())
                         .filter(|anchor| {
-                            anchor.path == path && anchor.side == perch_github::Side::Left
+                            anchor.path == path && anchor.side == perch_core::Side::Left
                         })
                         .flat_map(|anchor| aligned_head_ranges(file, anchor)),
                 );
@@ -4259,14 +4259,14 @@ impl ReviewState {
         });
         if let Some(a) = self.composer_card_anchor(path) {
             match a.side {
-                perch_github::Side::Right => {
+                perch_core::Side::Right => {
                     let (first, last) = (a.start_line.min(a.line), a.start_line.max(a.line));
                     out.push((
                         first.saturating_sub(1) as usize,
                         last.saturating_sub(1) as usize,
                     ));
                 }
-                perch_github::Side::Left => {
+                perch_core::Side::Left => {
                     if let Some(file) = file.as_deref() {
                         out.extend(aligned_head_ranges(file, &a));
                     }
@@ -4795,12 +4795,12 @@ impl ReviewState {
 
     /// What a queued run now waits for, as the thread holding it shows it.
     /// The scheduler says so without reloading the threads.
-    pub fn apply_queue_activity(&self, update: &perch_github::RunRecord) {
-        if update.status != perch_github::RunStatus::Queued {
+    pub fn apply_queue_activity(&self, update: &perch_core::RunRecord) {
+        if update.status != perch_core::RunStatus::Queued {
             return;
         }
         self.change_run(&update.id, |run| {
-            if run.status == perch_github::RunStatus::Queued {
+            if run.status == perch_core::RunStatus::Queued {
                 run.latest_activity = update.latest_activity.clone();
             }
         });
@@ -4810,8 +4810,8 @@ impl ReviewState {
     /// the scheduler's and comes with no step and no reload of the
     /// threads, and without this the line keeps its Stop and its last
     /// step until the process is gone.
-    pub fn apply_stopping(&self, update: &perch_github::RunRecord) {
-        use perch_github::RunStatus;
+    pub fn apply_stopping(&self, update: &perch_core::RunRecord) {
+        use perch_core::RunStatus;
         if update.status != RunStatus::Stopping {
             return;
         }
@@ -4832,7 +4832,7 @@ impl ReviewState {
     /// Change run `run_id` where a message holds it. Every agent's steps
     /// come through here, so a run no thread shown holds, as another
     /// item's, changes nothing and tells no one.
-    fn change_run(&self, run_id: &str, change: impl Fn(&mut perch_github::RunRecord)) {
+    fn change_run(&self, run_id: &str, change: impl Fn(&mut perch_core::RunRecord)) {
         let holds = |t: &CommentThread| {
             t.messages
                 .iter()
@@ -4896,7 +4896,7 @@ impl ReviewState {
             return None;
         }
         if let Some((first, last)) = self.selection_base.get() {
-            return self.anchor_on(&file, perch_github::Side::Left, first, last);
+            return self.anchor_on(&file, perch_core::Side::Left, first, last);
         }
         self.anchor_for_display_range(&file, first, last)
     }
@@ -4914,7 +4914,7 @@ impl ReviewState {
         let mut heads = (first..=last).filter_map(|d| file.buffer.head_line(d));
         if let Some(start) = heads.next() {
             let end = heads.next_back().unwrap_or(start);
-            return self.anchor_on(file, perch_github::Side::Right, start, end);
+            return self.anchor_on(file, perch_core::Side::Right, start, end);
         }
         let mut bases = (first..=last).filter_map(|d| match file.buffer.row(d)? {
             Row::Deleted { base_line } => Some(base_line),
@@ -4922,7 +4922,7 @@ impl ReviewState {
         });
         let start = bases.next()?;
         let end = bases.next_back().unwrap_or(start);
-        self.anchor_on(file, perch_github::Side::Left, start, end)
+        self.anchor_on(file, perch_core::Side::Left, start, end)
     }
 
     /// An anchor on zero-based lines `start` to `end` of one side of a
@@ -4934,7 +4934,7 @@ impl ReviewState {
     pub fn anchor_on(
         &self,
         file: &LoadedFile,
-        side: perch_github::Side,
+        side: perch_core::Side,
         start: usize,
         end: usize,
     ) -> Option<Anchor> {
@@ -5106,10 +5106,10 @@ impl ReviewState {
             files.get(&anchor.path).map(|f| {
                 let source = (!f.truncated)
                     .then(|| match anchor.side {
-                        perch_github::Side::Left => {
+                        perch_core::Side::Left => {
                             f.base_buffer.as_ref().map(|b| Arc::from(b.text.as_str()))
                         }
-                        perch_github::Side::Right => Some(head_text(&f.buffer).into()),
+                        perch_core::Side::Right => Some(head_text(&f.buffer).into()),
                     })
                     .flatten();
                 (f.scope.clone(), source)
@@ -5211,8 +5211,8 @@ impl ReviewState {
     /// a branch Perch made, which is there to be worked on, and Ask on
     /// anything else. Whether Work is allowed at all is the view's and the
     /// backend's to say.
-    fn composer_mode(&self, thread_id: Option<&str>) -> perch_github::RunMode {
-        use perch_github::RunMode;
+    fn composer_mode(&self, thread_id: Option<&str>) -> perch_core::RunMode {
+        use perch_core::RunMode;
         let last = thread_id.and_then(|id| {
             self.comment_threads.with_untracked(|threads| {
                 threads
@@ -5244,7 +5244,7 @@ impl ReviewState {
     /// Switch the open composer between Ask and Work, and remember it for
     /// the item. Not on an issue, whose Work is Start work, done once: its
     /// next question is a question again.
-    pub fn set_composer_mode(&self, mode: perch_github::RunMode) {
+    pub fn set_composer_mode(&self, mode: perch_core::RunMode) {
         self.composer.update(|c| {
             if let Some(c) = c {
                 c.mode = mode;
@@ -5252,7 +5252,7 @@ impl ReviewState {
         });
         if let Some(id) = self.item.with_untracked(|i| {
             i.as_ref()
-                .filter(|i| !matches!(i.subject, Some(perch_github::ItemSubject::Issue(_))))
+                .filter(|i| !matches!(i.subject, Some(perch_core::ItemSubject::Issue(_))))
                 .map(|i| i.id.clone())
         }) {
             self.work_modes.update(|m| {
@@ -5484,7 +5484,7 @@ impl ReviewState {
     pub fn thread_ending_on(
         &self,
         file: &LoadedFile,
-        side: perch_github::Side,
+        side: perch_core::Side,
         line: usize,
     ) -> Option<CommentThread> {
         self.comment_threads.with(|threads| {
@@ -5609,14 +5609,14 @@ pub fn cards_of(
 pub(crate) fn card_line(file: &LoadedFile, anchor: &Anchor) -> Option<usize> {
     let last = anchor.start_line.max(anchor.line);
     match anchor.side {
-        perch_github::Side::Left => {
+        perch_core::Side::Left => {
             let display = display_line_of_anchor_line(file, anchor.side, last)?;
             match file.buffer.row(display)? {
                 Row::Deleted { .. } => Some(display),
                 Row::Head { head_line, .. } => display_line_with_ghosts(&file.buffer, head_line),
             }
         }
-        perch_github::Side::Right => {
+        perch_core::Side::Right => {
             let last = last.checked_sub(1)? as usize;
             display_line_with_ghosts(&file.buffer, last)
         }
@@ -5629,13 +5629,13 @@ pub(crate) fn card_line(file: &LoadedFile, anchor: &Anchor) -> Option<usize> {
 /// ghost and maps through the split alignment instead.
 fn display_line_of_anchor_line(
     file: &LoadedFile,
-    side: perch_github::Side,
+    side: perch_core::Side,
     line: u32,
 ) -> Option<usize> {
     let line = line.checked_sub(1)? as usize;
     match side {
-        perch_github::Side::Right => file.buffer.display_line(line),
-        perch_github::Side::Left => display_line_of_base_line(file, line),
+        perch_core::Side::Right => file.buffer.display_line(line),
+        perch_core::Side::Left => display_line_of_base_line(file, line),
     }
 }
 
@@ -5694,7 +5694,7 @@ pub fn anchors_of(threads: &[CommentThread], path: &str) -> Vec<(usize, usize)> 
         .iter()
         .filter(|t| !t.outdated)
         .filter_map(|t| t.anchor.as_ref())
-        .filter(|a| a.path == path && a.side == perch_github::Side::Right)
+        .filter(|a| a.path == path && a.side == perch_core::Side::Right)
         .map(|a| {
             let (first, last) = (a.start_line.min(a.line), a.start_line.max(a.line));
             (
@@ -5942,7 +5942,7 @@ mod tests {
 
     #[test]
     fn the_anchors_in_a_file_are_its_threads_head_side_lines() {
-        use perch_github::{CommentThread, Side, ThreadOrigin};
+        use perch_core::{CommentThread, Side, ThreadOrigin};
         let at = "2026-09-18T09:59:00Z".parse().unwrap();
         let thread =
             |id: &str, path: &str, start_line: u32, line: u32, side: Side, outdated: bool| {
@@ -6004,7 +6004,7 @@ mod tests {
     /// with a draft.
     #[test]
     fn a_draft_is_never_hidden_and_an_empty_thread_never_drawn() {
-        use perch_github::ThreadOrigin;
+        use perch_core::ThreadOrigin;
         let at = "2026-09-18T10:00:00Z";
         let finding = anchored("t1", 3, 3, at, false);
         let mut drafted = anchored("t2", 5, 5, at, false);
@@ -6040,7 +6040,7 @@ mod tests {
     /// A thread of the reader's own anchored on head lines `start` to
     /// `line` of `src/x.rs`, one-based, asked at `at`.
     fn anchored(id: &str, start: u32, line: u32, at: &str, outdated: bool) -> CommentThread {
-        use perch_github::{Author, CommentMessage, Side, ThreadOrigin};
+        use perch_core::{Author, CommentMessage, Side, ThreadOrigin};
         let at = at.parse().unwrap();
         CommentThread {
             id: id.into(),
@@ -6116,19 +6116,19 @@ mod tests {
                     id: CardId::Thread("first".into()),
                     after_display_line: 2,
                     rows: estimate,
-                    side: perch_github::Side::Right
+                    side: perch_core::Side::Right
                 },
                 Card {
                     id: CardId::Thread("later".into()),
                     after_display_line: 4,
                     rows: estimate,
-                    side: perch_github::Side::Right
+                    side: perch_core::Side::Right
                 },
                 Card {
                     id: CardId::Thread("last".into()),
                     after_display_line: 5,
                     rows: estimate,
-                    side: perch_github::Side::Right
+                    side: perch_core::Side::Right
                 },
             ]
         );
@@ -6177,7 +6177,7 @@ mod tests {
 
     #[test]
     fn base_side_anchors_use_ghosts_and_alignment_for_markers_and_cards() {
-        use perch_github::Side;
+        use perch_core::Side;
 
         // base a b c d e f g; head a B c e F g. The old b and f are
         // rewritten ghosts, d is a deleted ghost, and unchanged e and g
@@ -6263,7 +6263,7 @@ mod tests {
 
     #[test]
     fn a_range_is_marked_on_its_last_line_beside_its_card() {
-        use perch_github::Side;
+        use perch_core::Side;
 
         // base a b c d e f g; head a B c e F g. Head c..e is display 3..5,
         // base b..d display 1..4.
@@ -6292,7 +6292,7 @@ mod tests {
 
     #[test]
     fn base_side_anchor_ranges_use_aligned_head_lines_for_folds() {
-        use perch_github::Side;
+        use perch_core::Side;
 
         let file = crate::backend::build_loaded_file(
             "src/x.rs".into(),
@@ -6379,9 +6379,9 @@ mod tests {
     #[test]
     fn a_deleted_line_comment_leaves_its_thread_and_an_emptied_thread_goes() {
         let state = ReviewState::new();
-        let mut one = github_thread(10, 3, perch_github::Side::Right, "2026-09-18T09:00:00Z", 0);
+        let mut one = github_thread(10, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
         one.messages[0].node_id = Some("PRRC_10".into());
-        let mut two = github_thread(20, 5, perch_github::Side::Right, "2026-09-18T09:00:00Z", 1);
+        let mut two = github_thread(20, 5, perch_core::Side::Right, "2026-09-18T09:00:00Z", 1);
         two.messages[1].node_id = Some("PRRC_21".into());
         state.comment_threads.set(Arc::new(vec![one, two]));
 
@@ -6418,7 +6418,7 @@ mod tests {
     #[test]
     fn an_edited_comment_shows_its_new_words_and_knows_its_place() {
         let state = ReviewState::new();
-        let mut thread = github_thread(10, 3, perch_github::Side::Right, "2026-09-18T09:00:00Z", 0);
+        let mut thread = github_thread(10, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
         thread.messages[0].node_id = Some("PRRC_10".into());
         state.comment_threads.set(Arc::new(vec![thread]));
         state.issue_comments.set(Arc::new(vec![IssueComment {
@@ -6444,24 +6444,22 @@ mod tests {
             Some(CommentPlace::Line)
         );
         assert_eq!(state.github_comment_place("PRRC_99"), None);
-        state
-            .discussion
-            .set(Some(Arc::new(perch_github::Discussion {
-                node_id: "PR_1".into(),
-                reviews: vec![Review {
-                    id: 9,
-                    node_id: "PRR_9".into(),
-                    user: "rohan".into(),
-                    user_avatar_url: String::new(),
-                    body: "lgtm".into(),
-                    state: "APPROVED".into(),
-                    submitted_at: None,
-                    html_url: String::new(),
-                    reactions: Default::default(),
-                    viewer_can_update: true,
-                }],
-                ..Default::default()
-            })));
+        state.discussion.set(Some(Arc::new(perch_core::Discussion {
+            node_id: "PR_1".into(),
+            reviews: vec![Review {
+                id: 9,
+                node_id: "PRR_9".into(),
+                user: "rohan".into(),
+                user_avatar_url: String::new(),
+                body: "lgtm".into(),
+                state: "APPROVED".into(),
+                submitted_at: None,
+                html_url: String::new(),
+                reactions: Default::default(),
+                viewer_can_update: true,
+            }],
+            ..Default::default()
+        })));
         assert_eq!(
             state.github_comment_place("PR_1"),
             Some(CommentPlace::PullRequestBody)
@@ -6530,11 +6528,11 @@ mod tests {
     fn github_thread(
         id: u64,
         line: u32,
-        side: perch_github::Side,
+        side: perch_core::Side,
         at: &str,
         replies: usize,
     ) -> CommentThread {
-        use perch_github::{Author, CommentMessage, ThreadOrigin};
+        use perch_core::{Author, CommentMessage, ThreadOrigin};
         let at = at.parse().unwrap();
         let thread_id = format!("gh-{id}");
         CommentThread {
@@ -6588,7 +6586,7 @@ mod tests {
 
     #[test]
     fn githubs_threads_and_the_composer_are_cards_with_the_readers_under_the_same_line() {
-        use perch_github::Side;
+        use perch_core::Side;
         let file = spliced_file();
         // The reader's on c, two of GitHub's on c around it in time, one
         // on e, and one on the base side, which sits on the ghost.
@@ -6713,7 +6711,7 @@ mod tests {
 
     #[test]
     fn a_composer_starts_on_work_where_perch_made_the_branch_and_follows_its_thread() {
-        use perch_github::RunMode;
+        use perch_core::RunMode;
         let state = ReviewState::new();
         let choice = (
             perch_agent::Backend::ClaudeCode,
@@ -6721,8 +6719,8 @@ mod tests {
             perch_agent::Effort::Medium,
         );
         let mode = || state.composer.with_untracked(|c| c.as_ref().unwrap().mode);
-        let mut item = perch_github::Item::new("a/b", "2026-09-18T10:00:00Z".parse().unwrap());
-        item.checkout = Some(perch_github::ItemCheckout {
+        let mut item = perch_core::Item::new("a/b", "2026-09-18T10:00:00Z".parse().unwrap());
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "chris/readme".into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -6748,8 +6746,8 @@ mod tests {
         assert_eq!(mode(), RunMode::Ask);
 
         // A follow-up goes on as its thread's last run went.
-        let mut thread = github_thread(1, 3, perch_github::Side::Right, "2026-09-18T09:00:00Z", 0);
-        thread.messages[0].run = Some(perch_github::RunRecord {
+        let mut thread = github_thread(1, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
+        thread.messages[0].run = Some(perch_core::RunRecord {
             mode: RunMode::Work,
             ..Default::default()
         });
@@ -6768,7 +6766,7 @@ mod tests {
 
     #[test]
     fn a_resolved_thread_starts_collapsed_and_opens_when_the_reader_asks() {
-        use perch_github::Side;
+        use perch_core::Side;
         let file = spliced_file();
         let mut resolved = github_thread(10, 3, Side::Right, "2026-09-18T09:00:00Z", 1);
         resolved.resolved = true;
@@ -6805,7 +6803,7 @@ mod tests {
 
     #[test]
     fn a_thread_collapsed_then_resolved_and_opened_stays_open_when_unresolved() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(spliced_file()));
@@ -6836,7 +6834,7 @@ mod tests {
     /// Conversation opens or collapses the card in the code.
     #[test]
     fn conversation_folds_a_resolved_thread_until_it_is_shown_and_resolving_folds_it_again() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         let mut resolved = github_thread(10, 3, Side::Right, "2026-09-18T09:00:00Z", 1);
         resolved.resolved = true;
@@ -6894,7 +6892,7 @@ mod tests {
 
     #[test]
     fn the_composers_card_anchor_counts_among_the_files_anchors_until_its_thread_arrives() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(spliced_file()));
@@ -6976,7 +6974,7 @@ mod tests {
             path: "README.md".into(),
             start_line: 2,
             line: 2,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let choice = (
@@ -6995,7 +6993,7 @@ mod tests {
 
     #[test]
     fn a_composer_replacing_an_open_one_starts_on_the_estimate() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(spliced_file()));
@@ -7033,7 +7031,7 @@ mod tests {
                 id: CardId::Composer,
                 after_display_line: 2,
                 rows: doc::COMPOSER_ROWS,
-                side: perch_github::Side::Right
+                side: perch_core::Side::Right
             }]
         );
 
@@ -7067,7 +7065,7 @@ mod tests {
 
     #[test]
     fn a_composer_moves_to_conversation_when_the_open_file_changes_under_it() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(spliced_file()));
@@ -7140,7 +7138,7 @@ mod tests {
 
     #[test]
     fn a_composer_that_was_not_in_the_code_stays_put_when_the_open_file_changes() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(spliced_file()));
@@ -7205,7 +7203,7 @@ mod tests {
         let state = ReviewState::new();
         let open = |id: &str| {
             let mut item =
-                perch_github::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+                perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
             item.id = id.into();
             state.begin("Reading the worktree");
             state.item.set(Some(Arc::new(item)));
@@ -7266,7 +7264,7 @@ mod tests {
         let state = ReviewState::new();
         let open = |id: &str| {
             let mut item =
-                perch_github::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+                perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
             item.id = id.into();
             state.begin("Reading the worktree");
             state.item.set(Some(Arc::new(item)));
@@ -7321,7 +7319,7 @@ mod tests {
         let state = ReviewState::new();
         let open = |id: &str| {
             let mut item =
-                perch_github::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+                perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
             item.id = id.into();
             state.begin("Reading the worktree");
             state.item.set(Some(Arc::new(item)));
@@ -7364,7 +7362,7 @@ mod tests {
 
     #[test]
     fn a_notice_gives_up_a_sent_questions_rows() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(spliced_file()));
@@ -7407,7 +7405,7 @@ mod tests {
 
     #[test]
     fn a_sent_question_keeps_its_cards_rows_until_the_threads_arrive_and_escape_gives_them_up() {
-        use perch_github::Side;
+        use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(spliced_file()));
@@ -7438,7 +7436,7 @@ mod tests {
                 id: CardId::Composer,
                 after_display_line: 4,
                 rows: 10,
-                side: perch_github::Side::Right
+                side: perch_core::Side::Right
             }]
         );
         state.composer_sent();
@@ -7450,7 +7448,7 @@ mod tests {
                 id: CardId::Composer,
                 after_display_line: 4,
                 rows: 10,
-                side: perch_github::Side::Right
+                side: perch_core::Side::Right
             }]
         );
 
@@ -7965,10 +7963,10 @@ mod tests {
     /// `anchored("t1", ..)` with its last message replaced by one from
     /// `author`, of `origin`, on GitHub as `github_id`, with `run`.
     fn thread_ending_in(
-        author: perch_github::Author,
-        origin: perch_github::ThreadOrigin,
+        author: perch_core::Author,
+        origin: perch_core::ThreadOrigin,
         github_id: Option<u64>,
-        run: Option<perch_github::RunRecord>,
+        run: Option<perch_core::RunRecord>,
     ) -> CommentThread {
         let mut thread = anchored("t1", 3, 3, "2026-09-18T10:00:00Z", false);
         let mut last = thread.messages[0].clone();
@@ -7981,13 +7979,13 @@ mod tests {
         thread
     }
 
-    fn agent_run(model: &str, effort: &str) -> perch_github::RunRecord {
-        perch_github::RunRecord {
+    fn agent_run(model: &str, effort: &str) -> perch_core::RunRecord {
+        perch_core::RunRecord {
             id: "r1".into(),
             backend: "claude-code".into(),
             model: model.into(),
             effort: effort.into(),
-            status: perch_github::RunStatus::Completed,
+            status: perch_core::RunStatus::Completed,
             ..Default::default()
         }
     }
@@ -8010,9 +8008,9 @@ mod tests {
 
     #[test]
     fn editing_a_draft_opens_on_github_whatever_else_is_true() {
-        use perch_github::{Author, ThreadOrigin};
+        use perch_core::{Author, ThreadOrigin};
         let thread = thread_ending_in(Author::User, ThreadOrigin::Local, None, None);
-        let agent = perch_github::AgentConfig::default();
+        let agent = perch_core::AgentConfig::default();
         let d = default_destination(
             Some(&thread),
             thread.anchor.as_ref(),
@@ -8027,8 +8025,8 @@ mod tests {
 
     #[test]
     fn a_follow_up_under_a_github_user_or_the_readers_own_comment_opens_on_github() {
-        use perch_github::{Author, ThreadOrigin};
-        let agent = perch_github::AgentConfig::default();
+        use perch_core::{Author, ThreadOrigin};
+        let agent = perch_core::AgentConfig::default();
         let under = |thread: CommentThread| {
             default_destination(
                 Some(&thread),
@@ -8059,9 +8057,9 @@ mod tests {
 
     #[test]
     fn a_follow_up_under_an_agent_opens_on_that_agent_at_its_runs_effort() {
-        use perch_github::{Author, ThreadOrigin};
-        let agent = perch_github::AgentConfig::default();
-        let answered = |run: Option<perch_github::RunRecord>| {
+        use perch_core::{Author, ThreadOrigin};
+        let agent = perch_core::AgentConfig::default();
+        let answered = |run: Option<perch_core::RunRecord>| {
             thread_ending_in(
                 Author::Agent {
                     backend: "claude-code".into(),
@@ -8107,10 +8105,10 @@ mod tests {
 
     #[test]
     fn a_follow_up_under_an_agent_keeps_to_what_config_offers() {
-        use perch_github::{Author, ThreadOrigin};
+        use perch_core::{Author, ThreadOrigin};
         // Codex's gpt-5 takes low to high; the run went at xhigh, which
         // the catalog has since dropped.
-        let mut agent = perch_github::AgentConfig::default();
+        let mut agent = perch_core::AgentConfig::default();
         agent.codex.models = vec!["gpt-5".into()];
         agent.codex.efforts.insert(
             "gpt-5".into(),
@@ -8148,7 +8146,7 @@ mod tests {
 
         // A follow-up under a fast/ultrafast run keeps its speed, including
         // when Claude reports a resolved model ID instead of the alias.
-        let mut fast_agent = perch_github::AgentConfig::default();
+        let mut fast_agent = perch_core::AgentConfig::default();
         fast_agent.models.push("opus (Fast)".into());
         fast_agent.codex.models = vec!["gpt-6.2-sol".into(), "gpt-6.2-sol (Ultrafast)".into()];
 
@@ -8225,8 +8223,8 @@ mod tests {
 
     #[test]
     fn a_follow_up_under_the_readers_own_question_opens_on_the_last_agent() {
-        use perch_github::{Author, ThreadOrigin};
-        let agent = perch_github::AgentConfig::default();
+        use perch_core::{Author, ThreadOrigin};
+        let agent = perch_core::AgentConfig::default();
         let thread = thread_ending_in(Author::User, ThreadOrigin::Local, None, None);
         let d = default_destination(
             Some(&thread),
@@ -8266,7 +8264,7 @@ mod tests {
 
     #[test]
     fn a_new_composer_on_lines_opens_where_its_face_last_sent_and_one_on_the_item_on_an_agent() {
-        let agent = perch_github::AgentConfig::default();
+        let agent = perch_core::AgentConfig::default();
         let anchor = anchored("t1", 3, 3, "2026-09-18T10:00:00Z", false).anchor;
         let d = default_destination(
             None,
@@ -8312,7 +8310,7 @@ mod tests {
 
     #[test]
     fn the_drafts_are_listed_with_their_threads_root_on_github_and_the_anchors_head() {
-        use perch_github::{Author, Side, ThreadOrigin};
+        use perch_core::{Author, Side, ThreadOrigin};
         // A draft replying under one of GitHub's, and a new thread of one.
         let mut reply = github_thread(31, 3, Side::Right, "2026-09-18T10:00:00Z", 0);
         let mut draft = reply.messages[0].clone();
@@ -8353,7 +8351,7 @@ mod tests {
 
     #[test]
     fn a_second_draft_in_a_thread_not_yet_on_github_is_a_reply() {
-        use perch_github::ThreadOrigin;
+        use perch_core::ThreadOrigin;
         let mut fresh = anchored("t2", 5, 6, "2026-09-18T10:01:00Z", false);
         fresh.origin = ThreadOrigin::GitHub;
         fresh.messages[0].origin = ThreadOrigin::GitHub;
@@ -8484,11 +8482,11 @@ mod tests {
     #[test]
     fn the_outcome_names_the_drafts_kept_off_the_diff() {
         let on = |id: &str, start_line: u32, line: u32| Draft {
-            anchor: Some(perch_github::Anchor {
+            anchor: Some(perch_core::Anchor {
                 path: format!("src/{id}.rs"),
                 start_line,
                 line,
-                side: perch_github::Side::Right,
+                side: perch_core::Side::Right,
                 commit_sha: "h".into(),
             }),
             ..a_draft(id, None)

@@ -30,7 +30,7 @@ macro_rules! storage_enum {
                 }
             }
 
-            pub(crate) fn parse(value: &str) -> Option<Self> {
+            pub fn parse(value: &str) -> Option<Self> {
                 match value {
                     $($value => Some(Self::$variant)),+,
                     _ => None,

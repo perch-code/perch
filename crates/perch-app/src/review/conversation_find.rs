@@ -302,7 +302,7 @@ mod tests {
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::*;
     use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
-    use perch_github::{Discussion, IssueComment, Item, ItemSubject, PullRequest};
+    use perch_core::{Discussion, IssueComment, Item, ItemSubject, PullRequest};
 
     use super::Hit;
     use crate::review::linked_text;
@@ -706,7 +706,7 @@ mod tests {
         let (mut harness, _, state) = harness();
         state.item.update(|item| {
             let mut with = (**item.as_ref().unwrap()).clone();
-            with.checkout = Some(perch_github::ItemCheckout {
+            with.checkout = Some(perch_core::ItemCheckout {
                 branch: "perch/pr-57".into(),
                 base_ref: "main".into(),
                 head_sha: "h".into(),

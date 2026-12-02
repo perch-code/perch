@@ -24,8 +24,8 @@
 
 use std::collections::BTreeSet;
 
+use perch_core::{CommentThread, Side};
 use perch_git::{DisplayBuffer, LineStatus, Row};
-use perch_github::{CommentThread, Side};
 
 use crate::review::wrap;
 
@@ -2074,7 +2074,7 @@ mod tests {
     /// A thread of the given message bodies, with nothing else about it
     /// mattering to the estimate.
     fn thread_of(bodies: &[&str]) -> CommentThread {
-        use perch_github::{Author, CommentMessage, ThreadOrigin};
+        use perch_core::{Author, CommentMessage, ThreadOrigin};
         let at = "2026-09-18T09:59:00Z".parse().unwrap();
         CommentThread {
             id: "t1".into(),
@@ -2173,7 +2173,7 @@ mod tests {
 
     #[test]
     fn a_github_thread_is_estimated_as_a_readers_thread_of_the_same_messages_is() {
-        use perch_github::{Author, ThreadOrigin};
+        use perch_core::{Author, ThreadOrigin};
         let mut thread = thread_of(&["nit", "done\n\nthanks"]);
         thread.origin = ThreadOrigin::GitHub;
         thread.github_id = Some(100);

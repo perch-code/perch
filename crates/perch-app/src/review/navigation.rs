@@ -644,7 +644,7 @@ pub(crate) mod tests {
         PointerButton, PointerId, PointerInfo, PointerState, PointerType,
     };
     use floem::views::editor::core::cursor::CursorAffinity;
-    use perch_github::{Item, ItemCheckout};
+    use perch_core::{Item, ItemCheckout};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
@@ -1496,11 +1496,11 @@ pub(crate) mod tests {
     #[test]
     fn a_line_named_beside_a_composer_in_the_code_stays_on_code() {
         let (mut harness, state, _) = recording_harness();
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "src/x.rs".into(),
             start_line: 2,
             line: 2,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let choice = (

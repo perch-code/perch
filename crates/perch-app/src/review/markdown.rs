@@ -254,7 +254,7 @@ pub fn parse_sourced(
     repo: Option<&str>,
     commits: &[String],
 ) -> Vec<(Block, Vec<Range<usize>>)> {
-    let repo = repo.filter(|r| r.contains('/') && !perch_github::config::is_local(r));
+    let repo = repo.filter(|r| r.contains('/') && !perch_core::config::is_local(r));
     let mut builder = Builder {
         repo,
         commits,
@@ -6343,7 +6343,7 @@ mod tests {
             let root = TestRoot::new();
             let state = ReviewState::new();
             let mut item =
-                perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+                perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
             item.id = "issue".into();
             state.item.set(Some(std::sync::Arc::new(item)));
             let view = Container::new(render_linked("Look at `manifest.rs:12` first.", state))
@@ -6381,7 +6381,7 @@ mod tests {
         #[test]
         fn a_commit_named_by_its_sha_opens_on_files_or_on_github() {
             use crate::review::model::ItemTab;
-            use perch_github::{Discussion, PullEvent, PullEventKind};
+            use perch_core::{Discussion, PullEvent, PullEventKind};
             let (here, away) = (
                 format!("89af92ef{}", "0".repeat(32)),
                 format!("1b2c3d4e{}", "0".repeat(32)),

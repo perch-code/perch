@@ -63,7 +63,7 @@ pub fn start() {
 fn installed() -> Option<(PathBuf, String)> {
     let exe = crate::own_exe().ok()?;
     let own = exe.file_name()?.to_str()?.to_string();
-    let bin = perch_github::config::perch_home().join("bin");
+    let bin = perch_core::config::perch_home().join("bin");
     let there = exe.parent()?.canonicalize().ok()? == bin.canonicalize().ok()?;
     (own.starts_with("perchd-") && there).then_some((exe, own))
 }

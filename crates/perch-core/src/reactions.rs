@@ -200,7 +200,7 @@ fn reaction_groups() -> String {
 /// The reactions on up to a hundred nodes at once, and whether the
 /// reader may edit and delete each, which costs nothing more to ask in
 /// passing.
-pub(crate) fn reactions_query() -> String {
+pub fn reactions_query() -> String {
     format!(
         "query($ids: [ID!]!) {{ nodes(ids: $ids) {{ ... on Reactable {{ {} }} ... on Deletable {{ viewerCanDelete }} ... on Updatable {{ viewerCanUpdate }} }} }}",
         reaction_groups()
@@ -209,7 +209,7 @@ pub(crate) fn reactions_query() -> String {
 
 /// Add the reader's reaction to a subject, or take it back, and read the
 /// subject's reactions as they stand after.
-pub(crate) fn reaction_mutation(add: bool) -> String {
+pub fn reaction_mutation(add: bool) -> String {
     let field = if add { "addReaction" } else { "removeReaction" };
     format!(
         "mutation($subject: ID!, $content: ReactionContent!) {{ {field}(input: {{subjectId: $subject, content: $content}}) {{ subject {{ {} }} }} }}",
@@ -218,10 +218,10 @@ pub(crate) fn reaction_mutation(add: bool) -> String {
 }
 
 /// The most ids one `nodes(ids:)` query may name.
-pub(crate) const NODES_PER_QUERY: usize = 100;
+pub const NODES_PER_QUERY: usize = 100;
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReactionGroupPayload {
+pub struct ReactionGroupPayload {
     #[serde(default)]
     content: String,
     #[serde(default, rename = "viewerHasReacted")]
@@ -249,7 +249,7 @@ struct ReactorPayload {
 /// the mutation's answer did not ask about, is not the reader's to delete
 /// or edit.
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct ReactableNode {
+pub struct ReactableNode {
     #[serde(default, rename = "reactionGroups")]
     reaction_groups: Vec<ReactionGroupPayload>,
     #[serde(default, rename = "viewerCanDelete")]
@@ -259,7 +259,7 @@ pub(crate) struct ReactableNode {
 }
 
 impl ReactableNode {
-    pub(crate) fn into_reactions(self) -> Reactions {
+    pub fn into_reactions(self) -> Reactions {
         Reactions::from_groups(self.reaction_groups)
     }
 }
@@ -267,7 +267,7 @@ impl ReactableNode {
 /// What the node query reads of one node: its reactions, and whether the
 /// reader may delete and edit it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NodeReading {
+pub struct NodeReading {
     pub reactions: Reactions,
     pub viewer_can_delete: bool,
     pub viewer_can_update: bool,
@@ -276,7 +276,7 @@ pub(crate) struct NodeReading {
 /// The `nodes` answer, one entry per id asked for, in order; `null` for a
 /// node GitHub could not resolve.
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReactionsData {
+pub struct ReactionsData {
     #[serde(default)]
     nodes: Vec<Option<ReactableNode>>,
 }
@@ -284,7 +284,7 @@ pub(crate) struct ReactionsData {
 impl ReactionsData {
     /// What was read of each node, by id, for the ids the query named. A
     /// node GitHub did not answer for is left out.
-    pub(crate) fn by_id(self, ids: &[String]) -> HashMap<String, NodeReading> {
+    pub fn by_id(self, ids: &[String]) -> HashMap<String, NodeReading> {
         ids.iter()
             .zip(self.nodes)
             .filter_map(|(id, node)| {
@@ -306,7 +306,7 @@ impl ReactionsData {
 
 /// A mutation's answer: the subject with its reactions after the change.
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReactionMutationData {
+pub struct ReactionMutationData {
     #[serde(default, rename = "addReaction", alias = "removeReaction")]
     payload: Option<ReactionMutationPayload>,
 }
@@ -318,7 +318,7 @@ struct ReactionMutationPayload {
 }
 
 impl ReactionMutationData {
-    pub(crate) fn into_reactions(self) -> Option<Reactions> {
+    pub fn into_reactions(self) -> Option<Reactions> {
         Some(self.payload?.subject?.into_reactions())
     }
 }

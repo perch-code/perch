@@ -11,8 +11,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use perch_github::config::Theme;
-use perch_github::{is_client_key, Config, Setting};
+use perch_core::config::Theme;
+use perch_core::{is_client_key, Config, Setting};
 
 use crate::backend::SettingsFile;
 
@@ -56,7 +56,7 @@ pub struct Local {
 impl Local {
     /// Read this machine's file.
     pub fn read() -> Self {
-        let Some(path) = perch_github::config::config_path() else {
+        let Some(path) = perch_core::config::config_path() else {
             return Self::default();
         };
         let text = match std::fs::read_to_string(&path) {
@@ -166,7 +166,7 @@ pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
         .filter(|key| !is_client_key(key))
         .collect();
     present.extend(
-        perch_github::present_keys(&local.text, &[])
+        perch_core::present_keys(&local.text, &[])
             .into_iter()
             .filter(|key| is_client_key(key)),
     );
@@ -191,10 +191,10 @@ pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
 /// Write the client's `changes` to this machine's file. Err says why the
 /// file would not take them.
 pub fn write_here(changes: &[Setting]) -> Result<(), String> {
-    let Some(path) = perch_github::config::config_path() else {
+    let Some(path) = perch_core::config::config_path() else {
         return Err("Perch has no home folder to keep config.toml in.".to_string());
     };
-    perch_github::write_settings(&path, changes, &[]).map(drop)
+    perch_core::write_settings(&path, changes, &[]).map(drop)
 }
 
 #[cfg(test)]
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(broken.config.remote.host(), Some("halo"));
         assert_eq!(
             broken.config.ui.appearance,
-            perch_github::config::Appearance::Dark
+            perch_core::config::Appearance::Dark
         );
 
         // Before the engine has said, the page has this machine's tables.
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(merged.error.as_deref(), Some("line 1: expected `]`"));
         let config = merged.config.unwrap();
         assert_eq!(config.remote.host(), Some("halo"));
-        assert_eq!(config.ui.appearance, perch_github::config::Appearance::Dark);
+        assert_eq!(config.ui.appearance, perch_core::config::Appearance::Dark);
         assert_eq!(config.ui.theme, Theme::BlueMist);
         assert!(merged.present.contains("remote.host"));
         assert!(merged.present.contains("ui.theme"));
@@ -314,7 +314,7 @@ mod tests {
         let engine_config = Config::parse_text(engine_text).unwrap();
         let engine = SettingsFile {
             path: "/home/chris/.perch/config.toml".into(),
-            present: perch_github::present_keys(engine_text, &[]),
+            present: perch_core::present_keys(engine_text, &[]),
             warnings: Vec::new(),
             knowledge_problems: Default::default(),
             config: Some(Arc::new(engine_config)),
@@ -331,10 +331,7 @@ mod tests {
             config.display.zoom,
             Config::parse_text("").unwrap().display.zoom
         );
-        assert_eq!(
-            config.ui.appearance,
-            perch_github::config::Appearance::System
-        );
+        assert_eq!(config.ui.appearance, perch_core::config::Appearance::System);
         assert_eq!(config.remote.host(), Some("halo"));
         assert_eq!(
             merged.present,

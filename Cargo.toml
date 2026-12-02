@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/perch-core",
     "crates/perch-agent",
     "crates/perch-knowledge",
     "crates/perch-github",

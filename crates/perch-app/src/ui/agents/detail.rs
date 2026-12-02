@@ -13,7 +13,7 @@ use floem::views::scroll::ScrollChanged;
 use floem::views::{
     dyn_container, dyn_stack, Container, Decorators, Empty, Label, ScrollExt, Stack,
 };
-use perch_github::comments::{RunEvent, RunEventRecord};
+use perch_core::comments::{RunEvent, RunEventRecord};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
@@ -738,13 +738,13 @@ mod tests {
     use super::*;
 
     fn summary() -> AgentRunSummary {
-        let run = perch_github::RunRecord {
+        let run = perch_core::RunRecord {
             id: "run".into(),
             backend: "codex".into(),
             model: "gpt".into(),
             effort: "medium".into(),
             queued_at: jiff::Timestamp::UNIX_EPOCH,
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         };
         AgentRunSummary::from_record(&run)
     }
@@ -832,17 +832,17 @@ mod tests {
     ) -> floem::headless::HeadlessHarness {
         let root = floem::headless::TestRoot::new();
         let app = AppState::new();
-        let record = perch_github::RunRecord {
+        let record = perch_core::RunRecord {
             id: "run".into(),
             backend: "claude-code".into(),
             model: "claude-opus-5".into(),
             effort: "high".into(),
-            status: perch_github::RunStatus::Completed,
+            status: perch_core::RunStatus::Completed,
             final_result: Some(response.to_string()),
             queued_at: jiff::Timestamp::UNIX_EPOCH,
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         };
-        app.merge_agent_runs([perch_github::RunSummary::from(&record)]);
+        app.merge_agent_runs([perch_core::RunSummary::from(&record)]);
         app.set_agent_run_detail(&record, events, false);
         let run = app.agent_run("run").unwrap();
         let view = inline(app, Rc::new(Backend::detached()), run, 100_000.0);

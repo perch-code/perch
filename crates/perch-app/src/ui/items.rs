@@ -16,7 +16,7 @@ use std::rc::Rc;
 use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, Container, Decorators, Empty, Stack, TextInput};
-use perch_github::{Item, ItemSubject, SubjectState};
+use perch_core::{Item, ItemSubject, SubjectState};
 
 use crate::backend::{Backend, LossPrompt};
 use crate::icons::{self, SidebarIcon};
@@ -316,7 +316,7 @@ fn byline(state: AppState, item: &Item) -> impl IntoView {
 pub(crate) fn inbox_byline(
     state: AppState,
     item: &Item,
-    activity: &perch_github::ActivityEvent,
+    activity: &perch_core::ActivityEvent,
 ) -> impl IntoView {
     let reference = item.branch().unwrap_or_default().to_string();
     byline_with(state, item, reference, Some(activity))
@@ -328,7 +328,7 @@ fn byline_with(
     state: AppState,
     item: &Item,
     reference: String,
-    activity: Option<&perch_github::ActivityEvent>,
+    activity: Option<&perch_core::ActivityEvent>,
 ) -> impl IntoView {
     let faces = faces(state, item);
     // A checkout says how far it has gone from its base once the scan has
@@ -342,7 +342,7 @@ fn byline_with(
         Some(pr) => (
             pr.checks,
             pr.review_decision.or(if pr.review_requested {
-                Some(perch_github::ReviewDecision::ReviewRequested)
+                Some(perch_core::ReviewDecision::ReviewRequested)
             } else {
                 None
             }),
@@ -366,9 +366,9 @@ fn byline_with(
 
 /// What happened on the item last, as its inbox row says it: in the
 /// failure colour when a run or a review failed.
-fn activity_note(activity: Option<&perch_github::ActivityEvent>) -> impl IntoView {
+fn activity_note(activity: Option<&perch_core::ActivityEvent>) -> impl IntoView {
     let color: fn() -> floem::peniko::Color =
-        if activity.is_some_and(perch_github::ActivityEvent::failed) {
+        if activity.is_some_and(perch_core::ActivityEvent::failed) {
             theme::closed
         } else {
             theme::nav_muted
@@ -830,7 +830,7 @@ mod tests {
     fn a_branch_has_no_state_glyph_and_a_closed_issue_has_one() {
         let mut i = Item::new("criccomini/perch", "2026-09-18T10:00:00Z".parse().unwrap());
         assert_eq!(state_of(&i), None);
-        i.subject = Some(ItemSubject::Issue(perch_github::Issue {
+        i.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),

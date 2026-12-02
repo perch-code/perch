@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// The socket of the engine on this Perch home.
 pub fn path() -> PathBuf {
-    perch_github::config::perch_home()
+    perch_core::config::perch_home()
         .join("run")
         .join("perchd.sock")
 }

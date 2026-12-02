@@ -354,13 +354,38 @@ impl Preparer {
         branch: &str,
         prefetched: Option<Prefetched>,
         preferred_path: Option<&Path>,
+        on_step: impl FnMut(Step) + Send,
+    ) -> Result<Checkout, Error> {
+        let spec = perch_core::ChangeRefSpec::github(number, head_sha);
+        self.prepare_change_after(
+            id,
+            number,
+            &spec,
+            base_ref,
+            branch,
+            prefetched,
+            preferred_path,
+            on_step,
+        )
+        .await
+    }
+
+    /// Forge-aware variant of [`prepare_after`](Self::prepare_after) using an
+    /// explicit [`perch_core::ChangeRefSpec`] supplied by the owning `Forge`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_change_after(
+        &self,
+        id: &RepoId,
+        number: u64,
+        ref_spec: &perch_core::ChangeRefSpec,
+        base_ref: &str,
+        branch: &str,
+        prefetched: Option<Prefetched>,
+        preferred_path: Option<&Path>,
         mut on_step: impl FnMut(Step) + Send,
     ) -> Result<Checkout, Error> {
+        let head_sha = ref_spec.fallback_sha.as_str();
         let bare = self.ensure_bare(id, &mut on_step).await?;
-        // The head the last fetch saw, before this one moves the ref: after
-        // a force push it is the only thing that says the commit on disk
-        // came from the pull request rather than from the reader. A
-        // prefetch read it before it fetched.
         let previous = match prefetched {
             Some(prefetched) => prefetched.previous,
             None => {
@@ -369,13 +394,9 @@ impl Preparer {
             }
         };
 
-        // A fetch is a round trip to GitHub, most of the time an open takes.
-        // When the last one already brought this head, of this base, there
-        // is nothing new the diff needs: the base's tip may have moved on,
-        // but with the head where it was, the merge base has not.
         if !self.has_pull(&bare, number, head_sha, base_ref).await {
             on_step(Step::Fetching);
-            self.fetch_pull(&bare, "origin", number, base_ref, Some(head_sha))
+            self.fetch_change(&bare, "origin", number, ref_spec, base_ref)
                 .await?;
         }
         let base_local = format!("refs/perch/base/{number}");
@@ -1437,7 +1458,24 @@ impl Preparer {
         base_ref: &str,
         head_sha: Option<&str>,
     ) -> Result<(), Error> {
-        let pull_ref = format!("refs/pull/{number}/head");
+        let spec = perch_core::ChangeRefSpec {
+            primary_ref: Some(format!("refs/pull/{number}/head")),
+            fallback_sha: head_sha.unwrap_or_default().to_string(),
+        };
+        self.fetch_change(bare, from, number, &spec, base_ref).await
+    }
+
+    /// Fetch a change request's head and base from any forge using its
+    /// `ChangeRefSpec` (`refs/pull/N/head`, `refs/merge-requests/N/head`,
+    /// `refs/pull-requests/N/from`, or direct SHA fetch).
+    pub async fn fetch_change(
+        &self,
+        bare: &Path,
+        from: &str,
+        number: u64,
+        spec: &perch_core::ChangeRefSpec,
+        base_ref: &str,
+    ) -> Result<(), Error> {
         let fetch = |head: &str| {
             [
                 "fetch".to_string(),
@@ -1448,20 +1486,31 @@ impl Preparer {
                 format!("+refs/heads/{base_ref}:{}", base_of_ref(number, base_ref)),
             ]
         };
-        let fetched = self
-            .git
-            .run(Some(bare), fetch(&pull_ref), FETCH_TIMEOUT)
-            .await;
-        match (fetched, head_sha) {
-            (Err(Error::Git { stderr, .. }), Some(head_sha))
-                if stderr.contains(&format!("couldn't find remote ref {pull_ref}")) =>
-            {
-                self.git
-                    .run(Some(bare), fetch(head_sha), FETCH_TIMEOUT)
-                    .await?;
+        match spec.primary_ref.as_deref() {
+            Some(primary_ref) => {
+                let fetched = self
+                    .git
+                    .run(Some(bare), fetch(primary_ref), FETCH_TIMEOUT)
+                    .await;
+                match fetched {
+                    Err(Error::Git { stderr, .. })
+                        if !spec.fallback_sha.is_empty()
+                            && stderr
+                                .contains(&format!("couldn't find remote ref {primary_ref}")) =>
+                    {
+                        self.git
+                            .run(Some(bare), fetch(&spec.fallback_sha), FETCH_TIMEOUT)
+                            .await?;
+                    }
+                    other => {
+                        other?;
+                    }
+                }
             }
-            (fetched, _) => {
-                fetched?;
+            None => {
+                self.git
+                    .run(Some(bare), fetch(&spec.fallback_sha), FETCH_TIMEOUT)
+                    .await?;
             }
         }
         Ok(())

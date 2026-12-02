@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use floem::prelude::*;
-use perch_github::{AgentBackend, AgentConfig, Setting};
+use perch_core::{AgentBackend, AgentConfig, Setting};
 
 use super::controls::{dropdown, list_line, select, setting_text, split_list, toggle};
 use super::{Group, Page, Row};
@@ -62,10 +62,10 @@ fn slug(backend: AgentBackend) -> &'static str {
 /// The backend name string used by `AgentConfig::*_for`.
 fn backend_name(backend: AgentBackend) -> &'static str {
     match backend {
-        AgentBackend::Claude => perch_github::CLAUDE_CODE,
-        AgentBackend::Codex => perch_github::CODEX,
-        AgentBackend::Gemini => perch_github::GEMINI,
-        AgentBackend::OpenCode => perch_github::OPENCODE,
+        AgentBackend::Claude => perch_core::CLAUDE_CODE,
+        AgentBackend::Codex => perch_core::CODEX,
+        AgentBackend::Gemini => perch_core::GEMINI,
+        AgentBackend::OpenCode => perch_core::OPENCODE,
     }
 }
 

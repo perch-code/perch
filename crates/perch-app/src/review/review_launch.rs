@@ -102,8 +102,8 @@ struct Built {
     /// The base the draft started with, before any pick.
     base_ref: Option<String>,
     capabilities: std::sync::Arc<Vec<perch_agent::ReviewCapability>>,
-    preferences: std::sync::Arc<Vec<perch_github::ReviewPreference>>,
-    agent: perch_github::AgentConfig,
+    preferences: std::sync::Arc<Vec<perch_core::ReviewPreference>>,
+    agent: perch_core::AgentConfig,
 }
 
 impl Built {
@@ -1066,7 +1066,7 @@ fn capability(
     })
 }
 
-fn models_for(agent: &perch_github::AgentConfig, backend: perch_agent::Backend) -> Vec<String> {
+fn models_for(agent: &perch_core::AgentConfig, backend: perch_agent::Backend) -> Vec<String> {
     agent.models_for(backend.name()).to_vec()
 }
 
@@ -1223,8 +1223,8 @@ pub(crate) fn unread_summary(summary: &ReviewGroupSummary) -> Option<String> {
         .attempts
         .iter()
         .filter(|attempt| {
-            attempt.phase == perch_github::ReviewerPhase::Completed
-                && attempt.ingestion_state == perch_github::ReviewIngestionState::Incomplete
+            attempt.phase == perch_core::ReviewerPhase::Completed
+                && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
         })
         .map(|attempt| {
             let backend = backend_label_from_name(&attempt.backend);
@@ -1267,19 +1267,19 @@ pub(crate) fn backend_label_from_name(backend: &str) -> &'static str {
         .unwrap_or("Reviewer")
 }
 
-fn phase_label(phase: perch_github::ReviewerPhase) -> &'static str {
+fn phase_label(phase: perch_core::ReviewerPhase) -> &'static str {
     match phase {
-        perch_github::ReviewerPhase::Queued => "queued",
-        perch_github::ReviewerPhase::Preparing => "preparing",
-        perch_github::ReviewerPhase::Reviewing => "reviewing",
-        perch_github::ReviewerPhase::Extracting => "extracting",
-        perch_github::ReviewerPhase::Verifying => "verifying",
-        perch_github::ReviewerPhase::Reconciling => "reconciling",
-        perch_github::ReviewerPhase::Stopping => "stopping",
-        perch_github::ReviewerPhase::Completed => "completed",
-        perch_github::ReviewerPhase::Failed => "failed",
-        perch_github::ReviewerPhase::Stopped => "stopped",
-        perch_github::ReviewerPhase::Interrupted => "interrupted",
+        perch_core::ReviewerPhase::Queued => "queued",
+        perch_core::ReviewerPhase::Preparing => "preparing",
+        perch_core::ReviewerPhase::Reviewing => "reviewing",
+        perch_core::ReviewerPhase::Extracting => "extracting",
+        perch_core::ReviewerPhase::Verifying => "verifying",
+        perch_core::ReviewerPhase::Reconciling => "reconciling",
+        perch_core::ReviewerPhase::Stopping => "stopping",
+        perch_core::ReviewerPhase::Completed => "completed",
+        perch_core::ReviewerPhase::Failed => "failed",
+        perch_core::ReviewerPhase::Stopped => "stopped",
+        perch_core::ReviewerPhase::Interrupted => "interrupted",
     }
 }
 
@@ -1440,12 +1440,12 @@ mod tests {
     fn item_state() -> (AppState, ReviewState) {
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item = perch_github::Item::new(
+        let mut item = perch_core::Item::new(
             "local/perch",
             "2026-09-19T12:00:00Z".parse::<Timestamp>().unwrap(),
         );
         item.id = "worktree".into();
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "feature/reviews".into(),
             base_ref: "main".into(),
             head_sha: "abcdef0123456789".into(),
@@ -1468,10 +1468,10 @@ mod tests {
         (app, state)
     }
 
-    fn summary(status: perch_github::ReviewGroupStatus) -> ReviewGroupSummary {
+    fn summary(status: perch_core::ReviewGroupStatus) -> ReviewGroupSummary {
         let created_at = "2026-09-19T12:00:00Z".parse::<Timestamp>().unwrap();
         ReviewGroupSummary {
-            group: perch_github::ReviewGroup {
+            group: perch_core::ReviewGroup {
                 id: "group-3".into(),
                 item_id: "worktree".into(),
                 snapshot_id: "snapshot-3".into(),
@@ -1486,7 +1486,7 @@ mod tests {
                 ended_at: status.is_terminal().then_some(created_at),
                 instructions: None,
             },
-            snapshot: perch_github::ReviewSnapshot {
+            snapshot: perch_core::ReviewSnapshot {
                 id: "snapshot-3".into(),
                 item_id: "worktree".into(),
                 repository: "local/perch".into(),
@@ -1509,7 +1509,7 @@ mod tests {
 
     #[test]
     fn a_started_review_says_so_until_its_group_arrives_or_fails() {
-        use perch_github::ReviewGroupStatus;
+        use perch_core::ReviewGroupStatus;
 
         let (app, state) = item_state();
         app.update_review_group("worktree".into(), summary(ReviewGroupStatus::Completed));
@@ -1541,8 +1541,8 @@ mod tests {
         let created_at = "2026-09-19T12:00:00Z".parse::<Timestamp>().unwrap();
         let attempt =
             |backend: &str,
-             ingestion_state: perch_github::ReviewIngestionState,
-             diagnostics: Option<&str>| perch_github::ReviewerAttempt {
+             ingestion_state: perch_core::ReviewIngestionState,
+             diagnostics: Option<&str>| perch_core::ReviewerAttempt {
                 id: format!("attempt-{backend}"),
                 group_id: "group-3".into(),
                 run_id: None,
@@ -1555,22 +1555,22 @@ mod tests {
                 output_format_version: "1".into(),
                 attempt_number: 1,
                 retry_of: None,
-                phase: perch_github::ReviewerPhase::Completed,
+                phase: perch_core::ReviewerPhase::Completed,
                 ingestion_state,
                 result_kind: None,
                 output_id: None,
                 raw_result: None,
                 diagnostics: diagnostics.map(str::to_string),
-                verification_input: perch_github::ReviewVerificationInput::default(),
+                verification_input: perch_core::ReviewVerificationInput::default(),
                 output_saved_at: Some(created_at),
                 created_at,
                 started_at: Some(created_at),
                 ended_at: Some(created_at),
             };
-        let mut review = summary(perch_github::ReviewGroupStatus::Completed);
+        let mut review = summary(perch_core::ReviewGroupStatus::Completed);
         review.attempts = vec![attempt(
             "claude-code",
-            perch_github::ReviewIngestionState::Complete,
+            perch_core::ReviewIngestionState::Complete,
             Some("finding 3 was rejected"),
         )];
         assert_eq!(unread_summary(&review), None);
@@ -1578,14 +1578,10 @@ mod tests {
         review.attempts = vec![
             attempt(
                 "claude-code",
-                perch_github::ReviewIngestionState::Incomplete,
+                perch_core::ReviewIngestionState::Incomplete,
                 Some("\nthe printed findings array was invalid\nmore detail"),
             ),
-            attempt(
-                "codex",
-                perch_github::ReviewIngestionState::Incomplete,
-                None,
-            ),
+            attempt("codex", perch_core::ReviewIngestionState::Incomplete, None),
         ];
         assert_eq!(
             unread_summary(&review).as_deref(),
@@ -1619,7 +1615,7 @@ mod tests {
     fn unavailable_saved_choice_is_preserved_but_not_effective() {
         let (app, state) = item_state();
         app.review_preferences
-            .set(std::sync::Arc::new(vec![perch_github::ReviewPreference {
+            .set(std::sync::Arc::new(vec![perch_core::ReviewPreference {
                 backend: "claude-code".into(),
                 model: Some("retired-model".into()),
                 effort: Some("high".into()),
@@ -1912,7 +1908,7 @@ mod tests {
                 ids
             };
 
-        let mut item = perch_github::Item::new(
+        let mut item = perch_core::Item::new(
             "local/perch",
             "2026-09-19T12:00:00Z".parse::<Timestamp>().unwrap(),
         );
@@ -1924,7 +1920,7 @@ mod tests {
         assert_eq!(loads(&mut commands), vec!["pr-2287"]);
 
         // Checkout lands for the same item: reload so base refs are picked up.
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "perch/pr-2287".into(),
             base_ref: "main".into(),
             head_sha: "abcdef0123456789".into(),

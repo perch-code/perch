@@ -22,7 +22,7 @@ use floem::prelude::*;
 use floem::reactive::Scope;
 use floem::views::{Container, Decorators, Empty, Label, Stack};
 use floem::{AnyView, ViewId};
-use perch_github::Profile;
+use perch_core::Profile;
 
 use crate::backend::ProfileAnswer;
 use crate::icons::SidebarIcon;

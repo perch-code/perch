@@ -14,7 +14,7 @@ pub struct MentionableUser {
 
 /// The repository's mentionable users whose login or name matches
 /// `query`, as GitHub's comment box asks for them.
-pub(crate) fn mentionable_users_query() -> &'static str {
+pub fn mentionable_users_query() -> &'static str {
     "query($owner: String!, $name: String!, $query: String, $first: Int!) {
   repository(owner: $owner, name: $name) {
     mentionableUsers(query: $query, first: $first) {
@@ -25,7 +25,7 @@ pub(crate) fn mentionable_users_query() -> &'static str {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct MentionableUsersData {
+pub struct MentionableUsersData {
     repository: Option<RepositoryNode>,
 }
 
@@ -54,7 +54,7 @@ struct UserNode {
 impl MentionableUsersData {
     /// The users in GitHub's order. A node GitHub could not resolve, or
     /// one without a login, is left out, and so is a blank name.
-    pub(crate) fn into_users(self) -> Vec<MentionableUser> {
+    pub fn into_users(self) -> Vec<MentionableUser> {
         self.repository
             .and_then(|r| r.mentionable_users)
             .map(|c| c.nodes)
