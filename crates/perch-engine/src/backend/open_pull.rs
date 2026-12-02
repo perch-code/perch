@@ -15,12 +15,42 @@ use perch_github::{Item, ItemCheckout, PullLookup, PullRequest};
 
 use super::{
     attach_pull_request, configured_base, count_divergence, head_repo_of,
-    install_pull_request_snapshot, refresh_open_item, refresh_scope, root_of, Ctx, Event,
+    install_pull_request_snapshot, refresh_open_item, refresh_open_pull_details, refresh_scope,
+    root_of, Ctx, Event,
 };
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// A commit runs the repository's hooks, which can take a while.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long to wait between follow-up reads of the pull request when GitHub's
+/// REST API still reports the head from before a push.
+const PUSH_SYNC_DELAYS: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(750),
+    Duration::from_millis(1_000),
+    Duration::from_millis(1_500),
+    Duration::from_millis(2_000),
+];
+/// Background follow-up intervals if GitHub still hasn't updated the pull
+/// request head after the foreground wait finishes.
+const PUSH_TRAILING_DELAYS: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+    Duration::from_secs(5),
+    Duration::from_secs(5),
+    Duration::from_secs(5),
+    Duration::from_secs(5),
+];
+/// How long to wait between GraphQL retries when REST has reflected a push
+/// but the pull request overview briefly still reports the pre-push head.
+const PUSH_OVERVIEW_DELAYS: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(1_500),
+];
 
 /// How a branch stands for a pull request, and what the form fills in.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -278,23 +308,105 @@ async fn commit_all(
     })
 }
 
-/// Push the commits the item's open pull request doesn't have yet.
-pub(super) async fn push_to_pull(ctx: &Ctx, item_id: &str) {
-    let outcome = push_to_pull_inner(ctx, item_id).await;
-    let event = match outcome {
-        Ok(()) => Event::BranchPushed {
-            item_id: item_id.to_string(),
-        },
-        Err(message) => Event::BranchPushFailed {
-            item_id: item_id.to_string(),
-            message,
-        },
-    };
-    let _ = ctx.events.send(event);
+#[derive(Clone)]
+struct PushedPull {
+    repo_full_name: String,
+    number: u64,
+    old_head: String,
+    pushed_head: String,
 }
 
-async fn push_to_pull_inner(ctx: &Ctx, item_id: &str) -> Result<(), String> {
-    let github = ctx.github().ok_or("A GitHub token is required to push")?;
+enum PushPoll {
+    /// GitHub reported the pushed head (or another newer head / state change).
+    Reflected(Box<PullRequest>),
+    /// Another refresh already updated the stored pull request past the pre-push head.
+    AlreadyUpdated,
+    /// GitHub still reported the pre-push head on every attempt.
+    StillStale,
+    /// The item or pull request is gone.
+    Gone,
+    /// GitHub could not be reached.
+    Failed,
+}
+
+fn push_reflected(pr: &PullRequest, old_head: &str, pushed_head: &str) -> bool {
+    pr.head_sha == pushed_head || pr.head_sha != old_head || !pr.is_open() || pr.merged
+}
+
+/// Push the commits the item's open pull request doesn't have yet.
+pub(super) async fn push_to_pull(ctx: &Ctx, item_id: &str) {
+    push_to_pull_with_delays(
+        ctx,
+        item_id,
+        PUSH_SYNC_DELAYS,
+        PUSH_TRAILING_DELAYS,
+        PUSH_OVERVIEW_DELAYS,
+    )
+    .await;
+}
+
+pub(super) async fn push_to_pull_with_delays(
+    ctx: &Ctx,
+    item_id: &str,
+    sync_delays: &'static [Duration],
+    trailing_delays: &'static [Duration],
+    overview_delays: &'static [Duration],
+) {
+    let pushed = match push_branch_to_pull(ctx, item_id).await {
+        Ok(pushed) => pushed,
+        Err(message) => {
+            let _ = ctx.events.send(Event::BranchPushFailed {
+                item_id: item_id.to_string(),
+                message,
+            });
+            return;
+        }
+    };
+
+    // GitHub updates a pull request's head asynchronously after `git push`
+    // returns. Forget any pre-push cached response and poll briefly until
+    // GitHub reports the pushed head, so the divergence clears instead of
+    // sticking at `N unpushed`.
+    if let Some(github) = ctx.github() {
+        github.forget_pull_request(&pushed.repo_full_name, pushed.number);
+    }
+
+    let mut spawn_trailing = false;
+    let refresh_pr = match poll_pushed_pull_request(ctx, item_id, &pushed, sync_delays, true).await
+    {
+        PushPoll::Reflected(fresh) => {
+            install_pull_request_snapshot(ctx, item_id, *fresh, None).map(|(_, pr)| pr)
+        }
+        PushPoll::StillStale => {
+            spawn_trailing = !trailing_delays.is_empty();
+            None
+        }
+        PushPoll::AlreadyUpdated | PushPoll::Gone | PushPoll::Failed => None,
+    };
+
+    refresh_divergence(ctx, item_id).await;
+
+    if spawn_trailing {
+        spawn_trailing_push_sync(
+            ctx.clone(),
+            item_id.to_string(),
+            pushed.clone(),
+            trailing_delays,
+            overview_delays,
+        );
+    }
+
+    let _ = ctx.events.send(Event::BranchPushed {
+        item_id: item_id.to_string(),
+    });
+
+    if let Some(pr) = refresh_pr {
+        refresh_open_pull_details(ctx, item_id, &pr, Some(&pushed.old_head), overview_delays).await;
+    }
+}
+
+async fn push_branch_to_pull(ctx: &Ctx, item_id: &str) -> Result<PushedPull, String> {
+    let _github = ctx.github().ok_or("A GitHub token is required to push")?;
     let item = ctx.item(item_id).ok_or("The item is gone")?;
     let checkout = item
         .checkout
@@ -309,36 +421,157 @@ async fn push_to_pull_inner(ctx: &Ctx, item_id: &str) -> Result<(), String> {
     if ctx.runs.has_active_work(&checkout.path) {
         return Err("A Work run is running here. Wait for the run to finish.".into());
     }
+    let pushed_head = ctx
+        .preparer
+        .git()
+        .run(Some(&checkout.path), ["rev-parse", "HEAD"], QUERY_TIMEOUT)
+        .await
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| checkout.head_sha.clone());
     let head_repo = pr
         .head_repo_full_name
         .clone()
         .unwrap_or_else(|| pr.repo_full_name.clone());
     push(ctx, &item, &checkout, &head_repo, &pr.head_ref).await?;
 
-    // GitHub's head is the one just pushed. With it in the row the
-    // divergence clears, and Merge and Submit review can go again.
-    if ctx.is_open(item_id) {
-        refresh_open_item(ctx, item_id).await;
-    } else {
+    let _ = ctx.with_cache(|cache| -> Result<(), perch_github::CacheError> {
+        let Some(mut current) = cache.load_item(item_id)? else {
+            return Ok(());
+        };
+        if let Some(c) = current.checkout.as_mut() {
+            if c.head_sha != pushed_head {
+                c.head_sha = pushed_head.clone();
+                cache.update_item(&current)?;
+            }
+        }
+        Ok(())
+    });
+
+    Ok(PushedPull {
+        repo_full_name: pr.repo_full_name,
+        number: pr.number,
+        old_head: pr.head_sha,
+        pushed_head,
+    })
+}
+
+/// Count divergence against the checkout's current repo without holding the
+/// cache lock, then store the count only if neither head moved in the meantime.
+async fn refresh_divergence(ctx: &Ctx, item_id: &str) {
+    let Some(mut snapshot) = ctx.item(item_id) else {
+        return;
+    };
+    if !count_divergence(ctx.preparer.git(), &mut snapshot).await {
+        return;
+    }
+    let Some(counted) = snapshot.checkout.and_then(|c| c.divergence) else {
+        return;
+    };
+    let updated = ctx
+        .with_cache(|cache| -> Result<bool, perch_github::CacheError> {
+            let Some(mut current) = cache.load_item(item_id)? else {
+                return Ok(false);
+            };
+            let still_same = current
+                .checkout
+                .as_ref()
+                .zip(current.pull_request())
+                .is_some_and(|(c, pr)| {
+                    c.head_sha == counted.head && pr.head_sha == counted.pr_head
+                });
+            if !still_same {
+                return Ok(false);
+            }
+            if let Some(c) = current.checkout.as_mut() {
+                c.divergence = Some(counted);
+            }
+            cache.update_item(&current)?;
+            Ok(true)
+        })
+        .and_then(Result::ok)
+        .unwrap_or(false);
+    if updated {
+        ctx.send_items();
+    }
+}
+
+async fn poll_pushed_pull_request(
+    ctx: &Ctx,
+    item_id: &str,
+    pushed: &PushedPull,
+    delays: &[Duration],
+    mut immediate: bool,
+) -> PushPoll {
+    let mut delays = delays.iter().copied();
+    loop {
+        let check_current = if immediate {
+            immediate = false;
+            false
+        } else {
+            let Some(delay) = delays.next() else {
+                return PushPoll::StillStale;
+            };
+            tokio::time::sleep(delay).await;
+            true
+        };
+        if check_current {
+            let Some(current_pr) = ctx.item(item_id).and_then(|i| i.pull_request().cloned()) else {
+                return PushPoll::Gone;
+            };
+            if current_pr.repo_full_name != pushed.repo_full_name
+                || current_pr.number != pushed.number
+            {
+                return PushPoll::Gone;
+            }
+            if push_reflected(&current_pr, &pushed.old_head, &pushed.pushed_head) {
+                return PushPoll::AlreadyUpdated;
+            }
+        }
+        let Some(github) = ctx.github() else {
+            return PushPoll::Failed;
+        };
         match github
-            .fetch_pull_request(&pr.repo_full_name, pr.number)
+            .fetch_pull_request(&pushed.repo_full_name, pushed.number)
             .await
         {
-            Ok(fresh) => {
-                install_pull_request_snapshot(ctx, item_id, fresh, None);
+            Ok(fresh) if push_reflected(&fresh, &pushed.old_head, &pushed.pushed_head) => {
+                return PushPoll::Reflected(Box::new(fresh));
             }
+            Ok(_) => {}
             Err(e) => {
-                tracing::info!(item = item_id, error = %e, "could not fetch the pull request after a push")
+                tracing::info!(
+                    item = item_id,
+                    error = %e,
+                    "could not fetch the pull request after a push"
+                );
+                return PushPoll::Failed;
             }
         }
     }
-    if let Some(mut item) = ctx.item(item_id) {
-        if count_divergence(ctx.preparer.git(), &mut item).await {
-            ctx.with_cache(|c| c.update_item(&item));
-            ctx.send_items();
+}
+
+fn spawn_trailing_push_sync(
+    ctx: Ctx,
+    item_id: String,
+    pushed: PushedPull,
+    trailing_delays: &'static [Duration],
+    overview_delays: &'static [Duration],
+) {
+    tokio::spawn(async move {
+        let PushPoll::Reflected(fresh) =
+            poll_pushed_pull_request(&ctx, &item_id, &pushed, trailing_delays, false).await
+        else {
+            return;
+        };
+        let installed = install_pull_request_snapshot(&ctx, &item_id, *fresh, None);
+        refresh_divergence(&ctx, &item_id).await;
+        if let Some((_, pr)) = installed {
+            refresh_open_pull_details(&ctx, &item_id, &pr, Some(&pushed.old_head), overview_delays)
+                .await;
         }
-    }
-    Ok(())
+    });
 }
 
 /// Bring the open pull request's head into the worktree's repository, and

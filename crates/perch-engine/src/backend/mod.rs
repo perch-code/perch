@@ -11647,21 +11647,76 @@ fn begin_pull_request_status(ctx: &Ctx, item_id: &str, pr: &PullRequest) -> u64 
 
 /// Returns whether GitHub's head has moved past the one asked about.
 async fn fetch_checks(ctx: &Ctx, item_id: &str, pr: &PullRequest, status_generation: u64) -> bool {
+    fetch_checks_after_with_delays(ctx, item_id, pr, status_generation, None, &[]).await
+}
+
+/// Like `fetch_checks`, but when `replaced_head` is the commit a push just
+/// replaced, retry briefly if GraphQL still answers with `replaced_head`
+/// rather than treating replica lag as the pull request moving backwards.
+async fn fetch_checks_after_with_delays(
+    ctx: &Ctx,
+    item_id: &str,
+    pr: &PullRequest,
+    status_generation: u64,
+    replaced_head: Option<&str>,
+    delays: &[Duration],
+) -> bool {
     let view = ctx.view_for(item_id);
     let ctx = &view;
     let Some(github) = ctx.github() else {
         return false;
     };
     let head = pr.head_sha.as_str();
-    let result = github
-        .fetch_pull_request_overview(&pr.repo_full_name, pr.number)
-        .await;
-    if !ctx.status_requests.is_current(item_id, status_generation) {
-        return false;
-    }
+    let stale_before_push = replaced_head.filter(|old| *old != head);
+    let mut attempt = 0;
+    let result = loop {
+        let result = github
+            .fetch_pull_request_overview(&pr.repo_full_name, pr.number)
+            .await;
+        if !ctx.status_requests.is_current(item_id, status_generation) {
+            return false;
+        }
+        let still_old = matches!(
+            &result,
+            Ok(overview) if stale_before_push == Some(overview.head_sha.as_str())
+        );
+        if !still_old {
+            break result;
+        }
+        let Some(delay) = delays.get(attempt) else {
+            break result;
+        };
+        attempt += 1;
+        tokio::time::sleep(*delay).await;
+        if !ctx.status_requests.is_current(item_id, status_generation) {
+            return false;
+        }
+    };
     match result {
         Ok(overview) if overview.head_sha == head => {
             publish_pull_request_overview(ctx, item_id, pr, status_generation, overview);
+            false
+        }
+        Ok(overview) if stale_before_push == Some(overview.head_sha.as_str()) => {
+            tracing::info!(
+                item = item_id,
+                head = short_sha(head),
+                stale = short_sha(&overview.head_sha),
+                "pull request overview still reported pre-push head after push"
+            );
+            if ctx.is_open(item_id) {
+                let _ = ctx.events.send(Event::PullRequestOverviewFailed {
+                    item_id: item_id.to_string(),
+                    repo_full_name: pr.repo_full_name.clone(),
+                    number: pr.number,
+                    head_sha: head.to_string(),
+                    status_generation,
+                    message:
+                        "GitHub is still updating checks and merge status; refresh in a moment"
+                            .into(),
+                    moved_to: None,
+                });
+            }
             false
         }
         Ok(overview) => {
@@ -16345,29 +16400,7 @@ async fn refresh_open_item_inner(ctx: &Ctx, item_id: &str) -> bool {
                 pr
             }
         };
-        let still_current = ctx.slot.lock().ok().is_some_and(|slot| {
-            slot.as_ref()
-                .filter(|open| open.item_id == item_id)
-                .and_then(|open| open.pull_request.as_ref())
-                .is_some_and(|current| {
-                    current.repo_full_name == pr.repo_full_name
-                        && current.number == pr.number
-                        && current.head_sha == pr.head_sha
-                })
-        });
-        if !still_current {
-            return true;
-        }
-        let status_generation = begin_pull_request_status(ctx, item_id, &pr);
-        // Begun once nothing can turn back, so a read under way is not
-        // turned away for one that never happens. A snapshot read sent
-        // before a change is not taken as current by the discussion: the
-        // change forgets it, sent or not.
-        let discussion_generation = ctx.discussion_requests.begin(item_id);
-        tokio::join!(
-            fetch_discussion(ctx, item_id, &pr, discussion_generation),
-            fetch_checks(ctx, item_id, &pr, status_generation),
-        );
+        refresh_open_pull_details(ctx, item_id, &pr, None, &[]).await;
     } else if let Some(issue) = issue {
         let (issue, _) = &*issue;
         let discussion_generation = ctx.discussion_requests.begin(item_id);
@@ -16376,6 +16409,50 @@ async fn refresh_open_item_inner(ctx: &Ctx, item_id: &str) -> bool {
             .is_some();
     }
     true
+}
+
+/// Refresh an open pull request's discussion and checks when a window still
+/// shows `pr` at this head. When `replaced_head` is set (after a push),
+/// `overview_delays` lets GraphQL briefly catch up with REST before failing.
+async fn refresh_open_pull_details(
+    ctx: &Ctx,
+    item_id: &str,
+    pr: &PullRequest,
+    replaced_head: Option<&str>,
+    overview_delays: &[Duration],
+) {
+    let view = ctx.view_for(item_id);
+    let ctx = &view;
+    let still_current = ctx.slot.lock().ok().is_some_and(|slot| {
+        slot.as_ref()
+            .filter(|open| open.item_id == item_id)
+            .and_then(|open| open.pull_request.as_ref())
+            .is_some_and(|current| {
+                current.repo_full_name == pr.repo_full_name
+                    && current.number == pr.number
+                    && current.head_sha == pr.head_sha
+            })
+    });
+    if !still_current {
+        return;
+    }
+    let status_generation = begin_pull_request_status(ctx, item_id, pr);
+    // Begun once nothing can turn back, so a read under way is not
+    // turned away for one that never happens. A snapshot read sent
+    // before a change is not taken as current by the discussion: the
+    // change forgets it, sent or not.
+    let discussion_generation = ctx.discussion_requests.begin(item_id);
+    tokio::join!(
+        fetch_discussion(ctx, item_id, pr, discussion_generation),
+        fetch_checks_after_with_delays(
+            ctx,
+            item_id,
+            pr,
+            status_generation,
+            replaced_head,
+            overview_delays,
+        ),
+    );
 }
 
 /// Fetch an open issue again, with its conversation and timeline, keep
@@ -38084,6 +38161,238 @@ model = \"opus\"\n",
         assert_eq!(git(&remote, &["rev-parse", "refs/heads/feature"]), new);
         assert_eq!(paths.lock().unwrap().len(), 1);
         assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+    }
+
+    /// A pushable branch with an open pull request at `old` and one unpushed
+    /// local commit at `new`.
+    fn pushable_pull_ahead(
+        ctx: &Ctx,
+        dir: &Path,
+    ) -> (Item, std::path::PathBuf, std::path::PathBuf, String, String) {
+        let (mut item, worktree, remote) = pushable_branch(ctx, dir);
+        git(&worktree, &["push", "-q", "-u", "origin", "feature"]);
+        let old = git(&worktree, &["rev-parse", "HEAD"]);
+        let mut pr = pull_request(12);
+        pr.head_sha = old.clone();
+        pr.head_ref = "feature".into();
+        pr.head_repo_full_name = Some("a/b".into());
+        item.subject = Some(perch_github::ItemSubject::PullRequest(pr));
+        git(&worktree, &["commit", "-q", "--allow-empty", "-m", "three"]);
+        let new = git(&worktree, &["rev-parse", "HEAD"]);
+        item.checkout.as_mut().unwrap().head_sha = new.clone();
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        (item, worktree, remote, old, new)
+    }
+
+    #[tokio::test]
+    async fn push_retries_until_github_reports_the_pushed_head() {
+        const FAST: &[Duration] = &[
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        ];
+        const OK_PRE_PUSH: &str = "200 OK\r\nETag: \"pre-push\"";
+        const OK_STALE: &str = "200 OK\r\nETag: \"stale\"";
+        let dir = tempfile::tempdir().unwrap();
+        let old_head = Arc::new(Mutex::new(String::new()));
+        let new_head = Arc::new(Mutex::new(String::new()));
+        let old_ref = old_head.clone();
+        let new_ref = new_head.clone();
+        let pull_tags: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let seen_tags = pull_tags.clone();
+        let (base, _) = serve_by_request(move |path, headers| {
+            if path != "/repos/a/b/pulls/12" {
+                return ("200 OK", "{}".to_string());
+            }
+            let tag = if_none_match(headers);
+            let mut tags = seen_tags.lock().unwrap();
+            let n = tags.len();
+            tags.push(tag.clone());
+            match n {
+                // Pre-push read that populates the ETag cache.
+                0 => (
+                    OK_PRE_PUSH,
+                    opened_pull(12, &old_ref.lock().unwrap(), "open"),
+                ),
+                // Post-push attempt 0: must not send the pre-push ETag.
+                1 => (OK_STALE, opened_pull(12, &old_ref.lock().unwrap(), "open")),
+                // Post-push attempt 1: conditional 304 while GitHub is still syncing.
+                2 if tag.as_deref() == Some("\"stale\"") => ("304 Not Modified", String::new()),
+                // Post-push attempt 2: GitHub finally reports the pushed head.
+                _ => ("200 OK", opened_pull(12, &new_ref.lock().unwrap(), "open")),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let (item, _, _, old, new) = pushable_pull_ahead(&ctx, dir.path());
+        *old_head.lock().unwrap() = old;
+        *new_head.lock().unwrap() = new.clone();
+        // Prime the ETag cache before pushing.
+        let _ = ctx
+            .github()
+            .unwrap()
+            .fetch_pull_request("a/b", 12)
+            .await
+            .unwrap();
+        assert!(ctx.item(&item.id).unwrap().divergence().is_some());
+
+        open_pull::push_to_pull_with_delays(&ctx, &item.id, FAST, &[], &[]).await;
+
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchPushed { .. })));
+        let tags = pull_tags.lock().unwrap().clone();
+        assert_eq!(
+            tags,
+            vec![
+                None,
+                None,
+                Some("\"stale\"".to_string()),
+                Some("\"stale\"".to_string()),
+            ]
+        );
+        assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+        assert_eq!(
+            ctx.item(&item.id).unwrap().pull_request().unwrap().head_sha,
+            new
+        );
+    }
+
+    #[tokio::test]
+    async fn push_still_refreshes_when_another_refresh_is_in_flight() {
+        const FAST: &[Duration] = &[Duration::from_millis(10)];
+        let dir = tempfile::tempdir().unwrap();
+        let new_head = Arc::new(Mutex::new(String::new()));
+        let new_ref = new_head.clone();
+        let (base, _) = serve_by_body(move |_, path, _, body| {
+            let head = new_ref.lock().unwrap().clone();
+            if path == "/repos/a/b/pulls/12" {
+                ("200 OK", opened_pull(12, &head, "open"))
+            } else if path == "/graphql" && body.contains("query PullRequestOverview") {
+                ("200 OK", FAILING_RUN.replace("h7", &head))
+            } else {
+                ("200 OK", "[]".to_string())
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let (item, _, _, _, new) = pushable_pull_ahead(&ctx, dir.path());
+        *new_head.lock().unwrap() = new.clone();
+        open_in_slot_at(&ctx, &item, &new);
+        ctx.refreshing.lock().unwrap().insert(item.id.clone());
+
+        open_pull::push_to_pull_with_delays(&ctx, &item.id, FAST, &[], FAST).await;
+
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::BranchPushed { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::PullRequestUpdated { pull_request, .. } if pull_request.head_sha == new)
+            ),
+            "{events:?}"
+        );
+        assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+    }
+
+    #[tokio::test]
+    async fn push_trailing_sync_clears_divergence_when_github_catches_up_late() {
+        const FAST_SYNC: &[Duration] = &[Duration::from_millis(10)];
+        const FAST_TRAILING: &[Duration] = &[
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let old_head = Arc::new(Mutex::new(String::new()));
+        let new_head = Arc::new(Mutex::new(String::new()));
+        let old_ref = old_head.clone();
+        let new_ref = new_head.clone();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let (base, _) = serve_by_path(move |path| {
+            if path != "/repos/a/b/pulls/12" {
+                return ("200 OK", "{}".to_string());
+            }
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // First 2 attempts are the foreground poll; 3rd is trailing sync.
+            let sha = if n < 2 {
+                old_ref.lock().unwrap().clone()
+            } else {
+                new_ref.lock().unwrap().clone()
+            };
+            ("200 OK", opened_pull(12, &sha, "open"))
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let (item, _, _, old, new) = pushable_pull_ahead(&ctx, dir.path());
+        *old_head.lock().unwrap() = old;
+        *new_head.lock().unwrap() = new.clone();
+
+        open_pull::push_to_pull_with_delays(&ctx, &item.id, FAST_SYNC, FAST_TRAILING, &[]).await;
+
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::BranchPushed { .. })));
+        for _ in 0..100 {
+            if ctx.item(&item.id).unwrap().divergence().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ctx.item(&item.id).unwrap().divergence(), None);
+        assert_eq!(
+            ctx.item(&item.id).unwrap().pull_request().unwrap().head_sha,
+            new
+        );
+    }
+
+    #[tokio::test]
+    async fn push_retries_graphql_overview_when_it_briefly_reports_the_pre_push_head() {
+        const FAST: &[Duration] = &[Duration::from_millis(10), Duration::from_millis(10)];
+        let dir = tempfile::tempdir().unwrap();
+        let old_head = Arc::new(Mutex::new(String::new()));
+        let new_head = Arc::new(Mutex::new(String::new()));
+        let old_ref = old_head.clone();
+        let new_ref = new_head.clone();
+        let overview_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_overview = overview_calls.clone();
+        let (base, _) = serve_by_body(move |_, path, _, body| {
+            let old = old_ref.lock().unwrap().clone();
+            let new = new_ref.lock().unwrap().clone();
+            if path == "/repos/a/b/pulls/12" {
+                ("200 OK", opened_pull(12, &new, "open"))
+            } else if path == "/graphql" && body.contains("query PullRequestOverview") {
+                let n = seen_overview.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let sha = if n == 0 { old } else { new };
+                ("200 OK", FAILING_RUN.replace("h7", &sha))
+            } else {
+                ("200 OK", "[]".to_string())
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let (item, _, _, old, new) = pushable_pull_ahead(&ctx, dir.path());
+        *old_head.lock().unwrap() = old;
+        *new_head.lock().unwrap() = new.clone();
+        open_in_slot_at(&ctx, &item, &new);
+
+        open_pull::push_to_pull_with_delays(&ctx, &item.id, FAST, &[], FAST).await;
+
+        let events: Vec<Event> = received.try_iter().collect();
+        assert_eq!(overview_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::PullRequestOverviewReady { overview, .. } if overview.head_sha == new)
+            ),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::PullRequestOverviewFailed { .. })),
+            "{events:?}"
+        );
     }
 
     /// A branch whose pull request moved on elsewhere, and the commit it

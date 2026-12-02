@@ -2498,6 +2498,20 @@ impl AppState {
                             // The snapshot, when it changed: a notification
                             // refetches it, and the header reads this.
                             if let Some(pr) = i.pull_request() {
+                                let at_checkout =
+                                    !review.files_pending.with_untracked(Option::is_some)
+                                        && i.checkout.as_ref().is_some_and(|checkout| {
+                                            checkout.head_sha == pr.head_sha
+                                        });
+                                let head_changed = review.pull_request.with_untracked(|p| {
+                                    p.as_ref().is_some_and(|p| p.head_sha != pr.head_sha)
+                                });
+                                if at_checkout {
+                                    review.head_moved.set(None);
+                                    if head_changed {
+                                        review.upstream_changed.set(false);
+                                    }
+                                }
                                 if review.pull_request.with(|p| p.as_deref() != Some(pr)) {
                                     review.pull_request.set(Some(Arc::new(pr.clone())));
                                 }
@@ -2941,11 +2955,20 @@ impl AppState {
                     } else {
                         item
                     };
+                    let at_checkout = item
+                        .checkout
+                        .as_ref()
+                        .is_some_and(|checkout| checkout.head_sha == pull_request.head_sha);
                     let moved = review.pull_request.with_untracked(|pull| {
                         pull.as_ref()
                             .is_some_and(|pull| pull.head_sha != pull_request.head_sha)
                     });
-                    if moved {
+                    if at_checkout {
+                        review.head_moved.set(None);
+                        if moved {
+                            review.upstream_changed.set(false);
+                        }
+                    } else if moved {
                         review.head_moved.set(Some(pull_request.head_sha.clone()));
                     }
                     review.item.set(Some(item));
@@ -6829,6 +6852,56 @@ mod tests {
             review,
         );
         assert_eq!(review.head_moved.get().as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn pull_request_catching_up_to_checkout_clears_moved_and_upstream_changed() {
+        let app = AppState::new();
+        let review = review_of_pull("wt", 7, "old");
+        let mut item = (*review.item.get().unwrap()).clone();
+        item.subject = Some(perch_github::ItemSubject::PullRequest(pull_request(
+            7, "old", "open",
+        )));
+        item.checkout = Some(perch_github::ItemCheckout {
+            branch: "feature".into(),
+            base_ref: "main".into(),
+            head_sha: "pushed".into(),
+            path: "/x".into(),
+            owned: true,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            source: None,
+            divergence: Some(perch_github::Divergence {
+                head: "pushed".into(),
+                pr_head: "old".into(),
+                ahead: 1,
+                behind: 0,
+            }),
+        });
+        review.item.set(Some(Arc::new(item.clone())));
+        review.upstream_changed.set(true);
+        review.head_moved.set(Some("old".into()));
+
+        // Install the pushed PR snapshot the same way `install_pull_request_snapshot`
+        // does: `Event::Items` first, then `Event::PullRequestUpdated`.
+        let pushed_pr = pull_request(7, "pushed", "open");
+        let mut synced = item;
+        synced.subject = Some(perch_github::ItemSubject::PullRequest(pushed_pr.clone()));
+        app.apply_with_review(Event::Items(vec![synced.clone()]), review);
+        app.apply_with_review(
+            Event::PullRequestUpdated {
+                item_id: "wt".into(),
+                item: Arc::new(synced),
+                pull_request: Arc::new(pushed_pr),
+                merge_attempt_id: None,
+            },
+            review,
+        );
+
+        assert_eq!(review.head_moved.get(), None);
+        assert!(!review.upstream_changed.get());
+        assert_eq!(review.item.get().unwrap().divergence(), None);
     }
 
     #[test]

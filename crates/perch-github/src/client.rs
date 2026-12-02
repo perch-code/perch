@@ -777,7 +777,7 @@ impl GitHub {
     /// Forget the kept read of a pull request that just changed, under any
     /// casing of its repository's name, and keep no answer to a read of it
     /// asked before.
-    fn forget_pull_request(&self, repo_full_name: &str, number: u64) {
+    pub fn forget_pull_request(&self, repo_full_name: &str, number: u64) {
         self.responses
             .lock()
             .unwrap()
