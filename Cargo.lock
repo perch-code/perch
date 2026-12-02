@@ -3771,6 +3771,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "perch-forge"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "bytes",
+ "http",
+ "jiff",
+ "percent-encoding",
+ "perch-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "perch-forge-conformance"
+version = "0.13.0"
+dependencies = [
+ "perch-core",
+ "perch-forge",
+ "tokio",
+]
+
+[[package]]
+name = "perch-forge-github"
+version = "0.13.0"
+dependencies = [
+ "jiff",
+ "perch-core",
+ "perch-forge",
+ "perch-forge-conformance",
+ "perch-github",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "perch-git"
 version = "0.13.0"
 dependencies = [
