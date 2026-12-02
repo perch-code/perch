@@ -7,7 +7,7 @@
 //! not kept, so an issue prints without them and says so. A bare branch's
 //! commits are read from git on open, not cached, and are left out too.
 
-use perch_github::Cache;
+use perch_core::Cache;
 
 use crate::review::timeline::{first_line, timeline, Card};
 
@@ -31,7 +31,7 @@ pub fn run(args: &[String]) {
 
 /// Whether the item was found.
 fn print(id: &str) -> Result<bool, String> {
-    let path = perch_github::config::db_path().ok_or("no data dir")?;
+    let path = perch_core::config::db_path().ok_or("no data dir")?;
     if !path.exists() {
         return Err(format!("no cache at {}; run the app once", path.display()));
     }
@@ -51,13 +51,11 @@ fn print(id: &str) -> Result<bool, String> {
     if discussion.is_none() && item.subject.is_some() {
         eprintln!("note: nothing is cached for this item yet; open it in the app once");
     }
-    let (comments, events): (
-        Vec<perch_github::IssueComment>,
-        Vec<perch_github::PullEvent>,
-    ) = match (&item.issue(), &discussion) {
-        (Some(_), Some(d)) => (d.comments.clone(), d.events.clone()),
-        _ => Default::default(),
-    };
+    let (comments, events): (Vec<perch_core::IssueComment>, Vec<perch_core::PullEvent>) =
+        match (&item.issue(), &discussion) {
+            (Some(_), Some(d)) => (d.comments.clone(), d.events.clone()),
+            _ => Default::default(),
+        };
     let issue = item
         .issue()
         .map(|i| (i, comments.as_slice(), events.as_slice()));
@@ -108,7 +106,7 @@ fn render(out: &mut String, cards: &[Card]) {
 mod tests {
     use super::*;
     use crate::review::timeline::tests::{at, event, review};
-    use perch_github::{
+    use perch_core::{
         Anchor, Author, CommentMessage, CommentThread, PullEventKind, Side, ThreadOrigin,
     };
 

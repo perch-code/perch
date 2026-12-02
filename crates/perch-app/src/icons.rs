@@ -4,7 +4,7 @@
 //! how `currentColor` resolves inside floem's SVG view.
 
 use floem::peniko::Color;
-use perch_github::SubjectState;
+use perch_core::SubjectState;
 
 use crate::theme;
 

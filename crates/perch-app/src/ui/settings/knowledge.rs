@@ -6,8 +6,8 @@ use std::rc::Rc;
 use floem::prelude::*;
 use floem::reactive::{Effect, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{Decorators, Stack};
-use perch_github::config::KnowledgeSource;
-use perch_github::{KnowledgeSetting, Setting};
+use perch_core::config::KnowledgeSource;
+use perch_core::{KnowledgeSetting, Setting};
 
 use super::controls::{button, entry_input, list_line, setting_text, split_list, toggle};
 use super::{Group, Page, Row};

@@ -13,10 +13,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use perch_core::Item;
 use perch_engine::backend::{Backend, Event, WindowId, NO_WINDOW};
 use perch_engine::lock::EngineLock;
 use perch_engine::wire;
-use perch_github::Item;
 
 const PERCHD: &str = env!("CARGO_BIN_EXE_perchd");
 
@@ -699,8 +699,8 @@ async fn a_bridge_says_why_the_engine_it_started_did_not_start() {
     let home = Home::new();
     {
         // A database a newer Perch has moved on.
-        let cache = perch_github::Cache::open(&home.perch().join("perch.db"), None).unwrap();
-        let newer = perch_github::cache::SCHEMA_VERSION + 1;
+        let cache = perch_core::Cache::open(&home.perch().join("perch.db"), None).unwrap();
+        let newer = perch_core::cache::SCHEMA_VERSION + 1;
         cache
             .set_meta("schema_version", &newer.to_string())
             .unwrap();

@@ -7,7 +7,7 @@ use floem::prelude::*;
 use floem::reactive::Memo;
 use floem::views::{Decorators, Empty, Label, Stack};
 use floem::AnyView;
-use perch_github::RunRecord;
+use perch_core::RunRecord;
 
 use crate::icons::SidebarIcon;
 use crate::review::model::ReviewState;
@@ -57,7 +57,7 @@ fn body(run: Memo<RunRecord>, permission: Memo<Option<RunPermission>>) -> AnyVie
         None => Empty::new().into_any(),
     };
     let allow_all =
-        move || permission.get() == Some(RunPermission::Work(perch_github::Approvals::Never));
+        move || permission.get() == Some(RunPermission::Work(perch_core::Approvals::Never));
     let permission_line = card_line(
         SidebarIcon::Shield,
         Label::derived(move || {
@@ -162,7 +162,7 @@ mod tests {
     fn usage_says_only_what_was_reported() {
         let mut run = RunRecord::default();
         assert_eq!(usage_text(&run), None);
-        run.usage = Some(perch_github::RunUsage {
+        run.usage = Some(perch_core::RunUsage {
             input_tokens: Some(18_234),
             output_tokens: Some(950),
             cached_input_tokens: Some(0),

@@ -547,7 +547,7 @@ fn repo_chip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             let mut menu = Menu::new();
             let repos = state.repos.get_untracked();
             for repo in repos {
-                let label = if perch_github::is_local(&repo.identity) {
+                let label = if perch_core::is_local(&repo.identity) {
                     format!("{}  (local)", repo.name)
                 } else {
                     format!("{}  ({})", repo.name, repo.identity)
@@ -664,11 +664,11 @@ mod tests {
     fn app() -> AppState {
         let app = AppState::new();
         app.repos.set(vec![
-            perch_github::DeclaredRepo {
+            perch_core::DeclaredRepo {
                 identity: "local/notes".into(),
                 name: "notes".into(),
             },
-            perch_github::DeclaredRepo {
+            perch_core::DeclaredRepo {
                 identity: "acme/widgets".into(),
                 name: "widgets".into(),
             },

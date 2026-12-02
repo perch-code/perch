@@ -5,7 +5,7 @@ use floem::peniko::Color;
 use floem::prelude::*;
 use floem::style::Style;
 use floem::views::{dyn_container, img, svg, Container, Decorators, Empty, Label, Stack};
-use perch_github::SubjectState;
+use perch_core::SubjectState;
 
 use crate::icons::{self, SidebarIcon};
 use crate::state::{AppState, Checked};
@@ -1016,7 +1016,7 @@ pub(crate) fn error_line(message: Option<String>, debug: &'static str) -> floem:
 /// How round a face of `size` is: a circle, or for an app's face the
 /// rounded square GitHub draws a bot with.
 pub fn avatar_radius(size: f64, url: &str) -> f64 {
-    if perch_github::is_app_avatar(url) {
+    if perch_core::is_app_avatar(url) {
         size * theme::APP_AVATAR_CORNER
     } else {
         size / 2.0

@@ -423,7 +423,7 @@ impl ReviewComment {
 
 /// The wire shape: the author is one nested object, read into two fields.
 #[derive(Debug, Deserialize)]
-pub(crate) struct IssueCommentPayload {
+pub struct IssueCommentPayload {
     pub id: u64,
     #[serde(default)]
     pub node_id: String,
@@ -458,7 +458,7 @@ impl From<IssueCommentPayload> for IssueComment {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReviewPayload {
+pub struct ReviewPayload {
     pub id: u64,
     #[serde(default)]
     pub node_id: String,
@@ -496,7 +496,7 @@ impl From<ReviewPayload> for Review {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReviewCommentPayload {
+pub struct ReviewCommentPayload {
     pub id: u64,
     #[serde(default)]
     pub node_id: String,
@@ -585,7 +585,7 @@ fn parse_side(s: &str) -> Side {
 
 /// One page of a pull request's review threads, with the first comment of
 /// each so the thread can be matched to the REST list's root.
-pub(crate) const REVIEW_THREADS_QUERY: &str = r#"
+pub const REVIEW_THREADS_QUERY: &str = r#"
 query ReviewThreads($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pull_request: pullRequest(number: $number) {
@@ -613,10 +613,10 @@ query ReviewThreads($owner: String!, $name: String!, $number: Int!, $cursor: Str
 "#;
 
 /// The most pages of review threads read for one pull request.
-pub(crate) const REVIEW_THREADS_MAX_PAGES: usize = 10;
+pub const REVIEW_THREADS_MAX_PAGES: usize = 10;
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReviewThreadsData {
+pub struct ReviewThreadsData {
     #[serde(default)]
     repository: Option<ReviewThreadsRepositoryPayload>,
 }
@@ -682,7 +682,7 @@ impl ReviewThreadsData {
     /// is one. `None` when GitHub answered without the pull request. A
     /// thread whose first comment has no id cannot be matched and is left
     /// out.
-    pub(crate) fn into_page(self) -> Option<(Vec<ReviewThreadState>, Option<String>)> {
+    pub fn into_page(self) -> Option<(Vec<ReviewThreadState>, Option<String>)> {
         let connection = self
             .repository?
             .pull_request?
@@ -716,7 +716,7 @@ impl ReviewThreadsData {
 
 /// Resolve a review thread, or unresolve it, and read back whether it is
 /// resolved after.
-pub(crate) fn resolve_thread_mutation(resolve: bool) -> String {
+pub fn resolve_thread_mutation(resolve: bool) -> String {
     let field = if resolve {
         "resolveReviewThread"
     } else {
@@ -729,7 +729,7 @@ pub(crate) fn resolve_thread_mutation(resolve: bool) -> String {
 
 /// The mutation's answer: the thread as it stands after.
 #[derive(Debug, Deserialize)]
-pub(crate) struct ResolveThreadData {
+pub struct ResolveThreadData {
     #[serde(
         default,
         rename = "resolveReviewThread",
@@ -753,7 +753,7 @@ struct ResolvedThreadPayload {
 impl ResolveThreadData {
     /// Whether the thread is resolved now. `None` when GitHub answered
     /// without the thread.
-    pub(crate) fn into_resolved(self) -> Option<bool> {
+    pub fn into_resolved(self) -> Option<bool> {
         Some(self.payload?.thread?.is_resolved)
     }
 }
@@ -761,7 +761,7 @@ impl ResolveThreadData {
 /// The part of the pull request payload the discussion reads: the
 /// description, and the times the events are made from.
 #[derive(Debug, Deserialize)]
-pub(crate) struct PullSummary {
+pub struct PullSummary {
     #[serde(default)]
     pub node_id: String,
     #[serde(default)]
@@ -781,7 +781,7 @@ pub(crate) struct PullSummary {
 }
 
 impl PullSummary {
-    pub(crate) fn into_discussion(
+    pub fn into_discussion(
         self,
         comments: Vec<IssueCommentPayload>,
         reviews: Vec<ReviewPayload>,
@@ -809,7 +809,7 @@ impl PullSummary {
     /// GitHub's timeline has no line for the opening, so that one is only
     /// ever from here; the other two are here as well so a pull request
     /// whose timeline could not be read still says how it ended.
-    pub(crate) fn events(&self) -> Vec<PullEvent> {
+    pub fn events(&self) -> Vec<PullEvent> {
         let login =
             |user: &Option<UserRef>| user.as_ref().map(|u| u.login.clone()).unwrap_or_default();
         let mut events = Vec::new();

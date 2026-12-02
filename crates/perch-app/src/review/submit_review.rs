@@ -15,7 +15,7 @@ use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
-use perch_github::PullReviewEvent;
+use perch_core::PullReviewEvent;
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
@@ -871,7 +871,7 @@ mod tests {
     use crate::review::review_menu::{cancel, close, control, open};
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::{Key, KeyState, Modifiers, NamedKey};
-    use perch_github::{
+    use perch_core::{
         Anchor, Author, CommentMessage, CommentThread, Item, ItemCheckout, PullRequest, Side,
         ThreadOrigin,
     };
@@ -1154,7 +1154,7 @@ mod tests {
             let mut item = state.item.get_untracked().unwrap().as_ref().clone();
             let mut pr = pull();
             pr.head_sha = head.into();
-            item.subject = Some(perch_github::ItemSubject::PullRequest(pr));
+            item.subject = Some(perch_core::ItemSubject::PullRequest(pr));
             state.item.set(Some(Arc::new(item)));
         };
         with_pr_head("head-42");
@@ -1172,9 +1172,9 @@ mod tests {
             let mut item = state.item.get_untracked().unwrap().as_ref().clone();
             let mut pr = pull();
             pr.head_sha = "head-41".into();
-            item.subject = Some(perch_github::ItemSubject::PullRequest(pr));
+            item.subject = Some(perch_core::ItemSubject::PullRequest(pr));
             let checkout = item.checkout.as_mut().unwrap();
-            checkout.divergence = Some(perch_github::items::Divergence {
+            checkout.divergence = Some(perch_core::items::Divergence {
                 head: checkout.head_sha.clone(),
                 pr_head: "head-41".into(),
                 ahead,
@@ -1412,12 +1412,12 @@ mod tests {
         state
             .historical_review
             .set(Some(crate::review::model::ReviewGroupSummary {
-                group: perch_github::ReviewGroup {
+                group: perch_core::ReviewGroup {
                     id: "group".into(),
                     item_id: "item-42".into(),
                     snapshot_id: "snapshot".into(),
                     number: 1,
-                    status: perch_github::ReviewGroupStatus::Completed,
+                    status: perch_core::ReviewGroupStatus::Completed,
                     new_findings: 0,
                     still_present: 0,
                     verified_fixed: 0,
@@ -1427,7 +1427,7 @@ mod tests {
                     ended_at: Some(created_at),
                     instructions: None,
                 },
-                snapshot: perch_github::ReviewSnapshot {
+                snapshot: perch_core::ReviewSnapshot {
                     id: "snapshot".into(),
                     item_id: "item-42".into(),
                     repository: "acme/repo".into(),
@@ -1543,7 +1543,7 @@ mod tests {
         assert!(next_command(&mut commands).is_ok());
         let attempt = state.submit_review_pending.get_untracked().unwrap();
 
-        let accepted = perch_github::Review {
+        let accepted = perch_core::Review {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),

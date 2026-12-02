@@ -121,9 +121,9 @@ pub struct AgentRunSummary {
     pub backend: String,
     pub model: String,
     pub effort: String,
-    pub mode: perch_github::RunMode,
+    pub mode: perch_core::RunMode,
     pub status: AgentRunStatus,
-    pub terminal_reason: Option<perch_github::TerminalReason>,
+    pub terminal_reason: Option<perch_core::TerminalReason>,
     pub queue_position: Option<usize>,
     pub queued_at: Timestamp,
     pub started_at: Option<Timestamp>,
@@ -191,7 +191,7 @@ impl AgentRunSummary {
     }
 
     pub fn terminal_summary(&self) -> Option<&'static str> {
-        use perch_github::TerminalReason;
+        use perch_core::TerminalReason;
         Some(match self.terminal_reason? {
             TerminalReason::Completed => "Completed",
             TerminalReason::QueueCancelled => "Canceled before starting",
@@ -229,8 +229,8 @@ impl AgentRunSummary {
         }
     }
 
-    pub fn from_record(run: &perch_github::RunRecord) -> Self {
-        let mut summary = Self::from_summary(&perch_github::RunSummary::from(run));
+    pub fn from_record(run: &perch_core::RunRecord) -> Self {
+        let mut summary = Self::from_summary(&perch_core::RunSummary::from(run));
         summary.latest_activity = run.latest_activity.clone().or_else(|| {
             run.steps
                 .iter()
@@ -260,12 +260,12 @@ impl AgentRunSummary {
     /// Build the list projection without hydrating transcript-only fields.
     /// Opening a row replaces it with a full `RunRecord` through
     /// `AppState::update_agent_run` and loads its persisted events separately.
-    pub fn from_summary(run: &perch_github::RunSummary) -> Self {
-        use perch_github::comments::RunPurpose;
+    pub fn from_summary(run: &perch_core::RunSummary) -> Self {
+        use perch_core::comments::RunPurpose;
 
         let usage = run.usage.as_ref();
         let review_attempt_id = match &run.owner {
-            perch_github::RunOwner::Review {
+            perch_core::RunOwner::Review {
                 reviewer_run_id, ..
             } => Some(reviewer_run_id.clone()),
             _ => None,
@@ -612,7 +612,7 @@ pub(crate) mod tests {
         attempts: &[&str],
     ) -> crate::review::model::ReviewGroupSummary {
         let created_at: Timestamp = "2026-09-19T10:00:00Z".parse().unwrap();
-        let attempt = |id: &str| perch_github::ReviewerAttempt {
+        let attempt = |id: &str| perch_core::ReviewerAttempt {
             id: id.into(),
             group_id: group_id.into(),
             run_id: None,
@@ -625,25 +625,25 @@ pub(crate) mod tests {
             output_format_version: "1".into(),
             attempt_number: 1,
             retry_of: None,
-            phase: perch_github::ReviewerPhase::Completed,
-            ingestion_state: perch_github::ReviewIngestionState::Complete,
-            result_kind: Some(perch_github::ReviewResultKind::Clean),
+            phase: perch_core::ReviewerPhase::Completed,
+            ingestion_state: perch_core::ReviewIngestionState::Complete,
+            result_kind: Some(perch_core::ReviewResultKind::Clean),
             output_id: None,
             raw_result: None,
             diagnostics: None,
-            verification_input: perch_github::ReviewVerificationInput::default(),
+            verification_input: perch_core::ReviewVerificationInput::default(),
             output_saved_at: Some(created_at),
             created_at,
             started_at: Some(created_at),
             ended_at: Some(created_at),
         };
         crate::review::model::ReviewGroupSummary {
-            group: perch_github::ReviewGroup {
+            group: perch_core::ReviewGroup {
                 id: group_id.into(),
                 item_id: "pr".into(),
                 snapshot_id: "snapshot".into(),
                 number: 3,
-                status: perch_github::ReviewGroupStatus::Completed,
+                status: perch_core::ReviewGroupStatus::Completed,
                 new_findings: 0,
                 still_present: 0,
                 verified_fixed: 0,
@@ -653,7 +653,7 @@ pub(crate) mod tests {
                 ended_at: Some(created_at),
                 instructions: None,
             },
-            snapshot: perch_github::ReviewSnapshot {
+            snapshot: perch_core::ReviewSnapshot {
                 id: "snapshot".into(),
                 item_id: "pr".into(),
                 repository: "slatedb/slatedb".into(),
@@ -695,7 +695,7 @@ pub(crate) mod tests {
             },
             model: "model".into(),
             effort: "high".into(),
-            mode: perch_github::RunMode::Ask,
+            mode: perch_core::RunMode::Ask,
             status,
             terminal_reason: None,
             queue_position: None,
@@ -838,7 +838,7 @@ pub(crate) mod tests {
     #[test]
     fn typed_terminal_reason_precedes_but_does_not_discard_the_diagnostic() {
         let mut failed = run("a", "one", AgentRunStatus::Failed, "2026-09-19T10:00:00Z");
-        failed.terminal_reason = Some(perch_github::TerminalReason::PermissionDenied);
+        failed.terminal_reason = Some(perch_core::TerminalReason::PermissionDenied);
         failed.error = Some("Read was rejected by policy".into());
         assert_eq!(
             failed.terminal_display().as_deref(),
@@ -871,13 +871,13 @@ pub(crate) mod tests {
 
     #[test]
     fn native_review_owner_retains_the_attempt_identity() {
-        let record = perch_github::RunRecord {
+        let record = perch_core::RunRecord {
             id: "process-run".into(),
-            owner: perch_github::RunOwner::Review {
+            owner: perch_core::RunOwner::Review {
                 item_id: "item".into(),
                 reviewer_run_id: "attempt-7".into(),
             },
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         };
 
         let projected = AgentRunSummary::from_record(&record);
@@ -925,7 +925,7 @@ pub(crate) mod tests {
             AgentRunStatus::Completed,
             "2026-09-19T10:02:00Z",
         );
-        let attempt = |id: &str, backend: &str| perch_github::ReviewerAttempt {
+        let attempt = |id: &str, backend: &str| perch_core::ReviewerAttempt {
             id: id.into(),
             group_id: "group-3".into(),
             run_id: None,
@@ -938,25 +938,25 @@ pub(crate) mod tests {
             output_format_version: "1".into(),
             attempt_number: 1,
             retry_of: None,
-            phase: perch_github::ReviewerPhase::Completed,
-            ingestion_state: perch_github::ReviewIngestionState::Complete,
-            result_kind: Some(perch_github::ReviewResultKind::Clean),
+            phase: perch_core::ReviewerPhase::Completed,
+            ingestion_state: perch_core::ReviewIngestionState::Complete,
+            result_kind: Some(perch_core::ReviewResultKind::Clean),
             output_id: None,
             raw_result: None,
             diagnostics: None,
-            verification_input: perch_github::ReviewVerificationInput::default(),
+            verification_input: perch_core::ReviewVerificationInput::default(),
             output_saved_at: Some(created_at),
             created_at,
             started_at: Some(created_at),
             ended_at: Some(created_at),
         };
         let summary = crate::review::model::ReviewGroupSummary {
-            group: perch_github::ReviewGroup {
+            group: perch_core::ReviewGroup {
                 id: "group-3".into(),
                 item_id: "item".into(),
                 snapshot_id: "snapshot-3".into(),
                 number: 3,
-                status: perch_github::ReviewGroupStatus::Completed,
+                status: perch_core::ReviewGroupStatus::Completed,
                 new_findings: 0,
                 still_present: 0,
                 verified_fixed: 0,
@@ -966,7 +966,7 @@ pub(crate) mod tests {
                 ended_at: Some(created_at),
                 instructions: None,
             },
-            snapshot: perch_github::ReviewSnapshot {
+            snapshot: perch_core::ReviewSnapshot {
                 id: "snapshot-3".into(),
                 item_id: "item".into(),
                 repository: "local/perch".into(),
@@ -990,7 +990,7 @@ pub(crate) mod tests {
         };
 
         let mut active_summary = summary.clone();
-        active_summary.group.status = perch_github::ReviewGroupStatus::Reconciling;
+        active_summary.group.status = perch_core::ReviewGroupStatus::Reconciling;
         let active = active_groups_with_reviews(
             &[claude.clone(), codex.clone(), ordinary.clone()],
             None,

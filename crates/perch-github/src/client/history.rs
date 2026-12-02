@@ -4,36 +4,15 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{repo_parts, Error, GitHub, LIST_PER_PAGE};
 use crate::discussion::{
     Discussion, IssueCommentPayload, PullSummary, ReviewCommentPayload, ReviewPayload,
 };
+pub use crate::history::{HistoryPage, HistoryStream, HistorySubject};
 use crate::items::{IssuePayload, Subject, SubjectKind};
 use crate::pulls::PullPayload;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HistoryStream {
-    /// The issues endpoint lists both issues and pull requests.
-    Items,
-    /// Conversation comments on issues and pull requests.
-    IssueComments,
-    /// Inline comments on pull requests.
-    ReviewComments,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub struct HistorySubject {
-    pub kind: SubjectKind,
-    pub number: u64,
-}
-
-#[derive(Debug)]
-pub struct HistoryPage {
-    pub subjects: Vec<HistorySubject>,
-    pub next_path: Option<String>,
-}
 
 #[derive(Deserialize)]
 struct RepoIdentity {

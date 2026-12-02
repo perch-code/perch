@@ -1041,7 +1041,7 @@ mod window {
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::{Code, KeyboardEvent, Modifiers};
     use floem::reactive::{SignalGet, SignalUpdate};
-    use perch_github::{Item, ItemCheckout, ItemSubject, PullRequest};
+    use perch_core::{Item, ItemCheckout, ItemSubject, PullRequest};
 
     use super::*;
     use crate::state::AppState;

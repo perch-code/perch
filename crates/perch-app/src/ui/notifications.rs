@@ -15,7 +15,7 @@ use floem::views::{
     VirtualVector,
 };
 use jiff::Timestamp;
-use perch_github::{CheckRunState, Item, ItemActivity, SubjectKind, SubjectState, Thread};
+use perch_core::{CheckRunState, Item, ItemActivity, SubjectKind, SubjectState, Thread};
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
@@ -171,7 +171,7 @@ enum RowKey {
         String,
         String,
         Option<Timestamp>,
-        Option<perch_github::SubjectSnapshot>,
+        Option<perch_core::SubjectSnapshot>,
     ),
     Local(String, String, bool, String, Option<SubjectState>),
 }
@@ -649,7 +649,7 @@ fn notification_glyph(thread: &Thread) -> impl IntoView {
                 .map_or(open, |snapshot| snapshot.state);
             return state_glyph(state, move || icons::state_color(state)).into_any();
         }
-        SubjectKind::CheckSuite => match perch_github::announced_verdict(&thread.subject.title) {
+        SubjectKind::CheckSuite => match perch_core::announced_verdict(&thread.subject.title) {
             Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
             Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
             Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
@@ -696,7 +696,7 @@ fn byline(state: AppState, thread: &Thread) -> impl IntoView {
     let snapshot = thread.subject_snapshot.as_ref();
     let review = snapshot
         .is_some_and(|snapshot| snapshot.review_requested)
-        .then_some(perch_github::ReviewDecision::ReviewRequested);
+        .then_some(perch_core::ReviewDecision::ReviewRequested);
     nav_row::byline(
         state,
         move || faces.clone(),
@@ -983,7 +983,7 @@ pub(crate) fn github_url(thread: &Thread) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perch_github::{Reason, Repository, Subject};
+    use perch_core::{Reason, Repository, Subject};
 
     /// An issue's run never creates a local inbox row, so even with stored
     /// activity it has no duplicate row and stands only by GitHub's
@@ -998,7 +998,7 @@ mod tests {
         item.id = "issue".into();
         let mut issue = perch_engine::test_support::issue("");
         issue.repo_full_name = "a/b".into();
-        item.subject = Some(perch_github::ItemSubject::Issue(issue));
+        item.subject = Some(perch_core::ItemSubject::Issue(issue));
         let mut branch = Item::new("a/b", "2026-09-19T12:00:00Z".parse().unwrap());
         branch.id = "branch".into();
         let at: Timestamp = "2026-09-20T12:00:00Z".parse().unwrap();
@@ -1006,9 +1006,9 @@ mod tests {
         let activity = |item_id: &str| ItemActivity {
             item_id: item_id.into(),
             at,
-            event: perch_github::ActivityEvent::Review {
+            event: perch_core::ActivityEvent::Review {
                 group_id: "g".into(),
-                outcome: perch_github::ActivityOutcome::Completed,
+                outcome: perch_core::ActivityOutcome::Completed,
                 findings: 0,
             },
             read_at: Some(at),
@@ -1143,7 +1143,7 @@ mod tests {
             true,
         );
         let mut item = Item::new("org/repo", shown.updated_at);
-        item.subject = Some(perch_github::ItemSubject::Issue(perch_github::Issue {
+        item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -1198,7 +1198,7 @@ mod tests {
     #[test]
     fn work_starts_from_a_pull_request_or_an_issue_still_open() {
         use crate::review::start_work::{thread_open_for_work, thread_subject};
-        use perch_github::{ItemKind, SubjectSnapshot, SubjectState};
+        use perch_core::{ItemKind, SubjectSnapshot, SubjectState};
 
         let mut pull = thread(
             "42",
@@ -1352,7 +1352,7 @@ mod tests {
             github_url(&run).as_deref(),
             Some("https://github.com/org/repo/actions")
         );
-        run.run_snapshot = Some(perch_github::RunSnapshot {
+        run.run_snapshot = Some(perch_core::RunSnapshot {
             html_url: "https://github.com/org/repo/actions/runs/35614559713".into(),
             at: run.updated_at,
         });

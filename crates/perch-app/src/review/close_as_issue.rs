@@ -598,7 +598,7 @@ mod tests {
     use super::*;
     use crate::backend::{Command, DescriptionOutcome, Event};
     use floem::headless::{HeadlessHarness, TestRoot};
-    use perch_github::{Item, ItemSubject, PullRequest};
+    use perch_core::{Item, ItemSubject, PullRequest};
     use std::sync::Arc;
 
     fn named(id: floem::ViewId, name: &str) -> Option<floem::ViewId> {

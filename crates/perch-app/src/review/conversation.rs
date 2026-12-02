@@ -895,7 +895,7 @@ mod tests {
 
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::reactive::{SignalGet, SignalUpdate};
-    use perch_github::{
+    use perch_core::{
         Anchor, Author, CommentMessage, CommentThread, Discussion, IssueComment, Item,
         ItemCheckout, ItemSubject, PullEvent, PullEventKind, PullRequest, Review, ReviewComment,
         RunRecord, RunStatus, RunStep, Side, ThreadOrigin,
@@ -1016,7 +1016,7 @@ mod tests {
     fn run() -> RunRecord {
         RunRecord {
             id: "r1".into(),
-            owner: perch_github::RunOwner::Discussion {
+            owner: perch_core::RunOwner::Discussion {
                 item_id: "wt".into(),
                 thread_id: "t1".into(),
                 request_id: "q1".into(),
@@ -1197,7 +1197,7 @@ mod tests {
     /// and one an older build kept without a node id has no picker.
     #[test]
     fn a_reaction_pill_toggles_where_it_is_and_asks_the_backend() {
-        use perch_github::{ReactionGroup, ReactionKind, Reactions};
+        use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
         discussion.node_id = "PR_57".into();
@@ -1329,7 +1329,7 @@ mod tests {
         ReviewState,
         tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>,
     ) {
-        use perch_github::{ReactionGroup, ReactionKind, Reactions};
+        use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
         discussion.comments[0].node_id = "IC_1".into();
@@ -1433,7 +1433,7 @@ mod tests {
     /// reader's own back, and closes the picker.
     #[test]
     fn the_rows_face_opens_the_picker_over_it_and_a_pick_closes_it() {
-        use perch_github::ReactionKind;
+        use perch_core::ReactionKind;
         let (mut harness, state, mut commands) = reacted_harness();
         let comment = find(harness.root_id(), "card:comment").unwrap();
         let row = find(comment, "reactions").unwrap();
@@ -1596,7 +1596,7 @@ mod tests {
     /// face has the focus after, so a key still reaches the column.
     #[test]
     fn a_click_elsewhere_or_escape_closes_the_picker_and_does_nothing_else() {
-        use perch_github::ReactionKind;
+        use perch_core::ReactionKind;
         let (mut harness, state, mut commands) = reacted_harness();
         let comment = find(harness.root_id(), "card:comment").unwrap();
         let row = find(comment, "reactions").unwrap();
@@ -1644,7 +1644,7 @@ mod tests {
     #[test]
     fn the_keys_move_along_the_picker_and_return_picks() {
         use floem::prelude::{Code, Modifiers, NamedKey};
-        use perch_github::ReactionKind;
+        use perch_core::ReactionKind;
         let (mut harness, _, mut commands) = reacted_harness();
         let comment = find(harness.root_id(), "card:comment").unwrap();
         let face = find(find(comment, "reactions").unwrap(), "react-button").unwrap();
@@ -1811,7 +1811,7 @@ mod tests {
     #[test]
     fn the_page_runs_from_the_summary_down_to_the_oldest_card() {
         let (mut harness, app, _) = app_harness();
-        app.merge_agent_runs([perch_github::RunSummary::from(&run())]);
+        app.merge_agent_runs([perch_core::RunSummary::from(&run())]);
         let mut review = crate::ui::agents::model::tests::review_summary("group-1", &[]);
         review.group.item_id = "wt".into();
         app.review_groups.update(|all| {
@@ -1895,14 +1895,14 @@ mod tests {
         app.update_review_finding(
             "wt".into(),
             crate::review::model::ReviewFindingSummary {
-                finding: perch_github::Finding {
+                finding: perch_core::Finding {
                     id: "f-1".into(),
                     item_id: "wt".into(),
                     stable_key: "lock".into(),
                     thread_id: "finding-1".into(),
                     created_group_id: None,
-                    disposition: perch_github::FindingDisposition::Open,
-                    verification: perch_github::FindingVerification::Unverified,
+                    disposition: perch_core::FindingDisposition::Open,
+                    verification: perch_core::FindingVerification::Unverified,
                     dismissal_reason: None,
                     possible_duplicate_of: None,
                     duplicate_of: None,
@@ -1913,7 +1913,7 @@ mod tests {
                     created_at: at,
                     updated_at: at,
                 },
-                severity: perch_github::FindingSeverity::High,
+                severity: perch_core::FindingSeverity::High,
                 attributions: Vec::new(),
                 seen_in_reviews: Vec::new(),
                 backend: None,
@@ -1964,12 +1964,12 @@ mod tests {
     fn report(
         app: AppState,
         state: ReviewState,
-        disposition: perch_github::FindingDisposition,
-        verification: perch_github::FindingVerification,
+        disposition: perch_core::FindingDisposition,
+        verification: perch_core::FindingVerification,
     ) {
         let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
         let summary = crate::review::model::ReviewFindingSummary {
-            finding: perch_github::Finding {
+            finding: perch_core::Finding {
                 id: "f-1".into(),
                 item_id: "wt".into(),
                 stable_key: "fence".into(),
@@ -1987,7 +1987,7 @@ mod tests {
                 created_at: at,
                 updated_at: at,
             },
-            severity: perch_github::FindingSeverity::Low,
+            severity: perch_core::FindingSeverity::Low,
             attributions: Vec::new(),
             seen_in_reviews: Vec::new(),
             backend: None,
@@ -2010,7 +2010,7 @@ mod tests {
     /// It is not resolved on GitHub for that, and the code leaves it out.
     #[test]
     fn a_dismissed_finding_folds_in_place_with_show_resolved() {
-        use perch_github::{FindingDisposition, FindingVerification};
+        use perch_core::{FindingDisposition, FindingVerification};
         let (mut harness, app, state) = app_harness();
         report(
             app,
@@ -2062,7 +2062,7 @@ mod tests {
     /// one they had shown when it was dismissed before and then reopened.
     #[test]
     fn a_finding_fixed_folds_its_thread() {
-        use perch_github::{FindingDisposition, FindingVerification};
+        use perch_core::{FindingDisposition, FindingVerification};
         let (mut harness, app, state) = app_harness();
         report(
             app,
@@ -2101,7 +2101,7 @@ mod tests {
     /// is, and opens it in view.
     #[test]
     fn going_to_a_dismissed_finding_builds_and_opens_it() {
-        use perch_github::{FindingDisposition, FindingVerification};
+        use perch_core::{FindingDisposition, FindingVerification};
         let (mut harness, app, state) = short_harness(long_discussion(), 300.0);
         report(
             app,
@@ -2736,7 +2736,7 @@ mod tests {
         let state = ReviewState::new();
         let mut pr = pull();
         pr.labels = (0..40)
-            .map(|i| perch_github::Label {
+            .map(|i| perch_core::Label {
                 name: format!("label-{i}"),
                 color: "0e8a16".into(),
             })
@@ -2852,7 +2852,7 @@ mod tests {
         discussion.events.extend([
             event(
                 PullEventKind::Labeled {
-                    label: perch_github::Label {
+                    label: perch_core::Label {
                         name: "needs work".into(),
                         color: "d73a4a".into(),
                     },
@@ -2877,7 +2877,7 @@ mod tests {
             ),
             event(
                 PullEventKind::CrossReferenced {
-                    reference: perch_github::Reference {
+                    reference: perch_core::Reference {
                         repo_full_name: "slatedb/slatedb".into(),
                         number: 2098,
                         title: "Use remote_seq".into(),
@@ -3234,7 +3234,7 @@ mod tests {
         open.merged = false;
         state.pull_request.set(Some(Arc::new(open)));
         let discussion = discussion();
-        let mut github = perch_github::comments::review_threads_of(&discussion, "wt", "h");
+        let mut github = perch_core::comments::review_threads_of(&discussion, "wt", "h");
         assert_eq!(github.len(), 1);
         let github = github.remove(0);
         assert_eq!(github.id, "gh-31");
@@ -3386,7 +3386,7 @@ mod tests {
         click_on(&mut harness, delete);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::DeleteGithubComment { item_id, node_id, place: perch_github::CommentPlace::Conversation })
+            Ok(crate::backend::Command::DeleteGithubComment { item_id, node_id, place: perch_core::CommentPlace::Conversation })
                 if item_id == "wt" && node_id == "IC_1"
         ));
         let root = harness.root_id();
@@ -3462,7 +3462,7 @@ mod tests {
         click_on(&mut harness, send);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::UpdateGithubComment { item_id, node_id, place: perch_github::CommentPlace::Conversation, body })
+            Ok(crate::backend::Command::UpdateGithubComment { item_id, node_id, place: perch_core::CommentPlace::Conversation, body })
                 if item_id == "wt" && node_id == "IC_1" && body == "Thanks a lot"
         ));
         assert!(state.composer.get().is_none(), "the edit closed");
@@ -3494,7 +3494,7 @@ mod tests {
     #[test]
     fn the_description_and_a_review_summary_are_edited_in_their_cards() {
         use crate::review::model::Destination;
-        use perch_github::CommentPlace;
+        use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
         discussion.node_id = "PR_57".into();
@@ -3601,7 +3601,7 @@ mod tests {
     #[test]
     fn an_edited_description_may_be_empty_and_keeps_its_leading_whitespace() {
         use crate::review::model::Destination;
-        use perch_github::CommentPlace;
+        use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
         discussion.node_id = "PR_57".into();
@@ -3814,7 +3814,7 @@ mod tests {
         let (mut harness, _, state) =
             app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
                 state.pull_request.set(None);
-                state.issue.set(Some(Arc::new(perch_github::Issue {
+                state.issue.set(Some(Arc::new(perch_core::Issue {
                     viewer_can_update: false,
                     node_id: String::new(),
                     reactions: Default::default(),
@@ -4765,8 +4765,8 @@ mod tests {
     }
 
     /// The notification about pull request 57, dated `updated_at`.
-    fn notification(updated_at: &str, unread: bool) -> perch_github::Thread {
-        use perch_github::{Reason, Repository, Subject, SubjectKind, Thread};
+    fn notification(updated_at: &str, unread: bool) -> perch_core::Thread {
+        use perch_core::{Reason, Repository, Subject, SubjectKind, Thread};
         Thread {
             id: "n57".into(),
             unread,
@@ -4814,7 +4814,7 @@ mod tests {
 
     /// The window, short enough that the page is longer than it, with an
     /// open of `thread` followed from its first paint.
-    fn opened_from(thread: perch_github::Thread) -> (HeadlessHarness, AppState, ReviewState) {
+    fn opened_from(thread: perch_core::Thread) -> (HeadlessHarness, AppState, ReviewState) {
         let (mut harness, app, state) = app_harness_prepared(
             crate::backend::Backend::detached(),
             discussion(),

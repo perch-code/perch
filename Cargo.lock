@@ -3702,6 +3702,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "perch-agent",
+ "perch-core",
  "perch-engine",
  "perch-git",
  "perch-github",
@@ -3723,6 +3724,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "perch-core"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "jiff",
+ "libc",
+ "percent-encoding",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "toml 0.9.12+spec-1.1.0",
+ "toml_edit 0.25.15+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
 name = "perch-engine"
 version = "0.13.0"
 dependencies = [
@@ -3732,6 +3752,7 @@ dependencies = [
  "jiff",
  "libc",
  "perch-agent",
+ "perch-core",
  "perch-git",
  "perch-github",
  "perch-knowledge",
@@ -3757,6 +3778,7 @@ dependencies = [
  "ignore",
  "imara-diff",
  "jiff",
+ "perch-core",
  "perch-github",
  "serde",
  "serde_json",
@@ -3773,7 +3795,6 @@ dependencies = [
  "anyhow",
  "base64",
  "bytes",
- "directories",
  "futures",
  "http",
  "http-body",
@@ -3782,15 +3803,13 @@ dependencies = [
  "libc",
  "octocrab",
  "percent-encoding",
+ "perch-core",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
- "toml 0.9.12+spec-1.1.0",
- "toml_edit 0.25.15+spec-1.1.0",
  "tracing",
 ]
 
@@ -3848,8 +3867,8 @@ version = "0.13.0"
 dependencies = [
  "libc",
  "perch-agent",
+ "perch-core",
  "perch-engine",
- "perch-github",
  "serde_json",
  "tempfile",
  "tokio",

@@ -10,9 +10,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use perch_core::{Cache, Item};
 use perch_git::cmd::Git;
 use perch_git::{changed_files, Scope};
-use perch_github::{Cache, Item};
 
 pub fn run(args: &[String]) {
     let (Some(id), Some(scope)) = (args.first(), args.get(1)) else {
@@ -34,7 +34,7 @@ pub fn run(args: &[String]) {
 }
 
 async fn print(id: &str, scope: &Scope) -> Result<(), String> {
-    let path = perch_github::config::db_path().ok_or("no data dir")?;
+    let path = perch_core::config::db_path().ok_or("no data dir")?;
     if !path.exists() {
         return Err(format!("no cache at {}; run the app once", path.display()));
     }
@@ -110,7 +110,7 @@ async fn merge_base(git: &Git, worktree: &Path, item: &Item, head: &str) -> Resu
         candidates.push(format!("refs/perch/base/{}", pr.number));
     }
     candidates.push(perch_git::home_ref(&checkout.base_ref));
-    let hosts = perch_github::Config::load().github_hosts();
+    let hosts = perch_core::Config::load().github_hosts();
     let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
     let remotes = perch_git::remotes(git, worktree).await.unwrap_or_default();
     if let Some((remote, _)) = perch_git::github_remote(&remotes, &hosts) {

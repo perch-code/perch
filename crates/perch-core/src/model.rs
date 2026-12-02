@@ -405,7 +405,7 @@ pub struct UserPayload {
 }
 
 /// GitHub emits RFC 3339 with a `Z` suffix, which `jiff::Timestamp` parses.
-pub(crate) mod ts {
+pub mod ts {
     use jiff::Timestamp;
     use serde::{Deserialize, Deserializer, Serializer};
 

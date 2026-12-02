@@ -34,11 +34,11 @@ use floem::views::{
     dyn_container, dyn_stack, Container, Decorators, Empty, Label, Overlay, Stack, Tooltip,
     TooltipClass, TooltipExt,
 };
-use perch_git::{LineStatus, Row};
-use perch_github::{
+use perch_core::{
     Anchor, CommentThread, IssueComment, PullEvent, PullEventKind, ReactionGroup, ReactionKind,
     Review,
 };
+use perch_git::{LineStatus, Row};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
@@ -2357,7 +2357,7 @@ pub fn hunk_tail(hunk: &str, count: usize) -> Vec<CodeLine> {
 /// anchor reads the retained base text and tints changed/removed lines as
 /// removed. At most `max` lines are returned, plus how many more there were.
 pub fn anchored_lines(file: &LoadedFile, anchor: &Anchor, max: usize) -> (Vec<CodeLine>, usize) {
-    if anchor.side == perch_github::Side::Left {
+    if anchor.side == perch_core::Side::Left {
         return anchored_base_lines(file, anchor, max);
     }
     let Some((from, to)) = head_rows(file, anchor) else {
@@ -2743,7 +2743,7 @@ impl Run {
 #[derive(Debug, Clone, PartialEq)]
 enum Part {
     Text(Vec<Run>),
-    Chip(perch_github::Label),
+    Chip(perch_core::Label),
 }
 
 /// The line's parts: the name, the pieces a space apart, and the number
@@ -3053,7 +3053,7 @@ pub fn thread_card(
     open_file: OpenFile,
     thread: CommentThread,
 ) -> impl IntoView {
-    let local = thread.origin == perch_github::ThreadOrigin::Local;
+    let local = thread.origin == perch_core::ThreadOrigin::Local;
     let folded = {
         let id = thread.id.clone();
         Memo::new(move |_| state.is_folded(&id))
@@ -3283,8 +3283,8 @@ pub(crate) fn finding_controls(
                     Some(original) => summary.seen_in_reviews.iter().any(|n| *n != original),
                     None => summary.seen_in_reviews.len() > 1,
                 };
-                let fixed = finding.verification == perch_github::FindingVerification::Fixed
-                    || finding.disposition == perch_github::FindingDisposition::VerifiedFixed;
+                let fixed = finding.verification == perch_core::FindingVerification::Fixed
+                    || finding.disposition == perch_core::FindingDisposition::VerifiedFixed;
                 let checked = finding.last_verified_head_sha.clone();
                 let checked_word = if fixed {
                     "\u{b7} fixed at"
@@ -3300,21 +3300,21 @@ pub(crate) fn finding_controls(
                     .clone()
                     .or_else(|| finding.last_verified_head_sha.clone());
                 let moved = !fixed
-                    && finding.disposition == perch_github::FindingDisposition::Open
+                    && finding.disposition == perch_core::FindingDisposition::Open
                     && head
                         .as_deref()
                         .zip(last_looked.as_deref())
                         .is_some_and(|(head, sha)| head != sha);
                 let status = finding_status(finding, rechecked);
-                let reason = (finding.disposition == perch_github::FindingDisposition::Dismissed)
+                let reason = (finding.disposition == perch_core::FindingDisposition::Dismissed)
                     .then(|| finding.dismissal_reason.clone())
                     .flatten();
                 let (severity_ink, severity_fill) = severity_inks(summary.severity);
                 let severity = finding_severity_label(summary.severity);
                 let finding_id = finding.id.clone();
                 let dismiss_backend = backend.clone();
-                let dismiss = if finding.disposition == perch_github::FindingDisposition::Open
-                    && finding.verification != perch_github::FindingVerification::Fixed
+                let dismiss = if finding.disposition == perch_core::FindingDisposition::Open
+                    && finding.verification != perch_core::FindingVerification::Fixed
                     && finding.duplicate_of.is_none()
                     && !historical
                 {
@@ -3329,7 +3329,7 @@ pub(crate) fn finding_controls(
 
                 let finding_id = finding.id.clone();
                 let reopen_backend = backend.clone();
-                let reopen = if finding.disposition == perch_github::FindingDisposition::Dismissed
+                let reopen = if finding.disposition == perch_core::FindingDisposition::Dismissed
                     && !historical
                 {
                     thread_action("Reopen", move || {
@@ -3499,8 +3499,8 @@ pub(crate) type ChipInk = fn() -> Color;
 /// green, a duplicate in GitHub's blue, disputed in the notice's yellow,
 /// and the rest grey. Present is Still present only once a review after
 /// the one that found it has `rechecked` it; until then it is Reported.
-fn finding_status(finding: &perch_github::Finding, rechecked: bool) -> (String, ChipInk, ChipInk) {
-    use perch_github::{FindingDisposition, FindingVerification};
+fn finding_status(finding: &perch_core::Finding, rechecked: bool) -> (String, ChipInk, ChipInk) {
+    use perch_core::{FindingDisposition, FindingVerification};
     if let Some(canonical) = finding.duplicate_of.as_deref() {
         let text = format!("Duplicate of {}", short_finding(canonical));
         return (text, theme::news_fg, theme::news_bg);
@@ -3536,8 +3536,8 @@ fn finding_status(finding: &perch_github::Finding, rechecked: bool) -> (String, 
 
 /// A severity chip's ink and fill: High and Critical in red, Medium in
 /// the notice's yellow, the rest grey.
-pub(crate) fn severity_inks(severity: perch_github::FindingSeverity) -> (ChipInk, ChipInk) {
-    use perch_github::FindingSeverity;
+pub(crate) fn severity_inks(severity: perch_core::FindingSeverity) -> (ChipInk, ChipInk) {
+    use perch_core::FindingSeverity;
     match severity {
         FindingSeverity::Critical | FindingSeverity::High => {
             (theme::closed, theme::diff_deleted_bg)
@@ -3621,14 +3621,14 @@ pub(crate) fn thread_action(label: &'static str, action: impl Fn() + 'static) ->
         })
 }
 
-pub(crate) fn finding_severity_label(severity: perch_github::FindingSeverity) -> &'static str {
+pub(crate) fn finding_severity_label(severity: perch_core::FindingSeverity) -> &'static str {
     match severity {
-        perch_github::FindingSeverity::Unknown => "Finding",
-        perch_github::FindingSeverity::Note => "Note",
-        perch_github::FindingSeverity::Low => "Low",
-        perch_github::FindingSeverity::Medium => "Medium",
-        perch_github::FindingSeverity::High => "High",
-        perch_github::FindingSeverity::Critical => "Critical",
+        perch_core::FindingSeverity::Unknown => "Finding",
+        perch_core::FindingSeverity::Note => "Note",
+        perch_core::FindingSeverity::Low => "Low",
+        perch_core::FindingSeverity::Medium => "Medium",
+        perch_core::FindingSeverity::High => "High",
+        perch_core::FindingSeverity::Critical => "Critical",
     }
 }
 
@@ -3806,8 +3806,8 @@ mod tests {
         let state = ReviewState::new();
         state
             .discussion
-            .set(Some(std::sync::Arc::new(perch_github::Discussion {
-                reviews: vec![perch_github::Review {
+            .set(Some(std::sync::Arc::new(perch_core::Discussion {
+                reviews: vec![perch_core::Review {
                     id: 1,
                     node_id: String::new(),
                     user: "nomiero".into(),
@@ -3827,9 +3827,9 @@ mod tests {
 
     #[test]
     fn a_finding_is_still_present_only_once_a_later_review_saw_it() {
-        use perch_github::{FindingDisposition, FindingVerification};
+        use perch_core::{FindingDisposition, FindingVerification};
         let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
-        let finding = |disposition, verification| perch_github::Finding {
+        let finding = |disposition, verification| perch_core::Finding {
             id: "f-1".into(),
             item_id: "item-1".into(),
             stable_key: "k".into(),
@@ -3964,7 +3964,7 @@ mod tests {
             path: "src/x.rs".into(),
             start_line: 1,
             line: 1,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: String::new(),
         };
         let _card = anchor_block(state, Rc::new(Backend::detached()), anchor, false, None);
@@ -4068,7 +4068,7 @@ mod tests {
             path: "src/x.rs".into(),
             start_line: start,
             line,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let (lines, more) = anchored_lines(&file, &anchor(1, 3), 8);
@@ -4099,7 +4099,7 @@ mod tests {
         // The same numeric line on the base side is the old b alone, not
         // the old/new pair that occupies head line 2 in the unified view.
         let mut base_anchor = anchor(2, 2);
-        base_anchor.side = perch_github::Side::Left;
+        base_anchor.side = perch_core::Side::Left;
         let (lines, more) = anchored_lines(&file, &base_anchor, 8);
         assert_eq!(more, 0);
         assert_eq!(
@@ -4131,7 +4131,7 @@ mod tests {
             side,
             commit_sha: "h".into(),
         };
-        let (lines, _) = anchored_lines(&file, &anchor(perch_github::Side::Right), 8);
+        let (lines, _) = anchored_lines(&file, &anchor(perch_core::Side::Right), 8);
         assert_eq!(lines.len(), 3);
         for line in &lines {
             assert!(!line.spans.is_empty(), "{line:?}");
@@ -4139,7 +4139,7 @@ mod tests {
         assert_eq!(lines[1].tint, Tint::Removed);
         assert_eq!(lines[1].spans, file.base_spans.line(1));
         assert_eq!(lines[2].spans, file.head_spans.line(1));
-        let (lines, _) = anchored_lines(&file, &anchor(perch_github::Side::Left), 8);
+        let (lines, _) = anchored_lines(&file, &anchor(perch_core::Side::Left), 8);
         assert_eq!(lines[1].spans, file.base_spans.line(1));
     }
 

@@ -11,7 +11,7 @@ use floem::views::editor::SelectionColor;
 use floem::views::{
     dyn_container, Container, Decorators, Empty, Label, PlaceholderTextClass, Stack, TextInput,
 };
-use perch_github::ItemKind;
+use perch_core::ItemKind;
 
 use crate::backend::Backend;
 use crate::reference::{self, Reference};
@@ -95,7 +95,7 @@ pub fn default_repo(state: AppState) -> Option<String> {
             .item
             .with_untracked(|item| item.as_ref().map(|item| item.repo_full_name.clone()))
     });
-    if let Some(repo) = open.filter(|repo| !perch_github::is_local(repo)) {
+    if let Some(repo) = open.filter(|repo| !perch_core::is_local(repo)) {
         return Some(repo);
     }
     if let Some(repo) = state
@@ -107,7 +107,7 @@ pub fn default_repo(state: AppState) -> Option<String> {
     let github: Vec<String> = state.repos.with_untracked(|repos| {
         repos
             .iter()
-            .filter(|repo| !perch_github::is_local(&repo.identity))
+            .filter(|repo| !perch_core::is_local(&repo.identity))
             .map(|repo| repo.identity.clone())
             .collect()
     });
@@ -391,7 +391,7 @@ fn text_box(state: AppState) -> impl IntoView {
 mod tests {
     use super::*;
     use crate::backend::Command;
-    use perch_github::{DeclaredRepo, Item};
+    use perch_core::{DeclaredRepo, Item};
 
     fn declared(identities: &[&str]) -> Vec<DeclaredRepo> {
         identities

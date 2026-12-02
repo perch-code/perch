@@ -78,8 +78,8 @@ pub(crate) fn entries(app: AppState, review: ReviewState) -> Vec<AgentReviewRunG
 /// Whether any finished attempt in `summary` had unread/incomplete output.
 pub(crate) fn has_incomplete_ingestion(summary: &ReviewGroupSummary) -> bool {
     summary.attempts.iter().any(|attempt| {
-        attempt.phase == perch_github::ReviewerPhase::Completed
-            && attempt.ingestion_state == perch_github::ReviewIngestionState::Incomplete
+        attempt.phase == perch_core::ReviewerPhase::Completed
+            && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
     })
 }
 
@@ -112,8 +112,8 @@ pub(crate) fn entry_key(group: &AgentReviewRunGroup) -> String {
                 .attempts
                 .iter()
                 .filter(|attempt| {
-                    attempt.phase == perch_github::ReviewerPhase::Completed
-                        && attempt.ingestion_state == perch_github::ReviewIngestionState::Incomplete
+                    attempt.phase == perch_core::ReviewerPhase::Completed
+                        && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
                 })
                 .count();
             let g = &summary.group;
@@ -139,7 +139,7 @@ pub(crate) fn entry_key(group: &AgentReviewRunGroup) -> String {
 /// How a review stands, as a run's would: working until every reviewer
 /// is done, then done, failed or stopped as it ended.
 pub(crate) fn group_status(group: &AgentReviewRunGroup) -> AgentRunStatus {
-    use perch_github::ReviewGroupStatus as G;
+    use perch_core::ReviewGroupStatus as G;
     match group.summary.as_ref().map(|summary| summary.group.status) {
         None => group
             .runs
@@ -227,7 +227,7 @@ pub(crate) fn how_label(
     group: &AgentReviewRunGroup,
     now: impl FnOnce() -> jiff::Timestamp,
 ) -> String {
-    use perch_github::ReviewGroupStatus as G;
+    use perch_core::ReviewGroupStatus as G;
     let running = || match group.ran_at() {
         Some(at) => format!("running {}", duration_label(seconds_between(at, now()))),
         None => "starting".to_string(),
@@ -252,7 +252,7 @@ pub(crate) fn how_label(
 /// interrupted, or completed with unreadable/incomplete output, once the
 /// review is over.
 pub(crate) fn retryable_attempts(group: &AgentReviewRunGroup) -> Vec<String> {
-    use perch_github::{ReviewIngestionState as I, ReviewerPhase as P};
+    use perch_core::{ReviewIngestionState as I, ReviewerPhase as P};
     match &group.summary {
         Some(summary) if summary.group.status.is_active() => Vec::new(),
         Some(summary) => summary
@@ -618,7 +618,6 @@ fn body(
         }
         parts.push(findings(app, review, summary.clone()).into_any());
     }
-
     // While a review is actively running on the current checkout, its
     // snapshot is what the reader already has open; hide Open snapshot
     // until the review finishes or the code changes underneath it.
@@ -635,7 +634,7 @@ fn body(
             Some(summary) => {
                 let openable = (summary.snapshot.manifest_path.is_some()
                     && summary.snapshot.diff_path.is_some())
-                    || summary.group.status == perch_github::ReviewGroupStatus::Empty;
+                    || summary.group.status == perch_core::ReviewGroupStatus::Empty;
                 openable.then(|| -> Rc<dyn Fn()> {
                     let backend = backend.clone();
                     Rc::new(move || {
@@ -702,7 +701,7 @@ fn open_snapshot_action(review: ReviewState, open: Rc<dyn Fn()>) -> impl IntoVie
 #[derive(Debug, Clone, PartialEq)]
 struct FindingRow {
     thread_id: String,
-    severity: perch_github::FindingSeverity,
+    severity: perch_core::FindingSeverity,
     line: String,
     /// The file and line it is on, to go to, and how the row names it.
     at: Option<(String, usize)>,
@@ -719,7 +718,7 @@ struct FindingRow {
 fn findings(app: AppState, review: ReviewState, summary: ReviewGroupSummary) -> impl IntoView {
     let group_id = summary.group.id.clone();
     let item_id = summary.group.item_id.clone();
-    let show_nothing_found = summary.group.status == perch_github::ReviewGroupStatus::Completed
+    let show_nothing_found = summary.group.status == perch_core::ReviewGroupStatus::Completed
         && !has_incomplete_ingestion(&summary);
     let rows = Memo::new(move |_| {
         let mut found: Vec<ReviewFindingSummary> = app
@@ -941,8 +940,8 @@ fn reviewers(
             summary.attempts.iter().any(|attempt| {
                 (attempt.run_id.as_deref() == Some(run.id.as_str())
                     || run.review_attempt_id.as_deref() == Some(attempt.id.as_str()))
-                    && attempt.phase == perch_github::ReviewerPhase::Completed
-                    && attempt.ingestion_state == perch_github::ReviewIngestionState::Incomplete
+                    && attempt.phase == perch_core::ReviewerPhase::Completed
+                    && attempt.ingestion_state == perch_core::ReviewIngestionState::Incomplete
             })
         });
         let snapshot = (index == 0).then(|| inline_snapshot.clone()).flatten();
@@ -1108,8 +1107,8 @@ fn finding_line(body: &str) -> String {
 }
 
 /// What a finding that is done with says beside its line.
-fn settled_word(finding: &perch_github::Finding) -> Option<&'static str> {
-    use perch_github::{FindingDisposition, FindingVerification};
+fn settled_word(finding: &perch_core::Finding) -> Option<&'static str> {
+    use perch_core::{FindingDisposition, FindingVerification};
     if finding.disposition == FindingDisposition::Dismissed {
         Some("Dismissed")
     } else if finding.disposition == FindingDisposition::VerifiedFixed
@@ -1121,8 +1120,8 @@ fn settled_word(finding: &perch_github::Finding) -> Option<&'static str> {
     }
 }
 
-fn severity_rank(severity: perch_github::FindingSeverity) -> u8 {
-    use perch_github::FindingSeverity;
+fn severity_rank(severity: perch_core::FindingSeverity) -> u8 {
+    use perch_core::FindingSeverity;
     match severity {
         FindingSeverity::Critical => 5,
         FindingSeverity::High => 4,
@@ -1141,7 +1140,7 @@ mod tests {
 
     use floem::headless::HeadlessHarness;
     use floem::reactive::{SignalGet, SignalUpdate};
-    use perch_github::RunStatus;
+    use perch_core::RunStatus;
 
     use crate::backend::Command;
     use crate::review::model::{ItemTab, ReviewState};
@@ -1169,18 +1168,18 @@ mod tests {
         id: &str,
         thread: &str,
         group: &str,
-        severity: perch_github::FindingSeverity,
+        severity: perch_core::FindingSeverity,
     ) -> crate::review::model::ReviewFindingSummary {
         let when = crate::ui::agents::test_support::at("2026-09-19T10:00:00Z");
         crate::review::model::ReviewFindingSummary {
-            finding: perch_github::Finding {
+            finding: perch_core::Finding {
                 id: id.into(),
                 item_id: "pr".into(),
                 stable_key: id.into(),
                 thread_id: thread.into(),
                 created_group_id: Some(group.into()),
-                disposition: perch_github::FindingDisposition::Open,
-                verification: perch_github::FindingVerification::Present,
+                disposition: perch_core::FindingDisposition::Open,
+                verification: perch_core::FindingVerification::Present,
                 dismissal_reason: None,
                 possible_duplicate_of: None,
                 duplicate_of: None,
@@ -1222,8 +1221,8 @@ mod tests {
             thread("t-high", "**High · The lock is held across an await.**", 7),
         ]));
         for (id, thread, severity) in [
-            ("f-low", "t-low", perch_github::FindingSeverity::Low),
-            ("f-high", "t-high", perch_github::FindingSeverity::High),
+            ("f-low", "t-low", perch_core::FindingSeverity::Low),
+            ("f-high", "t-high", perch_core::FindingSeverity::High),
         ] {
             app.update_review_finding("pr".into(), finding(id, thread, "group-3", severity));
         }
@@ -1434,7 +1433,7 @@ mod tests {
     fn a_review_without_runs_says_what_it_was_asked() {
         let (mut harness, app, state, _) = window();
         let mut empty = review(4, &[]);
-        empty.group.status = perch_github::ReviewGroupStatus::Empty;
+        empty.group.status = perch_core::ReviewGroupStatus::Empty;
         empty.group.instructions = Some("Look at the locking.".into());
         set_reviews(app, vec![empty]);
         settle(&mut harness);
@@ -1467,10 +1466,10 @@ mod tests {
         gem.latest_activity = Some("Ran git status".into());
         add(app, &[gem]);
         let mut running = review(3, &["attempt-claude"]);
-        running.group.status = perch_github::ReviewGroupStatus::Reviewing;
+        running.group.status = perch_core::ReviewGroupStatus::Reviewing;
         running.attempts[0].backend = "gemini".into();
         running.attempts[0].run_id = Some("gemini-run".into());
-        running.attempts[0].phase = perch_github::ReviewerPhase::Reviewing;
+        running.attempts[0].phase = perch_core::ReviewerPhase::Reviewing;
         running.snapshot.manifest_path = Some("/tmp/manifest".into());
         running.snapshot.diff_path = Some("/tmp/diff".into());
         set_reviews(app, vec![running]);
@@ -1515,8 +1514,8 @@ mod tests {
         );
 
         let mut failed = review(3, &["attempt-claude"]);
-        failed.group.status = perch_github::ReviewGroupStatus::Failed;
-        failed.attempts[0].phase = perch_github::ReviewerPhase::Failed;
+        failed.group.status = perch_core::ReviewGroupStatus::Failed;
+        failed.attempts[0].phase = perch_core::ReviewerPhase::Failed;
         failed.snapshot.manifest_path = Some("/tmp/manifest".into());
         failed.snapshot.diff_path = Some("/tmp/diff".into());
         set_reviews(app, vec![failed]);
@@ -1643,7 +1642,7 @@ mod tests {
         let mut incomplete = review(5, &["attempt-gemini"]);
         incomplete.attempts[0].backend = "gemini".into();
         incomplete.attempts[0].run_id = Some("gemini-run".into());
-        incomplete.attempts[0].ingestion_state = perch_github::ReviewIngestionState::Incomplete;
+        incomplete.attempts[0].ingestion_state = perch_core::ReviewIngestionState::Incomplete;
         incomplete.attempts[0].diagnostics = Some("the reviewer ended without an answer".into());
         set_reviews(app, vec![incomplete]);
         settle(&mut harness);

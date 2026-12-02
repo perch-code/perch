@@ -53,7 +53,7 @@ pub(crate) fn open_item(
     state: AppState,
     review: ReviewState,
     backend: &Rc<Backend>,
-    item: &perch_github::Item,
+    item: &perch_core::Item,
 ) {
     // An item open in another window is looked at there.
     if crate::windows::raise_holding(state, &item.id, backend.window()) {
@@ -63,8 +63,8 @@ pub(crate) fn open_item(
     state.agent_archived_owner.set(None);
     let message = match &item.subject {
         _ if item.is_archived() => "Checking out the files",
-        Some(perch_github::ItemSubject::Issue(_)) => "Reading the issue",
-        Some(perch_github::ItemSubject::PullRequest(_)) => "Reading the pull request",
+        Some(perch_core::ItemSubject::Issue(_)) => "Reading the issue",
+        Some(perch_core::ItemSubject::PullRequest(_)) => "Reading the pull request",
         None => "Reading the worktree",
     };
     let navigation_id = if item.is_archived() {
@@ -92,7 +92,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     // Opening from the sidebar.
     let open_item: items::OpenItem = Rc::new({
         let backend = backend.clone();
-        move |item: &perch_github::Item| open_item(state, review, &backend, item)
+        move |item: &perch_core::Item| open_item(state, review, &backend, item)
     });
     let panel_backend = backend.clone();
     let panel_open = open_item.clone();
@@ -1619,7 +1619,7 @@ mod tests {
         harness.paint();
         assert!(offered(&harness), "none in the config");
 
-        state.repos.set(vec![perch_github::DeclaredRepo {
+        state.repos.set(vec![perch_core::DeclaredRepo {
             identity: "slatedb/slatedb".into(),
             name: "slatedb".into(),
         }]);
@@ -1842,7 +1842,7 @@ mod tests {
         let review = ReviewState::new();
         let item = |id: &str| {
             let mut item =
-                perch_github::Item::new("slatedb/slatedb", "2026-09-18T10:00:00Z".parse().unwrap());
+                perch_core::Item::new("slatedb/slatedb", "2026-09-18T10:00:00Z".parse().unwrap());
             item.id = id.into();
             item
         };
@@ -1930,7 +1930,7 @@ mod tests {
     #[test]
     fn code_shows_the_checkout_coming_under_a_shown_pull_request() {
         use crate::review::model::{ItemTab, Phase, Preparing};
-        use perch_github::Item;
+        use perch_core::Item;
         use std::sync::Arc;
 
         let root = TestRoot::new();
@@ -1985,7 +1985,7 @@ mod tests {
         backend: Rc<Backend>,
     ) -> (HeadlessHarness, AppState, ReviewState) {
         use crate::review::model::{ItemTab, Phase};
-        use perch_github::{Item, ItemCheckout};
+        use perch_core::{Item, ItemCheckout};
         use std::sync::Arc;
 
         let root = TestRoot::new();
@@ -2910,9 +2910,9 @@ mod tests {
     }
 
     /// A notification about issue `number` of org/repo.
-    fn issue_thread(id: &str, number: u64, unread: bool) -> perch_github::Thread {
-        use perch_github::{Reason, Repository, Subject, SubjectKind};
-        perch_github::Thread {
+    fn issue_thread(id: &str, number: u64, unread: bool) -> perch_core::Thread {
+        use perch_core::{Reason, Repository, Subject, SubjectKind};
+        perch_core::Thread {
             id: id.into(),
             unread,
             local_unread: false,
@@ -2940,11 +2940,11 @@ mod tests {
     }
 
     /// Issue `number` of org/repo as an item.
-    fn issue_item(number: u64) -> perch_github::Item {
+    fn issue_item(number: u64) -> perch_core::Item {
         let at = "2026-09-19T12:00:00Z".parse().unwrap();
-        let mut item = perch_github::Item::new("org/repo", at);
+        let mut item = perch_core::Item::new("org/repo", at);
         item.id = format!("org/repo#{number}");
-        item.subject = Some(perch_github::ItemSubject::Issue(perch_github::Issue {
+        item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -3069,9 +3069,9 @@ mod tests {
         let review = ReviewState::new();
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_github::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new("slatedb/slatedb", at);
             item.id = id.into();
-            item.checkout = Some(perch_github::ItemCheckout {
+            item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),
                 base_ref: "main".into(),
                 head_sha: "h".into(),
@@ -3124,9 +3124,9 @@ mod tests {
         let review = ReviewState::new();
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_github::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new("slatedb/slatedb", at);
             item.id = id.into();
-            item.checkout = Some(perch_github::ItemCheckout {
+            item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),
                 base_ref: "main".into(),
                 head_sha: "h".into(),
@@ -3208,9 +3208,9 @@ mod tests {
         let (mut harness, state, review) = window_with_a_file_open_on(Rc::new(backend));
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_github::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new("slatedb/slatedb", at);
             item.id = id.into();
-            item.checkout = Some(perch_github::ItemCheckout {
+            item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),
                 base_ref: "main".into(),
                 head_sha: "h".into(),
@@ -3285,9 +3285,9 @@ mod tests {
         let (mut harness, state, _review) = window_with_a_file_open_on(Rc::new(backend));
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_github::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new("slatedb/slatedb", at);
             item.id = id.into();
-            item.checkout = Some(perch_github::ItemCheckout {
+            item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),
                 base_ref: "main".into(),
                 head_sha: "h".into(),
@@ -3347,7 +3347,7 @@ mod tests {
         let state = AppState::new();
         let review = ReviewState::new();
         let mut release = issue_thread("r", 9, true);
-        release.subject.kind = perch_github::SubjectKind::Release;
+        release.subject.kind = perch_core::SubjectKind::Release;
         state.notifications.set(vec![
             issue_thread("1", 1, true),
             release,

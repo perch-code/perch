@@ -500,7 +500,7 @@ mod tests {
     use floem::peniko::Brush;
     use floem::prelude::{Key, KeyState, Modifiers, NamedKey};
     use floem::style::Background;
-    use perch_github::{
+    use perch_core::{
         CheckState, Checks, MergeMethods, MergeState, MergeableState, PullRequestOverview,
         RepositoryPermission, ReviewDecision,
     };
@@ -546,7 +546,7 @@ mod tests {
 
     /// The window on pull request 812 as `pull` has it, with `overview`.
     fn window(
-        pull: perch_github::PullRequest,
+        pull: perch_core::PullRequest,
         overview: Option<PullRequestOverview>,
     ) -> (HeadlessHarness, AppState, ReviewState) {
         let (mut harness, app, state) = pull_request_harness_with(pull);

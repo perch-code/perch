@@ -1,6 +1,6 @@
 //! Language servers: how much memory they may use between them.
 
-use perch_github::Setting;
+use perch_core::Setting;
 
 use super::controls::dropdown;
 use super::{Group, Page, Row};

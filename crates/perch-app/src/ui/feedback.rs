@@ -225,7 +225,7 @@ pub fn apply(app: AppState, review: ReviewState, event: Event) {
                 tone,
                 Some(ToastOpen::Subject {
                     repo_full_name: REPO.to_string(),
-                    kind: perch_github::ItemKind::Issue,
+                    kind: perch_core::ItemKind::Issue,
                     number,
                 }),
             );
@@ -317,7 +317,7 @@ fn prepare(app: AppState, review: ReviewState, backend: &Backend) {
     };
     if let Some(host) = app.place.get().host() {
         let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
-        redact_here(&mut request, &perch_github::config::home_dir(), user, &host);
+        redact_here(&mut request, &perch_core::config::home_dir(), user, &host);
     }
     app.feedback.set(Some(draft));
     backend.prepare_feedback(request);
@@ -1287,7 +1287,7 @@ fn similar_row(
     .on_event_stop(el::Click, move |_, _| {
         // The draft stays; the feedback icon brings it back.
         close(review, false);
-        let navigation_id = open_backend.open_subject(REPO, perch_github::ItemKind::Issue, number);
+        let navigation_id = open_backend.open_subject(REPO, perch_core::ItemKind::Issue, number);
         app.begin_open("Reading the issue", navigation_id);
     })
     .style(|s| {

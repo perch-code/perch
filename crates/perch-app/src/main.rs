@@ -109,13 +109,13 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--connect") {
         std::process::exit(connect_cli::run(&args[2..]));
     }
-    let seeded_theme = client_settings::seed_theme(&perch_github::config::perch_home());
+    let seeded_theme = client_settings::seed_theme(&perch_core::config::perch_home());
     init_logging();
     if let Err(error) = seeded_theme {
         tracing::warn!(%error, "couldn't set the initial theme");
     }
     tracing::info!("perch starting");
-    let config = perch_github::Config::load();
+    let config = perch_core::Config::load();
     theme::set_display(config.display);
     let ui = config.ui;
     theme::install_code_font(ui.code_font.as_deref());
@@ -194,7 +194,7 @@ fn launch_hooks(
         .ok()
         .and_then(|spec| reference::launch_hook(&spec))
     {
-        let navigation_id = backend.open_subject(&repo, perch_github::ItemKind::Issue, number);
+        let navigation_id = backend.open_subject(&repo, perch_core::ItemKind::Issue, number);
         state.begin_open("Reading the issue", navigation_id);
     }
 
@@ -221,8 +221,7 @@ fn launch_hooks(
     }
 
     if let Some((repo, number)) = open_at_launch.clone() {
-        let navigation_id =
-            backend.open_subject(&repo, perch_github::ItemKind::PullRequest, number);
+        let navigation_id = backend.open_subject(&repo, perch_core::ItemKind::PullRequest, number);
         state.begin_open("Reading the pull request", navigation_id);
 
         // Optionally open a file once the checkout lands, so the
@@ -248,7 +247,7 @@ fn launch_hooks(
 /// through the JSON wire over a pipe in memory, as a host's engine is
 /// reached, so a change that breaks the wire form shows here.
 fn start_engine(
-    remote: &perch_github::RemoteConfig,
+    remote: &perch_core::RemoteConfig,
 ) -> (
     backend::Backend,
     std::sync::mpsc::Receiver<(backend::WindowId, backend::Event)>,
@@ -273,7 +272,7 @@ fn start_engine(
 
 /// What ssh runs on the host: `[remote] command` as given, or else the
 /// app's own `perchd`, which it sends there.
-pub(crate) fn bridge(remote: &perch_github::RemoteConfig) -> perch_engine::wire::remote::Bridge {
+pub(crate) fn bridge(remote: &perch_core::RemoteConfig) -> perch_engine::wire::remote::Bridge {
     use perch_engine::wire::remote::Bridge;
     if let Some(command) = remote.command() {
         return Bridge::Command(command.to_string());

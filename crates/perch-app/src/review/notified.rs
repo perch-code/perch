@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
-use perch_github::{ItemKind, Thread};
+use perch_core::{ItemKind, Thread};
 
 use crate::review::cards;
 use crate::review::conversation;
@@ -180,7 +180,7 @@ pub(crate) fn go_to(review: ReviewState, card: CardId) {
 #[cfg(test)]
 mod tests {
     use floem::reactive::{SignalGet, SignalUpdate};
-    use perch_github::{ItemKind, Reason, Repository, Subject, SubjectKind, Thread};
+    use perch_core::{ItemKind, Reason, Repository, Subject, SubjectKind, Thread};
 
     use crate::review::model::ReviewState;
     use crate::state::AppState;

@@ -22,7 +22,7 @@ use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
 use floem::{View, ViewId};
-use perch_github::{RunRecord, RunStatus, RunStep};
+use perch_core::{RunRecord, RunStatus, RunStep};
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
@@ -1127,7 +1127,7 @@ mod tests {
     fn usage_reads_in_thousands_with_its_cost() {
         let mut run = RunRecord::default();
         assert_eq!(usage_label(&run), None);
-        run.usage = Some(perch_github::RunUsage {
+        run.usage = Some(perch_core::RunUsage {
             input_tokens: Some(18_000),
             output_tokens: Some(200),
             cached_input_tokens: None,

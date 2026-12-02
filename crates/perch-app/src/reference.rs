@@ -4,7 +4,7 @@
 //! Pure, so the box, the search row and the launch hooks read a reference
 //! the same way.
 
-use perch_github::ItemKind;
+use perch_core::ItemKind;
 
 /// A pull request or an issue, as named.
 #[derive(Debug, Clone, PartialEq, Eq)]

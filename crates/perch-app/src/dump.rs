@@ -23,8 +23,9 @@
 
 use std::sync::Arc;
 
+use perch_core::{Author, Cache, CommentMessage, CommentThread, ItemKind};
 use perch_git::{ChangeStatus, Preparer, RepoId, Row, Scope, Store};
-use perch_github::{resolve_token, Author, Cache, CommentMessage, CommentThread, GitHub, ItemKind};
+use perch_github::{resolve_token, GitHub};
 
 use crate::review::doc::{self, Card, Doc, DocRow, Reveals, Tint};
 use crate::review::editor::{self, Side};
@@ -77,8 +78,8 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
         .await
         .map_err(|e| e.to_string())?;
 
-    let root = perch_github::config::data_dir().ok_or_else(|| "no data dir".to_string())?;
-    let worktrees_dir = config.worktrees_dir_in(&root, &perch_github::config::home_dir());
+    let root = perch_core::config::data_dir().ok_or_else(|| "no data dir".to_string())?;
+    let worktrees_dir = config.worktrees_dir_in(&root, &perch_core::config::home_dir());
     let store = Store::new(root).with_worktrees_dir(worktrees_dir);
     let preparer = Preparer::new(store, Some(token.value.clone()));
     let checkout = preparer
@@ -400,7 +401,7 @@ impl Kept {
 /// item is not in it, with a note on stderr saying so, so stdout stays
 /// the document alone.
 fn kept_for(full_name: &str, number: u64, file: &LoadedFile) -> Kept {
-    let Some(db) = perch_github::config::db_path() else {
+    let Some(db) = perch_core::config::db_path() else {
         return Kept::none();
     };
     if !db.exists() {
@@ -474,7 +475,7 @@ fn kept_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perch_github::ThreadOrigin;
+    use perch_core::ThreadOrigin;
 
     fn message(author: Author, origin: ThreadOrigin, github_id: Option<u64>) -> CommentMessage {
         CommentMessage {

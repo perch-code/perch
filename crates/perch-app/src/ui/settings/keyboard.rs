@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use perch_github::Setting;
+use perch_core::Setting;
 
 use super::controls;
 use super::{Group, Page, Row};

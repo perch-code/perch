@@ -19,7 +19,7 @@ use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
-use perch_github::{
+use perch_core::{
     Author, CommentMessage, CommentThread, IssueCloseReason, RunRecord, RunStatus, ThreadOrigin,
 };
 
@@ -46,7 +46,7 @@ pub enum RunPermission {
     /// An Ask run: it reads the worktree and writes nowhere.
     ReadOnly,
     /// A Work run, and who approves its requests to leave the sandbox.
-    Work(perch_github::Approvals),
+    Work(perch_core::Approvals),
 }
 
 impl RunPermission {
@@ -65,10 +65,10 @@ impl RunPermission {
 /// `None` for a Work run from before runs kept their approvals.
 pub fn run_permission(
     run: &RunRecord,
-    pick: Option<perch_github::Approvals>,
+    pick: Option<perch_core::Approvals>,
 ) -> Option<RunPermission> {
-    use perch_github::Approvals;
-    if run.mode == perch_github::RunMode::Ask {
+    use perch_core::Approvals;
+    if run.mode == perch_core::RunMode::Ask {
         return Some(RunPermission::ReadOnly);
     }
     let admitted = run.approvals?;
@@ -110,7 +110,7 @@ pub fn defaults(app: AppState) -> AgentChoice {
 /// happens when its agent is not installed: then the first model that is,
 /// at the nearest effort it takes. With nothing installed the config's
 /// own choice stands, and the run says what is missing.
-fn default_choice(agent: &perch_github::AgentConfig) -> AgentChoice {
+fn default_choice(agent: &perch_core::AgentConfig) -> AgentChoice {
     let offered = agent
         .models
         .iter()
@@ -465,7 +465,7 @@ pub fn composer_view(
             // Work on an issue is Start work: a branch of the reader's own
             // from the default branch, whose composer waits with what was
             // written here.
-            if composer.mode == perch_github::RunMode::Work
+            if composer.mode == perch_core::RunMode::Work
                 && Effect::untrack(|| start_work_offered(state))
             {
                 let mut instructions = question.trim().to_string();
@@ -1228,7 +1228,7 @@ fn issue_close_offered(app: AppState, state: ReviewState) -> bool {
 /// to the conversation, the pull request is open, and the reader wrote
 /// it or may write to its repository. Tracked.
 pub(crate) fn pull_request_close_offered(app: AppState, state: ReviewState) -> bool {
-    use perch_github::RepositoryPermission;
+    use perch_core::RepositoryPermission;
 
     if !closes_from_composer(state) {
         return false;
@@ -1283,7 +1283,7 @@ fn work_offered(app: AppState, state: ReviewState) -> bool {
 fn start_work_offered(state: ReviewState) -> bool {
     let issue = state.item.with(|item| {
         item.as_ref().is_some_and(|item| {
-            matches!(item.subject, Some(perch_github::ItemSubject::Issue(_)))
+            matches!(item.subject, Some(perch_core::ItemSubject::Issue(_)))
                 && crate::review::start_work::can_start_work(item)
         })
     });
@@ -1299,12 +1299,12 @@ fn start_work_offered(state: ReviewState) -> bool {
 fn sending_mode(
     app: AppState,
     state: ReviewState,
-    mode: perch_github::RunMode,
-) -> perch_github::RunMode {
+    mode: perch_core::RunMode,
+) -> perch_core::RunMode {
     if floem::reactive::Effect::untrack(|| work_offered(app, state)) {
         mode
     } else {
-        perch_github::RunMode::Ask
+        perch_core::RunMode::Ask
     }
 }
 
@@ -1318,7 +1318,7 @@ enum EditKind {
     /// A comment on GitHub, by its node id.
     Posted {
         node_id: String,
-        place: perch_github::CommentPlace,
+        place: perch_core::CommentPlace,
     },
 }
 
@@ -1340,7 +1340,7 @@ impl EditKind {
         match self {
             EditKind::Posted { .. } if self.edits_description() => Some("Add a description…"),
             EditKind::Posted {
-                place: perch_github::CommentPlace::Review,
+                place: perch_core::CommentPlace::Review,
                 ..
             } => Some("Leave a review…"),
             EditKind::Posted { .. } => Some("Leave a comment…"),
@@ -1353,7 +1353,7 @@ impl EditKind {
     /// not: GitHub wants one on a review that asks for changes, and a
     /// review with none has no Edit here to give it words again.
     fn edits_description(&self) -> bool {
-        use perch_github::CommentPlace;
+        use perch_core::CommentPlace;
         matches!(
             self,
             EditKind::Posted {
@@ -1382,7 +1382,7 @@ fn edit_kind(state: ReviewState, composer: &Composer) -> Option<EditKind> {
             let node_id = m.node_id.filter(|n| !n.is_empty())?;
             Some(EditKind::Posted {
                 node_id,
-                place: perch_github::CommentPlace::Line,
+                place: perch_core::CommentPlace::Line,
             })
         }
         Some(_) => Some(EditKind::Draft),
@@ -1406,7 +1406,7 @@ fn send_label(state: ReviewState) -> String {
                 "Add to review".to_string()
             }
         }
-        Some(c) if c.mode == perch_github::RunMode::Work && start_work_offered(state) => {
+        Some(c) if c.mode == perch_core::RunMode::Work && start_work_offered(state) => {
             "Start work".to_string()
         }
         _ => "Send".to_string(),
@@ -1560,7 +1560,7 @@ pub(crate) fn agent_face(
 /// those are the ones GitHub's hunk has. Tracked.
 fn composer_original(
     state: ReviewState,
-) -> Option<(perch_github::Anchor, crate::review::suggestion::Original)> {
+) -> Option<(perch_core::Anchor, crate::review::suggestion::Original)> {
     let (thread_id, anchor) = state
         .composer
         .with(|c| c.as_ref().map(|c| (c.thread_id.clone(), c.anchor.clone())))?;
@@ -1582,7 +1582,7 @@ fn composer_original(
 /// config's call, not the section's, so a model listed under both stays
 /// with Claude Code wherever it appears.
 pub(crate) fn model_groups(
-    agent: &perch_github::AgentConfig,
+    agent: &perch_core::AgentConfig,
 ) -> Vec<Vec<(perch_agent::Backend, String)>> {
     let entry = |m: &String| (crate::ask::backend_for(agent, m), m.clone());
     perch_agent::Backend::ALL
@@ -1621,7 +1621,7 @@ pub(crate) struct ModelFamily {
 /// The picker's sections as it draws them: whose models they are, and
 /// the families among them in the order config lists their first model.
 pub(crate) fn model_sections(
-    agent: &perch_github::AgentConfig,
+    agent: &perch_core::AgentConfig,
 ) -> Vec<(&'static str, Vec<ModelFamily>)> {
     use perch_agent::Backend;
     Backend::ALL
@@ -1677,7 +1677,7 @@ pub(crate) fn model_sections(
 /// the nearest the model takes. With `models_enabled` off the makers are
 /// greyed.
 pub(crate) fn agent_menu(
-    agent: &perch_github::AgentConfig,
+    agent: &perch_core::AgentConfig,
     selected: Option<&str>,
     effort: perch_agent::Effort,
     models_enabled: bool,
@@ -1814,7 +1814,7 @@ pub(crate) fn agent_menu(
 /// model without it gets Max and sees so, rather than Codex quietly
 /// running Max under the name Ultra.
 pub(crate) fn nearest_effort(
-    agent: &perch_github::AgentConfig,
+    agent: &perch_core::AgentConfig,
     model: &str,
     wanted: perch_agent::Effort,
 ) -> perch_agent::Effort {
@@ -1838,7 +1838,7 @@ pub(crate) fn nearest_effort(
 /// which is Start work.
 fn access_picker(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     use crate::ui::menu::Menu;
-    use perch_github::{Approvals, RunMode};
+    use perch_core::{Approvals, RunMode};
 
     // A memo, so a write to the composer that leaves this alone does not
     // build the picker again.
@@ -1959,8 +1959,8 @@ const NEW_BRANCH: &str = "New branch";
 
 /// What an approvals level does, under its name in the picker. Claude
 /// Code's auto mode needs a model that has it, and Haiku does not.
-fn approvals_note(approvals: perch_github::Approvals, agent: Option<&AgentChoice>) -> String {
-    use perch_github::Approvals;
+fn approvals_note(approvals: perch_core::Approvals, agent: Option<&AgentChoice>) -> String {
+    use perch_core::Approvals;
     let haiku = agent.is_some_and(|(backend, model, _)| {
         *backend == perch_agent::Backend::ClaudeCode && model.to_ascii_lowercase().contains("haiku")
     });
@@ -2217,8 +2217,8 @@ fn lines_heading(app: AppState, state: ReviewState, thread: &CommentThread) -> f
         return Empty::new().into_any();
     };
     let side = match anchor.side {
-        perch_github::Side::Left => "L",
-        perch_github::Side::Right => "R",
+        perch_core::Side::Left => "L",
+        perch_core::Side::Right => "R",
     };
     let id = thread.id.clone();
     let github = thread.is_github_bound();
@@ -3763,7 +3763,7 @@ fn quote_to_agent(
     app: AppState,
     state: ReviewState,
     thread_id: &str,
-    anchor: Option<perch_github::Anchor>,
+    anchor: Option<perch_core::Anchor>,
     text: &str,
 ) {
     let quote = crate::ask::quote_reply(text);
@@ -4309,7 +4309,7 @@ fn work_changes(state: ReviewState, backend: Rc<Backend>, run: &RunRecord) -> fl
     let (Some(before), Some(after)) = (run.work_before.clone(), run.work_after.clone()) else {
         return Empty::new().into_any();
     };
-    if run.mode != perch_github::RunMode::Work || before == after {
+    if run.mode != perch_core::RunMode::Work || before == after {
         return Empty::new().into_any();
     }
     let id = run.id.clone();
@@ -4370,7 +4370,7 @@ fn run_footer(backend: Rc<Backend>, run: RunRecord) -> floem::AnyView {
             // and the steps line how long it took; the run says whether it
             // worked in the worktree and what it cost.
             let footer = [
-                matches!(run.mode, perch_github::RunMode::Work).then(|| "Work".to_string()),
+                matches!(run.mode, perch_core::RunMode::Work).then(|| "Work".to_string()),
                 run.cost_usd.map(|c| format!("${c:.2}")),
             ]
             .into_iter()
@@ -4449,7 +4449,7 @@ pub(crate) fn worked_for(ms: u64) -> String {
 }
 
 /// "Read 3 files, ran 1 command, edited 1 file", from the step lines.
-pub fn steps_summary(steps: &[perch_github::RunStep]) -> String {
+pub fn steps_summary(steps: &[perch_core::RunStep]) -> String {
     let steps: Vec<_> = steps.iter().filter(|s| !s.note && !s.user).collect();
     let count = |prefix: &str| {
         steps
@@ -4571,10 +4571,10 @@ mod tests {
             detail: Some("The sandbox blocked .git/index.lock".into()),
             always: "Always let Work commit here".into(),
         }]);
-        let run = perch_github::RunRecord {
+        let run = perch_core::RunRecord {
             id: "run-1".into(),
-            status: perch_github::RunStatus::Running,
-            mode: perch_github::RunMode::Work,
+            status: perch_core::RunStatus::Running,
+            mode: perch_core::RunMode::Work,
             ..Default::default()
         };
         let (backend, mut commands) = Backend::recording();
@@ -4631,7 +4631,7 @@ mod tests {
     use crate::backend::Command;
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::{Code, Key, KeyState, KeyboardEvent, NamedKey};
-    use perch_github::RunStep;
+    use perch_core::RunStep;
     use std::sync::Arc;
 
     fn step(summary: &str, ok: bool) -> RunStep {
@@ -4714,7 +4714,7 @@ mod tests {
 
     #[test]
     fn a_run_s_permission_follows_allow_all_while_it_goes() {
-        use perch_github::{Approvals, RunMode};
+        use perch_core::{Approvals, RunMode};
         let ask = RunRecord::default();
         assert_eq!(
             run_permission(&ask, Some(Approvals::Never)),
@@ -4778,8 +4778,7 @@ mod tests {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
         state.item.set(Some(Arc::new(item)));
         state.open_composer(
@@ -4825,8 +4824,7 @@ mod tests {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
         state.item.set(Some(Arc::new(item)));
         state.open_composer(
@@ -4888,10 +4886,9 @@ mod tests {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "chris/work".into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -4905,7 +4902,7 @@ mod tests {
         });
         state.item.set(Some(Arc::new(item)));
         app.work_approvals
-            .update(|a| a.config.default = perch_github::Approvals::Ask);
+            .update(|a| a.config.default = perch_core::Approvals::Ask);
         state.open_composer(
             None,
             None,
@@ -4916,7 +4913,7 @@ mod tests {
                 perch_agent::Effort::Medium,
             ),
         );
-        state.set_composer_mode(perch_github::RunMode::Work);
+        state.set_composer_mode(perch_core::RunMode::Work);
         let composer = state.composer.get().unwrap();
         let (backend, mut commands) = crate::backend::Backend::recording();
         let view = composer_view(app, state, Rc::new(backend), composer, ThreadFace::Card);
@@ -4948,14 +4945,14 @@ mod tests {
         match commands.try_recv() {
             Ok(Command::SetApprovals { item_id, approvals }) => {
                 assert_eq!(item_id, "item-1");
-                assert_eq!(approvals, perch_github::Approvals::Never);
+                assert_eq!(approvals, perch_core::Approvals::Never);
             }
             other => panic!("no pick sent: {other:?}"),
         }
         assert_eq!(
             app.work_approvals
                 .with(|a| a.for_item("item-1", "acme/repo")),
-            perch_github::Approvals::Never
+            perch_core::Approvals::Never
         );
 
         let pick = |harness: &mut HeadlessHarness, row: &str| {
@@ -4977,7 +4974,7 @@ mod tests {
         let mode = || state.composer.get().unwrap().mode;
 
         pick(&mut harness, "Read only");
-        assert_eq!(mode(), perch_github::RunMode::Ask);
+        assert_eq!(mode(), perch_core::RunMode::Ask);
         assert!(find(harness.root_id(), "Label: \"Read only\"").is_some());
         assert!(
             commands.try_recv().is_err(),
@@ -4985,10 +4982,10 @@ mod tests {
         );
 
         pick(&mut harness, "Ask me");
-        assert_eq!(mode(), perch_github::RunMode::Work);
+        assert_eq!(mode(), perch_core::RunMode::Work);
         match commands.try_recv() {
             Ok(Command::SetApprovals { approvals, .. }) => {
-                assert_eq!(approvals, perch_github::Approvals::Ask);
+                assert_eq!(approvals, perch_core::Approvals::Ask);
             }
             other => panic!("no pick sent: {other:?}"),
         }
@@ -4999,10 +4996,9 @@ mod tests {
         let _root = TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "chris/work".into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -5017,20 +5013,20 @@ mod tests {
         state.item.set(Some(Arc::new(item)));
         assert!(work_offered(app, state));
         assert_eq!(
-            sending_mode(app, state, perch_github::RunMode::Work),
-            perch_github::RunMode::Work
+            sending_mode(app, state, perch_core::RunMode::Work),
+            perch_core::RunMode::Work
         );
 
         let created_at = "2026-09-19T12:00:00Z".parse().unwrap();
         state
             .historical_review
             .set(Some(crate::review::model::ReviewGroupSummary {
-                group: perch_github::ReviewGroup {
+                group: perch_core::ReviewGroup {
                     id: "group".into(),
                     item_id: "item-1".into(),
                     snapshot_id: "snapshot".into(),
                     number: 1,
-                    status: perch_github::ReviewGroupStatus::Completed,
+                    status: perch_core::ReviewGroupStatus::Completed,
                     new_findings: 0,
                     still_present: 0,
                     verified_fixed: 0,
@@ -5040,7 +5036,7 @@ mod tests {
                     ended_at: Some(created_at),
                     instructions: None,
                 },
-                snapshot: perch_github::ReviewSnapshot {
+                snapshot: perch_core::ReviewSnapshot {
                     id: "snapshot".into(),
                     item_id: "item-1".into(),
                     repository: "acme/repo".into(),
@@ -5061,14 +5057,14 @@ mod tests {
             }));
         assert!(!work_offered(app, state), "the snapshot is read-only");
         assert_eq!(
-            sending_mode(app, state, perch_github::RunMode::Work),
-            perch_github::RunMode::Ask
+            sending_mode(app, state, perch_core::RunMode::Work),
+            perch_core::RunMode::Ask
         );
     }
 
     #[test]
     fn haiku_is_told_it_has_no_auto_mode() {
-        use perch_github::Approvals;
+        use perch_core::Approvals;
         let haiku = (
             perch_agent::Backend::ClaudeCode,
             "haiku".to_string(),
@@ -5103,7 +5099,7 @@ mod tests {
     /// One of GitHub's threads with a comment by rohan and, after it, the
     /// reader's question and the agent's answer, which are Perch's alone.
     fn github_thread_with_private_messages() -> CommentThread {
-        use perch_github::{Anchor, Side};
+        use perch_core::{Anchor, Side};
         let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
         let message = |id: &str, origin: ThreadOrigin, author: Author, body: &str| CommentMessage {
             id: id.into(),
@@ -5402,8 +5398,8 @@ mod tests {
             backend: "claude-code".into(),
             requested_model: "opus".into(),
             requested_effort: "high".into(),
-            mode: perch_github::RunMode::Work,
-            approvals: Some(perch_github::Approvals::Auto),
+            mode: perch_core::RunMode::Work,
+            approvals: Some(perch_core::Approvals::Auto),
             ..RunRecord::default()
         });
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
@@ -5705,8 +5701,7 @@ mod tests {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
         state.item.set(Some(Arc::new(item)));
         state.open_composer(
@@ -5790,11 +5785,10 @@ mod tests {
         app.window_width.set(800.0);
         app.window_height.set(400.0);
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
         state.item.set(Some(Arc::new(item)));
-        let comment = |id: u64, user: &str| perch_github::IssueComment {
+        let comment = |id: u64, user: &str| perch_core::IssueComment {
             id,
             node_id: String::new(),
             user: user.into(),
@@ -5934,12 +5928,12 @@ mod tests {
         state.mentions.install(
             "c".into(),
             vec![
-                perch_github::MentionableUser {
+                perch_core::MentionableUser {
                     login: "calavera".into(),
                     name: Some("David Calavera".into()),
                     avatar_url: String::new(),
                 },
-                perch_github::MentionableUser {
+                perch_core::MentionableUser {
                     login: "cadonna".into(),
                     name: Some("Bruno Cadonna".into()),
                     avatar_url: String::new(),
@@ -6013,10 +6007,10 @@ mod tests {
             Ok(Command::IssueReferences { item_id, repo_full_name, query })
                 if item_id == "item-1" && repo_full_name == "acme/repo" && query.is_empty()
         ));
-        let reference = |number: u64, title: &str| perch_github::IssueReference {
+        let reference = |number: u64, title: &str| perch_core::IssueReference {
             number,
             title: title.into(),
-            state: perch_github::SubjectState::PrOpen,
+            state: perch_core::SubjectState::PrOpen,
         };
         state.mentions.install_references(
             String::new(),
@@ -6084,7 +6078,7 @@ mod tests {
     #[test]
     fn a_fresh_composer_starts_on_a_model_that_is_offered() {
         use perch_agent::{Backend, Effort};
-        let mut agent = perch_github::AgentConfig {
+        let mut agent = perch_core::AgentConfig {
             model: "sonnet".into(),
             effort: "ultra".into(),
             ..Default::default()
@@ -6118,7 +6112,7 @@ mod tests {
     #[test]
     fn picking_a_model_without_the_effort_drops_to_the_highest_it_takes() {
         use perch_agent::Effort;
-        let mut agent = perch_github::AgentConfig::default();
+        let mut agent = perch_core::AgentConfig::default();
         agent.codex.efforts.insert(
             "gpt-5.5".into(),
             ["low", "medium", "high", "xhigh"]
@@ -6153,14 +6147,14 @@ mod tests {
     #[test]
     fn the_picker_lists_claude_then_codex_and_each_model_knows_its_backend() {
         use perch_agent::Backend;
-        let agent = perch_github::AgentConfig {
+        let agent = perch_core::AgentConfig {
             models: vec!["opus".into(), "sonnet".into()],
-            codex: perch_github::CodexConfig {
+            codex: perch_core::CodexConfig {
                 binary: "codex".into(),
                 models: vec!["gpt-5.6-sol".into()],
                 ..Default::default()
             },
-            ..perch_github::AgentConfig::default()
+            ..perch_core::AgentConfig::default()
         };
         assert_eq!(
             model_groups(&agent),
@@ -6173,9 +6167,9 @@ mod tests {
             ]
         );
 
-        let claude_only = perch_github::AgentConfig {
+        let claude_only = perch_core::AgentConfig {
             models: vec!["sonnet".into()],
-            ..perch_github::AgentConfig::default()
+            ..perch_core::AgentConfig::default()
         };
         assert_eq!(
             model_groups(&claude_only),
@@ -6183,14 +6177,14 @@ mod tests {
             "no separator without Codex"
         );
 
-        let shared = perch_github::AgentConfig {
+        let shared = perch_core::AgentConfig {
             models: vec!["shared".into()],
-            codex: perch_github::CodexConfig {
+            codex: perch_core::CodexConfig {
                 binary: "codex".into(),
                 models: vec!["shared".into()],
                 ..Default::default()
             },
-            ..perch_github::AgentConfig::default()
+            ..perch_core::AgentConfig::default()
         };
         assert_eq!(
             model_groups(&shared)[1],
@@ -6201,10 +6195,10 @@ mod tests {
 
     /// Claude's aliases, Codex's catalog in its own order, and one Gemini
     /// model, as the screenshot that asked for families had them.
-    fn versioned_agent() -> perch_github::AgentConfig {
-        perch_github::AgentConfig {
+    fn versioned_agent() -> perch_core::AgentConfig {
+        perch_core::AgentConfig {
             models: vec!["opus".into(), "sonnet".into()],
-            codex: perch_github::CodexConfig {
+            codex: perch_core::CodexConfig {
                 binary: "codex".into(),
                 models: [
                     "gpt-6.1-sol",
@@ -6218,7 +6212,7 @@ mod tests {
                 .to_vec(),
                 ..Default::default()
             },
-            ..perch_github::AgentConfig::default()
+            ..perch_core::AgentConfig::default()
         }
     }
 
@@ -6258,9 +6252,9 @@ mod tests {
         assert_eq!(sections[1].1[0].versions, sol);
 
         // An alias beside a pinned id of the same family is the newest.
-        let pinned = perch_github::AgentConfig {
+        let pinned = perch_core::AgentConfig {
             models: vec!["claude-opus-5-5".into(), "opus".into()],
-            ..perch_github::AgentConfig::default()
+            ..perch_core::AgentConfig::default()
         };
         assert_eq!(
             model_sections(&pinned)[0].1[0].versions,
@@ -6387,9 +6381,9 @@ mod tests {
 
         // Pinning only a speed-suffixed model without its base still shows it
         // in the maker submenu and omits a broken Default option.
-        let mut pinned_fast_only = perch_github::AgentConfig {
+        let mut pinned_fast_only = perch_core::AgentConfig {
             models: vec!["opus (Fast)".into()],
-            ..perch_github::AgentConfig::default()
+            ..perch_core::AgentConfig::default()
         };
         pinned_fast_only.codex.models.clear();
         let pinned_menu = agent_menu(
@@ -6446,8 +6440,7 @@ mod tests {
         let app = AppState::new();
         app.agent.set(versioned_agent());
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
         state.item.set(Some(Arc::new(item)));
         state.open_composer(
@@ -6531,8 +6524,7 @@ mod tests {
     /// The reader's question under the pull request, as `a` opens it.
     fn state_with_item() -> ReviewState {
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
         state.item.set(Some(Arc::new(item)));
         state
@@ -6550,11 +6542,11 @@ mod tests {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = state_with_pull_request();
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "src/x.rs".into(),
             start_line: 7,
             line: 8,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         state.open_composer(None, Some(anchor.clone()), "please".into(), sonnet_medium());
@@ -6678,11 +6670,11 @@ mod tests {
         state.files.update(|m| {
             m.insert("src/x.rs".into(), Arc::new(file));
         });
-        let anchor = perch_github::Anchor {
+        let anchor = perch_core::Anchor {
             path: "src/x.rs".into(),
             start_line: 2,
             line: 2,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         };
         let suggestion = "```suggestion\nB\n```";
@@ -6769,12 +6761,12 @@ mod tests {
         state
             .historical_review
             .set(Some(crate::review::model::ReviewGroupSummary {
-                group: perch_github::ReviewGroup {
+                group: perch_core::ReviewGroup {
                     id: "group-1".into(),
                     item_id: "item-1".into(),
                     snapshot_id: "snapshot-1".into(),
                     number: 1,
-                    status: perch_github::ReviewGroupStatus::Completed,
+                    status: perch_core::ReviewGroupStatus::Completed,
                     new_findings: 0,
                     still_present: 0,
                     verified_fixed: 0,
@@ -6784,7 +6776,7 @@ mod tests {
                     ended_at: Some(ended),
                     instructions: None,
                 },
-                snapshot: perch_github::ReviewSnapshot {
+                snapshot: perch_core::ReviewSnapshot {
                     id: "snapshot-1".into(),
                     item_id: "item-1".into(),
                     repository: "slatedb/slatedb".into(),
@@ -6999,7 +6991,7 @@ mod tests {
         thread.messages.truncate(1);
         thread.messages[0].node_id = Some("PRRC_31".into());
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
-        let line = perch_github::ReviewComment {
+        let line = perch_core::ReviewComment {
             node_id: "PRRC_31".into(),
             reactions: Default::default(),
             id: 31,
@@ -7017,15 +7009,15 @@ mod tests {
             original_commit_id: String::new(),
             user_avatar_url: String::new(),
             diff_hunk: String::new(),
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             created_at: thread.created_at,
             updated_at: None,
             html_url: String::new(),
             viewer_can_delete: false,
             viewer_can_update: false,
         };
-        let discussion = |updatable: bool| perch_github::Discussion {
-            review_comments: vec![perch_github::ReviewComment {
+        let discussion = |updatable: bool| perch_core::Discussion {
+            review_comments: vec![perch_core::ReviewComment {
                 viewer_can_update: updatable,
                 ..line.clone()
             }],
@@ -7095,7 +7087,7 @@ mod tests {
             }) => {
                 assert_eq!(item_id, "item-1");
                 assert_eq!(node_id, "PRRC_31");
-                assert_eq!(place, perch_github::CommentPlace::Line);
+                assert_eq!(place, perch_core::CommentPlace::Line);
                 assert_eq!(body, "epochs");
             }
             other => panic!("Cmd-Enter did not edit the comment: {other:?}"),
@@ -7372,12 +7364,12 @@ mod tests {
             backend: "claude-code".into(),
             model: "opus".into(),
         };
-        answer.run = Some(perch_github::RunRecord {
+        answer.run = Some(perch_core::RunRecord {
             id: "r1".into(),
             backend: "claude-code".into(),
             model: "opus".into(),
             effort: "high".into(),
-            status: perch_github::RunStatus::Completed,
+            status: perch_core::RunStatus::Completed,
             ..Default::default()
         });
         state.comment_threads.set(Arc::new(vec![answered.clone()]));
@@ -7426,14 +7418,14 @@ mod tests {
         let state = state_with_pull_request();
         let mut thread = github_thread_with_private_messages();
         let answer = thread.messages.last_mut().unwrap();
-        answer.run = Some(perch_github::RunRecord {
+        answer.run = Some(perch_core::RunRecord {
             id: "r1".into(),
             backend: "claude-code".into(),
             model: "sonnet".into(),
             effort: "medium".into(),
-            status: perch_github::RunStatus::Completed,
-            mode: perch_github::RunMode::Work,
-            approvals: Some(perch_github::Approvals::Auto),
+            status: perch_core::RunStatus::Completed,
+            mode: perch_core::RunMode::Work,
+            approvals: Some(perch_core::Approvals::Auto),
             ..Default::default()
         });
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
@@ -7677,7 +7669,7 @@ mod tests {
     /// lines the finding is about, with the finding's text as an agent's
     /// message that no run produced.
     fn finding_thread(text: &str) -> CommentThread {
-        use perch_github::{Anchor, Side};
+        use perch_core::{Anchor, Side};
         let at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
         CommentThread {
             id: "finding-1".into(),
@@ -8118,11 +8110,11 @@ mod tests {
         let app = AppState::new();
         let state = state_with_item();
         let mut item = (*state.item.get_untracked().unwrap()).clone();
-        item.subject = Some(perch_github::ItemSubject::Issue(issue()));
+        item.subject = Some(perch_core::ItemSubject::Issue(issue()));
         state.item.set(Some(Arc::new(item)));
         state.open_composer(None, None, "Use a CAS.".into(), sonnet_medium());
         let composer = state.composer.get().unwrap();
-        assert_eq!(composer.mode, perch_github::RunMode::Ask);
+        assert_eq!(composer.mode, perch_core::RunMode::Ask);
         let (backend, mut commands) = crate::backend::Backend::recording();
         let view = composer_view(app, state, Rc::new(backend), composer, ThreadFace::Card);
         let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
@@ -8164,14 +8156,11 @@ mod tests {
         assert!(state.composer.get().is_none(), "the text went with it");
 
         state.open_composer(None, None, String::new(), sonnet_medium());
-        assert_eq!(
-            state.composer.get().unwrap().mode,
-            perch_github::RunMode::Ask
-        );
+        assert_eq!(state.composer.get().unwrap().mode, perch_core::RunMode::Ask);
     }
 
-    fn issue() -> perch_github::Issue {
-        perch_github::Issue {
+    fn issue() -> perch_core::Issue {
+        perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -8191,8 +8180,8 @@ mod tests {
         }
     }
 
-    fn pull() -> perch_github::PullRequest {
-        perch_github::PullRequest {
+    fn pull() -> perch_core::PullRequest {
+        perch_core::PullRequest {
             number: 42,
             title: "Review support".into(),
             html_url: "https://github.com/acme/repo/pull/42".into(),
@@ -8508,14 +8497,14 @@ mod tests {
         app.update_review_finding(
             "item-1".into(),
             crate::review::model::ReviewFindingSummary {
-                finding: perch_github::Finding {
+                finding: perch_core::Finding {
                     id: "f-1".into(),
                     item_id: "item-1".into(),
                     stable_key: "lock".into(),
                     thread_id: "finding-1".into(),
                     created_group_id: None,
-                    disposition: perch_github::FindingDisposition::Open,
-                    verification: perch_github::FindingVerification::Unverified,
+                    disposition: perch_core::FindingDisposition::Open,
+                    verification: perch_core::FindingVerification::Unverified,
                     dismissal_reason: None,
                     possible_duplicate_of: None,
                     duplicate_of: None,
@@ -8526,7 +8515,7 @@ mod tests {
                     created_at: at,
                     updated_at: at,
                 },
-                severity: perch_github::FindingSeverity::High,
+                severity: perch_core::FindingSeverity::High,
                 attributions: Vec::new(),
                 seen_in_reviews: Vec::new(),
                 backend: None,
@@ -8662,7 +8651,7 @@ mod tests {
     /// Unresolve comment in its foot, and leaves Conversation folded.
     #[test]
     fn a_card_in_the_code_is_headed_by_its_lines_and_a_resolved_one_offers_show_resolved() {
-        use perch_github::{Anchor, Side};
+        use perch_core::{Anchor, Side};
         let root = TestRoot::new();
         let app = AppState::new();
         let state = state_with_pull_request();
@@ -9228,8 +9217,8 @@ mod tests {
         harness
     }
 
-    fn reference(number: u64, state: perch_github::SubjectState) -> perch_github::IssueReference {
-        perch_github::IssueReference {
+    fn reference(number: u64, state: perch_core::SubjectState) -> perch_core::IssueReference {
+        perch_core::IssueReference {
             number,
             title: format!("Issue {number}"),
             state,
@@ -9245,7 +9234,7 @@ mod tests {
     /// the close, and nobody is once it is closed.
     #[test]
     fn an_issue_closes_as_completed_not_planned_or_a_duplicate() {
-        use perch_github::SubjectState;
+        use perch_core::SubjectState;
 
         let root = TestRoot::new();
         let app = AppState::new();
@@ -9654,8 +9643,7 @@ mod tests {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item =
-            perch_github::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
         item.id = "item-1".into();
         state.item.set(Some(Arc::new(item)));
         state.open_composer(

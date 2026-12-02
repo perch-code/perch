@@ -19,6 +19,22 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn new(
+        login: String,
+        avatar_url: String,
+        name: Option<String>,
+        company: Option<String>,
+        location: Option<String>,
+    ) -> Self {
+        Self {
+            login,
+            avatar_url,
+            name,
+            company,
+            location,
+        }
+    }
+
     /// The name they go by, when they gave one that is not their login
     /// again.
     pub fn name(&self) -> Option<&str> {

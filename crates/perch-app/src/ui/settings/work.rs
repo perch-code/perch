@@ -1,7 +1,7 @@
 //! Work: how new work is set up in every repository.
 
 use floem::prelude::*;
-use perch_github::{Approvals, Setting};
+use perch_core::{Approvals, Setting};
 
 use super::controls::{dropdown, setting_text};
 use super::{Group, Page, Row};

@@ -163,8 +163,8 @@ fn destination(
                 let navigation_id = backend.open_subject(repo_full_name, *kind, *number);
                 state.begin_open(
                     match kind {
-                        perch_github::ItemKind::PullRequest => "Reading the pull request",
-                        perch_github::ItemKind::Issue => "Reading the issue",
+                        perch_core::ItemKind::PullRequest => "Reading the pull request",
+                        perch_core::ItemKind::Issue => "Reading the issue",
                     },
                     navigation_id,
                 );
@@ -602,9 +602,9 @@ mod tests {
         let view = crate::ui::app_view(state, review, Rc::new(backend));
         let mut harness = HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut item = perch_github::Item::new("slatedb/slatedb", now);
+        let mut item = perch_core::Item::new("slatedb/slatedb", now);
         item.id = "pr".into();
-        item.subject = Some(perch_github::ItemSubject::PullRequest(
+        item.subject = Some(perch_core::ItemSubject::PullRequest(
             crate::review::header::tests::pull_request(812),
         ));
         let offer = ServerOffer::held(&item, &[perch_lsp::ServerKind::RustAnalyzer]);
@@ -768,9 +768,9 @@ mod tests {
             harness.paint();
         };
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut item = perch_github::Item::new("slatedb/slatedb", now);
+        let mut item = perch_core::Item::new("slatedb/slatedb", now);
         item.id = "pr".into();
-        item.subject = Some(perch_github::ItemSubject::PullRequest(
+        item.subject = Some(perch_core::ItemSubject::PullRequest(
             crate::review::header::tests::pull_request(2125),
         ));
         let rust = perch_lsp::ServerKind::RustAnalyzer;

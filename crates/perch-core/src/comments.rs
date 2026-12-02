@@ -545,7 +545,7 @@ impl RunPurpose {
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "question" => Some(Self::Question),
             "follow_up" => Some(Self::FollowUp),
@@ -581,7 +581,7 @@ impl RunMode {
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "ask" => Some(Self::Ask),
             "work" => Some(Self::Work),
@@ -655,7 +655,7 @@ impl RunStatus {
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "queued" => Some(Self::Queued),
             "starting" => Some(Self::Starting),
@@ -703,7 +703,7 @@ impl TerminalReason {
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "completed" => Some(Self::Completed),
             "queue_cancelled" => Some(Self::QueueCancelled),
@@ -1068,20 +1068,20 @@ pub fn new_id() -> String {
     format!("{:x}-{:x}-{:x}", nanos, std::process::id(), n)
 }
 
-pub(crate) mod sql {
+pub mod sql {
     //! The rows, so the cache module stays about SQL and not about parsing.
 
     use super::*;
 
-    pub(crate) fn origin(s: &str) -> ThreadOrigin {
+    pub fn origin(s: &str) -> ThreadOrigin {
         ThreadOrigin::parse(s)
     }
 
-    pub(crate) fn side(s: &str) -> Side {
+    pub fn side(s: &str) -> Side {
         Side::parse(s)
     }
 
-    pub(crate) fn author(kind: &str, name: Option<String>, model: Option<String>) -> Author {
+    pub fn author(kind: &str, name: Option<String>, model: Option<String>) -> Author {
         match kind {
             "agent" => Author::Agent {
                 backend: name.unwrap_or_default(),
@@ -1092,7 +1092,7 @@ pub(crate) mod sql {
         }
     }
 
-    pub(crate) fn author_columns(a: &Author) -> (&'static str, Option<String>) {
+    pub fn author_columns(a: &Author) -> (&'static str, Option<String>) {
         match a {
             Author::User => ("user", None),
             Author::Agent { backend, .. } => ("agent", Some(backend.clone())),

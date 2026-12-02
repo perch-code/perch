@@ -307,7 +307,7 @@ impl PullRequest {
 
 /// The subset of GitHub's payload we read.
 #[derive(Debug, Deserialize)]
-pub(crate) struct PullPayload {
+pub struct PullPayload {
     pub number: u64,
     #[serde(default)]
     pub title: String,
@@ -350,7 +350,7 @@ pub(crate) struct PullPayload {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct UserRef {
+pub struct UserRef {
     #[serde(default)]
     pub login: String,
     #[serde(default)]
@@ -358,7 +358,7 @@ pub(crate) struct UserRef {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct GitRef {
+pub struct GitRef {
     #[serde(default)]
     pub sha: String,
     #[serde(rename = "ref", default)]
@@ -368,19 +368,19 @@ pub(crate) struct GitRef {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct RepoRef {
+pub struct RepoRef {
     #[serde(default)]
     pub full_name: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct MilestoneRef {
+pub struct MilestoneRef {
     #[serde(default)]
     pub title: String,
 }
 
 impl PullPayload {
-    pub(crate) fn into_pull_request(self, fallback_repo: &str) -> PullRequest {
+    pub fn into_pull_request(self, fallback_repo: &str) -> PullRequest {
         let (author_login, author_avatar_url) = self
             .user
             .map(|u| (u.login, u.avatar_url))
@@ -454,7 +454,7 @@ impl PullPayload {
 /// Each page supplies the rollup and every merge-panel decision that GitHub
 /// computes from branch protection and repository settings. The client
 /// rejects later pages from a different head before assembling one overview.
-pub(crate) const PULL_REQUEST_OVERVIEW_QUERY: &str = r#"
+pub const PULL_REQUEST_OVERVIEW_QUERY: &str = r#"
 query PullRequestOverview($owner: String!, $name: String!, $number: Int!, $contextsCursor: String) {
   repository(owner: $owner, name: $name) {
     merge_commit_allowed: mergeCommitAllowed
@@ -521,13 +521,13 @@ query PullRequestOverview($owner: String!, $name: String!, $number: Int!, $conte
 "#;
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct PullRequestOverviewQuery {
+pub struct PullRequestOverviewQuery {
     #[serde(default)]
     repository: Option<OverviewRepositoryPayload>,
 }
 
 impl PullRequestOverviewQuery {
-    pub(crate) fn into_page(self) -> Option<PullRequestOverviewPage> {
+    pub fn into_page(self) -> Option<PullRequestOverviewPage> {
         self.repository?.into_page()
     }
 }
@@ -588,7 +588,7 @@ impl OverviewRepositoryPayload {
 /// it. The public overview is assembled only after every context page has
 /// been fetched for the same head SHA.
 #[derive(Debug)]
-pub(crate) struct PullRequestOverviewPage {
+pub struct PullRequestOverviewPage {
     head_sha: String,
     mergeable: MergeableState,
     merge_state: MergeState,
@@ -626,7 +626,7 @@ impl PullRequestOverviewPage {
 /// Collects GraphQL connection pages while keeping merge decisions tied to a
 /// single pull-request head. Metadata and aggregate state use the latest
 /// response, while check rows are combined before retry deduplication.
-pub(crate) struct PullRequestOverviewAccumulator {
+pub struct PullRequestOverviewAccumulator {
     expected_head_sha: String,
     latest: PullRequestOverviewPage,
     check_contexts: Vec<Option<CheckContextPayload>>,
@@ -634,7 +634,7 @@ pub(crate) struct PullRequestOverviewAccumulator {
 }
 
 impl PullRequestOverviewAccumulator {
-    pub(crate) fn new(mut page: PullRequestOverviewPage) -> Result<Self, String> {
+    pub fn new(mut page: PullRequestOverviewPage) -> Result<Self, String> {
         let next_contexts_cursor = page.next_contexts_cursor()?;
         let check_contexts = std::mem::take(&mut page.check_contexts);
         Ok(Self {
@@ -645,11 +645,11 @@ impl PullRequestOverviewAccumulator {
         })
     }
 
-    pub(crate) fn next_contexts_cursor(&self) -> Option<&str> {
+    pub fn next_contexts_cursor(&self) -> Option<&str> {
         self.next_contexts_cursor.as_deref()
     }
 
-    pub(crate) fn push(&mut self, mut page: PullRequestOverviewPage) -> Result<(), String> {
+    pub fn push(&mut self, mut page: PullRequestOverviewPage) -> Result<(), String> {
         if page.head_sha != self.expected_head_sha {
             return Err(format!(
                 "pull request head changed while loading checks (expected {}, found {})",
@@ -671,7 +671,7 @@ impl PullRequestOverviewAccumulator {
     /// requirement that comes from a ruleset, whoever is asking, so a
     /// blocked pull request a writer cannot merge as admin needs a second
     /// look. `None` when the answer would change nothing.
-    pub(crate) fn ruleset_bypass_base(&self) -> Option<&str> {
+    pub fn ruleset_bypass_base(&self) -> Option<&str> {
         let can_write = matches!(
             self.latest.viewer_permission,
             Some(
@@ -687,7 +687,7 @@ impl PullRequestOverviewAccumulator {
         .then_some(self.latest.base_ref_name.as_str())
     }
 
-    pub(crate) fn into_overview(self) -> PullRequestOverview {
+    pub fn into_overview(self) -> PullRequestOverview {
         PullRequestOverview {
             head_sha: self.latest.head_sha,
             mergeable: self.latest.mergeable,
@@ -1126,10 +1126,10 @@ fn is_newer_check(candidate: &Check, current: &Check) -> bool {
 
 /// Each check by kind and name, in its state: what a rollup and the REST
 /// listings of the same commit can be told apart by.
-pub(crate) type CheckSighting = std::collections::HashSet<(CheckKind, String, CheckRunState)>;
+pub type CheckSighting = std::collections::HashSet<(CheckKind, String, CheckRunState)>;
 
 /// The checks in a rollup, sighted.
-pub(crate) fn check_sighting(checks: &Checks) -> CheckSighting {
+pub fn check_sighting(checks: &Checks) -> CheckSighting {
     checks
         .runs
         .iter()
@@ -1140,7 +1140,7 @@ pub(crate) fn check_sighting(checks: &Checks) -> CheckSighting {
 /// The checks in a commit's REST check-run and combined-status listings,
 /// sighted the way the rollup's are. None when either does not read, or
 /// holds more than the page it came in.
-pub(crate) fn rest_check_sighting(runs: &str, statuses: &str) -> Option<CheckSighting> {
+pub fn rest_check_sighting(runs: &str, statuses: &str) -> Option<CheckSighting> {
     #[derive(Deserialize)]
     struct Runs {
         total_count: usize,
@@ -1242,7 +1242,7 @@ fn review_decision(decision: &str) -> Option<ReviewDecision> {
     }
 }
 
-pub(crate) fn repository_permission(permission: &str) -> RepositoryPermission {
+pub fn repository_permission(permission: &str) -> RepositoryPermission {
     match permission {
         "ADMIN" => RepositoryPermission::Admin,
         "MAINTAIN" => RepositoryPermission::Maintain,
@@ -1254,7 +1254,7 @@ pub(crate) fn repository_permission(permission: &str) -> RepositoryPermission {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct MergeRequest<'a> {
+pub struct MergeRequest<'a> {
     pub sha: &'a str,
     pub merge_method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1898,21 +1898,21 @@ mod tests {
 /// One rule in force on a branch, as `/rules/branches/{branch}` lists it.
 /// Only the ruleset it belongs to matters here.
 #[derive(Debug, Deserialize)]
-pub(crate) struct BranchRulePayload {
-    pub(crate) ruleset_id: u64,
+pub struct BranchRulePayload {
+    pub ruleset_id: u64,
 }
 
 /// A ruleset as the repository endpoint returns it, which is the only one
 /// that says what the asking user may bypass.
 #[derive(Debug, Deserialize)]
-pub(crate) struct RulesetPayload {
+pub struct RulesetPayload {
     #[serde(default)]
     current_user_can_bypass: Option<String>,
 }
 
 impl RulesetPayload {
     /// Whether the viewer may merge a pull request past this ruleset.
-    pub(crate) fn viewer_can_bypass_for_pull_request(&self) -> bool {
+    pub fn viewer_can_bypass_for_pull_request(&self) -> bool {
         matches!(
             self.current_user_can_bypass.as_deref(),
             Some("always" | "pull_requests_only" | "exempt")

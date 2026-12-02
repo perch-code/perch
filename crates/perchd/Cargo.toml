@@ -12,7 +12,7 @@ license.workspace = true
 perch-engine = { path = "../perch-engine" }
 # The Perch home, and where agents are installed: both the engine's own
 # answers, from the crates it is built on.
-perch-github = { path = "../perch-github" }
+perch-core = { path = "../perch-core" }
 perch-agent = { path = "../perch-agent" }
 tokio = { workspace = true, features = ["net", "signal", "io-util"] }
 tracing.workspace = true

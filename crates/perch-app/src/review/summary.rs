@@ -29,7 +29,7 @@ use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
-use perch_github::{
+use perch_core::{
     CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState, WorkGrantRecord,
 };
 
@@ -663,7 +663,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     });
     // Who an open pull request can request a review from, when the reader
     // may request reviewers: asked as an open pull request opens.
-    let open_pull = |pr: &perch_github::PullRequest| {
+    let open_pull = |pr: &perch_core::PullRequest| {
         (pr.state.eq_ignore_ascii_case("open") && !pr.merged)
             .then(|| (pr.repo_full_name.clone(), pr.number))
     };
@@ -677,8 +677,8 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         state
             .item
             .with(|item| match item.as_ref()?.subject.as_ref()? {
-                perch_github::ItemSubject::PullRequest(pr) => open_pull(pr),
-                perch_github::ItemSubject::Issue(_) => None,
+                perch_core::ItemSubject::PullRequest(pr) => open_pull(pr),
+                perch_core::ItemSubject::Issue(_) => None,
             })
     });
     {
@@ -1596,7 +1596,7 @@ fn repo_line(item: &Item) -> String {
     match &item.subject {
         Some(ItemSubject::PullRequest(pr)) => format!("{} #{}", pr.repo_full_name, pr.number),
         Some(ItemSubject::Issue(issue)) => format!("{} #{}", issue.repo_full_name, issue.number),
-        None if perch_github::is_local(&item.repo_full_name) => String::new(),
+        None if perch_core::is_local(&item.repo_full_name) => String::new(),
         None => item.repo_full_name.clone(),
     }
 }
@@ -1658,9 +1658,9 @@ pub(crate) fn may_set_draft(app: AppState, state: ReviewState) -> bool {
             matches!(
                 overview.viewer_permission,
                 Some(
-                    perch_github::RepositoryPermission::Admin
-                        | perch_github::RepositoryPermission::Maintain
-                        | perch_github::RepositoryPermission::Write
+                    perch_core::RepositoryPermission::Admin
+                        | perch_core::RepositoryPermission::Maintain
+                        | perch_core::RepositoryPermission::Write
                 )
             )
         })
@@ -1681,7 +1681,7 @@ pub(crate) fn may_set_draft(app: AppState, state: ReviewState) -> bool {
 /// open issue's author is offered the close. Not offline, and not from
 /// an old review's snapshot.
 pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
-    use perch_github::RepositoryPermission;
+    use perch_core::RepositoryPermission;
 
     if state.offline.get() || state.historical_review.with(Option::is_some) {
         return false;
@@ -1826,7 +1826,7 @@ fn state_menu(
                 });
         }
         SubjectState::IssueOpen if may_state => {
-            use perch_github::IssueCloseReason;
+            use perch_core::IssueCloseReason;
             menu = change(
                 "Close as completed",
                 StateChange::CloseIssue(IssueCloseReason::Completed),
@@ -2093,7 +2093,7 @@ fn checks_standing(line: &ChecksLine) -> (SidebarIcon, Standing) {
 /// GitHub's overview of the pull request while it is open: once it is
 /// merged or closed there is nothing left to be ready for. None until the
 /// live overview has come.
-fn open_overview(state: ReviewState) -> Option<Arc<perch_github::PullRequestOverview>> {
+fn open_overview(state: ReviewState) -> Option<Arc<perch_core::PullRequestOverview>> {
     let pull = state.pull_request.get()?;
     if !pull.is_open() || pull.merged {
         return None;
@@ -2105,7 +2105,7 @@ fn open_overview(state: ReviewState) -> Option<Arc<perch_github::PullRequestOver
 /// needed, or changes asked for. None where GitHub gives no decision, a
 /// repository that asks for no review.
 fn review_standing(state: ReviewState) -> Option<Standing> {
-    use perch_github::ReviewDecision;
+    use perch_core::ReviewDecision;
 
     Some(match open_overview(state)?.review_decision? {
         ReviewDecision::Approved => Standing::new(Tone::Good, "Approved"),
@@ -2124,7 +2124,7 @@ fn review_standing(state: ReviewState) -> Option<Standing> {
 /// who approved an approved pull request, or nobody asking for the
 /// changes asked for, says nothing rather than name whoever it knew of.
 fn review_said(state: ReviewState) -> String {
-    use perch_github::ReviewDecision;
+    use perch_core::ReviewDecision;
 
     let decision = open_overview(state).and_then(|overview| overview.review_decision);
     let author = state
@@ -2165,7 +2165,7 @@ fn review_said(state: ReviewState) -> String {
 /// Whether an open pull request merges cleanly into its base. None while
 /// GitHub is still working it out.
 fn merge_standing(state: ReviewState) -> Option<Standing> {
-    use perch_github::{MergeState, MergeableState};
+    use perch_core::{MergeState, MergeableState};
 
     let overview = open_overview(state)?;
     let base = state
@@ -2438,7 +2438,7 @@ fn status_group(state: ReviewState) -> impl IntoView {
 /// Where a check comes in the menu: what failed first, then what is still
 /// running or waiting, then what passed, then the rest, skipped or of no
 /// verdict.
-fn check_rank(state: perch_github::CheckRunState) -> u8 {
+fn check_rank(state: perch_core::CheckRunState) -> u8 {
     if state.is_failing() {
         0
     } else if state.is_pending() {
@@ -2527,7 +2527,7 @@ fn checks_menu(state: ReviewState) -> Menu {
 /// approval or a request for changes leaves that standing, as on GitHub.
 /// The author's own comments are not reviews of it, and a pending review
 /// is not given yet. The Reviewers row draws these.
-fn verdicts<'a>(reviews: &'a [perch_github::Review], author: &str) -> Vec<(&'a str, &'a str)> {
+fn verdicts<'a>(reviews: &'a [perch_core::Review], author: &str) -> Vec<(&'a str, &'a str)> {
     let mut reviews: Vec<_> = reviews
         .iter()
         .filter(|r| r.state != "PENDING" && r.user != author)
@@ -2611,7 +2611,7 @@ fn branches(state: ReviewState) -> impl IntoView {
 }
 
 /// The checkout on disk, if the item has one.
-fn checkout_on_disk(state: ReviewState) -> Option<perch_github::ItemCheckout> {
+fn checkout_on_disk(state: ReviewState) -> Option<perch_core::ItemCheckout> {
     state.item.with(|item| {
         item.as_ref()
             .and_then(|i| i.checkout.clone())
@@ -3402,7 +3402,7 @@ struct GitHubData {
     /// Login, avatar, and the state of their latest review if they have
     /// given one.
     reviewers: Vec<(String, String, Option<String>)>,
-    labels: Vec<perch_github::Label>,
+    labels: Vec<perch_core::Label>,
     assignees: Vec<String>,
     milestone: Option<String>,
     /// The issues a pull request's description says it closes.
@@ -3541,7 +3541,7 @@ fn reviewers_view(
                 ),
                 match verdict {
                     Some(state) => {
-                        let review = perch_github::Review {
+                        let review = perch_core::Review {
                             viewer_can_update: false,
                             node_id: String::new(),
                             reactions: Default::default(),
@@ -3674,7 +3674,7 @@ fn request_reviewer_menu(
     }
     let menu = Menu::new()
         .filter("Filter reviewers")
-        .most_checked(perch_github::MAX_REVIEWERS);
+        .most_checked(perch_core::MAX_REVIEWERS);
     people.into_iter().fold(menu, |menu, (login, name)| {
         let on = requested.iter().any(|r| r.eq_ignore_ascii_case(&login));
         let set = set.clone();
@@ -3811,7 +3811,7 @@ fn assign_menu(
     }
     let menu = Menu::new()
         .filter("Filter assignees")
-        .most_checked(perch_github::MAX_ASSIGNEES);
+        .most_checked(perch_core::MAX_ASSIGNEES);
     people.into_iter().fold(menu, |menu, (login, name)| {
         let on = assigned.iter().any(|a| a.eq_ignore_ascii_case(&login));
         let set = set.clone();
@@ -4044,7 +4044,7 @@ pub(crate) mod tests {
 
     fn branch_item(repo: &str) -> Item {
         let mut item = Item::new(repo, "2026-09-18T09:59:00Z".parse().unwrap());
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "fence".into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -4178,14 +4178,14 @@ pub(crate) mod tests {
         let mut pull = pull_request(812);
         // Letters, so no name is found inside another's.
         pull.requested_reviewers = ('a'..='l')
-            .map(|letter| perch_github::Reviewer {
+            .map(|letter| perch_core::Reviewer {
                 login: format!("reviewer-with-a-long-name-{letter}"),
                 avatar_url: String::new(),
             })
             .collect();
         pull.labels = ["enhancement", "tracing", "needs-review"]
             .into_iter()
-            .map(|name| perch_github::Label {
+            .map(|name| perch_core::Label {
                 name: name.into(),
                 color: "0e8a16".into(),
             })
@@ -4371,7 +4371,7 @@ pub(crate) mod tests {
             c.branch = pr_ref;
             c.on_disk = true;
             c.head_sha = "mine".into();
-            c.divergence = Some(perch_github::Divergence {
+            c.divergence = Some(perch_core::Divergence {
                 head: "mine".into(),
                 pr_head,
                 ahead: 1,
@@ -4401,12 +4401,12 @@ pub(crate) mod tests {
     pub(crate) fn snapshot() -> crate::review::model::ReviewGroupSummary {
         let created_at = "2026-09-19T12:00:00Z".parse().unwrap();
         crate::review::model::ReviewGroupSummary {
-            group: perch_github::ReviewGroup {
+            group: perch_core::ReviewGroup {
                 id: "g1".into(),
                 item_id: "pr".into(),
                 snapshot_id: "snapshot".into(),
                 number: 2,
-                status: perch_github::ReviewGroupStatus::Completed,
+                status: perch_core::ReviewGroupStatus::Completed,
                 new_findings: 0,
                 still_present: 0,
                 verified_fixed: 0,
@@ -4416,7 +4416,7 @@ pub(crate) mod tests {
                 ended_at: Some(created_at),
                 instructions: None,
             },
-            snapshot: perch_github::ReviewSnapshot {
+            snapshot: perch_core::ReviewSnapshot {
                 id: "snapshot".into(),
                 item_id: "pr".into(),
                 repository: "slatedb/slatedb".into(),
@@ -4604,7 +4604,7 @@ pub(crate) mod tests {
         let state = ReviewState::new();
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
         let mut item = Item::new("slatedb/slatedb", now);
-        item.subject = Some(ItemSubject::Issue(perch_github::Issue {
+        item.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -4776,11 +4776,11 @@ pub(crate) mod tests {
     fn a_reviewer_or_an_assignee_is_a_link_to_their_page_on_github() {
         let mut pull = pull_request(812);
         pull.requested_reviewers = vec![
-            perch_github::Reviewer {
+            perch_core::Reviewer {
                 login: "agavra".into(),
                 avatar_url: String::new(),
             },
-            perch_github::Reviewer {
+            perch_core::Reviewer {
                 login: "dependabot[bot]".into(),
                 avatar_url: String::new(),
             },
@@ -4991,8 +4991,8 @@ pub(crate) mod tests {
     }
 
     /// A notification about pull request `number` of slatedb/slatedb.
-    fn thread(id: &str, number: u64) -> perch_github::Thread {
-        use perch_github::{Reason, Repository, Subject, SubjectKind, Thread};
+    fn thread(id: &str, number: u64) -> perch_core::Thread {
+        use perch_core::{Reason, Repository, Subject, SubjectKind, Thread};
         Thread {
             id: id.into(),
             unread: false,
@@ -5535,25 +5535,25 @@ pub(crate) mod tests {
         let app = AppState::new();
         app.viewer.set(Some(("U".into(), String::new())));
         let state = ReviewState::new();
-        let with = |author: &str, change: &dyn Fn(&mut perch_github::PullRequest)| {
+        let with = |author: &str, change: &dyn Fn(&mut perch_core::PullRequest)| {
             let mut pr = pull_request(7);
             pr.author_login = author.into();
             change(&mut pr);
             state.pull_request.set(Some(Arc::new(pr)));
         };
-        let permission = |permission: Option<perch_github::RepositoryPermission>| {
+        let permission = |permission: Option<perch_core::RepositoryPermission>| {
             state
                 .pull_request_overview
                 .set(permission.map(|permission| {
-                    Arc::new(perch_github::PullRequestOverview {
+                    Arc::new(perch_core::PullRequestOverview {
                         head_sha: "h".into(),
-                        mergeable: perch_github::MergeableState::Mergeable,
-                        merge_state: perch_github::MergeState::Clean,
+                        mergeable: perch_core::MergeableState::Mergeable,
+                        merge_state: perch_core::MergeState::Clean,
                         review_decision: None,
                         viewer_can_merge_as_admin: false,
                         viewer_permission: Some(permission),
                         allowed_merge_methods: Default::default(),
-                        checks: perch_github::Checks {
+                        checks: perch_core::Checks {
                             state: CheckState::Passing,
                             url: None,
                             runs: Vec::new(),
@@ -5574,9 +5574,9 @@ pub(crate) mod tests {
             !may_set_draft(app, state),
             "someone else's, with no word on access"
         );
-        permission(Some(perch_github::RepositoryPermission::Triage));
+        permission(Some(perch_core::RepositoryPermission::Triage));
         assert!(!may_set_draft(app, state));
-        permission(Some(perch_github::RepositoryPermission::Write));
+        permission(Some(perch_core::RepositoryPermission::Write));
         assert!(
             may_set_draft(app, state),
             "someone who may write to the repository"
@@ -5633,7 +5633,7 @@ pub(crate) mod tests {
     #[test]
     fn the_state_pill_s_menu_closes_and_reopens_a_pull_request_or_an_issue() {
         use crate::backend::Command;
-        use perch_github::IssueCloseReason;
+        use perch_core::IssueCloseReason;
 
         let _root = floem::headless::TestRoot::new();
         let state = ReviewState::new();
@@ -5801,7 +5801,7 @@ pub(crate) mod tests {
             let mut pr = pull_request(7);
             pr.author_login = author.into();
             item.subject = Some(ItemSubject::PullRequest(pr));
-            item.checkout = Some(perch_github::ItemCheckout {
+            item.checkout = Some(perch_core::ItemCheckout {
                 branch: "feature".into(),
                 base_ref: "main".into(),
                 head_sha: "w".into(),
@@ -5810,7 +5810,7 @@ pub(crate) mod tests {
                 on_disk: true,
                 churn: None,
                 last_seen_head: None,
-                divergence: Some(perch_github::Divergence {
+                divergence: Some(perch_core::Divergence {
                     head: "w".into(),
                     pr_head: "h".into(),
                     ahead,
@@ -5830,8 +5830,8 @@ pub(crate) mod tests {
         assert!(!can_push(app, state), "not the reader's pull request");
     }
 
-    fn check(name: &str, state: perch_github::CheckRunState) -> perch_github::Check {
-        perch_github::Check {
+    fn check(name: &str, state: perch_core::CheckRunState) -> perch_core::Check {
+        perch_core::Check {
             name: name.into(),
             workflow: None,
             event: None,
@@ -5840,11 +5840,11 @@ pub(crate) mod tests {
             url: None,
             started_at: None,
             completed_at: None,
-            kind: perch_github::CheckKind::CheckRun,
+            kind: perch_core::CheckKind::CheckRun,
         }
     }
 
-    fn checks(runs: Vec<perch_github::Check>) -> Checks {
+    fn checks(runs: Vec<perch_core::Check>) -> Checks {
         let state = if runs.iter().any(|c| c.state.is_failing()) {
             CheckState::Failing {
                 workflow: "CI".into(),
@@ -5863,7 +5863,7 @@ pub(crate) mod tests {
 
     /// `failing` checks failed and `passing` more passed.
     fn checks_of(failing: &[&str], passing: usize) -> Checks {
-        use perch_github::CheckRunState;
+        use perch_core::CheckRunState;
         let mut runs: Vec<_> = failing
             .iter()
             .map(|name| check(name, CheckRunState::Failure))
@@ -5874,15 +5874,15 @@ pub(crate) mod tests {
 
     /// GitHub's overview of pull request 812 at its head `h`: the reader
     /// may write, nothing conflicts, and it is approved.
-    fn overview(checks: Checks) -> perch_github::PullRequestOverview {
-        perch_github::PullRequestOverview {
+    fn overview(checks: Checks) -> perch_core::PullRequestOverview {
+        perch_core::PullRequestOverview {
             head_sha: "h".into(),
-            mergeable: perch_github::MergeableState::Mergeable,
-            merge_state: perch_github::MergeState::Clean,
-            review_decision: Some(perch_github::ReviewDecision::Approved),
+            mergeable: perch_core::MergeableState::Mergeable,
+            merge_state: perch_core::MergeState::Clean,
+            review_decision: Some(perch_core::ReviewDecision::Approved),
             viewer_can_merge_as_admin: false,
-            viewer_permission: Some(perch_github::RepositoryPermission::Write),
-            allowed_merge_methods: perch_github::MergeMethods {
+            viewer_permission: Some(perch_core::RepositoryPermission::Write),
+            allowed_merge_methods: perch_core::MergeMethods {
                 merge: true,
                 squash: true,
                 rebase: true,
@@ -5935,7 +5935,7 @@ pub(crate) mod tests {
         let mut running = checks_of(&[], 3);
         running
             .runs
-            .push(check("test", perch_github::CheckRunState::Pending));
+            .push(check("test", perch_core::CheckRunState::Pending));
         running.state = CheckState::Running;
         assert_eq!(
             line(&running),
@@ -6013,7 +6013,7 @@ pub(crate) mod tests {
         let mut running = checks_of(&[], 2);
         running
             .runs
-            .push(check("test", perch_github::CheckRunState::Pending));
+            .push(check("test", perch_core::CheckRunState::Pending));
         running.state = CheckState::Running;
         state
             .pull_request_overview
@@ -6056,7 +6056,7 @@ pub(crate) mod tests {
     /// the glyph opens it, and a long list scrolls in it.
     #[test]
     fn the_checks_menu_lists_what_failed_first_and_opens_from_the_glyph() {
-        use perch_github::CheckRunState;
+        use perch_core::CheckRunState;
 
         let (mut harness, _, state) = pull_request_harness();
         // Before GitHub lists them, the rollup has only its verdict.
@@ -6182,7 +6182,7 @@ pub(crate) mod tests {
         let places = rect(&harness, "review status").origin();
 
         let mut waiting = overview(checks_of(&[], 1));
-        waiting.review_decision = Some(perch_github::ReviewDecision::ReviewRequested);
+        waiting.review_decision = Some(perch_core::ReviewDecision::ReviewRequested);
         state.pull_request_overview.set(Some(Arc::new(waiting)));
         harness.rebuild();
         harness.paint();
@@ -6192,8 +6192,8 @@ pub(crate) mod tests {
         );
 
         let mut blocked = overview(checks_of(&[], 1));
-        blocked.review_decision = Some(perch_github::ReviewDecision::ChangesRequested);
-        blocked.mergeable = perch_github::MergeableState::Conflicting;
+        blocked.review_decision = Some(perch_core::ReviewDecision::ChangesRequested);
+        blocked.mergeable = perch_core::MergeableState::Conflicting;
         state
             .pull_request_overview
             .set(Some(Arc::new(blocked.clone())));
@@ -6222,8 +6222,8 @@ pub(crate) mod tests {
         // merge GitHub is still working out: neither has a glyph.
         let mut unknown = overview(checks_of(&[], 1));
         unknown.review_decision = None;
-        unknown.mergeable = perch_github::MergeableState::Unknown;
-        unknown.merge_state = perch_github::MergeState::Unknown;
+        unknown.mergeable = perch_core::MergeableState::Unknown;
+        unknown.merge_state = perch_core::MergeState::Unknown;
         state.pull_request_overview.set(Some(Arc::new(unknown)));
         harness.rebuild();
         harness.paint();
@@ -6237,7 +6237,7 @@ pub(crate) mod tests {
 
         // Two reviewers approved, a comment after an approval leaving it
         // standing: the Reviewers row draws both as approving.
-        let review = |id: u64, user: &str, verdict: &str, at: &str| perch_github::Review {
+        let review = |id: u64, user: &str, verdict: &str, at: &str| perch_core::Review {
             id,
             node_id: String::new(),
             user: user.into(),
@@ -6249,17 +6249,15 @@ pub(crate) mod tests {
             reactions: Default::default(),
             viewer_can_update: false,
         };
-        state
-            .discussion
-            .set(Some(Arc::new(perch_github::Discussion {
-                reviews: vec![
-                    review(1, "ann", "CHANGES_REQUESTED", "2026-09-20T09:00:00Z"),
-                    review(2, "ann", "APPROVED", "2026-09-20T10:00:00Z"),
-                    review(3, "bob", "APPROVED", "2026-09-20T10:30:00Z"),
-                    review(4, "bob", "COMMENTED", "2026-09-20T11:00:00Z"),
-                ],
-                ..Default::default()
-            })));
+        state.discussion.set(Some(Arc::new(perch_core::Discussion {
+            reviews: vec![
+                review(1, "ann", "CHANGES_REQUESTED", "2026-09-20T09:00:00Z"),
+                review(2, "ann", "APPROVED", "2026-09-20T10:00:00Z"),
+                review(3, "bob", "APPROVED", "2026-09-20T10:30:00Z"),
+                review(4, "bob", "COMMENTED", "2026-09-20T11:00:00Z"),
+            ],
+            ..Default::default()
+        })));
         let reviewers = github_data(app, state).reviewers;
         let verdict = |login: &str| {
             reviewers
@@ -6281,7 +6279,7 @@ pub(crate) mod tests {
         // Then whoever asks for changes after them, but not one who only
         // commented, nor a review GitHub gives no login for.
         state.discussion.update(|discussion| {
-            let mut next = perch_github::Discussion::clone(discussion.as_ref().unwrap());
+            let mut next = perch_core::Discussion::clone(discussion.as_ref().unwrap());
             for (id, user, verdict) in [
                 (5, "cat", "CHANGES_REQUESTED"),
                 (6, "dee", "COMMENTED"),
@@ -6382,7 +6380,7 @@ pub(crate) mod tests {
         let (mut harness, _, state) = pull_request_harness();
         let mut conflicting = overview(checks_of(&[], 1));
         // Conflicts, for a reader who may merge, light under the pointer.
-        conflicting.mergeable = perch_github::MergeableState::Conflicting;
+        conflicting.mergeable = perch_core::MergeableState::Conflicting;
         state
             .pull_request_overview
             .set(Some(Arc::new(conflicting.clone())));
@@ -6498,12 +6496,10 @@ pub(crate) mod tests {
     #[test]
     fn the_description_is_set_as_a_document() {
         let (mut harness, _, state) = pull_request_harness();
-        state
-            .discussion
-            .set(Some(Arc::new(perch_github::Discussion {
-                body: "## Summary\n\n## Changes".into(),
-                ..Default::default()
-            })));
+        state.discussion.set(Some(Arc::new(perch_core::Discussion {
+            body: "## Summary\n\n## Changes".into(),
+            ..Default::default()
+        })));
         harness.rebuild();
         harness.paint();
         let description = named(harness.root_id(), "card:description").expect("no description");
@@ -6537,12 +6533,10 @@ pub(crate) mod tests {
         use floem::style::Background;
 
         let (mut harness, _, state) = pull_request_harness();
-        state
-            .discussion
-            .set(Some(Arc::new(perch_github::Discussion {
-                body: "A paragraph long enough to wrap. ".repeat(200),
-                ..Default::default()
-            })));
+        state.discussion.set(Some(Arc::new(perch_core::Discussion {
+            body: "A paragraph long enough to wrap. ".repeat(200),
+            ..Default::default()
+        })));
         harness.rebuild();
         harness.paint();
         harness.rebuild();
@@ -6596,7 +6590,7 @@ pub(crate) mod tests {
         app.apply_with_review(
             crate::backend::Event::DiscussionReady {
                 item_id: item_id.clone(),
-                discussion: Arc::new(perch_github::Discussion::default()),
+                discussion: Arc::new(perch_core::Discussion::default()),
                 fetched_at: Some(fifteen_ago),
             },
             state,
@@ -6644,7 +6638,7 @@ pub(crate) mod tests {
         app.apply_with_review(
             crate::backend::Event::DiscussionReady {
                 item_id: item_id.clone(),
-                discussion: Arc::new(perch_github::Discussion::default()),
+                discussion: Arc::new(perch_core::Discussion::default()),
                 fetched_at: Some(now),
             },
             state,

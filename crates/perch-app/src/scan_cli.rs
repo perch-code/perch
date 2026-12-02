@@ -28,7 +28,7 @@ async fn scan(args: &[String]) {
         // and the enterprise host when the file has one. A config that
         // does not load leaves github.com alone, which is what the app
         // would count too.
-        let hosts = perch_github::Config::load().github_hosts();
+        let hosts = perch_core::Config::load().github_hosts();
         let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
         for root in args {
             print_root(&git, Path::new(root), None, &hosts).await;

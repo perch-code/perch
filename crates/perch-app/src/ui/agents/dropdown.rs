@@ -667,8 +667,8 @@ fn row(
             .is_some_and(|id| app.item(id).is_some());
     let subject = run.subject();
     let work = match run.mode {
-        perch_github::RunMode::Work => "Work · ",
-        perch_github::RunMode::Ask => "",
+        perch_core::RunMode::Work => "Work · ",
+        perch_core::RunMode::Ask => "",
     };
     let who = format!("{work}{}", run.backend_label());
     let status = run.status;
@@ -846,7 +846,7 @@ mod tests {
     use super::*;
 
     use floem::headless::HeadlessHarness;
-    use perch_github::RunStatus;
+    use perch_core::RunStatus;
 
     use crate::backend::Command;
     use crate::review::doc::CardId;
@@ -880,7 +880,7 @@ mod tests {
         let (mut harness, app, review, commands) = recording_window();
         let pr = (*review.item.get().unwrap()).clone();
         let mut other =
-            perch_github::Item::new("slatedb/slatedb", "2026-09-20T12:00:00Z".parse().unwrap());
+            perch_core::Item::new("slatedb/slatedb", "2026-09-20T12:00:00Z".parse().unwrap());
         other.id = "other".into();
         other.name = Some("other-branch".into());
         app.items.set(vec![pr, other]);
@@ -1069,8 +1069,8 @@ mod tests {
             ],
         );
         let mut failed = review_summary(3, &["attempt-claude"]);
-        failed.group.status = perch_github::ReviewGroupStatus::Failed;
-        failed.attempts[0].phase = perch_github::ReviewerPhase::Failed;
+        failed.group.status = perch_core::ReviewGroupStatus::Failed;
+        failed.attempts[0].phase = perch_core::ReviewerPhase::Failed;
         set_reviews(app, vec![failed]);
         open(&mut harness);
         sent(&mut commands);
@@ -1124,7 +1124,7 @@ mod tests {
     #[test]
     fn a_question_without_a_thread_opens_its_output() {
         let (mut harness, app, review, _) = window();
-        let mut run = AgentRunSummary::from_summary(&perch_github::RunSummary::from(&record(
+        let mut run = AgentRunSummary::from_summary(&perch_core::RunSummary::from(&record(
             "q",
             "pr",
             RunStatus::Completed,

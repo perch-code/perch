@@ -235,7 +235,7 @@ impl CheckRunState {
 
 /// `GET /repos/{owner}/{repo}/actions/runs`.
 #[derive(Debug, Deserialize)]
-pub(crate) struct WorkflowRunsPayload {
+pub struct WorkflowRunsPayload {
     #[serde(default)]
     pub workflow_runs: Vec<WorkflowRunPayload>,
 }

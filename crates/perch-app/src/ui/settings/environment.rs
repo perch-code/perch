@@ -123,7 +123,7 @@ fn connect_host(state: crate::state::AppState) -> Row {
                 "user@host:port",
                 "Connect",
                 move |typed| {
-                    let host = perch_github::config::normalize_host(&typed);
+                    let host = perch_core::config::normalize_host(&typed);
                     if let Some(why) = perch_engine::wire::remote::bad_host(host) {
                         state.complain(why);
                         return false;

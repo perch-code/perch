@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use floem::prelude::*;
 use floem::views::{Decorators, Stack};
-use perch_github::Setting;
+use perch_core::Setting;
 
 use super::controls::{self, choices, select, setting_text};
 use super::{Group, Page, Row};
@@ -164,7 +164,7 @@ fn config_file(page: &Page) -> Row {
 /// With the engine on a host, this Mac's own config.toml: where `[ui]`,
 /// `[display]`, `[keybindings]` and `[remote]` are kept.
 fn client_config_file(_page: &Page) -> Row {
-    let here = || perch_github::config::config_path();
+    let here = || perch_core::config::config_path();
     let control = move || {
         Stack::horizontal((
             controls::button(
@@ -197,7 +197,7 @@ fn client_config_file(_page: &Page) -> Row {
         move || {
             let path = here()
                 .map(
-                    |path| match path.strip_prefix(perch_github::config::home_dir()) {
+                    |path| match path.strip_prefix(perch_core::config::home_dir()) {
                         Ok(rest) => format!("~/{}", rest.display()),
                         Err(_) => path.display().to_string(),
                     },

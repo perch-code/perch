@@ -18,7 +18,7 @@ use floem::style::{CursorStyle, Style};
 use floem::text::TextOverflowChanged;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 use jiff::Timestamp;
-use perch_github::{CheckStatus, ReviewDecision};
+use perch_core::{CheckStatus, ReviewDecision};
 
 use crate::icons::SidebarIcon;
 use crate::review::cards::tip;
@@ -196,7 +196,7 @@ impl Face {
 
 /// The faces of who acted last, most recent first, as a look found them:
 /// the stack GitHub's inbox draws.
-pub fn participant_faces(participants: &[perch_github::Participant]) -> Vec<Face> {
+pub fn participant_faces(participants: &[perch_core::Participant]) -> Vec<Face> {
     participants
         .iter()
         .map(|p| Face::new(p.avatar_url.clone(), p.login.clone()))

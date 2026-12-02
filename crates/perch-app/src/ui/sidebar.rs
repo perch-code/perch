@@ -31,7 +31,7 @@ use crate::ui::widgets::{
     without_shortcuts, ShortcutHint,
 };
 use crate::update::UpdateStatus;
-use perch_github::Item;
+use perch_core::Item;
 
 /// The drawer, open.
 pub fn sidebar(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl IntoView {
@@ -542,9 +542,9 @@ pub(crate) fn show_tab(state: AppState, tab: SidebarTab) {
 
 /// A row of the drawer's list, as the next and previous item keys see it.
 enum Row {
-    Thread(Box<perch_github::Thread>),
+    Thread(Box<perch_core::Thread>),
     Item(Box<Item>),
-    Hit(perch_github::SearchHit),
+    Hit(perch_core::SearchHit),
 }
 
 impl Row {
@@ -997,7 +997,7 @@ fn inbox_menu(state: AppState, backend: Rc<Backend>) -> Menu {
     let kinds = set.clone();
     let current = f.inbox.kind;
     menu = menu.submenu("Type", move |mut sub| {
-        use perch_github::ItemKind;
+        use perch_core::ItemKind;
         sub = sub.icon(SidebarIcon::Filter);
         for (label, kind) in [
             ("Any", None),
@@ -1385,7 +1385,7 @@ pub fn resize_cursor_sheet(state: AppState) -> impl IntoView {
 mod tests {
     use super::*;
     use floem::headless::{HeadlessHarness, TestRoot};
-    use perch_github::{
+    use perch_core::{
         Issue, ItemSubject, Reason, Repository, Subject, SubjectKind, SubjectSnapshot,
         SubjectState, Thread,
     };
@@ -1421,7 +1421,7 @@ mod tests {
         let now = "2026-09-19T12:00:00Z".parse().unwrap();
         let mut item = Item::new(repo, now);
         item.id = id.into();
-        item.subject = Some(ItemSubject::PullRequest(perch_github::PullRequest {
+        item.subject = Some(ItemSubject::PullRequest(perch_core::PullRequest {
             number: 57,
             title: format!("Pull {id}"),
             html_url: String::new(),
@@ -1451,7 +1451,7 @@ mod tests {
             labels: vec![],
             assignees: vec![],
         }));
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "fence".into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -1471,7 +1471,7 @@ mod tests {
         let mut item = Item::new(repo, "2026-09-19T12:00:00Z".parse().unwrap());
         item.id = id.into();
         item.name = Some(format!("Branch {id}"));
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: id.into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -1669,15 +1669,15 @@ mod tests {
         harness.paint();
     }
 
-    fn ran(item_id: &str, at: &str) -> perch_github::ItemActivity {
-        perch_github::ItemActivity {
+    fn ran(item_id: &str, at: &str) -> perch_core::ItemActivity {
+        perch_core::ItemActivity {
             item_id: item_id.into(),
             at: at.parse().unwrap(),
-            event: perch_github::ActivityEvent::Run {
+            event: perch_core::ActivityEvent::Run {
                 run_id: "r".into(),
                 backend: "claude-code".into(),
-                mode: perch_github::RunMode::Work,
-                outcome: perch_github::ActivityOutcome::Completed,
+                mode: perch_core::RunMode::Work,
+                outcome: perch_core::ActivityOutcome::Completed,
                 files: Some(3),
             },
             read_at: None,
@@ -2869,11 +2869,11 @@ mod tests {
                 .as_mut()
                 .unwrap();
             snapshot.participants = Some(vec![
-                perch_github::Participant {
+                perch_core::Participant {
                     login: "zed".into(),
                     avatar_url: String::new(),
                 },
-                perch_github::Participant {
+                perch_core::Participant {
                     login: "someone".into(),
                     avatar_url: String::new(),
                 },
@@ -2900,7 +2900,7 @@ mod tests {
     fn a_rows_faces_are_who_acted_last_the_most_recent_in_front() {
         use floem::peniko::Brush;
         use floem::style::Background;
-        use perch_github::Participant;
+        use perch_core::Participant;
 
         let (mut harness, state) = harness();
         let who = |login: &str| Participant {

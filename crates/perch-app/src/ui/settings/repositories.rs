@@ -11,7 +11,7 @@ use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, dyn_stack, Decorators, Label, Scroll, Stack};
 use floem::AnyView;
-use perch_github::{Approvals, RepoConfig, RepoSetting, Setting, WorkGrantRecord};
+use perch_core::{Approvals, RepoConfig, RepoSetting, Setting, WorkGrantRecord};
 
 use super::controls::{self, dropdown, list_line, setting_text, split_list, toggle};
 use super::{Group, Page, Row};
@@ -28,7 +28,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             let identity = identity_of(repo);
             let mut rows = vec![name(page, repo, &identity)];
             rows.extend([root(page, &identity), base(page, &identity)]);
-            if !perch_github::is_local(&identity) {
+            if !perch_core::is_local(&identity) {
                 rows.push(sync_history(page, &identity));
             }
             rows.extend([
@@ -46,7 +46,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
                 .unwrap_or_default();
             // What the scan resolved, not just `github`: a root-only entry
             // whose checkout has a GitHub remote is that repository.
-            let whose = if perch_github::is_local(&identity) {
+            let whose = if perch_core::is_local(&identity) {
                 "Local only".to_string()
             } else {
                 identity.clone()
@@ -124,7 +124,7 @@ pub(super) fn identity_of(repo: &RepoConfig) -> String {
         Some(identity) => identity.to_string(),
         None => format!(
             "{}/{}",
-            perch_github::config::LOCAL_OWNER,
+            perch_core::config::LOCAL_OWNER,
             repo.display_name()
         ),
     }
@@ -195,7 +195,7 @@ fn name(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
     // name, whether the file says `github` or the scan read it off the
     // root's remote. A local one's name is its identity, `local/<name>`,
     // so a rename here would lose track of its items and work.
-    if perch_github::is_local(identity) {
+    if perch_core::is_local(identity) {
         let shown = {
             let (page, identity) = (page.clone(), identity.to_string());
             move || {

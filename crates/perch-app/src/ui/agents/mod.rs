@@ -406,10 +406,10 @@ mod tests {
     use super::*;
     use floem::headless::{HeadlessHarness, TestRoot};
 
-    fn running_record() -> perch_github::RunRecord {
-        perch_github::RunRecord {
+    fn running_record() -> perch_core::RunRecord {
+        perch_core::RunRecord {
             id: "stream".into(),
-            owner: perch_github::RunOwner::Unavailable {
+            owner: perch_core::RunOwner::Unavailable {
                 legacy_thread_id: None,
             },
             backend: "claude-code".into(),
@@ -418,12 +418,12 @@ mod tests {
             requested_effort: "high".into(),
             effort: "high".into(),
             original_request: "Explain the scheduler".into(),
-            status: perch_github::RunStatus::Running,
+            status: perch_core::RunStatus::Running,
             queued_at: "2026-09-19T10:00:00Z".parse().unwrap(),
             started_at: Some("2026-09-19T10:00:01Z".parse().unwrap()),
             latest_activity: Some("Reading the queue".into()),
             last_event_sequence: 1,
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         }
     }
 
@@ -440,7 +440,7 @@ mod tests {
         harness.rebuild();
         assert!(!app.agents_clock_armed.get());
 
-        app.merge_agent_runs([perch_github::RunSummary::from(&running_record())]);
+        app.merge_agent_runs([perch_core::RunSummary::from(&running_record())]);
         harness.rebuild();
         assert!(app.agents_clock_armed.get());
     }
@@ -475,21 +475,21 @@ mod tests {
         assert!(!app.agents_clock_armed.get());
 
         let mut preparing = test_support::review(1, &[]);
-        preparing.group.status = perch_github::ReviewGroupStatus::Preparing;
+        preparing.group.status = perch_core::ReviewGroupStatus::Preparing;
         test_support::set_reviews(app, vec![preparing.clone()]);
         harness.rebuild();
         assert!(app.agents_clock_armed.get());
         assert!(step_clock(app));
 
         let mut reconciling = preparing.clone();
-        reconciling.group.status = perch_github::ReviewGroupStatus::Reconciling;
+        reconciling.group.status = perch_core::ReviewGroupStatus::Reconciling;
         test_support::set_reviews(app, vec![reconciling]);
         harness.rebuild();
         assert!(step_clock(app));
         assert!(app.agents_clock_armed.get());
 
         let mut done = preparing;
-        done.group.status = perch_github::ReviewGroupStatus::Completed;
+        done.group.status = perch_core::ReviewGroupStatus::Completed;
         test_support::set_reviews(app, vec![done]);
         harness.rebuild();
         assert!(!step_clock(app));
@@ -501,21 +501,21 @@ mod tests {
         let (mut harness, app, review, _commands) = test_support::window();
         let done_group = test_support::review(1, &["a1"]);
         let mut active_group = test_support::review(2, &["a2", "a3"]);
-        active_group.group.status = perch_github::ReviewGroupStatus::Reviewing;
-        active_group.attempts[0].phase = perch_github::ReviewerPhase::Queued;
-        active_group.attempts[1].phase = perch_github::ReviewerPhase::Reviewing;
+        active_group.group.status = perch_core::ReviewGroupStatus::Reviewing;
+        active_group.attempts[0].phase = perch_core::ReviewerPhase::Queued;
+        active_group.attempts[1].phase = perch_core::ReviewerPhase::Reviewing;
 
         let thread = test_support::thread("t-finding", "Null dereference", 12);
         let when = test_support::at("2026-09-19T10:00:00Z");
         let finding = crate::review::model::ReviewFindingSummary {
-            finding: perch_github::Finding {
+            finding: perch_core::Finding {
                 id: "f-1".into(),
                 item_id: "pr".into(),
                 stable_key: "f-1".into(),
                 thread_id: "t-finding".into(),
                 created_group_id: Some("group-1".into()),
-                disposition: perch_github::FindingDisposition::Open,
-                verification: perch_github::FindingVerification::Present,
+                disposition: perch_core::FindingDisposition::Open,
+                verification: perch_core::FindingVerification::Present,
                 dismissal_reason: None,
                 possible_duplicate_of: None,
                 duplicate_of: None,
@@ -526,7 +526,7 @@ mod tests {
                 created_at: when,
                 updated_at: when,
             },
-            severity: perch_github::FindingSeverity::High,
+            severity: perch_core::FindingSeverity::High,
             attributions: Vec::new(),
             seen_in_reviews: vec![1],
             backend: Some("claude-code".into()),
@@ -546,7 +546,7 @@ mod tests {
         let mut other = test_support::review(1, &["o1"]);
         other.group.id = "other-group".into();
         other.group.item_id = "other-pr".into();
-        other.group.status = perch_github::ReviewGroupStatus::Reviewing;
+        other.group.status = perch_core::ReviewGroupStatus::Reviewing;
         app.apply_with_review(
             crate::backend::Event::ReviewGroupUpdated {
                 item_id: "other-pr".into(),
@@ -556,7 +556,7 @@ mod tests {
         );
         // Update on the open PR whose button text (`0 of 2 complete`) and
         // original finding group (`group-1`) did not change.
-        active_group.attempts[0].phase = perch_github::ReviewerPhase::Reviewing;
+        active_group.attempts[0].phase = perch_core::ReviewerPhase::Reviewing;
         app.apply_with_review(
             crate::backend::Event::ReviewGroupUpdated {
                 item_id: "pr".into(),
@@ -598,13 +598,13 @@ pub(crate) mod test_support {
     pub(crate) fn record(
         id: &str,
         item: &str,
-        status: perch_github::RunStatus,
+        status: perch_core::RunStatus,
         minute: u32,
-    ) -> perch_github::RunRecord {
+    ) -> perch_core::RunRecord {
         let when = at(&format!("2026-09-19T10:{minute:02}:00Z"));
-        perch_github::RunRecord {
+        perch_core::RunRecord {
             id: id.into(),
-            owner: perch_github::RunOwner::Discussion {
+            owner: perch_core::RunOwner::Discussion {
                 item_id: item.into(),
                 thread_id: format!("t-{id}"),
                 request_id: format!("r-{id}"),
@@ -618,10 +618,10 @@ pub(crate) mod test_support {
             started_at: Some(when),
             ended_at: (!matches!(
                 status,
-                perch_github::RunStatus::Running | perch_github::RunStatus::Queued
+                perch_core::RunStatus::Running | perch_core::RunStatus::Queued
             ))
             .then_some(when),
-            ..perch_github::RunRecord::default()
+            ..perch_core::RunRecord::default()
         }
     }
 
@@ -629,21 +629,21 @@ pub(crate) mod test_support {
     pub(crate) fn reviewer(
         run: &str,
         attempt: &str,
-        status: perch_github::RunStatus,
+        status: perch_core::RunStatus,
         minute: u32,
-    ) -> perch_github::RunRecord {
-        perch_github::RunRecord {
-            owner: perch_github::RunOwner::Review {
+    ) -> perch_core::RunRecord {
+        perch_core::RunRecord {
+            owner: perch_core::RunOwner::Review {
                 item_id: "pr".into(),
                 reviewer_run_id: attempt.into(),
             },
-            purpose: perch_github::comments::RunPurpose::WorktreeReview,
+            purpose: perch_core::comments::RunPurpose::WorktreeReview,
             ..record(run, "pr", status, minute)
         }
     }
 
-    pub(crate) fn add(app: AppState, records: &[perch_github::RunRecord]) {
-        app.merge_agent_runs(records.iter().map(perch_github::RunSummary::from));
+    pub(crate) fn add(app: AppState, records: &[perch_core::RunRecord]) {
+        app.merge_agent_runs(records.iter().map(perch_core::RunSummary::from));
     }
 
     /// Review `number` of `pr`, `group-{number}`, with an attempt for each
@@ -670,18 +670,18 @@ pub(crate) mod test_support {
     }
 
     /// A thread on `src/a.rs` at `line` saying `body`.
-    pub(crate) fn thread(id: &str, body: &str, line: u32) -> perch_github::CommentThread {
+    pub(crate) fn thread(id: &str, body: &str, line: u32) -> perch_core::CommentThread {
         let when = at("2026-09-19T10:00:00Z");
-        perch_github::CommentThread {
+        perch_core::CommentThread {
             id: id.into(),
             worktree_id: "pr".into(),
-            origin: perch_github::ThreadOrigin::Local,
+            origin: perch_core::ThreadOrigin::Local,
             github_id: None,
-            anchor: Some(perch_github::Anchor {
+            anchor: Some(perch_core::Anchor {
                 path: "src/a.rs".into(),
                 start_line: line,
                 line,
-                side: perch_github::Side::Right,
+                side: perch_core::Side::Right,
                 commit_sha: "head".into(),
             }),
             outdated: false,
@@ -689,11 +689,11 @@ pub(crate) mod test_support {
             node_id: None,
             can_resolve: false,
             created_at: when,
-            messages: vec![perch_github::CommentMessage {
+            messages: vec![perch_core::CommentMessage {
                 id: format!("{id}-m"),
                 thread_id: id.into(),
-                origin: perch_github::ThreadOrigin::Local,
-                author: perch_github::Author::User,
+                origin: perch_core::ThreadOrigin::Local,
+                author: perch_core::Author::User,
                 body: body.into(),
                 created_at: when,
                 run: None,
@@ -734,9 +734,9 @@ pub(crate) mod test_support {
         let app = AppState::new();
         let state = ReviewState::new();
         let pull = crate::review::header::tests::pull_request(812);
-        let mut item = perch_github::Item::new("slatedb/slatedb", at("2026-09-20T12:00:00Z"));
+        let mut item = perch_core::Item::new("slatedb/slatedb", at("2026-09-20T12:00:00Z"));
         item.id = "pr".into();
-        item.subject = Some(perch_github::ItemSubject::PullRequest(pull.clone()));
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pull.clone()));
         app.items.set(vec![item.clone()]);
         app.open_item.set(Some("pr".into()));
         state.item.set(Some(Arc::new(item)));

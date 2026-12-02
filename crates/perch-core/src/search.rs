@@ -64,7 +64,7 @@ pub struct SearchPage {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct SearchPayload {
+pub struct SearchPayload {
     #[serde(default)]
     total_count: u64,
     #[serde(default)]
@@ -102,7 +102,7 @@ struct PullRef {
 impl SearchPayload {
     /// The page, and whether one after it, `page` of `per_page`, would
     /// have anything.
-    pub(crate) fn into_page(self, page: u32, per_page: u32) -> SearchPage {
+    pub fn into_page(self, page: u32, per_page: u32) -> SearchPage {
         let shown = u64::from(page) * u64::from(per_page);
         let more = shown < self.total_count.min(SEARCH_RESULT_CAP);
         let hits = self

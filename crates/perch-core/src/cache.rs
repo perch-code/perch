@@ -27,7 +27,17 @@ mod history_store;
 mod item_changes;
 mod review_store;
 
-pub use history_store::{history_subject_id, HISTORY_SUBJECT_ID_PREFIX};
+pub use history_store::{
+    history_subject_id, history_subject_id_for_kind, HISTORY_SUBJECT_ID_PREFIX,
+};
+
+/// Key prefix for per-forge notification polling cursors / ETags in `meta`.
+pub const NOTIFICATIONS_CURSOR_PREFIX: &str = "notifications_cursor:";
+
+/// `meta` key storing the notification polling cursor or ETag for `forge_id`.
+pub fn notifications_cursor_key(forge_id: &str) -> String {
+    format!("{NOTIFICATIONS_CURSOR_PREFIX}{forge_id}")
+}
 
 /// The shape of the tables. Version 18 adds durable worktree-review history
 /// and repeat-review reconciliation records on top of the run schema. Version
@@ -52,10 +62,13 @@ pub use history_store::{history_subject_id, HISTORY_SUBJECT_ID_PREFIX};
 /// Work run's requests as it was admitted. Version 39 stores GitHub
 /// history snapshots for the archive. Version 40 caches model-rewritten
 /// PR and issue descriptions. Version 41 seeds local worktree summaries
-/// from their source issues. Schemas 13 through 23
+/// from their source issues. Version 42 adds per-forge metadata columns
+/// (`forge_id` on notification tables, `remote_id` on comment tables, and
+/// per-forge notification cursor keys in `meta`) so multiple forges can
+/// share one cache without collisions. Schemas 13 through 23
 /// migrate in place so local conversations and agent history are never
 /// discarded.
-pub const SCHEMA_VERSION: u32 = 41;
+pub const SCHEMA_VERSION: u32 = 42;
 
 const DESCRIPTION_REWRITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS description_rewrites (
@@ -350,7 +363,8 @@ CREATE TABLE comment_threads (
     resolved       INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL,
     node_id        TEXT,
-    can_resolve    INTEGER NOT NULL DEFAULT 0
+    can_resolve    INTEGER NOT NULL DEFAULT 0,
+    remote_id      TEXT
 );
 CREATE INDEX comment_threads_worktree ON comment_threads(worktree_id);
 CREATE TABLE discussions (
@@ -386,14 +400,16 @@ CREATE TABLE IF NOT EXISTS threads (
     position    INTEGER NOT NULL UNIQUE,
     id          TEXT PRIMARY KEY,
     updated_at  TEXT NOT NULL,
-    json        TEXT NOT NULL
+    json        TEXT NOT NULL,
+    forge_id    TEXT NOT NULL DEFAULT 'github'
 );
 "#;
 
 const NOTIFICATION_DISMISSAL_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS notification_dismissals (
     thread_id   TEXT PRIMARY KEY,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    forge_id    TEXT NOT NULL DEFAULT 'github'
 );
 "#;
 
@@ -487,7 +503,8 @@ CREATE TABLE comment_messages (
     node_id        TEXT,
     html_url       TEXT,
     diff_hunk      TEXT,
-    reactions_json TEXT
+    reactions_json TEXT,
+    remote_id      TEXT
 );
 CREATE INDEX comment_messages_thread ON comment_messages(thread_id);
 "#;
@@ -593,6 +610,7 @@ fn initialize_schema(conn: &mut Connection) -> Result<CacheOpen, CacheError> {
             38 => tx.execute_batch(history_store::HISTORY_SCHEMA)?,
             39 => tx.execute_batch(DESCRIPTION_REWRITE_SCHEMA)?,
             40 => add_worktree_summary(&tx)?,
+            41 => add_multi_forge_columns(&tx)?,
             other => return Err(CacheError::UnsupportedSchema { found: other }),
         }
         from += 1;
@@ -606,6 +624,53 @@ fn initialize_schema(conn: &mut Connection) -> Result<CacheOpen, CacheError> {
         from: version,
         to: SCHEMA_VERSION,
     })
+}
+
+fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, CacheError> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    Ok(present)
+}
+
+fn add_multi_forge_columns(tx: &Transaction<'_>) -> Result<(), CacheError> {
+    if !has_column(tx, "threads", "forge_id")? {
+        tx.execute(
+            "ALTER TABLE threads ADD COLUMN forge_id TEXT NOT NULL DEFAULT 'github'",
+            [],
+        )?;
+    }
+    if !has_column(tx, "notification_dismissals", "forge_id")? {
+        tx.execute(
+            "ALTER TABLE notification_dismissals ADD COLUMN forge_id TEXT NOT NULL DEFAULT 'github'",
+            [],
+        )?;
+    }
+    if !has_column(tx, "comment_threads", "remote_id")? {
+        tx.execute("ALTER TABLE comment_threads ADD COLUMN remote_id TEXT", [])?;
+    }
+    tx.execute(
+        "UPDATE comment_threads SET remote_id = github_id WHERE remote_id IS NULL AND github_id IS NOT NULL",
+        [],
+    )?;
+    if !has_column(tx, "comment_messages", "remote_id")? {
+        tx.execute("ALTER TABLE comment_messages ADD COLUMN remote_id TEXT", [])?;
+    }
+    tx.execute(
+        "UPDATE comment_messages SET remote_id = github_id WHERE remote_id IS NULL AND github_id IS NOT NULL",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO meta (key, value)
+         SELECT ?1, value FROM meta WHERE key = ?2",
+        params![
+            notifications_cursor_key("github"),
+            NOTIFICATIONS_LAST_MODIFIED_KEY
+        ],
+    )?;
+    Ok(())
 }
 
 /// Legacy steps a run with step events of its own was given by
@@ -1041,7 +1106,7 @@ fn sql_ts_key(col: &str) -> String {
     )
 }
 
-pub(crate) fn ingest_review_threads(
+pub fn ingest_review_threads(
     conn: &Connection,
     item_id: &str,
     incoming: &[CommentThread],

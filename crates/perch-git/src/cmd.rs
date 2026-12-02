@@ -39,17 +39,22 @@ const TOKEN_ENV: &str = "PERCH_GIT_TOKEN";
 /// askpass off so the reader is not asked instead. Perch's own git only
 /// talks to github.com (`RepoId::clone_url`); an enterprise remote is
 /// fetched with the reader's git.
-fn credential_args() -> [String; 6] {
+fn credential_args_for(host: &str, username: &str) -> [String; 6] {
     [
         "-c".into(),
         "credential.helper=".into(),
         "-c".into(),
-        "credential.https://github.com.helper=".into(),
+        format!("credential.https://{host}.helper="),
         "-c".into(),
         format!(
-            "credential.https://github.com.helper=!f() {{ echo username=x-access-token; echo password=${TOKEN_ENV}; }}; f"
+            "credential.https://{host}.helper=!f() {{ echo username={username}; echo password=${TOKEN_ENV}; }}; f"
         ),
     ]
+}
+
+#[cfg(test)]
+fn credential_args() -> [String; 6] {
+    credential_args_for("github.com", "x-access-token")
 }
 
 /// The arguments with `--ignore-submodules=dirty` after a `status` or
@@ -99,6 +104,9 @@ pub struct Git {
     /// Shared by every clone, so a token taken up after launch reaches
     /// the git commands already in flight from the same `Preparer`.
     token: Arc<RwLock<Option<String>>>,
+    /// Host and username used for the scoped HTTPS credential helper.
+    credential_host: String,
+    credential_username: String,
     /// The reader's own git, for a command in one of their clones: their
     /// credential helpers and none of Perch's token.
     plain: bool,
@@ -106,8 +114,21 @@ pub struct Git {
 
 impl Git {
     pub fn new(token: Option<String>) -> Self {
+        Self::for_host("github.com", "x-access-token", token)
+    }
+
+    /// Git configured with an HTTPS credential helper scoped strictly to
+    /// `https://<host>` with the forge's expected username (`x-access-token`
+    /// for GitHub, `oauth2` for GitLab, `x-token-auth` for Bitbucket).
+    pub fn for_host(
+        host: impl Into<String>,
+        username: impl Into<String>,
+        token: Option<String>,
+    ) -> Self {
         Self {
             token: Arc::new(RwLock::new(token)),
+            credential_host: host.into().to_ascii_lowercase(),
+            credential_username: username.into(),
             plain: false,
         }
     }
@@ -121,6 +142,8 @@ impl Git {
     pub fn plain() -> Self {
         Self {
             token: Arc::new(RwLock::new(None)),
+            credential_host: "github.com".into(),
+            credential_username: "x-access-token".into(),
             plain: true,
         }
     }
@@ -343,7 +366,10 @@ impl Git {
             command.current_dir(cwd);
         }
         if !self.plain {
-            command.args(credential_args());
+            command.args(credential_args_for(
+                &self.credential_host,
+                &self.credential_username,
+            ));
         }
         command.args(guard_submodules(args));
         // Never let git block on an interactive prompt inside a GUI app.
