@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use perch_github::{AgentConfig, DescriptionRewriteRecord, Issue, PullRequest};
@@ -163,13 +163,13 @@ fn summary_effort(agent: &AgentConfig) -> perch_agent::Effort {
 
 enum Target {
     Pull {
-        pull: PullRequest,
+        pull: Arc<PullRequest>,
         body: String,
         worktree: PathBuf,
         merge_base: String,
     },
     Issue {
-        issue: Issue,
+        issue: Box<Issue>,
         workdir: PathBuf,
     },
 }
@@ -188,18 +188,16 @@ pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
             if let Some(pr) = open.pull_request.as_ref() {
                 let body = open.body.as_ref()?.clone();
                 Some(Target::Pull {
-                    pull: (**pr).clone(),
+                    pull: pr.clone(),
                     body,
                     worktree: open.checkout.worktree.clone(),
                     merge_base: open.checkout.merge_base.clone(),
                 })
-            } else if let Some(issue_and_comments) = open.issue.as_ref() {
-                Some(Target::Issue {
-                    issue: issue_and_comments.0.clone(),
+            } else {
+                open.issue.as_ref().map(|issue_and_comments| Target::Issue {
+                    issue: Box::new(issue_and_comments.0.clone()),
                     workdir: std::env::temp_dir(),
                 })
-            } else {
-                None
             }
         });
         let Some(target) = target else {
@@ -316,7 +314,7 @@ pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
                 return None;
             }
             Some(Target::Pull {
-                pull: (**pr).clone(),
+                pull: pr.clone(),
                 body,
                 worktree: open.checkout.worktree.clone(),
                 merge_base: open.checkout.merge_base.clone(),
@@ -328,7 +326,7 @@ pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
                 std::env::temp_dir()
             };
             Some(Target::Issue {
-                issue: issue_and_comments.0.clone(),
+                issue: Box::new(issue_and_comments.0.clone()),
                 workdir,
             })
         } else {
@@ -502,7 +500,7 @@ async fn run_rewrite(
                 &stat,
                 &diff,
             );
-            (pull.title, worktree, prompt)
+            (pull.title.clone(), worktree, prompt)
         }
         Target::Issue { issue, workdir } => {
             let prompt = issue_prompt(system_prompt, &issue);

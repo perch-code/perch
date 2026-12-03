@@ -173,7 +173,7 @@ fn events_cross_the_wire_whole() {
 
     let Event::GitHubPreview { key, answer } = round_trip(&Event::GitHubPreview {
         key: "subject:a/b#7".into(),
-        answer: LinkPreviewAnswer::Found(perch_github::GitHubPreview::Issue {
+        answer: LinkPreviewAnswer::Found(Box::new(perch_github::GitHubPreview::Issue {
             repo: "a/b".into(),
             number: 7,
             title: "Fix bug".into(),
@@ -185,7 +185,7 @@ fn events_cross_the_wire_whole() {
             body_excerpt: "Details".into(),
             labels: Vec::new(),
             comments: 2,
-        }),
+        })),
     }) else {
         panic!("not a github preview");
     };
@@ -450,7 +450,12 @@ fn a_command_is_fenced_as_it_is_sent_not_when_the_loop_gets_to_it() {
     let fence = window.archive_item("b");
     let fenced: Vec<Fenced> = std::iter::from_fn(|| commands.try_recv().ok())
         .filter_map(|inbound| match inbound {
-            Inbound::Command(_, Command::SetScope { .. } | Command::ArchiveItem { .. }, fenced) => {
+            Inbound::Command(_, command, fenced)
+                if matches!(
+                    *command,
+                    Command::SetScope { .. } | Command::ArchiveItem { .. }
+                ) =>
+            {
                 Some(fenced)
             }
             _ => None,
@@ -537,10 +542,7 @@ fn engine_with(dir: &Path, prepare: impl FnOnce(&Ctx)) -> (Engine, String) {
     };
     let hub = Arc::new(Hub::new(tx, Lifetime::Service, fencing));
     let router = hub.clone();
-    ctx.events = EventSender::to(move |window, event| {
-        router.route(window, event);
-        Ok(())
-    });
+    ctx.events = EventSender::to_sink(move |window, event| router.route(window, event));
     tokio::spawn(command_loop(ctx, commands));
     (
         Engine {
@@ -1170,10 +1172,7 @@ async fn a_hung_notification_poll_does_not_block_open_reference() {
     };
     let hub = Arc::new(Hub::new(tx, Lifetime::Service, fencing));
     let router = hub.clone();
-    ctx.events = EventSender::to(move |window, event| {
-        router.route(window, event);
-        Ok(())
-    });
+    ctx.events = EventSender::to_sink(move |window, event| router.route(window, event));
     tokio::spawn(command_loop(ctx, commands));
     let engine = Engine {
         hub,

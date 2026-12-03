@@ -21,6 +21,17 @@ pub fn build_registry(
 
     for forge_cfg in config.resolved_forges() {
         match forge_cfg.kind {
+            ForgeKind::GitHub if !forge_cfg.host.eq_ignore_ascii_case(GITHUB_COM) => {
+                summaries.push(ForgeSummary {
+                    id: forge_cfg.id,
+                    kind: forge_cfg.kind,
+                    host: forge_cfg.host,
+                    capabilities: ForgeCapabilities::empty(),
+                    auth_status: ForgeAuthStatus::Error {
+                        message: "GitHub Enterprise API connections are not supported yet".into(),
+                    },
+                });
+            }
             ForgeKind::GitHub => {
                 if let Some(client) = &github {
                     let forge: Arc<dyn Forge> = Arc::new(GitHubForge::new(
@@ -106,10 +117,35 @@ pub fn build_registry(
 /// Probe every registered forge's `viewer()` endpoint to produce live
 /// `ForgeSummary` statuses (`Connected { viewer }`, `Unauthorized`,
 /// `AccessExpired`, or `Error`).
-pub async fn probe_forge_summaries(registry: &ForgeRegistry) -> Vec<ForgeSummary> {
-    let mut summaries = Vec::new();
-    for forge in registry.iter() {
-        let auth_status = match forge.viewer().await {
+pub async fn probe_forge_summaries(
+    registry: &ForgeRegistry,
+    summaries: Vec<ForgeSummary>,
+) -> Vec<ForgeSummary> {
+    probe_with_updates(registry, summaries, |_| {}).await
+}
+
+pub(crate) async fn probe_with_updates(
+    registry: &ForgeRegistry,
+    mut summaries: Vec<ForgeSummary>,
+    mut publish: impl FnMut(&[ForgeSummary]),
+) -> Vec<ForgeSummary> {
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, summary) in summaries.iter().enumerate() {
+        if !matches!(summary.auth_status, ForgeAuthStatus::Connected { .. }) {
+            continue;
+        }
+        let Some(forge) = registry.by_id(&summary.id).filter(|f| {
+            f.id() == &summary.id && f.kind() == summary.kind && f.host() == summary.host
+        }) else {
+            continue;
+        };
+        probes.spawn(async move { (index, forge.viewer().await) });
+    }
+    while let Some(probe) = probes.join_next().await {
+        let Ok((index, result)) = probe else {
+            continue;
+        };
+        summaries[index].auth_status = match result {
             Ok(viewer) => ForgeAuthStatus::Connected {
                 viewer: (!viewer.login.is_empty()).then_some(viewer.login),
             },
@@ -121,13 +157,7 @@ pub async fn probe_forge_summaries(registry: &ForgeRegistry) -> Vec<ForgeSummary
                 message: err.to_string(),
             },
         };
-        summaries.push(ForgeSummary {
-            id: forge.id().clone(),
-            kind: forge.kind(),
-            host: forge.host().to_string(),
-            capabilities: forge.capabilities(),
-            auth_status,
-        });
+        publish(&summaries);
     }
     summaries
 }
@@ -162,6 +192,36 @@ pub fn forge_for_repo_identity(
 mod tests {
     use super::*;
     use perch_core::ItemKind;
+
+    #[tokio::test]
+    async fn enterprise_hosts_keep_their_error_without_using_the_public_client() {
+        let config = Config::parse(
+            r#"
+            github_host = "legacy.example"
+            [forge.providers.work]
+            kind = "github"
+            host = "github.internal"
+        "#,
+        )
+        .unwrap();
+        let public = Arc::new(GitHub::with_base_uri("test", "http://127.0.0.1:1").unwrap());
+        let (registry, summaries) = build_registry(&config, Some(public));
+        assert_eq!(registry.hosts(), vec![GITHUB_COM]);
+        for host in ["github.internal", "legacy.example"] {
+            assert!(config.github_hosts().iter().any(|h| h == host));
+            let entry = summaries.iter().find(|s| s.host == host).unwrap();
+            assert!(matches!(entry.auth_status, ForgeAuthStatus::Error { .. }));
+            assert!(entry.capabilities.is_empty());
+        }
+        let (registry, offline) = build_registry(&config, None);
+        assert!(offline
+            .iter()
+            .any(|s| s.host == GITHUB_COM && s.auth_status == ForgeAuthStatus::Unconfigured));
+        assert_eq!(
+            probe_forge_summaries(&registry, offline.clone()).await,
+            offline
+        );
+    }
 
     #[tokio::test]
     async fn mixed_forge_config_builds_registry_for_github_gitlab_and_bitbucket() {

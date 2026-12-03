@@ -2951,7 +2951,7 @@ fn event_target(
                 .with_untracked(|i| i.as_ref().map(|i| i.repo_full_name.clone()))
                 .unwrap_or_default();
             let preview = (!repo.is_empty()).then(|| Preview::Commit {
-                state,
+                state: Rc::new(state),
                 repo,
                 sha: sha.clone(),
                 url: link.clone(),

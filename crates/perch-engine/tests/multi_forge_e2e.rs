@@ -98,6 +98,10 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         header_name = "cf-access-token"
         header_command = ["sh", "-c", "printf 'e2e-jwt'"]
 
+        [forge.providers.enterprise]
+        kind = "github"
+        host = "enterprise.example"
+
         [forge.providers.bb-cloud]
         kind = "bitbucket_cloud"
         host = "bitbucket.org"
@@ -125,9 +129,9 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     assert!(config.warnings.is_empty(), "{:?}", config.warnings);
 
     let gh_client = Arc::new(GitHub::with_base_uri("gh-e2e", &gh_base).unwrap());
-    let (registry, summaries) = build_registry(&config, Some(gh_client));
+    let (registry, mut summaries) = build_registry(&config, Some(gh_client));
     assert_eq!(registry.len(), 3);
-    assert_eq!(summaries.len(), 3);
+    assert_eq!(summaries.len(), 4);
 
     // 1. All three forges authenticate independently in one session.
     let (gh_forge, gh_key) = forge_for_repo_identity(&registry, &config, "acme/service").unwrap();
@@ -144,8 +148,21 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     assert_eq!(gl_forge.viewer().await.unwrap().login, "gl-user");
     assert_eq!(bb_forge.viewer().await.unwrap().login, "bb-user");
 
-    let probed = perch_engine::forges::probe_forge_summaries(&registry).await;
-    assert_eq!(probed.len(), 3);
+    let mut failed = summaries
+        .iter()
+        .find(|s| s.host == "gitlab.internal.example")
+        .unwrap()
+        .clone();
+    failed.id = perch_core::ForgeId::new(failed.id.as_str().to_uppercase());
+    failed.auth_status = perch_forge::ForgeAuthStatus::Error {
+        message: "invalid provider".into(),
+    };
+    summaries.push(failed.clone());
+    let probed = perch_engine::forges::probe_forge_summaries(&registry, summaries).await;
+    assert_eq!(probed.len(), 5);
+    assert_eq!(probed.last(), Some(&failed));
+    assert!(probed.iter().any(|s| s.host == "enterprise.example"
+        && matches!(s.auth_status, perch_forge::ForgeAuthStatus::Error { .. })));
     assert!(probed.iter().any(|s| {
         s.host == "gitlab.internal.example"
             && s.auth_status

@@ -465,6 +465,7 @@ impl GitHub {
     /// How big a repository is, in kilobytes, as GitHub counts it: about
     /// what a full clone downloads.
     pub async fn repository_size_kb(&self, repo_full_name: &str) -> Result<u64, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         #[derive(serde::Deserialize)]
         struct Repository {
             #[serde(default)]
@@ -485,6 +486,7 @@ impl GitHub {
         repo_full_name: &str,
         number: u64,
     ) -> Result<PullRequest, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let body = self
             .get_text(&format!("/repos/{repo_full_name}/pulls/{number}"))
             .await?;
@@ -570,6 +572,7 @@ impl GitHub {
         repo_full_name: &str,
         branch: &str,
     ) -> Result<bool, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let encoded =
             percent_encoding::utf8_percent_encode(branch, percent_encoding::NON_ALPHANUMERIC);
         let body = self
@@ -664,14 +667,14 @@ impl GitHub {
         number: u64,
         state: &'static str,
     ) -> Result<PullRequest, Error> {
-        let (owner, name) = repo_parts(repo_full_name)?;
+        let repo_full_name = repo_slug(repo_full_name)?;
 
         #[derive(serde::Serialize)]
         struct Request {
             state: &'static str,
         }
 
-        let path = format!("/repos/{owner}/{name}/pulls/{number}");
+        let path = format!("/repos/{repo_full_name}/pulls/{number}");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
         let response = self
@@ -778,6 +781,9 @@ impl GitHub {
     /// casing of its repository's name, and keep no answer to a read of it
     /// asked before.
     pub fn forget_pull_request(&self, repo_full_name: &str, number: u64) {
+        let Some(repo_full_name) = github_repo_slug(repo_full_name) else {
+            return;
+        };
         self.responses
             .lock()
             .unwrap()
@@ -1030,7 +1036,7 @@ impl GitHub {
         if title.trim().is_empty() {
             return Err(Error::Decode("an issue requires a title".into()));
         }
-        let (owner, name) = repo_parts(repo_full_name)?;
+        let repo_full_name = repo_slug(repo_full_name)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -1040,7 +1046,7 @@ impl GitHub {
             labels: &'a [&'a str],
         }
 
-        let path = format!("/repos/{owner}/{name}/issues");
+        let path = format!("/repos/{repo_full_name}/issues");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
         let response = self
@@ -1073,6 +1079,7 @@ impl GitHub {
         &self,
         repo_full_name: &str,
     ) -> Result<Vec<WorkflowRunPayload>, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let body = self
             .get_text(&format!(
                 "/repos/{repo_full_name}/actions/runs?per_page=100"
@@ -1095,6 +1102,7 @@ impl GitHub {
         branch: &str,
         created: &str,
     ) -> Result<Vec<WorkflowRunPayload>, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let branch =
             percent_encoding::utf8_percent_encode(branch, percent_encoding::NON_ALPHANUMERIC);
         let body = self
@@ -1120,6 +1128,7 @@ impl GitHub {
         repo_full_name: &str,
         number: u64,
     ) -> Result<Discussion, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let base = format!("/repos/{repo_full_name}");
         let pull_path = format!("{base}/pulls/{number}");
         let comments_path = format!("{base}/issues/{number}/comments");
@@ -1219,6 +1228,7 @@ impl GitHub {
         number: u64,
         reviews: &[Review],
     ) -> Result<Vec<PullEvent>, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let raw: Vec<serde_json::Value> = self
             .list_first_and_newest_pages(
                 &format!("/repos/{repo_full_name}/issues/{number}/timeline"),
@@ -1401,6 +1411,7 @@ impl GitHub {
         headline: &str,
         body: &str,
     ) -> Result<String, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         if headline.trim().is_empty() {
             return Err(Error::Decode("a commit needs a message".into()));
         }
@@ -1720,7 +1731,7 @@ impl GitHub {
             "variables": {
                 "owner": owner,
                 "name": name,
-                "search": crate::references::search_terms(repo_full_name, query),
+                "search": crate::references::search_terms(&format!("{owner}/{name}"), query),
                 "first": first.clamp(1, 100),
                 "number": number.unwrap_or(1),
                 "byNumber": number.is_some(),
@@ -1745,6 +1756,7 @@ impl GitHub {
     /// numbers the two together. One is refused here, so nothing that calls
     /// this can store a pull request as an issue.
     pub async fn fetch_issue(&self, repo_full_name: &str, number: u64) -> Result<Issue, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let body = self
             .get_text(&format!("/repos/{repo_full_name}/issues/{number}"))
             .await?;
@@ -1768,14 +1780,14 @@ impl GitHub {
         number: u64,
         reason: IssueCloseReason,
     ) -> Result<Issue, Error> {
-        let (owner, name) = repo_parts(repo_full_name)?;
+        let repo_full_name = repo_slug(repo_full_name)?;
         let duplicate_issue_id = match reason {
             IssueCloseReason::Duplicate(original) if original == number => {
                 return Err(Error::Decode("an issue cannot duplicate itself".into()));
             }
             IssueCloseReason::Duplicate(original) => {
                 let body = self
-                    .get_text(&format!("/repos/{owner}/{name}/issues/{original}"))
+                    .get_text(&format!("/repos/{repo_full_name}/issues/{original}"))
                     .await?;
                 let payload: IssuePayload =
                     serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -1795,7 +1807,7 @@ impl GitHub {
             duplicate_issue_id: Option<u64>,
         }
 
-        let path = format!("/repos/{owner}/{name}/issues/{number}");
+        let path = format!("/repos/{repo_full_name}/issues/{number}");
         let request = Request {
             state: "closed",
             state_reason: reason.as_str(),
@@ -1815,14 +1827,14 @@ impl GitHub {
     /// Reopen a closed issue: `PATCH /issues/{number}` with `state:
     /// open`, which answers with the issue as it now stands.
     pub async fn reopen_issue(&self, repo_full_name: &str, number: u64) -> Result<Issue, Error> {
-        let (owner, name) = repo_parts(repo_full_name)?;
+        let repo_full_name = repo_slug(repo_full_name)?;
 
         #[derive(serde::Serialize)]
         struct Request {
             state: &'static str,
         }
 
-        let path = format!("/repos/{owner}/{name}/issues/{number}");
+        let path = format!("/repos/{repo_full_name}/issues/{number}");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
         let response = self
@@ -2043,7 +2055,7 @@ impl GitHub {
         repo_full_name: &str,
         number: u64,
     ) -> Result<crate::items::SubjectKind, Error> {
-        repo_parts(repo_full_name)?;
+        let repo_full_name = repo_slug(repo_full_name)?;
         let body = self
             .get_text(&format!("/repos/{repo_full_name}/issues/{number}"))
             .await?;
@@ -2138,6 +2150,7 @@ impl GitHub {
         repo_full_name: &str,
         number: u64,
     ) -> Result<Vec<IssueComment>, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let comments: Vec<IssueCommentPayload> = self
             .list_all(&format!("/repos/{repo_full_name}/issues/{number}/comments"))
             .await?;
@@ -2249,6 +2262,7 @@ impl GitHub {
         branch: &str,
         etag: Option<&str>,
     ) -> Result<PullLookup, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let head_raw = format!("{head_owner}:{branch}");
         let head =
             percent_encoding::utf8_percent_encode(&head_raw, percent_encoding::NON_ALPHANUMERIC);
@@ -2282,6 +2296,7 @@ impl GitHub {
     /// A pull request only goes between two repositories with the same
     /// top.
     pub async fn fork_root(&self, repo_full_name: &str) -> Result<String, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         #[derive(serde::Deserialize)]
         struct Repository {
             full_name: String,
@@ -2311,6 +2326,7 @@ impl GitHub {
         sha: &str,
         tags: &CheckTags,
     ) -> Result<CheckProbe, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let runs = format!("/repos/{repo_full_name}/commits/{sha}/check-runs?per_page=100");
         let statuses = format!("/repos/{repo_full_name}/commits/{sha}/status?per_page=100");
         let (runs_tag, runs_body) = self.probe(&runs, tags.runs.as_deref()).await?;
@@ -2358,7 +2374,7 @@ impl GitHub {
         body: &str,
         draft: bool,
     ) -> Result<PullRequest, Error> {
-        let (owner, name) = repo_parts(repo_full_name)?;
+        let repo_full_name = repo_slug(repo_full_name)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -2369,7 +2385,7 @@ impl GitHub {
             draft: bool,
         }
 
-        let path = format!("/repos/{owner}/{name}/pulls");
+        let path = format!("/repos/{repo_full_name}/pulls");
         let request = Request {
             title,
             body,
@@ -2852,6 +2868,7 @@ impl GitHub {
     /// draft nor a prerelease. `None` when it has none, or when the token
     /// can't see the repository, since GitHub answers both with a 404.
     pub async fn latest_release(&self, repo_full_name: &str) -> Result<Option<Release>, Error> {
+        let repo_full_name = repo_slug(repo_full_name)?;
         let body = match self
             .get_text(&format!("/repos/{repo_full_name}/releases/latest"))
             .await
@@ -3185,14 +3202,34 @@ fn graphql_cost(body: &str) -> Option<i64> {
 /// Split a repository identity before placing it in either a GraphQL
 /// variable or REST path.
 fn repo_parts(repo_full_name: &str) -> Result<(&str, &str), Error> {
-    match repo_full_name.split_once('/') {
-        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
-            Ok((owner, name))
-        }
-        _ => Err(Error::Decode(format!(
+    repo_slug(repo_full_name)?.split_once('/').ok_or_else(|| {
+        Error::Decode(format!(
             "repository name is not owner/repo: {repo_full_name}"
-        ))),
-    }
+        ))
+    })
+}
+
+fn repo_slug(identity: &str) -> Result<&str, Error> {
+    github_repo_slug(identity)
+        .ok_or_else(|| Error::Decode(format!("repository name is not owner/repo: {identity}")))
+}
+
+/// The native github.com client accepts an unqualified owner/repo or its
+/// explicit github.com form. Other host-qualified identities stay off this
+/// client even if their provider is unavailable.
+pub fn github_repo_slug(identity: &str) -> Option<&str> {
+    let (first, tail) = identity.split_once('/')?;
+    let slug = if first.eq_ignore_ascii_case(perch_core::GITHUB_COM) && tail.contains('/') {
+        tail
+    } else {
+        identity
+    };
+    let (owner, name) = slug.split_once('/')?;
+    (!owner.is_empty()
+        && !owner.eq_ignore_ascii_case(perch_core::LOCAL_OWNER)
+        && !name.is_empty()
+        && !name.contains('/'))
+    .then_some(slug)
 }
 
 /// The request headers for a conditional GET: `If-None-Match` when there

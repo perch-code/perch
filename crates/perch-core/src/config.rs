@@ -1381,7 +1381,8 @@ pub fn remove_repo(config: &Path, entry: &RepoConfig) -> std::io::Result<bool> {
     let _guard = crate::config_edit::config_write_guard(config)?;
 
     let text = std::fs::read_to_string(config)?;
-    let Some(cut) = repo_table(&text, entry) else {
+    let before = Config::parse(&text).map_err(std::io::Error::other)?;
+    let Some(cut) = repo_table(&text, entry, &before) else {
         return Ok(false);
     };
     let mut left = format!("{}{}", &text[..cut.start], &text[cut.end..]);
@@ -1395,24 +1396,16 @@ pub fn remove_repo(config: &Path, entry: &RepoConfig) -> std::io::Result<bool> {
     // load after. One that was skipped may come back, as when taking out
     // `alice/x` settles its clash with `bob/x`, or a duplicate takes the
     // removed one's place.
-    let same = |a: &RepoConfig, b: &RepoConfig| {
-        a.github.as_deref().map(str::to_lowercase) == b.github.as_deref().map(str::to_lowercase)
-            && a.root == b.root
-            && a.name == b.name
-    };
-    let kept = match (Config::parse(&text), Config::parse(&left)) {
-        (Ok(before), Ok(after)) => {
-            let mut removed = false;
-            before.repo.iter().all(|b| {
-                if !removed && same(b, entry) {
-                    removed = true;
-                    return true;
-                }
-                after.repo.iter().any(|a| same(a, b))
-            })
-        }
-        _ => false,
-    };
+    let kept = Config::parse(&left).is_ok_and(|after| {
+        let mut removed = false;
+        before.repo.iter().all(|b| {
+            if !removed && b.same_declaration(entry) {
+                removed = true;
+                return true;
+            }
+            after.repo.iter().any(|a| a.same_declaration(b))
+        })
+    });
     if !kept {
         return Err(std::io::Error::other(
             "what was left would not have loaded the other repositories, so the file was left alone",
@@ -1425,7 +1418,7 @@ pub fn remove_repo(config: &Path, entry: &RepoConfig) -> std::io::Result<bool> {
 /// Where the first `[[repo]]` that reads as `entry` sits in the file's
 /// text: from the comments over its header to the comments over the next
 /// table that is not one of its own `[repo.*]`.
-fn repo_table(text: &str, entry: &RepoConfig) -> Option<std::ops::Range<usize>> {
+fn repo_table(text: &str, entry: &RepoConfig, config: &Config) -> Option<std::ops::Range<usize>> {
     struct Line {
         start: usize,
         /// A header's table name, and whether it is `[[..]]`.
@@ -1473,16 +1466,10 @@ fn repo_table(text: &str, entry: &RepoConfig) -> Option<std::ops::Range<usize>> 
         let start = comments_over(i);
         let end = next.map_or(text.len(), comments_over);
         let block = &text[lines[i].start..end];
-        let reads_as = Config::parse(block).is_ok_and(|c| match c.repo.as_slice() {
-            [r] => {
-                r.github.as_deref().map(str::to_lowercase)
-                    == entry.github.as_deref().map(str::to_lowercase)
-                    && r.root == entry.root
-                    && r.name == entry.name
-            }
-            _ => false,
-        });
-        if reads_as {
+        if config
+            .parse_repo_block(block)
+            .is_some_and(|r| r.same_declaration(entry))
+        {
             return Some(start..end);
         }
     }
@@ -1541,6 +1528,19 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
+    /// Fields that identify a declaration across config reloads and root scans.
+    pub(crate) fn same_declaration(&self, other: &Self) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => a == b,
+        };
+        same(&self.github, &other.github)
+            && same(&self.forge, &other.forge)
+            && same(&self.path, &other.path)
+            && self.root == other.root
+            && self.name == other.name
+    }
+
     pub fn root_path(&self) -> Option<PathBuf> {
         self.root.as_deref().map(expand_home)
     }
@@ -1977,6 +1977,17 @@ impl Config {
         }
     }
 
+    /// Load one repository declaration using the forge definitions from its file.
+    pub(crate) fn parse_repo_block(&self, text: &str) -> Option<RepoConfig> {
+        let mut one: Config = toml::from_str(text).ok()?;
+        one.forge.clone_from(&self.forge);
+        one.github_host.clone_from(&self.github_host);
+        one.forget_derived();
+        one.keep_well_formed_repos();
+        let [entry] = one.repo.try_into().ok()?;
+        Some(entry)
+    }
+
     /// The text of a config file as a config, or one line saying where and
     /// why it doesn't parse.
     pub fn parse_text(text: &str) -> Result<Self, String> {
@@ -2393,6 +2404,23 @@ repos = ["*"]
         // Gone already: nothing reads as it, and the file is left alone.
         assert!(!remove_repo(&path, &notes).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+    }
+
+    #[test]
+    fn remove_repo_matches_both_forge_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let first = "[forge.providers.team]\nkind = 'gitlab'\nhost = 'work.example'\n\n[[repo]]\nforge = 'team'\npath = 'a/group/one'\n";
+        let text = format!("{first}\n# two\n[[repo]]\nforge = 'team'\npath = 'a/group/two'\n[repo.work]\ntrust = true\n");
+        std::fs::write(&path, &text).unwrap();
+        let two = Config::parse(&text).unwrap().repo.remove(1);
+
+        let mut other_forge = two.clone();
+        other_forge.forge = Some("other".into());
+        assert!(!remove_repo(&path, &other_forge).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(remove_repo(&path, &two).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
     }
 
     #[test]

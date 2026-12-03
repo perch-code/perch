@@ -120,8 +120,10 @@ fn connect_host(state: crate::state::AppState) -> Row {
                 || true,
                 state.settings.ssh_draft,
                 RwSignal::new(None),
-                "user@host:port",
-                "Connect",
+                controls::EntryLabels {
+                    placeholder: "user@host:port",
+                    button: "Connect",
+                },
                 move |typed| {
                     let host = perch_core::config::normalize_host(&typed);
                     if let Some(why) = perch_engine::wire::remote::bad_host(host) {

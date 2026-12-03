@@ -733,8 +733,10 @@ fn add_on_host(page: &Page, host: String) -> Row {
                 move || enabled.writable(),
                 state.settings.adding,
                 state.settings.adding_sent,
-                "owner/name, or a path",
-                "Add",
+                controls::EntryLabels {
+                    placeholder: "owner/name, or a path",
+                    button: "Add",
+                },
                 move |typed| match perch_engine::repos::repo_source(&typed) {
                     Err(why) => {
                         state.complain(why);

@@ -702,6 +702,11 @@ pub(crate) fn setting_multiline(
     })
 }
 
+pub(crate) struct EntryLabels {
+    pub placeholder: &'static str,
+    pub button: &'static str,
+}
+
 /// A one-line box with a button after it, for something to add rather
 /// than a setting to change: Enter or the button hands what was typed to
 /// `submit`, and letting go of the box sends nothing, so a name half
@@ -715,8 +720,7 @@ pub(crate) fn entry(
     enabled: impl Fn() -> bool + Clone + 'static,
     draft: RwSignal<String>,
     sent: RwSignal<Option<String>>,
-    placeholder: &str,
-    label: &'static str,
+    labels: EntryLabels,
     submit: impl Fn(String) -> bool + 'static,
     debug: &'static str,
 ) -> impl View {
@@ -740,7 +744,7 @@ pub(crate) fn entry(
         settings,
         enabled.clone(),
         draft,
-        placeholder,
+        labels.placeholder,
         {
             let send = send.clone();
             move || send()
@@ -750,7 +754,7 @@ pub(crate) fn entry(
     Stack::horizontal((
         input,
         button(
-            label,
+            labels.button,
             format!("{debug}-go"),
             move || enabled() && draft.with(|s| !s.trim().is_empty()),
             move || send(),

@@ -230,11 +230,7 @@ impl SubjectLook {
     /// Ask after `number` in `name`, and the threads about it. `None` for
     /// a name that is not `owner/repo`.
     fn add(&mut self, name: &str, number: u64) -> Option<&mut Vec<(String, Timestamp)>> {
-        if !name.split_once('/').is_some_and(|(owner, repo)| {
-            !owner.is_empty() && !repo.is_empty() && !repo.contains('/')
-        }) {
-            return None;
-        }
+        crate::client::github_repo_slug(name)?;
         let repo = match self.repos.iter().position(|r| r == name) {
             Some(i) => i,
             None => {
@@ -263,7 +259,9 @@ impl SubjectLook {
         }
         let mut query = String::from("query {\n");
         for (i, name) in self.repos.iter().enumerate() {
-            let Some((owner, repo)) = name.split_once('/') else {
+            let Some((owner, repo)) =
+                crate::client::github_repo_slug(name).and_then(|s| s.split_once('/'))
+            else {
                 continue;
             };
             let mut numbers = numbers.remove(&i).unwrap_or_default();

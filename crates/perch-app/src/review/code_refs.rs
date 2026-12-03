@@ -707,7 +707,7 @@ impl Refs {
             (None, _) => link.path.clone(),
         };
         let preview = Some(Preview::File {
-            state: self.state,
+            state: Rc::new(self.state),
             path: link.path.clone(),
             outside: None,
             line: link.line,
@@ -740,7 +740,7 @@ impl Refs {
         let url = url.to_string();
         let link = Some(url.clone());
         let preview = Some(Preview::Commit {
-            state,
+            state: Rc::new(state),
             repo,
             sha: sha.clone(),
             url: Some(url.clone()),
@@ -779,7 +779,7 @@ impl Refs {
             [one] => (
                 format!("{}:{}", one.path, one.line),
                 Some(Preview::File {
-                    state: self.state,
+                    state: Rc::new(self.state),
                     path: one.path.clone(),
                     outside: one.outside.clone(),
                     line: Some(one.line),
@@ -790,7 +790,7 @@ impl Refs {
             several => (
                 format!("{} definitions", several.len()),
                 Some(Preview::Definitions {
-                    state: self.state,
+                    state: Rc::new(self.state),
                     name: name.clone(),
                     locations: locations.clone(),
                 }),

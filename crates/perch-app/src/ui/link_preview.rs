@@ -78,7 +78,7 @@ const MAX_INLINE_DEFS: usize = 6;
 pub enum Preview {
     /// A file (and optional line / line range) in or outside the worktree.
     File {
-        state: ReviewState,
+        state: Rc<ReviewState>,
         path: String,
         outside: Option<String>,
         line: Option<usize>,
@@ -87,13 +87,13 @@ pub enum Preview {
     },
     /// Multiple definitions of a symbol named in text.
     Definitions {
-        state: ReviewState,
+        state: Rc<ReviewState>,
         name: String,
         locations: Arc<Vec<Located>>,
     },
     /// A commit in the open review's repository.
     Commit {
-        state: ReviewState,
+        state: Rc<ReviewState>,
         repo: String,
         sha: String,
         url: Option<String>,
@@ -165,7 +165,7 @@ enum CardContent {
     GitHub(Rc<GitHubPreview>),
     Code(Rc<CodePreview>),
     Definitions {
-        state: ReviewState,
+        state: Rc<ReviewState>,
         name: String,
         locations: Arc<Vec<Located>>,
     },
@@ -284,7 +284,7 @@ pub fn trigger_entered(owner: ViewId, target: &Target) -> bool {
 pub fn github_arrived(key: String, answer: LinkPreviewAnswer) {
     let store = cache();
     let known = match answer {
-        LinkPreviewAnswer::Found(preview) => KnownGitHub::Found(Rc::new(preview)),
+        LinkPreviewAnswer::Found(preview) => KnownGitHub::Found(Rc::from(preview)),
         LinkPreviewAnswer::NotFound => KnownGitHub::NotFound,
         LinkPreviewAnswer::Failed => {
             store.github_asked.borrow_mut().remove(&key);
@@ -382,7 +382,8 @@ pub fn prefetch_if_local(target: &Target) {
     else {
         return;
     };
-    if snippet_from_loaded_file(*state, path, outside.as_deref(), *line, *end_line, *base).is_some()
+    if snippet_from_loaded_file(**state, path, outside.as_deref(), *line, *end_line, *base)
+        .is_some()
     {
         return;
     }
@@ -410,7 +411,7 @@ pub fn prefetch_if_local(target: &Target) {
         #[cfg(test)]
         tests::WANTED_CODE.with(|w| w.borrow_mut().push(key.clone()));
         crate::windows::want_code_preview(
-            *state,
+            **state,
             key,
             item_id,
             path.clone(),
@@ -561,13 +562,12 @@ pub fn with_link_preview<V: IntoView + 'static>(view: V, target: Target) -> impl
     };
     let on_down = close_all.clone();
     let on_wheel = close_all.clone();
-    let on_clean = close_all;
 
     view.on_event_cont(el::PointerEnter, move |cx, _| enter(cx))
         .on_event_cont(el::PointerLeave, move |cx, _| leave(cx))
         .on_event_cont(el::PointerDown, move |_, _| on_down())
         .on_event_cont(el::PointerWheel, move |_, _| on_wheel())
-        .on_cleanup(move || on_clean())
+        .on_cleanup(close_all)
 }
 
 // ---------------------------------------------------------------------
@@ -784,7 +784,7 @@ fn resolve_initial(
                 locations,
             } => Some((
                 CardContent::Definitions {
-                    state: *state,
+                    state: Rc::clone(state),
                     name: name.clone(),
                     locations: locations.clone(),
                 },
@@ -800,7 +800,7 @@ fn resolve_initial(
                 base,
             } => {
                 if let Some(code) = snippet_from_loaded_file(
-                    *state,
+                    **state,
                     path,
                     outside.as_deref(),
                     *line,
@@ -836,7 +836,7 @@ fn resolve_initial(
                     #[cfg(test)]
                     tests::WANTED_CODE.with(|w| w.borrow_mut().push(key.clone()));
                     crate::windows::want_code_preview(
-                        *state,
+                        **state,
                         key.clone(),
                         item_id,
                         path.clone(),
@@ -862,7 +862,7 @@ fn resolve_initial(
                 sha,
                 url,
             } => {
-                if let Some(commit) = local_commit_preview(*review, repo, sha) {
+                if let Some(commit) = local_commit_preview(**review, repo, sha) {
                     return Some((CardContent::GitHub(Rc::new(commit)), None, false));
                 }
                 let link = url
@@ -951,7 +951,7 @@ fn card_frame(
                     state: review,
                     name,
                     locations,
-                } => definitions_view(review, name, locations, move || close.close()),
+                } => definitions_view(*review, name, locations, move || close.close()),
                 CardContent::Fallback(text) => fallback_view(text),
             }
         },
@@ -2621,7 +2621,7 @@ mod tests {
 
         github_arrived(
             "subject:slatedb/slatedb#2245".into(),
-            LinkPreviewAnswer::Found(GitHubPreview::PullRequest {
+            LinkPreviewAnswer::Found(Box::new(GitHubPreview::PullRequest {
                 repo: "slatedb/slatedb".into(),
                 number: 2245,
                 title: "Expose next_sync API".into(),
@@ -2642,7 +2642,7 @@ mod tests {
                 comments: 4,
                 head_ref: "feat/next-sync".into(),
                 base_ref: "main".into(),
-            }),
+            })),
         );
         settle(&mut harness);
         assert!(
@@ -2722,7 +2722,7 @@ mod tests {
             open: Rc::new(|| {}),
             link: None,
             preview: Some(Preview::Definitions {
-                state: review,
+                state: Rc::new(review),
                 name: "next_sync".into(),
                 locations,
             }),
@@ -2777,7 +2777,7 @@ mod tests {
             open: Rc::new(|| {}),
             link: None,
             preview: Some(Preview::File {
-                state: review,
+                state: Rc::new(review),
                 path: "src/mem_table.rs".into(),
                 outside: None,
                 line: Some(10),
@@ -2867,7 +2867,7 @@ mod tests {
             open: Rc::new(|| {}),
             link: Some("https://github.com/slatedb/slatedb/commit/abcdef1".into()),
             preview: Some(Preview::Commit {
-                state: review,
+                state: Rc::new(review),
                 repo: "slatedb/slatedb".into(),
                 sha: "abcdef1".into(),
                 url: Some("https://github.com/slatedb/slatedb/commit/abcdef1".into()),

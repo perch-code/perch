@@ -226,10 +226,14 @@ async fn a_transferred_issue_cannot_replace_history_in_its_old_repository() {
         .unwrap()
         .is_none());
     let (renamed, _) = github
-        .fetch_history_subject("a/b", "renamed/b", HistorySubject { number: 9, ..issue })
+        .fetch_history_subject(
+            "github.com/a/b",
+            "renamed/b",
+            HistorySubject { number: 9, ..issue },
+        )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(renamed.repo_full_name(), "a/b");
+    assert_eq!(renamed.repo_full_name(), "github.com/a/b");
     assert_eq!(requests.lock().unwrap().len(), 4);
 }

@@ -36,7 +36,7 @@ pub fn timeout(minutes: Option<u32>, lifetime: Lifetime) -> Duration {
 /// A wait as the denial says it: "15 minutes", "8 hours", "90 minutes".
 pub fn wait_words(wait: Duration) -> String {
     let minutes = wait.as_secs() / 60;
-    let (count, unit) = if minutes >= 60 && minutes % 60 == 0 {
+    let (count, unit) = if minutes >= 60 && minutes.is_multiple_of(60) {
         (minutes / 60, "hour")
     } else {
         (minutes, "minute")

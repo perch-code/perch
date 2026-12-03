@@ -374,7 +374,7 @@ pub fn built_perchd(messages: &str) -> Option<PathBuf> {
             message["reason"] == "compiler-artifact" && message["target"]["name"] == "perchd"
         })
         .filter_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .last()
+        .next_back()
 }
 
 /// `PATH` for cargo, with cargo's own bin directory after what is there:

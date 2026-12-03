@@ -478,6 +478,7 @@ pub fn binary_hint(backend: perch_agent::Backend) -> &'static str {
 ///   call `sethostname` (e.g. under Podman/Docker seccomp), unless
 ///   `[agent.gemini] sandbox = false`. (Gemini Work runs over ACP with no
 ///   sandbox, so `is_work` skips the check.)
+///
 /// Not in this crate's tests, whose fake agents need no sandbox and whose
 /// CI may lack them.
 pub fn host_refusal(backend: perch_agent::Backend, sandbox: bool, is_work: bool) -> Option<String> {

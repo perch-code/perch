@@ -308,13 +308,15 @@ CREATE TABLE threads (
     position    INTEGER NOT NULL UNIQUE,
     id          TEXT PRIMARY KEY,
     updated_at  TEXT NOT NULL,
-    json        TEXT NOT NULL
+    json        TEXT NOT NULL,
+    forge_id    TEXT NOT NULL DEFAULT 'github'
 );
 CREATE TABLE notification_dismissals (
     thread_id      TEXT PRIMARY KEY,
     updated_at     TEXT NOT NULL,
     json           TEXT,
-    snoozed_until  TEXT
+    snoozed_until  TEXT,
+    forge_id       TEXT NOT NULL DEFAULT 'github'
 );
 CREATE TABLE items (
     id               TEXT PRIMARY KEY,

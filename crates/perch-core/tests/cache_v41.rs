@@ -87,6 +87,39 @@ fn schema_v41_migrates_in_place_to_v42_preserving_data_and_backfilling_forge_col
     drop(cache);
 
     let conn = Connection::open(&db_path).unwrap();
+    let fresh = dir.path().join("fresh.db");
+    drop(Cache::open(&fresh, None).unwrap());
+    conn.execute("ATTACH DATABASE ?1 AS fresh", [fresh.to_str().unwrap()])
+        .unwrap();
+    for table in [
+        "threads",
+        "notification_dismissals",
+        "comment_threads",
+        "comment_messages",
+    ] {
+        let columns = |schema: &str| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT name, type, [notnull], dflt_value, pk
+                 FROM pragma_table_info(?1, ?2) ORDER BY name",
+                )
+                .unwrap();
+            statement
+                .query_map([table, schema], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(columns("fresh"), columns("main"), "{table}");
+    }
     let forge_id: String = conn
         .query_row("SELECT forge_id FROM threads WHERE id = 't-1'", [], |r| {
             r.get(0)

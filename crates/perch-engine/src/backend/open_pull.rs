@@ -220,12 +220,18 @@ async fn create_inner(
     }
 
     step(ctx, item_id, OpenStep::Checking);
-    let head_repo = head_repo_of(ctx, &item, &checkout).await;
-    let head_owner = head_repo
+    let item_repo = super::branch_repo_key(&item.repo_full_name)
+        .filter(|key| key.host() == perch_core::GITHUB_COM)
+        .ok_or("Opening a pull request here requires a github.com repository")?;
+    let head_key = head_repo_of(ctx, &item_repo, &checkout).await;
+    if head_key.host() != item_repo.host() {
+        return Err("The branch and its target are on different forge hosts".into());
+    }
+    let head_repo = head_key.path();
+    let (head_owner, _) = head_repo
         .split_once('/')
-        .map(|(owner, _)| owner.to_string())
         .ok_or_else(|| format!("{head_repo} is not a GitHub repository"))?;
-    if let Some(pr) = open_pull(ctx, &item, &head_owner, &head_repo, &checkout.branch).await? {
+    if let Some(pr) = open_pull(ctx, &item, head_owner, head_repo, &checkout.branch).await? {
         let number = pr.number;
         attach(ctx, item_id, pr).await?;
         return Ok((
@@ -239,7 +245,7 @@ async fn create_inner(
     }
 
     step(ctx, item_id, OpenStep::Pushing);
-    push(ctx, &item, &checkout, &head_repo, &checkout.branch).await?;
+    push(ctx, &item, &checkout, head_repo, &checkout.branch).await?;
 
     step(ctx, item_id, OpenStep::Opening);
     let head = format!("{head_owner}:{}", checkout.branch);
@@ -249,7 +255,7 @@ async fn create_inner(
     {
         Ok(pr) => pr,
         Err(e) if already_exists(&e) => {
-            match open_pull(ctx, &item, &head_owner, &head_repo, &checkout.branch).await? {
+            match open_pull(ctx, &item, head_owner, head_repo, &checkout.branch).await? {
                 Some(pr) => pr,
                 None => return Err(github_says(&e)),
             }

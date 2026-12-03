@@ -593,7 +593,7 @@ async fn closing_an_issue_patches_it_closed_with_the_reason() {
     let github = GitHub::with_base_uri("token", &base).unwrap();
 
     let closed = github
-        .close_issue("a/b", 7, IssueCloseReason::NotPlanned)
+        .close_issue("github.com/a/b", 7, IssueCloseReason::NotPlanned)
         .await
         .unwrap();
     assert!(!closed.is_open());

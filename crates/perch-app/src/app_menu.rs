@@ -10,7 +10,9 @@
 
 use std::cell::Cell;
 
-use floem::ui_events::keyboard::{Code, KeyboardEvent, Modifiers};
+#[cfg(target_os = "macos")]
+use floem::ui_events::keyboard::Modifiers;
+use floem::ui_events::keyboard::{Code, KeyboardEvent};
 
 use crate::keymap::{self, Action};
 use crate::ui::menu::Shortcut;

@@ -21,7 +21,7 @@ use jiff::Timestamp;
 use perch_github::{CheckState, CheckTags, Checks, PullRequest};
 use tokio::time::Instant;
 
-use super::{publish_pull_request_overview, Ctx, Event};
+use super::{is_legacy_github_repo, publish_pull_request_overview, Ctx, Event};
 
 /// How often the open items are looked over. Each has its own pace.
 const TICK: Duration = Duration::from_secs(5);
@@ -106,7 +106,7 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
                     Some((c.item_id.clone(), c.navigation_id, c.pull_request.clone()?))
                 })
             })?;
-            Some((ctx, item_id, nav, pr))
+            is_legacy_github_repo(&pr.repo_full_name).then_some((ctx, item_id, nav, pr))
         })
         .collect();
     // Closing an item ends its watch, so opening it again starts afresh.
@@ -344,6 +344,22 @@ mod tests {
             vec![run(CheckRunState::Failure, Some(ago(now, 30)))],
         );
         assert!(may_move(&red, ago(now, 3600), now));
+    }
+
+    #[tokio::test]
+    async fn a_gitlab_pull_never_enters_the_github_check_watch() {
+        use crate::backend::tests::{ctx, nowhere, open_in_slot, store_pull};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _rx) = ctx(dir.path(), &nowhere(), &[]);
+        let mut item = store_pull(&ctx, 51);
+        let Some(perch_core::ItemSubject::PullRequest(pr)) = &mut item.subject else {
+            unreachable!()
+        };
+        pr.repo_full_name = "gitlab.example/acme/service".into();
+        open_in_slot(&ctx, &item);
+        let mut watches = HashMap::new();
+        tick(&ctx, &mut watches).await;
+        assert!(watches.is_empty());
     }
 
     #[tokio::test]

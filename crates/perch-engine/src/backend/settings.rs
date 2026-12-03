@@ -276,26 +276,45 @@ fn needs_discovery(before: &AgentConfig, after: &AgentConfig) -> bool {
         || before.gemini.models != after.gemini.models
         || before.opencode.binary != after.opencode.binary
         || before.opencode.models != after.opencode.models
+        || before.opencode.respect_user_config != after.opencode.respect_user_config
+        || before.opencode.env != after.opencode.env
+        || before.opencode.env_passthrough != after.opencode.env_passthrough
+        || before.opencode.env_commands != after.opencode.env_commands
 }
 
 /// What discovery found, with the file's own model, per-agent effort, run
 /// limits and sandbox switches.
 fn patched(discovered: &AgentConfig, file: &AgentConfig) -> AgentConfig {
-    let mut agent = discovered.clone();
-    agent.model = file.model.clone();
-    agent.summary_model = file.summary_model.clone();
-    agent.summary_effort = file.summary_effort.clone();
-    agent.effort = file.effort.clone();
-    agent.max_concurrent_runs = file.max_concurrent_runs;
-    agent.sandbox = file.sandbox;
-    agent.codex.effort = file.codex.effort.clone();
-    agent.codex.max_concurrent_runs = file.codex.max_concurrent_runs;
-    agent.codex.sandbox = file.codex.sandbox;
-    agent.gemini.effort = file.gemini.effort.clone();
-    agent.gemini.max_concurrent_runs = file.gemini.max_concurrent_runs;
-    agent.gemini.sandbox = file.gemini.sandbox;
-    agent.opencode.effort = file.opencode.effort.clone();
-    agent.opencode.max_concurrent_runs = file.opencode.max_concurrent_runs;
+    let mut agent = file.clone();
+    agent.binary.clone_from(&discovered.binary);
+    agent.binary_version.clone_from(&discovered.binary_version);
+    agent.models.clone_from(&discovered.models);
+    agent.codex.binary.clone_from(&discovered.codex.binary);
+    agent
+        .codex
+        .binary_version
+        .clone_from(&discovered.codex.binary_version);
+    agent.codex.models.clone_from(&discovered.codex.models);
+    agent.codex.efforts.clone_from(&discovered.codex.efforts);
+    agent.gemini.binary.clone_from(&discovered.gemini.binary);
+    agent
+        .gemini
+        .binary_version
+        .clone_from(&discovered.gemini.binary_version);
+    agent.gemini.models.clone_from(&discovered.gemini.models);
+    agent.gemini.efforts.clone_from(&discovered.gemini.efforts);
+    agent
+        .opencode
+        .binary
+        .clone_from(&discovered.opencode.binary);
+    agent
+        .opencode
+        .binary_version
+        .clone_from(&discovered.opencode.binary_version);
+    agent
+        .opencode
+        .models
+        .clone_from(&discovered.opencode.models);
     crate::ask::settle_model(&mut agent);
     agent
 }
@@ -393,8 +412,7 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     ctx.send_work_approvals();
     let _ = ctx.events.send(Event::WorkDefaults(running.work.clone()));
     let _ = ctx.events.send(Event::GithubHosts(running.github_hosts()));
-    let summaries = ctx.refresh_forges();
-    let _ = ctx.events.send(Event::Forges(summaries));
+    ctx.refresh_forges();
     if running.agent != before.agent {
         let _ = ctx.events.send(Event::AgentConfig(running.agent.clone()));
     }
@@ -493,4 +511,52 @@ fn discover_again(ctx: &Ctx, mut agent: AgentConfig) {
         let _ = ctx.events.send(Event::AgentConfig(agent));
         ctx.look_at_host();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_keeps_discovery_and_applies_provider_and_gateway_settings() {
+        let mut discovered = AgentConfig::default();
+        discovered.codex.binary = "/opt/bin/codex".into();
+        discovered.codex.models = vec!["local-model".into()];
+        let mut file: AgentConfig = toml::from_str(
+            r#"
+            default_provider = "work"
+            summary_provider = "summary"
+            [providers.summary]
+            adapter = "http_openai"
+            [env]
+            BASE_URL = "gateway"
+            [codex]
+            env_passthrough = ["CORP_AUTH"]
+            [gemini.env_commands]
+            HEADER = ["get-header"]
+            [opencode]
+            respect_user_config = true
+            env = { BASE_URL = "gateway" }
+            env_commands = { HEADER = ["get-header"] }
+            env_passthrough = ["CORP_AUTH"]
+        "#,
+        )
+        .unwrap();
+        for option in [
+            "respect_user_config = true",
+            "env = { BASE_URL = 'gateway' }",
+            "env_commands = { HEADER = ['get-header'] }",
+            "env_passthrough = ['CORP_AUTH']",
+        ] {
+            let changed = toml::from_str(&format!("[opencode]\n{option}")).unwrap();
+            assert!(
+                needs_discovery(&AgentConfig::default(), &changed),
+                "{option}"
+            );
+        }
+        let actual = patched(&discovered, &file);
+        file.codex.binary = discovered.codex.binary;
+        file.codex.models = discovered.codex.models;
+        assert_eq!(actual, file);
+    }
 }

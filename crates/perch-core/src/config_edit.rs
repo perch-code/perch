@@ -343,11 +343,13 @@ fn edit_text(
     let loaded_before: Vec<Option<String>> = repo_elements(&doc)
         .zip(loaded(&doc, &before))
         .map(|(element, loads)| {
-            loads.then(|| element_identity(element, known).unwrap_or_else(|| "[[repo]]".into()))
+            loads.then(|| {
+                element_identity(element, known, &before).unwrap_or_else(|| "[[repo]]".into())
+            })
         })
         .collect();
     for change in changes {
-        apply(&mut doc, change, known)?;
+        apply(&mut doc, change, known, &before)?;
     }
     let edited = doc.to_string();
     let after = Config::parse_text(&edited).map_err(|e| {
@@ -398,7 +400,8 @@ fn loaded(doc: &DocumentMut, config: &Config) -> Vec<bool> {
     let mut kept = config.repo.iter().peekable();
     repo_elements(doc)
         .map(|element| {
-            let loads = element_entry(element).is_some_and(|entry| kept.peek() == Some(&&entry));
+            let loads =
+                element_entry(element, config).is_some_and(|entry| kept.peek() == Some(&&entry));
             if loads {
                 kept.next();
             }
@@ -407,7 +410,12 @@ fn loaded(doc: &DocumentMut, config: &Config) -> Vec<bool> {
         .collect()
 }
 
-fn apply(doc: &mut DocumentMut, change: &Setting, known: &[RepoConfig]) -> Result<(), String> {
+fn apply(
+    doc: &mut DocumentMut,
+    change: &Setting,
+    known: &[RepoConfig],
+    config: &Config,
+) -> Result<(), String> {
     if let Setting::Knowledge { dir, change } = change {
         return edit_knowledge(doc, dir, change);
     }
@@ -425,7 +433,7 @@ fn apply(doc: &mut DocumentMut, change: &Setting, known: &[RepoConfig]) -> Resul
             let index = repos
                 .iter()
                 .position(|element| {
-                    element_identity(element, known)
+                    element_identity(element, known, config)
                         .is_some_and(|id| id.eq_ignore_ascii_case(identity))
                 })
                 .ok_or_else(|| no_repo(identity))?;
@@ -1097,18 +1105,16 @@ fn has_comment(decor: &toml_edit::Decor) -> bool {
 }
 
 /// The identity one `[[repo]]` element reads as, by loading it alone the
-/// way `Config` loads the file: its `github` (or an old `name =
-/// "owner/repo"`), else what `known` resolved an entry with the same root
-/// and name to, else `local/<name>`. None for an element `Config` would
-/// skip.
-fn element_identity(element: &Table, known: &[RepoConfig]) -> Option<String> {
-    let entry = element_entry(element)?;
-    if let Some(github) = &entry.github {
-        return Some(github.clone());
+/// way `Config` loads the file. Remote declarations supply their identity
+/// directly. A root-only entry uses its scan in `known`, or `local/<name>`.
+fn element_identity(element: &Table, known: &[RepoConfig], config: &Config) -> Option<String> {
+    let entry = element_entry(element, config)?;
+    if let Some(identity) = entry.identity() {
+        return Some(identity.to_owned());
     }
-    let resolved = known.iter().find(|k| {
-        k.github.is_none() && k.root == entry.root && k.name == entry.name && k.is_resolved()
-    });
+    let resolved = known
+        .iter()
+        .find(|k| k.same_declaration(&entry) && k.is_resolved());
     if let Some(identity) = resolved.and_then(RepoConfig::identity) {
         return Some(identity.to_string());
     }
@@ -1119,14 +1125,12 @@ fn element_identity(element: &Table, known: &[RepoConfig]) -> Option<String> {
 
 /// One `[[repo]]` element loaded alone, the way `Config` loads the file.
 /// None for an element it would skip.
-fn element_entry(element: &Table) -> Option<RepoConfig> {
+fn element_entry(element: &Table, config: &Config) -> Option<RepoConfig> {
     let mut alone = DocumentMut::new();
     let mut repos = ArrayOfTables::new();
     repos.push(element.clone());
     alone.insert("repo", Item::ArrayOfTables(repos));
-    let config = Config::parse(&alone.to_string()).ok()?;
-    let [entry] = <[RepoConfig; 1]>::try_from(config.repo).ok()?;
-    Some(entry)
+    config.parse_repo_block(&alone.to_string())
 }
 
 /// The keys the file sets, dotted: `poll_interval_secs`,
@@ -1139,11 +1143,12 @@ pub fn present_keys(text: &str, known: &[RepoConfig]) -> BTreeSet<String> {
     let Ok(doc) = text.parse::<DocumentMut>() else {
         return keys;
     };
+    let config = Config::parse(text).unwrap_or_default();
     for (key, item) in doc.as_table().iter() {
         match item {
             Item::ArrayOfTables(repos) if key == "repo" => {
                 for element in repos.iter() {
-                    if let Some(identity) = element_identity(element, known) {
+                    if let Some(identity) = element_identity(element, known, &config) {
                         let prefix = format!("repo.{}", identity.to_lowercase());
                         collect_keys(&prefix, element, &mut keys);
                     }
@@ -1937,6 +1942,24 @@ mod tests {
     }
 
     #[test]
+    fn custom_forge_settings_match_the_host_and_keep_later_entries_loaded() {
+        let text = "[forge.providers.team]\nkind = 'gitlab'\nhost = 'work.example'\n\n[[repo]]\nforge = 'team'\npath = 'a/group/one'\n\n[[repo]]\ngithub = 'a/two'\n";
+        let id = "work.example/a/group/one";
+        let (edited, config) =
+            edit_text(text, &[repo(id, RepoSetting::WorkTrust(true))], &[]).unwrap();
+        assert!(config.repo[0].work.trust);
+        assert!(!config.repo[1].work.trust);
+        assert!(present_keys(&edited, &[]).contains(&format!("repo.{id}.work.trust")));
+        let err = edit_text(
+            text,
+            &[repo(id, RepoSetting::Name(Some("two".into())))],
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("stop config.toml loading a/two"), "{err}");
+    }
+
+    #[test]
     fn history_sync_is_opt_in_for_resolved_github_repositories() {
         let text = "[[repo]]\ngithub = \"a/one\"\n\n[[repo]]\nroot = \"/srv/two\"\n\n[[repo]]\nroot = \"/srv/notes\"\nsync_history = true\n";
         let mut config = Config::parse_text(text).unwrap();
@@ -2146,11 +2169,18 @@ mod tests {
                 binary: Some("x".into()),
             },
             &[],
+            &Config::default(),
         )
         .unwrap_err();
         assert!(err.contains("not a table"), "{err}");
         let mut doc: DocumentMut = "[ui]\n[ui.appearance]\nx = 1\n".parse().unwrap();
-        let err = apply(&mut doc, &Setting::Appearance(Some(Appearance::Dark)), &[]).unwrap_err();
+        let err = apply(
+            &mut doc,
+            &Setting::Appearance(Some(Appearance::Dark)),
+            &[],
+            &Config::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("not a value"), "{err}");
     }
 

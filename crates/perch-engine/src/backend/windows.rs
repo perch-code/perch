@@ -36,6 +36,14 @@ impl<T: Send + 'static> EventSender<T> {
         Self::to(move |window, event| tx.send((window, event)).map_err(|e| e.0 .1))
     }
 
+    /// Events handed to a sink that accepts every event.
+    pub(super) fn to_sink(sink: impl Fn(WindowId, T) + Send + Sync + 'static) -> Self {
+        Self::to(move |window, event| {
+            sink(window, event);
+            Ok(())
+        })
+    }
+
     /// Events handed to `route`, each with its window.
     pub fn to(route: impl Fn(WindowId, T) -> Result<(), T> + Send + Sync + 'static) -> Self {
         Self {

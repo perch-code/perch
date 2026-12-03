@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{error::SendError, UnboundedSender};
 
 use super::windows::Fencing;
 use super::{Command, Event, Fenced, WindowId, NO_WINDOW};
@@ -55,7 +55,7 @@ pub enum Lifetime {
 /// What reaches the engine's command loop.
 pub(crate) enum Inbound {
     /// A command from an engine window, with what its fences gave back.
-    Command(WindowId, Command, Fenced),
+    Command(WindowId, Box<Command>, Fenced),
     /// Stop as quitting does.
     Shutdown,
 }
@@ -194,7 +194,7 @@ impl Connection {
 
     /// Run `command` from the client's `window`. Err when the engine has
     /// gone.
-    pub fn send(&self, window: WindowId, command: Command) -> Result<(), ()> {
+    pub fn send(&self, window: WindowId, command: Command) -> Result<(), SendError<()>> {
         self.hub.send(self.id, window, command)
     }
 }
@@ -302,13 +302,13 @@ impl Hub {
         id
     }
 
-    fn send(&self, id: u64, window: WindowId, command: Command) -> Result<(), ()> {
+    fn send(&self, id: u64, window: WindowId, command: Command) -> Result<(), SendError<()>> {
         let _sending = self.sending();
         let engine_window = {
             let mut state = self.state();
             let state = &mut *state;
             let Some(peer) = state.connections.get_mut(&id) else {
-                return Err(());
+                return Err(SendError(()));
             };
             match (&command, window) {
                 // Asked for from any window, answered to the client alone.
@@ -354,8 +354,8 @@ impl Hub {
         }
         let fenced = self.fencing.register(engine_window, &command);
         self.commands
-            .send(Inbound::Command(engine_window, command, fenced))
-            .map_err(drop)
+            .send(Inbound::Command(engine_window, Box::new(command), fenced))
+            .map_err(|_| SendError(()))
     }
 
     fn remove(&self, id: u64) {
@@ -369,7 +369,7 @@ impl Hub {
             state.owners.remove(&engine_window);
             let _ = self.commands.send(Inbound::Command(
                 engine_window,
-                Command::WindowClosed,
+                Box::new(Command::WindowClosed),
                 Fenced::default(),
             ));
         }

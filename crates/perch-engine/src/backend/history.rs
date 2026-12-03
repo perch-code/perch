@@ -61,6 +61,7 @@ pub(super) fn start(ctx: Ctx) -> JoinHandle<()> {
             let enabled: HashSet<_> = ctx
                 .config()
                 .history_sync_repos()
+                .filter(|repo| super::is_legacy_github_repo(repo))
                 .map(str::to_ascii_lowercase)
                 .collect();
             running.retain(|repo, task: &mut tokio::task::AbortHandle| {

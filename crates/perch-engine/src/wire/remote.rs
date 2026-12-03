@@ -2507,6 +2507,7 @@ mod tests {
     async fn an_install_that_fails_waits_as_any_try_does_unless_it_cannot_help() {
         let (dial, mut pipes) = pipes();
         let asked = Arc::new(Mutex::new(Vec::new()));
+        *pipes.last.lock().unwrap() = Some(MISSING.into());
         let (_backend, events) = link(
             "halo",
             dial,
@@ -2517,7 +2518,6 @@ mod tests {
             QUICK,
             &tokio::runtime::Handle::current(),
         );
-        *pipes.last.lock().unwrap() = Some(MISSING.into());
         drop(pipes.next().await);
         loop {
             if let EngineLink::Down { why, retry_in, .. } = next_link(&events).await {
@@ -2543,6 +2543,7 @@ mod tests {
 
         // A host Perch has no perchd for stops the tries.
         let (dial, mut other) = super::tests::pipes();
+        *other.last.lock().unwrap() = Some("perch-install: Linux riscv64".into());
         let (_backend, events) = link(
             "halo",
             dial,
@@ -2550,7 +2551,6 @@ mod tests {
             QUICK,
             &tokio::runtime::Handle::current(),
         );
-        *other.last.lock().unwrap() = Some("perch-install: Linux riscv64".into());
         drop(other.next().await);
         loop {
             if let EngineLink::Down { why, retry_in, .. } = next_link(&events).await {

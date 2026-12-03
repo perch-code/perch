@@ -1025,10 +1025,9 @@ pub fn open_new() {
     open(focused_state());
 }
 
-/// Open…, from the Perch menu: the box in the window that last had the
-/// keyboard, or in a new one with none left.
 /// Send Feedback… from the Perch menu: the focused window's dropdown,
 /// as an Idea unless a draft is there. With no window, one opens with it.
+#[cfg(target_os = "macos")]
 pub fn show_feedback() {
     let Some(app) = app() else {
         return;
@@ -1058,6 +1057,7 @@ pub fn show_feedback() {
 
 /// Check for Updates… from the Perch menu: look now, and say what was
 /// found in the focused window. With no window, one opens to say it.
+#[cfg(target_os = "macos")]
 pub fn check_for_update() {
     let Some(app) = app() else {
         return;
@@ -1106,6 +1106,7 @@ fn star_due() {
 }
 
 /// Star Perch on GitHub, from the Perch menu: its page, in the browser.
+#[cfg(target_os = "macos")]
 pub fn star_on_github() {
     crate::ui::widgets::open_in_browser(crate::feedback::REPO_URL);
 }
@@ -1147,6 +1148,9 @@ pub fn display_facts() -> Vec<String> {
     Vec::new()
 }
 
+/// Open…, from the Perch menu: the box in the window that last had the
+/// keyboard, or in a new one with none left.
+#[cfg(target_os = "macos")]
 pub fn show_open_box() {
     let Some(app) = app() else {
         return;
@@ -1171,6 +1175,7 @@ pub fn show_open_box() {
 
 /// Settings…, from the Perch menu: Settings over the window that last
 /// had the keyboard, or a new window on Settings when none is open.
+#[cfg(target_os = "macos")]
 pub fn show_settings() {
     let Some(app) = app() else {
         return;

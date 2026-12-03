@@ -503,8 +503,11 @@ fn host_name() -> String {
     // writes no further.
     let ok = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0;
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    ok.then(|| String::from_utf8_lossy(&name[..end]).into_owned())
-        .unwrap_or_default()
+    if ok {
+        String::from_utf8_lossy(&name[..end]).into_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// The refusal a client of `app_version` speaking `protocol` gets, naming

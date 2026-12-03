@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::{repo_parts, Error, GitHub, LIST_PER_PAGE};
+use super::{repo_slug, Error, GitHub, LIST_PER_PAGE};
 use crate::discussion::{
     Discussion, IssueCommentPayload, PullSummary, ReviewCommentPayload, ReviewPayload,
 };
@@ -48,7 +48,7 @@ impl GitHub {
         since: Option<Timestamp>,
         next_path: Option<&str>,
     ) -> Result<HistoryPage, Error> {
-        repo_parts(repo)?;
+        let repo = repo_slug(repo)?;
         let _read = self.history_read.lock().await;
         let path = match next_path {
             Some(path) => path.to_owned(),
@@ -98,7 +98,7 @@ impl GitHub {
     /// Resolve a configured name before importing. GitHub may redirect a
     /// renamed repository even while Perch still grants its configured name.
     pub async fn history_repo_name(&self, repo: &str) -> Result<String, Error> {
-        repo_parts(repo)?;
+        let repo = repo_slug(repo)?;
         let _read = self.history_read.lock().await;
         self.for_history().read_history_repo_name(repo).await
     }
@@ -112,13 +112,13 @@ impl GitHub {
         canonical_repo: &str,
         subject: HistorySubject,
     ) -> Result<Option<(Subject, Discussion)>, Error> {
-        repo_parts(repo)?;
+        let slug = repo_slug(repo)?;
         let _read = self.history_read.lock().await;
         let github = self.for_history();
         let number = subject.number;
-        let base = format!("/repos/{repo}");
+        let base = format!("/repos/{slug}");
         if subject.kind == SubjectKind::Issue {
-            let Some(body) = github.history_item_body(repo, "issues", number).await? else {
+            let Some(body) = github.history_item_body(slug, "issues", number).await? else {
                 return Ok(None);
             };
             let payload: IssuePayload = decode(&body)?;
@@ -128,7 +128,7 @@ impl GitHub {
             if let Some(url) = &payload.repository_url {
                 let origin = repository_name_from_url(url)?;
                 if !origin.eq_ignore_ascii_case(canonical_repo)
-                    && !origin.eq_ignore_ascii_case(&github.read_history_repo_name(repo).await?)
+                    && !origin.eq_ignore_ascii_case(&github.read_history_repo_name(slug).await?)
                 {
                     return Ok(None);
                 }
@@ -152,7 +152,7 @@ impl GitHub {
             }
         }
 
-        let Some(body) = github.history_item_body(repo, "pulls", number).await? else {
+        let Some(body) = github.history_item_body(slug, "pulls", number).await? else {
             return Ok(None);
         };
         let mut pull = decode::<PullPayload>(&body)?.into_pull_request(repo);
@@ -204,8 +204,7 @@ impl GitHub {
     async fn read_history_repo_name(&self, repo: &str) -> Result<String, Error> {
         let body = self.get_text(&format!("/repos/{repo}")).await?;
         let identity: RepoIdentity = decode(&body)?;
-        repo_parts(&identity.full_name)?;
-        Ok(identity.full_name)
+        Ok(repo_slug(&identity.full_name)?.to_owned())
     }
 
     async fn history_item_body(
@@ -325,8 +324,7 @@ fn repository_name_from_url(url: &str) -> Result<String, Error> {
         .path()
         .strip_prefix("/repos/")
         .ok_or_else(|| Error::Decode("issue repository URL has no repository name".into()))?;
-    repo_parts(repo)?;
-    Ok(repo.to_owned())
+    Ok(repo_slug(repo)?.to_owned())
 }
 
 fn decode<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Error> {
