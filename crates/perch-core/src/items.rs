@@ -373,7 +373,8 @@ pub struct Item {
     pub from_item_id: Option<String>,
     /// A name of the reader's own, from Rename.
     pub name: Option<String>,
-    /// Local defaults copied when work starts on an issue.
+    /// Local title and description seeded from the item or prompt that
+    /// started the worktree, or edited in place.
     pub worktree_title: Option<String>,
     pub worktree_description: Option<String>,
     pub pinned_at: Option<Timestamp>,
@@ -413,7 +414,11 @@ impl Item {
     pub fn given_title(&self) -> &str {
         match (&self.subject, &self.checkout) {
             (Some(s), _) => s.title(),
-            (None, Some(c)) => self.worktree_title.as_deref().unwrap_or(&c.branch),
+            (None, Some(c)) => self
+                .worktree_title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&c.branch),
             (None, None) => "",
         }
     }
@@ -525,6 +530,15 @@ mod tests {
             source: None,
         });
         assert_eq!(i.title(), "perch/issue-42");
+        i.worktree_title = Some("   ".into());
+        assert_eq!(
+            i.given_title(),
+            "perch/issue-42",
+            "a blank worktree title falls back to the branch"
+        );
+        i.worktree_title = Some("Prompt title".into());
+        assert_eq!(i.title(), "Prompt title");
+        assert_eq!(i.given_title(), "Prompt title");
         i.subject = Some(Subject::Issue(Issue {
             viewer_can_update: false,
             number: 42,

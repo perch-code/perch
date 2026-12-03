@@ -4449,7 +4449,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Save both fields together, only while this is a checkout with a local summary.
+    /// Save both fields together, only while this is a checkout-only item.
     pub fn edit_worktree_summary(
         &self,
         id: &str,
@@ -4457,8 +4457,10 @@ impl Cache {
         description: &str,
     ) -> Result<bool, CacheError> {
         Ok(self.conn.execute(
-            "UPDATE items SET name=nullif(?2, worktree_title), worktree_description=?3
-             WHERE id=?1 AND subject_kind IS NULL AND worktree_title IS NOT NULL AND ?2<>''",
+            "UPDATE items
+             SET name = nullif(?2, coalesce(nullif(trim(worktree_title), ''), branch)),
+                 worktree_description = ?3
+             WHERE id = ?1 AND subject_kind IS NULL AND branch IS NOT NULL AND ?2 <> ''",
             params![id, title.trim(), description],
         )? == 1)
     }
@@ -6975,6 +6977,61 @@ mod tests {
         let saved = cache.load_item(&work.id).unwrap().unwrap();
         assert_eq!(saved.title(), "Revised title");
         assert_eq!(saved.worktree_description.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn any_bare_worktree_can_edit_its_local_summary() {
+        let cache = Cache::open_in_memory().unwrap();
+        let branch = branch_item("t3/unify-compactor-safety");
+        cache.insert_item(&branch).unwrap();
+
+        // Keeping the branch name as title saves the description without setting a custom name,
+        // so later branch renames still flow through.
+        assert!(cache
+            .edit_worktree_summary(
+                &branch.id,
+                "t3/unify-compactor-safety",
+                "Unify compactor safety checks."
+            )
+            .unwrap());
+        let saved = cache.load_item(&branch.id).unwrap().unwrap();
+        assert_eq!(saved.name, None);
+        assert_eq!(saved.title(), "t3/unify-compactor-safety");
+        assert_eq!(
+            saved.worktree_description.as_deref(),
+            Some("Unify compactor safety checks.")
+        );
+
+        // Changing the title stores a custom name while preserving the branch as given_title.
+        assert!(cache
+            .edit_worktree_summary(&branch.id, "Unify compactor safety", "Updated notes.")
+            .unwrap());
+        let saved = cache.load_item(&branch.id).unwrap().unwrap();
+        assert_eq!(saved.name.as_deref(), Some("Unify compactor safety"));
+        assert_eq!(saved.title(), "Unify compactor safety");
+        assert_eq!(saved.given_title(), "t3/unify-compactor-safety");
+        assert_eq!(
+            saved.worktree_description.as_deref(),
+            Some("Updated notes.")
+        );
+
+        // Reverting the title to the branch clears the custom name.
+        assert!(cache
+            .edit_worktree_summary(&branch.id, "t3/unify-compactor-safety", "")
+            .unwrap());
+        let saved = cache.load_item(&branch.id).unwrap().unwrap();
+        assert_eq!(saved.name, None);
+        assert_eq!(saved.worktree_description.as_deref(), Some(""));
+
+        // Blank titles and GitHub subjects are refused.
+        assert!(!cache
+            .edit_worktree_summary(&branch.id, "   ", "Ignored")
+            .unwrap());
+        let pr = pr_item(9);
+        cache.insert_item(&pr).unwrap();
+        assert!(!cache
+            .edit_worktree_summary(&pr.id, "New title", "Ignored")
+            .unwrap());
     }
 
     #[test]

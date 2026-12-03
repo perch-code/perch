@@ -15397,9 +15397,15 @@ async fn create_worktree(ctx: &Ctx, work: &NewWork, navigation_id: u64) -> Resul
         divergence: None,
         source,
     });
-    // Named for what it is for, as Rename would name it; the branch
-    // when there is no message.
-    item.name = work.run.as_ref().and_then(|run| work_title(&run.text));
+    // Seed the worktree's local title and description from its opening
+    // prompt; a promptless worktree starts with its branch name alone.
+    if let Some(run) = &work.run {
+        item.worktree_title = work_title(&run.text);
+        let description = run.text.trim();
+        if !description.is_empty() {
+            item.worktree_description = Some(description.to_string());
+        }
+    }
     ctx.with_cache(|c| c.insert_item(&item))
         .transpose()
         .map_err(|e| e.to_string())?;
@@ -15722,8 +15728,13 @@ async fn start_work_on_pull(ctx: &Ctx, id: &str, navigation_id: u64) -> Result<S
         divergence: None,
         source: None,
     });
-    // The pull request's title, which its successor's form starts from.
-    item.name = Some(pr.title.clone()).filter(|t| !t.trim().is_empty());
+    // The pull request's title and cached description, as work cut from
+    // an issue carries the issue's text locally.
+    item.worktree_title = Some(pr.title.clone()).filter(|t| !t.trim().is_empty());
+    item.worktree_description = ctx
+        .with_cache(|c| c.load_discussion(&source.id).ok().flatten())
+        .flatten()
+        .map(|(_, discussion)| discussion.body);
     item.from_item_id = Some(source.id.clone());
     let untrusted = cut_starts_untrusted(ctx, &source);
     ctx.with_cache(|c| c.insert_cut_item(&item, untrusted))
@@ -36232,6 +36243,31 @@ read eof || true
     }
 
     #[tokio::test]
+    async fn new_work_with_a_prompt_seeds_worktree_title_and_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _received, _root) = local_notes(dir.path());
+
+        let mut work = new_work(perch_git::BaseBranch::local("main"), "chris/readme");
+        work.run = Some(FirstRun {
+            text: "  Add a README\n\nExplain how to run the tests.  ".into(),
+            backend: perch_agent::Backend::ClaudeCode,
+            model: "sonnet".into(),
+            effort: perch_agent::Effort::Medium,
+        });
+        let id = create_worktree(&ctx, &work, 1).await.unwrap();
+
+        let item = ctx.item(&id).unwrap();
+        assert_eq!(item.name, None, "seeded as worktree_title, not custom name");
+        assert_eq!(item.worktree_title.as_deref(), Some("Add a README"));
+        assert_eq!(item.title(), "Add a README");
+        assert_eq!(item.given_title(), "Add a README");
+        assert_eq!(
+            item.worktree_description.as_deref(),
+            Some("Add a README\n\nExplain how to run the tests.")
+        );
+    }
+
+    #[tokio::test]
     async fn a_branch_that_is_a_row_moves_on() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _received, _root) = local_notes(dir.path());
@@ -37656,6 +37692,8 @@ model = \"opus\"\n",
             "Perch's clone, which pushes with Perch's token"
         );
         assert_eq!(item.from_item_id.as_deref(), Some(pr.id.as_str()));
+        assert_eq!(item.name, None);
+        assert_eq!(item.worktree_title.as_deref(), Some("pull 7"));
         assert_eq!(item.title(), "pull 7");
         assert!(
             item.subject.is_none(),
@@ -37676,6 +37714,34 @@ model = \"opus\"\n",
             id,
             "a second press opens the branch it made"
         );
+    }
+
+    #[tokio::test]
+    async fn start_work_on_a_pull_request_copies_its_cached_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
+        pull_seven_on_github(&ctx, dir.path());
+
+        let pr = store_pull(&ctx, 7);
+        let discussion = perch_github::Discussion {
+            body: "Implements the fence guard.".into(),
+            ..Default::default()
+        };
+        ctx.with_cache(|c| c.store_discussion(&pr.id, &discussion))
+            .unwrap()
+            .unwrap();
+
+        let id = start_work(&ctx, &pr.id, 0).await.unwrap();
+        let item = ctx.item(&id).unwrap();
+        assert_eq!(item.name, None);
+        assert_eq!(item.worktree_title.as_deref(), Some("pull 7"));
+        assert_eq!(
+            item.worktree_description.as_deref(),
+            Some("Implements the fence guard.")
+        );
+
+        let ready = open_pull::readiness(&ctx, &id, None).await.unwrap();
+        assert_eq!(ready.body, "Implements the fence guard.\n\nCloses #7");
     }
 
     /// The rule would trust a branch cut from someone else's pull request

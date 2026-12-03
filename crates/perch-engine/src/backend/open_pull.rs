@@ -1145,19 +1145,32 @@ pub(super) async fn resolve_base(
 /// The title and description the form starts with. One commit gives its
 /// subject and body; more give the item's title and the subjects as a
 /// list. The repository's pull request template, when it has one, is the
-/// description whatever the commits.
+/// description whatever the commits; otherwise a worktree's local
+/// description fills in when the commits have none.
 fn fills(item: &Item, worktree: &Path, commits: &[(String, String)]) -> (String, String) {
     let title = match commits {
         [(subject, _)] => subject.clone(),
         _ => item.title().to_string(),
     };
-    let body = template(worktree).unwrap_or_else(|| match commits {
-        [(_, body)] => body.clone(),
-        _ => commits
-            .iter()
-            .map(|(subject, _)| format!("- {subject}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
+    let body = template(worktree).unwrap_or_else(|| {
+        let from_commits = match commits {
+            [(_, body)] => body.clone(),
+            _ => commits
+                .iter()
+                .map(|(subject, _)| format!("- {subject}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        if !from_commits.trim().is_empty() {
+            from_commits
+        } else {
+            item.worktree_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|body| !body.is_empty())
+                .map(str::to_string)
+                .unwrap_or(from_commits)
+        }
     });
     (title, body)
 }
@@ -1492,6 +1505,32 @@ mod tests {
             fills(&item, dir.path(), &two),
             ("Fix the fence".to_string(), "- First\n- Second".to_string())
         );
+        // Without a template, a local worktree description fills in when commits have no body.
+        item.worktree_description = Some("Unify compactor safety checks.\n".into());
+        assert_eq!(
+            fills(&item, dir.path(), &[]),
+            (
+                "Fix the fence".to_string(),
+                "Unify compactor safety checks.".to_string()
+            )
+        );
+        let one_empty = vec![("Add b".to_string(), String::new())];
+        assert_eq!(
+            fills(&item, dir.path(), &one_empty),
+            (
+                "Add b".to_string(),
+                "Unify compactor safety checks.".to_string()
+            )
+        );
+        // An explicit commit body or multi-commit list still wins over the local description.
+        assert_eq!(
+            fills(&item, dir.path(), &one),
+            ("Add b".to_string(), "Because b.".to_string())
+        );
+        assert_eq!(
+            fills(&item, dir.path(), &two),
+            ("Fix the fence".to_string(), "- First\n- Second".to_string())
+        );
         std::fs::create_dir_all(dir.path().join(".github")).unwrap();
         std::fs::write(
             dir.path().join(".github/PULL_REQUEST_TEMPLATE.md"),
@@ -1499,6 +1538,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fills(&item, dir.path(), &one).1, "## What\n\n## Why");
+        assert_eq!(fills(&item, dir.path(), &[]).1, "## What\n\n## Why");
     }
 
     #[test]

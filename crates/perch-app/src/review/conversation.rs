@@ -3993,6 +3993,40 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_worktree_without_a_description_still_shows_its_editable_summary() {
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        let (mut harness, _, _) = app_harness_prepared(backend, discussion(), |state| {
+            state.pull_request.set(None);
+            state.discussion.set(None);
+            state.comment_threads.set(Arc::new(vec![]));
+            state.item.update(|item| {
+                let item = Arc::make_mut(item.as_mut().unwrap());
+                item.subject = None;
+                item.worktree_title = None;
+                item.worktree_description = None;
+                item.checkout.as_mut().unwrap().branch = "t3/unify-compactor-safety".into();
+            });
+        });
+        assert!(shown(&harness, "t3/unify-compactor-safety"));
+        assert!(shown(&harness, "No description."));
+        let summary = find(harness.root_id(), "worktree-summary").unwrap();
+        assert_eq!(
+            crate::review::cards::more::rows(&mut harness, summary),
+            ["Edit"]
+        );
+        crate::review::cards::more::pick(&mut harness, summary, "Edit");
+        let editor = find(summary, "comment-editor").expect("the summary holds the editor");
+        let save = find(editor, "composer-send").expect("Save button");
+        while commands.try_recv().is_ok() {}
+        click_on(&mut harness, save);
+        assert!(
+            matches!(commands.try_recv(), Ok(crate::backend::Command::EditWorktreeSummary {
+                id, title, description
+            }) if id == "wt" && title == "t3/unify-compactor-safety" && description.is_empty())
+        );
+    }
+
+    #[test]
     fn a_bare_branch_says_so_under_the_composer() {
         let (mut harness, _, state) = app_harness();
         state.pull_request.set(None);

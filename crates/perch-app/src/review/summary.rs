@@ -6,8 +6,8 @@
 //! it can go in as one group of the checks, the review and the merge, each
 //! its glyph and its word, and the churn with its meter. See `card_head`.
 //! The checks list every check in their menu, and the item bar's Merge
-//! has the rest. A worktree shows its repository, churn, and checks.
-//! One cut from an issue also has an editable local title and description.
+//! has the rest. Every bare worktree has an editable local title and
+//! description, with its repository, churn, and checks under the title.
 //! The notices, and the way back from a retained snapshot, sit over the
 //! head; on Code the notice is in the tab bar and the way back in the
 //! rail, since the summary is Conversation's alone.
@@ -75,7 +75,7 @@ pub fn summary(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
     let has_worktree_summary = Memo::new(move |_| {
         state.item.with(|item| {
             item.as_ref()
-                .is_some_and(|item| item.worktree_description.is_some())
+                .is_some_and(|item| item.subject.is_none() && item.checkout.is_some())
         })
     });
     let shown = Memo::new(move |_| {
@@ -120,10 +120,11 @@ pub fn summary(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
     })
 }
 
-/// The worktree owns this copy of the issue text from the moment it is cut.
-/// Drawn as the description card is on a pull request or issue: the title
-/// with its hover `⋯` menu, the summary line under it, the clamped markdown
-/// body (swapping to the composer box while editing), and the hairline foot.
+/// Every bare worktree has an editable local summary at the top of
+/// Conversation. Drawn as the description card is on a pull request or
+/// issue: the title with its hover `⋯` menu, the summary line under it,
+/// the clamped markdown body (swapping to the composer box while editing),
+/// and the hairline foot.
 fn worktree_summary(
     app: AppState,
     state: ReviewState,
@@ -133,10 +134,13 @@ fn worktree_summary(
     let summary = Memo::new(move |_| {
         state.item.with(|item| {
             let item = item.as_ref()?;
+            if item.subject.is_some() || item.checkout.is_none() {
+                return None;
+            }
             Some((
                 item.id.clone(),
                 item.title().to_owned(),
-                item.worktree_description.clone()?,
+                item.worktree_description.clone().unwrap_or_default(),
             ))
         })
     });
