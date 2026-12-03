@@ -191,13 +191,23 @@ async fn commit_with_index(
     ];
     git.run_env(Some(worktree), ["read-tree", "HEAD"], &env, QUERY_TIMEOUT)
         .await?;
-    git.run_env(
-        Some(worktree),
-        ["add", "-A", "--", "."],
-        &env,
-        WORKTREE_TIMEOUT,
-    )
-    .await?;
+    let placeholders =
+        crate::sandbox::untracked_sandbox_placeholders_env(git, worktree, &env).await?;
+    let mut add_args: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
+    add_args.extend(
+        placeholders
+            .iter()
+            .map(|path| crate::sandbox::exclude_pathspec(path)),
+    );
+    git.run_env(Some(worktree), &add_args, &env, WORKTREE_TIMEOUT)
+        .await?;
+    // A sandboxed command may have started during `git add -A` and created
+    // 0-byte read-only placeholders after the pre-scan (or already removed
+    // them right after `git add` hashed them). Drop any newly added empty
+    // placeholder from the temporary index before writing the tree.
+    if crate::sandbox::BWRAP_HOST {
+        drop_staged_placeholders(git, worktree, &env).await?;
+    }
     let tree = git
         .run_env(Some(worktree), ["write-tree"], &env, QUERY_TIMEOUT)
         .await?;
@@ -220,6 +230,49 @@ async fn commit_with_index(
         )
         .await?;
     Ok(commit.trim().to_string())
+}
+
+async fn drop_staged_placeholders(
+    git: &Git,
+    worktree: &Path,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<(), Error> {
+    let raw = git
+        .run_env(
+            Some(worktree),
+            [
+                "diff",
+                "--cached",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+                "--diff-filter=A",
+            ],
+            env,
+            QUERY_TIMEOUT,
+        )
+        .await?;
+    let stray: Vec<String> = crate::scope::parse_raw(&raw)
+        .into_iter()
+        .filter(|change| {
+            change.regular
+                && change
+                    .head_blob
+                    .as_deref()
+                    .is_some_and(crate::sandbox::is_empty_blob)
+                && crate::sandbox::is_placeholder_name(&change.path)
+                && crate::sandbox::skip_untracked_file(worktree, &change.path)
+        })
+        .map(|change| change.path)
+        .collect();
+    if stray.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<String> = vec!["update-index".into(), "--force-remove".into(), "--".into()];
+    args.extend(stray);
+    git.run_env(Some(worktree), &args, env, QUERY_TIMEOUT)
+        .await?;
+    Ok(())
 }
 
 /// Where `ensure_home` fetches a default branch's tip to in the bare clone.
@@ -1553,15 +1606,10 @@ impl Preparer {
     /// `guard_submodules` in `cmd.rs`), so a submodule whose directory
     /// holds a `.git` counts as dirty whatever is in it.
     pub async fn is_dirty(&self, worktree: &Path) -> Result<bool, Error> {
-        let status = self
-            .git
-            .run(
-                Some(worktree),
-                ["status", "--porcelain", "--untracked-files=normal"],
-                QUERY_TIMEOUT,
-            )
-            .await?;
-        if !status.trim().is_empty() {
+        if !crate::sandbox::status_entries(&self.git, worktree)
+            .await?
+            .is_empty()
+        {
             return Ok(true);
         }
         let staged = self

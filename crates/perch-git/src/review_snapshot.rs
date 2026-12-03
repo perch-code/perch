@@ -659,13 +659,7 @@ impl ReviewSnapshotStore {
     ) -> Result<ResolvedReviewRange, SnapshotError> {
         let base_spec = format!("{}^{{commit}}", request.base_rev);
         let base_tip = self.resolve_commit(source, &base_spec).await?;
-        let dirty = !self
-            .git
-            .run(
-                Some(source),
-                ["status", "--porcelain", "--untracked-files=normal"],
-                QUERY_TIMEOUT,
-            )
+        let dirty = !crate::sandbox::status_entries(&self.git, source)
             .await?
             .is_empty();
         // Uncommitted work is reviewed as a commit of its own over `HEAD`,

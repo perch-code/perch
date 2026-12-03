@@ -226,18 +226,27 @@ impl Dirt {
     }
 }
 
-/// What `git status` says a worktree has.
+/// What `git status` says a worktree has, ignoring Linux `bwrap` sandbox
+/// mount-point placeholders.
 pub async fn dirt(git: &Git, worktree: &Path) -> Result<Dirt, Error> {
-    // Named explicitly so a `status.showUntrackedFiles=no` in the reader's
-    // config cannot hide what `changed_files` would list.
-    let out = git
-        .run(
-            Some(worktree),
-            ["status", "--porcelain", "--untracked-files=normal"],
-            QUERY_TIMEOUT,
-        )
-        .await?;
-    Ok(parse_status(&out))
+    let entries = crate::sandbox::status_entries(git, worktree).await?;
+    Ok(dirt_from_entries(&entries))
+}
+
+fn dirt_from_entries(entries: &[crate::sandbox::StatusEntry]) -> Dirt {
+    let mut dirt = Dirt::default();
+    for entry in entries {
+        match entry.x {
+            '?' => dirt.unstaged = true,
+            '!' => {}
+            ' ' => dirt.unstaged |= entry.y != ' ',
+            _ => {
+                dirt.staged = true;
+                dirt.unstaged |= entry.y != ' ';
+            }
+        }
+    }
+    dirt
 }
 
 /// Parse `git status --porcelain`.
@@ -365,13 +374,42 @@ async fn add_untracked(
         if files.iter().any(|f| f.path == path) {
             continue;
         }
-        let (additions, binary) = match worktree_blob(&worktree.join(path)).await {
+        let full = worktree.join(path);
+        let meta = match tokio::fs::symlink_metadata(&full).await {
+            Ok(meta) => meta,
+            // An untracked file that vanished between `git ls-files` and
+            // `lstat` (for example a `bwrap` mount-point placeholder cleaned
+            // up when a sandboxed command exited) is no longer there.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                irregular.insert(path.to_string());
+                files.push(ChangedFile {
+                    path: path.to_string(),
+                    old_path: None,
+                    status: ChangeStatus::Added,
+                    additions: 0,
+                    deletions: 0,
+                    binary: false,
+                    head_blob: None,
+                });
+                continue;
+            }
+        };
+        if crate::sandbox::BWRAP_HOST
+            && crate::sandbox::is_placeholder_name(path)
+            && crate::sandbox::is_placeholder_metadata(&meta)
+        {
+            continue;
+        }
+        let kind = meta.file_type();
+        let (additions, binary) = match worktree_blob_with_kind(&full, kind).await {
             Ok((bytes, kind)) => {
                 if !kind.is_file() {
                     irregular.insert(path.to_string());
                 }
                 count_lines(&bytes)
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 irregular.insert(path.to_string());
                 (0, false)
@@ -394,6 +432,13 @@ async fn add_untracked(
 /// file content is its target path, even when the target does not exist.
 async fn worktree_blob(path: &Path) -> std::io::Result<(Vec<u8>, std::fs::FileType)> {
     let kind = tokio::fs::symlink_metadata(path).await?.file_type();
+    worktree_blob_with_kind(path, kind).await
+}
+
+async fn worktree_blob_with_kind(
+    path: &Path,
+    kind: std::fs::FileType,
+) -> std::io::Result<(Vec<u8>, std::fs::FileType)> {
     let bytes = if kind.is_symlink() {
         tokio::fs::read_link(path)
             .await?

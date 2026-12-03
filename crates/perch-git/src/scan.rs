@@ -489,17 +489,7 @@ pub async fn branch_readiness(
         .trim()
         .parse::<u32>()
         .map_err(|e| Error::Parse(format!("commit count {ahead:?}: {e}")))?;
-    let status = git
-        .run(
-            Some(worktree),
-            ["status", "--porcelain", "--untracked-files=normal"],
-            QUERY_TIMEOUT,
-        )
-        .await?;
-    let dirty_files = status
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with("!!"))
-        .count() as u32;
+    let dirty_files = crate::sandbox::status_entries(git, worktree).await?.len() as u32;
     let head_branch = git
         .run(
             Some(worktree),

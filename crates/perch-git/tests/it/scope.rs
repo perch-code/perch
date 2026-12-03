@@ -584,3 +584,145 @@ async fn a_side_without_the_file_reads_as_none() {
         .unwrap_err();
     assert!(matches!(err, perch_git::Error::Git { .. }), "{err}");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_bwrap_placeholders_are_hidden_from_scopes_dirt_readiness_and_snapshots() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "-m", "tidy"]);
+    let tidy_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    let store = perch_git::Store::new(f._tmp.path().join("store"));
+    let preparer = perch_git::Preparer::new(store, None);
+
+    let placeholders = [
+        ".agent",
+        ".agents",
+        ".bash_profile",
+        ".bashrc",
+        ".codex",
+        ".gemini",
+        ".gitconfig",
+        ".gitmodules",
+        ".mcp.json",
+        ".opencode",
+        ".profile",
+        ".ripgreprc",
+        ".zprofile",
+        ".zshrc",
+        "_agent",
+        "_agents",
+        "opencode.json",
+        "opencode.jsonc",
+        ".claude/commands",
+    ];
+    let make_placeholder = |rel: &str| {
+        let path = f.repo.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    };
+    for rel in placeholders {
+        make_placeholder(rel);
+    }
+
+    // With only bwrap placeholders on disk, every worktree query sees a clean tree.
+    assert!(
+        changed_files(&f.git, &f.repo, &Scope::Uncommitted, &f.base, &tidy_head)
+            .await
+            .unwrap()
+            .is_empty(),
+        "Uncommitted must omit bwrap placeholders"
+    );
+    assert!(
+        changed_files(&f.git, &f.repo, &Scope::Unstaged, &f.base, &tidy_head)
+            .await
+            .unwrap()
+            .is_empty(),
+        "Unstaged must omit bwrap placeholders"
+    );
+    assert_eq!(
+        dirt(&f.git, &f.repo).await.unwrap(),
+        perch_git::Dirt::default()
+    );
+    assert!(!preparer.is_dirty(&f.repo).await.unwrap());
+    let readiness = perch_git::branch_readiness(&f.git, &f.repo, &f.base)
+        .await
+        .unwrap();
+    assert_eq!(readiness.dirty_files, 0);
+
+    let snap = preparer
+        .record_worktree(&f.repo, "refs/perch/test/clean-with-placeholders", "snap")
+        .await
+        .unwrap();
+    assert_eq!(
+        preparer
+            .change_count(&f.repo, &tidy_head, &snap)
+            .await
+            .unwrap(),
+        (0, 0, 0),
+        "record_worktree must not commit bwrap placeholders"
+    );
+
+    // Real edits, a writable empty file with a protected name, and a 0-byte
+    // read-only file with an ordinary name are all still reported and recorded.
+    write(&f.repo, "a.txt", "edited\n");
+    std::fs::remove_file(f.repo.join(".bashrc")).unwrap();
+    write(&f.repo, ".bashrc", "");
+    make_placeholder("empty-ro.txt");
+
+    let uncommitted = changed_files(&f.git, &f.repo, &Scope::Uncommitted, &f.base, &tidy_head)
+        .await
+        .unwrap();
+    let paths: Vec<&str> = uncommitted.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec![".bashrc", "a.txt", "empty-ro.txt"]);
+    assert_eq!(
+        dirt(&f.git, &f.repo).await.unwrap(),
+        perch_git::Dirt {
+            unstaged: true,
+            staged: false,
+        }
+    );
+    assert!(preparer.is_dirty(&f.repo).await.unwrap());
+    let readiness = perch_git::branch_readiness(&f.git, &f.repo, &f.base)
+        .await
+        .unwrap();
+    assert_eq!(readiness.dirty_files, 3);
+
+    let snap_with_real = preparer
+        .record_worktree(&f.repo, "refs/perch/test/real-with-placeholders", "snap")
+        .await
+        .unwrap();
+    let snap_files = git(
+        &f.repo,
+        &["diff", "--name-only", &tidy_head, &snap_with_real],
+    );
+    let mut snap_lines: Vec<&str> = snap_files.lines().collect();
+    snap_lines.sort();
+    assert_eq!(snap_lines, vec![".bashrc", "a.txt", "empty-ro.txt"]);
+
+    // A tracked file with a protected name is still reported when modified.
+    std::fs::remove_file(f.repo.join(".mcp.json")).unwrap();
+    write(&f.repo, ".mcp.json", "{}\n");
+    git(&f.repo, &["add", ".mcp.json"]);
+    git(&f.repo, &["commit", "-q", "-m", "track mcp"]);
+    let mcp_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    write(&f.repo, ".mcp.json", "{\"servers\":{}}\n");
+    let tracked = changed_files(&f.git, &f.repo, &Scope::Uncommitted, &f.base, &mcp_head)
+        .await
+        .unwrap();
+    assert!(
+        tracked.iter().any(|c| c.path == ".mcp.json"),
+        "a tracked protected file must stay visible when edited: {tracked:?}"
+    );
+
+    // Clean up read-only files so the tempdir drops cleanly.
+    for rel in placeholders {
+        let _ = std::fs::remove_file(f.repo.join(rel));
+    }
+    let _ = std::fs::remove_file(f.repo.join("empty-ro.txt"));
+}

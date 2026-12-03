@@ -61,7 +61,18 @@ pub fn list_tree(worktree: &Path, max_entries: usize) -> Result<Vec<TreeEntry>, 
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        paths.push((relative.to_string_lossy().replace('\\', "/"), is_dir));
+        let rel = relative.to_string_lossy().replace('\\', "/");
+        if crate::sandbox::BWRAP_HOST
+            && !is_dir
+            && crate::sandbox::is_placeholder_name(&rel)
+            && entry
+                .metadata()
+                .ok()
+                .is_some_and(|meta| crate::sandbox::is_placeholder_metadata(&meta))
+        {
+            continue;
+        }
+        paths.push((rel, is_dir));
 
         if paths.len() >= max_entries {
             break;
@@ -223,5 +234,33 @@ mod tests {
         }
         let entries = list_tree(dir.path(), 10).unwrap();
         assert_eq!(entries.len(), 10);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listing_skips_linux_bwrap_placeholders_but_keeps_real_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_ro_empty = |rel: &str| {
+            let p = dir.path().join(rel);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+        };
+
+        make_ro_empty(".bashrc");
+        make_ro_empty(".codex");
+        make_ro_empty("opencode.jsonc");
+        // Real writable empty file and ordinary read-only empty file stay.
+        std::fs::write(dir.path().join(".zshrc"), "").unwrap();
+        make_ro_empty("keep.txt");
+
+        let entries = list_tree(dir.path(), 100).unwrap();
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec![".zshrc", "keep.txt"]);
+
+        for rel in [".bashrc", ".codex", "opencode.jsonc", "keep.txt"] {
+            let _ = std::fs::remove_file(dir.path().join(rel));
+        }
     }
 }

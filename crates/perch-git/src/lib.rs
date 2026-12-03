@@ -9,6 +9,7 @@ pub mod display;
 pub mod keyed;
 pub mod prepare;
 pub mod review_snapshot;
+pub mod sandbox;
 pub mod scan;
 pub mod scope;
 pub mod store;
@@ -27,6 +28,10 @@ pub use review_snapshot::{
     MappingSnapshot, RangeDiff, ResolvedReviewRange, ReviewSnapshot, ReviewSnapshotStore,
     SnapshotAnchor, SnapshotCapture, SnapshotError, SnapshotFile, SnapshotManifest, UnmappedReason,
     BASE_TIP_REF, HEAD_REF, MERGE_BASE_REF,
+};
+pub use sandbox::{
+    exclude_pathspec, is_sandbox_placeholder, status_entries, untracked_sandbox_placeholders,
+    StatusEntry,
 };
 pub use scan::{
     branch_churn, branch_exists, branch_readiness, forge_remote, github_remote, head_commit_time,

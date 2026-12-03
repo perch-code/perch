@@ -272,21 +272,22 @@ async fn commit_all(
     message: &str,
 ) -> Result<(), String> {
     let git = ctx.preparer.git();
-    let status = git
-        .run(
-            Some(worktree),
-            ["status", "--porcelain", "--untracked-files=normal"],
-            QUERY_TIMEOUT,
-        )
+    let entries = perch_git::status_entries(git, worktree)
         .await
         .map_err(|e| format!("Couldn't read the worktree: {e}"))?;
-    if status.trim().is_empty() {
+    if entries.is_empty() {
         return Ok(());
     }
     step(ctx, item_id, OpenStep::Committing);
     let committed = async {
-        git.run(Some(worktree), ["add", "-A", "--", "."], QUERY_TIMEOUT)
-            .await?;
+        let placeholders = perch_git::untracked_sandbox_placeholders(git, worktree).await?;
+        let mut add_args: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
+        add_args.extend(
+            placeholders
+                .iter()
+                .map(|path| perch_git::exclude_pathspec(path)),
+        );
+        git.run(Some(worktree), &add_args, QUERY_TIMEOUT).await?;
         git.run(Some(worktree), ["commit", "-m", message], COMMIT_TIMEOUT)
             .await
     }
@@ -980,14 +981,13 @@ async fn description_prompt(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let status = git
-        .run(
-            Some(&checkout.path),
-            ["status", "--short", "--untracked-files=normal"],
-            QUERY_TIMEOUT,
-        )
+    let status: String = perch_git::status_entries(git, &checkout.path)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|entry| entry.short_line())
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut user = format!(
         "The branch {branch} goes into {base}. Its commits, oldest first:\n\n{log}\n\n\
          What it changes (`git diff --stat {base}...HEAD`):\n\n{stat}",
@@ -1511,5 +1511,69 @@ mod tests {
         assert!(system.contains("change nothing"));
         assert!(system.contains("Use ## Summary and ## Test Plan."));
         assert!(system.contains("title alone on the first line"));
+    }
+
+    #[test]
+    fn every_work_protected_name_is_filtered_as_a_sandbox_placeholder() {
+        for name in perch_agent::WORK_PROTECTED {
+            assert!(
+                perch_git::sandbox::is_placeholder_name(name),
+                "WORK_PROTECTED entry {name:?} must also be in perch_git::sandbox"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn commit_all_skips_linux_bwrap_placeholders() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "test@perch.local"]);
+        run(&["config", "user.name", "Perch Test"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "init"]);
+        let head_before = run(&["rev-parse", "HEAD"]);
+
+        let (ctx, _rx) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
+
+        for name in [".bashrc", ".codex", "opencode.jsonc"] {
+            let p = repo.join(name);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        // Only placeholders present: commit_all does not make a commit.
+        commit_all(&ctx, "item-1", &repo, "should not commit")
+            .await
+            .unwrap();
+        assert_eq!(run(&["rev-parse", "HEAD"]), head_before);
+
+        // Real change plus placeholders: commits only the real change.
+        std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+        commit_all(&ctx, "item-1", &repo, "real edit")
+            .await
+            .unwrap();
+        let head_after = run(&["rev-parse", "HEAD"]);
+        assert_ne!(head_after, head_before);
+        let committed = run(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]);
+        assert_eq!(committed, "a.txt");
+
+        for name in [".bashrc", ".codex", "opencode.jsonc"] {
+            let _ = std::fs::remove_file(repo.join(name));
+        }
     }
 }
