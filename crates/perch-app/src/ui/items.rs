@@ -353,6 +353,7 @@ fn byline_with(
         state,
         faces,
         item.repo_full_name.clone(),
+        Some(item.subject_repo()),
         reference,
         Stack::horizontal((
             nav_row::chips(checks, review),

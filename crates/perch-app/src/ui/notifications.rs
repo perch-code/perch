@@ -703,6 +703,7 @@ fn byline(state: AppState, thread: &Thread) -> impl IntoView {
         state,
         move || faces.clone(),
         thread.repository.full_name.clone(),
+        None,
         nav_row::reference(number(thread)),
         nav_row::chips(None, review),
         nav_row::churn(snapshot.and_then(|snapshot| snapshot.churn)),

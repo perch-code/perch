@@ -316,6 +316,14 @@ impl Item {
         }
     }
 
+    /// The repository serving the subject and its attached media. A checkout
+    /// without a remote subject uses its own repository.
+    pub fn subject_repo(&self) -> &str {
+        self.subject
+            .as_ref()
+            .map_or(&self.repo_full_name, Subject::repo_full_name)
+    }
+
     /// The name, else the subject's title, else the branch.
     pub fn title(&self) -> &str {
         if let Some(name) = self.name.as_deref().filter(|n| !n.trim().is_empty()) {

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use floem::context::PaintCx;
 use floem::kurbo::Size;
 use floem::peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality};
-use floem::reactive::{Memo, RwSignal, Scope, SignalUpdate, SignalWith};
+use floem::reactive::{Memo, RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
 use floem::{Renderer, View, ViewId};
 use image::imageops::FilterType;
 use perch_engine::review::images::Downloaded;
@@ -121,6 +121,7 @@ pub(crate) struct Store {
     /// What the store's signal, and each decode's way back to the main
     /// thread, are made under.
     scope: Scope,
+    generation: RwSignal<Option<String>>,
     pictures: RwSignal<HashMap<String, Arc<Decoded>>>,
     /// Every address asked for, so each is asked for once.
     asked: RefCell<HashSet<String>>,
@@ -135,6 +136,7 @@ impl Store {
     pub(crate) fn new(scope: Scope) -> Self {
         Self {
             scope,
+            generation: scope.create_rw_signal(None),
             pictures: scope.create_rw_signal(HashMap::new()),
             asked: RefCell::default(),
             decoding: RefCell::default(),
@@ -152,15 +154,34 @@ fn with_store<T>(read: impl FnOnce(&Store) -> T) -> T {
     STANDALONE.with(read)
 }
 
+/// A route or its credential changed. Old bytes and pending decodes belong to
+/// the previous account even when the next account serves the same URL.
+pub(crate) fn media_generation(generation: Option<String>) {
+    with_store(|store| {
+        if store.generation.get_untracked() == generation {
+            return;
+        }
+        store.asked.borrow_mut().clear();
+        store.decoding.borrow_mut().clear();
+        store.kept.borrow_mut().clear();
+        store.pictures.update(|p| p.clear());
+        store.generation.update(|g| *g = generation);
+    });
+}
+
 /// Have the picture at `src` downloaded, unless it has been asked for or
 /// cannot be.
 pub fn want(src: &str) {
     if !fetchable(src) {
         return;
     }
-    let first = with_store(|store| store.asked.borrow_mut().insert(src.to_string()));
-    if first {
-        ask(src);
+    let key = picture_key(current_item().as_deref(), src);
+    want_key(&key);
+}
+
+fn want_key(key: &str) {
+    if with_store(|store| store.asked.borrow_mut().insert(key.to_owned())) {
+        ask(key);
     }
 }
 
@@ -186,10 +207,25 @@ pub fn ask_again() {
     }
 }
 
-fn ask(src: &str) {
+fn current_item() -> Option<String> {
+    let state = floem::reactive::Context::get::<crate::state::AppState>()?;
+    state.open_item.get_untracked()
+}
+
+fn picture_key(item_id: Option<&str>, url: &str) -> String {
+    match item_id {
+        Some(id) => format!("{id}\0{url}"),
+        None => url.to_owned(),
+    }
+}
+
+fn ask(key: &str) {
+    let (item, src) = key
+        .split_once('\0')
+        .map_or((None, key), |(id, url)| (Some(id), url));
     #[cfg(test)]
     ASKED.with(|asked| asked.borrow_mut().push(src.to_string()));
-    crate::windows::want_picture(src);
+    crate::windows::want_picture(src, item);
 }
 
 #[cfg(test)]
@@ -206,7 +242,8 @@ pub(crate) fn asked() -> Vec<String> {
 /// What the engine downloaded from `url`, `None` when it could not. Each
 /// window hears it; the first has it decoded on a thread of its own,
 /// since a big one is slow, and put in place by [`arrived`].
-pub fn received(url: String, downloaded: Option<Downloaded>) {
+pub fn received(url: String, item_id: Option<&str>, downloaded: Option<Downloaded>) {
+    let url = picture_key(item_id, &url);
     let Some(Downloaded(bytes)) = downloaded else {
         arrived(url, None);
         return;
@@ -214,10 +251,15 @@ pub fn received(url: String, downloaded: Option<Downloaded>) {
     let Some(scope) = claim(&url) else {
         return;
     };
-    let done =
-        floem::ext_event::create_ext_action(scope, |(url, decoded): (String, Option<Decoded>)| {
-            decoded_from(url, decoded);
-        });
+    let generation = with_store(|store| store.generation.get_untracked());
+    let done = floem::ext_event::create_ext_action(
+        scope,
+        move |(url, decoded): (String, Option<Decoded>)| {
+            if with_store(|store| store.generation.get_untracked()) == generation {
+                decoded_from(url, decoded);
+            }
+        },
+    );
     std::thread::spawn(move || {
         let decoded = decode(&bytes, &url);
         if decoded.is_none() {
@@ -252,7 +294,12 @@ fn decoded_from(url: String, decoded: Option<Decoded>) {
 pub fn arrived(url: String, decoded: Option<Arc<Decoded>>) {
     with_store(|store| {
         let Some(decoded) = decoded else {
-            store.asked.borrow_mut().remove(&url);
+            let mut asked = store.asked.borrow_mut();
+            asked.remove(&url);
+            if store.generation.get_untracked().is_none() && !url.contains('\0') {
+                // An older server answers by URL alone, even for an item request.
+                asked.retain(|key| !key.split_once('\0').is_some_and(|(_, src)| src == url));
+            }
             return;
         };
         if store
@@ -297,11 +344,31 @@ fn trim(kept: &mut VecDeque<(String, usize)>, budget: usize) -> Vec<String> {
 /// The picture at `src`, `None` until it has come. Once shown it stays
 /// shown here, though the session lets it go.
 pub fn watch(src: String) -> Memo<Option<Arc<Decoded>>> {
-    let pictures = with_store(|store| store.pictures);
+    let key = picture_key(current_item().as_deref(), &src);
+    let (pictures, generation) = with_store(|store| (store.pictures, store.generation));
+    let current = RefCell::new(generation.get_untracked());
     Memo::new(move |before: Option<&Option<Arc<Decoded>>>| {
+        let now = generation.get();
+        let changed = *current.borrow() != now;
+        if changed {
+            *current.borrow_mut() = now.clone();
+            want_key(&key);
+        }
         pictures
-            .with(|pictures| pictures.get(&src).cloned())
-            .or_else(|| before.cloned().flatten())
+            .with(|pictures| {
+                pictures.get(&key).cloned().or_else(|| {
+                    // Engines predating item-scoped media answer by URL and never
+                    // advertise a media generation.
+                    now.is_none().then(|| pictures.get(&src).cloned()).flatten()
+                })
+            })
+            .or_else(|| {
+                if changed {
+                    None
+                } else {
+                    before.cloned().flatten()
+                }
+            })
     })
 }
 
@@ -404,6 +471,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn one_picture_address_is_cached_independently_for_two_open_items() {
+        let _root = floem::headless::TestRoot::new();
+        let url = "https://example/image";
+        let a = picture_key(Some("first"), url);
+        let b = picture_key(Some("second"), url);
+        let image = Arc::new(decode(&png(8, 8), url).unwrap());
+        arrived(a.clone(), Some(image));
+        with_store(|store| {
+            store.pictures.with_untracked(|pictures| {
+                assert!(pictures.contains_key(&a));
+                assert!(!pictures.contains_key(&b));
+                assert!(!pictures.contains_key(url));
+            })
+        });
+    }
+
+    #[test]
+    fn legacy_pictures_display_until_an_engine_advertises_scoped_media() {
+        let _root = floem::headless::TestRoot::new();
+        let scope = Scope::new();
+        scope.enter(|| {
+            let store = std::rc::Rc::new(Store::new(scope));
+            scope.provide_context(store);
+            let state = crate::state::AppState::new();
+            state.open_item.set(Some("first".into()));
+            scope.provide_context(state);
+            let src = "https://example/picture";
+            let seen = watch(src.to_owned());
+            let old = Arc::new(decode(&png(4, 4), src).unwrap());
+            arrived(src.to_owned(), Some(old.clone()));
+            assert!(Arc::ptr_eq(&seen.get_untracked().unwrap(), &old));
+            media_generation(Some("scoped".into()));
+            assert!(seen.get_untracked().is_none());
+            arrived(src.to_owned(), Some(old));
+            assert!(seen.get_untracked().is_none());
+            let private = Arc::new(decode(&png(8, 8), src).unwrap());
+            arrived(picture_key(Some("first"), src), Some(private.clone()));
+            assert!(Arc::ptr_eq(&seen.get_untracked().unwrap(), &private));
+            media_generation(Some("scoped".into()));
+            assert!(Arc::ptr_eq(&seen.get_untracked().unwrap(), &private));
+            media_generation(Some("replacement".into()));
+            assert!(seen.get_untracked().is_none());
+        });
+    }
+
+    #[test]
     fn what_is_not_a_picture_does_not_decode() {
         assert!(decode(b"<html>Not Found</html>", "https://x/a.png").is_none());
         assert!(decode(&[], "https://x/a.png").is_none());
@@ -474,7 +587,7 @@ pub(crate) mod tests {
     fn a_download_every_window_hears_is_decoded_once() {
         let _root = floem::headless::TestRoot::new();
         let url = "https://x/heard.png".to_string();
-        received(url.clone(), Some(Downloaded(png(4, 4).into())));
+        received(url.clone(), None, Some(Downloaded(png(4, 4).into())));
         assert!(claim(&url).is_none(), "a second window decoded it too");
 
         decoded_from(url.clone(), decode(&png(4, 4), &url));
@@ -497,7 +610,7 @@ pub(crate) mod tests {
         assert!(watch(url.clone()).get_untracked().is_none());
         want(&url);
 
-        received(url.clone(), None);
+        received(url.clone(), None, None);
         want(&url);
         assert_eq!(asked(), vec![url.clone(), url.clone(), url.clone()]);
         assert!(claim(&url).is_some(), "the next download is decoded");

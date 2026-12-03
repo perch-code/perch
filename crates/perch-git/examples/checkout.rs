@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use perch_core::Config;
-use perch_git::{diff, Preparer, RepoId, Step, Store};
+use perch_core::RepoKey;
+use perch_git::{diff, Preparer, Step, Store};
 use perch_github::{resolve_token, GitHub};
 
 #[tokio::main]
@@ -17,7 +18,7 @@ async fn main() -> anyhow::Result<()> {
         .split_once('#')
         .ok_or_else(|| anyhow::anyhow!("expected owner/repo#number"))?;
     let number: u64 = number.parse()?;
-    let id = RepoId::parse(full_name).ok_or_else(|| anyhow::anyhow!("bad repo name"))?;
+    let id = RepoKey::parse_identity(full_name)?;
 
     let config = Config::load();
     let token = resolve_token(&config).ok_or_else(|| anyhow::anyhow!("no GitHub token"))?;

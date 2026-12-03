@@ -683,7 +683,11 @@ line names the item. For an empty checkout, leave the message blank and click
   the name, it asks you to choose another.
 
 Worktrees go under `~/.perch/worktrees/` by default, named for the
-repository and the branch. To put new worktrees elsewhere, set
+repository and the branch. Existing worktrees reopen at their saved paths.
+On `github.com`, Perch keeps the `owner__repo__branch` layout. On other
+hosts, new worktree names include the host and repository path so that
+identically named projects have separate checkouts. Changing which account
+owns a repository reuses its existing checkout. To put new worktrees elsewhere, set
 [`worktrees_dir`](configuration.md#worktree-directory).
 
 When you choose a repository with a local root in **New worktree**, Perch

@@ -26,6 +26,7 @@ use perch_core::workflow_runs::Checks;
 mod history_store;
 mod item_changes;
 mod migration_backup;
+mod notification_ids;
 mod review_store;
 
 pub use history_store::{
@@ -3035,7 +3036,8 @@ impl Cache {
         threads: &[Thread],
         last_modified: Option<&str>,
     ) -> Result<Vec<Thread>, CacheError> {
-        self.replace_threads(threads, last_modified, false)
+        self.replace_threads(threads, last_modified, None, || true)
+            .map(Option::unwrap_or_default)
     }
 
     /// The same for a poll's whole list from GitHub, which also refreshes
@@ -3047,26 +3049,60 @@ impl Cache {
         threads: &[Thread],
         last_modified: Option<&str>,
     ) -> Result<Vec<Thread>, CacheError> {
-        self.replace_threads(threads, last_modified, true)
+        self.replace_threads(threads, last_modified, Some(&|_| true), || true)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Replace a merged inbox. Only complete snapshots can retire a marked
+    /// thread's stored payload; an unavailable or unchanged account keeps it.
+    pub fn store_notification_poll(
+        &self,
+        threads: &[Thread],
+        last_modified: Option<&str>,
+        refreshed: impl Fn(&Thread) -> bool,
+        current: impl Fn() -> bool,
+    ) -> Result<Option<Vec<Thread>>, CacheError> {
+        self.replace_threads(threads, last_modified, Some(&refreshed), current)
     }
 
     fn replace_threads(
         &self,
         threads: &[Thread],
         last_modified: Option<&str>,
-        snapshot: bool,
-    ) -> Result<Vec<Thread>, CacheError> {
+        snapshot: Option<&dyn Fn(&Thread) -> bool>,
+        current: impl Fn() -> bool,
+    ) -> Result<Option<Vec<Thread>>, CacheError> {
+        if !current() {
+            return Ok(None);
+        }
         let tx = self.conn.unchecked_transaction()?;
         let marks = notification_marks(&tx)?;
         let now = Timestamp::now();
-        if snapshot {
-            tx.execute("UPDATE notification_dismissals SET json = NULL", [])?;
+        if let Some(refreshed) = snapshot {
+            let mut marked = tx.prepare(
+                "SELECT thread_id, json FROM notification_dismissals WHERE json IS NOT NULL",
+            )?;
+            let rows =
+                marked.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut retired = Vec::new();
+            for row in rows {
+                let (id, json) = row?;
+                if refreshed(&serde_json::from_str(&json)?) {
+                    retired.push(id);
+                }
+            }
+            for id in retired {
+                tx.execute(
+                    "UPDATE notification_dismissals SET json=NULL WHERE thread_id=?1",
+                    [id],
+                )?;
+            }
         }
         let mut visible = Vec::with_capacity(threads.len());
         for thread in threads {
             match marks.get(&thread.id) {
                 Some(mark) if mark.hides(thread, now) => {
-                    if snapshot {
+                    if snapshot.is_some_and(|refreshed| refreshed(thread)) {
                         tx.execute(
                             "UPDATE notification_dismissals SET json=?2 WHERE thread_id=?1",
                             params![thread.id, serde_json::to_string(thread)?],
@@ -3096,15 +3132,16 @@ impl Cache {
         tx.execute("DELETE FROM threads", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO threads (position, id, updated_at, json)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO threads (position, id, updated_at, json, forge_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (position, thread) in visible.iter().enumerate() {
                 stmt.execute(params![
                     position as i64,
                     thread.id,
                     thread.updated_at.to_string(),
-                    serde_json::to_string(thread)?
+                    serde_json::to_string(thread)?,
+                    notification_ids::account(&thread.id),
                 ])?;
             }
         }
@@ -3120,8 +3157,11 @@ impl Cache {
                 params![NOTIFICATIONS_LAST_MODIFIED_KEY],
             )?;
         }
+        if !current() {
+            return Ok(None);
+        }
         tx.commit()?;
-        Ok(visible)
+        Ok(Some(visible))
     }
 
     /// Remember that this notification revision was marked Done in Perch,
@@ -3166,16 +3206,17 @@ impl Cache {
         let mut kept = thread.clone();
         kept.snoozed_until = None;
         tx.execute(
-            "INSERT INTO notification_dismissals (thread_id, updated_at, json, snoozed_until)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO notification_dismissals (thread_id, updated_at, json, snoozed_until, forge_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(thread_id) DO UPDATE
                  SET updated_at=excluded.updated_at, json=excluded.json,
-                     snoozed_until=excluded.snoozed_until",
+                     snoozed_until=excluded.snoozed_until, forge_id=excluded.forge_id",
             params![
                 thread_id,
                 dismissed_at.to_string(),
                 serde_json::to_string(&kept)?,
                 snoozed_until.map(|until| until.to_string()),
+                notification_ids::account(thread_id),
             ],
         )?;
         let cached_updated_at = tx
@@ -3265,6 +3306,14 @@ impl Cache {
     /// Take a Done mark back, returning the thread it hid. `None` when
     /// there was no mark, or it kept no thread.
     pub fn restore_notification(&self, thread_id: &str) -> Result<Option<Thread>, CacheError> {
+        self.restore_notification_if(thread_id, |_| true)
+    }
+
+    pub fn restore_notification_if(
+        &self,
+        thread_id: &str,
+        active: impl Fn(Option<&Thread>) -> bool,
+    ) -> Result<Option<Thread>, CacheError> {
         let tx = self.conn.unchecked_transaction()?;
         let json = tx
             .query_row(
@@ -3274,11 +3323,15 @@ impl Cache {
             )
             .optional()?
             .flatten();
-        tx.execute(
-            "DELETE FROM notification_dismissals WHERE thread_id=?1",
-            params![thread_id],
-        )?;
         let thread = json.map(|json| serde_json::from_str(&json)).transpose()?;
+        if active(thread.as_ref()) {
+            tx.execute(
+                "DELETE FROM notification_dismissals WHERE thread_id=?1",
+                [thread_id],
+            )?;
+        } else {
+            return Ok(None);
+        }
         tx.commit()?;
         Ok(thread)
     }
@@ -3316,6 +3369,14 @@ impl Cache {
     /// threads they hid, newest first, as the inbox wants them back. Each
     /// is as read or unread as it was snoozed: nothing new happened.
     pub fn wake_snoozed_notifications(&self, now: Timestamp) -> Result<Vec<Thread>, CacheError> {
+        self.wake_snoozed_notifications_if(now, |_| true)
+    }
+
+    pub fn wake_snoozed_notifications_if(
+        &self,
+        now: Timestamp,
+        active: impl Fn(Option<&Thread>) -> bool,
+    ) -> Result<Vec<Thread>, CacheError> {
         let tx = self.conn.unchecked_transaction()?;
         let due = {
             let mut stmt = tx.prepare(
@@ -3340,13 +3401,15 @@ impl Cache {
         };
         let mut threads: Vec<Thread> = Vec::new();
         for (thread_id, json) in due {
+            let thread = json.as_deref().map(serde_json::from_str).transpose()?;
+            if !active(thread.as_ref()) {
+                continue;
+            }
             tx.execute(
                 "DELETE FROM notification_dismissals WHERE thread_id=?1",
                 params![thread_id],
             )?;
-            if let Some(json) = json {
-                threads.push(serde_json::from_str(&json)?);
-            }
+            threads.extend(thread);
         }
         tx.commit()?;
         threads.sort_by(|a, b| {
@@ -3364,6 +3427,15 @@ impl Cache {
     /// The validator paired atomically with [`Self::load_threads`].
     pub fn notifications_last_modified(&self) -> Result<Option<String>, CacheError> {
         self.meta(NOTIFICATIONS_LAST_MODIFIED_KEY)
+    }
+
+    /// A new credential must fetch its own inbox before issuing conditional requests.
+    pub fn clear_notifications_validator(&self) -> Result<(), CacheError> {
+        self.conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![NOTIFICATIONS_LAST_MODIFIED_KEY],
+        )?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------
@@ -10205,6 +10277,66 @@ mod tests {
         assert_eq!(c.load_done_threads().unwrap(), vec![renamed]);
         // The mark stays, so the thread stays hidden if GitHub lists it again.
         assert!(c.notification_dismissals().unwrap().contains_key(&gone.id));
+    }
+
+    #[test]
+    fn rekeying_duplicate_notification_ids_preserves_local_state_and_uses_the_latest_watermark() {
+        let c = Cache::open_in_memory().unwrap();
+        let mut old = notification_thread("7", "2026-09-19T12:00:00Z");
+        old.local_read = true;
+        old.unread = false;
+        old.restored_at = Some(old.updated_at);
+        let mut current = old.clone();
+        current.id = "forge:work:7".into();
+        current.local_read = false;
+        current.unread = true;
+        current.restored_at = None;
+        c.store_threads(&[old.clone(), current], None).unwrap();
+        let event = notification_thread("8", "2026-09-19T12:00:00.123Z");
+        let mut older = event.clone();
+        older.id = "forge:work:8".into();
+        older.updated_at = "2026-09-19T12:00:00Z".parse().unwrap();
+        c.dismiss_notification(&older).unwrap();
+        let until = Timestamp::now() + jiff::SignedDuration::from_hours(1);
+        c.snooze_notification(&event, until).unwrap();
+        c.rekey_notifications(|id, _, _| {
+            (
+                format!("forge:work:{}", id.rsplit(':').next().unwrap()),
+                "work".into(),
+            )
+        })
+        .unwrap();
+        let active = c.load_threads().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "forge:work:7");
+        assert!(!active[0].unread && active[0].local_read);
+        assert_eq!(active[0].restored_at, old.restored_at);
+        let snoozed = c.load_snoozed_threads().unwrap();
+        assert_eq!(snoozed.len(), 1);
+        assert_eq!(snoozed[0].id, "forge:work:8");
+        assert_eq!(snoozed[0].snoozed_until, Some(until));
+        assert!(c.load_done_threads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_notification_rekey_rolls_back_the_inbox_marks_and_version() {
+        let c = Cache::open_in_memory().unwrap();
+        let visible = notification_thread("7", "2026-09-19T12:00:00Z");
+        let hidden = notification_thread("8", "2026-09-19T11:00:00Z");
+        c.store_threads(std::slice::from_ref(&visible), Some("previous"))
+            .unwrap();
+        c.dismiss_notification(&hidden).unwrap();
+        c.conn.execute_batch("CREATE TRIGGER refuse_rekey BEFORE UPDATE ON notification_dismissals BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+        assert!(c
+            .rekey_notifications(|id, _, _| (format!("forge:work:{id}"), "work".into()))
+            .is_err());
+        assert_eq!(c.load_threads().unwrap(), vec![visible]);
+        assert_eq!(c.load_done_threads().unwrap(), vec![hidden]);
+        assert_eq!(c.meta("notifications.account_keys").unwrap(), None);
+        assert_eq!(
+            c.notifications_last_modified().unwrap().as_deref(),
+            Some("previous")
+        );
     }
 
     #[test]

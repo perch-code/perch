@@ -15,7 +15,7 @@ pub(super) async fn due(ctx: &Ctx) {
     let Some(Ok(None)) = ctx.with_cache(|c| c.meta(ASKED_KEY)) else {
         return;
     };
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(REPO) else {
         return;
     };
     let starred = match github.fetch_star(REPO).await {
@@ -34,7 +34,7 @@ pub(super) async fn due(ctx: &Ctx) {
 /// Star Perch as the reader. `Starred` answers; one that couldn't be
 /// added, by a token that may not star say, is left to the browser.
 pub(super) async fn add(ctx: &Ctx) {
-    let added = match ctx.github() {
+    let added = match ctx.legacy_github_for_repo(REPO) {
         Some(github) => match github.fetch_star(REPO).await {
             Ok((_, true)) => Ok(()),
             Ok((id, false)) => github.add_star(&id).await,

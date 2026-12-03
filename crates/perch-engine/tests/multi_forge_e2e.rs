@@ -86,8 +86,10 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     let (bb_base, bb_srv) = mock_http(|path, _| {
         if path == "/2.0/user" {
             r#"{"username":"bb-user"}"#.into()
+        } else if path == "/2.0/repositories/ws/service/commit/bbb222bbb222" {
+            r#"{"hash":"bbb222bbb2220000000000000000000000000000"}"#.into()
         } else if path.ends_with("/pullrequests/5") {
-            r#"{"id":5,"title":"Bitbucket PR","state":"OPEN","draft":false,"author":{"username":"bb-user"},"source":{"branch":{"name":"feat"},"commit":{"hash":"bbb222"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"ccc333"}}}"#.into()
+            r#"{"id":5,"title":"Bitbucket PR","state":"OPEN","draft":false,"author":{"username":"bb-user"},"source":{"branch":{"name":"feat"},"commit":{"hash":"bbb222bbb222"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"ccc333"}}}"#.into()
         } else {
             r#"{"values":[]}"#.into()
         }
@@ -207,7 +209,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         .find(|s| s.host == "gitlab.internal.example")
         .unwrap()
         .clone();
-    failed.id = perch_core::ForgeId::new(failed.id.as_str().to_uppercase());
+    failed.id = perch_core::ForgeId::new(failed.id.as_str().to_uppercase()).unwrap();
     failed.auth_status = perch_forge::ForgeAuthStatus::Error {
         message: "invalid provider".into(),
     };
@@ -241,6 +243,11 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         .await
         .unwrap();
     assert_eq!(bb_pr.title, "Bitbucket PR");
+    let bb_spec = bb_forge.change_ref_for_pull(&bb_key, &bb_pr).unwrap();
+    assert_eq!(bb_spec.fallback_sha(), bb_pr.head_sha);
+    assert_eq!(bb_spec.source_repo(), Some(&bb_key));
+    assert_eq!(bb_spec.source_branch(), Some("feat"));
+    assert_eq!(bb_pr.head_sha, "bbb222bbb2220000000000000000000000000000");
     assert!(!bb_forge
         .capabilities()
         .contains(ForgeCapabilities::NOTIFICATIONS));
@@ -249,18 +256,18 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let bare_paths = [
-        store.bare_path_for_key(&gh_key),
-        store.bare_path_for_key(&gl_key),
-        store.bare_path_for_key(&bb_key),
+        store.bare_path(&gh_key),
+        store.bare_path(&gl_key),
+        store.bare_path(&bb_key),
     ];
     assert_ne!(bare_paths[0], bare_paths[1]);
     assert_ne!(bare_paths[1], bare_paths[2]);
     assert_ne!(bare_paths[0], bare_paths[2]);
 
     let wt_paths = [
-        store.worktree_path_for_key(&gh_key, "main"),
-        store.worktree_path_for_key(&gl_key, "main"),
-        store.worktree_path_for_key(&bb_key, "main"),
+        store.worktree_path(&gh_key, "main"),
+        store.worktree_path(&gl_key, "main"),
+        store.worktree_path(&bb_key, "main"),
     ];
     assert_ne!(wt_paths[0], wt_paths[1]);
     assert_ne!(wt_paths[1], wt_paths[2]);

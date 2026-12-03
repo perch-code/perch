@@ -6,8 +6,9 @@ use std::time::Duration;
 use crate::cmd::{Git, Progress};
 use crate::keyed::KeyedMutex;
 use crate::scan::parse_worktree_list;
-use crate::store::{RepoId, Store};
+use crate::store::{default_clone_url, Store};
 use crate::Error;
+use perch_core::RepoKey;
 
 /// How long a clone may go without reporting progress. A clone has no
 /// limit on the whole: a large repository takes as long as it takes.
@@ -331,6 +332,34 @@ pub struct Preparer {
 /// made with `--bare` has no `refs/remotes/origin/HEAD` to say so.
 const DEFAULT_BRANCH_KEY: &str = "perch.defaultBranch";
 
+/// Only a rejected source object permits a second fetch. SSH, TLS and
+/// credential failures must be returned without contacting another repository.
+fn remote_rejected_object(stderr: &str, oid: &str) -> bool {
+    stderr.lines().any(|line| {
+        (line.contains(oid) || line.contains("upload-pack"))
+            && [
+                "not our ref",
+                "couldn't find remote ref",
+                "unadvertised object",
+                "not valid",
+            ]
+            .iter()
+            .any(|text| line.contains(text))
+    })
+}
+
+fn validate_change_source(target: &RepoKey, spec: &perch_core::ChangeRefSpec) -> Result<(), Error> {
+    if let Some(source) = spec.source_repo() {
+        if source.host() != target.host() || source.is_local() {
+            return Err(Error::Parse(format!(
+                "change source {source} does not belong to target host {}",
+                target.host()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Preparer {
     pub fn new(store: Store, token: Option<String>) -> Self {
         Self {
@@ -363,7 +392,7 @@ impl Preparer {
     /// has not pushed.
     pub async fn prepare(
         &self,
-        id: &RepoId,
+        id: &RepoKey,
         number: u64,
         head_sha: &str,
         base_ref: &str,
@@ -380,7 +409,7 @@ impl Preparer {
     /// again only if the head asked for is not the one fetched here.
     pub async fn prefetch(
         &self,
-        id: &RepoId,
+        id: &RepoKey,
         number: u64,
         base_ref: &str,
         mut on_step: impl FnMut(Step) + Send,
@@ -390,7 +419,9 @@ impl Preparer {
             .resolve(&bare, &format!("refs/perch/pull/{number}/head"))
             .await;
         on_step(Step::Fetching);
-        self.fetch_pull(&bare, "origin", number, base_ref, None)
+        let spec = perch_core::ChangeRefSpec::github(number, "")
+            .map_err(|error| Error::Parse(error.to_string()))?;
+        self.fetch_change(id, &bare, "origin", number, &spec, base_ref)
             .await?;
         Ok(Prefetched { previous })
     }
@@ -400,7 +431,7 @@ impl Preparer {
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_after(
         &self,
-        id: &RepoId,
+        id: &RepoKey,
         number: u64,
         head_sha: &str,
         base_ref: &str,
@@ -409,7 +440,8 @@ impl Preparer {
         preferred_path: Option<&Path>,
         on_step: impl FnMut(Step) + Send,
     ) -> Result<Checkout, Error> {
-        let spec = perch_core::ChangeRefSpec::github(number, head_sha);
+        let spec = perch_core::ChangeRefSpec::github(number, head_sha)
+            .map_err(|error| Error::Parse(error.to_string()))?;
         self.prepare_change_after(
             id,
             number,
@@ -428,7 +460,7 @@ impl Preparer {
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_change_after(
         &self,
-        id: &RepoId,
+        id: &RepoKey,
         number: u64,
         ref_spec: &perch_core::ChangeRefSpec,
         base_ref: &str,
@@ -437,7 +469,8 @@ impl Preparer {
         preferred_path: Option<&Path>,
         mut on_step: impl FnMut(Step) + Send,
     ) -> Result<Checkout, Error> {
-        let head_sha = ref_spec.fallback_sha.as_str();
+        validate_change_source(id, ref_spec)?;
+        let head_sha = ref_spec.fallback_sha();
         let bare = self.ensure_bare(id, &mut on_step).await?;
         let previous = match prefetched {
             Some(prefetched) => prefetched.previous,
@@ -449,9 +482,16 @@ impl Preparer {
 
         if !self.has_pull(&bare, number, head_sha, base_ref).await {
             on_step(Step::Fetching);
-            self.fetch_change(&bare, "origin", number, ref_spec, base_ref)
+            self.fetch_change(id, &bare, "origin", number, ref_spec, base_ref)
                 .await?;
         }
+        // Named refs and fork branches can advance after the API snapshot, and a
+        // named ref is also usable without any advertised fallback SHA.
+        let fetched_head = self
+            .resolve(&bare, &format!("refs/perch/pull/{number}/head"))
+            .await
+            .ok_or_else(|| Error::Parse(format!("no fetched head for change {number}")))?;
+        let head_sha = fetched_head.as_str();
         let base_local = format!("refs/perch/base/{number}");
 
         let mut merge_base = self.merge_base(&bare, &base_local, head_sha).await?;
@@ -460,7 +500,7 @@ impl Preparer {
         on_step(Step::CreatingWorktree);
         let destination = self.store.worktree_path(id, branch);
         let (existing, replaced) = self
-            .find_pull_worktree(&bare, branch, &destination, preferred_path)
+            .find_pull_worktree(id, &bare, branch, &destination, preferred_path)
             .await?;
         let worktree = if let Some(existing) = existing {
             existing
@@ -640,16 +680,16 @@ impl Preparer {
     /// download whole: a read deep in history becomes a round trip to
     /// GitHub, and a reviewer's snapshot of it cannot read what was never
     /// fetched.
-    pub fn clone_partially(&self, id: &RepoId) {
+    pub fn clone_partially(&self, id: &RepoKey) {
         if let Ok(mut partial) = self.partial.lock() {
-            partial.insert(id.full_name().to_lowercase());
+            partial.insert(id.canonical());
         }
     }
 
-    fn clones_partially(&self, id: &RepoId) -> bool {
+    fn clones_partially(&self, id: &RepoKey) -> bool {
         self.partial
             .lock()
-            .is_ok_and(|partial| partial.contains(&id.full_name().to_lowercase()))
+            .is_ok_and(|partial| partial.contains(&id.canonical()))
     }
 
     /// Clone `url` into `dest`, a checkout for the reader to keep as one
@@ -715,30 +755,30 @@ impl Preparer {
     /// The bare clone, made if it is missing. Every checkout starts here.
     pub async fn ensure_bare(
         &self,
-        id: &RepoId,
+        id: &RepoKey,
         mut on_step: impl FnMut(Step) + Send,
     ) -> Result<PathBuf, Error> {
         let bare = self.store.bare_path(id);
-        if self.store.has_bare_clone(id) {
+        if bare.join("HEAD").is_file() {
             return Ok(bare);
         }
-        let _cloning = self.cloning.lock(id.full_name().to_lowercase()).await;
-        if self.store.has_bare_clone(id) {
+        let _cloning = self.cloning.lock(id.canonical()).await;
+        let bare = self.store.bare_path(id);
+        if bare.join("HEAD").is_file() {
             return Ok(bare);
         }
 
-        if let Some(parent) = bare.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
-        }
-        // A clone that failed halfway would be taken for a whole one, so
-        // build it under a temporary name and move it into place only on
-        // success.
-        let staging = bare.with_extension("git.partial");
-        let _ = std::fs::remove_dir_all(&staging);
-        // A clone dropped before it ends, as one for an open the reader
-        // left is, kills git, which cleans up after nothing; the partial
-        // directory, gigabytes for a large repository, goes with it here.
-        let _partial = RemoveOnDrop(&staging);
+        let url = default_clone_url(id)?;
+        let parent = bare
+            .parent()
+            .expect("a bare path has a repository namespace");
+        std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+        // A fixed "<project>.git.partial" can be the name of a GitLab subgroup
+        // containing other clones. Only clean up a directory we created.
+        let staging = tempfile::Builder::new()
+            .prefix(".perch-clone-")
+            .tempdir_in(parent)
+            .map_err(|e| Error::Io(e.to_string()))?;
 
         let mut args = vec![
             "clone".to_string(),
@@ -748,8 +788,8 @@ impl Preparer {
         if self.clones_partially(id) {
             args.push("--filter=blob:none".to_string());
         }
-        args.push(id.clone_url());
-        args.push(staging.to_string_lossy().into_owned());
+        args.push(url);
+        args.push(staging.path().to_string_lossy().into_owned());
         self.git
             .run_with_progress(None, args, CLONE_IDLE, |p: Progress| {
                 on_step(Step::Cloning {
@@ -759,7 +799,7 @@ impl Preparer {
             })
             .await?;
 
-        std::fs::rename(&staging, &bare).map_err(|e| Error::Io(e.to_string()))?;
+        std::fs::rename(staging.path(), &bare).map_err(|e| Error::Io(e.to_string()))?;
         Ok(bare)
     }
 
@@ -774,7 +814,7 @@ impl Preparer {
     /// not remembered. A remote that cannot be reached is an error, because
     /// the fetch that follows would fail on it anyway and this says so
     /// sooner.
-    pub async fn default_branch(&self, id: &RepoId) -> Result<String, Error> {
+    pub async fn default_branch(&self, id: &RepoKey) -> Result<String, Error> {
         let bare = self.store.bare_path(id);
         let has_bare = self.store.has_bare_clone(id);
 
@@ -815,7 +855,7 @@ impl Preparer {
         let (cwd, remote) = if has_bare {
             (Some(bare.as_path()), "origin".to_string())
         } else {
-            (None, id.clone_url())
+            (None, default_clone_url(id)?)
         };
         let out = self
             .git
@@ -857,9 +897,9 @@ impl Preparer {
     /// be fast-forwarded, because someone left changes or commits in it, is
     /// left where it is with a log line; nothing here ever resets or removes
     /// a home.
-    pub async fn ensure_home(&self, id: &RepoId, default_branch: &str) -> Result<PathBuf, Error> {
+    pub async fn ensure_home(&self, id: &RepoKey, default_branch: &str) -> Result<PathBuf, Error> {
         let bare = self.ensure_bare(id, |_| {}).await?;
-        let _homes = self.homes.lock(id.full_name().to_lowercase()).await;
+        let _homes = self.homes.lock(id.canonical()).await;
         let fetched = home_ref(default_branch);
 
         let fetch = self
@@ -951,7 +991,7 @@ impl Preparer {
     pub async fn cut_branch(
         &self,
         repo: &Path,
-        id: &RepoId,
+        id: &RepoKey,
         wanted: &str,
         from: &str,
         reserved: &[String],
@@ -988,7 +1028,7 @@ impl Preparer {
     pub async fn branch_taken(
         &self,
         repo: &Path,
-        id: &RepoId,
+        id: &RepoKey,
         branch: &str,
         reserved: &[String],
     ) -> bool {
@@ -1026,12 +1066,12 @@ impl Preparer {
     /// first. One round trip, asked of the store's clone's `origin` when
     /// there is a clone and of GitHub directly when there is not, so
     /// listing them does not clone.
-    pub async fn remote_bases(&self, id: &RepoId, base: &str) -> Result<Vec<BaseBranch>, Error> {
+    pub async fn remote_bases(&self, id: &RepoKey, base: &str) -> Result<Vec<BaseBranch>, Error> {
         let bare = self.store.bare_path(id);
         let (cwd, remote) = if self.store.has_bare_clone(id) {
             (Some(bare.as_path()), "origin".to_string())
         } else {
-            (None, id.clone_url())
+            (None, default_clone_url(id)?)
         };
         let out = self
             .git
@@ -1228,6 +1268,7 @@ impl Preparer {
     /// one created before the worktree directory changed.
     async fn find_pull_worktree(
         &self,
+        key: &RepoKey,
         bare: &Path,
         branch: &str,
         destination: &Path,
@@ -1251,17 +1292,24 @@ impl Preparer {
                 QUERY_TIMEOUT,
             )
             .await?;
+        let alias_rank = |real: &Path| aliases.iter().position(|(_, path)| path == real);
         let mut candidates: Vec<_> = parse_worktree_list(&listed)
             .into_iter()
             .filter(|entry| {
                 !entry.prunable
-                    && entry.path.file_name() == destination.file_name()
                     && entry.branch.as_deref().is_none_or(|name| name == branch)
                     && entry.path.join(".git").exists()
             })
             .filter_map(|entry| Some((entry.path.canonicalize().ok()?, entry)))
+            .filter(|(real, entry)| {
+                entry
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| Store::matches_worktree_name(key, branch, name))
+                    || alias_rank(real).is_some()
+            })
             .collect();
-        let alias_rank = |real: &Path| aliases.iter().position(|(_, path)| path == real);
         candidates.sort_by_key(|(real, entry)| {
             (
                 alias_rank(real).unwrap_or(usize::MAX),
@@ -1376,7 +1424,7 @@ impl Preparer {
     async fn add_worktree(
         &self,
         repo: &Path,
-        id: &RepoId,
+        id: &RepoKey,
         branch: &str,
         flags: &[&str],
         commitish: &str,
@@ -1489,57 +1537,32 @@ impl Preparer {
             .is_ok()
     }
 
-    /// Fetch a pull request's head and its base branch into the bare clone,
-    /// in a namespace of our own so these refs can never collide with the
-    /// user's: `refs/perch/pull/N/head` and `refs/perch/base/N`. `from` is
-    /// `origin`, or the URL of the repository the pull request is on when
-    /// the clone is of a fork.
-    ///
-    /// The base is also written under a ref that names the branch it came
-    /// from, which is how `has_pull` knows a retargeted pull request needs
-    /// fetching again.
-    ///
-    /// GitHub sometimes never publishes `refs/pull/N/head` for a pull
-    /// request, only its `merge` ref. With `head_sha` known, the head is
-    /// then fetched by commit, which GitHub serves from the base repository
-    /// whoever's fork it is on.
-    pub async fn fetch_pull(
-        &self,
-        bare: &Path,
-        from: &str,
-        number: u64,
-        base_ref: &str,
-        head_sha: Option<&str>,
-    ) -> Result<(), Error> {
-        let spec = perch_core::ChangeRefSpec {
-            primary_ref: Some(format!("refs/pull/{number}/head")),
-            fallback_sha: head_sha.unwrap_or_default().to_string(),
-        };
-        self.fetch_change(bare, from, number, &spec, base_ref).await
-    }
-
     /// Fetch a change request's head and base from any forge using its
     /// `ChangeRefSpec` (`refs/pull/N/head`, `refs/merge-requests/N/head`,
     /// `refs/pull-requests/N/from`, or direct SHA fetch).
     pub async fn fetch_change(
         &self,
+        target: &RepoKey,
         bare: &Path,
         from: &str,
         number: u64,
         spec: &perch_core::ChangeRefSpec,
         base_ref: &str,
     ) -> Result<(), Error> {
+        validate_change_source(target, spec)?;
         let fetch = |head: &str| {
             [
                 "fetch".to_string(),
                 "--no-tags".to_string(),
+                "--atomic".to_string(),
+                "--".to_string(),
                 from.to_string(),
                 format!("+{head}:refs/perch/pull/{number}/head"),
                 format!("+refs/heads/{base_ref}:refs/perch/base/{number}"),
                 format!("+refs/heads/{base_ref}:{}", base_of_ref(number, base_ref)),
             ]
         };
-        match spec.primary_ref.as_deref() {
+        match spec.primary_ref() {
             Some(primary_ref) => {
                 let fetched = self
                     .git
@@ -1547,12 +1570,12 @@ impl Preparer {
                     .await;
                 match fetched {
                     Err(Error::Git { stderr, .. })
-                        if !spec.fallback_sha.is_empty()
+                        if !spec.fallback_sha().is_empty()
                             && stderr
                                 .contains(&format!("couldn't find remote ref {primary_ref}")) =>
                     {
                         self.git
-                            .run(Some(bare), fetch(&spec.fallback_sha), FETCH_TIMEOUT)
+                            .run(Some(bare), fetch(spec.fallback_sha()), FETCH_TIMEOUT)
                             .await?;
                     }
                     other => {
@@ -1561,15 +1584,72 @@ impl Preparer {
                 }
             }
             None => {
-                self.git
-                    .run(Some(bare), fetch(&spec.fallback_sha), FETCH_TIMEOUT)
-                    .await?;
+                if let Err(error) = self
+                    .git
+                    .run(Some(bare), fetch(spec.fallback_sha()), FETCH_TIMEOUT)
+                    .await
+                {
+                    let (Some(source), Some(branch)) = (spec.source_repo(), spec.source_branch())
+                    else {
+                        return Err(error);
+                    };
+                    // A fork can be deleted or its branch can be renamed. Prefer the
+                    // advertised SHA whenever the base serves it. Query the fork only
+                    // when git reports that the base does not serve this object.
+                    let Error::Git { stderr, .. } = &error else {
+                        return Err(error);
+                    };
+                    if !remote_rejected_object(stderr, spec.fallback_sha()) {
+                        return Err(error);
+                    }
+                    if source == target {
+                        self.git
+                            .run(
+                                Some(bare),
+                                fetch(&format!("refs/heads/{branch}")),
+                                FETCH_TIMEOUT,
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                    self.git
+                        .run(
+                            Some(bare),
+                            [
+                                "fetch",
+                                "--no-tags",
+                                "--atomic",
+                                "--",
+                                from,
+                                &format!("+refs/heads/{base_ref}:refs/perch/base/{number}"),
+                                &format!(
+                                    "+refs/heads/{base_ref}:{}",
+                                    base_of_ref(number, base_ref)
+                                ),
+                            ],
+                            FETCH_TIMEOUT,
+                        )
+                        .await?;
+                    self.git
+                        .run(
+                            Some(bare),
+                            [
+                                "fetch",
+                                "--no-tags",
+                                "--",
+                                &default_clone_url(source)?,
+                                &format!("+refs/heads/{branch}:refs/perch/pull/{number}/head"),
+                            ],
+                            FETCH_TIMEOUT,
+                        )
+                        .await?;
+                }
             }
         }
         Ok(())
     }
 
-    /// Whether the last `fetch_pull` for this pull request saw `head_sha`
+    /// Whether the last `fetch_change` for this pull request saw `head_sha`
     /// as its head and fetched its base from `base_ref`. One local git
     /// call; anything missing or unreadable is a no.
     pub async fn has_pull(&self, bare: &Path, number: u64, head_sha: &str, base_ref: &str) -> bool {
@@ -1592,7 +1672,9 @@ impl Preparer {
         };
         let mut shas = out.lines().map(str::trim);
         match (shas.next(), shas.next(), shas.next()) {
-            (Some(head), Some(base), Some(base_of)) => head == head_sha && base == base_of,
+            (Some(head), Some(base), Some(base_of)) => {
+                head.eq_ignore_ascii_case(head_sha) && base == base_of
+            }
             _ => false,
         }
     }
@@ -1888,6 +1970,23 @@ impl PushError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_server_object_rejections_trigger_the_source_branch_fallback() {
+        let sha = "a".repeat(40);
+        for error in [
+            format!("fatal: git upload-pack: not our ref {sha}"),
+            format!("fatal: remote error: SHA {sha} is not valid"),
+            format!("Server does not allow request for unadvertised object {sha}"),
+        ] {
+            assert!(remote_rejected_object(&error, &sha));
+        }
+        assert!(!remote_rejected_object("credentials are not valid", &sha));
+        assert!(!remote_rejected_object(
+            "fatal: couldn't find remote ref refs/heads/missing-base",
+            &sha
+        ));
+    }
 
     #[test]
     fn the_symref_line_names_the_default_branch() {
@@ -2330,7 +2429,7 @@ mod tests {
             ],
         );
 
-        let repo_id = RepoId::new("org", "repo");
+        let repo_id = RepoKey::github("org/repo").unwrap();
         let prep = preparer(dir.path());
         let bare = prep.store.bare_path(&repo_id);
         std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
@@ -2409,7 +2508,7 @@ mod tests {
             ],
         );
 
-        let repo_id = RepoId::new("org", "repo");
+        let repo_id = RepoKey::github("org/repo").unwrap();
         let prep = preparer(dir.path());
         let bare = prep.store.bare_path(&repo_id);
         std::fs::create_dir_all(bare.parent().unwrap()).unwrap();

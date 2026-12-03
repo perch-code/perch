@@ -111,7 +111,7 @@ pub(super) async fn file(
             return;
         }
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(REPO) else {
         failed(offline());
         return;
     };
@@ -137,7 +137,7 @@ pub(super) async fn file(
 /// the reader ignores it. A refused 👍 stops there; a refused subscribe
 /// keeps the 👍 and says so.
 pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool) {
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(REPO) else {
         let _ = ctx.events.send(Event::FeedbackFailed(offline()));
         return;
     };
@@ -215,7 +215,10 @@ fn send_error(e: &perch_github::Error, verb: &str) -> SendError {
 /// whether the reader gave each a 👍 and hears about it. Nothing on any
 /// failure.
 async fn similar_issues(ctx: &Ctx, title: &str) -> Vec<SimilarIssue> {
-    let (Some(github), Some(query)) = (ctx.github(), feedback::search_query(title)) else {
+    let (Some(github), Some(query)) = (
+        ctx.legacy_github_for_repo(REPO),
+        feedback::search_query(title),
+    ) else {
         return Vec::new();
     };
     let hits = match github.search_issues(&query, 1, 3).await {

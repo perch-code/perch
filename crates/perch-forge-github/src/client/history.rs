@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::{repo_slug, Error, GitHub, LIST_PER_PAGE};
+use super::{Error, GitHub, LIST_PER_PAGE};
 use crate::discussion::{
     Discussion, IssueCommentPayload, PullSummary, ReviewCommentPayload, ReviewPayload,
 };
@@ -48,7 +48,7 @@ impl GitHub {
         since: Option<Timestamp>,
         next_path: Option<&str>,
     ) -> Result<HistoryPage, Error> {
-        let repo = repo_slug(repo)?;
+        let repo = self.repo_slug(repo)?;
         let _read = self.history_read.lock().await;
         let path = match next_path {
             Some(path) => path.to_owned(),
@@ -98,7 +98,7 @@ impl GitHub {
     /// Resolve a configured name before importing. GitHub may redirect a
     /// renamed repository even while Perch still grants its configured name.
     pub async fn history_repo_name(&self, repo: &str) -> Result<String, Error> {
-        let repo = repo_slug(repo)?;
+        let repo = self.repo_slug(repo)?;
         let _read = self.history_read.lock().await;
         self.for_history().read_history_repo_name(repo).await
     }
@@ -112,7 +112,7 @@ impl GitHub {
         canonical_repo: &str,
         subject: HistorySubject,
     ) -> Result<Option<(Subject, Discussion)>, Error> {
-        let slug = repo_slug(repo)?;
+        let slug = self.repo_slug(repo)?;
         let _read = self.history_read.lock().await;
         let github = self.for_history();
         let number = subject.number;
@@ -135,7 +135,7 @@ impl GitHub {
             }
             // The listing or a deferred checkpoint can have an older kind.
             if !payload.is_pull_request() {
-                let issue = payload.into_issue(repo);
+                let issue = self.issue_from_wire(payload, repo);
                 let comments = github
                     .history_list::<IssueCommentPayload>(&format!(
                         "{base}/issues/{number}/comments"
@@ -155,13 +155,14 @@ impl GitHub {
         let Some(body) = github.history_item_body(slug, "pulls", number).await? else {
             return Ok(None);
         };
-        let mut pull = decode::<PullPayload>(&body)?.into_pull_request(repo);
+        let mut pull = self.pull_from_wire(decode::<PullPayload>(&body)?, repo);
         if pull.number != number {
             return Ok(None);
         }
         // GitHub returns the base repository's current name after a rename.
         // Keep the configured identity for both kinds of archive entry.
         pull.repo_full_name = repo.to_string();
+        self.qualify_reserved_owner(&mut pull.repo_full_name);
         let summary: PullSummary = decode(&body)?;
         let comments = github
             .history_list(&format!("{base}/issues/{number}/comments"))
@@ -204,7 +205,7 @@ impl GitHub {
     async fn read_history_repo_name(&self, repo: &str) -> Result<String, Error> {
         let body = self.get_text(&format!("/repos/{repo}")).await?;
         let identity: RepoIdentity = decode(&body)?;
-        Ok(repo_slug(&identity.full_name)?.to_owned())
+        wire_repo_name(&identity.full_name)
     }
 
     async fn history_item_body(
@@ -317,6 +318,12 @@ fn next_history_path(link: Option<&str>) -> Result<Option<String>, Error> {
     Ok(None)
 }
 
+fn wire_repo_name(repo: &str) -> Result<String, Error> {
+    perch_core::RepoKey::github(repo)
+        .map(|key| key.path().to_owned())
+        .map_err(|e| Error::Decode(e.to_string()))
+}
+
 fn repository_name_from_url(api_path: &str, url: &str) -> Result<String, Error> {
     let url = url::Url::parse(url)
         .map_err(|error| Error::Decode(format!("invalid issue repository URL: {error}")))?;
@@ -325,7 +332,7 @@ fn repository_name_from_url(api_path: &str, url: &str) -> Result<String, Error> 
         .strip_prefix(api_path.trim_end_matches('/'))
         .and_then(|path| path.strip_prefix("/repos/"))
         .ok_or_else(|| Error::Decode("issue repository URL has no repository name".into()))?;
-    Ok(repo_slug(repo)?.to_owned())
+    wire_repo_name(repo)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Error> {

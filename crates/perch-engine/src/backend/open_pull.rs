@@ -10,7 +10,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use perch_git::{PushError, RepoId};
+use perch_core::RepoKey;
+use perch_git::PushError;
 use perch_github::{Item, ItemCheckout, PullLookup, PullRequest};
 
 use super::{
@@ -621,15 +622,20 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
         return Err("A Work run is running here. Wait for the run to finish.".into());
     }
     let fetched = if in_perchs_clone(&checkout) {
-        let url = RepoId::parse(&pr.repo_full_name)
-            .ok_or_else(|| format!("{} is not a repository name", pr.repo_full_name))?
-            .clone_url();
-        let ref_spec = ctx
-            .forge_for_repo(&pr.repo_full_name)
-            .map(|(forge, _)| forge.change_ref_spec(pr.number, &pr.head_sha))
-            .unwrap_or_else(|| perch_core::ChangeRefSpec::github(pr.number, &pr.head_sha));
+        let clone = RepoKey::parse_identity(&item.repo_full_name).map_err(|e| e.to_string())?;
+        let (key, ref_spec) = ctx
+            .change_fetch_spec(&clone, &pr)
+            .map_err(|e| e.to_string())?;
+        let url = perch_git::default_clone_url(&key).map_err(|e| e.to_string())?;
         ctx.preparer
-            .fetch_change(&checkout.path, &url, pr.number, &ref_spec, &pr.base_ref)
+            .fetch_change(
+                &key,
+                &checkout.path,
+                &url,
+                pr.number,
+                &ref_spec,
+                &pr.base_ref,
+            )
             .await
     } else {
         let head_repo = pr
@@ -1084,8 +1090,8 @@ async fn default_base(ctx: &Ctx, item: &Item, checkout: &ItemCheckout) -> Result
             .map(|scan| scan.base)
             .map_err(|e| e.to_string());
     }
-    let repo = RepoId::parse(&item.repo_full_name)
-        .ok_or_else(|| format!("{} is not a repository name", item.repo_full_name))?;
+    let repo = RepoKey::parse_identity(&item.repo_full_name)
+        .map_err(|_| format!("{} is not a repository name", item.repo_full_name))?;
     ctx.preparer
         .default_branch(&repo)
         .await
@@ -1281,9 +1287,9 @@ async fn push(
     branch: &str,
 ) -> Result<(), String> {
     let pushed = if in_perchs_clone(checkout) {
-        let url = RepoId::parse(head_repo)
-            .ok_or_else(|| format!("{head_repo} is not a repository name"))?
-            .clone_url();
+        let key = RepoKey::parse_identity(head_repo)
+            .map_err(|_| format!("{head_repo} is not a repository name"))?;
+        let url = perch_git::default_clone_url(&key).map_err(|e| e.to_string())?;
         ctx.preparer
             .push_branch(&checkout.path, &url, branch, false)
             .await

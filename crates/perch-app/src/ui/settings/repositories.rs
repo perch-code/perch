@@ -746,7 +746,7 @@ fn add_on_host(page: &Page, host: String) -> Row {
                     Ok(source) => {
                         if let perch_engine::repos::RepoSource::GitHub(id) = source {
                             state.notify(
-                                format!("Adding {} on {host}…", id.full_name()),
+                                format!("Adding {} on {host}…", id.legacy_full_name()),
                                 crate::state::Tone::Success,
                             );
                         }

@@ -434,7 +434,7 @@ fn apply(
                 .iter()
                 .position(|element| {
                     element_identity(element, known, config)
-                        .is_some_and(|id| id.eq_ignore_ascii_case(identity))
+                        .is_some_and(|id| crate::config::same_repo_identity(&id, identity))
                 })
                 .ok_or_else(|| no_repo(identity))?;
             let element = repos.get_mut(index).ok_or_else(|| no_repo(identity))?;

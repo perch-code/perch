@@ -66,28 +66,29 @@ impl ForgeError {
 impl From<perch_http::HttpError> for ForgeError {
     fn from(error: perch_http::HttpError) -> Self {
         use perch_http::HttpError;
+        let invalid_id = |error: perch_core::ForgeIdError| Self::InvalidRequest(error.to_string());
         match error {
-            HttpError::Unauthorized { provider } => Self::Unauthorized {
-                forge: ForgeId::new(provider),
-            },
+            HttpError::Unauthorized { provider } => {
+                ForgeId::new(provider).map_or_else(invalid_id, |forge| Self::Unauthorized { forge })
+            }
             HttpError::AccessExpired {
                 provider,
                 host,
                 remediation,
-            } => Self::AccessExpired {
-                forge: ForgeId::new(provider),
+            } => ForgeId::new(provider).map_or_else(invalid_id, |forge| Self::AccessExpired {
+                forge,
                 host,
                 remediation,
-            },
+            }),
             HttpError::RateLimited {
                 provider,
                 reset_epoch,
                 retry_after_secs,
-            } => Self::RateLimited {
-                forge: ForgeId::new(provider),
+            } => ForgeId::new(provider).map_or_else(invalid_id, |forge| Self::RateLimited {
+                forge,
                 reset_epoch,
                 retry_after_secs,
-            },
+            }),
             HttpError::Forbidden(message) => Self::Forbidden(message),
             HttpError::NotFound(message) => Self::NotFound(message),
             HttpError::Conflict(message) => Self::Conflict(message),

@@ -80,19 +80,42 @@ fn store_namespaces_bare_clones_and_worktrees_by_host_and_nested_path() {
     let gl = RepoKey::new("gitlab.internal.example", "org/sub/acme/service").unwrap();
 
     assert_eq!(
-        store.bare_path_for_key(&gh),
+        store.bare_path(&gh),
         dir.path().join("repos/github.com/acme/service.git")
     );
     assert_eq!(
-        store.bare_path_for_key(&gl),
+        store.bare_path(&gl),
         dir.path()
             .join("repos/gitlab.internal.example/org/sub/acme/service.git")
     );
     assert_ne!(
-        store.worktree_path_for_key(&gh, "main"),
-        store.worktree_path_for_key(&gl, "main")
+        store.worktree_path(&gh, "main"),
+        store.worktree_path(&gl, "main")
     );
-    assert_ne!(store.home_path_for_key(&gh), store.home_path_for_key(&gl));
+    assert_ne!(store.home_path(&gh), store.home_path(&gl));
+}
+
+#[tokio::test]
+async fn a_failed_clone_cannot_remove_a_sibling_subgroup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let host = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let project = RepoKey::new(&host, "org/project").unwrap();
+    let child = RepoKey::new(&host, "org/project.git.partial/service").unwrap();
+    let child_dir = store.bare_path(&child);
+    std::fs::create_dir_all(&child_dir).unwrap();
+    std::fs::write(child_dir.join("HEAD"), "ref: refs/heads/main").unwrap();
+    let preparer = Preparer::new(store, None);
+
+    assert!(preparer.ensure_bare(&project, |_| {}).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(child_dir.join("HEAD")).unwrap(),
+        "ref: refs/heads/main"
+    );
 }
 
 #[tokio::test]
@@ -128,10 +151,12 @@ async fn fetch_change_fetches_gitlab_merge_request_ref_and_sha_only_fallback() {
     git(&bare, &["init", "--bare"]);
     let preparer = Preparer::new(Store::new(dir.path().join("store")), None);
 
+    let gl = RepoKey::new("gitlab", "my/service").unwrap();
+    let bb = RepoKey::new("bitbucket.org", "my/service").unwrap();
     // GitLab merge-request ref
-    let gl_spec = ChangeRefSpec::gitlab(42, &mr_sha);
+    let gl_spec = ChangeRefSpec::gitlab(42, &mr_sha).unwrap();
     preparer
-        .fetch_change(&bare, remote.to_str().unwrap(), 42, &gl_spec, "main")
+        .fetch_change(&gl, &bare, remote.to_str().unwrap(), 42, &gl_spec, "main")
         .await
         .unwrap();
     assert_eq!(
@@ -140,13 +165,92 @@ async fn fetch_change_fetches_gitlab_merge_request_ref_and_sha_only_fallback() {
     );
 
     // Bitbucket Cloud SHA-only fallback (no primary_ref)
-    let sha_spec = ChangeRefSpec::sha_only(&mr_sha);
+    let sha_spec = ChangeRefSpec::sha_only(&mr_sha).unwrap();
     preparer
-        .fetch_change(&bare, remote.to_str().unwrap(), 99, &sha_spec, "main")
+        .fetch_change(&bb, &bare, remote.to_str().unwrap(), 99, &sha_spec, "main")
         .await
         .unwrap();
     assert_eq!(
         git(&bare, &["rev-parse", "refs/perch/pull/99/head"]),
         mr_sha
+    );
+
+    // A stale API object has been removed, but the source branch is
+    // advertised on the same remote. The base and current tip arrive together.
+    git(
+        &remote,
+        &["update-ref", "refs/heads/feature/moved", &mr_sha],
+    );
+    let moved = ChangeRefSpec::sha_only("a".repeat(40))
+        .unwrap()
+        .with_source(bb.clone(), "feature/moved")
+        .unwrap();
+    preparer
+        .fetch_change(&bb, &bare, remote.to_str().unwrap(), 98, &moved, "main")
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/perch/pull/98/head"]),
+        mr_sha
+    );
+    // The next change exists exclusively on the contributor's fork. The fork
+    // has no main branch and the base has no branch or commit for this change.
+    let fork = dir.path().join("fork.git");
+    std::fs::create_dir(&fork).unwrap();
+    git(&fork, &["init", "--bare"]);
+    git(&work, &["commit", "--allow-empty", "-m", "fork-only"]);
+    let fork_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &[
+            "push",
+            fork.to_str().unwrap(),
+            "HEAD:refs/heads/feature/fork",
+        ],
+    );
+    let fork_key = RepoKey::new("bitbucket.org", "Other/Service").unwrap();
+    git(
+        &bare,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", fork.display()),
+            &perch_git::default_clone_url(&fork_key).unwrap(),
+        ],
+    );
+    let fork_spec = ChangeRefSpec::sha_only(&fork_sha)
+        .unwrap()
+        .with_source(fork_key, "feature/fork")
+        .unwrap();
+    preparer
+        .fetch_change(
+            &bb,
+            &bare,
+            remote.to_str().unwrap(),
+            100,
+            &fork_spec,
+            "main",
+        )
+        .await
+        .unwrap();
+    let error = preparer
+        .fetch_change(
+            &gl,
+            &bare,
+            remote.to_str().unwrap(),
+            101,
+            &fork_spec,
+            "main",
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("target host"));
+    assert!(git(&bare, &["for-each-ref", "refs/perch/base/101"]).is_empty());
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/perch/pull/100/head"]),
+        fork_sha
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/perch/base/100"]),
+        git(&remote, &["rev-parse", "main"])
     );
 }

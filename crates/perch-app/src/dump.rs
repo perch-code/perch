@@ -24,9 +24,9 @@
 use std::sync::Arc;
 
 use perch_cache::Cache;
+use perch_core::RepoKey;
 use perch_core::{Author, CommentMessage, CommentThread, ItemKind};
-use perch_git::{ChangeStatus, Preparer, RepoId, Row, Scope, Store};
-use perch_github::{resolve_token, GitHub};
+use perch_git::{ChangeStatus, Preparer, Row, Scope, Store};
 
 use crate::review::doc::{self, Card, Doc, DocRow, Reveals, Tint};
 use crate::review::editor::{self, Side};
@@ -69,20 +69,19 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
         .split_once('#')
         .ok_or_else(|| "expected owner/repo#number".to_string())?;
     let number: u64 = number.parse().map_err(|_| "bad number".to_string())?;
-    let id = RepoId::parse(full_name).ok_or_else(|| "bad repo".to_string())?;
+    let id = RepoKey::parse_identity(full_name).map_err(|e| e.to_string())?;
 
     let config = crate::repos::load_resolved_async().await;
-    let token = resolve_token(&config).ok_or_else(|| "no token".to_string())?;
-    let gh = GitHub::new(&token.value).map_err(|e| e.to_string())?;
+    let (gh, git_token) = perch_engine::forges::github_for_cli(&config, &id)?;
     let pr = gh
-        .fetch_pull_request(full_name, number)
+        .fetch_pull_request(id.path(), number)
         .await
         .map_err(|e| e.to_string())?;
 
     let root = perch_core::config::data_dir().ok_or_else(|| "no data dir".to_string())?;
     let worktrees_dir = config.worktrees_dir_in(&root, &perch_core::config::home_dir());
     let store = Store::new(root).with_worktrees_dir(worktrees_dir);
-    let preparer = Preparer::new(store, Some(token.value.clone()));
+    let preparer = Preparer::new(store, git_token);
     let checkout = preparer
         .prepare(
             &id,
@@ -158,7 +157,7 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
     } = if whole {
         Kept::none()
     } else {
-        kept_for(full_name, number, &file)
+        kept_for(&id.legacy_full_name(), number, &file)
     };
     let folded = !whole;
     let sides = if split {

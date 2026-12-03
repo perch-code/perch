@@ -1,13 +1,13 @@
 //! Config file and on-disk paths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::id::{ForgeId, ForgeKind, GitProtocol, RepoKey, GITHUB_COM};
 
-#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
 pub struct Config {
     /// Last-resort token, used only when env vars and `gh` come up empty.
     /// Read, never written: settings go to a client as written, and the
@@ -92,6 +92,27 @@ pub struct ForgeSection {
     /// Keyed `[forge.providers.<id>]` entries, e.g. `[forge.providers.work-gitlab]`.
     #[serde(default)]
     pub providers: BTreeMap<String, ForgeProviderConfig>,
+    /// Invalid explicit declarations still reserve their identity and host.
+    /// Otherwise skipping one could silently install a different account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_providers: Vec<(String, String)>,
+    /// Keep credential ownership when sending a config with its static tokens redacted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    private_auth: BTreeSet<String>,
+    /// A rejected account still occupies its host and the routes it claimed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) rejected_routes: BTreeMap<String, RejectedRoutes>,
+    /// A cached item or pasted URL can revisit an explicitly declared repo
+    /// even after its rejected provider and sidebar entry have been skipped.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) unavailable_repos: BTreeSet<RepoKey>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub(crate) struct RejectedRoutes {
+    pub owners: BTreeSet<String>,
+    pub default: bool,
+    inherits_public_auth: bool,
 }
 
 /// Configuration for one `[forge.providers.<id>]` table.
@@ -101,6 +122,20 @@ pub struct ForgeProviderConfig {
     pub kind: ForgeKind,
     /// Hostname (lowercase), e.g. `"github.com"` or `"gitlab.internal.example"`.
     pub host: String,
+    /// Top-level owners or groups whose repositories use this account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
+    /// Use this account for repositories with no explicit or owner route on its host.
+    #[serde(default)]
+    pub default: bool,
+    /// Port and login for SSH clone URLs on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
+    /// Absolute URL path under which the web UI is mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_base_path: Option<String>,
     /// Optional explicit REST API base URL; derived from `host` and `kind` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
@@ -136,6 +171,20 @@ pub struct ForgeConfig {
     pub kind: ForgeKind,
     /// Hostname (lowercase), e.g. `"github.com"` or `"gitlab.internal.example"`.
     pub host: String,
+    /// Top-level owners or groups whose repositories use this account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
+    /// Use this account for repositories with no explicit or owner route on its host.
+    #[serde(default)]
+    pub default: bool,
+    /// Port and login for SSH clone URLs on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
+    /// Absolute URL path under which the web UI is mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_base_path: Option<String>,
     /// Optional explicit REST API base URL; derived from `host` and `kind` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
@@ -162,7 +211,7 @@ pub struct ForgeConfig {
     pub tls: Option<ForgeTlsConfig>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ForgeAuthConfig {
     /// Ordered environment variable names to check for a token.
     #[serde(default)]
@@ -173,6 +222,105 @@ pub struct ForgeAuthConfig {
     /// Last-resort static token; read from config, never serialized over the wire.
     #[serde(default, skip_serializing)]
     pub token: Option<String>,
+}
+
+impl ForgeConfig {
+    fn builtin_github(id: &str, host: &str, auth: ForgeAuthConfig) -> Self {
+        Self {
+            id: ForgeId::new(id).expect("valid built-in provider id"),
+            kind: ForgeKind::GitHub,
+            host: host.to_owned(),
+            owners: Vec::new(),
+            default: false,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            api_url: None,
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Https,
+            auth,
+            access: None,
+            tls: None,
+        }
+    }
+}
+
+impl ForgeProviderConfig {
+    fn requests_public_auth(&self) -> bool {
+        self.kind == ForgeKind::GitHub
+            && RepoKey::normalize_host(self.host.trim()).as_deref() == Ok(GITHUB_COM)
+            && self.auth == ForgeAuthConfig::default()
+    }
+
+    fn normalize(&mut self) -> Result<(), String> {
+        self.host = RepoKey::normalize_host(&self.host).map_err(|error| error.to_string())?;
+        if (self.host == crate::id::LOCAL_HOST) != (self.kind == ForgeKind::Local) {
+            return Err("the host local is reserved for local repositories".into());
+        }
+        if self.ssh_port == Some(0) {
+            return Err("ssh_port must be between 1 and 65535".into());
+        }
+        if let Some(user) = &self.ssh_user {
+            if user.is_empty()
+                || user.starts_with('-')
+                || !user
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
+                return Err("invalid ssh_user".into());
+            }
+        }
+        if let Some(path) = &self.web_base_path {
+            let trimmed = path.trim_end_matches('/');
+            if !path.starts_with('/')
+                || path.contains("//")
+                || trimmed.split('/').skip(1).any(|segment| {
+                    matches!(segment, "." | "..")
+                        || !segment
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
+                })
+            {
+                return Err(
+                    "web_base_path must be an absolute URL path with clean segments".into(),
+                );
+            }
+            self.web_base_path = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        let mut owners = BTreeSet::new();
+        for owner in &self.owners {
+            if !valid_path_segment(owner) {
+                return Err(format!(
+                    "owner {owner:?} must be one repository namespace segment"
+                ));
+            }
+            owners.insert(owner.to_ascii_lowercase());
+        }
+        self.owners = owners.into_iter().collect();
+        if let Some(tls) = &mut self.tls {
+            for path in [&mut tls.ca_cert, &mut tls.client_cert, &mut tls.client_key]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(suffix) = path.strip_prefix("~") {
+                    *path = home_dir().join(suffix);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ForgeAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgeAuthConfig")
+            .field("token_env", &self.token_env)
+            .field("token_command", &self.token_command)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -249,7 +397,7 @@ impl KnowledgeSource {
     pub fn applies_to(&self, repo: &str) -> bool {
         self.repos
             .as_ref()
-            .is_none_or(|repos| repos.iter().any(|name| name.eq_ignore_ascii_case(repo)))
+            .is_none_or(|repos| repos.iter().any(|name| same_repo_identity(name, repo)))
     }
 }
 
@@ -1266,8 +1414,14 @@ pub struct ApprovalsTable {
 impl ApprovalsTable {
     /// `Config::approvals_for`, from the table.
     pub fn for_repo(&self, identity: &str) -> Approvals {
+        let key = RepoKey::parse_identity(identity).ok();
         self.repos
             .get(&identity.to_ascii_lowercase())
+            .or_else(|| self.repos.get(&key.as_ref()?.canonical()))
+            .or_else(|| {
+                self.repos
+                    .get(&key?.legacy_full_name().to_ascii_lowercase())
+            })
             .copied()
             .unwrap_or(self.default)
     }
@@ -1602,13 +1756,7 @@ impl RepoConfig {
         if let Some(github) = &self.github {
             return RepoKey::github(github).ok();
         }
-        let id = self.identity.as_deref()?;
-        if is_local(id) {
-            return RepoKey::parse_canonical(id).ok();
-        }
-        RepoKey::parse_canonical(id)
-            .ok()
-            .or_else(|| RepoKey::github(id).ok())
+        RepoKey::parse_identity(self.identity.as_deref()?).ok()
     }
 
     /// Give a root-only entry its identity: `Some(slug)` from a GitHub
@@ -1669,21 +1817,55 @@ impl Config {
     }
 
     pub fn github_hosts(&self) -> Vec<String> {
-        let mut hosts = vec!["github.com".to_string()];
-        if let Some(host) = self.github_host.as_deref().filter(|h| !h.is_empty()) {
-            if !host.eq_ignore_ascii_case("github.com") {
-                hosts.push(host.to_string());
-            }
-        }
-        for forge in self.forge.providers.values() {
-            if forge.kind == ForgeKind::GitHub {
-                let host = forge.host.trim();
-                if !host.is_empty() && !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-                    hosts.push(host.to_string());
-                }
+        let mut hosts = Vec::new();
+        for forge in self.resolved_forges() {
+            if forge.kind == ForgeKind::GitHub && !hosts.contains(&forge.host) {
+                hosts.push(forge.host);
             }
         }
         hosts
+    }
+
+    /// The public account allowed to inherit GITHUB_TOKEN, gh and the legacy
+    /// top-level token. An explicit default breaks ties between empty auth tables.
+    pub fn public_auth_provider(&self) -> Option<&str> {
+        let rejected = self.forge.rejected_routes.get(GITHUB_COM);
+        if rejected.is_some_and(|r| r.default) {
+            return None;
+        }
+        let inherits = |id: &str, p: &ForgeProviderConfig| {
+            p.requests_public_auth() && !self.forge.private_auth.contains(id)
+        };
+        let mut candidates = self
+            .forge
+            .providers
+            .iter()
+            .filter(|(id, p)| inherits(id, p));
+        if let Some((id, _)) = candidates.next() {
+            if candidates.next().is_none() && !rejected.is_some_and(|r| r.inherits_public_auth) {
+                return Some(id);
+            }
+            let mut defaults = self
+                .forge
+                .providers
+                .iter()
+                .filter(|(_, p)| p.host.eq_ignore_ascii_case(GITHUB_COM) && p.default);
+            let (id, provider) = defaults.next()?;
+            return (defaults.next().is_none() && inherits(id, provider)).then_some(id);
+        }
+        (!self.forge_declared("github", GITHUB_COM)).then_some("github")
+    }
+
+    fn forge_declared(&self, id: &str, host: &str) -> bool {
+        self.forge
+            .providers
+            .iter()
+            .any(|(key, p)| key.eq_ignore_ascii_case(id) || p.host.eq_ignore_ascii_case(host))
+            || self
+                .forge
+                .skipped_providers
+                .iter()
+                .any(|(key, h)| key.eq_ignore_ascii_case(id) || h.eq_ignore_ascii_case(host))
     }
 
     /// All configured forges, synthesizing default `github.com` (and
@@ -1700,83 +1882,67 @@ impl Config {
             ],
             token: self.token.clone(),
         };
+        let public = self.public_auth_provider();
         let mut out: Vec<ForgeConfig> = self
             .forge
             .providers
             .iter()
-            .filter(|(id, f)| !id.trim().is_empty() && !f.host.trim().is_empty())
-            .map(|(id, f)| ForgeConfig {
-                id: ForgeId::new(id.clone()),
-                kind: f.kind,
-                host: f.host.trim().to_ascii_lowercase(),
-                api_url: f.api_url.clone(),
-                graphql_url: f.graphql_url.clone(),
-                connect_timeout_secs: f.connect_timeout_secs,
-                request_timeout_secs: f.request_timeout_secs,
-                git_protocol: f.git_protocol,
-                auth: if f.kind == ForgeKind::GitHub
-                    && f.host.trim().eq_ignore_ascii_case(GITHUB_COM)
-                    && f.auth == ForgeAuthConfig::default()
-                {
-                    public_auth()
-                } else {
-                    f.auth.clone()
-                },
-                access: f.access.clone(),
-                tls: f.tls.clone(),
+            .filter_map(|(id, f)| {
+                Some(ForgeConfig {
+                    id: ForgeId::new(id).ok()?,
+                    owners: f.owners.clone(),
+                    default: f.default,
+                    ssh_port: f.ssh_port,
+                    ssh_user: f.ssh_user.clone(),
+                    web_base_path: f.web_base_path.clone(),
+                    kind: f.kind,
+                    host: f.host.trim().to_ascii_lowercase(),
+                    api_url: f.api_url.clone(),
+                    graphql_url: f.graphql_url.clone(),
+                    connect_timeout_secs: f.connect_timeout_secs,
+                    request_timeout_secs: f.request_timeout_secs,
+                    git_protocol: f.git_protocol,
+                    auth: if public == Some(id.as_str()) {
+                        public_auth()
+                    } else {
+                        f.auth.clone()
+                    },
+                    access: f.access.clone(),
+                    tls: f.tls.clone(),
+                })
             })
             .collect();
-
-        if !out.iter().any(|f| f.host.eq_ignore_ascii_case(GITHUB_COM)) {
+        if !self.forge_declared("github", GITHUB_COM) {
             out.insert(
                 0,
-                ForgeConfig {
-                    id: ForgeId::new("github"),
-                    kind: ForgeKind::GitHub,
-                    host: GITHUB_COM.to_string(),
-                    api_url: None,
-                    graphql_url: None,
-                    connect_timeout_secs: None,
-                    request_timeout_secs: None,
-                    git_protocol: GitProtocol::Https,
-                    auth: public_auth(),
-                    access: None,
-                    tls: None,
-                },
+                ForgeConfig::builtin_github("github", GITHUB_COM, public_auth()),
             );
         }
-
         if let Some(host) = self
             .github_host
             .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(GITHUB_COM))
+            .and_then(|h| RepoKey::normalize_host(h.trim()).ok())
+            .filter(|h| {
+                h != GITHUB_COM
+                    && h != crate::id::LOCAL_HOST
+                    && !self.forge_declared("github-enterprise", h)
+            })
         {
-            if !out.iter().any(|f| f.host.eq_ignore_ascii_case(host)) {
-                out.push(ForgeConfig {
-                    id: ForgeId::new("github-enterprise"),
-                    kind: ForgeKind::GitHub,
-                    host: host.to_ascii_lowercase(),
-                    api_url: None,
-                    graphql_url: None,
-                    connect_timeout_secs: None,
-                    request_timeout_secs: None,
-                    git_protocol: GitProtocol::Https,
-                    auth: ForgeAuthConfig {
-                        token_env: Vec::new(),
-                        token_command: vec![
-                            "gh".to_string(),
-                            "auth".to_string(),
-                            "token".to_string(),
-                            "--hostname".to_string(),
-                            host.to_string(),
-                        ],
-                        token: None,
-                    },
-                    access: None,
-                    tls: None,
-                });
-            }
+            let auth = ForgeAuthConfig {
+                token_command: vec![
+                    "gh".into(),
+                    "auth".into(),
+                    "token".into(),
+                    "--hostname".into(),
+                    host.clone(),
+                ],
+                ..Default::default()
+            };
+            out.push(ForgeConfig::builtin_github(
+                "github-enterprise",
+                &host,
+                auth,
+            ));
         }
 
         out
@@ -1789,9 +1955,10 @@ impl Config {
     }
 
     pub fn forge_for_host(&self, host: &str) -> Option<ForgeConfig> {
-        self.resolved_forges()
-            .into_iter()
-            .find(|f| f.host.eq_ignore_ascii_case(host))
+        let providers = self.resolved_forges();
+        let routes = crate::ForgeRoutes::new(&providers, self);
+        let id = routes.for_host(host)?;
+        providers.into_iter().find(|p| &p.id == id)
     }
 
     /// Every configured forge host across GitHub, GitLab, and Bitbucket.
@@ -1803,6 +1970,11 @@ impl Config {
                 .any(|h: &String| h.eq_ignore_ascii_case(&f.host))
             {
                 hosts.push(f.host);
+            }
+        }
+        for host in self.forge.rejected_routes.keys() {
+            if !hosts.contains(host) {
+                hosts.push(host.clone());
             }
         }
         hosts
@@ -1899,7 +2071,7 @@ impl Config {
             let repeated = r.identity().and_then(|id| {
                 let first = kept
                     .iter()
-                    .find(|k| k.identity().is_some_and(|kid| kid.eq_ignore_ascii_case(id)))?;
+                    .find(|k| k.identity().is_some_and(|kid| same_repo_identity(kid, id)))?;
                 Some((id, first))
             });
             match repeated {
@@ -1914,35 +2086,38 @@ impl Config {
         self.repo = kept;
     }
 
-    fn entry(&self, identity: &str) -> Option<&RepoConfig> {
+    pub fn entry(&self, identity: &str) -> Option<&RepoConfig> {
         self.repo.iter().find(|r| {
             r.identity()
-                .is_some_and(|id| id.eq_ignore_ascii_case(identity))
+                .is_some_and(|id| same_repo_identity(id, identity))
         })
     }
+}
+
+/// Compare legacy public GitHub slugs and host-qualified repository identities.
+pub fn same_repo_identity(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || RepoKey::parse_identity(a)
+            .ok()
+            .zip(RepoKey::parse_identity(b).ok())
+            .is_some_and(|(a, b)| a == b)
 }
 
 /// Whether a name is `owner/repo`: one slash, something on each side.
 fn is_full_name(name: &str) -> bool {
-    match name.split_once('/') {
-        Some((owner, repo)) => !owner.is_empty() && !repo.is_empty() && !repo.contains('/'),
-        None => false,
-    }
+    is_repo_path(name) && name.split('/').count() == 2
 }
 
-/// Whether a repository path has at least two clean path segments (supports
-/// both `owner/repo` and arbitrary-depth GitLab subgroup paths like
-/// `org/team/sub/repo`).
+fn valid_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !matches!(segment, "." | "..")
+        && !segment.eq_ignore_ascii_case(".git")
+        && !segment.contains(|c: char| c == '/' || c == '\\' || c.is_control() || c.is_whitespace())
+}
+
+/// Whether a remote path contains at least a namespace and a repository.
 pub fn is_repo_path(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').collect();
-    parts.len() >= 2
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.trim() == *part
-                && *part != "."
-                && *part != ".."
-                && !part.contains(|c: char| c == '\\' || c.is_control() || c.is_whitespace())
-        })
+    path.contains('/') && path.split('/').all(valid_path_segment)
 }
 
 pub fn home_dir() -> PathBuf {
@@ -2008,9 +2183,9 @@ impl Config {
     /// Load one repository declaration using the forge definitions from its file.
     pub(crate) fn parse_repo_block(&self, text: &str) -> Option<RepoConfig> {
         let mut one: Config = toml::from_str(text).ok()?;
+        one.forget_derived();
         one.forge.clone_from(&self.forge);
         one.github_host.clone_from(&self.github_host);
-        one.forget_derived();
         one.keep_well_formed_repos();
         let [entry] = one.repo.try_into().ok()?;
         Some(entry)
@@ -2041,7 +2216,16 @@ impl Config {
             );
             return Ok(refused);
         }
+        c.validate_forges();
         c.keep_well_formed_repos();
+        for (id, entry) in &c.agent.providers {
+            if !matches!(
+                entry.adapter.to_ascii_lowercase().as_str(),
+                "http_openai" | "http_anthropic"
+            ) {
+                c.warnings.push(format!("config.toml: [agent.providers.{id}] adapter {:?} is not implemented for custom providers", entry.adapter));
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         c.knowledge.retain(|source| {
             let problem = source.validate().err().or_else(|| {
@@ -2098,6 +2282,10 @@ impl Config {
     /// it: those are serde fields only so a config can cross the wire.
     fn forget_derived(&mut self) {
         self.warnings.clear();
+        self.forge.skipped_providers.clear();
+        self.forge.rejected_routes.clear();
+        self.forge.private_auth.clear();
+        self.forge.unavailable_repos.clear();
         self.agent.binary_version = None;
         self.agent.codex.binary_version = None;
         self.agent.codex.efforts.clear();
@@ -2106,6 +2294,101 @@ impl Config {
         self.agent.opencode.binary_version = None;
         for repo in &mut self.repo {
             repo.identity = None;
+        }
+    }
+
+    fn validate_forges(&mut self) {
+        if let Some(host) = self.github_host.take() {
+            match RepoKey::normalize_host(host.trim()) {
+                Ok(host) if host != crate::id::LOCAL_HOST => self.github_host = Some(host),
+                _ => self.warnings.push(format!(
+                    "config.toml: invalid github_host {host:?} was skipped"
+                )),
+            }
+        }
+        let mut declared_ids = BTreeSet::new();
+        let collisions: BTreeSet<_> = self
+            .forge
+            .providers
+            .keys()
+            .filter_map(|raw| ForgeId::new(raw).ok())
+            .filter(|id| !declared_ids.insert(id.clone()))
+            .collect();
+        let mut owners = BTreeMap::new();
+        let mut defaults = BTreeMap::new();
+        for (raw_id, mut provider) in std::mem::take(&mut self.forge.providers) {
+            let host = RepoKey::normalize_host(provider.host.trim())
+                .unwrap_or_else(|_| provider.host.trim().to_ascii_lowercase());
+            let result = ForgeId::new(&raw_id)
+                .map_err(|e| e.to_string())
+                .and_then(|id| {
+                    if collisions.contains(&id) {
+                        return Err(format!("provider id {id} has multiple spellings. Every declaration of this id is unavailable"));
+                    }
+                    provider.normalize()?;
+                    if provider.default {
+                        if let Some(other) = defaults.get(&host) {
+                            return Err(format!(
+                                "providers {id} and {other} both claim the default for {host}. Fallback routing is unavailable"
+                            ));
+                        }
+                    }
+                    for owner in &provider.owners {
+                        if let Some(other) = owners.get(&(host.clone(), owner.clone())) {
+                            return Err(format!(
+                                "providers {id} and {other} both claim owner {owner:?} on {host}. This owner needs an explicit repository route"
+                            ));
+                        }
+                    }
+                    Ok(id)
+                });
+            let id = match result {
+                Ok(id) => id.as_str().to_owned(),
+                Err(reason) => {
+                    self.warnings.push(format!(
+                        "config.toml: [forge.providers.{raw_id}] was skipped: {reason}"
+                    ));
+                    if RepoKey::normalize_host(&host).is_ok() {
+                        let rejected = self.forge.rejected_routes.entry(host.clone()).or_default();
+                        rejected.default |= provider.default;
+                        rejected.inherits_public_auth |= provider.requests_public_auth();
+                        rejected.owners.extend(
+                            provider
+                                .owners
+                                .iter()
+                                .filter(|owner| valid_path_segment(owner))
+                                .map(|owner| owner.to_ascii_lowercase()),
+                        );
+                    }
+                    self.forge.skipped_providers.push((raw_id, host));
+                    continue;
+                }
+            };
+            if provider.default {
+                defaults.insert(host.clone(), id.clone());
+            }
+            for owner in &provider.owners {
+                owners.insert((host.clone(), owner.clone()), id.clone());
+            }
+            // Keep the route when transport construction will fail. A broken
+            // identity must not inherit a sibling account or a synthesized one.
+            if provider
+                .tls
+                .as_ref()
+                .is_some_and(|tls| tls.client_cert.is_some() != tls.client_key.is_some())
+            {
+                self.warnings.push(format!("config.toml: [forge.providers.{id}.tls] client_cert and client_key must be configured together; the connection is unavailable"));
+            }
+            if provider.auth.token.is_some() {
+                self.forge.private_auth.insert(id.clone());
+            }
+            self.forge.providers.insert(id, provider);
+        }
+        let ambient = self.public_auth_provider().map(str::to_owned);
+        for (id, provider) in &self.forge.providers {
+            if provider.requests_public_auth() && ambient.as_ref() != Some(id) {
+                self.warnings.push(format!("config.toml: [forge.providers.{id}] needs its own auth on shared host github.com. This account is unavailable"));
+            }
         }
     }
 
@@ -2137,6 +2420,29 @@ impl Config {
                 ));
                 r.github = Some(old);
             }
+            if let (Some(id), Some(path)) = (&r.forge, &r.path) {
+                let rejected = self
+                    .forge
+                    .skipped_providers
+                    .iter()
+                    .filter(|(skipped, _)| skipped.eq_ignore_ascii_case(id))
+                    .map(|(_, host)| host);
+                let mut rejected = rejected.peekable();
+                if rejected.peek().is_some() {
+                    self.forge
+                        .unavailable_repos
+                        .extend(rejected.filter_map(|host| RepoKey::new(host, path).ok()));
+                    self.warnings.push(format!("config.toml: {} names a rejected forge {id:?}; the repository is unavailable", r.label()));
+                    continue;
+                }
+            }
+            if r.github.is_some() && (r.forge.is_some() || r.path.is_some()) {
+                self.warnings.push(format!(
+                    "config.toml: {} sets both github and forge/path; the entry was skipped",
+                    r.label()
+                ));
+                continue;
+            }
             if let Some(github) = r.github.as_deref().filter(|g| !is_full_name(g)) {
                 self.warnings.push(format!(
                     "config.toml: [[repo]] github = {github:?} is not owner/repo; the entry was skipped"
@@ -2150,6 +2456,16 @@ impl Config {
                 ));
                 continue;
             }
+            if let Some(github) = &r.github {
+                match RepoKey::github(github) {
+                    Ok(key) => r.github = Some(key.path().to_owned()),
+                    Err(error) => {
+                        self.warnings
+                            .push(format!("config.toml: {} was skipped: {error}", r.label()));
+                        continue;
+                    }
+                }
+            }
             match (r.forge.as_deref(), r.path.as_deref()) {
                 (Some(forge_id), Some(path)) => {
                     let Some(forge) = self.forge_by_id(forge_id) else {
@@ -2159,14 +2475,28 @@ impl Config {
                         ));
                         continue;
                     };
-                    if !is_repo_path(path) {
+                    let valid_shape = match forge.kind {
+                        ForgeKind::GitHub => is_full_name(path),
+                        ForgeKind::Local => valid_path_segment(path),
+                        _ => is_repo_path(path),
+                    };
+                    if !valid_shape {
                         self.warnings.push(format!(
                             "config.toml: [[repo]] path = {path:?} is not a valid repository path; the entry was skipped"
                         ));
                         continue;
                     }
-                    if let Ok(key) = RepoKey::new(&forge.host, path) {
-                        r.identity = Some(key.canonical());
+                    match RepoKey::new(&forge.host, path) {
+                        Ok(key) => {
+                            r.identity = Some(key.legacy_full_name());
+                            r.forge = Some(forge.id.as_str().to_owned());
+                            r.path = Some(key.path().to_owned());
+                        }
+                        Err(error) => {
+                            self.warnings
+                                .push(format!("config.toml: {} was skipped: {error}", r.label()));
+                            continue;
+                        }
                     }
                 }
                 (Some(_), None) | (None, Some(_)) => {
@@ -2188,7 +2518,7 @@ impl Config {
             if let Some(first) = kept.iter().find(|k| {
                 k.identity()
                     .zip(r.identity())
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    .is_some_and(|(a, b)| same_repo_identity(a, b))
             }) {
                 self.warnings.push(format!(
                     "config.toml: {} repeats {}; the later entry was skipped",
@@ -3697,6 +4027,310 @@ identity = "someone/else"
     }
 
     #[test]
+    fn public_repo_spellings_share_declaration_grants_and_root() {
+        for declaration in [
+            r#"github = "Team/Project""#,
+            "forge = 'github'\npath = 'Team/Project'",
+        ] {
+            let mut config = Config::parse(&format!(
+                "[[repo]]\n{declaration}\nroot='/project'\nname='Project'\n[repo.work]\napprovals='ask'\n[repo.lsp]\ntrust=true"
+            )).unwrap();
+            let table = config.approvals_table();
+            for identity in ["team/project", "GITHUB.COM/TEAM/Project"] {
+                assert!(config.is_declared(identity));
+                assert_eq!(config.display_name(identity), "Project");
+                assert_eq!(config.approvals_for(identity), Approvals::Ask);
+                assert_eq!(table.for_repo(identity), Approvals::Ask);
+                assert!(config.lsp_trusted(identity));
+                assert_eq!(config.root_for(identity), Some("/project".into()));
+            }
+            assert!(!config.is_declared("ghe.example/Team/Project"));
+            let mut discovered = RepoConfig {
+                root: Some("/second".into()),
+                ..Default::default()
+            };
+            discovered.resolve(Some("github.com/team/project".into()));
+            config.repo.push(discovered);
+            config.drop_repeated_identities();
+            assert_eq!(config.declared(), ["Team/Project"]);
+        }
+
+        let repeated = Config::parse("[[repo]]\ngithub='Team/Project'\nname='First'\n[[repo]]\nforge='github'\npath='team/project'\nname='Second'").unwrap();
+        assert_eq!(repeated.repo.len(), 1);
+        assert!(repeated.warnings.iter().any(|w| w.contains("repeats")));
+
+        let old = ApprovalsTable {
+            default: Approvals::Auto,
+            repos: [("github.com/a/b".into(), Approvals::Ask)].into(),
+        };
+        assert_eq!(old.for_repo("A/B"), Approvals::Ask);
+    }
+
+    #[test]
+    fn repeated_owners_and_defaults_are_skipped_on_their_own_host() {
+        let config = Config::parse(
+            r#"
+            [forge.providers.Primary]
+            kind = "gitlab"
+            host = "WORK.EXAMPLE"
+            owners = ["Org", "org"]
+            default = true
+
+            [forge.providers.second]
+            kind = "gitlab"
+            host = "work.example"
+            owners = ["team"]
+
+            [forge.providers.third]
+            kind = "gitlab"
+            host = "work.example."
+            owners = ["ORG"]
+
+            [forge.providers.zdefault]
+            kind = "gitlab"
+            host = "WORK.EXAMPLE"
+            default = true
+
+            [forge.providers.another]
+            kind = "gitlab"
+            host = "another.example"
+            owners = ["ORG"]
+            default = true
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.warnings.len(), 2, "{:?}", config.warnings);
+        assert_eq!(config.forge_by_id("PRIMARY").unwrap().owners, ["org"]);
+        assert!(config.forge_by_id("second").is_some());
+        assert!(config.forge_by_id("third").is_none());
+        assert!(config.forge_by_id("zdefault").is_none());
+        assert!(config.forge_for_host("work.example").is_none());
+        assert!(config
+            .forge_for_repo(&RepoKey::new("work.example", "org/project").unwrap())
+            .is_none());
+        assert_eq!(
+            config
+                .forge_for_repo(&RepoKey::new("work.example", "team/project").unwrap())
+                .unwrap()
+                .id
+                .as_str(),
+            "second"
+        );
+        assert_eq!(
+            config
+                .forge_for_host("another.example")
+                .unwrap()
+                .id
+                .as_str(),
+            "another"
+        );
+        let no_default = Config::parse(
+            r#"
+            [forge.providers.a]
+            kind = "github"
+            host = "github.com"
+            [forge.providers.b]
+            kind = "github"
+            host = "github.com"
+        "#,
+        )
+        .unwrap();
+        assert!(no_default.forge_for_host("github.com").is_none());
+    }
+
+    #[test]
+    fn case_colliding_forge_ids_reserve_all_claims_and_install_no_account() {
+        let config = Config::parse(
+            r#"
+            [forge.providers.Work]
+            kind = "github"
+            host = "github.com"
+            owners = ["Secret"]
+            default = true
+            [forge.providers.work]
+            kind = "gitlab"
+            host = "git.example"
+            owners = ["other"]
+            [forge.providers.valid]
+            kind = "gitlab"
+            host = "git.example"
+            default = true
+            [[repo]]
+            forge = "WORK"
+            path = "declared/project"
+        "#,
+        )
+        .unwrap();
+        assert!(config.forge_by_id("work").is_none());
+        assert!(config.forge_by_id("github").is_none());
+        assert_eq!(
+            config
+                .warnings
+                .iter()
+                .filter(|w| w.contains("multiple spellings"))
+                .count(),
+            2
+        );
+        for repo in [
+            "secret/site",
+            "github.com/other/site",
+            "git.example/other/site",
+            "git.example/declared/project",
+        ] {
+            assert!(
+                config
+                    .forge_for_repo(&RepoKey::parse_identity(repo).unwrap())
+                    .is_none(),
+                "{repo}"
+            );
+        }
+        assert_eq!(
+            config
+                .forge_for_repo(&RepoKey::parse_identity("git.example/public/site").unwrap())
+                .unwrap()
+                .id
+                .as_str(),
+            "valid"
+        );
+    }
+
+    #[test]
+    fn explicit_providers_reserve_both_id_and_host_even_if_misconfigured() {
+        let config = Config::parse(
+            r#"
+            github_host = "  ghe.Example "
+            [forge.providers.GITHUB]
+            kind = "gitlab"
+            host = "gitlab.example"
+            [forge.providers.github-enterprise]
+            kind = "gitlab"
+            host = "second.example"
+        "#,
+        )
+        .unwrap();
+        assert!(config.warnings.is_empty());
+        assert_eq!(config.github_host.as_deref(), Some("ghe.example"));
+        assert_eq!(config.resolved_forges().len(), 2);
+        assert!(config.forge_for_host("github.com").is_none());
+        assert!(config.forge_for_host("ghe.example").is_none());
+
+        let bad = Config::parse(
+            r#"
+            github_host = "git@invalid"
+            [forge.providers."!invalid"]
+            kind = "github"
+            host = "github.com"
+            [forge.providers.unsafe]
+            kind = "gitlab"
+            host = "local"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(bad.warnings.len(), 3);
+        assert!(bad.resolved_forges().is_empty());
+        assert!(bad.github_host.is_none());
+        let wire: Config = serde_json::from_value(serde_json::to_value(bad).unwrap()).unwrap();
+        assert!(wire.forge_for_host("github.com").is_none());
+
+        let partial_tls = Config::parse(
+            r#"
+            [forge.providers.own]
+            kind = "github"
+            host = "github.com"
+            [forge.providers.own.tls]
+            client_key = "~/work.key"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(partial_tls.warnings.len(), 1);
+        assert!(partial_tls.warnings[0].contains("client_cert and client_key"));
+        let owned = partial_tls.forge_for_host("github.com").unwrap();
+        assert_eq!(owned.id.as_str(), "own");
+        assert_eq!(
+            owned.tls.unwrap().client_key.unwrap(),
+            home_dir().join("work.key")
+        );
+    }
+
+    #[test]
+    fn self_hosted_connection_settings_normalize_and_static_credentials_are_redacted() {
+        let config = Config::parse(
+            r#"
+            [forge.providers.work]
+            kind = "gitlab"
+            host = "[::1]:8443"
+            web_base_path = "/engineering/git/"
+            ssh_port = 2222
+            ssh_user = "team-git"
+            [forge.providers.work.auth]
+            token = "example-private-value"
+            [forge.providers.work.tls]
+            ca_cert = "~/root-ca.pem"
+            client_cert = "/certs/cert.pem"
+            client_key = "~/key.pem"
+
+            [forge.providers.public]
+            kind = "github"
+            host = "GITHUB.COM"
+            [forge.providers.public.auth]
+        "#,
+        )
+        .unwrap();
+        assert!(config.warnings.is_empty());
+        let work = config.forge_by_id("work").unwrap();
+        assert_eq!(work.ssh_port, Some(2222));
+        assert_eq!(work.ssh_user.as_deref(), Some("team-git"));
+        assert_eq!(work.web_base_path.as_deref(), Some("/engineering/git"));
+        assert!(!format!("{work:?}").contains("example-private-value"));
+        assert!(!serde_json::to_string(&work)
+            .unwrap()
+            .contains("example-private-value"));
+        let tls = work.tls.unwrap();
+        assert_eq!(tls.ca_cert.unwrap(), home_dir().join("root-ca.pem"));
+        assert_eq!(tls.client_key.unwrap(), home_dir().join("key.pem"));
+        assert_eq!(tls.client_cert.unwrap(), Path::new("/certs/cert.pem"));
+        let public = config.forge_by_id("public").unwrap();
+        assert_eq!(public.auth.token_env, ["GITHUB_TOKEN", "GH_TOKEN"]);
+        assert_eq!(
+            public.auth.token_command,
+            ["gh", "auth", "token", "--hostname", "github.com"]
+        );
+        for setting in [
+            "ssh_user = '-git'",
+            "ssh_port = 0",
+            "web_base_path = '/root/../elsewhere'",
+            "owners = ['org/sub']",
+        ] {
+            let bad = Config::parse(&format!(
+                "[forge.providers.test]\nkind = 'gitlab'\nhost = 'git.example'\n{setting}"
+            ))
+            .unwrap();
+            assert!(bad.forge_by_id("test").is_none(), "{setting}");
+            assert_eq!(bad.warnings.len(), 1);
+        }
+    }
+
+    #[test]
+    fn repositories_reject_conflicting_keys_and_invalid_paths_even_with_a_root() {
+        for repo in [
+            "github = 'a/b'\nforge = 'github'\npath = 'a/b'",
+            "github = 'a/b'\npath = 'a/b'",
+            "github = 'a/.git'",
+            "github = 'a/..'",
+            "github = 'a/ b'",
+            "forge = 'github'\npath = 'team/sub/repo'",
+            "forge = 'github'\npath = 'a/.GIT'",
+            "forge = 'github'\npath = 'a/repo.GIT.git'",
+        ] {
+            let config = Config::parse(&format!("[[repo]]\nroot = '/tmp/root'\n{repo}")).unwrap();
+            assert!(config.repo.is_empty(), "{repo}");
+            assert_eq!(config.warnings.len(), 1, "{repo}");
+        }
+        let config = Config::parse("[[repo]]\ngithub = 'Org/Repo.GIT'").unwrap();
+        assert_eq!(config.repo[0].identity(), Some("Org/Repo"));
+    }
+
+    #[test]
     fn agent_providers_and_gateway_env_passthrough_parse_cleanly() {
         let config = Config::parse(
             r#"
@@ -3727,7 +4361,8 @@ identity = "someone/else"
         )
         .unwrap();
 
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert_eq!(config.warnings.len(), 1);
+        assert!(config.warnings[0].contains("acp"));
         assert_eq!(
             config.agent.default_provider.as_deref(),
             Some("claude-corp")

@@ -1032,6 +1032,16 @@ pub fn avatar(
     size: f64,
     seed: String,
 ) -> impl IntoView {
+    avatar_for_repo(state, url, size, seed, None)
+}
+
+pub fn avatar_for_repo(
+    state: AppState,
+    url: impl Fn() -> String + 'static,
+    size: f64,
+    seed: String,
+    repo: Option<String>,
+) -> impl IntoView {
     // Every face reads the one map of avatars, and a dyn_container rebuilds
     // on every write to what it reads. Keyed on the map itself, each face
     // arriving rebuilt every face on screen, decoding its picture again: at
@@ -1039,7 +1049,11 @@ pub fn avatar(
     // memo lets a face through only when its own picture changes.
     let face = floem::reactive::Memo::new(move |_| {
         let url = url();
-        (avatar_radius(size, &url), state.avatar_for(&url))
+        let bytes = match &repo {
+            Some(repo) => state.avatar_for_repo(Some(repo), &url),
+            None => state.avatar_for(&url),
+        };
+        (avatar_radius(size, &url), bytes)
     });
     dyn_container(
         move || face.get(),
@@ -1358,6 +1372,7 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
         app.apply(crate::backend::Event::Avatar {
+            repo: None,
             url: "face".into(),
             bytes: png,
         });
@@ -1384,6 +1399,32 @@ mod tests {
             !views.iter().any(|id| id.debug_name().contains("Clip")),
             "the face is clipped"
         );
+    }
+
+    #[test]
+    fn private_avatars_with_one_url_are_scoped_to_the_displayed_repository() {
+        let _root = floem::headless::TestRoot::new();
+        let app = crate::state::AppState::new();
+        for (repo, byte) in [("team/app", 1), ("other/app", 2)] {
+            app.apply(crate::backend::Event::Avatar {
+                repo: Some(repo.into()),
+                url: "same".into(),
+                bytes: vec![byte],
+            });
+        }
+        assert_eq!(
+            app.avatar_for_repo(Some("github.com/Team/App"), "same")
+                .as_deref()
+                .unwrap(),
+            &[1]
+        );
+        assert_eq!(
+            app.avatar_for_repo(Some("other/app"), "same")
+                .as_deref()
+                .unwrap(),
+            &[2]
+        );
+        assert!(app.avatar_for_repo(None, "same").is_none());
     }
 
     /// A face is built again only when its own picture arrives. Rebuilt on
@@ -1419,6 +1460,7 @@ mod tests {
 
         // Someone else's face changes nothing here.
         app.apply(crate::backend::Event::Avatar {
+            repo: None,
             url: "someone-else".into(),
             bytes: png(),
         });
@@ -1427,6 +1469,7 @@ mod tests {
 
         // Its own swaps the initial for the picture.
         app.apply(crate::backend::Event::Avatar {
+            repo: None,
             url: "face".into(),
             bytes: png(),
         });
@@ -1441,6 +1484,7 @@ mod tests {
         // And the picture stays put while others keep arriving.
         for n in 0..3 {
             app.apply(crate::backend::Event::Avatar {
+                repo: None,
                 url: format!("other-{n}"),
                 bytes: png(),
             });

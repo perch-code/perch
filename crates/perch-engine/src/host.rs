@@ -84,6 +84,8 @@ pub(crate) struct Found {
     /// Where the GitHub token came from, `gh auth token` say, or `None`
     /// with none. Never the token.
     pub token: Option<&'static str>,
+    /// All accounts use their own provider credentials.
+    pub provider_handles_auth: bool,
     /// The first line `git --version` printed, when git ran.
     pub git: Option<String>,
     /// Each `[[repo]]` with a root, by what the sidebar calls it, and
@@ -241,7 +243,8 @@ fn install(installer: Option<Installer>, packages: &[&str]) -> String {
 pub(crate) fn checks(found: &Found) -> Vec<HostCheck> {
     let mut checks = Vec::new();
 
-    checks.push(match found.token {
+    if !found.provider_handles_auth {
+        checks.push(match found.token {
         Some(source) => HostCheck {
             what: "GitHub token".into(),
             ok: true,
@@ -257,6 +260,7 @@ pub(crate) fn checks(found: &Found) -> Vec<HostCheck> {
             fix: Some("gh auth login".into()),
         },
     });
+    }
 
     checks.push(match &found.git {
         Some(version) => HostCheck {
@@ -590,7 +594,11 @@ pub async fn look(
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
+    let provider_handles_auth = !crate::forges::public_session_enabled(config);
     let token = async {
+        if provider_handles_auth {
+            return None;
+        }
         tokio::time::timeout(LOOK, tokio::task::spawn_blocking(token))
             .await
             .ok()
@@ -617,6 +625,7 @@ pub async fn look(
     );
     let mut found = on_disk.ok().and_then(Result::ok).unwrap_or_default();
     found.token = token;
+    found.provider_handles_auth = provider_handles_auth;
     found.git = git;
     found.logind = logind;
     found.user = user;
@@ -761,6 +770,7 @@ mod tests {
     fn all_there() -> Found {
         Found {
             token: Some("gh auth token"),
+            provider_handles_auth: false,
             git: Some("git version 2.43.0".into()),
             repos: vec![RepoRoot {
                 name: "perch".into(),
@@ -793,6 +803,18 @@ mod tests {
             .iter()
             .find(|c| c.what == what)
             .unwrap_or_else(|| panic!("no {what} in {checks:?}"))
+    }
+
+    #[test]
+    fn provider_managed_credentials_satisfy_the_host_token_requirement() {
+        let found = Found {
+            provider_handles_auth: true,
+            token: None,
+            ..all_there()
+        };
+        let checks = checks(&found);
+        assert!(!needs_setup(&checks));
+        assert!(!checks.iter().any(|check| check.what == "GitHub token"));
     }
 
     #[test]

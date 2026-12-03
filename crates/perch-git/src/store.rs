@@ -9,74 +9,20 @@ use std::path::{Path, PathBuf};
 
 use perch_core::{RepoKey, GITHUB_COM};
 
-/// A repository coordinate, supporting both legacy two-segment GitHub
-/// `owner/repo` names and canonical `<host>/<group>/[sub/.../]<repo>` names
-/// for self-hosted GitLab and Bitbucket.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RepoId {
-    host: Option<String>,
-    pub owner: String,
-    pub repo: String,
-}
-
-impl RepoId {
-    pub fn new(owner: impl Into<String>, repo: impl Into<String>) -> Self {
-        Self {
-            host: None,
-            owner: owner.into(),
-            repo: repo.into(),
-        }
+/// Default transport until the repository supplies a configured clone URL.
+pub fn default_clone_url(key: &RepoKey) -> Result<String, crate::Error> {
+    if key.is_local() {
+        return Err(crate::Error::Io(format!(
+            "local repository {key} has no clone URL"
+        )));
     }
-
-    /// Parse `owner/repo` (GitHub) or `<host>/<group>/[sub/.../]<repo>`
-    /// (GitLab, Bitbucket, GHE).
-    pub fn parse(full_name: &str) -> Option<Self> {
-        if let Some((first, rest)) = full_name.split_once('/') {
-            if first.contains('.') && rest.contains('/') {
-                let key = RepoKey::parse_canonical(full_name).ok()?;
-                let ns = key.namespace()?.to_string();
-                let leaf = key.leaf_name().to_string();
-                let host = if key.host() == GITHUB_COM {
-                    None
-                } else {
-                    Some(key.host().to_string())
-                };
-                return Some(Self {
-                    host,
-                    owner: ns,
-                    repo: leaf,
-                });
-            }
-        }
-        let (owner, repo) = full_name.split_once('/')?;
-        if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-            return None;
-        }
-        Some(Self::new(owner, repo))
+    if key.host() == GITHUB_COM {
+        return Ok(format!("https://{GITHUB_COM}/{}.git", key.path()));
     }
-
-    pub fn host(&self) -> Option<&str> {
-        self.host.as_deref()
+    if key.host().contains(':') {
+        return Ok(format!("ssh://git@{}/{}.git", key.host(), key.path()));
     }
-
-    pub fn repo_key(&self) -> Option<RepoKey> {
-        let host = self.host.as_deref().unwrap_or(GITHUB_COM);
-        RepoKey::new(host, &format!("{}/{}", self.owner, self.repo)).ok()
-    }
-
-    pub fn full_name(&self) -> String {
-        match &self.host {
-            Some(host) => format!("{host}/{}/{}", self.owner, self.repo),
-            None => format!("{}/{}", self.owner, self.repo),
-        }
-    }
-
-    pub fn clone_url(&self) -> String {
-        match &self.host {
-            Some(host) => format!("git@{host}:{}/{}.git", self.owner, self.repo),
-            None => format!("https://github.com/{}/{}.git", self.owner, self.repo),
-        }
-    }
+    Ok(format!("git@{}:{}.git", key.host(), key.path()))
 }
 
 #[derive(Debug, Clone)]
@@ -108,38 +54,93 @@ impl Store {
     }
 
     /// Bare clone directory for a repository.
-    pub fn bare_path(&self, id: &RepoId) -> PathBuf {
-        if id.host().is_some() {
-            if let Some(key) = id.repo_key() {
-                return self.bare_path_for_key(&key);
+    pub fn bare_path(&self, key: &RepoKey) -> PathBuf {
+        let root = self.root.join("repos");
+        let components = if let Some((owner, repo)) = legacy_parts(key) {
+            vec![
+                GITHUB_COM.to_owned(),
+                sanitize(owner),
+                format!("{}.git", sanitize(repo)),
+            ]
+        } else {
+            let mut parts = vec![bare_component(key.host())];
+            if let Some(namespace) = key.namespace() {
+                // The original local-only layout reserves github.com/local/.
+                if key.host() == GITHUB_COM && namespace.eq_ignore_ascii_case("local") {
+                    parts.push("%6cocal".to_owned());
+                } else {
+                    parts.extend(namespace.split('/').map(bare_component));
+                }
+            }
+            parts.push(format!("{}.git", bare_component(key.leaf_name())));
+            parts
+        };
+        let expected = components.iter().fold(root.clone(), |p, part| p.join(part));
+        if expected.join("HEAD").is_file() {
+            return expected;
+        }
+        // On case-sensitive filesystems a previous release may have used the
+        // forge's display casing. Search whole paths: two historical projects
+        // may have created alternate spellings of the same namespace.
+        if let Some(bare) = existing_bare(&root, &components) {
+            return bare;
+        }
+        if key.host() != GITHUB_COM && !key.is_local() {
+            // Older releases mapped ports, Unicode and punctuation to hyphens.
+            // This mapping is lossy, so confirm the origin before reusing it.
+            let mut old = vec![sanitize(key.host())];
+            old.extend(key.path().split('/').map(sanitize));
+            old.last_mut()
+                .expect("a repository path has a leaf")
+                .push_str(".git");
+            if !old
+                .iter()
+                .zip(&components)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                if let Some(bare) =
+                    existing_bare(&root, &old).filter(|p| legacy_origin_matches(p, key))
+                {
+                    return bare;
+                }
             }
         }
-        self.root
-            .join("repos")
-            .join("github.com")
-            .join(sanitize(&id.owner))
-            .join(format!("{}.git", sanitize(&id.repo)))
+        expected
     }
 
-    /// Worktree directory for one branch of a repository.
-    ///
-    /// Keyed by branch, not by commit. A worktree is a place work happens,
-    /// and a branch is what work sits on: when the pull request's head moves,
-    /// the same directory follows it, rather than a new directory appearing
-    /// beside a stale one. The `/` in a branch name becomes `-` so the whole
-    /// key is one path segment.
-    pub fn worktree_path(&self, id: &RepoId, branch: &str) -> PathBuf {
-        if id.host().is_some() {
-            if let Some(key) = id.repo_key() {
-                return self.worktree_path_for_key(&key, branch);
-            }
-        }
-        self.worktrees_dir().join(format!(
-            "{}__{}__{}",
-            sanitize(&id.owner),
-            sanitize(&id.repo),
+    pub fn worktree_path(&self, key: &RepoKey, branch: &str) -> PathBuf {
+        let worktrees = self.worktrees_dir();
+        let expected = worktrees.join(format!(
+            "{}__{}",
+            checkout_slug(key),
             sanitize(&branch.replace('/', "-"))
-        ))
+        ));
+        if expected.join(".git").exists() {
+            return expected;
+        }
+        worktrees
+            .read_dir()
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| Self::matches_worktree_name(key, branch, name))
+                    && entry.path().join(".git").exists()
+            })
+            .map(|entry| entry.path())
+            .min()
+            .unwrap_or(expected)
+    }
+
+    pub(crate) fn matches_worktree_name(key: &RepoKey, branch: &str, name: &str) -> bool {
+        let suffix = format!("__{}", sanitize(&branch.replace('/', "-")));
+        name.strip_suffix(&suffix).is_some_and(|slug| {
+            slug.eq_ignore_ascii_case(&checkout_slug(key)) || old_forge_slug_matches(slug, key)
+        })
     }
 
     pub fn worktrees_dir(&self) -> PathBuf {
@@ -152,74 +153,148 @@ impl Store {
     /// branch, where the agent runs for an issue and where new branches are
     /// cut from. One per repository, apart from the pull request worktrees
     /// so that neither the fortnight rule nor the archive code can see it.
-    pub fn home_path(&self, id: &RepoId) -> PathBuf {
-        if id.host().is_some() {
-            if let Some(key) = id.repo_key() {
-                return self.home_path_for_key(&key);
-            }
+    pub fn home_path(&self, key: &RepoKey) -> PathBuf {
+        let slug = checkout_slug(key);
+        let homes = self.homes_dir();
+        let expected = homes.join(&slug);
+        if expected.join(".git").exists() {
+            return expected;
         }
-        self.root
-            .join("homes")
-            .join(format!("{}__{}", sanitize(&id.owner), sanitize(&id.repo)))
+        // Older homes kept display casing and the full unbounded slug. These
+        // checkouts can have local edits, and there is no item row for a home.
+        let existing = homes
+            .read_dir()
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let filename = entry.file_name();
+                let name = filename.to_str()?;
+                let same = name.eq_ignore_ascii_case(&slug) || old_forge_slug_matches(name, key);
+                (same && entry.path().join(".git").exists()).then(|| entry.path())
+            })
+            .min();
+        existing.unwrap_or(expected)
     }
 
     pub fn homes_dir(&self) -> PathBuf {
         self.root.join("homes")
     }
 
-    pub fn has_bare_clone(&self, id: &RepoId) -> bool {
-        self.bare_path(id).join("HEAD").is_file()
+    pub fn has_bare_clone(&self, key: &RepoKey) -> bool {
+        self.bare_path(key).join("HEAD").is_file()
     }
+}
 
-    /// Bare clone directory for a canonical `RepoKey`, nesting arbitrary
-    /// subgroup segments under `<root>/repos/<host>/...`.
-    pub fn bare_path_for_key(&self, key: &RepoKey) -> PathBuf {
-        let mut path = self.root.join("repos").join(sanitize(key.host()));
-        let segments: Vec<&str> = key.path().split('/').collect();
-        for seg in &segments[..segments.len().saturating_sub(1)] {
-            path = path.join(sanitize(seg));
+fn legacy_parts(key: &RepoKey) -> Option<(&str, &str)> {
+    if key.is_local() {
+        return Some(("local", key.path()));
+    }
+    if key.host() == GITHUB_COM {
+        return key
+            .path()
+            .split_once('/')
+            .filter(|(owner, name)| !owner.eq_ignore_ascii_case("local") && !name.contains('/'));
+    }
+    None
+}
+
+fn checkout_slug(key: &RepoKey) -> String {
+    if let Some((owner, repo)) = legacy_parts(key) {
+        return format!("{}__{}", sanitize(owner), sanitize(repo));
+    }
+    key.fs_slug()
+}
+
+/// V1 forge slugs percent-encoded both sides of the double underscore.
+fn old_forge_slug_matches(name: &str, key: &RepoKey) -> bool {
+    if legacy_parts(key).is_some() {
+        return false;
+    }
+    let Some((host, path)) = name.split_once("__") else {
+        return false;
+    };
+    let (Ok(host), Ok(path)) = (
+        percent_encoding::percent_decode_str(host).decode_utf8(),
+        percent_encoding::percent_decode_str(path).decode_utf8(),
+    ) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case(key.host()) && path.eq_ignore_ascii_case(key.path())
+}
+
+/// Escape reserved bytes. A subgroup named project.git must never be a
+/// directory inside the adjacent project's bare clone.
+fn bare_component(part: &str) -> String {
+    let mut result = String::new();
+    for byte in part.to_ascii_lowercase().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            result.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            write!(result, "%{byte:02x}").unwrap();
         }
-        let leaf = segments.last().copied().unwrap_or(key.path());
-        path.join(format!("{}.git", sanitize(leaf)))
     }
+    if let Some(prefix) = result.strip_suffix(".git") {
+        return format!("{prefix}%2egit");
+    }
+    result
+}
 
-    /// Worktree directory for one branch of a canonical `RepoKey`.
-    ///
-    /// For `github.com` repositories, reuses an existing legacy
-    /// `<owner>__<repo>__<branch>` directory if one is already on disk.
-    pub fn worktree_path_for_key(&self, key: &RepoKey, branch: &str) -> PathBuf {
-        if key.host() == GITHUB_COM {
-            if let Some(id) = RepoId::parse(key.path()) {
-                let legacy = self.worktree_path(&id, branch);
-                if legacy.exists() {
-                    return legacy;
-                }
-            }
+/// Only used for a clone in a legacy location that could represent several
+/// repositories. Read Git's local config without consulting user includes.
+fn legacy_origin_matches(bare: &Path, key: &RepoKey) -> bool {
+    let Ok(output) = std::process::Command::new("git")
+        .args(["config", "--no-includes", "--file"])
+        .arg(bare.join("config"))
+        .args(["--get", "remote.origin.url"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(origin) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    let origin = origin.trim_end();
+    // Include the scp spelling emitted by previous releases for ported hosts.
+    [
+        format!("git@{}:{}.git", key.host(), key.path()),
+        format!("ssh://git@{}/{}.git", key.host(), key.path()),
+        format!("https://{}/{}.git", key.host(), key.path()),
+    ]
+    .iter()
+    .any(|candidate| candidate.eq_ignore_ascii_case(origin))
+}
+
+/// Prefer the exact spelling and then a deterministic case-insensitive match.
+fn existing_bare(parent: &Path, components: &[String]) -> Option<PathBuf> {
+    let Some((component, rest)) = components.split_first() else {
+        return parent.join("HEAD").is_file().then(|| parent.to_path_buf());
+    };
+    let exact = parent.join(component);
+    if exact.is_dir() {
+        if let Some(found) = existing_bare(&exact, rest) {
+            return Some(found);
         }
-        self.worktrees_dir().join(format!(
-            "{}__{}",
-            key.fs_slug(),
-            sanitize(&branch.replace('/', "-"))
-        ))
     }
-
-    /// Home checkout directory for a canonical `RepoKey`, reusing an existing
-    /// legacy `<owner>__<repo>` directory on `github.com` when present.
-    pub fn home_path_for_key(&self, key: &RepoKey) -> PathBuf {
-        if key.host() == GITHUB_COM {
-            if let Some(id) = RepoId::parse(key.path()) {
-                let legacy = self.home_path(&id);
-                if legacy.exists() {
-                    return legacy;
-                }
-            }
-        }
-        self.root.join("homes").join(key.fs_slug())
-    }
-
-    pub fn has_bare_clone_for_key(&self, key: &RepoKey) -> bool {
-        self.bare_path_for_key(key).join("HEAD").is_file()
-    }
+    let mut alternatives: Vec<_> = parent
+        .read_dir()
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            (name != component && name.eq_ignore_ascii_case(component)).then(|| entry.path())
+        })
+        .collect();
+    alternatives.sort();
+    alternatives
+        .into_iter()
+        .find_map(|path| existing_bare(&path, rest))
 }
 
 /// Keep a path segment to characters that are safe on every filesystem.
@@ -262,25 +337,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_names_round_trip() {
-        let id = RepoId::parse("slatedb/slatedb").unwrap();
-        assert_eq!(id.owner, "slatedb");
-        assert_eq!(id.repo, "slatedb");
-        assert_eq!(id.full_name(), "slatedb/slatedb");
-    }
-
-    #[test]
-    fn malformed_full_names_are_rejected() {
-        assert!(RepoId::parse("noslash").is_none());
-        assert!(RepoId::parse("/repo").is_none());
-        assert!(RepoId::parse("owner/").is_none());
-        assert!(RepoId::parse("a/b/c").is_none());
-    }
-
-    #[test]
     fn paths_are_nested_under_the_store_root() {
         let store = Store::new("/tmp/perch");
-        let id = RepoId::new("slatedb", "slatedb");
+        let id = RepoKey::github("slatedb/slatedb").unwrap();
         assert_eq!(
             store.bare_path(&id),
             PathBuf::from("/tmp/perch/repos/github.com/slatedb/slatedb.git")
@@ -288,9 +347,136 @@ mod tests {
     }
 
     #[test]
+    fn nested_dotless_forges_reuse_existing_clones_before_creating_lowercase_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let key = RepoKey::parse_identity("gitlab/Group.Team/Sub/App").unwrap();
+        assert_eq!(
+            store.bare_path(&key),
+            dir.path().join("repos/gitlab/group.team/sub/app.git")
+        );
+        let mixed = dir.path().join("repos/GitLab/Group.TEAM/Sub/APP.git");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::write(mixed.join("HEAD"), "ref: refs/heads/main").unwrap();
+        assert_eq!(store.bare_path(&key), mixed);
+        assert!(store.has_bare_clone(&key));
+        assert_eq!(
+            store.worktree_path(&key, "feature/a"),
+            store
+                .worktrees_dir()
+                .join(format!("{}__feature-a", key.fs_slug()))
+        );
+    }
+
+    #[test]
+    fn a_sanitized_legacy_clone_is_reused_only_for_its_recorded_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let old = dir.path().join("repos/forge.example-8443/Group/Lib-A.git");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::write(
+            old.join("config"),
+            "[remote \"origin\"]\nurl = git@forge.example:8443:Group/Lib+A.git\n",
+        )
+        .unwrap();
+        let key = RepoKey::new("forge.example:8443", "group/lib+a").unwrap();
+        let other = RepoKey::new("forge.example:8443", "group/lib-a").unwrap();
+        assert_eq!(store.bare_path(&key), old);
+        assert_ne!(store.bare_path(&other), old);
+    }
+
+    #[test]
+    fn public_and_local_layouts_survive_without_legacy_probe_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        for input in ["Acme/App", "github.com/Acme/App"] {
+            let key = RepoKey::parse_identity(input).unwrap();
+            assert_eq!(
+                store.worktree_path(&key, "main"),
+                dir.path().join("worktrees/Acme__App__main")
+            );
+            assert_eq!(store.home_path(&key), dir.path().join("homes/Acme__App"));
+        }
+        let local = RepoKey::local("Notes").unwrap();
+        assert_eq!(
+            store.worktree_path(&local, "main"),
+            dir.path().join("worktrees/local__Notes__main")
+        );
+        let mixed = dir.path().join("repos/github.com/Acme/App.git");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::write(mixed.join("HEAD"), "ref: refs/heads/main").unwrap();
+        assert_eq!(
+            store.bare_path(&RepoKey::github("acme/app").unwrap()),
+            mixed
+        );
+    }
+
+    #[test]
+    fn a_github_organization_named_local_never_opens_the_local_only_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let local = RepoKey::local("Notes").unwrap();
+        let hosted = RepoKey::github("LOCAL/Notes").unwrap();
+        let local_bare = dir.path().join("repos/github.com/local/Notes.git");
+        std::fs::create_dir_all(&local_bare).unwrap();
+        std::fs::write(local_bare.join("HEAD"), "ref: refs/heads/main").unwrap();
+        // Even an origin pointing at a public mirror does not transfer a local
+        // checkout's identity to the public organization.
+        std::fs::write(
+            local_bare.join("config"),
+            "[remote \"origin\"]\nurl = https://github.com/local/Notes.git\n",
+        )
+        .unwrap();
+        for path in [store.worktree_path(&local, "main"), store.home_path(&local)] {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(".git"), "gitdir: /local").unwrap();
+        }
+        let hosted_bare = store.bare_path(&hosted);
+        assert_ne!(hosted_bare, local_bare);
+        assert_eq!(store.bare_path(&local), local_bare);
+        assert_ne!(
+            store.worktree_path(&local, "main"),
+            store.worktree_path(&hosted, "main")
+        );
+        assert_ne!(store.home_path(&local), store.home_path(&hosted));
+        assert!(!store.has_bare_clone(&hosted));
+    }
+
+    #[test]
+    fn mixed_case_and_unbounded_homes_are_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let project = "Mixed".repeat(25);
+        let key = RepoKey::new("gitlab", &format!("Org/{project}")).unwrap();
+        let previous = store.homes_dir().join(format!("gitlab__Org%2F{project}"));
+        std::fs::create_dir_all(&previous).unwrap();
+        std::fs::write(previous.join(".git"), "gitdir: /test").unwrap();
+        assert_eq!(store.home_path(&key), previous);
+        let public = store.homes_dir().join("Acme__App");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::write(public.join(".git"), "gitdir: /test").unwrap();
+        assert_eq!(
+            store.home_path(&RepoKey::github("acme/app").unwrap()),
+            public
+        );
+    }
+
+    #[test]
+    fn a_git_suffixed_subgroup_cannot_nest_inside_another_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let leaf = store.bare_path(&RepoKey::new("gitlab", "org/full").unwrap());
+        let child = store.bare_path(&RepoKey::new("gitlab", "org/full.GIT/service").unwrap());
+        let literal = store.bare_path(&RepoKey::new("gitlab", "org/full%2egit/service").unwrap());
+        assert!(!child.starts_with(leaf));
+        assert_ne!(child, literal);
+    }
+
+    #[test]
     fn worktrees_are_keyed_by_branch() {
         let store = Store::new("/tmp/perch");
-        let id = RepoId::new("slatedb", "slatedb");
+        let id = RepoKey::github("slatedb/slatedb").unwrap();
         let path = store.worktree_path(&id, "perch/pr-2091");
         assert_eq!(
             path,
@@ -306,7 +492,7 @@ mod tests {
     #[test]
     fn homes_live_apart_from_the_worktrees() {
         let store = Store::new("/tmp/perch");
-        let id = RepoId::new("slatedb", "slatedb");
+        let id = RepoKey::github("slatedb/slatedb").unwrap();
         assert_eq!(
             store.home_path(&id),
             PathBuf::from("/tmp/perch/homes/slatedb__slatedb")
@@ -318,18 +504,9 @@ mod tests {
     }
 
     #[test]
-    fn traversal_cannot_escape_the_store() {
-        let store = Store::new("/tmp/perch");
-        let id = RepoId::new("../../etc", "passwd");
-        let path = store.bare_path(&id);
-        assert!(!path.to_string_lossy().contains(".."));
-        assert!(path.starts_with("/tmp/perch"));
-    }
-
-    #[test]
     fn separators_in_a_branch_cannot_escape_the_worktree_directory() {
         let store = Store::new("/tmp/perch");
-        let id = RepoId::new("a", "b");
+        let id = RepoKey::github("a/b").unwrap();
         let path = store.worktree_path(&id, "../../../etc");
         assert!(path.starts_with("/tmp/perch/worktrees"));
         assert!(!path.to_string_lossy().contains(".."));
@@ -338,7 +515,7 @@ mod tests {
     #[test]
     fn dotted_repository_names_survive_sanitising() {
         let store = Store::new("/tmp/perch");
-        let id = RepoId::new("rust-lang", "docs.rs");
+        let id = RepoKey::github("rust-lang/docs.rs").unwrap();
         assert!(store
             .bare_path(&id)
             .to_string_lossy()
@@ -347,8 +524,8 @@ mod tests {
 
     #[test]
     fn clone_urls_carry_no_credentials() {
-        let id = RepoId::new("slatedb", "slatedb");
-        let url = id.clone_url();
+        let id = RepoKey::github("slatedb/slatedb").unwrap();
+        let url = default_clone_url(&id).unwrap();
         assert_eq!(url, "https://github.com/slatedb/slatedb.git");
         assert!(!url.contains('@'), "a token must never ride in the URL");
     }

@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 perch-core = { path = "../perch-core" }
+percent-encoding = "2"
+tempfile = "3"
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,4 +22,3 @@ ignore = "0.4"
 perch-github = { path = "../perch-github" }
 anyhow.workspace = true
 tokio = { version = "1", features = ["full"] }
-tempfile = "3"

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use perch_core::{ForgeAccessConfig, ForgeAuthConfig, ForgeId};
@@ -41,6 +42,7 @@ impl fmt::Debug for SecretString {
 struct Cache<T> {
     generation: u64,
     entry: Option<T>,
+    unavailable: bool,
 }
 
 impl<T> Default for Cache<T> {
@@ -48,21 +50,32 @@ impl<T> Default for Cache<T> {
         Self {
             generation: 0,
             entry: None,
+            unavailable: false,
         }
     }
 }
 
 impl<T> Cache<T> {
-    fn install(&mut self, entry: T) -> u64 {
+    fn install(&mut self, entry: T, changed: bool, revision: &AtomicU64) -> u64 {
+        // Request generations reject late 401s. Identity revisions are stable
+        // across successful refreshes that yielded the same credentials.
+        if std::mem::take(&mut self.unavailable) || changed {
+            revision.fetch_add(1, Ordering::Release);
+        }
         self.generation = self.generation.wrapping_add(1);
         self.entry = Some(entry);
         self.generation
     }
 
-    fn invalidate(&mut self, generation: u64) {
-        if self.generation == generation {
-            self.entry = None;
+    fn invalidate(&mut self, generation: u64, revision: &AtomicU64) {
+        if self.generation == generation && self.entry.take().is_some() {
+            revision.fetch_add(1, Ordering::Release);
         }
+    }
+
+    fn failed(&mut self, revision: &AtomicU64) {
+        self.unavailable = true;
+        self.invalidate(self.generation, revision);
     }
 }
 
@@ -72,6 +85,7 @@ pub struct TokenProvider {
     config: ForgeAuthConfig,
     timeout: Duration,
     cache: Mutex<Cache<Option<SecretString>>>,
+    revision: AtomicU64,
 }
 
 impl TokenProvider {
@@ -81,6 +95,7 @@ impl TokenProvider {
             config,
             timeout: DEFAULT_COMMAND_TIMEOUT,
             cache: Mutex::default(),
+            revision: AtomicU64::default(),
         }
     }
 
@@ -95,7 +110,15 @@ impl TokenProvider {
 
     /// Discard only the credential used by the request that received a 401.
     pub async fn invalidate(&self, generation: u64) {
-        self.cache.lock().await.invalidate(generation);
+        self.cache
+            .lock()
+            .await
+            .invalidate(generation, &self.revision);
+    }
+
+    /// The committed credential identity, available even while a command runs.
+    pub(crate) fn version(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub async fn resolve(&self) -> Result<Option<SecretString>, HttpError> {
@@ -107,8 +130,11 @@ impl TokenProvider {
         if let Some(entry) = &cache.entry {
             return Ok((cache.generation, entry.clone()));
         }
-        let token = self.fetch().await?;
-        let generation = cache.install(token.clone());
+        let token = self
+            .fetch()
+            .await
+            .inspect_err(|_| cache.failed(&self.revision))?;
+        let generation = cache.install(token.clone(), false, &self.revision);
         Ok((generation, token))
     }
 
@@ -148,6 +174,15 @@ impl TokenProvider {
 
 pub type AccessHeaders = Vec<(String, SecretString)>;
 
+/// Providers return headers in case-insensitive name order.
+pub(crate) fn same_access_headers(left: &AccessHeaders, right: &AccessHeaders) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|((a, av), (b, bv))| a.eq_ignore_ascii_case(b) && av == bv)
+}
+
 /// Resolves and caches the additional headers required by an access proxy.
 pub struct AccessHeaderProvider {
     id: ForgeId,
@@ -155,6 +190,7 @@ pub struct AccessHeaderProvider {
     config: ForgeAccessConfig,
     timeout: Duration,
     cache: Mutex<Cache<(Instant, AccessHeaders)>>,
+    revision: AtomicU64,
 }
 
 impl AccessHeaderProvider {
@@ -165,6 +201,7 @@ impl AccessHeaderProvider {
             config,
             timeout: DEFAULT_COMMAND_TIMEOUT,
             cache: Mutex::default(),
+            revision: AtomicU64::default(),
         }
     }
 
@@ -193,7 +230,14 @@ impl AccessHeaderProvider {
     }
 
     pub async fn invalidate(&self, generation: u64) {
-        self.cache.lock().await.invalidate(generation);
+        self.cache
+            .lock()
+            .await
+            .invalidate(generation, &self.revision);
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub async fn headers(&self) -> Result<AccessHeaders, HttpError> {
@@ -207,8 +251,17 @@ impl AccessHeaderProvider {
                 return Ok((cache.generation, headers.clone()));
             }
         }
-        let headers = self.fetch().await?;
-        let generation = cache.install((Instant::now(), headers.clone()));
+        let headers = self
+            .fetch()
+            .await
+            .inspect_err(|_| cache.failed(&self.revision))?;
+        // A zero TTL reruns the command for each request. Only a new value
+        // (or an explicit invalidation) revokes an existing verified viewer.
+        let changed = cache
+            .entry
+            .as_ref()
+            .is_some_and(|(_, old)| !same_access_headers(old, &headers));
+        let generation = cache.install((Instant::now(), headers.clone()), changed, &self.revision);
         Ok((generation, headers))
     }
 
@@ -242,6 +295,7 @@ impl AccessHeaderProvider {
             if headers.is_empty() {
                 return Err(self.expired_error());
             }
+            headers.sort_by_cached_key(|(name, _)| name.to_ascii_lowercase());
             return Ok(headers);
         }
         if let Some(name) = name {
@@ -362,7 +416,7 @@ mod tests {
     use std::sync::Arc;
 
     fn id() -> ForgeId {
-        ForgeId::new("test")
+        ForgeId::new("test").expect("valid forge ID")
     }
 
     #[test]

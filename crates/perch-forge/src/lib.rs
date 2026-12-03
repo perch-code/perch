@@ -10,8 +10,8 @@ pub mod traits;
 pub use capabilities::{ForgeAuthStatus, ForgeCapabilities, ForgeSummary};
 pub use error::ForgeError;
 pub use perch_http::{
-    AccessHeaderProvider, AuthScheme, HttpClient, HttpError, HttpResponse, SecretString,
-    TokenProvider, MAX_MEDIA_BYTES,
+    AccessHeaderProvider, AuthScheme, CredentialVersion, HttpClient, HttpError, HttpResponse,
+    SecretString, TokenProvider, MAX_MEDIA_BYTES,
 };
 pub use query::{BrowsePage, BrowseQuery, BrowseSort, Conditional, FilterState, Involvement};
 pub use registry::ForgeRegistry;

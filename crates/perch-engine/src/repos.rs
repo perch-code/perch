@@ -37,13 +37,8 @@ pub async fn resolve(config: &mut Config, git: &Git) {
         };
         match perch_git::remotes(git, &root).await {
             Ok(remotes) => {
-                let resolved = perch_git::forge_remote(&remotes, &hosts).map(|(_, key)| {
-                    if key.host() == perch_core::GITHUB_COM {
-                        key.path().to_string()
-                    } else {
-                        key.canonical()
-                    }
-                });
+                let resolved = perch_git::forge_remote(&remotes, &hosts)
+                    .map(|(_, key)| key.legacy_full_name());
                 entry.resolve(resolved);
             }
             Err(e) => {
@@ -67,7 +62,7 @@ pub enum RepoSource {
     /// `~/code/widgets`.
     Path(String),
     /// A repository on github.com, to clone there.
-    GitHub(perch_git::RepoId),
+    GitHub(perch_core::RepoKey),
 }
 
 /// Read what was typed: a path when it starts with `/` or `~`, else a
@@ -96,21 +91,20 @@ pub fn repo_source(typed: &str) -> Result<RepoSource, String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || more.contains(&b))
     };
-    match perch_git::RepoId::parse(&slug) {
-        // Cloned to its name in `clone_root`, the home directory with
-        // none, where a name that starts with a dot is a folder something
-        // else reads: `.ssh`, `.cargo`, `.config`.
-        Some(id) if plain(&id.owner, b"") && id.repo.starts_with('.') && plain(&id.repo, b"._") => {
-            Err(format!(
-                "Perch won't clone {}: its name starts with a dot, and it would go where a folder of settings does. Clone it yourself and add it by its path.",
-                id.full_name()
-            ))
-        }
-        Some(id) if plain(&id.owner, b"") && plain(&id.repo, b"._") => Ok(RepoSource::GitHub(id)),
-        _ => Err(format!(
-            "\"{typed}\" is neither a repository on GitHub, as owner/name, nor a path starting with / or ~/."
-        )),
+    let key = perch_core::RepoKey::github(&slug).ok().filter(|key| {
+        key.namespace().is_some_and(|owner| plain(owner, b"")) && plain(key.leaf_name(), b"._")
+    }).ok_or_else(|| format!(
+        "\"{typed}\" is neither a repository on GitHub, as owner/name, nor a path starting with / or ~/."
+    ))?;
+    // Cloned to its name under clone_root, a dot-prefixed repository could
+    // occupy a configuration directory such as .ssh or .cargo.
+    if key.leaf_name().starts_with('.') {
+        return Err(format!(
+            "Perch won't clone {}: its name starts with a dot, and it would go where a folder of settings does. Clone it yourself and add it by its path.",
+            key.path()
+        ));
     }
+    Ok(RepoSource::GitHub(key))
 }
 
 /// `Config::load()` with every entry resolved, for a caller already on a
@@ -133,7 +127,7 @@ mod tests {
     #[test]
     fn what_is_typed_is_a_path_or_a_repository_on_github() {
         let named = |typed: &str| match repo_source(typed) {
-            Ok(RepoSource::GitHub(id)) => id.full_name(),
+            Ok(RepoSource::GitHub(id)) => id.legacy_full_name(),
             other => panic!("{typed}: {other:?}"),
         };
         for typed in [

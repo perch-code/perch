@@ -35,7 +35,7 @@ change `token`, `worktrees_dir`, or an existing repository’s `github` and
 
 | Key | Default | What it does |
 |---|---|---|
-| `token` | none | GitHub token to use if the process environment and `gh` provide none. Perch checks again if the token is missing or GitHub rejects it. |
+| `token` | none | GitHub token to use if the process environment and `gh` provide none. Editing this setting clears the current public session. The next poll resolves credentials again. Perch also checks again when GitHub rejects the token. |
 | `poll_interval_secs` | `60` | Shortest time between inbox polls; GitHub can ask for longer |
 | `github_host` | none | A GitHub Enterprise host to connect using its own gh CLI credentials |
 | `[forge.providers.<id>]` | none | Additional source forge (`kind`: `github`, `gitlab`, `bitbucket_cloud`, `bitbucket_data_center`; `host`, `git_protocol`, `.auth`, `.access`, `.tls`) |
@@ -241,6 +241,49 @@ forge = "work-gitlab"
 path = "org/group/subgroup/service" # arbitrary subgroup depth supported
 root = "~/Workspace/service"
 ```
+
+### Multiple accounts on one host
+
+A repository keeps the same identity and checkout when you change its account.
+An explicit `[[repo]] forge` selects the account for that repository. For all
+other repositories, Perch looks up the first path segment in each account's
+`owners` list, ignoring case. Remaining repositories use the host's `default`
+account. On a host with just one account, that account is the default.
+
+```toml
+[forge.providers.personal]
+kind = "github"
+host = "github.com"
+default = true
+# An empty auth table uses the normal public GitHub credential lookup.
+
+[forge.providers.company]
+kind = "github"
+host = "github.com"
+owners = ["acme", "acme-labs"]
+[forge.providers.company.auth]
+token_env = ["ACME_GITHUB_TOKEN"]
+
+[[repo]]
+forge = "personal"       # overrides the acme owner rule for this repository
+path = "acme/community"
+```
+
+On a shared host each owner can appear on one account and at most one account
+can set `default = true`. Perch reports conflicting declarations in the
+configuration warnings. A conflicting owner or default cannot select an
+account. A repository assigned to an unavailable account remains unavailable
+until its configuration is repaired. Give each additional GitHub account an
+explicit credential source. If several accounts leave auth empty, only a
+unique explicit default can use the public GitHub credentials.
+
+With several accounts and no default, a repository
+needs an explicit declaration or an owner match. Provider IDs use ASCII
+letters, digits, dots, hyphens, and underscores, begin with a letter or digit,
+and are compared in lowercase. GitHub repositories take an `owner/repo`
+path. GitLab paths can include subgroups.
+
+### Connections
 
 Both HTTP timeouts take a positive number of seconds. The connection timeout
 covers connecting to an endpoint. The request timeout covers reading the

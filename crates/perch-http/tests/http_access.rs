@@ -58,7 +58,7 @@ async fn access_header_is_cached_and_sent_with_gitlab_private_token() {
     let script = format!("echo x >> '{counter_path}'; printf 'access-jwt-1'");
 
     let cfg = ForgeConfig {
-        id: ForgeId::new("work-gitlab"),
+        id: ForgeId::new("work-gitlab").expect("valid forge ID"),
         kind: ForgeKind::GitLab,
         host: "127.0.0.1".into(),
         api_url: Some(base.clone()),
@@ -66,6 +66,11 @@ async fn access_header_is_cached_and_sent_with_gitlab_private_token() {
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig {
             token_env: vec![],
             token_command: vec![],
@@ -123,7 +128,7 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
     let script = format!("echo x >> '{counter_path}'; printf 'stale-jwt'");
 
     let cfg = ForgeConfig {
-        id: ForgeId::new("work-gitlab"),
+        id: ForgeId::new("work-gitlab").expect("valid forge ID"),
         kind: ForgeKind::GitLab,
         host: "gitlab.internal.example".into(),
         api_url: Some(base.clone()),
@@ -131,6 +136,11 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig {
             token_env: vec![],
             token_command: vec![],
@@ -185,7 +195,7 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
 #[tokio::test]
 async fn hanging_access_command_times_out_cleanly() {
     let cfg = ForgeConfig {
-        id: ForgeId::new("work-gitlab"),
+        id: ForgeId::new("work-gitlab").expect("valid forge ID"),
         kind: ForgeKind::GitLab,
         host: "gitlab.internal.example".into(),
         api_url: None,
@@ -193,6 +203,11 @@ async fn hanging_access_command_times_out_cleanly() {
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig::default(),
         access: Some(ForgeAccessConfig {
             header_name: Some("cf-access-token".into()),
@@ -226,7 +241,7 @@ async fn rate_limit_429_preserves_retry_after() {
     .await;
 
     let cfg = ForgeConfig {
-        id: ForgeId::new("work-gitlab"),
+        id: ForgeId::new("work-gitlab").expect("valid forge ID"),
         kind: ForgeKind::GitLab,
         host: "127.0.0.1".into(),
         api_url: Some(base.clone()),
@@ -234,6 +249,11 @@ async fn rate_limit_429_preserves_retry_after() {
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig::default(),
         access: None,
         tls: None,
@@ -255,7 +275,7 @@ async fn rate_limit_429_preserves_retry_after() {
 
 fn configured(base: &str) -> ForgeConfig {
     ForgeConfig {
-        id: ForgeId::new("work"),
+        id: ForgeId::new("work").expect("valid forge ID"),
         kind: ForgeKind::GitHub,
         host: "internal.example".into(),
         api_url: Some(base.to_owned()),
@@ -263,6 +283,11 @@ fn configured(base: &str) -> ForgeConfig {
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Https,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig {
             token: Some("api-secret".into()),
             ..Default::default()

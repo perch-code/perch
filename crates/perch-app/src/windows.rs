@@ -1217,9 +1217,29 @@ fn link_window() -> Option<Window> {
 }
 
 /// Download a picture a comment shows, for every window.
-pub fn want_picture(url: &str) {
-    if let Some(app) = floem::reactive::Context::get::<AppState>().and_then(for_state) {
-        app.backend.want_picture(url);
+pub fn want_picture(url: &str, item: Option<&str>) {
+    let state = floem::reactive::Context::get::<AppState>();
+    let env = state.and_then(for_state).or_else(|| {
+        let store = floem::reactive::Context::get::<Rc<crate::review::images::Store>>()?;
+        app()?
+            .environments
+            .borrow()
+            .values()
+            .find(|e| Rc::ptr_eq(&e.pictures, &store))
+            .cloned()
+    });
+    let Some(env) = env else {
+        return;
+    };
+    if let Some(item) = item {
+        if let Some(window) = environment_windows(&env)
+            .into_iter()
+            .find(|w| w.state.open_item.get_untracked().as_deref() == Some(item))
+        {
+            window.backend.want_picture_for(url, Some(item));
+        }
+    } else {
+        env.backend.want_picture(url);
     }
 }
 

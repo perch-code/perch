@@ -95,7 +95,11 @@ async fn start_mock_github() -> (String, tokio::task::JoinHandle<()>) {
 async fn github_forge_passes_conformance_contract() {
     let (base, server) = start_mock_github().await;
     let client = Arc::new(GitHub::with_base_uri("test-token", &base).unwrap());
-    let forge = GitHubForge::new(ForgeId::new("github"), "github.com", client);
+    let forge = GitHubForge::new(
+        ForgeId::new("github").expect("valid forge ID"),
+        "github.com",
+        client,
+    );
 
     let repo = RepoKey::github("acme/widgets").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 7);

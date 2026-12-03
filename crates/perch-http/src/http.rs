@@ -149,6 +149,13 @@ struct Request<'a> {
     timeout: Duration,
 }
 
+/// A local revision of the token and access headers used by a single client.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialVersion {
+    token: u64,
+    access: Option<u64>,
+}
+
 /// Credentials and TLS identities are scoped to explicitly trusted origins.
 /// Media can use other origins through a separate client without mTLS.
 pub struct HttpClient {
@@ -236,6 +243,14 @@ impl HttpClient {
             tls,
             trusted_client: OnceCell::new(),
             public_client: OnceCell::new(),
+        })
+    }
+
+    /// The committed identity of the token and access headers for this client.
+    pub fn credential_version(&self) -> Option<CredentialVersion> {
+        Some(CredentialVersion {
+            token: self.tokens.version(),
+            access: self.access.as_ref().map(|access| access.version()),
         })
     }
 
@@ -371,6 +386,33 @@ impl HttpClient {
     }
     pub async fn delete(&self, url: &str) -> Result<HttpResponse, HttpError> {
         self.send(Method::DELETE, url, None, &[]).await
+    }
+
+    /// Whether the first media request may carry this connection's credentials.
+    pub fn authenticates_media(&self, url: &str) -> bool {
+        http_url(url).is_ok_and(|url| self.trusted.contains(&url.origin()))
+    }
+
+    /// Fetch media without any trusted origins, API credentials or TLS identity.
+    pub async fn fetch_public_media(url: &str) -> Result<Vec<u8>, HttpError> {
+        static CLIENT: std::sync::OnceLock<HttpClient> = std::sync::OnceLock::new();
+        let client = CLIENT.get_or_init(|| HttpClient {
+            provider: "public-media".into(),
+            host: String::new(),
+            trusted: Vec::new(),
+            connect_timeout: CONNECT_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+            scheme: AuthScheme::Bearer,
+            tokens: TokenProvider::new(
+                perch_core::ForgeId::new("public-media").expect("valid provider id"),
+                Default::default(),
+            ),
+            access: None,
+            tls: None,
+            trusted_client: OnceCell::new(),
+            public_client: OnceCell::new(),
+        });
+        client.fetch_media(url, MAX_MEDIA_BYTES).await
     }
 
     pub async fn fetch_media(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
@@ -588,7 +630,10 @@ impl HttpClient {
                     access.invalidate(generation).await;
                     if !refreshed_access {
                         refreshed_access = true;
-                        changed |= access.headers().await? != old_headers;
+                        changed |= !crate::auth::same_access_headers(
+                            &access.headers().await?,
+                            &old_headers,
+                        );
                     }
                 }
                 if changed {

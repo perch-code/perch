@@ -650,3 +650,51 @@ async fn enterprise_reads_use_configured_origins_and_qualify_repository_names() 
     assert_eq!(requests[0].header("authorization"), None);
     assert_eq!(requests[0].header("x-work-access"), None);
 }
+
+#[tokio::test]
+async fn a_hosted_github_owner_named_local_is_distinct_from_a_local_only_repository() {
+    use perch_core::{Config, ItemKind, RepoKey, SubjectKey};
+    use perch_forge::Forge;
+    use perch_forge_github::GitHubForge;
+
+    for host in ["github.com", "ghe.example"] {
+        let body = r#"{"number":7,"title":"Fix","state":"open","head":{"ref":"fix","sha":"abc","repo":{"full_name":"Local/Fork"}},"base":{"ref":"main","sha":"def","repo":{"full_name":"Local/Notes"}}}"#;
+        let (rest, requests) = spawn(vec![Response::new("200 OK", body)]);
+        let config = Config::parse(&format!(
+            r#"
+            [forge.providers.work]
+            kind = "github"
+            host = "{host}"
+            api_url = "{rest}"
+            [forge.providers.work.auth]
+            token = "test"
+        "#
+        ))
+        .unwrap();
+        let forge = GitHubForge::from_config(&config.forge_by_id("work").unwrap()).unwrap();
+        let repo = RepoKey::new(host, "Local/Notes").unwrap();
+        let pull = forge
+            .fetch_change_request(&SubjectKey::new(repo.clone(), ItemKind::PullRequest, 7))
+            .await
+            .unwrap();
+        assert_eq!(RepoKey::parse_identity(&pull.repo_full_name).unwrap(), repo);
+        assert_eq!(pull.head_repo_full_name, Some(format!("{host}/Local/Fork")));
+        assert_eq!(
+            requests.lock().unwrap()[0].path,
+            "/repos/Local/Notes/pulls/7"
+        );
+    }
+    let body = r#"{"number":7,"title":"Issue","state":"open","updated_at":"2026-08-01T00:00:00Z"}"#;
+    let (rest, requests) = spawn(vec![Response::new("200 OK", body)]);
+    let github = GitHub::with_base_uri("test", &rest).unwrap();
+    assert!(github.fetch_issue("local/Notes", 7).await.is_err());
+    let issue = github
+        .fetch_issue("github.com/local/Notes", 7)
+        .await
+        .unwrap();
+    assert_eq!(issue.repo_full_name, "github.com/local/Notes");
+    assert_eq!(
+        requests.lock().unwrap()[0].path,
+        "/repos/local/Notes/issues/7"
+    );
+}

@@ -242,6 +242,7 @@ pub struct AppState {
     /// Each face as a PNG already cut to its circle (`backend::avatar`),
     /// shared so a clone is a refcount bump.
     pub avatars: RwSignal<HashMap<String, Arc<Vec<u8>>>>,
+    avatar_generation: RwSignal<Option<String>>,
     /// Who acted last on each pull request and issue a look has found,
     /// most recent first, by repository and number: the faces an item's
     /// or a search hit's row stacks. A notification keeps its own on its
@@ -540,6 +541,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             avatars: RwSignal::new(HashMap::new()),
+            avatar_generation: RwSignal::new(None),
             participants: RwSignal::new(HashMap::new()),
             repos: RwSignal::new(Vec::new()),
             repos_known: RwSignal::new(false),
@@ -649,6 +651,7 @@ impl AppState {
             to.set(from.get_untracked());
         }
         copy(self.avatars, data.avatars);
+        copy(self.avatar_generation, data.avatar_generation);
         copy(self.repos, data.repos);
         copy(self.repos_known, data.repos_known);
         copy(self.trusted_servers, data.trusted_servers);
@@ -837,6 +840,13 @@ impl AppState {
     /// another client has since taken out has to drop it.
     fn take_meta(&self, key: &str, value: Option<String>) {
         match key {
+            "media.generation" => {
+                if self.avatar_generation.get_untracked() != value {
+                    self.avatar_generation.set(value.clone());
+                    self.avatars.update(|faces| faces.clear());
+                }
+                crate::review::images::media_generation(value);
+            }
             "item_filters" => match value.as_deref().map(crate::items::ItemFilters::parse) {
                 Some(Ok(f)) => self.item_filters.set(f),
                 Some(Err(e)) => tracing::warn!(error = %e, "ignoring saved item filters"),
@@ -3591,12 +3601,17 @@ impl AppState {
                 self.drop_offers(kind);
                 self.complain(format!("Couldn't install {}: {error}", kind.name()));
             }
-            Event::Avatar { url, bytes } => {
+            Event::Avatar { url, repo, bytes } => {
+                let url = avatar_key(repo.as_deref(), &url);
                 self.avatars.update(|m| {
                     m.insert(url, Arc::new(bytes));
                 });
             }
-            Event::Picture { url, downloaded } => crate::review::images::received(url, downloaded),
+            Event::Picture {
+                url,
+                item_id,
+                downloaded,
+            } => crate::review::images::received(url, item_id.as_deref(), downloaded),
             Event::Profile { login, answer } => crate::ui::profile_card::arrived(login, answer),
             Event::GitHubPreview { key, answer } => {
                 crate::ui::link_preview::github_arrived(key, answer)
@@ -4515,10 +4530,28 @@ impl AppState {
     }
 
     pub fn avatar_for(&self, url: &str) -> Option<Arc<Vec<u8>>> {
+        let repo = self
+            .open_item
+            .get()
+            .and_then(|id| self.item(&id))
+            .map(|item| item.subject_repo().to_owned());
+        self.avatar_for_repo(repo.as_deref(), url)
+    }
+
+    pub fn avatar_for_repo(&self, repo: Option<&str>, url: &str) -> Option<Arc<Vec<u8>>> {
         if url.is_empty() {
             return None;
         }
-        self.avatars.with(|m| m.get(url).cloned())
+        let key = avatar_key(repo, url);
+        self.avatars
+            .with(|m| m.get(&key).or_else(|| m.get(url)).cloned())
+    }
+}
+
+fn avatar_key(repo: Option<&str>, url: &str) -> String {
+    match repo.and_then(|r| perch_core::RepoKey::parse_identity(r).ok()) {
+        Some(repo) => format!("{}\0{url}", repo.canonical()),
+        None => url.to_owned(),
     }
 }
 

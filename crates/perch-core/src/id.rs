@@ -8,10 +8,13 @@
 //! independently.
 
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+use unicase::Ascii;
 
 use crate::items::SubjectKind;
 
@@ -29,16 +32,36 @@ const SLUG_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.');
 /// Stable configuration identifier for a configured forge instance, such as
 /// `"github"`, `"work-gitlab"`, or `"bb-cloud"`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ForgeId(pub String);
+#[serde(try_from = "String")]
+pub struct ForgeId(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid forge identifier {0:?}: expected a letter or digit followed by letters, digits, '.', '_' or '-'")]
+pub struct ForgeIdError(String);
 
 impl ForgeId {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
+    pub fn new(id: impl AsRef<str>) -> Result<Self, ForgeIdError> {
+        let id = id.as_ref();
+        if !id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        {
+            return Err(ForgeIdError(id.to_owned()));
+        }
+        Ok(Self(id.to_ascii_lowercase()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for ForgeId {
+    type Error = ForgeIdError;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        Self::new(id)
     }
 }
 
@@ -105,30 +128,122 @@ pub enum RepoKeyError {
 /// Canonical repository identity: a lowercase host paired with an
 /// arbitrary-depth forge path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawRepoKey")]
 pub struct RepoKey {
+    host: String,
+    #[serde(serialize_with = "serialize_path")]
+    path: Ascii<String>,
+}
+
+fn serialize_path<S: serde::Serializer>(
+    path: &Ascii<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(path)
+}
+
+#[derive(Deserialize)]
+struct RawRepoKey {
     host: String,
     path: String,
 }
 
+impl TryFrom<RawRepoKey> for RepoKey {
+    type Error = RepoKeyError;
+
+    fn try_from(raw: RawRepoKey) -> Result<Self, Self::Error> {
+        Self::new(&raw.host, &raw.path)
+    }
+}
+
 impl RepoKey {
-    /// Construct and validate a repository key from a host and forge path.
-    ///
-    /// Host is normalized to lowercase. Leading/trailing slashes and a trailing
-    /// `.git` suffix on the final segment are stripped. Path traversal segments
-    /// (`.` or `..`), empty segments, and control characters are refused.
+    /// Construct a validated key, retaining the path spelling used by the forge.
     pub fn new(host: &str, path: &str) -> Result<Self, RepoKeyError> {
-        let host = normalize_host(host)?;
-        let path = normalize_path(path, host == LOCAL_HOST)?;
+        let host = Self::normalize_host(host)?;
+        let path = Ascii::new(normalize_path(path, &host)?);
         Ok(Self { host, path })
+    }
+
+    /// Normalize a DNS name, IPv4 address, or bracketed IPv6 address and optional port.
+    pub fn normalize_host(raw: &str) -> Result<String, RepoKeyError> {
+        let invalid = || RepoKeyError::InvalidHost(raw.to_owned());
+        let (name, port) = if let Some(bracketed) = raw.strip_prefix('[') {
+            let (address, suffix) = bracketed.split_once(']').ok_or_else(invalid)?;
+            let address = address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
+            };
+            (format!("[{address}]"), port)
+        } else {
+            let (name, port) = raw
+                .split_once(':')
+                .map_or((raw, None), |(name, port)| (name, Some(port)));
+            let name = name.strip_suffix('.').unwrap_or(name);
+            if name.len() > 253 || !name.split('.').all(valid_dns_label) {
+                return Err(invalid());
+            }
+            // URL parsers recognize decimal, octal and hexadecimal IPv4 shorthand.
+            // Require a dotted-quad whenever the final label would trigger that interpretation.
+            let last = name.rsplit('.').next().unwrap_or_default();
+            let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+            let name = if last.bytes().all(|b| b.is_ascii_digit())
+                || hex.is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                name.parse::<Ipv4Addr>().map_err(|_| invalid())?.to_string()
+            } else {
+                name.to_ascii_lowercase()
+            };
+            (name, port)
+        };
+        match port {
+            None => Ok(name),
+            Some(port) => {
+                let port = port
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|value| *value > 0 && port.bytes().all(|c| c.is_ascii_digit()))
+                    .ok_or_else(invalid)?;
+                Ok(format!("{name}:{port}"))
+            }
+        }
     }
 
     /// Parse a canonical `<host>/<path>` string.
     pub fn parse_canonical(raw: &str) -> Result<Self, RepoKeyError> {
-        let trimmed = raw.trim();
-        let Some((host, path)) = trimmed.split_once('/') else {
+        let Some((host, path)) = raw.split_once('/') else {
             return Err(RepoKeyError::MissingHost(raw.to_string()));
         };
+        if path.starts_with('/') || path.ends_with('/') {
+            return Err(RepoKeyError::InvalidPath(path.to_owned()));
+        }
         Self::new(host, path)
+    }
+
+    /// Read an existing bare GitHub `owner/repo` or a host-qualified identity.
+    pub fn parse_identity(raw: &str) -> Result<Self, RepoKeyError> {
+        let (first, rest) = raw
+            .split_once('/')
+            .ok_or_else(|| RepoKeyError::MissingHost(raw.to_owned()))?;
+        if first.eq_ignore_ascii_case(LOCAL_HOST) || rest.contains('/') {
+            Self::parse_canonical(raw)
+        } else {
+            Self::github(raw)
+        }
+    }
+
+    /// The historical full-name spelling stored by older clients and caches.
+    pub fn legacy_full_name(&self) -> String {
+        if self.host == GITHUB_COM
+            && !self
+                .namespace()
+                .is_some_and(|ns| ns.eq_ignore_ascii_case(LOCAL_HOST))
+        {
+            self.path.to_string()
+        } else {
+            self.to_string()
+        }
     }
 
     /// Convenience constructor for a repository on `github.com`.
@@ -155,7 +270,7 @@ impl RepoKey {
 
     /// Canonical `<host>/<path>` representation used in caches and logs.
     pub fn canonical(&self) -> String {
-        format!("{}/{}", self.host, self.path)
+        format!("{}/{}", self.host, self.path.to_ascii_lowercase())
     }
 
     /// Final path segment, e.g. `"blob-gateway-worker"` from
@@ -173,8 +288,16 @@ impl RepoKey {
     /// Collision-free, filesystem-safe slug for worktree and home directories.
     pub fn fs_slug(&self) -> String {
         let host = utf8_percent_encode(&self.host, SLUG_ENCODE_SET);
-        let path = utf8_percent_encode(&self.path, SLUG_ENCODE_SET);
-        format!("{host}__{path}")
+        let folded = self.path.to_ascii_lowercase();
+        let path = utf8_percent_encode(&folded, SLUG_ENCODE_SET);
+        let slug = format!("{host}__{path}");
+        if slug.len() <= 120 {
+            return slug;
+        }
+        // The delimiter is always encoded in an ordinary slug. Keep a readable
+        // prefix plus 128 bits of SHA-256 for identities longer than 120 bytes.
+        let hash = format!("{:x}", Sha256::digest(slug.as_bytes()));
+        format!("{}~{}", &slug[..87], &hash[..32])
     }
 }
 
@@ -184,40 +307,51 @@ impl fmt::Display for RepoKey {
     }
 }
 
-fn normalize_host(raw: &str) -> Result<String, RepoKeyError> {
-    let host = raw.trim().to_ascii_lowercase();
-    if host.is_empty()
-        || host.contains('/')
-        || host.contains('\\')
-        || host.contains("..")
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(RepoKeyError::InvalidHost(raw.to_string()));
-    }
-    Ok(host)
+fn valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn normalize_path(raw: &str, is_local: bool) -> Result<String, RepoKeyError> {
-    let trimmed = raw.trim().trim_matches('/');
-    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    if trimmed.is_empty() {
-        return Err(RepoKeyError::InvalidPath(raw.to_string()));
+fn normalize_path(raw: &str, host: &str) -> Result<String, RepoKeyError> {
+    let invalid = || RepoKeyError::InvalidPath(raw.to_owned());
+    let path = raw.trim_matches('/');
+    let path = if path
+        .get(path.len().saturating_sub(4)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".git"))
+    {
+        &path[..path.len() - 4]
+    } else {
+        path
+    };
+    // A second suffix would make normalization change again on a serde round trip.
+    if path.to_ascii_lowercase().ends_with(".git") {
+        return Err(invalid());
     }
-    let segments: Vec<&str> = trimmed.split('/').collect();
-    if !is_local && segments.len() < 2 {
-        return Err(RepoKeyError::InvalidPath(raw.to_string()));
-    }
-    for seg in &segments {
-        if seg.is_empty()
-            || *seg == "."
-            || *seg == ".."
-            || seg.contains('\\')
-            || seg.chars().any(|c| c.is_whitespace() || c.is_control())
+    let mut count = 0;
+    for segment in path.split('/') {
+        if matches!(segment, "" | "." | "..")
+            || segment.eq_ignore_ascii_case(".git")
+            || segment
+                .chars()
+                .any(|c| matches!(c, '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
         {
-            return Err(RepoKeyError::InvalidPath(raw.to_string()));
+            return Err(invalid());
         }
+        count += 1;
     }
-    Ok(segments.join("/"))
+    if match host {
+        LOCAL_HOST => count != 1,
+        GITHUB_COM => count != 2,
+        _ => count < 2,
+    } {
+        return Err(invalid());
+    }
+    Ok(path.to_owned())
 }
 
 /// Canonical identifier for a pull/merge request or issue on a forge.
@@ -270,24 +404,65 @@ impl fmt::Display for RemoteId {
     }
 }
 
-/// Where a remote comment lives on its subject.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommentKind {
-    Conversation,
-    InlineDiff,
-    FileComment,
-    ReviewSummary,
-    Description,
-}
+/// The same comment locations used by daemon commands and forge implementations.
+pub use crate::discussion::CommentPlace as CommentKind;
 
 /// Forge-neutral handle used to edit, delete, or react to a remote comment.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawCommentRef")]
 pub struct CommentRef {
     pub subject: SubjectKey,
     pub discussion_id: Option<RemoteId>,
     pub comment_id: RemoteId,
+    #[serde(serialize_with = "serialize_comment_kind")]
     pub kind: CommentKind,
+}
+
+// CommentRef predates the unified enum and uses snake case. The daemon's
+// command frames use CommentPlace's original PascalCase spelling.
+fn serialize_comment_kind<S: serde::Serializer>(
+    kind: &CommentKind,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match kind {
+        CommentKind::Conversation => "conversation",
+        CommentKind::Line => "inline_diff",
+        CommentKind::FileComment => "file_comment",
+        CommentKind::Review => "review_summary",
+        CommentKind::PullRequestBody | CommentKind::IssueBody => "description",
+    })
+}
+
+#[derive(Deserialize)]
+struct RawCommentRef {
+    subject: SubjectKey,
+    discussion_id: Option<RemoteId>,
+    comment_id: RemoteId,
+    kind: String,
+}
+
+impl TryFrom<RawCommentRef> for CommentRef {
+    type Error = String;
+
+    fn try_from(raw: RawCommentRef) -> Result<Self, Self::Error> {
+        let kind = match raw.kind.as_str() {
+            "conversation" => CommentKind::Conversation,
+            "inline_diff" => CommentKind::Line,
+            "file_comment" => CommentKind::FileComment,
+            "review_summary" => CommentKind::Review,
+            "description" => match raw.subject.kind {
+                SubjectKind::PullRequest => CommentKind::PullRequestBody,
+                SubjectKind::Issue => CommentKind::IssueBody,
+            },
+            unknown => return Err(format!("invalid comment kind {unknown:?}")),
+        };
+        Ok(Self {
+            subject: raw.subject,
+            discussion_id: raw.discussion_id,
+            comment_id: raw.comment_id,
+            kind,
+        })
+    }
 }
 
 /// Forge-neutral handle used to reply to or resolve a remote discussion thread.
@@ -299,43 +474,143 @@ pub struct DiscussionRef {
 
 /// How `perch-git` fetches a change request's head commit from the base remote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawChangeRefSpec")]
 pub struct ChangeRefSpec {
-    /// Forge-advertised remote ref (e.g. `refs/pull/42/head`,
-    /// `refs/merge-requests/42/head`, `refs/pull-requests/42/from`), or `None`
-    /// when the forge requires fetching `fallback_sha` directly.
-    pub primary_ref: Option<String>,
-    /// Commit SHA to fetch when `primary_ref` is absent or unpublished.
-    pub fallback_sha: String,
+    primary_ref: Option<String>,
+    fallback_sha: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_repo: Option<RepoKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawChangeRefSpec {
+    primary_ref: Option<String>,
+    fallback_sha: String,
+    source_repo: Option<RepoKey>,
+    source_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ChangeRefError {
+    #[error("invalid change ref {0:?}: expected a full refs/ name")]
+    InvalidRef(String),
+    #[error("invalid change head SHA: expected a 40- or 64-digit hex object ID")]
+    InvalidSha,
+    #[error("a local-only repository cannot be the source of a forge change")]
+    LocalSource,
+    #[error("invalid fork branch {0:?}")]
+    InvalidBranch(String),
+    #[error("a fork source requires both its repository and branch")]
+    IncompleteSource,
+    #[error("invalid fork repository: {0}")]
+    InvalidSource(#[from] RepoKeyError),
+    #[error("fork repository {0} belongs to another forge host")]
+    ForeignSource(RepoKey),
+}
+
+impl TryFrom<RawChangeRefSpec> for ChangeRefSpec {
+    type Error = ChangeRefError;
+    fn try_from(raw: RawChangeRefSpec) -> Result<Self, Self::Error> {
+        let spec = Self::new(raw.primary_ref, raw.fallback_sha)?;
+        match (raw.source_repo, raw.source_branch) {
+            (Some(repo), Some(branch)) => spec.with_source(repo, branch),
+            (None, None) => Ok(spec),
+            _ => Err(ChangeRefError::IncompleteSource),
+        }
+    }
 }
 
 impl ChangeRefSpec {
-    pub fn github(number: u64, head_sha: impl Into<String>) -> Self {
-        Self {
-            primary_ref: Some(format!("refs/pull/{number}/head")),
-            fallback_sha: head_sha.into(),
+    pub fn new(
+        primary_ref: Option<String>,
+        fallback_sha: impl Into<String>,
+    ) -> Result<Self, ChangeRefError> {
+        if let Some(name) = &primary_ref {
+            if !valid_git_ref(name) {
+                return Err(ChangeRefError::InvalidRef(name.clone()));
+            }
         }
+        let fallback_sha = fallback_sha.into();
+        if !(fallback_sha.is_empty() && primary_ref.is_some())
+            && !(matches!(fallback_sha.len(), 40 | 64)
+                && fallback_sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(ChangeRefError::InvalidSha);
+        }
+        Ok(Self {
+            primary_ref,
+            fallback_sha,
+            source_repo: None,
+            source_branch: None,
+        })
     }
 
-    pub fn gitlab(iid: u64, head_sha: impl Into<String>) -> Self {
-        Self {
-            primary_ref: Some(format!("refs/merge-requests/{iid}/head")),
-            fallback_sha: head_sha.into(),
-        }
+    /// The remote's advertised ref, if it publishes one.
+    pub fn primary_ref(&self) -> Option<&str> {
+        self.primary_ref.as_deref()
+    }
+    pub fn fallback_sha(&self) -> &str {
+        &self.fallback_sha
+    }
+    pub fn source_repo(&self) -> Option<&RepoKey> {
+        self.source_repo.as_ref()
+    }
+    pub fn source_branch(&self) -> Option<&str> {
+        self.source_branch.as_deref()
     }
 
-    pub fn bitbucket_datacenter(number: u64, head_sha: impl Into<String>) -> Self {
-        Self {
-            primary_ref: Some(format!("refs/pull-requests/{number}/from")),
-            fallback_sha: head_sha.into(),
+    pub fn with_source(
+        mut self,
+        repo: RepoKey,
+        branch: impl Into<String>,
+    ) -> Result<Self, ChangeRefError> {
+        if repo.is_local() {
+            return Err(ChangeRefError::LocalSource);
         }
+        let branch = branch.into();
+        if branch.starts_with('-') || !valid_git_ref(&format!("refs/heads/{branch}")) {
+            return Err(ChangeRefError::InvalidBranch(branch));
+        }
+        self.source_repo = Some(repo);
+        self.source_branch = Some(branch);
+        Ok(self)
     }
 
-    pub fn sha_only(head_sha: impl Into<String>) -> Self {
-        Self {
-            primary_ref: None,
-            fallback_sha: head_sha.into(),
-        }
+    pub fn github(number: u64, head_sha: impl Into<String>) -> Result<Self, ChangeRefError> {
+        Self::new(Some(format!("refs/pull/{number}/head")), head_sha)
     }
+
+    pub fn gitlab(iid: u64, head_sha: impl Into<String>) -> Result<Self, ChangeRefError> {
+        Self::new(Some(format!("refs/merge-requests/{iid}/head")), head_sha)
+    }
+
+    pub fn bitbucket_datacenter(
+        number: u64,
+        head_sha: impl Into<String>,
+    ) -> Result<Self, ChangeRefError> {
+        Self::new(Some(format!("refs/pull-requests/{number}/from")), head_sha)
+    }
+
+    pub fn sha_only(head_sha: impl Into<String>) -> Result<Self, ChangeRefError> {
+        Self::new(None, head_sha)
+    }
+}
+
+fn valid_git_ref(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, ':' | '*' | '?' | '[' | '\\' | '~' | '^')
+        })
+        && name
+            .split('/')
+            .all(|s| !s.is_empty() && !s.starts_with('.') && !s.ends_with(".lock"))
 }
 
 /// Commit SHAs that anchor a change request's diff for inline comments.
@@ -437,21 +712,190 @@ mod tests {
 
     #[test]
     fn change_ref_specs_match_each_forge_convention() {
+        let sha = "a".repeat(40);
         assert_eq!(
-            ChangeRefSpec::github(7, "abc").primary_ref.as_deref(),
+            ChangeRefSpec::github(7, "").unwrap().primary_ref(),
             Some("refs/pull/7/head")
         );
         assert_eq!(
-            ChangeRefSpec::gitlab(7, "abc").primary_ref.as_deref(),
+            ChangeRefSpec::gitlab(7, &sha).unwrap().primary_ref(),
             Some("refs/merge-requests/7/head")
         );
         assert_eq!(
-            ChangeRefSpec::bitbucket_datacenter(7, "abc")
-                .primary_ref
-                .as_deref(),
+            ChangeRefSpec::bitbucket_datacenter(7, &sha)
+                .unwrap()
+                .primary_ref(),
             Some("refs/pull-requests/7/from")
         );
-        assert_eq!(ChangeRefSpec::sha_only("abc").primary_ref, None);
+        assert_eq!(ChangeRefSpec::sha_only(&sha).unwrap().primary_ref(), None);
+    }
+
+    #[test]
+    fn forge_ids_validate_at_construction_and_decode() {
+        let id: ForgeId = serde_json::from_value(serde_json::json!("Work-2.Default_Id")).unwrap();
+        assert_eq!(id.as_str(), "work-2.default_id");
+        assert_eq!(serde_json::to_value(id).unwrap(), "work-2.default_id");
+        for raw in [
+            "",
+            "-no",
+            "_work",
+            ".dot",
+            "with:colon",
+            " work",
+            "work\n",
+            "é",
+            "a/b",
+        ] {
+            assert!(ForgeId::new(raw).is_err(), "{raw:?}");
+            assert!(serde_json::from_value::<ForgeId>(serde_json::json!(raw)).is_err());
+        }
+    }
+
+    #[test]
+    fn host_validation_normalizes_authorities_and_refuses_ambiguous_urls() {
+        for (raw, expected) in [
+            ("GITLAB", "gitlab"),
+            ("EXAMPLE.test.:0080", "example.test:80"),
+            ("127.0.0.1:42", "127.0.0.1:42"),
+            ("[2001:0db8::1]:443", "[2001:db8::1]:443"),
+        ] {
+            assert_eq!(RepoKey::normalize_host(raw).unwrap(), expected);
+        }
+        for host in [
+            ".",
+            "git@corp",
+            "https://host",
+            "host;/",
+            "-leading",
+            "ends-",
+            "two..dots",
+            " host",
+            "host ",
+            "host:",
+            "host:+1",
+            "127.1",
+            "0x7f000001",
+            "999.0.0.1",
+            "::1",
+            "[::1]extra",
+            "[::1]:0",
+            "[::1]:65536",
+        ] {
+            assert!(RepoKey::normalize_host(host).is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn repository_identity_folds_case_but_retains_display_and_disk_spelling() {
+        use std::collections::{BTreeSet, HashSet};
+        let key = RepoKey::parse_identity("GitLab/Group.Sub/App.GIT").unwrap();
+        let lowercase = RepoKey::parse_canonical("gitlab/group.sub/app").unwrap();
+        assert_eq!(key.canonical(), lowercase.canonical());
+        assert_eq!(key.fs_slug(), lowercase.fs_slug());
+        assert_eq!(key.legacy_full_name(), "gitlab/Group.Sub/App");
+        assert_eq!(serde_json::to_value(&key).unwrap()["path"], "Group.Sub/App");
+        assert_eq!(HashSet::from([key.clone(), lowercase.clone()]).len(), 1);
+        assert_eq!(BTreeSet::from([key, lowercase]).len(), 1);
+        assert_eq!(
+            RepoKey::parse_identity("Owner.With.Dots/App")
+                .unwrap()
+                .legacy_full_name(),
+            "Owner.With.Dots/App"
+        );
+        assert!(RepoKey::parse_identity("LOCAL/Notes").unwrap().is_local());
+        let hosted = RepoKey::github("Local/Notes").unwrap();
+        assert_eq!(
+            RepoKey::parse_identity(&hosted.legacy_full_name()).unwrap(),
+            hosted
+        );
+        for (host, path) in [
+            ("local", "a/b"),
+            ("github.com", "org/team/repo"),
+            ("forge", "a/b?"),
+            ("forge", "a/#fragment"),
+            ("forge", "a/.git"),
+            ("forge", "a/.git/repo"),
+            ("forge", "a/.."),
+            ("bad:65536", "a/b"),
+        ] {
+            assert!(
+                serde_json::from_value::<RepoKey>(serde_json::json!({"host": host, "path": path}))
+                    .is_err(),
+                "{host}/{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_slugs_are_bounded_and_distinguish_a_different_tail() {
+        let long = format!("team/{}", "Nested_".repeat(100));
+        let a = RepoKey::new("forge", &long).unwrap().fs_slug();
+        let b = RepoKey::new("forge", &format!("{long}2"))
+            .unwrap()
+            .fs_slug();
+        assert!(a.len() <= 120);
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            RepoKey::new("FORGE", &long.to_ascii_lowercase())
+                .unwrap()
+                .fs_slug()
+        );
+    }
+
+    #[test]
+    fn refspec_validation_covers_git_names_sha_only_fetches_and_forks() {
+        let sha = "AA".repeat(32);
+        let repo = RepoKey::github("Fork/Project").unwrap();
+        let valid = ChangeRefSpec::sha_only(&sha)
+            .unwrap()
+            .with_source(repo.clone(), "feature/topic")
+            .unwrap();
+        assert_eq!(valid.source_repo(), Some(&repo));
+        assert_eq!(valid.source_branch(), Some("feature/topic"));
+        assert_eq!(
+            serde_json::from_value::<ChangeRefSpec>(serde_json::to_value(&valid).unwrap()).unwrap(),
+            valid
+        );
+        for raw in ["", "abc", "-options", &"g".repeat(40)] {
+            assert!(ChangeRefSpec::sha_only(raw).is_err(), "{raw:?}");
+        }
+        for raw in [
+            "-refs/x",
+            "main",
+            "refs/",
+            "refs/a:b",
+            "refs/foo..bar",
+            "refs/x.lock",
+            "refs/a*b",
+            "refs/heads/a b",
+            "refs/a//b",
+            "refs/x@{2}",
+            "refs/.hidden",
+        ] {
+            assert!(
+                serde_json::from_value::<ChangeRefSpec>(
+                    serde_json::json!({"primary_ref": raw, "fallback_sha": sha})
+                )
+                .is_err(),
+                "{raw:?}"
+            );
+        }
+        assert!(ChangeRefSpec::sha_only(&sha)
+            .unwrap()
+            .with_source(repo, "-force")
+            .is_err());
+        assert_eq!(
+            ChangeRefSpec::sha_only(&sha)
+                .unwrap()
+                .with_source(RepoKey::local("notes").unwrap(), "main"),
+            Err(ChangeRefError::LocalSource)
+        );
+        assert!(serde_json::from_value::<ChangeRefSpec>(serde_json::json!({"fallback_sha": sha, "source_repo": {"host":"local", "path":"notes"}, "source_branch":"main"})).is_err());
+        assert!(serde_json::from_value::<ChangeRefSpec>(
+            serde_json::json!({"primary_ref": null, "fallback_sha":sha, "source_branch":"main"})
+        )
+        .is_err());
     }
 
     #[test]
@@ -461,9 +905,13 @@ mod tests {
             subject: SubjectKey::new(repo, SubjectKind::PullRequest, 9),
             discussion_id: Some(RemoteId::new("gl:disc:deadbeef")),
             comment_id: RemoteId::new("gl:note:101"),
-            kind: CommentKind::InlineDiff,
+            kind: CommentKind::Line,
         };
         let encoded = serde_json::to_string(&comment).unwrap();
+        assert_eq!(
+            serde_json::to_value(&comment).unwrap()["kind"],
+            "inline_diff"
+        );
         let decoded: CommentRef = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, comment);
     }

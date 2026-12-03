@@ -37,7 +37,13 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                     if path == "/2.0/user" {
                         r#"{"username":"alice","display_name":"Alice"}"#
                     } else if path.ends_with("/pullrequests/5") {
-                        r#"{"id":5,"title":"Bitbucket Cloud PR","description":"Cloud body","state":"OPEN","draft":false,"author":{"username":"alice"},"source":{"branch":{"name":"feat"},"commit":{"hash":"abc123"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"def456"}}}"#
+                        r#"{"id":5,"title":"Bitbucket Cloud PR","description":"Cloud body","state":"OPEN","draft":false,"author":{"username":"alice"},"source":{"repository":{"full_name":"Other/Service"},"branch":{"name":"feat"},"commit":{"hash":"0123456789ab"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"def456"}}}"#
+                    } else if path == "/2.0/repositories/Other/Service/commit/0123456789ab" {
+                        r#"{"hash":"0123456789abcdef0123456789abcdef01234567"}"#
+                    } else if path.ends_with("/pullrequests/6") {
+                        r#"{"id":6,"source":{"branch":{"name":"feature"},"commit":{"hash":"0123456789ab"}}}"#
+                    } else if path == "/2.0/repositories/my-ws/service/commit/0123456789ab" {
+                        r#"{"hash":"123456789abcdef0123456789abcdef012345678"}"#
                     } else if path.ends_with("/pullrequests/5/comments") {
                         r#"{"values":[]}"#
                     } else if path.ends_with("/pullrequests") {
@@ -77,7 +83,7 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
 async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     let (api_url, server) = start_mock_bitbucket(false).await;
     let cfg = ForgeConfig {
-        id: ForgeId::new("bb-cloud"),
+        id: ForgeId::new("bb-cloud").expect("valid forge ID"),
         kind: ForgeKind::BitbucketCloud,
         host: "bitbucket.org".into(),
         api_url: Some(api_url),
@@ -85,6 +91,11 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig {
             token_env: vec![],
             token_command: vec![],
@@ -102,9 +113,25 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         .capabilities()
         .contains(ForgeCapabilities::NOTIFICATIONS));
     assert!(!forge.capabilities().contains(ForgeCapabilities::REACTIONS));
-    assert_eq!(forge.change_ref_spec(5, "abc123").primary_ref, None);
+    assert_eq!(
+        forge
+            .change_ref_spec(5, &"a".repeat(40))
+            .unwrap()
+            .primary_ref(),
+        None
+    );
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 5);
+    let pr = forge.fetch_change_request(&subject).await.unwrap();
+    let spec = forge.change_ref_for_pull(&subject.repo, &pr).unwrap();
+    assert_eq!(spec.source_repo().unwrap().path(), "Other/Service");
+    assert_eq!(spec.source_branch(), Some("feat"));
+    assert_eq!(pr.head_sha, "0123456789abcdef0123456789abcdef01234567");
+    let mismatch = SubjectKey::new(subject.repo.clone(), ItemKind::PullRequest, 6);
+    assert!(matches!(
+        forge.fetch_change_request(&mismatch).await,
+        Err(perch_forge::ForgeError::Decode(_))
+    ));
     assert_core_read_contract(&forge, &subject).await;
     server.abort();
 }
@@ -113,7 +140,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
 async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     let (api_url, server) = start_mock_bitbucket(true).await;
     let cfg = ForgeConfig {
-        id: ForgeId::new("bb-dc"),
+        id: ForgeId::new("bb-dc").expect("valid forge ID"),
         kind: ForgeKind::BitbucketDataCenter,
         host: "bitbucket.internal.example".into(),
         api_url: Some(api_url),
@@ -121,6 +148,11 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig {
             token_env: vec![],
             token_command: vec![],
@@ -135,7 +167,10 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     assert_url_and_identity_contract(&forge, &repo, 9);
     assert_capability_consistency(&forge);
     assert_eq!(
-        forge.change_ref_spec(9, "111aaa").primary_ref.as_deref(),
+        forge
+            .change_ref_spec(9, &"1".repeat(40))
+            .unwrap()
+            .primary_ref(),
         Some("refs/pull-requests/9/from")
     );
 

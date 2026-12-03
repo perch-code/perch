@@ -8,7 +8,9 @@
 
 use std::path::PathBuf;
 
-use perch_git::{Preparer, RepoId, Store};
+use perch_core::RepoKey;
+
+use perch_git::{Preparer, Store};
 
 use crate::support::git;
 
@@ -16,12 +18,16 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     remote: PathBuf,
     store: Store,
-    id: RepoId,
+    id: RepoKey,
     preparer: Preparer,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::for_repo(RepoKey::github("acme/widgets").unwrap())
+    }
+
+    fn for_repo(id: RepoKey) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let remote = tmp.path().join("remote");
         std::fs::create_dir_all(&remote).unwrap();
@@ -31,7 +37,6 @@ impl Fixture {
         git(&remote, &["commit", "-q", "-m", "one"]);
 
         let store = Store::new(tmp.path().join("store"));
-        let id = RepoId::new("acme", "widgets");
         let bare = store.bare_path(&id);
         std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
         git(
@@ -185,6 +190,17 @@ async fn a_retargeted_pull_request_fetches_its_new_base() {
 }
 
 #[tokio::test]
+async fn checkout_uses_the_fetched_ref_when_the_forge_advertises_no_sha_or_an_older_sha() {
+    let f = Fixture::new();
+    let published = f.push_commit("first");
+    assert_eq!(f.prepare("").await.head_sha, published);
+
+    let snapshot = f.push_commit("snapshot");
+    let latest = f.push_commit("advanced");
+    assert_eq!(f.prepare(&snapshot).await.head_sha, latest);
+}
+
+#[tokio::test]
 async fn a_clean_worktree_follows_a_moved_head() {
     let f = Fixture::new();
     let one = f.push_commit("pr");
@@ -273,6 +289,96 @@ async fn archiving_keeps_the_branch_and_restoring_needs_no_clone() {
         git(&restored.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
         "perch/pr-7"
     );
+}
+
+#[tokio::test]
+async fn a_saved_mixed_case_worktree_path_is_authoritative() {
+    let f = Fixture::new();
+    let head = f.push_commit("pr");
+    let original = f.prepare(&head).await;
+    let saved = original
+        .worktree
+        .with_file_name("Acme__WIDGETS__perch-pr-7");
+    git(
+        &f.bare(),
+        &[
+            "worktree",
+            "move",
+            original.worktree.to_str().unwrap(),
+            saved.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(saved.join("kept.txt"), "untracked").unwrap();
+    let checkout = f
+        .preparer
+        .prepare_after(
+            &f.id,
+            7,
+            &head,
+            "main",
+            "perch/pr-7",
+            None,
+            Some(&saved),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(checkout.worktree, saved);
+    assert!(!original.worktree.exists());
+    assert_eq!(
+        std::fs::read_to_string(saved.join("kept.txt")).unwrap(),
+        "untracked"
+    );
+}
+
+#[tokio::test]
+async fn reviews_recover_mixed_case_and_unbounded_checkouts_without_a_saved_path() {
+    let project = "Frame".repeat(25);
+    for (repo, old_slug) in [
+        (
+            RepoKey::github("acme/widgets").unwrap(),
+            "Acme__Widgets".to_owned(),
+        ),
+        (
+            RepoKey::new("gitlab", &format!("Acme/{project}")).unwrap(),
+            format!("gitlab__Acme%2F{project}"),
+        ),
+    ] {
+        let f = Fixture::for_repo(repo);
+        let head = f.push_commit("pr");
+        let checkout = f.prepare(&head).await;
+        let original = f
+            .store
+            .worktrees_dir()
+            .join(format!("{old_slug}__perch-pr-7"));
+        git(
+            &f.bare(),
+            &[
+                "worktree",
+                "move",
+                checkout.worktree.to_str().unwrap(),
+                original.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(original.join("edits.txt"), "unfinished").unwrap();
+        assert_eq!(f.store.worktree_path(&f.id, "perch/pr-7"), original);
+        // A different configured root also has to find the registered old checkout.
+        let preparer = Preparer::new(
+            f.store
+                .clone()
+                .with_worktrees_dir(Some(f._tmp.path().join("new-root"))),
+            None,
+        );
+        let reopened = preparer
+            .prepare(&f.id, 7, &head, "main", "perch/pr-7", |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reopened.worktree, original);
+        assert_eq!(
+            std::fs::read_to_string(original.join("edits.txt")).unwrap(),
+            "unfinished"
+        );
+    }
 }
 
 #[tokio::test]

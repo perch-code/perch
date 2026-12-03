@@ -66,7 +66,8 @@ fn source_forges_group(page: &Page) -> Group {
                                 }
                             };
                             format!(
-                                "{} ({}, {})",
+                                "{} on {} ({}, {})",
+                                forge.id,
                                 forge.host,
                                 forge.kind.as_str(),
                                 status

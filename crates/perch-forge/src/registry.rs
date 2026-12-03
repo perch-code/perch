@@ -1,8 +1,10 @@
 //! Registry holding all active forge instances for one Perch session.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use perch_core::{ForgeId, RepoKey};
+use crate::ForgeSummary;
+use perch_core::{ForgeConfig, ForgeId, ForgeRoutes, RepoKey};
 
 use crate::traits::{Forge, ParsedForgeUrl};
 
@@ -11,6 +13,10 @@ use crate::traits::{Forge, ParsedForgeUrl};
 #[derive(Default, Clone)]
 pub struct ForgeRegistry {
     forges: Vec<Arc<dyn Forge>>,
+    routes: Option<ForgeRoutes>,
+    connection_configs: BTreeMap<ForgeId, ForgeConfig>,
+    summaries: Vec<ForgeSummary>,
+    verified: BTreeMap<ForgeId, (perch_http::CredentialVersion, String)>,
 }
 
 impl ForgeRegistry {
@@ -18,8 +24,66 @@ impl ForgeRegistry {
         Self::default()
     }
 
+    pub fn with_routes(routes: ForgeRoutes) -> Self {
+        Self {
+            routes: Some(routes),
+            ..Self::default()
+        }
+    }
+
+    pub fn summaries(&self) -> &[ForgeSummary] {
+        &self.summaries
+    }
+
+    pub fn set_summaries(&mut self, summaries: Vec<ForgeSummary>) {
+        self.summaries = summaries;
+    }
+
+    /// Authenticated login from a probe of the credential this client still uses.
+    pub fn verified_login(&self, id: &ForgeId) -> Option<&str> {
+        let (verified, login) = self.verified.get(id)?;
+        let revision = self.by_id(id)?.credential_version()?;
+        (*verified == revision).then_some(login.as_str())
+    }
+
+    pub fn record_verification(
+        &mut self,
+        id: &ForgeId,
+        status: &crate::ForgeAuthStatus,
+        version: Option<perch_http::CredentialVersion>,
+    ) {
+        if let (
+            Some(version),
+            crate::ForgeAuthStatus::Connected {
+                viewer: Some(login),
+            },
+        ) = (version, status)
+        {
+            if !login.is_empty() {
+                self.verified.insert(id.clone(), (version, login.clone()));
+                return;
+            }
+        }
+        self.verified.remove(id);
+    }
+
+    pub fn register_configured(&mut self, config: &ForgeConfig, forge: Arc<dyn Forge>) {
+        self.register(forge);
+        self.connection_configs
+            .insert(config.id.clone(), connection_config(config));
+    }
+
+    pub fn reusable(&self, config: &ForgeConfig) -> Option<Arc<dyn Forge>> {
+        let previous = self.connection_configs.get(&config.id)?;
+        (previous == &connection_config(config))
+            .then(|| self.by_id(&config.id))
+            .flatten()
+    }
+
     /// Register a forge instance. Replaces any existing entry with the same id.
     pub fn register(&mut self, forge: Arc<dyn Forge>) {
+        self.connection_configs.remove(forge.id());
+        self.verified.remove(forge.id());
         if let Some(slot) = self.forges.iter_mut().find(|existing| {
             existing
                 .id()
@@ -52,33 +116,59 @@ impl ForgeRegistry {
     }
 
     pub fn by_host(&self, host: &str) -> Option<Arc<dyn Forge>> {
-        self.forges
+        if let Some(routes) = &self.routes {
+            return self.by_id(routes.for_host(host)?);
+        }
+        let mut candidates = self
+            .forges
             .iter()
-            .find(|f| f.host().eq_ignore_ascii_case(host))
-            .cloned()
+            .filter(|f| f.host().eq_ignore_ascii_case(host));
+        let only = candidates.next()?;
+        candidates.next().is_none().then(|| only.clone())
     }
 
     pub fn for_repo(&self, repo: &RepoKey) -> Option<Arc<dyn Forge>> {
-        self.by_host(repo.host())
+        match &self.routes {
+            Some(routes) => self.by_id(routes.for_repo(repo)?),
+            None => self.by_host(repo.host()),
+        }
     }
 
     pub fn hosts(&self) -> Vec<&str> {
-        self.forges.iter().map(|f| f.host()).collect()
+        let mut hosts = Vec::new();
+        for forge in &self.forges {
+            if !hosts.contains(&forge.host()) {
+                hosts.push(forge.host());
+            }
+        }
+        hosts
     }
 
     /// Match a git remote URL against every registered forge.
     pub fn parse_remote_url(&self, url: &str) -> Option<(Arc<dyn Forge>, RepoKey)> {
-        self.forges
-            .iter()
-            .find_map(|f| f.parse_remote_url(url).map(|key| (Arc::clone(f), key)))
+        self.forges.iter().find_map(|f| {
+            let key = f.parse_remote_url(url)?;
+            let owner = self.for_repo(&key)?;
+            (owner.id() == f.id()).then_some((owner, key))
+        })
     }
 
     /// Match a pasted browser URL against every registered forge.
     pub fn parse_web_url(&self, url: &str) -> Option<(Arc<dyn Forge>, ParsedForgeUrl)> {
-        self.forges
-            .iter()
-            .find_map(|f| f.parse_web_url(url).map(|parsed| (Arc::clone(f), parsed)))
+        self.forges.iter().find_map(|f| {
+            let parsed = f.parse_web_url(url)?;
+            let owner = self.for_repo(&parsed.subject.repo)?;
+            (owner.id() == f.id()).then_some((owner, parsed))
+        })
     }
+}
+
+// Changing only repository routing keeps the provider's transport and credentials.
+fn connection_config(config: &ForgeConfig) -> ForgeConfig {
+    let mut settings = config.clone();
+    settings.owners.clear();
+    settings.default = false;
+    settings
 }
 
 #[cfg(test)]
@@ -140,7 +230,11 @@ mod tests {
                 comment_id: None,
             })
         }
-        fn change_ref_spec(&self, number: u64, head_sha: &str) -> ChangeRefSpec {
+        fn change_ref_spec(
+            &self,
+            number: u64,
+            head_sha: &str,
+        ) -> Result<ChangeRefSpec, perch_core::ChangeRefError> {
             ChangeRefSpec::gitlab(number, head_sha)
         }
         fn template_paths(&self, _kind: ItemKind) -> &'static [&'static str] {
@@ -298,12 +392,12 @@ mod tests {
     fn registry_routes_by_id_host_repo_remote_and_web_url() {
         let mut reg = ForgeRegistry::new();
         reg.register(Arc::new(StubForge {
-            id: ForgeId::new("github"),
+            id: ForgeId::new("github").unwrap(),
             kind: ForgeKind::GitHub,
             host: "github.com".into(),
         }));
         reg.register(Arc::new(StubForge {
-            id: ForgeId::new("work-gitlab"),
+            id: ForgeId::new("work-gitlab").unwrap(),
             kind: ForgeKind::GitLab,
             host: "gitlab.internal.example".into(),
         }));

@@ -211,7 +211,11 @@ impl Forge for GitLabForge {
         url::parse_web_url(&self.host, raw)
     }
 
-    fn change_ref_spec(&self, number: u64, head_sha: &str) -> ChangeRefSpec {
+    fn change_ref_spec(
+        &self,
+        number: u64,
+        head_sha: &str,
+    ) -> Result<ChangeRefSpec, perch_core::ChangeRefError> {
         ChangeRefSpec::gitlab(number, head_sha)
     }
 
@@ -224,6 +228,10 @@ impl Forge for GitLabForge {
 
     fn git_credential_username(&self) -> &'static str {
         "oauth2"
+    }
+
+    fn credential_version(&self) -> Option<perch_forge::CredentialVersion> {
+        self.http.credential_version()
     }
 
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
@@ -260,6 +268,10 @@ impl Forge for GitLabForge {
         })
     }
 
+    fn authenticates_media(&self, url: &str) -> bool {
+        self.http.authenticates_media(url)
+    }
+
     fn fetch_media<'a>(&'a self, media_url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
         Box::pin(async move {
             self.http
@@ -275,7 +287,7 @@ impl Forge for GitLabForge {
     ) -> BoxFuture<'a, Result<PullRequest, ForgeError>> {
         Box::pin(async move {
             let mr = self.fetch_mr_raw(key).await?;
-            Ok(mr.into_pull_request(&key.repo.canonical()))
+            Ok(mr.into_pull_request(&key.repo.to_string()))
         })
     }
 
@@ -320,7 +332,7 @@ impl Forge for GitLabForge {
             let chosen = mrs
                 .into_iter()
                 .find(|m| m.state.eq_ignore_ascii_case("opened"))
-                .map(|m| m.into_pull_request(&repo.canonical()));
+                .map(|m| m.into_pull_request(&repo.to_string()));
             Ok(Conditional::Changed {
                 value: chosen,
                 validator: None,
@@ -346,7 +358,7 @@ impl Forge for GitLabForge {
                 "description": req.body,
             });
             let mr: GitLabMergeRequest = self.http.post_json(&url, &payload).await?;
-            Ok(mr.into_pull_request(&req.repo.canonical()))
+            Ok(mr.into_pull_request(&req.repo.to_string()))
         })
     }
 
@@ -613,26 +625,15 @@ impl Forge for GitLabForge {
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
             let note_id = self.strip_prefix(&target.comment_id);
-            let suffix = match target.kind {
-                CommentKind::Description => match target.subject.kind {
-                    ItemKind::PullRequest => format!("/merge_requests/{}", target.subject.number),
-                    ItemKind::Issue => format!("/issues/{}", target.subject.number),
-                },
-                _ => match target.subject.kind {
-                    ItemKind::PullRequest => {
-                        format!("/merge_requests/{}/notes/{note_id}", target.subject.number)
-                    }
-                    ItemKind::Issue => {
-                        format!("/issues/{}/notes/{note_id}", target.subject.number)
-                    }
-                },
+            let resource = match target.subject.kind {
+                ItemKind::PullRequest => format!("/merge_requests/{}", target.subject.number),
+                ItemKind::Issue => format!("/issues/{}", target.subject.number),
+            };
+            let (suffix, field) = match target.kind {
+                CommentKind::PullRequestBody | CommentKind::IssueBody => (resource, "description"),
+                _ => (format!("{resource}/notes/{note_id}"), "body"),
             };
             let url = self.project_url(&target.subject.repo, &suffix);
-            let field = if target.kind == CommentKind::Description {
-                "description"
-            } else {
-                "body"
-            };
             let bytes = serde_json::to_vec(&serde_json::json!({ field: body }))
                 .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
             self.http
@@ -839,7 +840,7 @@ impl Forge for GitLabForge {
                 let repo = &query.repos[0];
                 (
                     self.project_url(repo, &format!("/merge_requests?{qs}")),
-                    repo.canonical(),
+                    repo.to_string(),
                 )
             } else {
                 (
@@ -941,7 +942,13 @@ impl NotificationForge for GitLabForge {
 
     fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
-            let id = self.strip_prefix(thread_id);
+            let raw = thread_id.as_str();
+            let id = raw.strip_prefix("gl:todo:").unwrap_or(raw);
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ForgeError::InvalidRequest(
+                    "invalid GitLab To-Do number".into(),
+                ));
+            }
             let url = format!("{}/todos/{id}/mark_as_done", self.api_base);
             self.http.send(Method::POST, &url, None, &[]).await?;
             Ok(())
@@ -958,7 +965,7 @@ impl IssueForge for GitLabForge {
         Box::pin(async move {
             let url = self.project_url(&key.repo, &format!("/issues/{}", key.number));
             let issue: GitLabIssue = self.http.get_json(&url).await?;
-            Ok(issue.into_issue(&key.repo.canonical()))
+            Ok(issue.into_issue(&key.repo.to_string()))
         })
     }
 
@@ -971,7 +978,7 @@ impl IssueForge for GitLabForge {
                 "labels": req.labels.join(","),
             });
             let issue: GitLabIssue = self.http.post_json(&url, &payload).await?;
-            Ok(issue.into_issue(&req.repo.canonical()))
+            Ok(issue.into_issue(&req.repo.to_string()))
         })
     }
 
@@ -995,7 +1002,7 @@ impl IssueForge for GitLabForge {
                 .await?;
             let issue: GitLabIssue = serde_json::from_slice(&resp.body)
                 .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(issue.into_issue(&key.repo.canonical()))
+            Ok(issue.into_issue(&key.repo.to_string()))
         })
     }
 
@@ -1015,7 +1022,7 @@ impl IssueForge for GitLabForge {
                 .await?;
             let issue: GitLabIssue = serde_json::from_slice(&resp.body)
                 .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(issue.into_issue(&key.repo.canonical()))
+            Ok(issue.into_issue(&key.repo.to_string()))
         })
     }
 
@@ -1071,10 +1078,10 @@ impl ReactionForge for GitLabForge {
         Box::pin(async move {
             let note_id = self.strip_prefix(&target.comment_id);
             let base_suffix = match (target.subject.kind, target.kind) {
-                (ItemKind::PullRequest, CommentKind::Description) => {
+                (ItemKind::PullRequest, CommentKind::PullRequestBody) => {
                     format!("/merge_requests/{}/award_emoji", target.subject.number)
                 }
-                (ItemKind::Issue, CommentKind::Description) => {
+                (ItemKind::Issue, CommentKind::IssueBody) => {
                     format!("/issues/{}/award_emoji", target.subject.number)
                 }
                 (ItemKind::PullRequest, _) => format!(

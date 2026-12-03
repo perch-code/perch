@@ -238,12 +238,14 @@ pub struct ReviewThreadState {
 
 /// Where something the reader can edit or delete was written, which
 /// names the mutations that do it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CommentPlace {
     /// In the conversation: an issue comment.
     Conversation,
     /// On a line of a pull request's diff: a review comment.
     Line,
+    /// On a whole file in a change request.
+    FileComment,
     /// A pull request's description. Edited, never deleted.
     PullRequestBody,
     /// An issue's description. Edited, never deleted.

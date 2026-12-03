@@ -386,21 +386,14 @@ impl Live {
         let top = std::fs::canonicalize(&top).unwrap_or(top);
         let remotes =
             perch_git::scan::parse_remotes(&git(&top, &["remote", "-v"]).unwrap_or_default());
-        let key_identity = |key: perch_core::RepoKey| {
-            if key.host() == perch_core::GITHUB_COM {
-                key.path().to_string()
-            } else {
-                key.canonical()
-            }
-        };
         let github =
-            perch_git::scan::forge_remote(&remotes, hosts).map(|(_, key)| key_identity(key));
+            perch_git::scan::forge_remote(&remotes, hosts).map(|(_, key)| key.legacy_full_name());
         let slug_of = |remote: &str| -> Option<String> {
             let url = remotes
                 .iter()
                 .find(|(name, _)| name == remote)
                 .map_or(remote, |(_, url)| url.as_str());
-            perch_git::scan::repo_key_from_remote(url, hosts).map(key_identity)
+            perch_git::scan::repo_key_from_remote(url, hosts).map(|key| key.legacy_full_name())
         };
         // The full ref, not `--short`'s, which says `heads/<b>` when a tag
         // has the branch's name; the root scan keeps it the same way.
@@ -1023,23 +1016,7 @@ fn fetch(
 ) -> Result<(Subject, Discussion, Option<Checks>), String> {
     let repo_key = crate::forges::resolve_repo_key(config, &target.repo)
         .ok_or("No forge is configured for this repository")?;
-    let provider = config
-        .forge_for_host(repo_key.host())
-        .filter(|p| p.kind == perch_core::ForgeKind::GitHub)
-        .ok_or("--fetch requires a GitHub provider")?;
-    let gh = if crate::forges::uses_public_session(
-        config,
-        provider.kind,
-        &provider.host,
-        &provider.id,
-    ) {
-        let token = perch_github::resolve_token(config)
-            .ok_or("--fetch needs a GitHub token: run `gh auth login`, or set GITHUB_TOKEN")?;
-        perch_github::GitHub::new(&token.value)
-    } else {
-        perch_github::GitHub::from_config(&provider)
-    }
-    .map_err(|e| e.to_string())?;
+    let (gh, _) = crate::forges::github_for_cli(config, &repo_key)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

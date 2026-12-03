@@ -18,6 +18,7 @@ pub mod reactions;
 pub mod references;
 pub mod reviewers;
 pub mod reviews;
+pub mod routing;
 pub mod search;
 pub mod subscription;
 pub mod timeline;
@@ -51,8 +52,9 @@ pub use discussion::{
 };
 pub use history::{HistoryPage, HistoryStream, HistorySubject};
 pub use id::{
-    ChangeRefSpec, CommentKind, CommentRef, DiffRefs, DiscussionRef, ForgeId, ForgeKind,
-    GitProtocol, RemoteId, RepoKey, RepoKeyError, SubjectKey, GITHUB_COM, LOCAL_HOST,
+    ChangeRefError, ChangeRefSpec, CommentKind, CommentRef, DiffRefs, DiscussionRef, ForgeId,
+    ForgeIdError, ForgeKind, GitProtocol, RemoteId, RepoKey, RepoKeyError, SubjectKey, GITHUB_COM,
+    LOCAL_HOST,
 };
 pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,
@@ -80,6 +82,7 @@ pub use reviews::{
     ReviewVerificationInput, ReviewerAttempt, ReviewerOutputSave, ReviewerPhase,
     StoredReviewerOutput, MAX_REVIEW_VERIFICATION_FINDINGS,
 };
+pub use routing::ForgeRoutes;
 pub use search::{SearchHit, SearchPage};
 pub use subscription::IssueViewerState;
 pub use timeline::{PullEvent, PullEventKind, Reference};

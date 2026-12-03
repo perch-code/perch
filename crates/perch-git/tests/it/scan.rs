@@ -11,8 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use perch_core::RepoKey;
 use perch_git::cmd::Git;
-use perch_git::{branch_churn, head_commit_time, home_ref, scan_root, Preparer, RepoId, Store};
+use perch_git::{branch_churn, head_commit_time, home_ref, scan_root, Preparer, Store};
 
 use crate::support::git;
 
@@ -485,7 +486,7 @@ struct StoreFixture {
     _tmp: tempfile::TempDir,
     remote: PathBuf,
     store: Store,
-    id: RepoId,
+    id: RepoKey,
     preparer: Preparer,
 }
 
@@ -497,7 +498,7 @@ impl StoreFixture {
         let remote = make_remote(tmp.path(), default);
 
         let store = Store::new(tmp.path().join("store"));
-        let id = RepoId::new("acme", "widgets");
+        let id = RepoKey::github("acme/widgets").unwrap();
         let bare = store.bare_path(&id);
         std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
         git(
@@ -814,7 +815,7 @@ async fn a_fork_can_be_cut_from_a_pull_request_s_head() {
 async fn cutting_without_a_clone_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::new(tmp.path().join("store"));
-    let id = RepoId::new("acme", "widgets");
+    let id = RepoKey::github("acme/widgets").unwrap();
     let bare = store.bare_path(&id);
     let preparer = Preparer::new(store, None);
     let err = preparer

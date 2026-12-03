@@ -39,7 +39,7 @@ pub use scan::{
     repo_key_from_remote, scan_root, BranchReadiness, RootScan, WorktreeEntry,
 };
 pub use scope::{alignment, changed_files, dirt, log, read_side, Commit, Dirt, Rev, Scope};
-pub use store::{RepoId, Store};
+pub use store::{default_clone_url, Store};
 pub use tree::{compare_entries, compare_paths, list_tree, TreeEntry};
 
 #[derive(Debug, thiserror::Error)]

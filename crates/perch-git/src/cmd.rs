@@ -37,7 +37,7 @@ const TOKEN_ENV: &str = "PERCH_GIT_TOKEN";
 /// scope has to match scheme, host and port, so `http://github.com` and
 /// `https://github.com.evil.example` get nothing, and `Git::command` turns
 /// askpass off so the reader is not asked instead. Perch's own git only
-/// talks to github.com (`RepoId::clone_url`); an enterprise remote is
+/// talks to github.com (`default_clone_url`); an enterprise remote is
 /// fetched with the reader's git.
 fn credential_args_for(host: &str, username: &str) -> [String; 6] {
     [

@@ -33,8 +33,9 @@ pub fn assert_url_and_identity_contract(forge: &dyn Forge, repo: &RepoKey, chang
         "web_url = {web_url:?} must round-trip through parse_web_url"
     );
 
-    let ref_spec = forge.change_ref_spec(change_number, "0123456789abcdef");
-    assert_eq!(ref_spec.fallback_sha, "0123456789abcdef");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let ref_spec = forge.change_ref_spec(change_number, sha).unwrap();
+    assert_eq!(ref_spec.fallback_sha(), sha);
 }
 
 /// Verify capability flag consistency: optional sub-trait accessors must match

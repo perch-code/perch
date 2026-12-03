@@ -1053,12 +1053,19 @@ fn readers_own_code(item: &Item, viewer: Option<&str>) -> bool {
             let Some(login) = viewer.filter(|login| !login.is_empty()) else {
                 return false;
             };
-            let head_is_theirs = pr.head_repo_full_name.as_deref().is_some_and(|head| {
-                head.eq_ignore_ascii_case(&pr.repo_full_name)
-                    || head
-                        .split_once('/')
-                        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(login))
-            });
+            let base = perch_core::RepoKey::parse_identity(&pr.repo_full_name).ok();
+            let head_is_theirs = pr
+                .head_repo_full_name
+                .as_deref()
+                .and_then(|name| perch_core::RepoKey::parse_identity(name).ok())
+                .zip(base)
+                .is_some_and(|(head, base)| {
+                    head == base
+                        || (head.host() == base.host()
+                            && head
+                                .namespace()
+                                .is_some_and(|owner| owner.eq_ignore_ascii_case(login)))
+                });
             pr.author_login.eq_ignore_ascii_case(login) && head_is_theirs
         }
         Some(ItemSubject::Issue(_)) | None => true,

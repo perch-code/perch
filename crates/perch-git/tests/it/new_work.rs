@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use perch_git::{Preparer, RepoId, Store};
+use perch_core::RepoKey;
+
+use perch_git::{Preparer, Store};
 
 use crate::support::git;
 
@@ -21,7 +23,7 @@ struct Local {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     store: Store,
-    id: RepoId,
+    id: RepoKey,
     preparer: Preparer,
 }
 
@@ -39,7 +41,7 @@ impl Local {
             _tmp: tmp,
             root,
             store,
-            id: RepoId::new("local", "notes"),
+            id: RepoKey::local("notes").unwrap(),
             preparer,
         }
     }

@@ -3405,11 +3405,13 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "toml 0.9.12+spec-1.1.0",
  "toml_edit 0.25.15+spec-1.1.0",
  "tracing",
+ "unicase",
 ]
 
 [[package]]
@@ -3433,6 +3435,7 @@ dependencies = [
  "perch-knowledge",
  "perch-lsp",
  "perch-syntax",
+ "rcgen",
  "regex",
  "semver",
  "serde",
@@ -3533,6 +3536,7 @@ dependencies = [
  "ignore",
  "imara-diff",
  "jiff",
+ "percent-encoding",
  "perch-core",
  "perch-github",
  "serde",

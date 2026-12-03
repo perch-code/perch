@@ -24,6 +24,18 @@ fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T
 }
 
 #[test]
+fn image_requests_and_replies_from_older_peers_have_no_account_context() {
+    let cmd = serde_json::from_str::<Command>(r#"{"WantPicture":{"url":"image"}}"#).unwrap();
+    assert!(matches!(cmd, Command::WantPicture { item_id: None, .. }));
+    let picture =
+        serde_json::from_str::<Event>(r#"{"Picture":{"url":"image","downloaded":null}}"#).unwrap();
+    assert!(matches!(picture, Event::Picture { item_id: None, .. }));
+    let avatar =
+        serde_json::from_str::<Event>(r#"{"Avatar":{"url":"avatar","bytes":"AA=="}}"#).unwrap();
+    assert!(matches!(avatar, Event::Avatar { repo: None, .. }));
+}
+
+#[test]
 fn commands_cross_the_wire_whole() {
     for command in [
         Command::WindowOpened,
@@ -150,6 +162,7 @@ fn events_cross_the_wire_whole() {
 
     // Bytes go as base64, not as a list of numbers.
     let avatar = Event::Avatar {
+        repo: None,
         url: "u".into(),
         bytes: vec![0, 255, 7],
     };
@@ -163,6 +176,7 @@ fn events_cross_the_wire_whole() {
         downloaded: Some(crate::review::images::Downloaded(picture)),
         ..
     } = round_trip(&Event::Picture {
+        item_id: None,
         url: "u".into(),
         downloaded: Some(crate::review::images::Downloaded(Arc::from(&b"png"[..]))),
     })

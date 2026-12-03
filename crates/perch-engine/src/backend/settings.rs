@@ -399,9 +399,25 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     let rediscover = held.swap_file_agent(&file.agent);
     let mut running = file.clone();
     running.agent = patched(&before.agent, &file.agent);
-    if !ctx.replace_config(running.clone()) {
-        // A reload also retries probes even when the provider tables stayed
-        // the same, for instance after credentials or certificates changed.
+    // Compare the source configuration, independent of agent binaries and
+    // models discovered since launch. A touch also reloads external files.
+    let explicit_reload = held
+        .last
+        .lock()
+        .ok()
+        .and_then(|last| {
+            last.as_ref()?
+                .config
+                .as_ref()
+                .map(|previous| **previous == file)
+        })
+        .unwrap_or(*before == running);
+    let forges_changed = ctx.replace_config(running.clone());
+    if explicit_reload || (forges_changed && Ctx::public_credentials_changed(&before, &running)) {
+        super::resolve_public_session(ctx, true).await;
+    }
+    if explicit_reload {
+        // TLS and credential-command inputs can change in place.
         ctx.refresh_forges();
     }
 

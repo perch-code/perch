@@ -242,6 +242,7 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
                     }
                 },
                 repo.clone(),
+                None,
                 nav_row::reference(Some(number)),
                 nav_row::note(note.map(str::to_string), theme::nav_muted),
                 Empty::new(),

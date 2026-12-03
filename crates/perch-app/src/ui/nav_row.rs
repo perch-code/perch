@@ -26,7 +26,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::timefmt;
 use crate::ui::menu::{Menu, MenuExt};
-use crate::ui::widgets::{avatar, avatar_radius, clickable, sidebar_glyph};
+use crate::ui::widgets::{avatar_radius, clickable, sidebar_glyph};
 
 /// The first line is as tall as a control, so the controls that stand in
 /// for the age on hover do not move the byline under them.
@@ -208,24 +208,35 @@ pub fn participant_faces(participants: &[perch_core::Participant]) -> Vec<Face> 
 /// behind. Each wears a ring in the row's colour that stands out of the
 /// layout, so the stack's box is the faces alone. Rebuilt only when the
 /// faces change, as a look lands or the viewer arrives.
-fn face_stack(state: AppState, faces: impl Fn() -> Vec<Face> + 'static) -> impl IntoView {
+fn face_stack(
+    state: AppState,
+    repo: String,
+    faces: impl Fn() -> Vec<Face> + 'static,
+) -> impl IntoView {
     let faces = Memo::new(move |_| faces());
     dyn_container(
         move || faces.get(),
         move |faces| {
+            let repo = repo.clone();
             Stack::horizontal_from_iter(faces.into_iter().rev().enumerate().map(
                 move |(i, face)| {
                     let radius = avatar_radius(AVATAR, &face.url) + FACE_RING;
                     let url = face.url;
-                    Container::new(avatar(state, move || url.clone(), AVATAR, face.seed))
-                        .debug_name(format!("row face:{i}"))
-                        .class(FaceRing)
-                        .style(move |s| {
-                            s.padding(FACE_RING)
-                                .margin(-FACE_RING)
-                                .border_radius(radius)
-                                .apply_if(i > 0, |s| s.margin_left(FACE_STEP - AVATAR - FACE_RING))
-                        })
+                    Container::new(super::widgets::avatar_for_repo(
+                        state,
+                        move || url.clone(),
+                        AVATAR,
+                        face.seed,
+                        Some(repo.clone()),
+                    ))
+                    .debug_name(format!("row face:{i}"))
+                    .class(FaceRing)
+                    .style(move |s| {
+                        s.padding(FACE_RING)
+                            .margin(-FACE_RING)
+                            .border_radius(radius)
+                            .apply_if(i > 0, |s| s.margin_left(FACE_STEP - AVATAR - FACE_RING))
+                    })
                 },
             ))
             .into_any()
@@ -245,6 +256,7 @@ pub fn byline(
     state: AppState,
     faces: impl Fn() -> Vec<Face> + 'static,
     place: String,
+    subject_repo: Option<&str>,
     reference: String,
     after: impl IntoView + 'static,
     figures: impl IntoView + 'static,
@@ -257,9 +269,13 @@ pub fn byline(
             .flex_shrink(1.0_f32)
     };
     Stack::horizontal((
-        Container::new(face_stack(state, faces))
-            .debug_name("row avatar")
-            .style(|s| s.margin_right(6.0).flex_shrink(0.0_f32)),
+        Container::new(face_stack(
+            state,
+            subject_repo.unwrap_or(&place).to_owned(),
+            faces,
+        ))
+        .debug_name("row avatar")
+        .style(|s| s.margin_right(6.0).flex_shrink(0.0_f32)),
         Label::derived(move || place.clone()).style(muted_text),
         if reference.is_empty() {
             Empty::new().into_any()

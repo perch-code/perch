@@ -16,6 +16,8 @@ directories.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 percent-encoding = "2"
+sha2 = "0.10"
+unicase = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

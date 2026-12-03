@@ -7,10 +7,10 @@ use std::sync::Arc;
 use crate::{Error as GitHubError, GitHub, PullLookup, ReviewCommentDraft};
 use jiff::Timestamp;
 use perch_core::{
-    ChangeRefSpec, Checks, CommentKind, CommentPlace, CommentRef, Discussion, ForgeId, ForgeKind,
-    GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue, IssueCloseReason, IssueRights,
-    ItemKind, ItemSubject, MentionableUser, MergeResult, Profile, PullEvent, PullRequest,
-    PullRequestOverview, PullReviewEvent, ReactionKind, Reactions, RemoteId, RepoKey, SubjectKey,
+    ChangeRefSpec, Checks, CommentRef, Discussion, ForgeId, ForgeKind, GitProtocol, HistoryPage,
+    HistoryStream, HistorySubject, Issue, IssueCloseReason, IssueRights, ItemKind, ItemSubject,
+    MentionableUser, MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview,
+    PullReviewEvent, ReactionKind, Reactions, RemoteId, RepoKey, SubjectKey,
 };
 use perch_forge::{
     BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
@@ -37,10 +37,11 @@ pub struct GitHubForge {
 
 impl GitHubForge {
     pub fn new(id: ForgeId, host: impl Into<String>, client: Arc<GitHub>) -> Self {
+        let host = host.into().to_ascii_lowercase();
         Self {
             id,
-            host: host.into().to_ascii_lowercase(),
-            client,
+            client: Arc::new(client.for_provider(&host)),
+            host,
         }
     }
 
@@ -53,7 +54,12 @@ impl GitHubForge {
     /// GitHub returns bare owner/name even on Enterprise. Keep the host in
     /// identities returned to the engine so future requests route back here.
     fn qualify(&self, repo: &mut String) {
-        if self.host != perch_core::GITHUB_COM && !repo.is_empty() {
+        if self.host != perch_core::GITHUB_COM
+            && !repo.is_empty()
+            && !repo.split_once('/').is_some_and(|(host, rest)| {
+                host.eq_ignore_ascii_case(&self.host) && rest.contains('/')
+            })
+        {
             repo.insert(0, '/');
             repo.insert_str(0, &self.host);
         }
@@ -121,18 +127,6 @@ impl GitHubForge {
         raw.strip_prefix("gh:node:")
             .or_else(|| raw.strip_prefix("gh:rest:"))
             .unwrap_or(raw)
-    }
-}
-
-fn comment_place(kind: CommentKind, subject_kind: ItemKind) -> CommentPlace {
-    match kind {
-        CommentKind::Conversation => CommentPlace::Conversation,
-        CommentKind::InlineDiff | CommentKind::FileComment => CommentPlace::Line,
-        CommentKind::ReviewSummary => CommentPlace::Review,
-        CommentKind::Description => match subject_kind {
-            ItemKind::PullRequest => CommentPlace::PullRequestBody,
-            ItemKind::Issue => CommentPlace::IssueBody,
-        },
     }
 }
 
@@ -264,7 +258,11 @@ impl Forge for GitHubForge {
         })
     }
 
-    fn change_ref_spec(&self, number: u64, head_sha: &str) -> ChangeRefSpec {
+    fn change_ref_spec(
+        &self,
+        number: u64,
+        head_sha: &str,
+    ) -> Result<ChangeRefSpec, perch_core::ChangeRefError> {
         ChangeRefSpec::github(number, head_sha)
     }
 
@@ -277,6 +275,10 @@ impl Forge for GitHubForge {
 
     fn git_credential_username(&self) -> &'static str {
         "x-access-token"
+    }
+
+    fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
+        self.client.credential_version()
     }
 
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
@@ -297,6 +299,19 @@ impl Forge for GitHubForge {
                 .await
                 .map_err(|e| self.map_err(e))
         })
+    }
+
+    fn fetch_avatar<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .fetch_avatar(url)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
+    fn authenticates_media(&self, url: &str) -> bool {
+        self.client.authenticates_media(url)
     }
 
     fn fetch_media<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
@@ -608,10 +623,9 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
             let node_id = self.strip_prefix(&target.comment_id);
-            let place = comment_place(target.kind, target.subject.kind);
             let edited = self
                 .client
-                .update_comment(node_id, place, body)
+                .update_comment(node_id, target.kind, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
             Ok(PostedComment {
@@ -630,9 +644,8 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
             let node_id = self.strip_prefix(&target.comment_id);
-            let place = comment_place(target.kind, target.subject.kind);
             self.client
-                .delete_comment(node_id, place)
+                .delete_comment(node_id, target.kind)
                 .await
                 .map_err(|e| self.map_err(e))
         })

@@ -155,15 +155,50 @@ pub trait Forge: Send + Sync {
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String;
     fn web_url(&self, target: &WebUrlTarget) -> String;
     fn parse_web_url(&self, url: &str) -> Option<ParsedForgeUrl>;
-    fn change_ref_spec(&self, number: u64, head_sha: &str) -> ChangeRefSpec;
+    fn change_ref_spec(
+        &self,
+        number: u64,
+        head_sha: &str,
+    ) -> Result<ChangeRefSpec, perch_core::ChangeRefError>;
+    /// On a SHA-only forge the base remote may not have objects from a fork.
+    fn change_ref_for_pull(
+        &self,
+        repo: &RepoKey,
+        pull: &PullRequest,
+    ) -> Result<ChangeRefSpec, perch_core::ChangeRefError> {
+        let spec = self.change_ref_spec(pull.number, &pull.head_sha)?;
+        if spec.primary_ref().is_some() {
+            return Ok(spec);
+        }
+        let Some(head) = pull.head_repo_full_name.as_deref() else {
+            return Ok(spec);
+        };
+        let source = RepoKey::parse_identity(head)?;
+        if source.host() != repo.host() {
+            return Err(perch_core::ChangeRefError::ForeignSource(source));
+        }
+        spec.with_source(source, &pull.head_ref)
+    }
     fn template_paths(&self, kind: ItemKind) -> &'static [&'static str];
     fn git_credential_username(&self) -> &'static str;
 
     // --- Auth & Viewer ---
 
+    /// A revision is meaningful only for this forge client.
+    fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
+        None
+    }
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>>;
     fn profile<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<Profile>, ForgeError>>;
     fn fetch_media<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>>;
+    /// Treat a media response as private unless the transport guarantees it
+    /// will never send this account's credentials to the requested origin.
+    fn authenticates_media(&self, _url: &str) -> bool {
+        true
+    }
+    fn fetch_avatar<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
+        self.fetch_media(url)
+    }
 
     // --- Change Requests (PR / MR) ---
 

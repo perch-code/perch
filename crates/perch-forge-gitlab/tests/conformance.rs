@@ -179,7 +179,7 @@ async fn start_mock_gitlab(
 
 fn gitlab_config(api_url: String) -> ForgeConfig {
     ForgeConfig {
-        id: ForgeId::new("work-gitlab"),
+        id: ForgeId::new("work-gitlab").expect("valid forge ID"),
         kind: ForgeKind::GitLab,
         host: "gitlab.internal.example".into(),
         api_url: Some(api_url),
@@ -187,6 +187,11 @@ fn gitlab_config(api_url: String) -> ForgeConfig {
         connect_timeout_secs: None,
         request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
+        owners: Vec::new(),
+        default: false,
+        ssh_port: None,
+        ssh_user: None,
+        web_base_path: None,
         auth: ForgeAuthConfig {
             token_env: vec![],
             token_command: vec![],
@@ -271,6 +276,10 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     };
     assert_eq!(value.threads.len(), 1);
     assert_eq!(value.threads[0].id, "gl:todo:88");
+    assert!(matches!(
+        notifs.mark_done(&RemoteId::new("gl:todo:bad/id")).await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
     notifs
         .mark_done(&RemoteId::new("gl:todo:88"))
         .await

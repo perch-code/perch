@@ -8,5 +8,6 @@ mod tls;
 pub use auth::{AccessHeaderProvider, SecretString, TokenProvider};
 pub use error::HttpError;
 pub use http::{
-    is_rate_limited, rate_headers, AuthScheme, HttpClient, HttpResponse, MAX_MEDIA_BYTES,
+    is_rate_limited, rate_headers, AuthScheme, CredentialVersion, HttpClient, HttpResponse,
+    MAX_MEDIA_BYTES,
 };
