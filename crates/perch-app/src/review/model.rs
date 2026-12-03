@@ -1536,7 +1536,7 @@ pub struct ReviewState {
     /// whichever item they are on.
     pub approvals: RwSignal<Vec<crate::backend::ApprovalView>>,
     /// Each repository's grants, by its identity in lower case.
-    pub grants: RwSignal<HashMap<String, Vec<perch_core::WorkGrantRecord>>>,
+    pub grants: RwSignal<HashMap<String, Vec<perch_cache::WorkGrantRecord>>>,
     /// Who each issue or pull request can be assigned to, by
     /// `assignable_key`, when the reader may assign them; none when they
     /// may not, and absent until GitHub says. Kept per item, not per

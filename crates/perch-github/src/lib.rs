@@ -1,4 +1,4 @@
-//! GitHub notifications: model, REST client, and local cache.
+//! GitHub notifications and REST client.
 //!
 //! This crate has no UI dependencies and never will. Data and IO stay
 //! separable from the Floem layer so both can be tested on their own.
@@ -13,9 +13,9 @@ mod subjects;
 
 pub use perch_core::*;
 pub use perch_core::{
-    activity, assignees, cache, comments, config, config_edit, discussion, history, items,
-    mentions, model, pulls, reactions, references, reviewers, reviews, search, subscription,
-    timeline, users, workflow_runs,
+    activity, assignees, comments, config, config_edit, discussion, history, items, mentions,
+    model, pulls, reactions, references, reviewers, reviews, search, subscription, timeline, users,
+    workflow_runs,
 };
 
 pub use auth::{resolve_token, Token, TokenSource};

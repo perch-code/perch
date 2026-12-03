@@ -16,6 +16,7 @@ flate2 = "1"
 sha2 = "0.10"
 
 [dependencies]
+perch-cache = { path = "../perch-cache" }
 perch-core = { path = "../perch-core" }
 perch-forge = { path = "../perch-forge" }
 perch-github = { path = "../perch-github" }

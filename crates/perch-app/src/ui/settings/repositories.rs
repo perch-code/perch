@@ -11,7 +11,8 @@ use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, dyn_stack, Decorators, Label, Scroll, Stack};
 use floem::AnyView;
-use perch_core::{Approvals, RepoConfig, RepoSetting, Setting, WorkGrantRecord};
+use perch_cache::WorkGrantRecord;
+use perch_core::{Approvals, RepoConfig, RepoSetting, Setting};
 
 use super::controls::{self, dropdown, list_line, setting_text, split_list, toggle};
 use super::{Group, Page, Row};

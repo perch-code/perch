@@ -10,6 +10,7 @@ license.workspace = true
 # on a box with no GTK.
 [dependencies]
 perch-engine = { path = "../perch-engine" }
+perch-cache = { path = "../perch-cache" }
 # The Perch home, and where agents are installed: both the engine's own
 # answers, from the crates it is built on.
 perch-core = { path = "../perch-core" }

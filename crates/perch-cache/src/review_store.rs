@@ -7,9 +7,9 @@ use super::{
     insert_comment_message_row, load_run_projection_on, optional_timestamp, timestamp, Cache,
     CacheError,
 };
-use crate::comments::{self, Author, CommentMessage, RunOwner, RunPurpose, ThreadOrigin};
-use crate::reactions::Reactions;
-use crate::reviews::*;
+use perch_core::comments::{self, Author, CommentMessage, RunOwner, RunPurpose, ThreadOrigin};
+use perch_core::reactions::Reactions;
+use perch_core::reviews::*;
 
 pub(super) const REVIEW_SCHEMA: &str = r#"
 CREATE TABLE review_snapshots (
@@ -3004,8 +3004,8 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use super::*;
-    use crate::cache::{CacheOpen, BASE_SCHEMA, RUN_SCHEMA, SCHEMA_VERSION};
-    use crate::items::{Checkout, Item};
+    use crate::{CacheOpen, BASE_SCHEMA, RUN_SCHEMA, SCHEMA_VERSION};
+    use perch_core::items::{Checkout, Item};
 
     fn stamp(second: u8) -> Timestamp {
         format!("2026-09-19T12:00:{second:02}Z").parse().unwrap()
@@ -4058,11 +4058,11 @@ mod tests {
                 completed_at: stamp(3),
             })
             .unwrap();
-        let draft = crate::comments::CommentMessage {
+        let draft = perch_core::comments::CommentMessage {
             id: "d1".into(),
             thread_id: "t1".into(),
-            origin: crate::comments::ThreadOrigin::GitHub,
-            author: crate::comments::Author::User,
+            origin: perch_core::comments::ThreadOrigin::GitHub,
+            author: perch_core::comments::Author::User,
             body: "please".into(),
             created_at: stamp(4),
             run: None,
@@ -4080,7 +4080,7 @@ mod tests {
             .iter()
             .find(|t| t.id == "t1")
             .expect("the finding keeps its thread");
-        assert_eq!(t.origin, crate::comments::ThreadOrigin::Local);
+        assert_eq!(t.origin, perch_core::comments::ThreadOrigin::Local);
         assert!(t.messages.is_empty());
         assert!(cache.load_finding("f1").unwrap().is_some());
     }
@@ -4283,7 +4283,7 @@ mod tests {
         cache
             .ingest_review_output(&ingestion(vec![drafted_report("f1", "t1", "o1")]))
             .unwrap();
-        let comment = crate::discussion::ReviewComment {
+        let comment = perch_core::discussion::ReviewComment {
             id: 500,
             node_id: "PRRC_500".into(),
             pull_request_review_id: Some(9),
@@ -4311,7 +4311,7 @@ mod tests {
         cache
             .mark_draft_posted("message-o1", &comment, true)
             .unwrap();
-        let listed = crate::discussion::Discussion {
+        let listed = perch_core::discussion::Discussion {
             review_comments: vec![comment],
             ..Default::default()
         };
@@ -4320,7 +4320,7 @@ mod tests {
 
         // Deleted on github.com.
         cache
-            .store_discussion("item", &crate::discussion::Discussion::default())
+            .store_discussion("item", &perch_core::discussion::Discussion::default())
             .unwrap();
         let t1 = thread_of(&cache, "t1");
         assert!(t1.messages.is_empty());

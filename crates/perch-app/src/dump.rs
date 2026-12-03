@@ -23,7 +23,8 @@
 
 use std::sync::Arc;
 
-use perch_core::{Author, Cache, CommentMessage, CommentThread, ItemKind};
+use perch_cache::Cache;
+use perch_core::{Author, CommentMessage, CommentThread, ItemKind};
 use perch_git::{ChangeStatus, Preparer, RepoId, Row, Scope, Store};
 use perch_github::{resolve_token, GitHub};
 

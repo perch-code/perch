@@ -699,8 +699,8 @@ async fn a_bridge_says_why_the_engine_it_started_did_not_start() {
     let home = Home::new();
     {
         // A database a newer Perch has moved on.
-        let cache = perch_core::Cache::open(&home.perch().join("perch.db"), None).unwrap();
-        let newer = perch_core::cache::SCHEMA_VERSION + 1;
+        let cache = perch_cache::Cache::open(&home.perch().join("perch.db"), None).unwrap();
+        let newer = perch_cache::SCHEMA_VERSION + 1;
         cache
             .set_meta("schema_version", &newer.to_string())
             .unwrap();

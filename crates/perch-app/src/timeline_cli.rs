@@ -7,7 +7,7 @@
 //! not kept, so an issue prints without them and says so. A bare branch's
 //! commits are read from git on open, not cached, and are left out too.
 
-use perch_core::Cache;
+use perch_cache::Cache;
 
 use crate::review::timeline::{first_line, timeline, Card};
 

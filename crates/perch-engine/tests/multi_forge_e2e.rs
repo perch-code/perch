@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use perch_core::{Cache, Config, ForgeKind, ItemKind, RepoKey, SubjectKey};
+use perch_cache::Cache;
+use perch_core::{Config, ForgeKind, ItemKind, RepoKey, SubjectKey};
 use perch_engine::forges::{build_registry, forge_for_repo_identity};
 use perch_forge::ForgeCapabilities;
 use perch_git::Store;

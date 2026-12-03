@@ -1,6 +1,6 @@
 //! Schema v41 → v42 migration checks for multi-forge cache support.
 
-use perch_core::cache::{
+use perch_cache::{
     history_subject_id_for_kind, notifications_cursor_key, Cache, CacheOpen,
     NOTIFICATIONS_LAST_MODIFIED_KEY, SCHEMA_VERSION,
 };

@@ -5,7 +5,8 @@
 //! command never discovers a CLI or starts work, so it is safe in scripts and
 //! useful when the window cannot be opened.
 
-use perch_core::{Cache, RunHistoryFilter, RunOwner, RunSummary};
+use perch_cache::Cache;
+use perch_core::{RunHistoryFilter, RunOwner, RunSummary};
 
 pub fn run(args: &[String]) {
     let limit = match args {

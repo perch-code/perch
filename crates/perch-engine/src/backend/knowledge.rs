@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use perch_github::{
-    Cache, CacheError, Config, Item, ItemKind, ItemSubject, SubjectState, HISTORY_SUBJECT_ID_PREFIX,
-};
+use perch_cache::{Cache, CacheError, HISTORY_SUBJECT_ID_PREFIX};
+use perch_github::{Config, Item, ItemKind, ItemSubject, SubjectState};
 use perch_knowledge::sanitize::{clean, one_line};
 use perch_knowledge::{
     child_dirs, encode_component, ensure_dir, prune_temporary_files, remove_dir, remove_empty_dir,

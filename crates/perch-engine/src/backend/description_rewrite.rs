@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use perch_github::{AgentConfig, DescriptionRewriteRecord, Issue, PullRequest};
+use perch_cache::DescriptionRewriteRecord;
+use perch_github::{AgentConfig, Issue, PullRequest};
 
 use super::{Ctx, Event};
 

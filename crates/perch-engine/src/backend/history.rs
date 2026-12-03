@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use perch_github::{Cache, Error, GitHub, HistoryStream, HistorySubject};
+use perch_cache::Cache;
+use perch_github::{Error, GitHub, HistoryStream, HistorySubject};
 use serde::{Deserialize, Serialize};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -183,7 +184,7 @@ async fn sync(ctx: &Ctx, github: &GitHub, repo: &str) -> Result<Duration> {
                 Ok(Some((subject, discussion))) => {
                     cache.store_history_subject(&subject, &discussion)?
                 }
-                Ok(None) => cache.delete_history_subject(&perch_github::history_subject_id(
+                Ok(None) => cache.delete_history_subject(&perch_cache::history_subject_id(
                     repo,
                     subject.number,
                 ))?,
@@ -438,7 +439,7 @@ mod tests {
         );
         let subject = engine
             .with_cache(|cache| {
-                let id = perch_github::history_subject_id(REPO, 1);
+                let id = perch_cache::history_subject_id(REPO, 1);
                 let (subject, discussion) = cache.load_history_subject(&id).unwrap().unwrap();
                 assert_eq!(discussion.comments[0].body, "A design decision");
                 assert_eq!(cache.load_history_ids().unwrap().len(), 2);

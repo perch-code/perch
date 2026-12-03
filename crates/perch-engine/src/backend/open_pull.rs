@@ -443,7 +443,7 @@ async fn push_branch_to_pull(ctx: &Ctx, item_id: &str) -> Result<PushedPull, Str
         .unwrap_or_else(|| pr.repo_full_name.clone());
     push(ctx, &item, &checkout, &head_repo, &pr.head_ref).await?;
 
-    let _ = ctx.with_cache(|cache| -> Result<(), perch_github::CacheError> {
+    let _ = ctx.with_cache(|cache| -> Result<(), perch_cache::CacheError> {
         let Some(mut current) = cache.load_item(item_id)? else {
             return Ok(());
         };
@@ -477,7 +477,7 @@ async fn refresh_divergence(ctx: &Ctx, item_id: &str) {
         return;
     };
     let updated = ctx
-        .with_cache(|cache| -> Result<bool, perch_github::CacheError> {
+        .with_cache(|cache| -> Result<bool, perch_cache::CacheError> {
             let Some(mut current) = cache.load_item(item_id)? else {
                 return Ok(false);
             };

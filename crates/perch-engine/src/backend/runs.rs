@@ -1037,7 +1037,7 @@ fn owner_is_blocked(gate: &AdmissionGate, owner: &RunOwner) -> bool {
     )
 }
 
-fn owner_exists(cache: &perch_github::Cache, owner: &RunOwner) -> Result<bool, String> {
+fn owner_exists(cache: &perch_cache::Cache, owner: &RunOwner) -> Result<bool, String> {
     match owner {
         RunOwner::Discussion {
             item_id,
@@ -1091,7 +1091,7 @@ mod tests {
     use super::*;
 
     fn manager(limit: usize) -> RunManager {
-        let cache = perch_github::Cache::open_in_memory().unwrap();
+        let cache = perch_cache::Cache::open_in_memory().unwrap();
         let now = Timestamp::now();
         let mut item = perch_github::Item::new("acme/widgets", now);
         item.id = "item".into();

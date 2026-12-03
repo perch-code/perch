@@ -130,7 +130,7 @@ fn read_frame(home: &std::path::Path) -> Option<Rect> {
     if let Ok(value) = std::fs::read_to_string(home.join(FRAME_FILE)) {
         return parse_frame(value.trim());
     }
-    perch_core::Cache::peek_meta(&home.join("perch.db"), FRAME_KEY)
+    perch_cache::Cache::peek_meta(&home.join("perch.db"), FRAME_KEY)
         .and_then(|value| parse_frame(&value))
 }
 
@@ -1875,7 +1875,7 @@ mod tests {
         assert_eq!(read_frame(home.path()), None);
         // Kept in the database, as before the file.
         let old = Rect::new(10.0, 20.0, 1010.0, 820.0);
-        let cache = perch_core::Cache::open(&home.path().join("perch.db"), None).unwrap();
+        let cache = perch_cache::Cache::open(&home.path().join("perch.db"), None).unwrap();
         cache.set_meta(FRAME_KEY, &format_frame(old)).unwrap();
         drop(cache);
         assert_eq!(read_frame(home.path()), Some(old));

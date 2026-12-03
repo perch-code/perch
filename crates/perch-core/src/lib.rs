@@ -4,7 +4,6 @@
 
 pub mod activity;
 pub mod assignees;
-pub mod cache;
 pub mod comments;
 pub mod config;
 pub mod config_edit;
@@ -27,12 +26,6 @@ pub mod workflow_runs;
 
 pub use activity::{ActivityEvent, ActivityOutcome, ItemActivity};
 pub use assignees::{Assigned, MAX_ASSIGNEES};
-pub use cache::{
-    history_subject_id, history_subject_id_for_kind, notifications_cursor_key, Cache, CacheError,
-    CacheOpen, DescriptionRewriteRecord, DraftRow, Reconciled, RunContext, RunEventAppend,
-    StoredReveals, WorkGrantRecord, HISTORY_SUBJECT_ID_PREFIX, NOTIFICATIONS_CURSOR_PREFIX,
-    NOTIFICATIONS_LAST_MODIFIED_KEY,
-};
 pub use comments::{
     Anchor, Author, CommentMessage, CommentThread, NewRunEvent, RevisionContext, RunEvent,
     RunEventRecord, RunHistoryCursor, RunHistoryFilter, RunHistoryPage, RunLabels, RunMode,

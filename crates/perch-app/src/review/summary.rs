@@ -29,9 +29,8 @@ use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::CursorStyle;
 use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
-use perch_core::{
-    CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState, WorkGrantRecord,
-};
+use perch_cache::WorkGrantRecord;
+use perch_core::{CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState};
 
 pub(crate) use perch_engine::review::summary::closes;
 

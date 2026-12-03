@@ -3,9 +3,9 @@
 use rusqlite::{params, OptionalExtension};
 
 use super::{Cache, CacheError};
-use crate::discussion::Discussion;
-use crate::history::HistorySubject;
-use crate::items::{Subject, SubjectKind};
+use perch_core::discussion::Discussion;
+use perch_core::history::HistorySubject;
+use perch_core::items::{Subject, SubjectKind};
 
 pub(super) const HISTORY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS history_subjects (

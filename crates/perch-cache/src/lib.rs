@@ -11,20 +11,21 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::activity::{ActivityEvent, ItemActivity};
-use crate::comments::{
+use perch_core::activity::{ActivityEvent, ItemActivity};
+use perch_core::comments::{
     self, Anchor, Author, CommentMessage, CommentThread, NewRunEvent, RevisionContext, RunEvent,
     RunEventRecord, RunHistoryCursor, RunHistoryFilter, RunHistoryPage, RunLabels, RunMode,
     RunOwner, RunPurpose, RunRecord, RunStatus, RunStep, RunSummary, TerminalReason, ThreadOrigin,
 };
-use crate::discussion::Discussion;
-use crate::items::{Checkout as ItemCheckout, Item, Subject, SubjectKind};
-use crate::model::Thread;
-use crate::reactions::Reactions;
-use crate::workflow_runs::Checks;
+use perch_core::discussion::Discussion;
+use perch_core::items::{Checkout as ItemCheckout, Item, Subject, SubjectKind};
+use perch_core::model::Thread;
+use perch_core::reactions::Reactions;
+use perch_core::workflow_runs::Checks;
 
 mod history_store;
 mod item_changes;
+mod migration_backup;
 mod review_store;
 
 pub use history_store::{
@@ -522,29 +523,15 @@ const GITHUB_THREAD_COLUMNS: [(&str, &str); 2] = [
     ("can_resolve", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
-fn initialize_schema(conn: &mut Connection) -> Result<CacheOpen, CacheError> {
+/// An empty database has no version and can be initialized.
+fn schema_version(conn: &Connection) -> Result<Option<u32>, CacheError> {
     let objects: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
         [],
         |row| row.get(0),
     )?;
     if objects == 0 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(BASE_SCHEMA)?;
-        tx.execute_batch(RUN_SCHEMA)?;
-        tx.execute_batch(review_store::REVIEW_SCHEMA)?;
-        tx.execute_batch(GRANT_SCHEMA)?;
-        tx.execute_batch(ACTIVITY_SCHEMA)?;
-        tx.execute_batch(LSP_TRUST_SCHEMA)?;
-        tx.execute_batch(REPO_LSP_TRUST_SCHEMA)?;
-        tx.execute_batch(history_store::HISTORY_SCHEMA)?;
-        tx.execute_batch(DESCRIPTION_REWRITE_SCHEMA)?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION.to_string()],
-        )?;
-        tx.commit()?;
-        return Ok(CacheOpen::Created);
+        return Ok(None);
     }
 
     let has_meta: bool = conn.query_row(
@@ -574,11 +561,50 @@ fn initialize_schema(conn: &mut Connection) -> Result<CacheOpen, CacheError> {
     if version < 13 {
         return Err(CacheError::UnsupportedSchema { found: version });
     }
-    if version == SCHEMA_VERSION {
-        return Ok(CacheOpen::Current);
+    Ok(Some(version))
+}
+
+fn initialize_schema(
+    conn: &mut Connection,
+    db_path: Option<&Path>,
+) -> Result<CacheOpen, CacheError> {
+    match schema_version(conn)? {
+        Some(SCHEMA_VERSION) => return Ok(CacheOpen::Current),
+        Some(_) if db_path.is_some() => {
+            // A reader may pin old WAL frames. SQLite's backup API below also
+            // copies committed frames if the checkpoint could not truncate.
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        _ => {}
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Another opener may have created or upgraded the cache while we waited.
+    let Some(version) = schema_version(&tx)? else {
+        tx.execute_batch(BASE_SCHEMA)?;
+        tx.execute_batch(RUN_SCHEMA)?;
+        tx.execute_batch(review_store::REVIEW_SCHEMA)?;
+        tx.execute_batch(GRANT_SCHEMA)?;
+        tx.execute_batch(ACTIVITY_SCHEMA)?;
+        tx.execute_batch(LSP_TRUST_SCHEMA)?;
+        tx.execute_batch(REPO_LSP_TRUST_SCHEMA)?;
+        tx.execute_batch(history_store::HISTORY_SCHEMA)?;
+        tx.execute_batch(DESCRIPTION_REWRITE_SCHEMA)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
+            params![SCHEMA_VERSION.to_string()],
+        )?;
+        tx.commit()?;
+        return Ok(CacheOpen::Created);
+    };
+    if version == SCHEMA_VERSION {
+        return Ok(CacheOpen::Current);
+    }
+    if let Some(path) = db_path {
+        // Reserve the writer before taking the snapshot. No migration SQL
+        // has run yet and no other writer can slip in after the backup.
+        migration_backup::save(path, version)?;
+    }
     let mut from = version;
     while from < SCHEMA_VERSION {
         match from {
@@ -622,6 +648,11 @@ fn initialize_schema(conn: &mut Connection) -> Result<CacheOpen, CacheError> {
         params![SCHEMA_VERSION.to_string()],
     )?;
     tx.commit()?;
+    if let Some(path) = db_path {
+        if let Err(error) = migration_backup::prune(path, version) {
+            tracing::warn!(%error, database = %path.display(), "could not prune old migration backups");
+        }
+    }
     Ok(CacheOpen::Migrated {
         from: version,
         to: SCHEMA_VERSION,
@@ -1579,7 +1610,7 @@ fn migrate_13_to_14(tx: &Transaction<'_>) -> Result<(), CacheError> {
             final_result,
             final_result_truncated: false,
             latest_activity: steps.last().map(|step| step.summary.clone()),
-            mode: crate::comments::RunMode::Ask,
+            mode: perch_core::comments::RunMode::Ask,
             work_before: None,
             work_after: None,
             approvals: None,
@@ -1826,7 +1857,7 @@ fn run_from_db(row: RunDbRow, steps: Vec<RunStep>) -> Result<RunRecord, CacheErr
         approvals: row
             .approvals
             .map(|a| {
-                crate::Approvals::parse(&a)
+                perch_core::Approvals::parse(&a)
                     .ok_or_else(|| CacheError::Corrupt("run approvals".into()))
             })
             .transpose()?,
@@ -2046,7 +2077,7 @@ fn insert_run_row(conn: &Connection, run: &RunRecord) -> Result<(), CacheError> 
             run.mode.name(),
             run.work_before,
             run.work_after,
-            run.approvals.map(crate::Approvals::name),
+            run.approvals.map(perch_core::Approvals::name),
         ],
     )?;
     Ok(())
@@ -2330,7 +2361,7 @@ fn apply_event_to_run(
             }
             run.session_id = Some(session_id.clone());
             if let Some(model) = model.as_ref().filter(|model| !model.is_empty()) {
-                run.model = crate::with_requested_speed(model, &run.requested_model);
+                run.model = perch_core::with_requested_speed(model, &run.requested_model);
             }
             run.latest_activity = Some("Started".into());
         }
@@ -2688,7 +2719,7 @@ fn remove_draft_on(conn: &Connection, message_id: &str) -> Result<(), CacheError
 fn mark_draft_posted_on(
     conn: &Connection,
     message_id: &str,
-    comment: &crate::discussion::ReviewComment,
+    comment: &perch_core::discussion::ReviewComment,
     set_thread_github_id: bool,
 ) -> Result<(), CacheError> {
     let thread_id: Option<String> = conn
@@ -2726,7 +2757,7 @@ fn mark_draft_posted_on(
 
 /// Whether a comment GitHub lists is at `anchor` using its original line
 /// position (when it was posted), or its current line position.
-fn comment_at_original(comment: &crate::discussion::ReviewComment, anchor: &Anchor) -> bool {
+fn comment_at_original(comment: &perch_core::discussion::ReviewComment, anchor: &Anchor) -> bool {
     let Some(line) = comment.original_line else {
         return false;
     };
@@ -2736,7 +2767,7 @@ fn comment_at_original(comment: &crate::discussion::ReviewComment, anchor: &Anch
         && comment.original_start_line.unwrap_or(line) == u64::from(anchor.start_line)
 }
 
-fn comment_at(comment: &crate::discussion::ReviewComment, anchor: &Anchor) -> bool {
+fn comment_at(comment: &perch_core::discussion::ReviewComment, anchor: &Anchor) -> bool {
     let Some(line) = comment.line else {
         return false;
     };
@@ -2905,7 +2936,7 @@ impl Cache {
         avatar_dir: Option<PathBuf>,
     ) -> Result<(Self, CacheOpen), CacheError> {
         let conn = Connection::open(db_path)?;
-        Self::from_conn(conn, avatar_dir)
+        Self::from_conn(conn, avatar_dir, Some(db_path))
     }
 
     /// The cache for reading beside whatever engine has it open: nothing
@@ -2954,15 +2985,16 @@ impl Cache {
 
     /// In-memory cache, used by tests.
     pub fn open_in_memory() -> Result<Self, CacheError> {
-        Self::from_conn(Connection::open_in_memory()?, None).map(|(cache, _)| cache)
+        Self::from_conn(Connection::open_in_memory()?, None, None).map(|(cache, _)| cache)
     }
 
     fn from_conn(
         mut conn: Connection,
         avatar_dir: Option<PathBuf>,
+        db_path: Option<&Path>,
     ) -> Result<(Self, CacheOpen), CacheError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let outcome = initialize_schema(&mut conn)?;
+        let outcome = initialize_schema(&mut conn, db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.pragma_update(None, "synchronous", "NORMAL").ok();
         Ok((
@@ -3756,7 +3788,7 @@ impl Cache {
     pub fn mark_draft_posted(
         &self,
         message_id: &str,
-        comment: &crate::discussion::ReviewComment,
+        comment: &perch_core::discussion::ReviewComment,
         set_thread_github_id: bool,
     ) -> Result<(), CacheError> {
         let tx = self.conn.unchecked_transaction()?;
@@ -3771,7 +3803,7 @@ impl Cache {
     pub fn insert_posted_reply(
         &self,
         m: &CommentMessage,
-        comment: &crate::discussion::ReviewComment,
+        comment: &perch_core::discussion::ReviewComment,
     ) -> Result<(), CacheError> {
         if !m.is_draft() {
             return Err(CacheError::Corrupt(format!(
@@ -3808,7 +3840,7 @@ impl Cache {
             .into_iter()
             .filter(|d| message_ids.contains(&d.message_id))
             .collect();
-        let candidates: Vec<&crate::discussion::ReviewComment> = discussion
+        let candidates: Vec<&perch_core::discussion::ReviewComment> = discussion
             .review_comments
             .iter()
             .filter(|c| c.pull_request_review_id == Some(review_id) && c.in_reply_to_id.is_none())
@@ -3820,7 +3852,7 @@ impl Cache {
                 reconciled.unmatched.push(draft.message_id);
                 continue;
             };
-            let mut at_anchor: Vec<&&crate::discussion::ReviewComment> = candidates
+            let mut at_anchor: Vec<&&perch_core::discussion::ReviewComment> = candidates
                 .iter()
                 .filter(|c| {
                     !claimed.contains(&c.id)
@@ -5454,12 +5486,12 @@ fn read_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::comments::{RunStatus, Side, ThreadOrigin};
-    use crate::items::{Subject as ItemSubject, SubjectKind as ItemKind};
-    use crate::model::{
+    use perch_core::comments::{RunStatus, Side, ThreadOrigin};
+    use perch_core::items::{Subject as ItemSubject, SubjectKind as ItemKind};
+    use perch_core::model::{
         Reason, Repository, Subject as NotificationSubject, SubjectKind as NotificationSubjectKind,
     };
-    use crate::pulls::PullRequest;
+    use perch_core::pulls::PullRequest;
 
     fn pull_request(number: u64) -> PullRequest {
         PullRequest {
@@ -5610,7 +5642,7 @@ mod tests {
             final_result_truncated: false,
             latest_activity: None,
             last_event_sequence: 0,
-            mode: crate::comments::RunMode::Ask,
+            mode: perch_core::comments::RunMode::Ask,
             work_before: None,
             work_after: None,
             approvals: None,
@@ -5785,14 +5817,14 @@ mod tests {
         c.insert_comment_thread(&t).unwrap();
         let work = RunRecord {
             mode: RunMode::Work,
-            approvals: Some(crate::Approvals::Never),
+            approvals: Some(perch_core::Approvals::Never),
             ..run("r-work", "t1", RunStatus::Running)
         };
         c.insert_run(&work).unwrap();
         c.update_run(&work).unwrap();
         assert_eq!(
             c.load_run("r-work").unwrap().unwrap().approvals,
-            Some(crate::Approvals::Never)
+            Some(perch_core::Approvals::Never)
         );
         c.insert_run(&run("r-ask", "t1", RunStatus::Completed))
             .unwrap();
@@ -7853,7 +7885,7 @@ mod tests {
             None
         );
 
-        let counted = crate::items::Divergence {
+        let counted = perch_core::items::Divergence {
             head: "abc".into(),
             pr_head: "def".into(),
             ahead: 3,
@@ -7913,7 +7945,7 @@ mod tests {
         c.insert_item(&item).unwrap();
         let moved = |group: &str| ActivityEvent::Review {
             group_id: group.into(),
-            outcome: crate::activity::ActivityOutcome::Completed,
+            outcome: perch_core::activity::ActivityOutcome::Completed,
             findings: 1,
         };
         c.record_item_activity(&item.id, stamp_of("2026-09-23T10:00:00Z"), &moved("b1"))
@@ -8385,8 +8417,8 @@ mod tests {
     }
 
     fn discussion() -> Discussion {
-        use crate::discussion::{IssueComment, Review};
-        use crate::timeline::{PullEvent, PullEventKind};
+        use perch_core::discussion::{IssueComment, Review};
+        use perch_core::timeline::{PullEvent, PullEventKind};
         Discussion {
             viewer_can_update: false,
             node_id: "PR_7".into(),
@@ -8439,10 +8471,10 @@ mod tests {
         id: u64,
         reply_to: Option<u64>,
         at: &str,
-    ) -> crate::discussion::ReviewComment {
+    ) -> perch_core::discussion::ReviewComment {
         let mut thumbs = Reactions::default();
-        thumbs.toggle(crate::reactions::ReactionKind::ThumbsUp, true);
-        crate::discussion::ReviewComment {
+        thumbs.toggle(perch_core::reactions::ReactionKind::ThumbsUp, true);
+        perch_core::discussion::ReviewComment {
             id,
             node_id: format!("PRRC_{id}"),
             pull_request_review_id: Some(9),
@@ -8601,7 +8633,7 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         let mut d = discussion();
-        d.review_threads = vec![crate::discussion::ReviewThreadState {
+        d.review_threads = vec![perch_core::discussion::ReviewThreadState {
             node_id: "PRRT_3".into(),
             root_comment_id: 3,
             resolved: false,
@@ -8997,7 +9029,7 @@ mod tests {
         // under another.
         c.insert_draft(&draft("d1", "gh-3", "2026-09-16T12:02:00Z"))
             .unwrap();
-        let reply = crate::discussion::ReviewComment {
+        let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(4),
             user: "chris".into(),
             body: "I will fix it".into(),
@@ -9029,7 +9061,7 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         c.insert_draft(&draft("d1", "gh-3", "2026-09-16T12:02:00Z"))
             .unwrap();
-        let reply = crate::discussion::ReviewComment {
+        let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(3),
             user: "chris".into(),
             body: "I will fix it".into(),
@@ -9040,7 +9072,7 @@ mod tests {
         let mut kept = c.load_discussion("item-pr-7").unwrap().unwrap().1;
         kept.comments[0]
             .reactions
-            .toggle(crate::reactions::ReactionKind::Rocket, true);
+            .toggle(perch_core::reactions::ReactionKind::Rocket, true);
         c.rewrite_discussion("item-pr-7", &kept).unwrap();
         assert_eq!(
             c.load_discussion("item-pr-7").unwrap().unwrap().1,
@@ -9099,7 +9131,7 @@ mod tests {
         t.origin = ThreadOrigin::GitHub;
         t.github_id = Some(77);
         let mut hooray = Reactions::default();
-        hooray.toggle(crate::reactions::ReactionKind::Hooray, true);
+        hooray.toggle(perch_core::reactions::ReactionKind::Hooray, true);
         t.messages[0] = CommentMessage {
             origin: ThreadOrigin::GitHub,
             author: Author::GitHubUser("rohan".into()),
@@ -9143,8 +9175,8 @@ mod tests {
         id: u64,
         review: Option<u64>,
         body: &str,
-    ) -> crate::discussion::ReviewComment {
-        crate::discussion::ReviewComment {
+    ) -> perch_core::discussion::ReviewComment {
+        perch_core::discussion::ReviewComment {
             pull_request_review_id: review,
             user: "chris".into(),
             body: body.into(),
@@ -9201,10 +9233,11 @@ mod tests {
         // An edit on github.com reaches the same row, and a reply lands
         // under the same thread.
         d.review_comments[0].body = "I fixed it".into();
-        d.review_comments.push(crate::discussion::ReviewComment {
-            in_reply_to_id: Some(500),
-            ..posted_comment(501, None, "thanks")
-        });
+        d.review_comments
+            .push(perch_core::discussion::ReviewComment {
+                in_reply_to_id: Some(500),
+                ..posted_comment(501, None, "thanks")
+            });
         c.store_discussion("item-pr-7", &d).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(t.id, "t1");
@@ -9230,7 +9263,7 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         c.insert_draft(&draft("d1", "gh-3", "2026-09-16T12:02:00Z"))
             .unwrap();
-        let reply = crate::discussion::ReviewComment {
+        let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(3),
             user: "chris".into(),
             body: "I will fix it".into(),
@@ -9329,7 +9362,7 @@ mod tests {
             posted_comment(600, Some(77), "and also this"),
             posted_comment(601, Some(77), "I will fix it"),
             // t2's anchor, one line.
-            crate::discussion::ReviewComment {
+            perch_core::discussion::ReviewComment {
                 path: "src/y.rs".into(),
                 line: Some(7),
                 start_line: None,
@@ -9337,7 +9370,7 @@ mod tests {
                 ..posted_comment(602, Some(77), "I will fix it")
             },
             // Someone else's review at t3's anchor: not this review's.
-            crate::discussion::ReviewComment {
+            perch_core::discussion::ReviewComment {
                 line: Some(60),
                 ..posted_comment(603, Some(9), "I will fix it")
             },
@@ -9380,7 +9413,7 @@ mod tests {
         let item = pr_item(20);
         let local = comment_thread("local-20", &item.id);
         let mut kept = discussion();
-        kept.review_threads = vec![crate::discussion::ReviewThreadState {
+        kept.review_threads = vec![perch_core::discussion::ReviewThreadState {
             node_id: "PRRT_3".into(),
             root_comment_id: 3,
             resolved: true,
@@ -9491,13 +9524,13 @@ mod tests {
         assert_eq!(
             d.events,
             vec![
-                crate::timeline::PullEvent::new(
-                    crate::timeline::PullEventKind::Opened,
+                perch_core::timeline::PullEvent::new(
+                    perch_core::timeline::PullEventKind::Opened,
                     stamp_of("2026-09-14T14:02:00Z"),
                     "",
                 ),
-                crate::timeline::PullEvent::new(
-                    crate::timeline::PullEventKind::Merged,
+                perch_core::timeline::PullEvent::new(
+                    perch_core::timeline::PullEventKind::Merged,
                     stamp_of("2026-09-17T15:00:00Z"),
                     "rohan",
                 ),
@@ -9631,7 +9664,7 @@ mod tests {
 
     #[test]
     fn checks_are_only_good_for_the_head_they_were_read_at() {
-        use crate::workflow_runs::CheckState;
+        use perch_core::workflow_runs::CheckState;
         let c = Cache::open_in_memory().unwrap();
         let checks = Checks {
             state: CheckState::Failing {
@@ -9776,7 +9809,7 @@ mod tests {
 
     #[test]
     fn deleting_an_item_takes_what_was_fetched_and_marked_for_it() {
-        use crate::workflow_runs::CheckState;
+        use perch_core::workflow_runs::CheckState;
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         let id = pr_item(7).id;
@@ -10289,7 +10322,7 @@ mod tests {
         };
         let mut branch = subject.clone();
         branch.id = "br-1".into();
-        branch.checkout = Some(crate::items::Checkout {
+        branch.checkout = Some(perch_core::items::Checkout {
             branch: "feature".into(),
             base_ref: "main".into(),
             head_sha: "abc123".into(),
@@ -10322,7 +10355,7 @@ mod tests {
                 run_id: "new-run".into(),
                 backend: "claude".into(),
                 mode: RunMode::Ask,
-                outcome: crate::ActivityOutcome::Completed,
+                outcome: perch_core::ActivityOutcome::Completed,
                 files: None,
             },
         )
@@ -10334,7 +10367,7 @@ mod tests {
                 run_id: "old-run".into(),
                 backend: "claude".into(),
                 mode: RunMode::Ask,
-                outcome: crate::ActivityOutcome::Completed,
+                outcome: perch_core::ActivityOutcome::Completed,
                 files: None,
             },
         )
@@ -10385,7 +10418,7 @@ mod tests {
     fn store_discussion_preserves_thread_state_when_graphql_review_threads_missing() {
         let c = Cache::open_in_memory().unwrap();
         let ts: Timestamp = "2026-01-01T10:00:00Z".parse().unwrap();
-        let comment = crate::discussion::ReviewComment {
+        let comment = perch_core::discussion::ReviewComment {
             id: 42,
             node_id: "PRRC_42".into(),
             pull_request_review_id: Some(7),
@@ -10412,7 +10445,7 @@ mod tests {
         };
         let with_threads = Discussion {
             review_comments: vec![comment.clone()],
-            review_threads: vec![crate::discussion::ReviewThreadState {
+            review_threads: vec![perch_core::discussion::ReviewThreadState {
                 node_id: "PRRT_42".into(),
                 root_comment_id: 42,
                 resolved: true,
@@ -10484,7 +10517,7 @@ mod tests {
 
         let discussion = Discussion {
             review_comments: vec![
-                crate::discussion::ReviewComment {
+                perch_core::discussion::ReviewComment {
                     id: 101,
                     node_id: "PRRC_101".into(),
                     pull_request_review_id: Some(9),
@@ -10509,7 +10542,7 @@ mod tests {
                     viewer_can_update: false,
                     viewer_can_delete: false,
                 },
-                crate::discussion::ReviewComment {
+                perch_core::discussion::ReviewComment {
                     id: 102,
                     node_id: "PRRC_102".into(),
                     pull_request_review_id: Some(9),

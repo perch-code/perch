@@ -11,6 +11,7 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+perch-cache = { path = "../perch-cache" }
 perch-core = { path = "../perch-core" }
 perch-forge = { path = "../perch-forge" }
 perch-forge-github = { path = "../perch-forge-github" }

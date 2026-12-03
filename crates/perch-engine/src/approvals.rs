@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use perch_agent::{ApprovalKind, ApprovalRequest};
-use perch_github::WorkGrantRecord;
+use perch_cache::WorkGrantRecord;
 
 use crate::backend::Lifetime;
 

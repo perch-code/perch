@@ -124,7 +124,7 @@ fn events_cross_the_wire_whole() {
     round_trip(&Event::AgentRunUpdated { run });
 
     // Reveals are keyed by (path, blob), which JSON cannot have as a key.
-    let reveals: perch_github::StoredReveals =
+    let reveals: perch_cache::StoredReveals =
         [(("src/lib.rs".to_string(), "blob".to_string()), vec![(3, 9)])].into();
     let Event::ViewedReady {
         reveals: Some(back),
@@ -645,7 +645,7 @@ async fn revoke_all_takes_back_a_repository_s_grants_and_says_so() {
                 ("g3", "c/d", "commit"),
             ] {
                 cache
-                    .insert_grant(&perch_github::WorkGrantRecord {
+                    .insert_grant(&perch_cache::WorkGrantRecord {
                         id: id.into(),
                         repo: repo.into(),
                         key: key.into(),

@@ -3642,7 +3642,7 @@ fn stored_severity(severity: ReviewSeverity) -> perch_github::FindingSeverity {
 
 fn cache<T>(
     ctx: &Ctx,
-    operation: impl FnOnce(&perch_github::Cache) -> Result<T, perch_github::CacheError>,
+    operation: impl FnOnce(&perch_cache::Cache) -> Result<T, perch_cache::CacheError>,
 ) -> Result<T, String> {
     ctx.with_cache(operation)
         .ok_or_else(|| "The local database is unavailable".to_string())?
@@ -3658,9 +3658,9 @@ fn list_all_review_groups(
 
 /// Every review group of an item, newest first, a page at a time.
 fn all_review_groups(
-    cache: &perch_github::Cache,
+    cache: &perch_cache::Cache,
     item_id: &str,
-) -> Result<Vec<perch_github::ReviewGroup>, perch_github::CacheError> {
+) -> Result<Vec<perch_github::ReviewGroup>, perch_cache::CacheError> {
     let mut groups = Vec::new();
     let mut before = None;
     loop {
@@ -3945,10 +3945,10 @@ fn launch_failed(ctx: &Ctx, item_id: &str, message: String) {
 /// in its thread, as `perch context` writes it.
 /// Reads `cache` alone, so a reader with no engine builds the same thing.
 pub fn review_archive(
-    cache: &perch_github::Cache,
+    cache: &perch_cache::Cache,
     item: &perch_github::Item,
     threads: &[perch_github::CommentThread],
-) -> Result<perch_knowledge::ReviewArchive, perch_github::CacheError> {
+) -> Result<perch_knowledge::ReviewArchive, perch_cache::CacheError> {
     let groups = all_review_groups(cache, &item.id)?;
     let mut attempts_by_id = HashMap::new();
     let mut group_archives = Vec::with_capacity(groups.len());

@@ -12,15 +12,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use perch_cache::{Cache, CacheError, CacheOpen, DraftRow};
 use perch_git::{Preparer, RepoId, ReviewSnapshotStore, Store};
 use perch_github::{
-    resolve_token, Anchor, Author, Cache, CacheError, CacheOpen, CommentMessage, CommentPlace,
-    CommentThread, CommitMessage, Config, DraftRow, GitHub, Item, ItemCheckout, ItemKind,
-    ItemSubject, MergeMethod, MergeState, MergeableState, NewRunEvent, PullRequest,
-    PullRequestOverview, PullReviewEvent, ReactionKind, Reactions, RepositoryPermission, Review,
-    ReviewCommentDraft, RevisionContext, RunEvent as StoredRunEvent, RunEventRecord,
-    RunHistoryFilter, RunLabels, RunMode, RunOwner, RunPurpose, RunRecord, RunStatus, RunSummary,
-    SubjectKind, TerminalReason, Thread, ThreadOrigin,
+    resolve_token, Anchor, Author, CommentMessage, CommentPlace, CommentThread, CommitMessage,
+    Config, GitHub, Item, ItemCheckout, ItemKind, ItemSubject, MergeMethod, MergeState,
+    MergeableState, NewRunEvent, PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind,
+    Reactions, RepositoryPermission, Review, ReviewCommentDraft, RevisionContext,
+    RunEvent as StoredRunEvent, RunEventRecord, RunHistoryFilter, RunLabels, RunMode, RunOwner,
+    RunPurpose, RunRecord, RunStatus, RunSummary, SubjectKind, TerminalReason, Thread,
+    ThreadOrigin,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
@@ -1195,7 +1196,7 @@ pub enum Event {
     /// A repository's grants, oldest first.
     Grants {
         repo: String,
-        grants: Vec<perch_github::WorkGrantRecord>,
+        grants: Vec<perch_cache::WorkGrantRecord>,
     },
     /// A Work run's changes: files, lines added, lines removed.
     RunChanges {
@@ -1876,7 +1877,7 @@ pub enum Event {
         item_id: String,
         viewed: Arc<std::collections::HashSet<(String, String)>>,
         #[serde(default, with = "crate::wire::pairs::shared")]
-        reveals: Option<Arc<perch_github::StoredReveals>>,
+        reveals: Option<Arc<perch_cache::StoredReveals>>,
     },
 
     LspStatus {
@@ -9609,7 +9610,7 @@ fn load_agent_event_page(
     cache: &Cache,
     run_id: &str,
     before_sequence: Option<u64>,
-) -> Result<(Vec<RunEventRecord>, bool), perch_github::CacheError> {
+) -> Result<(Vec<RunEventRecord>, bool), perch_cache::CacheError> {
     let mut events = cache.load_run_events(run_id, before_sequence, AGENT_EVENT_PAGE + 1)?;
     let has_more = events.len() > AGENT_EVENT_PAGE;
     if has_more {
@@ -20919,7 +20920,7 @@ async fn settle(ctx: &Ctx, run_id: &str, id: &str, how: Settle, only: Option<u64
         ),
         Settle::Answered(ApprovalAnswer::Always) => {
             let (grant_key, label) = crate::approvals::always(&pending.request);
-            let grant = perch_github::WorkGrantRecord {
+            let grant = perch_cache::WorkGrantRecord {
                 id: perch_github::comments::new_id(),
                 repo: pending.repo.clone(),
                 key: grant_key,
@@ -26568,7 +26569,7 @@ mod tests {
                 .into_iter()
                 .collect::<Vec<_>>()
         };
-        let marked = |load: fn(&Cache) -> Result<Vec<Thread>, perch_github::CacheError>| {
+        let marked = |load: fn(&Cache) -> Result<Vec<Thread>, perch_cache::CacheError>| {
             ids(&ctx.with_cache(|cache| load(cache).unwrap()).unwrap())
         };
 
@@ -29601,7 +29602,7 @@ while True:
         // The reader lets Work commit, and the session resumed still has
         // the framing it began with: the follow-up says what changed.
         ctx.with_cache(|c| {
-            c.insert_grant(&perch_github::WorkGrantRecord {
+            c.insert_grant(&perch_cache::WorkGrantRecord {
                 id: "g1".into(),
                 repo: "a/b".into(),
                 key: "commit".into(),
@@ -29673,7 +29674,7 @@ while True:
         // Let Work commit; the resumed session is told so without a word
         // about a sandbox it doesn't have.
         ctx.with_cache(|c| {
-            c.insert_grant(&perch_github::WorkGrantRecord {
+            c.insert_grant(&perch_cache::WorkGrantRecord {
                 id: "g1".into(),
                 repo: "a/b".into(),
                 key: "commit".into(),
@@ -31042,7 +31043,7 @@ read eof || true
             git(&worktree, &["init", "-q"]);
             let item = work_branch(&ctx, &worktree);
             ctx.with_cache(|c| {
-                c.insert_grant(&perch_github::WorkGrantRecord {
+                c.insert_grant(&perch_cache::WorkGrantRecord {
                     id: "g1".into(),
                     repo: "a/b".into(),
                     key: "commit".into(),

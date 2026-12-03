@@ -27,10 +27,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use jiff::Timestamp;
+use perch_cache::{Cache, DraftRow};
 use perch_github::comments::{Author, CommentMessage};
 use perch_github::{
-    Anchor, Cache, Checks, Discussion, DraftRow, Item, ItemKind as SubjectKind,
-    ItemSubject as Subject, ThreadOrigin,
+    Anchor, Checks, Discussion, Item, ItemKind as SubjectKind, ItemSubject as Subject, ThreadOrigin,
 };
 use perch_knowledge::discussion::{
     self as files, CheckEntry, CheckOutcome, DiscussionArchive, EntryKey,
@@ -840,14 +840,14 @@ fn lookup(
 }
 
 /// What Perch has of `item`.
-fn gather(cache: &Cache, item: &Item) -> Result<Gathered, perch_github::CacheError> {
+fn gather(cache: &Cache, item: &Item) -> Result<Gathered, perch_cache::CacheError> {
     gather_item(cache, item, false)
 }
 
 pub(crate) fn gather_archive(
     cache: &Cache,
     item: &Item,
-) -> Result<Gathered, perch_github::CacheError> {
+) -> Result<Gathered, perch_cache::CacheError> {
     gather_item(cache, item, true)
 }
 
@@ -863,7 +863,7 @@ fn gather_item(
     cache: &Cache,
     item: &Item,
     archive: bool,
-) -> Result<Gathered, perch_github::CacheError> {
+) -> Result<Gathered, perch_cache::CacheError> {
     let mut gathered = Gathered {
         item: Some(item.clone()),
         subject: item.subject.clone(),

@@ -434,9 +434,19 @@ trust = true                   # false, the default, asks as above
 state. The database includes local conversations and review drafts. GitHub can
 supply fresh notifications, but it has no copy of those local records.
 
-Database upgrades keep conversations, agent attempts, session IDs, and activity
-history. If an upgrade fails, the original database stays in place. Perch
-refuses to open a newer or unsupported format.
+Before upgrading the database, Perch saves a complete copy beside it as
+`perch.db.v{N}.bak`, where `N` is the schema version before the upgrade.
+The copy includes committed changes from the SQLite write-ahead log. A
+successful upgrade keeps this backup and the most recent previous backup.
+If the upgrade fails, the database keeps its original schema and contents.
+
+An older engine refuses a newer schema. To downgrade, quit Perch and stop
+every `perchd` using this data directory. Move `perch.db` and any
+`perch.db-wal`, `perch.db-shm`, and `perch.db-journal` files together to a
+separate directory for safekeeping. Copy the backup for the older engine's
+schema into the data directory as `perch.db`, then start the older build.
+It will see the conversations, drafts, and other records present at the time
+of that backup.
 
 ## Settings
 

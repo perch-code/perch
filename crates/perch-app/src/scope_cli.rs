@@ -10,7 +10,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use perch_core::{Cache, Item};
+use perch_cache::Cache;
+use perch_core::Item;
 use perch_git::cmd::Git;
 use perch_git::{changed_files, Scope};
 

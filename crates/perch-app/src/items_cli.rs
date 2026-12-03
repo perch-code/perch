@@ -10,7 +10,8 @@
 //! how `items::local_items` is checked against real data without a
 //! window.
 
-use perch_core::{Cache, CheckStatus, Item, ItemSubject};
+use perch_cache::Cache;
+use perch_core::{CheckStatus, Item, ItemSubject};
 
 use crate::items::{self, ItemFilters, RowKind};
 
