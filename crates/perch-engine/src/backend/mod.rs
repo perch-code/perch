@@ -11766,14 +11766,11 @@ async fn fetch_checks_after_with_delays(
     let Some((forge, key)) = ctx.forge_for_repo(&pr.repo_full_name) else {
         return false;
     };
-<<<<<<< HEAD
-    let head = pr.head_sha.as_str();
+    let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, pr.number);
     let stale_before_push = replaced_head.filter(|old| *old != head);
     let mut attempt = 0;
     let result = loop {
-        let result = github
-            .fetch_pull_request_overview(&pr.repo_full_name, pr.number)
-            .await;
+        let result = forge.fetch_change_overview(&subject).await;
         if !ctx.status_requests.is_current(item_id, status_generation) {
             return false;
         }
@@ -11793,16 +11790,6 @@ async fn fetch_checks_after_with_delays(
             return false;
         }
     };
-=======
-    let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, pr.number);
-    let result = forge
-        .fetch_change_overview(&subject)
-        .await
-        .map_err(|e| e.to_string());
-    if !ctx.status_requests.is_current(item_id, status_generation) {
-        return false;
-    }
->>>>>>> 20544dd (Wire multi-forge registry into engine/UI, add agent gateway env and HTTP summary provider, and document config)
     match result {
         Ok(overview) if overview.head_sha == head => {
             publish_pull_request_overview(ctx, item_id, pr, status_generation, overview);
