@@ -39,7 +39,7 @@ const SIDE: u32 = 64;
 /// `cut`, round or, for an app, a rounded square; or the bytes as they
 /// came when they are not a picture.
 pub(crate) fn drawn(bytes: Vec<u8>, url: &str) -> Vec<u8> {
-    let app = perch_github::is_app_avatar(url);
+    let app = perch_forge_github::wire::model::is_app_avatar(url);
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     app.hash(&mut hasher);

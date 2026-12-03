@@ -1,4 +1,4 @@
-//! End-to-end mixed-forge integration test: runs mock GitHub, self-hosted
+//! End-to-end mixed-forge integration test: runs mock public and Enterprise GitHub, self-hosted
 //! GitLab (nested subgroup + corporate Access header), and Bitbucket Cloud
 //! simultaneously through one `ForgeRegistry`, SQLite v42 `Cache`, and
 //! host-namespaced `perch-git` `Store`.
@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 async fn mock_http(
-    response_fn: impl Fn(&str) -> String + Send + Sync + 'static,
+    response_fn: impl Fn(&str, &str) -> String + Send + Sync + 'static,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -37,7 +37,7 @@ async fn mock_http(
                     .split_whitespace()
                     .nth(1)
                     .unwrap_or("/");
-                let body = f(path);
+                let body = f(path, &req);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
@@ -53,7 +53,7 @@ async fn mock_http(
 
 #[tokio::test]
 async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
-    let (gh_base, gh_srv) = mock_http(|path| {
+    let (gh_base, gh_srv) = mock_http(|path, _| {
         if path == "/user" {
             r#"{"login":"gh-user","avatar_url":""}"#.into()
         } else {
@@ -62,7 +62,17 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     })
     .await;
 
-    let (gl_base, gl_srv) = mock_http(|path| {
+    let (enterprise_base, enterprise_srv) = mock_http(|path, request| {
+        assert!(request.lines().any(|line| line.eq_ignore_ascii_case("Authorization: Bearer enterprise-e2e")));
+        assert!(request.lines().any(|line| line.eq_ignore_ascii_case("X-Corp-Access: session-e2e")));
+        match path {
+            "/api/v3/user" => r#"{"login":"enterprise-user","avatar_url":""}"#.into(),
+            "/api/v3/repos/acme/service/issues/7" => r#"{"number":7,"title":"Enterprise issue","state":"open","updated_at":"2026-08-01T00:00:00Z"}"#.into(),
+            _ => panic!("unexpected Enterprise endpoint {path}"),
+        }
+    }).await;
+
+    let (gl_base, gl_srv) = mock_http(|path, _| {
         if path == "/api/v4/user" {
             r#"{"id":1,"username":"gl-user","avatar_url":""}"#.into()
         } else if path.contains("/merge_requests/42") {
@@ -73,7 +83,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     })
     .await;
 
-    let (bb_base, bb_srv) = mock_http(|path| {
+    let (bb_base, bb_srv) = mock_http(|path, _| {
         if path == "/2.0/user" {
             r#"{"username":"bb-user"}"#.into()
         } else if path.ends_with("/pullrequests/5") {
@@ -102,6 +112,14 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         [forge.providers.enterprise]
         kind = "github"
         host = "enterprise.example"
+        api_url = "{enterprise_base}/api/v3"
+
+        [forge.providers.enterprise.auth]
+        token = "enterprise-e2e"
+
+        [forge.providers.enterprise.access]
+        header_name = "X-Corp-Access"
+        header_command = ["sh", "-c", "printf session-e2e"]
 
         [forge.providers.bb-cloud]
         kind = "bitbucket_cloud"
@@ -131,10 +149,10 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
 
     let gh_client = Arc::new(GitHub::with_base_uri("gh-e2e", &gh_base).unwrap());
     let (registry, mut summaries) = build_registry(&config, Some(gh_client));
-    assert_eq!(registry.len(), 3);
+    assert_eq!(registry.len(), 4);
     assert_eq!(summaries.len(), 4);
 
-    // 1. All three forges authenticate independently in one session.
+    // 1. All four accounts authenticate independently in one session.
     let (gh_forge, gh_key) = forge_for_repo_identity(&registry, &config, "acme/service").unwrap();
     let (gl_forge, gl_key) = forge_for_repo_identity(
         &registry,
@@ -148,6 +166,41 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     assert_eq!(gh_forge.viewer().await.unwrap().login, "gh-user");
     assert_eq!(gl_forge.viewer().await.unwrap().login, "gl-user");
     assert_eq!(bb_forge.viewer().await.unwrap().login, "bb-user");
+
+    let (enterprise, enterprise_key) =
+        forge_for_repo_identity(&registry, &config, "enterprise.example/acme/service").unwrap();
+    let issue = enterprise
+        .issues()
+        .unwrap()
+        .fetch_issue(&SubjectKey::new(enterprise_key, ItemKind::Issue, 7))
+        .await
+        .unwrap();
+    assert_eq!(issue.repo_full_name, "enterprise.example/acme/service");
+    assert_eq!(issue.title, "Enterprise issue");
+
+    // The same image in a comment can appear on any forge. Its server must
+    // receive neither the API token nor the corporate access headers.
+    let (cdn, pictures) = mock_http(|path, request| {
+        assert_eq!(path, "/picture");
+        let request = request.to_ascii_lowercase();
+        for header in [
+            "authorization:",
+            "private-token:",
+            "cf-access-token:",
+            "x-corp-access:",
+        ] {
+            assert!(!request.contains(header), "media request carried {header}");
+        }
+        "image".to_owned()
+    })
+    .await;
+    for forge in registry.iter() {
+        assert_eq!(
+            forge.fetch_media(&format!("{cdn}/picture")).await.unwrap(),
+            b"image"
+        );
+    }
+    pictures.abort();
 
     let mut failed = summaries
         .iter()
@@ -163,7 +216,10 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     assert_eq!(probed.len(), 5);
     assert_eq!(probed.last(), Some(&failed));
     assert!(probed.iter().any(|s| s.host == "enterprise.example"
-        && matches!(s.auth_status, perch_forge::ForgeAuthStatus::Error { .. })));
+        && s.auth_status
+            == perch_forge::ForgeAuthStatus::Connected {
+                viewer: Some("enterprise-user".into())
+            }));
     assert!(probed.iter().any(|s| {
         s.host == "gitlab.internal.example"
             && s.auth_status
@@ -216,6 +272,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     // Unused RepoKey import guard
     let _: RepoKey = gh_key;
 
+    enterprise_srv.abort();
     gh_srv.abort();
     gl_srv.abort();
     bb_srv.abort();

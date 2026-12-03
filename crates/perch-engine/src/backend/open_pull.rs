@@ -183,14 +183,14 @@ async fn create_inner(
     draft: bool,
     commit: bool,
 ) -> Result<(u64, Option<String>), String> {
-    let github = ctx
-        .github()
-        .ok_or("A GitHub token is required to open a pull request")?;
     let title = title.trim();
     if title.is_empty() {
         return Err("The pull request needs a title".into());
     }
     let item = ctx.item(item_id).ok_or("The item is gone")?;
+    let github = ctx
+        .legacy_github_for_repo(&item.repo_full_name)
+        .ok_or("A GitHub token is required to open a pull request")?;
     let checkout = branch_checkout(&item)?.clone();
     if ctx.runs.has_active_work(&checkout.path) {
         return Err("A Work run is running here. Wait for the run to finish.".into());
@@ -374,7 +374,7 @@ pub(super) async fn push_to_pull_with_delays(
     // returns. Forget any pre-push cached response and poll briefly until
     // GitHub reports the pushed head, so the divergence clears instead of
     // sticking at `N unpushed`.
-    if let Some(github) = ctx.github() {
+    if let Some(github) = ctx.legacy_github_for_repo(&pushed.repo_full_name) {
         github.forget_pull_request(&pushed.repo_full_name, pushed.number);
     }
 
@@ -413,8 +413,9 @@ pub(super) async fn push_to_pull_with_delays(
 }
 
 async fn push_branch_to_pull(ctx: &Ctx, item_id: &str) -> Result<PushedPull, String> {
-    let _github = ctx.github().ok_or("A GitHub token is required to push")?;
     let item = ctx.item(item_id).ok_or("The item is gone")?;
+    ctx.legacy_github_for_repo(&item.repo_full_name)
+        .ok_or("A GitHub token is required to push")?;
     let checkout = item
         .checkout
         .clone()
@@ -536,7 +537,7 @@ async fn poll_pushed_pull_request(
                 return PushPoll::AlreadyUpdated;
             }
         }
-        let Some(github) = ctx.github() else {
+        let Some(github) = ctx.legacy_github_for_repo(&pushed.repo_full_name) else {
             return PushPoll::Failed;
         };
         match github
@@ -1252,7 +1253,7 @@ async fn open_pull(
     branch: &str,
 ) -> Result<Option<PullRequest>, String> {
     let github = ctx
-        .github()
+        .legacy_github_for_repo(&item.repo_full_name)
         .ok_or("A GitHub token is required to open a pull request")?;
     let lookup = github
         .find_pull_for_branch(&item.repo_full_name, head_owner, branch, None)

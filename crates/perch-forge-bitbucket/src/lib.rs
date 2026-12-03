@@ -17,10 +17,10 @@ use perch_core::{
     SearchHit, Side, SubjectKey,
 };
 use perch_forge::{
-    BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
-    CreateChangeRequest, Forge, ForgeCapabilities, ForgeError, ForgeHttpClient, InlineCommentDraft,
-    MergeOptions, ParsedForgeUrl, PostedComment, ReviewSubmission, ReviewVerdict, TokenScheme,
-    ViewerIdentity, WebUrlTarget,
+    AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
+    CreateChangeRequest, Forge, ForgeCapabilities, ForgeError, HttpClient, InlineCommentDraft,
+    MergeOptions, ParsedForgeUrl, PostedComment, ReviewSubmission, ReviewVerdict, ViewerIdentity,
+    WebUrlTarget,
 };
 use serde::Deserialize;
 
@@ -38,7 +38,7 @@ pub struct BitbucketForge {
     dialect: Dialect,
     host: String,
     api_base: String,
-    http: ForgeHttpClient,
+    http: HttpClient,
 }
 
 impl BitbucketForge {
@@ -61,7 +61,11 @@ impl BitbucketForge {
                 Dialect::Cloud => "https://api.bitbucket.org/2.0".into(),
                 Dialect::DataCenter => format!("https://{host}/rest/api/1.0"),
             });
-        let http = ForgeHttpClient::from_config(config, TokenScheme::Bearer)?;
+        let http = HttpClient::new(
+            config,
+            AuthScheme::Bearer,
+            &[&format!("https://{host}"), &api_base],
+        )?;
         Ok(Self {
             id: config.id.clone(),
             dialect,
@@ -292,8 +296,10 @@ impl Forge for BitbucketForge {
 
     fn fetch_media<'a>(&'a self, media_url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
         Box::pin(async move {
-            let resp = self.http.send(Method::GET, media_url, None, &[]).await?;
-            Ok(resp.body.to_vec())
+            self.http
+                .fetch_media(media_url, perch_forge::MAX_MEDIA_BYTES)
+                .await
+                .map_err(Into::into)
         })
     }
 

@@ -6,8 +6,8 @@ use perch_core::{ForgeId, ItemKind, RepoKey, SubjectKey};
 use perch_forge_conformance::{
     assert_capability_consistency, assert_core_read_contract, assert_url_and_identity_contract,
 };
+use perch_forge_github::GitHub;
 use perch_forge_github::GitHubForge;
-use perch_github::GitHub;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -49,6 +49,12 @@ async fn start_mock_github() -> (String, tokio::task::JoinHandle<()>) {
                     || path.starts_with("/repos/acme/widgets/pulls/7/comments")
                     || path.starts_with("/repos/acme/widgets/issues/7/timeline")
                 {
+                    "[]"
+                } else if path == "/repos/acme/widgets/issues/8" {
+                    r#"{"number":8,"node_id":"I_8","body":"issue body","updated_at":"2026-01-02T00:00:00Z"}"#
+                } else if path.starts_with("/repos/acme/widgets/issues/8/comments") {
+                    r#"[{"id":3,"body":"follow-up","created_at":"2026-01-02T00:00:00Z"}]"#
+                } else if path.starts_with("/repos/acme/widgets/issues/8/timeline") {
                     "[]"
                 } else if path == "/graphql" {
                     r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#
@@ -98,5 +104,32 @@ async fn github_forge_passes_conformance_contract() {
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 7);
     assert_core_read_contract(&forge, &subject).await;
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn issue_discussions_use_issue_endpoints() {
+    use perch_forge::Forge;
+    let (base, server) = start_mock_github().await;
+    let config = perch_core::Config::parse(&format!(
+        r#"
+        [forge.providers.work]
+        host = "ghe.example"
+        kind = "github"
+        api_url = "{base}"
+        graphql_url = "{base}/unavailable"
+    "#
+    ))
+    .unwrap();
+    let forge = GitHubForge::from_config(&config.forge_by_id("work").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("ghe.example", "acme/widgets").unwrap(),
+        ItemKind::Issue,
+        8,
+    );
+    let discussion = forge.fetch_discussion(&key).await.unwrap();
+    assert_eq!(discussion.body, "issue body");
+    assert_eq!(discussion.comments.len(), 1);
+    assert_eq!(discussion.comments[0].body, "follow-up");
     server.abort();
 }

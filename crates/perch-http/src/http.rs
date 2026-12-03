@@ -1,0 +1,695 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::{Bytes, BytesMut};
+use http::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, RETRY_AFTER,
+};
+use http::{Method, StatusCode};
+use perch_core::{ForgeConfig, ForgeTlsConfig};
+use serde::{de::DeserializeOwned, Serialize};
+use tokio::sync::OnceCell;
+use url::{Origin, Url};
+
+use crate::{tls, AccessHeaderProvider, HttpError, SecretString, TokenProvider};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REDIRECTS: usize = 10;
+const ERROR_BODY_LIMIT: usize = 4096;
+pub const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024;
+
+pub type AuthHeader = dyn Fn(&str) -> (HeaderName, String) + Send + Sync;
+
+#[derive(Clone)]
+pub enum AuthScheme {
+    Bearer,
+    Basic { username: String },
+    Header { name: HeaderName },
+    Custom(Arc<AuthHeader>),
+}
+
+impl AuthScheme {
+    fn header(&self, token: &SecretString) -> Result<(HeaderName, HeaderValue), HttpError> {
+        let token = token.expose();
+        let (name, raw) = match self {
+            Self::Bearer => (AUTHORIZATION, format!("Bearer {token}")),
+            Self::Basic { username } => {
+                let encoded = STANDARD.encode(format!("{username}:{token}"));
+                (AUTHORIZATION, format!("Basic {encoded}"))
+            }
+            Self::Header { name } => (name.clone(), token.to_string()),
+            Self::Custom(header) => header(token),
+        };
+        Ok((name, secret_header(&raw)?))
+    }
+}
+
+fn secret_header(raw: &str) -> Result<HeaderValue, HttpError> {
+    let mut value = HeaderValue::from_str(raw)
+        .map_err(|_| HttpError::InvalidRequest("invalid authentication header value".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn http_url(raw: &str) -> Result<Url, HttpError> {
+    let url =
+        Url::parse(raw).map_err(|e| HttpError::InvalidRequest(format!("invalid URL: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(HttpError::InvalidRequest(
+            "expected an HTTP(S) URL without embedded credentials".into(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Shared body, headers, and unmodified status (including 204 and 304).
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl HttpResponse {
+    fn check(self, provider: &str) -> Result<Self, HttpError> {
+        if self.status.is_success() || self.status == StatusCode::NOT_MODIFIED {
+            return Ok(self);
+        }
+        let body = String::from_utf8_lossy(&self.body).into_owned();
+        let (remaining, reset_epoch, retry_after_secs) = rate_headers(&self.headers);
+        if is_rate_limited(self.status, remaining, retry_after_secs, &body) {
+            return Err(HttpError::RateLimited {
+                provider: provider.into(),
+                reset_epoch,
+                retry_after_secs,
+            });
+        }
+        Err(match self.status {
+            StatusCode::UNAUTHORIZED => HttpError::Unauthorized {
+                provider: provider.into(),
+            },
+            StatusCode::FORBIDDEN => HttpError::Forbidden(body),
+            StatusCode::NOT_FOUND => HttpError::NotFound(body),
+            StatusCode::CONFLICT => HttpError::Conflict(body),
+            status => HttpError::Status {
+                status: status.as_u16(),
+                body,
+            },
+        })
+    }
+}
+
+/// Remaining requests, reset epoch, and Retry-After delay for callers that
+/// track a provider's rate windows separately for each resource.
+pub fn rate_headers(headers: &HeaderMap) -> (Option<i64>, Option<i64>, Option<u64>) {
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse().ok();
+    let remaining = number("x-ratelimit-remaining").or_else(|| number("ratelimit-remaining"));
+    let reset = number("x-ratelimit-reset").or_else(|| number("ratelimit-reset"));
+    let retry_after = headers.get(RETRY_AFTER).and_then(|header| {
+        let value = header.to_str().ok()?.trim();
+        value.parse().ok().or_else(|| {
+            let date = jiff::fmt::rfc2822::parse(value)
+                .ok()?
+                .timestamp()
+                .as_second();
+            Some(
+                date.saturating_sub(jiff::Timestamp::now().as_second())
+                    .max(0) as u64,
+            )
+        })
+    });
+    (remaining, reset, retry_after)
+}
+
+pub fn is_rate_limited(
+    status: StatusCode,
+    remaining: Option<i64>,
+    retry_after: Option<u64>,
+    body: &str,
+) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (remaining == Some(0)
+                || retry_after.is_some()
+                || body.to_ascii_lowercase().contains("rate limit")))
+}
+
+struct Request<'a> {
+    method: Method,
+    body: Option<&'a [u8]>,
+    headers: &'a HeaderMap,
+    media: bool,
+    limit: usize,
+    timeout: Duration,
+}
+
+/// Credentials and TLS identities are scoped to explicitly trusted origins.
+/// Media can use other origins through a separate client without mTLS.
+pub struct HttpClient {
+    provider: String,
+    host: String,
+    trusted: Vec<Origin>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    scheme: AuthScheme,
+    tokens: TokenProvider,
+    access: Option<AccessHeaderProvider>,
+    tls: Option<ForgeTlsConfig>,
+    trusted_client: OnceCell<reqwest::Client>,
+    public_client: OnceCell<reqwest::Client>,
+}
+
+impl HttpClient {
+    pub fn new(
+        config: &ForgeConfig,
+        scheme: AuthScheme,
+        trusted_urls: &[&str],
+    ) -> Result<Self, HttpError> {
+        let tokens = TokenProvider::new(config.id.clone(), config.auth.clone());
+        let access = config
+            .access
+            .clone()
+            .map(|access| AccessHeaderProvider::new(config.id.clone(), &config.host, access));
+        Self::with_providers(
+            config.id.as_str(),
+            &config.host,
+            tokens,
+            access,
+            config.tls.clone(),
+            scheme,
+            trusted_urls,
+        )?
+        .with_timeouts(
+            config
+                .connect_timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(CONNECT_TIMEOUT),
+            config
+                .request_timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(REQUEST_TIMEOUT),
+        )
+    }
+
+    /// Construct a transport for any HTTP service with independent credential sources.
+    pub fn with_providers(
+        provider: &str,
+        host: &str,
+        tokens: TokenProvider,
+        access: Option<AccessHeaderProvider>,
+        tls: Option<ForgeTlsConfig>,
+        scheme: AuthScheme,
+        trusted_urls: &[&str],
+    ) -> Result<Self, HttpError> {
+        if tls
+            .as_ref()
+            .is_some_and(|t| t.client_cert.is_some() != t.client_key.is_some())
+        {
+            return Err(HttpError::InvalidRequest(
+                "client_cert and client_key must be configured together".into(),
+            ));
+        }
+        let trusted = trusted_urls
+            .iter()
+            .map(|raw| http_url(raw).map(|url| url.origin()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if trusted.is_empty() {
+            return Err(HttpError::InvalidRequest(
+                "a trusted API origin is required".into(),
+            ));
+        }
+        Ok(Self {
+            provider: provider.into(),
+            host: host.into(),
+            trusted,
+            connect_timeout: CONNECT_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+            scheme,
+            tokens,
+            access,
+            tls,
+            trusted_client: OnceCell::new(),
+            public_client: OnceCell::new(),
+        })
+    }
+
+    pub fn with_timeouts(
+        mut self,
+        connect: Duration,
+        request: Duration,
+    ) -> Result<Self, HttpError> {
+        if connect.is_zero() || request.is_zero() {
+            return Err(HttpError::InvalidRequest(
+                "HTTP timeouts must be greater than zero".into(),
+            ));
+        }
+        self.connect_timeout = connect;
+        self.request_timeout = request;
+        self.public_client = OnceCell::new();
+        self.trusted_client = OnceCell::new();
+        Ok(self)
+    }
+
+    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.tokens = self.tokens.with_timeout(timeout);
+        self.access = self.access.map(|a| a.with_timeout(timeout));
+        self
+    }
+
+    pub async fn send_raw(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &HeaderMap,
+    ) -> Result<HttpResponse, HttpError> {
+        self.api_request(method, url, body, headers, false).await
+    }
+
+    /// An explicitly replayable read, including a GraphQL query sent via POST.
+    pub async fn send_raw_retryable(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &HeaderMap,
+    ) -> Result<HttpResponse, HttpError> {
+        self.api_request(method, url, body, headers, true).await
+    }
+
+    async fn api_request(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &HeaderMap,
+        retryable: bool,
+    ) -> Result<HttpResponse, HttpError> {
+        self.exchange(
+            url,
+            Request {
+                method,
+                body,
+                headers,
+                media: false,
+                limit: usize::MAX,
+                timeout: self.request_timeout,
+            },
+            retryable,
+        )
+        .await
+    }
+
+    pub async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, HttpError> {
+        let mut map = HeaderMap::new();
+        for (key, value) in headers {
+            let name = HeaderName::from_bytes(key.as_bytes())
+                .map_err(|e| HttpError::InvalidRequest(e.to_string()))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|e| HttpError::InvalidRequest(e.to_string()))?;
+            map.insert(name, value);
+        }
+        let retryable = matches!(method, Method::GET | Method::HEAD);
+        self.api_request(method, url, body, &map, retryable)
+            .await?
+            .check(&self.provider)
+    }
+
+    pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, HttpError> {
+        decode(self.send(Method::GET, url, None, &[]).await?)
+    }
+    pub async fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        payload: &B,
+    ) -> Result<T, HttpError> {
+        self.json(Method::POST, url, payload).await
+    }
+    pub async fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        payload: &B,
+    ) -> Result<T, HttpError> {
+        self.json(Method::PUT, url, payload).await
+    }
+    pub async fn patch_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        payload: &B,
+    ) -> Result<T, HttpError> {
+        self.json(Method::PATCH, url, payload).await
+    }
+    async fn json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        payload: &B,
+    ) -> Result<T, HttpError> {
+        let body =
+            serde_json::to_vec(payload).map_err(|e| HttpError::InvalidRequest(e.to_string()))?;
+        decode(
+            self.send(
+                method,
+                url,
+                Some(&body),
+                &[("content-type", "application/json")],
+            )
+            .await?,
+        )
+    }
+    pub async fn delete(&self, url: &str) -> Result<HttpResponse, HttpError> {
+        self.send(Method::DELETE, url, None, &[]).await
+    }
+
+    pub async fn fetch_media(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
+        self.download(
+            url,
+            max_bytes.min(MAX_MEDIA_BYTES),
+            "*/*",
+            self.request_timeout,
+        )
+        .await
+    }
+    pub async fn download(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        accept: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, HttpError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_str(accept).map_err(|e| HttpError::InvalidRequest(e.to_string()))?,
+        );
+        let resp = self
+            .exchange(
+                url,
+                Request {
+                    method: Method::GET,
+                    headers: &headers,
+                    body: None,
+                    media: true,
+                    limit: max_bytes,
+                    timeout,
+                },
+                true,
+            )
+            .await?
+            .check(&self.provider)?;
+        if resp.status == StatusCode::NOT_MODIFIED {
+            return Err(HttpError::Status {
+                status: 304,
+                body: "media request has no cached response".into(),
+            });
+        }
+        Ok(resp.body.into())
+    }
+
+    fn expired(&self) -> HttpError {
+        self.access
+            .as_ref()
+            .map(AccessHeaderProvider::expired_error)
+            .unwrap_or_else(|| HttpError::AccessExpired {
+                provider: self.provider.clone(),
+                host: self.host.clone(),
+                remediation: format!("Refresh your access session for https://{}", self.host),
+            })
+    }
+
+    async fn exchange(
+        &self,
+        raw: &str,
+        req: Request<'_>,
+        retryable: bool,
+    ) -> Result<HttpResponse, HttpError> {
+        tokio::time::timeout(req.timeout, self.exchange_within(raw, req, retryable))
+            .await
+            .map_err(|_| HttpError::Network("HTTP request timed out".into()))?
+    }
+
+    async fn exchange_within(
+        &self,
+        raw: &str,
+        req: Request<'_>,
+        retryable: bool,
+    ) -> Result<HttpResponse, HttpError> {
+        let mut url = http_url(raw)?;
+        let mut trusted = self.trusted.contains(&url.origin());
+        if !trusted && !req.media {
+            return Err(HttpError::InvalidRequest(
+                "API origin is outside the configured endpoints".into(),
+            ));
+        }
+        let mut hops = 0;
+        let mut retries = 0;
+        let mut refreshed_access = false;
+        let mut refreshed_token = false;
+        loop {
+            let client = if trusted {
+                &self.trusted_client
+            } else {
+                &self.public_client
+            }
+            .get_or_try_init(|| tls::build(self.tls.as_ref(), trusted, self.connect_timeout))
+            .await?;
+            let mut headers = req.headers.clone();
+            if !req.media {
+                headers
+                    .entry(ACCEPT)
+                    .or_insert(HeaderValue::from_static("application/json"));
+            }
+            let expects_json = !req.media
+                && headers
+                    .get(ACCEPT)
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|accept| accept.contains("json"));
+            let mut sent_token = None;
+            let mut sent_access = None;
+            if trusted {
+                let (generation, token) = self.tokens.resolve_versioned().await?;
+                if let Some(token) = token {
+                    let (name, value) = self.scheme.header(&token)?;
+                    headers.insert(name, value);
+                    sent_token = Some((generation, token));
+                }
+                if let Some(access) = &self.access {
+                    let (generation, values) = access.headers_versioned().await?;
+                    for (name, value) in &values {
+                        let name = HeaderName::from_bytes(name.as_bytes())
+                            .map_err(|e| HttpError::InvalidRequest(e.to_string()))?;
+                        headers.insert(name, secret_header(value.expose())?);
+                    }
+                    sent_access = Some((generation, values));
+                }
+            }
+            let mut builder = client
+                .request(req.method.clone(), url.clone())
+                .timeout(req.timeout)
+                .headers(headers);
+            if let Some(body) = req.body {
+                builder = builder.body(body.to_owned());
+            }
+            let response = match builder.send().await {
+                Ok(response) => response,
+                Err(error)
+                    if retryable
+                        && retries < 3
+                        && !error.is_timeout()
+                        && (error.is_connect() || error.is_request()) =>
+                {
+                    backoff(retries).await;
+                    retries += 1;
+                    continue;
+                }
+                Err(error) => return Err(network(error)),
+            };
+            let status = response.status();
+            let headers = response.headers();
+            let mut intercepted = expects_json
+                && matches!(
+                    status,
+                    StatusCode::OK | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                )
+                && headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| {
+                        s.split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("text/html")
+                    });
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = headers.get(LOCATION) {
+                    let raw = location
+                        .to_str()
+                        .map_err(|e| HttpError::InvalidRequest(e.to_string()))?;
+                    let next = url
+                        .join(raw)
+                        .map_err(|e| HttpError::InvalidRequest(e.to_string()))?;
+                    let next = http_url(next.as_str())?;
+                    let next_trusted = self.trusted.contains(&next.origin());
+                    if (trusted && login_path(&next)) || (!req.media && !next_trusted) {
+                        intercepted = true;
+                    } else if next.scheme() == "http" && url.scheme() == "https" {
+                        return Err(HttpError::InvalidRequest("insecure HTTP redirect".into()));
+                    } else if matches!(req.method, Method::GET | Method::HEAD)
+                        || matches!(status.as_u16(), 307 | 308)
+                    {
+                        if hops == MAX_REDIRECTS {
+                            return Err(HttpError::Network("too many HTTP redirects".into()));
+                        }
+                        hops += 1;
+                        trusted &= next_trusted && (!req.media || url.origin() == next.origin());
+                        url = next;
+                        continue;
+                    }
+                }
+            }
+            if intercepted {
+                if let (Some(access), Some((generation, _))) = (&self.access, &sent_access) {
+                    access.invalidate(*generation).await;
+                    if !refreshed_access {
+                        refreshed_access = true;
+                        continue;
+                    }
+                }
+                return Err(self.expired());
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                let mut changed = false;
+                if let Some((generation, old_token)) = sent_token {
+                    self.tokens.invalidate(generation).await;
+                    if !refreshed_token {
+                        refreshed_token = true;
+                        changed = self
+                            .tokens
+                            .resolve()
+                            .await?
+                            .is_some_and(|new| new != old_token);
+                    }
+                }
+                if let (Some(access), Some((generation, old_headers))) = (&self.access, sent_access)
+                {
+                    access.invalidate(generation).await;
+                    if !refreshed_access {
+                        refreshed_access = true;
+                        changed |= access.headers().await? != old_headers;
+                    }
+                }
+                if changed {
+                    continue;
+                }
+            }
+            if retryable
+                && retries < 3
+                && status.is_server_error()
+                && !headers.contains_key(RETRY_AFTER)
+            {
+                drop(response);
+                backoff(retries).await;
+                retries += 1;
+                continue;
+            }
+            let headers = headers.clone();
+            let body = if status.is_success() {
+                read_body(response, req.limit, false).await?
+            } else {
+                read_body(response, ERROR_BODY_LIMIT, true).await?
+            };
+            return Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            });
+        }
+    }
+}
+
+async fn backoff(retries: u32) {
+    let floor_ms = 25 << retries;
+    tokio::time::sleep(Duration::from_millis(fastrand::u64(
+        floor_ms..=2 * floor_ms,
+    )))
+    .await;
+}
+
+fn login_path(url: &Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    [
+        "/users/sign_in",
+        "/login",
+        "/saml",
+        "/oauth",
+        "/cdn-cgi/access/login",
+        "/oauth2/start",
+    ]
+    .iter()
+    .any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn network(error: reqwest::Error) -> HttpError {
+    HttpError::Network(error.without_url().to_string())
+}
+
+async fn read_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    truncate: bool,
+) -> Result<Bytes, HttpError> {
+    if !truncate && response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(HttpError::InvalidRequest(format!(
+            "response exceeds {limit} bytes"
+        )));
+    }
+    let mut bytes = BytesMut::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| HttpError::IncompleteResponse(e.without_url().to_string()))?
+    {
+        let remaining = limit - bytes.len();
+        if chunk.len() > remaining {
+            if !truncate {
+                return Err(HttpError::InvalidRequest(format!(
+                    "response exceeds {limit} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+        if truncate && bytes.len() == limit {
+            break;
+        }
+    }
+    Ok(bytes.freeze())
+}
+
+fn decode<T: DeserializeOwned>(response: HttpResponse) -> Result<T, HttpError> {
+    let body: &[u8] = if response.status == StatusCode::NO_CONTENT {
+        b"null"
+    } else {
+        &response.body
+    };
+    serde_json::from_slice(body).map_err(|e| HttpError::Decode(e.to_string()))
+}

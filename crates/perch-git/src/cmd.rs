@@ -390,6 +390,7 @@ impl Git {
         // Some of git's messages are read back as text; a translated git
         // would say them differently.
         command.env("LC_ALL", "C");
+        command.env_remove(TOKEN_ENV);
         if let Some(token) = self.token().filter(|_| !self.plain) {
             command.env(TOKEN_ENV, token);
         }

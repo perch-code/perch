@@ -4886,12 +4886,15 @@ async fn run(
     // useful without a token, so only polling and remote actions are gated
     // on a client below. Finding the token may run `gh` and the login
     // shell, so it is looked for off the runtime's threads.
-    let token = {
+    let public_session = crate::forges::public_session_enabled(&config);
+    let token = if public_session {
         let config = config.clone();
         tokio::task::spawn_blocking(move || resolve_token(&config))
             .await
             .ok()
             .flatten()
+    } else {
+        None
     };
     let mut startup_status = None;
     let session = match token.as_ref() {
@@ -4911,6 +4914,7 @@ async fn run(
                 None
             }
         },
+        None if !public_session => None,
         None => {
             tracing::warn!("no token resolved");
             startup_status = Some(Status::NoToken {
@@ -5098,7 +5102,7 @@ async fn run(
     if scan_roots(&ctx).await {
         ctx.send_items();
     }
-    if ctx.github().is_some() {
+    if !ctx.forges().is_empty() {
         let ctx = ctx.clone();
         tokio::spawn(async move {
             if attach_pull_requests(&ctx).await {
@@ -5142,7 +5146,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
     let mut refresh_task: Option<tokio::task::JoinHandle<(NotificationPollMode, PollAfter)>> = None;
     let mut refresh_again = false;
     let (defer_poll_tx, mut defer_poll_rx) =
-        tokio::sync::mpsc::unbounded_channel::<perch_github::Error>();
+        tokio::sync::mpsc::unbounded_channel::<perch_forge::ForgeError>();
     loop {
         let (window, command, fenced) = tokio::select! {
             finished = async {
@@ -5341,20 +5345,13 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 navigation_id,
             } => {
                 ctx.clear_notice();
-                if ctx.prepare_notification_open(&thread) {
-                    if let Some(github) = ctx.github() {
-                        // Beside the open, not before it. A rate limit it
-                        // runs into gates the next poll through the client.
-                        if ctx.claim_notification_read(&thread.id) {
-                            let ctx = ctx.clone();
-                            let thread_id = thread.id.clone();
-                            tokio::spawn(async move {
-                                mark_read_on_github(&ctx, &github, &thread_id).await;
-                            });
-                        }
-                    } else {
-                        ctx.notice("A GitHub token is required to mark notifications read");
-                    }
+                if ctx.prepare_notification_open(&thread) && ctx.claim_notification_read(&thread.id)
+                {
+                    let ctx = ctx.clone();
+                    let thread = thread.clone();
+                    tokio::spawn(async move {
+                        mark_notification_read(&ctx, &thread).await;
+                    });
                 }
                 let kind = match &thread.subject.kind {
                     SubjectKind::PullRequest => Some(ItemKind::PullRequest),
@@ -5432,59 +5429,26 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 shown_at,
             } => {
                 ctx.clear_notice();
-                if let Some(github) = ctx.github() {
-                    // The row leaves now, and the request runs beside the
-                    // loop: waiting on GitHub, behind whatever else is in
-                    // flight, left the row sitting there after the click.
-                    let (held, left) = ctx.dismiss_shown(&[(thread_id, shown_at)]);
-                    let ctx = ctx.clone();
-                    tokio::spawn(
-                        async move { done_notifications(&ctx, &github, held, left).await },
-                    );
-                } else {
-                    ctx.notice("A GitHub token is required to change notifications");
-                }
+                let (held, left) = ctx.dismiss_shown(&[(thread_id, shown_at)]);
+                let ctx = ctx.clone();
+                tokio::spawn(async move { done_notifications(&ctx, held, left).await });
             }
             Command::DoneNotifications { shown } => {
                 ctx.clear_notice();
-                if let Some(github) = ctx.github() {
-                    // Beside the loop, not in it: a few dozen requests
-                    // would hold up every command behind them. A rate
-                    // limit they run into gates the next poll through the
-                    // client.
-                    let (held, left) = ctx.dismiss_shown(&shown);
-                    let ctx = ctx.clone();
-                    tokio::spawn(
-                        async move { done_notifications(&ctx, &github, held, left).await },
-                    );
-                } else {
-                    ctx.notice("A GitHub token is required to change notifications");
-                }
+                let (held, left) = ctx.dismiss_shown(&shown);
+                let ctx = ctx.clone();
+                tokio::spawn(async move { done_notifications(&ctx, held, left).await });
             }
             Command::UnsubscribeNotification { thread_id } => {
                 ctx.clear_notice();
-                if let Some(github) = ctx.github() {
-                    let ctx = ctx.clone();
-                    let defer_poll = defer_poll_tx.clone();
-                    tokio::spawn(async move {
-                        let result = match github.ignore_thread(&thread_id).await {
-                            Ok(()) => github.mark_thread_done(&thread_id).await,
-                            Err(e) => Err(e),
-                        };
-                        match result {
-                            Ok(()) => ctx.dismiss_notification(&thread_id),
-                            Err(e) => {
-                                tracing::warn!(thread = %thread_id, error = %e, "could not unsubscribe from notification");
-                                ctx.notice(format!(
-                                    "Could not unsubscribe from the notification: {e}"
-                                ));
-                                let _ = defer_poll.send(e);
-                            }
-                        }
-                    });
-                } else {
-                    ctx.notice("A GitHub token is required to change notifications");
-                }
+                let ctx = ctx.clone();
+                let defer_poll = defer_poll_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = ignore_notification(&ctx, &thread_id).await {
+                        ctx.notice(format!("Could not unsubscribe from the notification: {e}"));
+                        let _ = defer_poll.send(e);
+                    }
+                });
             }
             Command::MergePullRequest {
                 attempt_id,
@@ -7650,13 +7614,19 @@ impl Ctx {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
-    /// Put a whole new config in place.
-    fn replace_config(&self, config: Config) {
-        let mut guard = self
-            .config
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Arc::new(config);
+    /// Replace config and any clients whose credentials or endpoints changed.
+    /// Returns whether the registry and its auth probes were refreshed.
+    fn replace_config(&self, config: Config) -> bool {
+        let mut state = self.forges.write().unwrap_or_else(|p| p.into_inner());
+        let mut current = self.config.write().unwrap_or_else(|p| p.into_inner());
+        let changed_forges = current.forge != config.forge
+            || current.github_host != config.github_host
+            || current.token != config.token;
+        *current = Arc::new(config);
+        if changed_forges {
+            self.rebuild_forges(&mut state, &current);
+        }
+        changed_forges
     }
 
     /// Put what discovery found about the agents in place, keeping
@@ -7690,12 +7660,30 @@ impl Ctx {
         self.session().map(|session| session.github)
     }
 
+    /// Legacy GitHub-only operations may use the ambient client only for
+    /// repositories owned by the default github.com account.
+    fn legacy_github_for_repo(&self, repo: &str) -> Option<Arc<GitHub>> {
+        if !is_legacy_github_repo(repo) {
+            return None;
+        }
+        self.github()
+    }
+
     fn session(&self) -> Option<Session> {
+        let config = self.config.read().unwrap_or_else(|p| p.into_inner());
+        if !crate::forges::public_session_enabled(&config) {
+            return None;
+        }
         self.session.read().ok().and_then(|session| session.clone())
     }
 
     fn set_session(&self, session: Option<Session>) {
-        if let Ok(mut current) = self.session.write() {
+        {
+            let config = self.config.read().unwrap_or_else(|p| p.into_inner());
+            let session = session.filter(|_| crate::forges::public_session_enabled(&config));
+            let mut current = self.session.write().unwrap_or_else(|p| p.into_inner());
+            self.preparer
+                .set_token(session.as_ref().map(|s| s.token.clone()));
             *current = session;
         }
         self.refresh_forges();
@@ -7716,9 +7704,9 @@ impl Ctx {
         &self,
         repo_identity: &str,
     ) -> Option<(Arc<dyn perch_forge::Forge>, perch_core::RepoKey)> {
-        let registry = self.forges();
+        let state = self.forges.read().unwrap_or_else(|p| p.into_inner());
         let config = self.config();
-        crate::forges::forge_for_repo_identity(&registry, &config, repo_identity)
+        crate::forges::forge_for_repo_identity(&state.registry, &config, repo_identity)
     }
 
     /// Look up the owning `Forge` and `SubjectKey` for a cached item id
@@ -7738,19 +7726,24 @@ impl Ctx {
         Some((forge, perch_core::SubjectKey::new(key, kind, number)))
     }
 
-    /// Look up a non-GitHub forge (`GitLab`, `BitbucketCloud`,
-    /// `BitbucketDataCenter`) for `repo_identity`. Returns `None` for GitHub
-    /// repositories so GitHub continues using its native ETag/GraphQL path.
-    pub(crate) fn non_github_forge_for_repo(
+    /// Providers with their own client use the forge API, including Enterprise
+    /// and explicitly configured accounts on github.com.
+    pub(crate) fn configured_forge_for_repo(
         &self,
         repo_identity: &str,
     ) -> Option<(Arc<dyn perch_forge::Forge>, perch_core::RepoKey)> {
         let (forge, key) = self.forge_for_repo(repo_identity)?;
-        (forge.kind() != perch_core::ForgeKind::GitHub).then_some((forge, key))
+        let is_legacy = crate::forges::uses_public_session(
+            &self.config(),
+            forge.kind(),
+            forge.host(),
+            forge.id(),
+        );
+        (!is_legacy).then_some((forge, key))
     }
 
-    /// Look up a non-GitHub forge and `SubjectKey` for a cached item id.
-    pub(crate) fn non_github_forge_for_item(
+    /// Find the provider for a cached item that uses the forge API.
+    pub(crate) fn configured_forge_for_item(
         &self,
         item_id: &str,
     ) -> Option<(Arc<dyn perch_forge::Forge>, perch_core::SubjectKey)> {
@@ -7761,7 +7754,7 @@ impl Ctx {
             let issue = item.issue()?;
             (&issue.repo_full_name, ItemKind::Issue, issue.number)
         };
-        let (forge, key) = self.non_github_forge_for_repo(repo)?;
+        let (forge, key) = self.configured_forge_for_repo(repo)?;
         Some((forge, perch_core::SubjectKey::new(key, kind, number)))
     }
 
@@ -7770,7 +7763,22 @@ impl Ctx {
     /// reflect real viewer logins, `Unauthorized`, and `AccessExpired` states.
     pub(crate) fn refresh_forges(&self) {
         let mut state = self.forges.write().unwrap_or_else(|p| p.into_inner());
-        let (registry, summaries) = crate::forges::build_registry(&self.config(), self.github());
+        self.rebuild_forges(&mut state, &self.config());
+    }
+
+    fn rebuild_forges(&self, state: &mut ForgeState, config: &Config) {
+        let github = if crate::forges::public_session_enabled(config) {
+            self.session
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|s| s.github.clone())
+        } else {
+            *self.session.write().unwrap_or_else(|p| p.into_inner()) = None;
+            self.preparer.set_token(None);
+            None
+        };
+        let (registry, summaries) = crate::forges::build_registry(config, github);
         let registry = Arc::new(registry);
         state.generation += 1;
         state.registry = registry.clone();
@@ -7780,7 +7788,6 @@ impl Ctx {
         if registry.is_empty() {
             return;
         }
-        drop(state);
         let state = self.forges.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
@@ -7808,7 +7815,12 @@ impl Ctx {
         tokio::spawn(async move {
             let token = {
                 let config = config.clone();
-                move || (credentials.resolve)(&config).map(|token| token.source.describe())
+                move || {
+                    if !crate::forges::public_session_enabled(&config) {
+                        return None;
+                    }
+                    (credentials.resolve)(&config).map(|token| token.source.describe())
+                }
             };
             let checks = crate::host::look(&config, token).await;
             if let Some(checks) = watch.land(generation, checks) {
@@ -7855,7 +7867,29 @@ impl Ctx {
     /// Ask GitHub who `login` is, and have their face on hand. It waits
     /// its turn with the faces.
     fn want_profile(&self, login: String) {
-        let Some(github) = self.github() else {
+        let repo = self.slot.lock().ok().and_then(|slot| {
+            let open = slot.as_ref()?;
+            open.pull_request
+                .as_ref()
+                .map(|pr| pr.repo_full_name.clone())
+                .or_else(|| {
+                    open.issue
+                        .as_ref()
+                        .map(|issue| issue.0.repo_full_name.clone())
+                })
+        });
+        let forge = match repo {
+            Some(repo) => self.forge_for_repo(&repo).map(|(forge, _)| forge),
+            None => {
+                let config = self.config();
+                let providers = config.resolved_forges();
+                match providers.as_slice() {
+                    [only] => self.forges().by_id(&only.id),
+                    _ => None,
+                }
+            }
+        };
+        let Some(forge) = forge else {
             let _ = self.events.send(Event::Profile {
                 login,
                 answer: ProfileAnswer::Failed,
@@ -7867,7 +7901,7 @@ impl Ctx {
             let Ok(permit) = ctx.avatars.acquire().await else {
                 return;
             };
-            let found = github.profile(&login).await;
+            let found = forge.profile(&login).await;
             drop(permit);
             let answer = match found {
                 Ok(Some(profile)) => {
@@ -7887,7 +7921,7 @@ impl Ctx {
     /// Ask GitHub for a lightweight preview of `target`, and fetch the
     /// author's avatar when one is returned.
     fn want_github_preview(&self, key: String, target: perch_github::GitHubLink) {
-        let Some(github) = self.github() else {
+        let Some(github) = self.legacy_github_for_repo(target.repo()) else {
             let _ = self.events.send(Event::GitHubPreview {
                 key,
                 answer: LinkPreviewAnswer::Failed,
@@ -8549,9 +8583,11 @@ impl Ctx {
 
     /// GitHub has taken the thread as read: its row follows, and stays
     /// read through a snapshot that has not caught up with the request.
-    fn notification_read(&self, thread_id: &str) {
+    fn notification_read(&self, thread_id: &str, repo: &str) {
         self.edit_notifications(|threads| {
-            if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
+            if let Some(thread) = threads.iter_mut().find(|thread| {
+                thread.id == thread_id && thread.repository.full_name.eq_ignore_ascii_case(repo)
+            }) {
                 thread.unread = false;
                 thread.local_unread = false;
                 thread.local_read = true;
@@ -8582,34 +8618,35 @@ impl Ctx {
 
     /// Hide each thread as Done, and hand back what was hidden, for
     /// [`Ctx::undo_dismissal`] should GitHub refuse it.
-    fn dismiss_notifications(&self, thread_ids: &[String]) -> Vec<(String, Option<Thread>)> {
-        let held: Vec<(String, Option<Thread>)> = {
-            let threads = self.notifications.lock().ok();
+    fn dismiss_notifications(&self, thread_ids: &[String]) -> Vec<Thread> {
+        let held: Vec<Thread> = {
+            let threads = self.notifications.lock().unwrap_or_else(|p| p.into_inner());
             thread_ids
                 .iter()
-                .map(|id| {
-                    let thread = threads
-                        .as_ref()
-                        .and_then(|threads| threads.iter().find(|thread| &thread.id == id))
-                        .cloned();
-                    (id.clone(), thread)
-                })
+                .filter_map(|id| unique_notification(&threads, id).cloned())
                 .collect()
         };
-        for (thread_id, thread) in &held {
-            let Some(thread) = thread else { continue };
+        self.dismiss_threads(&held);
+        held
+    }
+
+    fn dismiss_threads(&self, held: &[Thread]) {
+        for thread in held {
             if let Some(Err(error)) = self.with_cache(|cache| cache.dismiss_notification(thread)) {
-                tracing::warn!(thread = %thread_id, error = %error, "could not remember notification dismissal");
+                tracing::warn!(thread = %thread.id, %error, "could not remember notification dismissal");
                 self.notice(format!(
                     "The notification was marked Done, but Perch could not remember it: {error}"
                 ));
             }
         }
         self.edit_notifications(|threads| {
-            threads.retain(|thread| !thread_ids.contains(&thread.id));
+            threads.retain(|thread| {
+                !held.iter().any(|t| {
+                    t.id == thread.id && t.repository.full_name == thread.repository.full_name
+                })
+            });
         });
         self.send_marked_notifications();
-        held
     }
 
     /// Done on the rows the reader clicked, each at the revision its row
@@ -8621,10 +8658,7 @@ impl Ctx {
     /// what was hidden, as [`Ctx::dismiss_notifications`] does, and how
     /// many were left, for [`done_notifications`] to count with its own
     /// when it has more to say: a notice replaces the one before it.
-    fn dismiss_shown(
-        &self,
-        shown: &[(String, Timestamp)],
-    ) -> (Vec<(String, Option<Thread>)>, usize) {
+    fn dismiss_shown(&self, shown: &[(String, Timestamp)]) -> (Vec<Thread>, usize) {
         let mut seen = Vec::new();
         let mut unseen = Vec::new();
         {
@@ -8652,18 +8686,17 @@ impl Ctx {
     }
 
     /// Put back the rows GitHub would not take as Done, each in its place.
-    fn undo_dismissal(&self, held: &[(String, Option<Thread>)]) {
-        for (thread_id, _) in held {
+    fn undo_dismissal(&self, held: &[Thread]) {
+        for thread in held {
+            let thread_id = &thread.id;
             if let Some(Err(error)) = self.with_cache(|cache| cache.restore_notification(thread_id))
             {
                 tracing::warn!(thread = %thread_id, error = %error, "could not take back a notification dismissal");
             }
         }
         self.edit_notifications(|threads| {
-            for (_, thread) in held {
-                if let Some(thread) = thread {
-                    insert_by_activity(threads, thread.clone());
-                }
+            for thread in held {
+                insert_by_activity(threads, thread.clone());
             }
         });
         self.send_marked_notifications();
@@ -8809,13 +8842,25 @@ impl Ctx {
             .and_then(|threads| {
                 threads
                     .iter()
-                    .find(|thread| thread.id == opened.id)
+                    .find(|thread| {
+                        thread.id == opened.id
+                            && thread
+                                .repository
+                                .full_name
+                                .eq_ignore_ascii_case(&opened.repository.full_name)
+                    })
                     .map(|thread| (thread.unread, thread.local_unread))
             })
             .unwrap_or((opened.unread, opened.local_unread));
         if local_unread {
             self.edit_notifications(|threads| {
-                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == opened.id) {
+                if let Some(thread) = threads.iter_mut().find(|thread| {
+                    thread.id == opened.id
+                        && thread
+                            .repository
+                            .full_name
+                            .eq_ignore_ascii_case(&opened.repository.full_name)
+                }) {
                     thread.unread = false;
                     thread.local_unread = false;
                 }
@@ -11992,9 +12037,9 @@ async fn merge_open_pull_request(
         );
         return;
     }
-    let non_github = ctx.non_github_forge_for_repo(repo_full_name);
+    let non_github = ctx.configured_forge_for_repo(repo_full_name);
     let github = if non_github.is_none() {
-        let Some(gh) = ctx.github() else {
+        let Some(gh) = ctx.legacy_github_for_repo(repo_full_name) else {
             send_merge_failure("GitHub is unavailable while Perch is offline".into(), None);
             return;
         };
@@ -12211,7 +12256,7 @@ async fn submit_open_pull_request_review(
         );
         return false;
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(repo_full_name) else {
         send_pull_request_review_failure(
             ctx,
             attempt_id,
@@ -12286,7 +12331,7 @@ async fn submit_open_pull_request_review(
     let in_review: Vec<ReviewCommentDraft> =
         drafts.in_review.iter().map(review_comment_draft).collect();
     let review = if review_needed {
-        if let Some((forge, key)) = ctx.non_github_forge_for_repo(repo_full_name) {
+        if let Some((forge, key)) = ctx.configured_forge_for_repo(repo_full_name) {
             let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, number);
             let verdict = match event {
                 PullReviewEvent::Comment => perch_forge::ReviewVerdict::Comment,
@@ -12902,7 +12947,7 @@ const MENTIONABLE_USERS: usize = 20;
 /// still has the item's own people, and a notice for a suggestion
 /// nobody asked for would only be in the way.
 async fn mentionable_users(ctx: &Ctx, item_id: &str, repo_full_name: &str, query: &str) {
-    let users = match ctx.github() {
+    let users = match ctx.legacy_github_for_repo(repo_full_name) {
         Some(github) => github
             .fetch_mentionable_users(repo_full_name, query, MENTIONABLE_USERS)
             .await
@@ -12932,7 +12977,7 @@ const ASSIGNABLE_USERS: usize = 100;
 /// repository's assignable users. A failure is quiet: the row stays as it
 /// was, without the menu.
 async fn assignable_users(ctx: &Ctx, repo_full_name: &str, number: u64) {
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(repo_full_name) else {
         return;
     };
     match github
@@ -12969,7 +13014,7 @@ async fn set_assigned(ctx: &Ctx, item_id: &str, login: &str, assign: bool) {
         Some(ItemSubject::PullRequest(pr)) => (pr.repo_full_name.clone(), pr.number),
         None => return,
     };
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&repo_full_name) else {
         return ctx.notice("GitHub is unavailable while Perch is offline");
     };
     let logins = [login.to_string()];
@@ -13021,7 +13066,7 @@ async fn set_assigned(ctx: &Ctx, item_id: &str, login: &str, assign: bool) {
 /// repository's assignable users. A failure is quiet: the row stays as it
 /// was, without the menu.
 async fn requestable_reviewers(ctx: &Ctx, repo_full_name: &str, number: u64) {
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(repo_full_name) else {
         return;
     };
     match github
@@ -13061,7 +13106,7 @@ async fn set_requested_reviewer(ctx: &Ctx, item_id: &str, login: &str, request: 
         Some(ItemSubject::PullRequest(pr)) => (pr.repo_full_name.clone(), pr.number),
         _ => return,
     };
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&repo_full_name) else {
         return ctx.notice("GitHub is unavailable while Perch is offline");
     };
     let logins = [login.to_string()];
@@ -13121,7 +13166,7 @@ const ISSUE_REFERENCES: usize = 50;
 /// The issues and pull requests of the repository `query` names. A
 /// failure is quiet, as it is for people.
 async fn issue_references(ctx: &Ctx, item_id: &str, repo_full_name: &str, query: &str) {
-    let references = match ctx.github() {
+    let references = match ctx.legacy_github_for_repo(repo_full_name) {
         Some(github) => github
             .fetch_issue_references(repo_full_name, query, ISSUE_REFERENCES)
             .await
@@ -13318,14 +13363,9 @@ async fn read_after_comment_change(ctx: &Ctx, item_id: &str) {
             // Read here, not through `refresh_open_item`, which does nothing
             // while a refresh is under way, and that one's answer may be
             // from before the change.
-            let read = match ctx.github() {
-                Some(github) => {
-                    let discussion_generation = ctx.discussion_requests.begin(item_id);
-                    refresh_open_issue(ctx, &github, item_id, &issue.0, discussion_generation).await
-                        == Some(true)
-                }
-                None => false,
-            };
+            let discussion_generation = ctx.discussion_requests.begin(item_id);
+            let read = refresh_open_issue(ctx, item_id, &issue.0, discussion_generation).await
+                == Some(true);
             // The refresh tells the view of an issue only when its row
             // changed, and a refused edit leaves the row as it was.
             show_kept_issue(ctx, item_id);
@@ -13665,7 +13705,7 @@ async fn post_issue_comment(ctx: &Ctx, item_id: &str, token: u64, body: &str) {
             return;
         }
     };
-    let comment = if let Some((forge, subject)) = ctx.non_github_forge_for_item(item_id) {
+    let comment = if let Some((forge, subject)) = ctx.configured_forge_for_item(item_id) {
         match forge.create_conversation_comment(&subject, body).await {
             Ok(posted) => perch_github::IssueComment {
                 id: 0,
@@ -13686,7 +13726,7 @@ async fn post_issue_comment(ctx: &Ctx, item_id: &str, token: u64, body: &str) {
             }
         }
     } else {
-        let Some(github) = ctx.github() else {
+        let Some(github) = ctx.legacy_github_for_repo(&repo_full_name) else {
             answer(Err("GitHub is unavailable while Perch is offline".into()));
             return;
         };
@@ -13734,7 +13774,7 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
         .with_cache(|c| c.load_comment_threads(item_id))
         .and_then(Result::ok)
         .and_then(|all| all.into_iter().find(|t| t.id == thread_id));
-    if let Some((forge, key)) = ctx.non_github_forge_for_repo(&pull_request.repo_full_name) {
+    if let Some((forge, key)) = ctx.configured_forge_for_repo(&pull_request.repo_full_name) {
         let Some(disc_id) = found_thread.as_ref().and_then(|t| t.node_id.clone()) else {
             return answer(Err("That thread is not on the remote forge".into()));
         };
@@ -13808,7 +13848,7 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
     let Some(root) = root else {
         return answer(Err("That thread is not on GitHub".into()));
     };
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&pull_request.repo_full_name) else {
         return answer(Err("GitHub is unavailable while Perch is offline".into()));
     };
     let comment = match github
@@ -13896,10 +13936,10 @@ async fn commit_suggestion_inner(
     item_id: &str,
     commit: &crate::review::suggestion::Commit,
 ) -> Result<(), String> {
-    let github = ctx
-        .github()
-        .ok_or("GitHub is unavailable while Perch is offline")?;
     let item = ctx.item(item_id).ok_or("The item is gone")?;
+    let github = ctx
+        .legacy_github_for_repo(&item.repo_full_name)
+        .ok_or("GitHub is unavailable while Perch is offline")?;
     let pr = item
         .pull_request()
         .cloned()
@@ -14059,9 +14099,9 @@ async fn show_posted_issue_comment(ctx: &Ctx, item_id: &str, comment: &perch_git
                 .filter(|open| open.item_id == item_id)
                 .and_then(|open| open.issue.clone())
         });
-        if let (Some(issue), Some(github)) = (issue, ctx.github()) {
+        if let Some(issue) = issue {
             let discussion_generation = ctx.discussion_requests.begin(item_id);
-            refresh_open_issue(ctx, &github, item_id, &issue.0, discussion_generation).await;
+            refresh_open_issue(ctx, item_id, &issue.0, discussion_generation).await;
         }
         return;
     };
@@ -14242,7 +14282,7 @@ async fn close_issue(
     if !issue.is_open() {
         return answer(Err("This issue is no longer open".into()));
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&issue.repo_full_name) else {
         return answer(Err("GitHub is unavailable while Perch is offline".into()));
     };
     let (repo_full_name, number) = (&issue.repo_full_name, issue.number);
@@ -14326,10 +14366,10 @@ fn install_issue_snapshot(ctx: &Ctx, item_id: &str, mut fetched: perch_github::I
 /// composer's Close issue. Without an answer only its author is offered
 /// the close.
 async fn learn_issue_closable(ctx: &Ctx, item_id: &str, repo_full_name: &str, number: u64) {
-    let Some(github) = ctx.github() else {
+    let Some(source) = IssueSource::for_repo(ctx, repo_full_name, number) else {
         return;
     };
-    match github.viewer_can_close_issue(repo_full_name, number).await {
+    match source.rights().await {
         Ok(rights) => {
             if ctx.is_open(item_id) {
                 let _ = ctx.events.send(Event::IssueClosable {
@@ -14381,9 +14421,10 @@ async fn change_state_on_github(
     change: StateChange,
 ) -> Result<String, String> {
     let item = ctx.item(item_id).ok_or("This item is no longer here")?;
-    let github = ctx
-        .github()
-        .ok_or("GitHub is unavailable while Perch is offline")?;
+    let github = || {
+        ctx.legacy_github_for_repo(&item.repo_full_name)
+            .ok_or("GitHub is unavailable while Perch is offline")
+    };
     match (&item.subject, change) {
         (Some(ItemSubject::PullRequest(_)), StateChange::ClosePullRequest) => {
             let pull = closable_pull_request(ctx, item_id)?;
@@ -14397,7 +14438,7 @@ async fn change_state_on_github(
             if pull.is_open() || pull.merged {
                 return Err("This pull request is not closed".into());
             }
-            let reopened = github
+            let reopened = github()?
                 .reopen_pull_request(&pull.repo_full_name, pull.number)
                 .await
                 .map_err(|error| format!("GitHub could not reopen the pull request: {error}"))?;
@@ -14409,7 +14450,7 @@ async fn change_state_on_github(
             if !issue.is_open() {
                 return Err("This issue is no longer open".into());
             }
-            let closed = github
+            let closed = github()?
                 .close_issue(&issue.repo_full_name, issue.number, reason)
                 .await
                 .map_err(|error| format!("GitHub could not close the issue: {error}"))?;
@@ -14422,7 +14463,7 @@ async fn change_state_on_github(
             if issue.is_open() {
                 return Err("This issue is already open".into());
             }
-            let reopened = github
+            let reopened = github()?
                 .reopen_issue(&issue.repo_full_name, issue.number)
                 .await
                 .map_err(|error| format!("GitHub could not reopen the issue: {error}"))?;
@@ -14462,7 +14503,7 @@ async fn close_as_issue(ctx: &Ctx, item_id: &str, title: &str, body: &str, comme
     if title.is_empty() {
         return answer(Err("The issue needs a title".into()));
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&pull_request.repo_full_name) else {
         return answer(Err("GitHub is unavailable while Perch is offline".into()));
     };
     let repo_full_name = pull_request.repo_full_name.clone();
@@ -14523,7 +14564,7 @@ async fn open_issue_from_pull(ctx: &Ctx, item_id: &str, title: &str, body: &str,
     if title.is_empty() {
         return answer(Err("The issue needs a title".into()));
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&pull_request.repo_full_name) else {
         return answer(Err("GitHub is unavailable while Perch is offline".into()));
     };
     let repo_full_name = pull_request.repo_full_name.clone();
@@ -14572,9 +14613,11 @@ fn closable_pull_request(ctx: &Ctx, item_id: &str) -> Result<PullRequest, String
         return Err("This pull request is no longer open".into());
     }
     if ctx
-        .non_github_forge_for_repo(&pull_request.repo_full_name)
+        .configured_forge_for_repo(&pull_request.repo_full_name)
         .is_none()
-        && ctx.github().is_none()
+        && ctx
+            .legacy_github_for_repo(&pull_request.repo_full_name)
+            .is_none()
     {
         return Err("GitHub is unavailable while Perch is offline".into());
     }
@@ -14597,7 +14640,7 @@ async fn comment_and_close(
     pull_request: &PullRequest,
     body: &str,
 ) -> Result<Option<(Arc<Item>, Arc<PullRequest>)>, CloseFailure> {
-    if let Some((forge, key)) = ctx.non_github_forge_for_repo(&pull_request.repo_full_name) {
+    if let Some((forge, key)) = ctx.configured_forge_for_repo(&pull_request.repo_full_name) {
         let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, pull_request.number);
         if !body.is_empty() {
             forge
@@ -14614,7 +14657,7 @@ async fn comment_and_close(
         let installed = install_pull_request_snapshot(ctx, item_id, closed, None);
         return Ok(installed);
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&pull_request.repo_full_name) else {
         return Err(CloseFailure::Comment(
             "GitHub is unavailable while Perch is offline".into(),
         ));
@@ -15217,7 +15260,7 @@ async fn subject_item(
         }
         return Ok(item.id);
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(repo_full_name) else {
         return Err("A GitHub token is required to start work from a notification".into());
     };
     ctx.send_navigation_event(
@@ -16230,10 +16273,14 @@ fn next_poll(
     (last + Duration::from_secs(secs.max(1))).max(floor)
 }
 
-fn defer_polls_for_error(error: &perch_github::Error, next_auto_poll: &mut tokio::time::Instant) {
-    let perch_github::Error::RateLimited {
+fn defer_polls_for_error(
+    error: &perch_forge::ForgeError,
+    next_auto_poll: &mut tokio::time::Instant,
+) {
+    let perch_forge::ForgeError::RateLimited {
         reset_epoch,
         retry_after_secs,
+        ..
     } = error
     else {
         return;
@@ -16247,7 +16294,10 @@ fn defer_polls_for_error(error: &perch_github::Error, next_auto_poll: &mut tokio
 /// when there is none, or it is the one GitHub just refused.
 async fn adopt_new_token(ctx: &Ctx) -> Option<Session> {
     let credentials = ctx.credentials.clone();
-    let config = ctx.config().clone();
+    let config = ctx.config();
+    if !crate::forges::public_session_enabled(&config) {
+        return None;
+    }
     // `gh auth token` is a subprocess, so off the runtime's threads.
     let token = tokio::task::spawn_blocking(move || (credentials.resolve)(&config))
         .await
@@ -16272,10 +16322,9 @@ async fn adopt_new_token(ctx: &Ctx) -> Option<Session> {
         source: token.source.describe().to_string(),
     };
     tracing::info!(source = %session.source, "github token taken up");
-    ctx.set_session(Some(session.clone()));
-    ctx.preparer.set_token(Some(session.token.clone()));
+    ctx.set_session(Some(session));
     ctx.look_at_host();
-    Some(session)
+    ctx.session()
 }
 
 /// Whether a notification thread ID belongs to a non-GitHub forge (GitHub
@@ -16646,7 +16695,8 @@ async fn look_for_runs(ctx: &Ctx) {
                 threads
                     .iter()
                     .filter(|thread| {
-                        thread.wants_run()
+                        is_legacy_github_repo(&thread.repository.full_name)
+                            && perch_forge_github::wire::workflow_runs::wants_run(thread)
                             && !asked.contains(&(thread.id.clone(), thread.updated_at))
                     })
                     .cloned()
@@ -16786,9 +16836,6 @@ async fn refresh_open_item(ctx: &Ctx, item_id: &str) -> bool {
 }
 
 async fn refresh_open_item_inner(ctx: &Ctx, item_id: &str) -> bool {
-    let Some(github) = ctx.github() else {
-        return false;
-    };
     let open = ctx.slot.lock().ok().and_then(|g| {
         g.as_ref()
             .filter(|c| c.item_id == item_id)
@@ -16798,14 +16845,22 @@ async fn refresh_open_item_inner(ctx: &Ctx, item_id: &str) -> bool {
         return true;
     };
     if let Some(pr) = pull_request {
-        if !is_legacy_github_repo(&pr.repo_full_name) {
+        // Read the snapshot first so checks are requested for its current head.
+        let fresh = if let Some((forge, key)) = ctx.configured_forge_for_repo(&pr.repo_full_name) {
+            let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, pr.number);
+            forge
+                .fetch_change_request(&subject)
+                .await
+                .map_err(|e| e.to_string())
+        } else if let Some(github) = ctx.legacy_github_for_repo(&pr.repo_full_name) {
+            github
+                .fetch_pull_request(&pr.repo_full_name, pr.number)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
             return false;
-        }
-        // The snapshot first, so the checks are for the head GitHub ran.
-        let pr = match github
-            .fetch_pull_request(&pr.repo_full_name, pr.number)
-            .await
-        {
+        };
+        let pr = match fresh {
             Ok(fresh) => {
                 let Some((_, pull_request)) =
                     install_pull_request_snapshot(ctx, item_id, fresh, None)
@@ -16822,11 +16877,8 @@ async fn refresh_open_item_inner(ctx: &Ctx, item_id: &str) -> bool {
         refresh_open_pull_details(ctx, item_id, &pr, None, &[]).await;
     } else if let Some(issue) = issue {
         let (issue, _) = &*issue;
-        if !is_legacy_github_repo(&issue.repo_full_name) {
-            return false;
-        }
         let discussion_generation = ctx.discussion_requests.begin(item_id);
-        return refresh_open_issue(ctx, &github, item_id, issue, discussion_generation)
+        return refresh_open_issue(ctx, item_id, issue, discussion_generation)
             .await
             .is_some();
     }
@@ -16886,11 +16938,11 @@ async fn refresh_open_pull_details(
 /// issue; otherwise whether its conversation was read and kept.
 async fn refresh_open_issue(
     ctx: &Ctx,
-    github: &GitHub,
     item_id: &str,
     issue: &perch_github::Issue,
     discussion_generation: u64,
 ) -> Option<bool> {
+    let source = IssueSource::for_repo(ctx, &issue.repo_full_name, issue.number)?;
     let mut discussion_generation = discussion_generation;
     let mut once_more = true;
     let (issue, comments, events) = loop {
@@ -16898,7 +16950,7 @@ async fn refresh_open_issue(
             issue: fresh,
             conversation,
             read_nodes,
-        } = match fetch_issue_view(github, &issue.repo_full_name, issue.number).await {
+        } = match source.read().await {
             Ok(fetched) => fetched,
             Err(e) => {
                 tracing::info!(item = item_id, error = %e, "could not fetch the issue again");
@@ -17013,6 +17065,94 @@ struct IssueView {
     /// Whether the reactions on the body and whether the reader may edit
     /// it were read. Unless they were, the issue has none and may not.
     read_nodes: bool,
+}
+
+/// The client that owns the issue and its conversation. A configured host
+/// without a working client can still show the last cached snapshot.
+enum IssueSource {
+    Public {
+        github: Arc<GitHub>,
+        repo: String,
+        number: u64,
+    },
+    Configured {
+        forge: Arc<dyn perch_forge::Forge>,
+        key: perch_core::SubjectKey,
+    },
+}
+
+impl IssueSource {
+    fn for_repo(ctx: &Ctx, repo: &str, number: u64) -> Option<Self> {
+        let (forge, repo) = ctx.forge_for_repo(repo)?;
+        if forge.kind() != perch_core::ForgeKind::GitHub {
+            return None;
+        }
+        if crate::forges::uses_public_session(&ctx.config(), forge.kind(), forge.host(), forge.id())
+        {
+            return Some(Self::Public {
+                github: ctx.github()?,
+                repo: repo.path().to_owned(),
+                number,
+            });
+        }
+        Some(Self::Configured {
+            forge,
+            key: perch_core::SubjectKey::new(repo, ItemKind::Issue, number),
+        })
+    }
+
+    async fn read(&self) -> Result<IssueView, String> {
+        match self {
+            Self::Public {
+                github,
+                repo,
+                number,
+            } => fetch_issue_view(github, repo, *number)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Configured { forge, key } => {
+                let issues = forge.issues().ok_or("Provider does not support issues")?;
+                let (issue, discussion) =
+                    tokio::join!(issues.fetch_issue(key), forge.fetch_discussion(key));
+                let mut issue = issue.map_err(|e| e.to_string())?;
+                let conversation = match discussion {
+                    Ok(d) => {
+                        issue.reactions = d.reactions;
+                        issue.viewer_can_update = d.viewer_can_update;
+                        Some((d.comments, d.events))
+                    }
+                    Err(error) => {
+                        tracing::warn!(repo = %key.repo, number = key.number, %error, "could not read the issue conversation");
+                        None
+                    }
+                };
+                Ok(IssueView {
+                    issue,
+                    read_nodes: conversation.is_some(),
+                    conversation,
+                })
+            }
+        }
+    }
+
+    async fn rights(&self) -> Result<perch_core::IssueRights, String> {
+        match self {
+            Self::Public {
+                github,
+                repo,
+                number,
+            } => github
+                .viewer_can_close_issue(repo, *number)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Configured { forge, key } => forge
+                .issues()
+                .ok_or("Provider does not support issues")?
+                .viewer_issue_rights(key)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
 }
 
 /// An issue as GitHub has it now: the issue, its conversation and its
@@ -17481,9 +17621,6 @@ async fn follow_rename(
 /// becomes that pull request's, in the same row. A branch of a local
 /// repository is on nobody's GitHub, and is not asked about.
 async fn attach_pull_requests(ctx: &Ctx) -> bool {
-    let Some(github) = ctx.github() else {
-        return false;
-    };
     let items = ctx
         .with_cache(|c| c.load_items().unwrap_or_default())
         .unwrap_or_default();
@@ -17527,9 +17664,9 @@ async fn attach_pull_requests(ctx: &Ctx) -> bool {
             .collect();
         let mut candidates: Vec<String> = vec![item.repo_full_name.clone()];
         if !others.is_empty() {
-            let item_root = fork_root(ctx, &github, &item.repo_full_name).await;
+            let item_root = fork_root(ctx, &item.repo_full_name).await;
             for r in others {
-                let related = match (&item_root, fork_root(ctx, &github, &r).await) {
+                let related = match (&item_root, fork_root(ctx, &r).await) {
                     (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
                     _ => true,
                 };
@@ -17547,7 +17684,7 @@ async fn attach_pull_requests(ctx: &Ctx) -> bool {
             );
             let etag = ctx.with_cache(|c| c.meta(&key).ok().flatten()).flatten();
             let lookup: Result<perch_github::PullLookup, String> =
-                if let Some((forge, repo_key)) = ctx.non_github_forge_for_repo(&repo) {
+                if let Some((forge, repo_key)) = ctx.configured_forge_for_repo(&repo) {
                     match forge
                         .find_change_for_branch(
                             &repo_key,
@@ -17568,11 +17705,13 @@ async fn attach_pull_requests(ctx: &Ctx) -> bool {
                         }
                         Err(e) => Err(e.to_string()),
                     }
-                } else {
+                } else if let Some(github) = ctx.legacy_github_for_repo(&repo) {
                     github
                         .find_pull_for_branch(&repo, head_owner, &checkout.branch, etag.as_deref())
                         .await
                         .map_err(|e| e.to_string())
+                } else {
+                    continue;
                 };
             match lookup {
                 Ok(perch_github::PullLookup::Unchanged) => {}
@@ -17630,10 +17769,8 @@ async fn attach_pull_requests(ctx: &Ctx) -> bool {
 /// The repository at the top of `repo`'s forks, asked of GitHub once and
 /// kept: what a repository was forked from does not change. `None` when
 /// GitHub could not say, which is asked again next time.
-async fn fork_root(ctx: &Ctx, github: &GitHub, repo: &str) -> Option<String> {
-    if ctx.non_github_forge_for_repo(repo).is_some() {
-        return None;
-    }
+async fn fork_root(ctx: &Ctx, repo: &str) -> Option<String> {
+    let github = ctx.legacy_github_for_repo(repo)?;
     let key = format!("fork_root:{}", repo.to_lowercase());
     if let Some(root) = ctx.with_cache(|c| c.meta(&key).ok().flatten()).flatten() {
         return Some(root);
@@ -17842,9 +17979,9 @@ async fn browse(ctx: &Ctx, query: &str, page: u32) -> Result<perch_github::Searc
     let mut non_github_repos = Vec::new();
     let mut has_github_repo = false;
     for repo in &raw_repos {
-        if let Some(routed) = ctx.non_github_forge_for_repo(repo) {
+        if let Some(routed) = ctx.configured_forge_for_repo(repo) {
             non_github_repos.push(routed);
-        } else if is_legacy_github_repo(repo) {
+        } else if ctx.legacy_github_for_repo(repo).is_some() {
             has_github_repo = true;
         }
     }
@@ -17880,15 +18017,17 @@ async fn browse(ctx: &Ctx, query: &str, page: u32) -> Result<perch_github::Searc
     // also query configured non-GitHub forges and merge results with GitHub.
     let mut extra_hits = Vec::new();
     let mut extra_more = false;
+    let mut queried_configured = false;
     if raw_repos.is_empty() {
         for forge in ctx.forges().iter() {
-            if forge.kind() == perch_core::ForgeKind::GitHub {
+            if crate::forges::uses_public_session(&config, forge.kind(), forge.host(), forge.id()) {
                 continue;
             }
             let mut forge_query = parsed_query.clone();
             forge_query.repos.clear();
             match forge.browse(&forge_query, Some(&cursor)).await {
                 Ok(found) => {
+                    queried_configured = true;
                     extra_more |= found.more;
                     extra_hits.extend(found.hits);
                 }
@@ -17900,7 +18039,7 @@ async fn browse(ctx: &Ctx, query: &str, page: u32) -> Result<perch_github::Searc
     }
 
     let Some(github) = ctx.github() else {
-        if !extra_hits.is_empty() {
+        if queried_configured {
             extra_hits.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
             return Ok(perch_github::SearchPage {
                 hits: extra_hits,
@@ -17967,84 +18106,102 @@ async fn browse(ctx: &Ctx, query: &str, page: u32) -> Result<perch_github::Searc
     }
 }
 
-/// Tell GitHub each thread is Done, in turn. Their rows have left
-/// already; one GitHub refuses comes back. Once GitHub is out of reach or
-/// out of requests the rest would fail the same way, so they are not
-/// tried, and come back too.
-///
-/// Each is read first. GitHub's Done takes no revision: it puts away
-/// whatever the thread holds by then, read, and a Done mark holds through
-/// a read revision, so someone's comment since the last poll would go
-/// with it unseen. A thread GitHub holds newer and unread is not marked:
-/// its row comes back as GitHub has it, as a poll would bring it. A read
-/// that fails counts as the Done failing, which leaves the row in the
-/// inbox rather than risk that. A comment landing between the read and
-/// the Done is still lost; GitHub offers nothing to close that.
-///
-/// `left` is how many rows [`Ctx::dismiss_shown`] left where they were
-/// and said so. Whatever is said here takes that notice's place, so it
-/// counts them again.
-async fn done_notifications(
+/// Legacy action messages carry just a native id. An ambiguous id cannot identify an account.
+fn unique_notification<'a>(threads: &'a [Thread], id: &str) -> Option<&'a Thread> {
+    let mut matching = threads.iter().filter(|thread| thread.id == id);
+    let found = matching.next()?;
+    matching.next().is_none().then_some(found)
+}
+
+fn notification_forge(
     ctx: &Ctx,
-    github: &GitHub,
-    held: Vec<(String, Option<Thread>)>,
-    left: usize,
-) {
+    thread: &Thread,
+) -> Result<Arc<dyn perch_forge::Forge>, perch_forge::ForgeError> {
+    let repo = &thread.repository.full_name;
+    let (forge, _) = ctx.forge_for_repo(repo).ok_or_else(|| {
+        perch_forge::ForgeError::NotFound(format!(
+            "no configured forge for notification repository {repo}"
+        ))
+    })?;
+    Ok(forge)
+}
+
+async fn ignore_notification(ctx: &Ctx, thread_id: &str) -> Result<(), perch_forge::ForgeError> {
+    let thread = ctx
+        .notifications
+        .lock()
+        .ok()
+        .and_then(|threads| unique_notification(&threads, thread_id).cloned())
+        .ok_or_else(|| {
+            perch_forge::ForgeError::NotFound("notification origin unavailable".into())
+        })?;
+    let forge = notification_forge(ctx, &thread)?;
+    let notifications = forge
+        .notifications()
+        .ok_or(perch_forge::ForgeError::Unsupported("notifications"))?;
+    let id = perch_core::RemoteId::new(thread_id);
+    notifications.ignore(&id).await?;
+    // Ignoring a GitHub subscription and removing the thread from the inbox
+    // are two operations. GitLab completes the To-Do as part of ignore.
+    if forge.kind() == perch_core::ForgeKind::GitHub {
+        notifications.mark_done(&id).await?;
+    }
+    ctx.dismiss_threads(&[thread]);
+    Ok(())
+}
+
+async fn dismiss_at_forge(
+    forge: &dyn perch_forge::Forge,
+    was: &Thread,
+) -> Result<Option<Thread>, perch_forge::ForgeError> {
+    let notifications = forge
+        .notifications()
+        .ok_or(perch_forge::ForgeError::Unsupported("notifications"))?;
+    let id = perch_core::RemoteId::new(&was.id);
+    if let Some(now) = notifications.fetch_notification(&id).await? {
+        if unseen_since(&now, was.updated_at) {
+            return Ok(Some(revised(now, was)));
+        }
+    }
+    notifications.mark_done(&id).await?;
+    Ok(None)
+}
+
+/// Restore optimistic dismissals when the owning forge cannot apply them.
+/// GitHub's Done accepts no revision, so a fresh unread revision is returned
+/// to the inbox before sending that mutation.
+async fn done_notifications(ctx: &Ctx, held: Vec<Thread>, left: usize) {
     let mut failure = None;
     let mut refused = Vec::new();
     let mut unseen = Vec::new();
-    let mut rest = held.into_iter();
-    while let Some((thread_id, marked)) = rest.next() {
-        if thread_id.starts_with("gl:todo:") {
-            let mut ok = true;
-            for forge in ctx.forges().iter() {
-                if forge.kind() == perch_core::ForgeKind::GitLab {
-                    if let Some(notifs) = forge.notifications() {
-                        if let Err(e) = notifs
-                            .mark_done(&perch_core::RemoteId::new(&thread_id))
-                            .await
-                        {
-                            tracing::warn!(thread = %thread_id, error = %e, "could not mark GitLab todo done");
-                            ok = false;
-                        }
-                    }
-                }
+    let mut stopped = std::collections::HashSet::new();
+    for thread in held {
+        let result = match notification_forge(ctx, &thread) {
+            Ok(forge) if stopped.contains(forge.id()) => {
+                refused.push(thread);
+                continue;
             }
-            if !ok {
-                refused.push((thread_id, marked));
-            }
-            continue;
-        }
-        let result = match &marked {
-            // Perch held no revision of it, so there is none to compare.
-            None => github.mark_thread_done(&thread_id).await,
-            Some(was) => match github.fetch_thread(&thread_id).await {
-                Ok(now) if unseen_since(&now, was.updated_at) => {
-                    tracing::info!(
-                        thread = %thread_id,
-                        marked_at = %was.updated_at,
-                        updated_at = %now.updated_at,
-                        "not marked done: GitHub has newer unread activity"
-                    );
-                    unseen.push(revised(now, was));
-                    continue;
+            Ok(forge) => {
+                let result = dismiss_at_forge(forge.as_ref(), &thread).await;
+                if matches!(
+                    result,
+                    Err(perch_forge::ForgeError::RateLimited { .. }
+                        | perch_forge::ForgeError::Network(_))
+                ) {
+                    stopped.insert(forge.id().clone());
                 }
-                Ok(_) => github.mark_thread_done(&thread_id).await,
-                Err(e) => Err(e),
-            },
+                result
+            }
+            Err(error) => Err(error),
         };
-        let Err(e) = result else {
-            continue;
-        };
-        tracing::warn!(thread = %thread_id, error = %e, "could not mark notification done");
-        let stop = matches!(
-            e,
-            perch_github::Error::RateLimited { .. } | perch_github::Error::Network(_)
-        );
-        failure = Some(e);
-        refused.push((thread_id, marked));
-        if stop {
-            refused.extend(rest.by_ref());
+        match result {
+            Ok(Some(revision)) => unseen.push(revision),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(thread = %thread.id, %error, "could not mark notification done");
+                failure = Some(error);
+                refused.push(thread);
+            }
         }
     }
     if !refused.is_empty() {
@@ -18198,7 +18355,7 @@ async fn resolve_reference(
     if let Some(kind) = kind {
         return Ok(kind);
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(repo_full_name) else {
         return Err("A GitHub token is required to open it".into());
     };
     match github.subject_kind(repo_full_name, number).await {
@@ -18298,50 +18455,31 @@ async fn read_subject_notifications(ctx: &Ctx, repo_full_name: &str, kind: ItemK
         if !ctx.prepare_notification_open(&thread) {
             continue;
         }
-        // Without a token there is no inbox to keep in step; the open
-        // itself says so.
-        let Some(github) = ctx.github() else {
-            continue;
-        };
         if ctx.claim_notification_read(&thread.id) {
-            mark_read_on_github(ctx, &github, &thread.id).await;
+            mark_notification_read(ctx, &thread).await;
         }
     }
 }
 
-/// Ask GitHub to mark a thread read, one the caller has claimed, and
-/// follow its row when it has.
-async fn mark_read_on_github(ctx: &Ctx, github: &GitHub, thread_id: &str) {
-    let result: Result<(), String> = if thread_id.starts_with("gl:todo:") {
-        let mut res = Ok(());
-        for forge in ctx.forges().iter() {
-            if forge.kind() == perch_core::ForgeKind::GitLab {
-                if let Some(notifs) = forge.notifications() {
-                    if let Err(e) = notifs
-                        .mark_read(&perch_core::RemoteId::new(thread_id))
-                        .await
-                    {
-                        res = Err(e.to_string());
-                    }
-                }
-            }
-        }
-        res
-    } else {
-        github
-            .mark_thread_read(thread_id)
-            .await
-            .map_err(|e| e.to_string())
-    };
+/// A remote thread id is meaningful only at its originating forge.
+async fn send_notification_read(ctx: &Ctx, thread: &Thread) -> Result<(), perch_forge::ForgeError> {
+    let forge = notification_forge(ctx, thread)?;
+    forge
+        .notifications()
+        .ok_or(perch_forge::ForgeError::Unsupported("notifications"))?
+        .mark_read(&perch_core::RemoteId::new(&thread.id))
+        .await
+}
+
+/// Update a claimed thread and release the claim even if its provider disappeared.
+async fn mark_notification_read(ctx: &Ctx, thread: &Thread) {
+    let result = send_notification_read(ctx, thread).await;
     if let Ok(mut reading) = ctx.reading_notifications.lock() {
-        reading.remove(thread_id);
+        reading.remove(&thread.id);
     }
     match result {
-        Ok(()) => ctx.notification_read(thread_id),
-        Err(e) => {
-            tracing::warn!(thread = %thread_id, error = %e, "could not mark notification read");
-            ctx.notice(format!("Could not mark the notification read: {e}"));
-        }
+        Ok(()) => ctx.notification_read(&thread.id, &thread.repository.full_name),
+        Err(e) => ctx.notice(format!("Could not mark the notification read: {e}")),
     }
 }
 
@@ -18396,7 +18534,8 @@ async fn open_issue(ctx: &Ctx, repo_full_name: String, number: u64, navigation_i
     // Whether what shows now is the kept snapshot, to be fetched again
     // once it does.
     let mut refetch = false;
-    let (issue, comments, timeline, offline) = match (snapshot, ctx.github()) {
+    let source = IssueSource::for_repo(ctx, &repo_full_name, number);
+    let (issue, comments, timeline, offline) = match (snapshot, source.as_ref()) {
         (Some(snapshot), Some(_)) => {
             refetch = true;
             (snapshot, kept, kept_events, false)
@@ -18407,7 +18546,7 @@ async fn open_issue(ctx: &Ctx, repo_full_name: String, number: u64, navigation_i
         }
         // Never kept, the issue has nothing to fall back on for reactions
         // and leave to edit the fetch could not read.
-        (None, Some(github)) => match fetch_issue_view(&github, &repo_full_name, number).await {
+        (None, Some(source)) => match source.read().await {
             Ok(IssueView {
                 issue,
                 conversation: Some((comments, timeline)),
@@ -18682,6 +18821,13 @@ const HOME_REFRESH: Duration = Duration::from_secs(60);
 /// is.
 async fn prepare_issue_home(ctx: &Ctx, repo: &RepoId, force: bool) {
     let key = repo.full_name().to_lowercase();
+    // The legacy home fetch can only authenticate the public GitHub account.
+    if ctx.legacy_github_for_repo(&key).is_none() {
+        if force {
+            ctx.notice("Fetching the issue checkout is unavailable for this forge");
+        }
+        return;
+    }
     let due = ctx.homes_refreshed.lock().is_ok_and(|mut refreshed| {
         let due = force
             || refreshed
@@ -18843,7 +18989,7 @@ async fn open_pull_request(
         .as_ref()
         .and_then(|item| Some((item.clone(), item.pull_request()?.clone())));
     let (pull_request, source) = if let Some((forge, key)) =
-        ctx.non_github_forge_for_repo(&repo_full_name)
+        ctx.configured_forge_for_repo(&repo_full_name)
     {
         let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, number);
         match forge.fetch_change_request(&subject).await {
@@ -18859,7 +19005,7 @@ async fn open_pull_request(
             Err(e) => fail!("{e}"),
         }
     } else {
-        match (kept, ctx.github()) {
+        match (kept, ctx.legacy_github_for_repo(&repo_full_name)) {
             (Some((_, snapshot)), Some(_)) if on_disk => (snapshot, PullSource::Kept),
             (Some((_, snapshot)), None) if on_disk => {
                 ctx.notice("Offline; opening the checkout as it was last fetched");
@@ -19051,10 +19197,10 @@ const PARTIAL_CLONE_OVER_KB: u64 = 500 * 1024;
 /// already there stays as it was made.
 async fn size_up_clone(ctx: &Ctx, repo: &RepoId) {
     let identity = repo.full_name();
-    if !is_legacy_github_repo(&identity) || ctx.preparer.store().has_bare_clone(repo) {
+    if ctx.preparer.store().has_bare_clone(repo) {
         return;
     }
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&identity) else {
         return;
     };
     match github.repository_size_kb(&identity).await {
@@ -19336,7 +19482,7 @@ fn refetch_opened_pull_request<'a>(
     navigation_id: u64,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        let Some(github) = ctx.github() else {
+        let Some(github) = ctx.legacy_github_for_repo(&shown.repo_full_name) else {
             return;
         };
         let pr = match github
@@ -21400,7 +21546,7 @@ async fn conflicts_by_committer(ctx: &Ctx, item: &Item) -> Result<bool, String> 
         .pull_request()
         .ok_or("Only a pull request has conflicts to resolve")?;
     let github = ctx
-        .github()
+        .legacy_github_for_repo(&pr.repo_full_name)
         .ok_or("A GitHub token is required to resolve conflicts")?;
     let overview = github
         .fetch_pull_request_overview(&pr.repo_full_name, pr.number)
@@ -25045,7 +25191,8 @@ mod tests {
         let now = tokio::time::Instant::now();
         let mut next = now + Duration::from_secs(10);
         defer_polls_for_error(
-            &perch_github::Error::RateLimited {
+            &perch_forge::ForgeError::RateLimited {
+                forge: perch_core::ForgeId::new("github"),
                 reset_epoch: None,
                 retry_after_secs: Some(3_600),
             },
@@ -25589,6 +25736,116 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn notification_actions_use_the_origin_for_every_subject_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (public, public_requests) = serve("500 Internal Server Error", "");
+        let (ctx, _events) = ctx(dir.path(), &public, &[]);
+        let (enterprise, enterprise_requests) = serve_by_method(|method, path, _| match method {
+            "GET" if path.ends_with("/7") => answering(&thread("7", "seven")),
+            "DELETE" => ("204 No Content", String::new()),
+            "PATCH" => ("205 Reset Content", String::new()),
+            "PUT" => ("200 OK", "{}".into()),
+            _ => ("404 Not Found", String::new()),
+        });
+        let (gitlab, gitlab_requests) = serve("200 OK", "{}");
+        let (unrelated, unrelated_requests) = serve("200 OK", "{}");
+        let config = Config::parse(&format!(
+            r#"
+            [forge.providers.work]
+            kind = "github"
+            host = "work.example"
+            api_url = "{enterprise}/api/v3"
+            [forge.providers.work.auth]
+            token = "enterprise-token"
+
+            [forge.providers.team]
+            kind = "gitlab"
+            host = "team.example"
+            api_url = "{gitlab}/api/v4"
+            [forge.providers.team.auth]
+            token = "gitlab-token"
+
+            [forge.providers.other]
+            kind = "gitlab"
+            host = "other.example"
+            api_url = "{unrelated}/api/v4"
+            [forge.providers.other.auth]
+            token = "other-token"
+        "#
+        ))
+        .unwrap();
+        // Install the registry without triggering unrelated background viewer probes.
+        let (registry, _) = crate::forges::build_registry(&config, ctx.github());
+        *ctx.config.write().unwrap() = Arc::new(config);
+        ctx.forges.write().unwrap().registry = Arc::new(registry);
+        let mut pr = thread("7", "seven");
+        pr.repository.full_name = "work.example/a/b".into();
+        let mut issue = pr.clone();
+        issue.subject.kind = SubjectKind::Issue;
+        let mut check = pr.clone();
+        check.subject.kind = SubjectKind::CheckSuite;
+        for notification in [&pr, &issue, &check] {
+            send_notification_read(&ctx, notification).await.unwrap();
+        }
+        ctx.replace_notifications(vec![pr.clone()], None);
+        let (held, left) = ctx.dismiss_shown(&[(pr.id.clone(), pr.updated_at)]);
+        done_notifications(&ctx, held, left).await;
+        let mut another = pr.clone();
+        another.id = "9".into();
+        ctx.replace_notifications(vec![another.clone()], None);
+        ignore_notification(&ctx, &another.id).await.unwrap();
+        let mut todo = pr.clone();
+        todo.repository.full_name = "team.example/a/b".into();
+        todo.id = "gl:todo:2".into();
+        ctx.replace_notifications(vec![todo.clone()], None);
+        ignore_notification(&ctx, &todo.id).await.unwrap();
+        todo.id = "gl:todo:3".into();
+        send_notification_read(&ctx, &todo).await.unwrap();
+        todo.id = "gl:todo:4".into();
+        ctx.replace_notifications(vec![todo.clone()], None);
+        let (held, left) = ctx.dismiss_shown(&[(todo.id.clone(), todo.updated_at)]);
+        done_notifications(&ctx, held, left).await;
+        assert_eq!(
+            *gitlab_requests.lock().unwrap(),
+            [
+                "/api/v4/todos/2/mark_as_done",
+                "/api/v4/todos/3/mark_as_done",
+                "/api/v4/todos/4/mark_as_done",
+            ]
+        );
+        assert!(unrelated_requests.lock().unwrap().is_empty());
+        assert_eq!(
+            *enterprise_requests.lock().unwrap(),
+            [
+                "/api/v3/notifications/threads/7",
+                "/api/v3/notifications/threads/7",
+                "/api/v3/notifications/threads/7",
+                "/api/v3/notifications/threads/7",
+                "/api/v3/notifications/threads/7",
+                "/api/v3/notifications/threads/9/subscription",
+                "/api/v3/notifications/threads/9",
+            ]
+        );
+        assert!(public_requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn notification_actions_with_a_removed_origin_leave_the_row_and_public_api_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (public, public_requests) = serve("200 OK", "{}");
+        let (ctx, _events) = ctx(dir.path(), &public, &[]);
+        let mut pr = thread("7", "seven");
+        pr.repository.full_name = "removed.example/a/b".into();
+        ctx.replace_notifications(vec![pr.clone()], None);
+        assert!(send_notification_read(&ctx, &pr).await.is_err());
+        assert!(ignore_notification(&ctx, &pr.id).await.is_err());
+        let (held, left) = ctx.dismiss_shown(&[(pr.id.clone(), pr.updated_at)]);
+        done_notifications(&ctx, held, left).await;
+        assert_eq!(*ctx.notifications.lock().unwrap(), [pr]);
+        assert!(public_requests.lock().unwrap().is_empty());
+    }
+
     /// An open from Notifications marks the thread read beside the open of
     /// its subject, which would mark it too: GitHub is asked once.
     #[tokio::test]
@@ -25607,8 +25864,7 @@ mod tests {
             "the subject's open left it to the first"
         );
 
-        let github = ctx.github().unwrap();
-        mark_read_on_github(&ctx, &github, "7").await;
+        mark_notification_read(&ctx, &opened).await;
         assert_eq!(
             asked.lock().unwrap().as_slice(),
             ["/notifications/threads/7"]
@@ -25630,7 +25886,7 @@ mod tests {
         let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
         let stale = thread("7", "seven");
         ctx.replace_notifications(vec![stale.clone()], Some("first"));
-        ctx.notification_read("7");
+        ctx.notification_read("7", "a/b");
         let read = ctx.notifications.lock().unwrap()[0].clone();
         assert!(!read.unread && read.local_read);
         let read_at = read.last_read_at.expect("read now");
@@ -25668,7 +25924,7 @@ mod tests {
         assert!(ctx.notifications.lock().unwrap()[0].unread);
 
         // Newer activity is a new revision, unread as GitHub says.
-        ctx.notification_read("7");
+        ctx.notification_read("7", "a/b");
         let mut newer = stale;
         newer.updated_at = "2026-09-18T18:00:00Z".parse().unwrap();
         ctx.replace_notifications(vec![newer], Some("fifth"));
@@ -25915,8 +26171,7 @@ mod tests {
         );
 
         // Nothing answers: the first fails, and the second is not tried.
-        let github = ctx.github().unwrap();
-        done_notifications(&ctx, &github, held, 0).await;
+        done_notifications(&ctx, held, 0).await;
         assert_eq!(*ctx.notifications.lock().unwrap(), inbox, "back in place");
         assert!(ctx
             .with_cache(|cache| cache.load_done_threads().unwrap())
@@ -25947,9 +26202,28 @@ mod tests {
         (base, move || asked.lock().unwrap().clone())
     }
 
+    fn notification_payload(thread: &Thread) -> serde_json::Value {
+        serde_json::json!({
+            "id": thread.id,
+            "unread": thread.unread,
+            "reason": thread.reason,
+            "updated_at": thread.updated_at,
+            "last_read_at": thread.last_read_at,
+            "subject": thread.subject,
+            "repository": {
+                "full_name": thread.repository.full_name,
+                "owner": { "avatar_url": thread.repository.owner_avatar_url },
+            },
+        })
+    }
+
+    fn notification_list(threads: &[Thread]) -> String {
+        serde_json::Value::Array(threads.iter().map(notification_payload).collect()).to_string()
+    }
+
     /// A thread as GitHub's single-thread endpoint answers it.
     fn answering(thread: &Thread) -> (&'static str, String) {
-        ("200 OK", serde_json::to_string(thread).unwrap())
+        ("200 OK", notification_payload(thread).to_string())
     }
 
     const NEW_ACTIVITY: &str = "The notification has new activity, so it was not marked Done";
@@ -25975,7 +26249,7 @@ mod tests {
             ("7".to_string(), seven.updated_at),
             ("8".to_string(), eight.updated_at),
         ]);
-        assert_eq!(held, vec![("8".to_string(), Some(eight.clone()))]);
+        assert_eq!(held, vec![eight.clone()]);
         assert_eq!(*ctx.notifications.lock().unwrap(), vec![newer.clone()]);
         assert_eq!(
             ctx.with_cache(|cache| cache.load_done_threads().unwrap())
@@ -25999,8 +26273,7 @@ mod tests {
         // Nothing is asked of GitHub about the one that stayed, and with
         // nothing more to say its notice stands.
         assert_eq!(left, 1);
-        let github = ctx.github().unwrap();
-        done_notifications(&ctx, &github, held, left).await;
+        done_notifications(&ctx, held, left).await;
         assert_eq!(
             asked(),
             [
@@ -26045,8 +26318,7 @@ mod tests {
         let (held, left) = ctx.dismiss_shown(&shown);
         assert_eq!(left, 1);
         assert_eq!(notices(&received), [NEW_ACTIVITY]);
-        let github = ctx.github().unwrap();
-        done_notifications(&ctx, &github, held, left).await;
+        done_notifications(&ctx, held, left).await;
         assert_eq!(
             notices(&received),
             ["2 notifications have new activity, so they were not marked Done"]
@@ -26070,7 +26342,7 @@ mod tests {
         received.try_iter().for_each(drop);
 
         let (held, _) = ctx.dismiss_shown(&[("7".to_string(), seven.updated_at)]);
-        assert_eq!(held, vec![("7".to_string(), Some(own.clone()))]);
+        assert_eq!(held, vec![own.clone()]);
         assert!(ctx.notifications.lock().unwrap().is_empty());
         assert!(!received
             .try_iter()
@@ -26109,7 +26381,7 @@ mod tests {
         received.try_iter().for_each(drop);
 
         let (held, _) = ctx.dismiss_shown(&[("7".to_string(), seven.updated_at)]);
-        assert_eq!(held, vec![("7".to_string(), Some(reminded))]);
+        assert_eq!(held, vec![reminded]);
         assert!(ctx.notifications.lock().unwrap().is_empty());
         assert!(!received
             .try_iter()
@@ -26148,8 +26420,7 @@ mod tests {
         );
         received.try_iter().for_each(drop);
 
-        let github = ctx.github().unwrap();
-        done_notifications(&ctx, &github, held, left).await;
+        done_notifications(&ctx, held, left).await;
         assert_eq!(asked(), ["GET /notifications/threads/7"], "and no Done");
         newer.last_read_at = marked.last_read_at;
         newer.subject_snapshot = marked.subject_snapshot.clone();
@@ -26198,8 +26469,7 @@ mod tests {
         ctx.replace_notifications(vec![marked.clone()], Some("first"));
 
         let (held, left) = ctx.dismiss_shown(&[("7".to_string(), marked.updated_at)]);
-        let github = ctx.github().unwrap();
-        done_notifications(&ctx, &github, held, left).await;
+        done_notifications(&ctx, held, left).await;
         assert_eq!(
             asked(),
             [
@@ -26240,8 +26510,7 @@ mod tests {
         let (held, left) = ctx.dismiss_shown(&[("7".to_string(), marked.updated_at)]);
         assert_eq!(ctx.notifications.lock().unwrap().len(), 2);
         received.try_iter().for_each(drop);
-        let github = ctx.github().unwrap();
-        done_notifications(&ctx, &github, held, left).await;
+        done_notifications(&ctx, held, left).await;
 
         assert_eq!(asked(), ["GET /notifications/threads/7"]);
         assert_eq!(*ctx.notifications.lock().unwrap(), inbox, "back in place");
@@ -26291,8 +26560,7 @@ mod tests {
         assert_eq!(held.len(), 3);
         assert!(ctx.notifications.lock().unwrap().is_empty());
         received.try_iter().for_each(drop);
-        let github = ctx.github().unwrap();
-        done_notifications(&ctx, &github, held, left).await;
+        done_notifications(&ctx, held, left).await;
 
         assert_eq!(
             asked(),
@@ -26392,7 +26660,7 @@ mod tests {
         ctx.replace_notifications(vec![thread("7", "seven")], Some("first"));
         received.try_iter().for_each(drop);
 
-        let edit: fn(&Ctx) = |ctx| ctx.notification_read("7");
+        let edit: fn(&Ctx) = |ctx| ctx.notification_read("7", "a/b");
         let poll: fn(&Ctx) = |ctx| {
             ctx.replace_notifications(vec![thread("7", "seven")], Some("second"));
         };
@@ -27793,15 +28061,12 @@ mod tests {
         let item = store_editable_issue(&ctx, 8);
         store_commented_discussion(&ctx, &item);
         open_issue_in_slot(&ctx, &item);
-        let github = ctx.github().unwrap();
-
         let older_read = ctx.discussion_requests.begin(&item.id);
         update_github_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
         delete_github_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
         let _: Vec<Event> = received.try_iter().collect();
         stale.store(true, std::sync::atomic::Ordering::SeqCst);
-        let read =
-            refresh_open_issue(&ctx, &github, &item.id, item.issue().unwrap(), older_read).await;
+        let read = refresh_open_issue(&ctx, &item.id, item.issue().unwrap(), older_read).await;
 
         assert_eq!(read, Some(false));
         let row = ctx.item(&item.id).unwrap();
@@ -28053,7 +28318,6 @@ mod tests {
         let item = store_editable_issue(&ctx, 8);
         store_commented_discussion(&ctx, &item);
         open_issue_in_slot(&ctx, &item);
-        let github = ctx.github().unwrap();
         let mut posted = kept_discussion(&ctx, &item.id).unwrap().comments[0].clone();
         posted.id = 2;
         posted.node_id = "IC_2".into();
@@ -28061,8 +28325,7 @@ mod tests {
 
         let older_read = ctx.discussion_requests.begin(&item.id);
         show_posted_issue_comment(&ctx, &item.id, &posted).await;
-        let read =
-            refresh_open_issue(&ctx, &github, &item.id, item.issue().unwrap(), older_read).await;
+        let read = refresh_open_issue(&ctx, &item.id, item.issue().unwrap(), older_read).await;
 
         assert_eq!(read, Some(true));
         let kept = kept_discussion(&ctx, &item.id).unwrap();
@@ -28208,7 +28471,6 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &base, &[]);
-        let github = ctx.github().unwrap();
         let has_the_post = |item: &Item| {
             let kept = kept_discussion(&ctx, &item.id).unwrap();
             kept.comments.iter().any(|c| c.node_id == "IC_2")
@@ -28229,8 +28491,7 @@ mod tests {
         let _: Vec<Event> = received.try_iter().collect();
         let older_read = ctx.discussion_requests.begin(&issue.id);
         set_reaction(&ctx, &issue.id, "IC_1", ReactionKind::ThumbsUp, true).await;
-        let read =
-            refresh_open_issue(&ctx, &github, &issue.id, issue.issue().unwrap(), older_read).await;
+        let read = refresh_open_issue(&ctx, &issue.id, issue.issue().unwrap(), older_read).await;
         assert_eq!(read, Some(true));
         assert!(has_the_post(&issue));
         let events: Vec<Event> = received.try_iter().collect();
@@ -34524,7 +34785,7 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let old = thread("7", "stale");
         let incoming = thread("8", "current");
-        let body = serde_json::to_string(&vec![incoming.clone()]).unwrap();
+        let body = notification_list(std::slice::from_ref(&incoming));
         let (base, _paths) = serve_by_request(move |_path, headers| {
             if if_none_match(headers).is_some() {
                 ("304 Not Modified", String::new())
@@ -34614,7 +34875,7 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let page = |ids: std::ops::RangeInclusive<u32>| {
             let threads: Vec<Thread> = ids.map(|id| thread(&id.to_string(), "listed")).collect();
-            serde_json::to_string(&threads).unwrap()
+            notification_list(&threads)
         };
         let (first, second) = (page(1..=50), page(51..=52));
         let tags = Arc::new(Mutex::new(Vec::new()));
@@ -34665,7 +34926,7 @@ read eof || true
     #[tokio::test]
     async fn a_changed_poll_short_of_a_page_replaces_the_inbox_and_the_done_list() {
         let dir = tempfile::tempdir().unwrap();
-        let body = serde_json::to_string(&vec![thread("10", "ten"), thread("8", "eight")]).unwrap();
+        let body = notification_list(&[thread("10", "ten"), thread("8", "eight")]);
         let (base, paths) = serve_by_path(move |path| {
             if path.starts_with("/notifications") {
                 (OK_TAGGED_SECOND, body.clone())
@@ -35615,7 +35876,7 @@ read eof || true
                 .map(|run| run.html_url.as_str()),
             Some("https://github.com/a/b/actions/runs/2")
         );
-        assert!(carried.wants_run());
+        assert!(perch_forge_github::wire::workflow_runs::wants_run(&carried));
         look_for_runs(&ctx).await;
         assert_eq!(paths.lock().unwrap().len(), asked + 2);
         assert_eq!(
@@ -35789,7 +36050,7 @@ read eof || true
     async fn a_refused_token_is_looked_for_again_and_the_new_one_tried_in_the_same_poll() {
         let dir = tempfile::tempdir().unwrap();
         let incoming = thread("8", "current");
-        let body = serde_json::to_string(&vec![incoming.clone()]).unwrap();
+        let body = notification_list(std::slice::from_ref(&incoming));
         let (base, paths) = serve_accepting("rotated", body);
         let (mut ctx, received) = ctx(dir.path(), &base, &[]);
         resolving(&mut ctx, &base, "rotated");
@@ -39728,6 +39989,203 @@ model = \"opus\"\n",
         assert!(archived.is_err(), "the pull request's own archive waits");
     }
 
+    #[tokio::test]
+    async fn configured_public_github_owns_refresh_and_never_adopts_the_ambient_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ambient, ambient_paths) = serve("404 Not Found", "{}");
+        let (configured, configured_paths) = serve_by_request(|path, headers| {
+            assert!(headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("authorization: Bearer work-token")));
+            match path {
+                "/user" => ("200 OK", r#"{"login":"work"}"#.into()),
+                "/repos/a/b/pulls/7" => ("200 OK", opened_pull(7, "h", "open")),
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let (mut ctx, received) = ctx(dir.path(), &ambient, &[]);
+        let ambient_session = ctx.session().unwrap();
+        ctx.preparer.set_token(Some(ambient_session.token.clone()));
+        let consulted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resolver_called = consulted.clone();
+        ctx.credentials = Arc::new(Credentials {
+            resolve: Box::new(move |_| {
+                resolver_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                None
+            }),
+            build: Box::new(GitHub::new),
+        });
+        let config = Config::parse(&format!(
+            r#"
+            [forge.providers.work]
+            kind = "github"
+            host = "github.com"
+            api_url = "{configured}"
+            graphql_url = "{configured}/graphql"
+            [forge.providers.work.auth]
+            token = "work-token"
+        "#
+        ))
+        .unwrap();
+        ctx.replace_config(config.clone());
+        assert!(ctx.session.read().unwrap().is_none());
+        assert!(adopt_new_token(&ctx).await.is_none());
+        assert!(!consulted.load(std::sync::atomic::Ordering::SeqCst));
+        ctx.preparer
+            .git()
+            .run(
+                None,
+                [
+                    "-c",
+                    r#"alias.check-credential=!test -z "$PERCH_GIT_TOKEN""#,
+                    "check-credential",
+                ],
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("git stopped receiving the ambient token");
+        let item = store_pull(&ctx, 7);
+        open_in_slot(&ctx, &item);
+        assert!(refresh_open_item(&ctx, &item.id).await);
+        assert!(configured_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/repos/a/b/pulls/7"));
+
+        let mut broken = config;
+        broken.forge.providers.get_mut("work").unwrap().api_url = Some("invalid-url".into());
+        ctx.replace_config(broken);
+        // A credential refresh begun before Settings changed may finish afterward.
+        ctx.set_session(Some(ambient_session));
+        assert!(ctx.session.read().unwrap().is_none());
+        assert!(ctx.forge_for_repo("a/b").is_none());
+        let _ = received.try_iter().count();
+        assert!(!refresh_open_item(&ctx, &item.id).await);
+        post_issue_comment(&ctx, &item.id, 3, "comment for work").await;
+        assert!(received
+            .try_iter()
+            .any(|e| matches!(e, Event::IssueCommentPosted { result: Err(_), .. })));
+        refresh_item_states(&ctx).await;
+        recheck_open_subjects(&ctx).await;
+        assert!(ambient_paths.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_enterprise_issue_opens_and_refreshes_without_a_public_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (public, public_paths) = serve_by_path(|_| ("404 Not Found", "{}".into()));
+        let refreshed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fresh = refreshed.clone();
+        let (enterprise, enterprise_paths) = serve_by_request(move |path, headers| {
+            if !headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("authorization: Bearer enterprise-token"))
+            {
+                return ("401 Unauthorized", "{}".into());
+            }
+            match path.split('?').next().unwrap() {
+                "/user" => ("200 OK", r#"{"login":"reader"}"#.into()),
+                "/repos/a/b/issues/5" => {
+                    let title = if fresh.load(std::sync::atomic::Ordering::SeqCst) {
+                        "refreshed"
+                    } else {
+                        "opened"
+                    };
+                    ("200 OK", serde_json::json!({"number":5,"title":title,"updated_at":"2026-09-20T00:00:00Z"}).to_string())
+                }
+                "/repos/a/b/issues/5/comments" => (
+                    "200 OK",
+                    r#"[{"id":1,"body":"on Enterprise","created_at":"2026-09-19T00:00:00Z"}]"#
+                        .into(),
+                ),
+                "/notifications/threads/7" => ("205 Reset Content", String::new()),
+                "/repos/a/b/issues/5/timeline" => ("200 OK", "[]".into()),
+                _ => ("404 Not Found", "{}".into()),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &public, &[]);
+        let public_session = ctx.session();
+        let config = Config::parse(&format!(
+            r#"
+            [forge.providers.corp]
+            kind = "github"
+            host = "work.example"
+            api_url = "{enterprise}"
+            graphql_url = "{enterprise}/graphql"
+            [forge.providers.corp.auth]
+            token = "enterprise-token"
+        "#
+        ))
+        .unwrap();
+        *ctx.config.write().unwrap() = Arc::new(config);
+        ctx.set_session(None);
+        let repo = "work.example/a/b";
+        let mut notice = thread("7", "work issue");
+        notice.subject.kind = SubjectKind::Issue;
+        notice.subject.url = Some(format!("{enterprise}/repos/a/b/issues/5"));
+        notice.repository.full_name = repo.into();
+        ctx.replace_notifications(vec![notice], None);
+        let open = || {
+            open_subject(
+                &ctx,
+                repo.to_string(),
+                ItemKind::Issue,
+                5,
+                ctx.navigation_requests.begin_current(),
+            )
+        };
+        open().await;
+        let (item, issue, comments) = received
+            .try_iter()
+            .find_map(|e| match e {
+                Event::IssueReady {
+                    item,
+                    issue,
+                    comments,
+                    offline: false,
+                    ..
+                } => Some((item, issue, comments)),
+                _ => None,
+            })
+            .expect("issue opened from Enterprise");
+        assert_eq!(item.repo_full_name, repo);
+        assert_eq!(issue.repo_full_name, repo);
+        assert_eq!(issue.title, "opened");
+        assert_eq!(comments[0].body, "on Enterprise");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctx.notifications.lock().unwrap()[0].unread {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Enterprise notification marked read");
+        assert!(enterprise_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/notifications/threads/7"));
+        refreshed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(refresh_open_item(&ctx, &item.id).await);
+        assert_eq!(
+            ctx.item(&item.id).unwrap().issue().unwrap().title,
+            "refreshed"
+        );
+        assert!(enterprise_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| !p.contains("/pulls/")));
+
+        // Even with a working public session, a removed Enterprise provider
+        // leaves this cached issue offline and its repository name private.
+        *ctx.config.write().unwrap() = Arc::new(Config::default());
+        ctx.set_session(public_session);
+        open().await;
+        assert!(received.try_iter().any(|e| matches!(e, Event::IssueReady { issue, offline: true, .. } if issue.title == "refreshed")));
+        assert!(public_paths.lock().unwrap().iter().all(|p| p == "/user"));
+    }
+
     /// An issue read before shows at once, as it was kept: GitHub's answer
     /// follows into the open view and onto its row, and the home checkout
     /// questions run in is made after, not before.
@@ -39891,10 +40349,12 @@ model = \"opus\"\n",
     /// it go, and then has the pull request at whatever `head` holds.
     fn held_pull(number: u64, head: Arc<Mutex<String>>) -> (String, std::sync::mpsc::Sender<()>) {
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = Mutex::new(held);
+        let first_read = std::sync::Once::new();
         let (base, _paths) = serve_by_path(move |path| {
             if path == format!("/repos/a/b/pulls/{number}") {
-                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                first_read.call_once(|| {
+                    let _ = held.recv_timeout(Duration::from_secs(10));
+                });
                 ("200 OK", opened_pull(number, &head.lock().unwrap(), "open"))
             } else {
                 ("404 Not Found", r#"{"message":"Not Found"}"#.into())

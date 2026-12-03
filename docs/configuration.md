@@ -37,7 +37,7 @@ change `token`, `worktrees_dir`, or an existing repository’s `github` and
 |---|---|---|
 | `token` | none | GitHub token to use if the process environment and `gh` provide none. Perch checks again if the token is missing or GitHub rejects it. |
 | `poll_interval_secs` | `60` | Shortest time between inbox polls; GitHub can ask for longer |
-| `github_host` | none | A GitHub Enterprise host whose remotes count as GitHub |
+| `github_host` | none | A GitHub Enterprise host to connect using its own gh CLI credentials |
 | `[forge.providers.<id>]` | none | Additional source forge (`kind`: `github`, `gitlab`, `bitbucket_cloud`, `bitbucket_data_center`; `host`, `git_protocol`, `.auth`, `.access`, `.tls`) |
 | `[[repo]] forge`, `path` | none | Forge provider id and arbitrary-depth repository path (for example `org/group/sub/repo`) |
 | `[agent] binary` | `"claude"` | Claude Code executable, a name on `PATH` or a path |
@@ -213,6 +213,8 @@ Center, or GitHub Enterprise alongside `github.com` in the same window.
 kind = "gitlab"                     # github | gitlab | bitbucket_cloud | bitbucket_data_center
 host = "gitlab.internal.example"
 git_protocol = "ssh"                # ssh | https
+connect_timeout_secs = 10
+request_timeout_secs = 30
 
 [forge.providers.work-gitlab.auth]
 token_env = ["GITLAB_TOKEN"]
@@ -238,6 +240,34 @@ ttl_secs = 300
 forge = "work-gitlab"
 path = "org/group/subgroup/service" # arbitrary subgroup depth supported
 root = "~/Workspace/service"
+```
+
+Both HTTP timeouts take a positive number of seconds. The connection timeout
+covers connecting to an endpoint. The request timeout covers reading the
+response and any retries of that read.
+
+For GitHub Enterprise, Perch derives the REST and GraphQL endpoints from the
+host. For example, `host = "git.example.com"` uses
+`https://git.example.com/api/v3` and `https://git.example.com/api/graphql`.
+Set `api_url` or `graphql_url` on the provider when your installation uses
+different endpoints. These origins can receive the configured credentials.
+The same `.access` and `.tls` settings shown above apply to GitHub Enterprise.
+A CA file can contain several PEM certificates. Set both `client_cert` and
+`client_key` for mutual TLS.
+
+The legacy `github_host` setting creates an Enterprise provider that runs
+`gh auth token --hostname <host>`. Public GitHub credentials stay with the
+`github.com` provider. To select another credential source, declare the
+Enterprise provider explicitly.
+
+```toml
+[forge.providers.enterprise]
+kind = "github"
+host = "git.example.com"
+
+[forge.providers.enterprise.auth]
+token_env = ["WORK_GHE_TOKEN"]
+token_command = ["gh", "auth", "token", "--hostname", "git.example.com"]
 ```
 
 ## Agent providers and corporate AI gateways

@@ -1021,15 +1021,31 @@ fn fetch(
     config: &perch_github::Config,
     target: &Target,
 ) -> Result<(Subject, Discussion, Option<Checks>), String> {
-    let token = perch_github::resolve_token(config)
-        .ok_or("--fetch needs a GitHub token: run `gh auth login`, or set GITHUB_TOKEN")?;
+    let repo_key = crate::forges::resolve_repo_key(config, &target.repo)
+        .ok_or("No forge is configured for this repository")?;
+    let provider = config
+        .forge_for_host(repo_key.host())
+        .filter(|p| p.kind == perch_core::ForgeKind::GitHub)
+        .ok_or("--fetch requires a GitHub provider")?;
+    let gh = if crate::forges::uses_public_session(
+        config,
+        provider.kind,
+        &provider.host,
+        &provider.id,
+    ) {
+        let token = perch_github::resolve_token(config)
+            .ok_or("--fetch needs a GitHub token: run `gh auth login`, or set GITHUB_TOKEN")?;
+        perch_github::GitHub::new(&token.value)
+    } else {
+        perch_github::GitHub::from_config(&provider)
+    }
+    .map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        let gh = perch_github::GitHub::new(&token.value).map_err(|e| e.to_string())?;
-        let (repo, number) = (target.repo.as_str(), target.number);
+        let (repo, number) = (repo_key.path(), target.number);
         let failed =
             |e: perch_github::Error| format!("could not read {} from GitHub: {e}", target.label());
         let pull = match target.kind {

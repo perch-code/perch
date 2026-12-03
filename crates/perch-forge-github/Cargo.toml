@@ -8,12 +8,24 @@ license.workspace = true
 [dependencies]
 perch-core = { path = "../perch-core" }
 perch-forge = { path = "../perch-forge" }
-perch-github = { path = "../perch-github" }
+perch-http = { path = "../perch-http" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+http = "1"
+base64 = "0.22"
+libc = "0.2"
 jiff.workspace = true
 tokio.workspace = true
 url = "2"
 
 [dev-dependencies]
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+anyhow.workspace = true
 perch-forge-conformance = { path = "../perch-forge-conformance" }
 tokio = { version = "1", features = ["full"] }
-serde_json.workspace = true
+tempfile = "3"

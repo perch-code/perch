@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/perch-core",
     "crates/perch-cache",
+    "crates/perch-http",
     "crates/perch-forge",
     "crates/perch-forge-conformance",
     "crates/perch-forge-github",

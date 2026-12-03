@@ -1145,7 +1145,7 @@ fn pick(
             close();
         }
     })
-    .debug_name(format!("react-pick:{}", kind.graphql()))
+    .debug_name(format!("react-pick:{kind:?}"))
     .style(move |s| {
         let mine = mine.get();
         clickable(s)
@@ -1263,7 +1263,7 @@ fn reaction_pill(
                 react(state, &backend, &click_node, kind);
             }
         })
-        .debug_name(format!("reaction:{}", kind.graphql()))
+        .debug_name(format!("reaction:{kind:?}"))
         .style(move |s| {
             clickable(s)
                 .items_center()

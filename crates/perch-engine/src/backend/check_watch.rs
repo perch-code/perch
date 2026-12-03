@@ -21,7 +21,7 @@ use jiff::Timestamp;
 use perch_github::{CheckState, CheckTags, Checks, PullRequest};
 use tokio::time::Instant;
 
-use super::{is_legacy_github_repo, publish_pull_request_overview, Ctx, Event};
+use super::{publish_pull_request_overview, Ctx, Event};
 
 /// How often the open items are looked over. Each has its own pace.
 const TICK: Duration = Duration::from_secs(5);
@@ -106,7 +106,8 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
                     Some((c.item_id.clone(), c.navigation_id, c.pull_request.clone()?))
                 })
             })?;
-            is_legacy_github_repo(&pr.repo_full_name).then_some((ctx, item_id, nav, pr))
+            ctx.legacy_github_for_repo(&pr.repo_full_name)?;
+            Some((ctx, item_id, nav, pr))
         })
         .collect();
     // Closing an item ends its watch, so opening it again starts afresh.
@@ -140,7 +141,7 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
         if !may_move(&checks, watch.moved, Timestamp::now()) {
             continue;
         }
-        let Some(github) = ctx.github() else {
+        let Some(github) = ctx.legacy_github_for_repo(&pr.repo_full_name) else {
             continue;
         };
         let asked = watch.tags.clone().unwrap_or_default();
@@ -194,7 +195,7 @@ fn may_move(checks: &Checks, moved: Timestamp, now: Timestamp) -> bool {
 /// only logged. A head that has moved on is news the view offers to fetch.
 /// False when GitHub could not be asked.
 async fn read_again(ctx: &Ctx, item_id: &str, pr: &PullRequest) -> bool {
-    let Some(github) = ctx.github() else {
+    let Some(github) = ctx.legacy_github_for_repo(&pr.repo_full_name) else {
         return false;
     };
     let status_generation = ctx.status_requests.begin(item_id);

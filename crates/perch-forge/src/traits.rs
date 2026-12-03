@@ -315,6 +315,15 @@ pub trait NotificationForge: Send + Sync {
         cursor: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Conditional<NotificationPoll>, ForgeError>>;
 
+    /// Read the latest revision before a destructive dismissal when the provider
+    /// supports individual thread reads.
+    fn fetch_notification<'a>(
+        &'a self,
+        _thread_id: &'a RemoteId,
+    ) -> BoxFuture<'a, Result<Option<Thread>, ForgeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn mark_read<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
 
     fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;

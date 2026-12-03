@@ -1,6 +1,6 @@
 //! GitLab.com and self-hosted GitLab implementation of `perch-forge`.
 //!
-//! Uses GitLab REST API v4 over `ForgeHttpClient`, supporting arbitrary nested
+//! Uses GitLab REST API v4 over `HttpClient`, supporting arbitrary nested
 //! subgroups, SSH or HTTPS git transport, `glab`/PAT/env credentials, and
 //! non-interactive corporate reverse-proxy access headers (such as Cloudflare
 //! Access).
@@ -19,11 +19,11 @@ use perch_core::{
     RemoteId, RepoKey, Side, SubjectKey,
 };
 use perch_forge::{
-    BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
+    AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
     CreateChangeRequest, CreateIssueRequest, FilterState, Forge, ForgeCapabilities, ForgeError,
-    ForgeHttpClient, InlineCommentDraft, Involvement, IssueForge, MergeOptions, NotificationForge,
+    HttpClient, InlineCommentDraft, Involvement, IssueForge, MergeOptions, NotificationForge,
     NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge, RemoteFileForge,
-    ReviewSubmission, ReviewVerdict, TokenScheme, ViewerIdentity, WebUrlTarget,
+    ReviewSubmission, ReviewVerdict, ViewerIdentity, WebUrlTarget,
 };
 
 use crate::types::{
@@ -44,7 +44,7 @@ pub struct GitLabForge {
     id: ForgeId,
     host: String,
     api_base: String,
-    http: ForgeHttpClient,
+    http: HttpClient,
 }
 
 impl GitLabForge {
@@ -55,7 +55,14 @@ impl GitLabForge {
             .as_deref()
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_else(|| format!("https://{host}/api/v4"));
-        let http = ForgeHttpClient::from_config(config, TokenScheme::GitLabPrivateToken)?;
+        let auth = AuthScheme::Custom(std::sync::Arc::new(|token| {
+            if token.starts_with("glpat-") {
+                (http::HeaderName::from_static("private-token"), token.into())
+            } else {
+                (http::header::AUTHORIZATION, format!("Bearer {token}"))
+            }
+        }));
+        let http = HttpClient::new(config, auth, &[&format!("https://{host}"), &api_base])?;
         Ok(Self {
             id: config.id.clone(),
             host,
@@ -86,7 +93,7 @@ impl GitLabForge {
 
     async fn fetch_mr_raw(&self, key: &SubjectKey) -> Result<GitLabMergeRequest, ForgeError> {
         let url = self.project_url(&key.repo, &format!("/merge_requests/{}", key.number));
-        self.http.get_json(&url).await
+        self.http.get_json(&url).await.map_err(Into::into)
     }
 
     fn build_position_json(
@@ -255,8 +262,10 @@ impl Forge for GitLabForge {
 
     fn fetch_media<'a>(&'a self, media_url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
         Box::pin(async move {
-            let resp = self.http.send(Method::GET, media_url, None, &[]).await?;
-            Ok(resp.body.to_vec())
+            self.http
+                .fetch_media(media_url, perch_forge::MAX_MEDIA_BYTES)
+                .await
+                .map_err(Into::into)
         })
     }
 
@@ -723,11 +732,11 @@ impl Forge for GitLabForge {
                         .await
                     {
                         Ok(_) => {}
-                        Err(ForgeError::NotFound(_)) if idx == 0 => {
+                        Err(perch_forge::HttpError::NotFound(_)) if idx == 0 => {
                             used_drafts = false;
                             break;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(e.into()),
                     }
                 }
                 if used_drafts {
@@ -1139,8 +1148,8 @@ impl RemoteFileForge for GitLabForge {
                         Ok(Some(file.content))
                     }
                 }
-                Err(ForgeError::NotFound(_)) => Ok(None),
-                Err(e) => Err(e),
+                Err(perch_forge::HttpError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.into()),
             }
         })
     }

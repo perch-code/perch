@@ -1,10 +1,8 @@
-//! Who someone is, as their page on GitHub says: what the card under a
-//! login shows.
+//! Account details shown in a profile card.
 
 use serde::Deserialize;
 
-/// An account, as `GET /users/{login}` gives it. Everything but the login
-/// and the face is the account's own to fill in, and often is not.
+/// Account details supplied by a forge.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct Profile {
     pub login: String,
@@ -57,30 +55,4 @@ fn filled(field: &Option<String>) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_fields_and_a_name_that_is_the_login_are_left_out() {
-        let profile: Profile = serde_json::from_str(
-            r#"{"login":"nomiero","avatar_url":"https://avatars/1","name":"nomiero",
-                "company":"  ","location":null}"#,
-        )
-        .unwrap();
-        assert_eq!(profile.name(), None);
-        assert_eq!(profile.company(), None);
-        assert_eq!(profile.location(), None);
-
-        let profile: Profile = serde_json::from_str(
-            r#"{"login":"rohan","name":"Rohan D","company":" @slatedb ","location":"Lisbon"}"#,
-        )
-        .unwrap();
-        assert_eq!(profile.name(), Some("Rohan D"));
-        assert_eq!(profile.company(), Some("@slatedb"));
-        assert_eq!(profile.location(), Some("Lisbon"));
-        assert_eq!(profile.avatar_url, "");
-    }
 }

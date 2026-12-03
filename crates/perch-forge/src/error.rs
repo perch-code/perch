@@ -23,6 +23,9 @@ pub enum ForgeError {
         retry_after_secs: Option<u64>,
     },
 
+    #[error("permission denied: {0}")]
+    Forbidden(String),
+
     #[error("resource not found: {0}")]
     NotFound(String),
 
@@ -57,5 +60,43 @@ impl ForgeError {
 
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, Self::RateLimited { .. })
+    }
+}
+
+impl From<perch_http::HttpError> for ForgeError {
+    fn from(error: perch_http::HttpError) -> Self {
+        use perch_http::HttpError;
+        match error {
+            HttpError::Unauthorized { provider } => Self::Unauthorized {
+                forge: ForgeId::new(provider),
+            },
+            HttpError::AccessExpired {
+                provider,
+                host,
+                remediation,
+            } => Self::AccessExpired {
+                forge: ForgeId::new(provider),
+                host,
+                remediation,
+            },
+            HttpError::RateLimited {
+                provider,
+                reset_epoch,
+                retry_after_secs,
+            } => Self::RateLimited {
+                forge: ForgeId::new(provider),
+                reset_epoch,
+                retry_after_secs,
+            },
+            HttpError::Forbidden(message) => Self::Forbidden(message),
+            HttpError::NotFound(message) => Self::NotFound(message),
+            HttpError::Conflict(message) => Self::Conflict(message),
+            HttpError::InvalidRequest(message) => Self::InvalidRequest(message),
+            HttpError::Status { status, body } => Self::Status { status, body },
+            HttpError::Network(message) | HttpError::IncompleteResponse(message) => {
+                Self::Network(message)
+            }
+            HttpError::Decode(message) => Self::Decode(message),
+        }
     }
 }

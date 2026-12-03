@@ -107,6 +107,12 @@ pub struct ForgeProviderConfig {
     /// Optional explicit GraphQL URL; derived from `host` and `kind` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphql_url: Option<String>,
+    /// HTTP connection timeout in seconds (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    /// Total timeout in seconds for one API request, including read retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
     /// Git transport preference when cloning or fetching from this forge.
     #[serde(default)]
     pub git_protocol: GitProtocol,
@@ -136,6 +142,12 @@ pub struct ForgeConfig {
     /// Optional explicit GraphQL URL; derived from `host` and `kind` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphql_url: Option<String>,
+    /// HTTP connection timeout in seconds (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    /// Total timeout in seconds for one API request, including read retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
     /// Git transport preference when cloning or fetching from this forge.
     #[serde(default)]
     pub git_protocol: GitProtocol,
@@ -1677,6 +1689,17 @@ impl Config {
     /// All configured forges, synthesizing default `github.com` (and
     /// `github_host` when set) if not already declared under `[forge.providers.*]`.
     pub fn resolved_forges(&self) -> Vec<ForgeConfig> {
+        let public_auth = || ForgeAuthConfig {
+            token_env: vec!["GITHUB_TOKEN".to_string(), "GH_TOKEN".to_string()],
+            token_command: vec![
+                "gh".to_string(),
+                "auth".to_string(),
+                "token".to_string(),
+                "--hostname".to_string(),
+                GITHUB_COM.to_string(),
+            ],
+            token: self.token.clone(),
+        };
         let mut out: Vec<ForgeConfig> = self
             .forge
             .providers
@@ -1688,8 +1711,17 @@ impl Config {
                 host: f.host.trim().to_ascii_lowercase(),
                 api_url: f.api_url.clone(),
                 graphql_url: f.graphql_url.clone(),
+                connect_timeout_secs: f.connect_timeout_secs,
+                request_timeout_secs: f.request_timeout_secs,
                 git_protocol: f.git_protocol,
-                auth: f.auth.clone(),
+                auth: if f.kind == ForgeKind::GitHub
+                    && f.host.trim().eq_ignore_ascii_case(GITHUB_COM)
+                    && f.auth == ForgeAuthConfig::default()
+                {
+                    public_auth()
+                } else {
+                    f.auth.clone()
+                },
                 access: f.access.clone(),
                 tls: f.tls.clone(),
             })
@@ -1704,16 +1736,10 @@ impl Config {
                     host: GITHUB_COM.to_string(),
                     api_url: None,
                     graphql_url: None,
+                    connect_timeout_secs: None,
+                    request_timeout_secs: None,
                     git_protocol: GitProtocol::Https,
-                    auth: ForgeAuthConfig {
-                        token_env: vec!["GITHUB_TOKEN".to_string(), "GH_TOKEN".to_string()],
-                        token_command: vec![
-                            "gh".to_string(),
-                            "auth".to_string(),
-                            "token".to_string(),
-                        ],
-                        token: self.token.clone(),
-                    },
+                    auth: public_auth(),
                     access: None,
                     tls: None,
                 },
@@ -1733,9 +1759,11 @@ impl Config {
                     host: host.to_ascii_lowercase(),
                     api_url: None,
                     graphql_url: None,
+                    connect_timeout_secs: None,
+                    request_timeout_secs: None,
                     git_protocol: GitProtocol::Https,
                     auth: ForgeAuthConfig {
-                        token_env: vec!["GITHUB_TOKEN".to_string(), "GH_TOKEN".to_string()],
+                        token_env: Vec::new(),
                         token_command: vec![
                             "gh".to_string(),
                             "auth".to_string(),
@@ -1743,7 +1771,7 @@ impl Config {
                             "--hostname".to_string(),
                             host.to_string(),
                         ],
-                        token: self.token.clone(),
+                        token: None,
                     },
                     access: None,
                     tls: None,
@@ -3558,6 +3586,32 @@ identity = "someone/else"
         let back: Config = serde_json::from_value(serde_json::to_value(&found).unwrap()).unwrap();
         assert_eq!(back.agent.codex.efforts, found.agent.codex.efforts);
         assert_eq!(back.repo[0].identity(), Some("me/notes"));
+    }
+
+    #[test]
+    fn synthesized_github_accounts_resolve_credentials_for_their_own_hosts() {
+        let config = Config::parse(
+            r#"
+            github_host = "ghe.example"
+            token = "public-only"
+        "#,
+        )
+        .unwrap();
+        let enterprise = config.forge_by_id("github-enterprise").unwrap();
+        assert!(enterprise.auth.token_env.is_empty());
+        assert!(enterprise.auth.token.is_none());
+        assert_eq!(
+            enterprise.auth.token_command,
+            ["gh", "auth", "token", "--hostname", "ghe.example"]
+        );
+
+        let public = config.forge_by_id("github").unwrap();
+        assert_eq!(public.auth.token_env, ["GITHUB_TOKEN", "GH_TOKEN"]);
+        assert_eq!(public.auth.token.as_deref(), Some("public-only"));
+        assert_eq!(
+            public.auth.token_command,
+            ["gh", "auth", "token", "--hostname", "github.com"]
+        );
     }
 
     #[test]

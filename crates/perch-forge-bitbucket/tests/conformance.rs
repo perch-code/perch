@@ -82,6 +82,8 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         host: "bitbucket.org".into(),
         api_url: Some(api_url),
         graphql_url: None,
+        connect_timeout_secs: None,
+        request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
         auth: ForgeAuthConfig {
             token_env: vec![],
@@ -116,6 +118,8 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
         host: "bitbucket.internal.example".into(),
         api_url: Some(api_url),
         graphql_url: None,
+        connect_timeout_secs: None,
+        request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
         auth: ForgeAuthConfig {
             token_env: vec![],

@@ -4,7 +4,7 @@
 //! Shaped like GitHub's review threads on purpose: `side` and `start_line`
 //! are its names, and a review thread fetched from GitHub sits in the same
 //! list with the same anchor type, told apart by `origin`. Nothing here
-//! fetches or posts one; `review_threads_of` turns a fetched discussion
+//! fetches or posts one; `project_review_threads` turns a fetched discussion
 //! into threads, and the cache keeps them.
 //!
 //! `CommentThread` rather than `Thread`: that word is the notification.
@@ -262,10 +262,11 @@ impl CommentMessage {
 /// no commit is anchored at `fallback_head_sha`. What GitHub says of the
 /// thread's state wins; without it, a root with no head line is outdated
 /// and nothing is resolved.
-pub fn review_threads_of(
+pub fn project_review_threads(
     discussion: &Discussion,
     item_id: &str,
     fallback_head_sha: &str,
+    file_anchor: impl for<'a> Fn(&'a ReviewComment, &str) -> Option<(Anchor, &'a str)>,
 ) -> Vec<CommentThread> {
     let pending: Vec<u64> = discussion
         .reviews
@@ -308,7 +309,7 @@ pub fn review_threads_of(
             let at_head = root.line.is_some();
             let line = root.line.or(root.original_line);
             let on_file = match line {
-                None => file_comment_anchor(root, fallback_head_sha),
+                None => file_anchor(root, fallback_head_sha),
                 Some(_) => None,
             };
             let anchor = line.map(|line| {
@@ -366,55 +367,22 @@ pub fn review_threads_of(
     threads
 }
 
-/// What a comment on lines outside a pull request's diff says when it
-/// goes on the lines' file, which GitHub takes where it refuses the
-/// lines: a permalink to the lines on a line of its own, which GitHub
-/// draws as the code, then `body`. `repo_url` is the repository's page;
-/// `commit` and `path` name the blob the lines count in, the head's for
-/// the head side and the merge base's for the base side. Perch reads the
-/// lines back from the link, `file_comment_anchor`.
-pub fn file_comment_body(
-    repo_url: &str,
-    commit: &str,
-    path: &str,
-    start_line: u32,
-    line: u32,
-    body: &str,
-) -> String {
-    let lines = if start_line == line {
-        format!("L{line}")
-    } else {
-        format!("L{start_line}-L{line}")
-    };
-    format!(
-        "{}/blob/{commit}/{}#{lines}\n\n{body}",
-        repo_url.trim_end_matches('/'),
-        url_path(path)
-    )
-}
-
-/// The lines a comment on a file is about and its text without them,
-/// when it opens with a permalink to lines of its own file, as
-/// `file_comment_body` writes one. A link at the commit the comment was
-/// left on is on the head side; at any other, the base side. `None` for a
-/// comment on lines, or one that opens with anything else.
-pub fn file_comment_anchor<'a>(
+/// Recover the line range and message from a Perch file comment. The caller
+/// supplies the forge's blob URL prefix for this comment's own repository.
+pub fn anchor_from_permalink<'a>(
     c: &'a ReviewComment,
     fallback_head_sha: &str,
+    blob_prefix: &str,
 ) -> Option<(Anchor, &'a str)> {
     if c.line.is_some() || c.original_line.is_some() {
         return None;
     }
-    let repo_url = &c.html_url[..c.html_url.find("/pull/")?];
     let body = c.body.trim_start();
     let (link, rest) = body.split_once('\n').unwrap_or((body, ""));
-    let link = link
-        .trim_end()
-        .strip_prefix(repo_url)?
-        .strip_prefix("/blob/")?;
+    let link = link.trim_end().strip_prefix(blob_prefix)?;
     let (commit, link) = link.split_once('/')?;
     let (path, lines) = link.split_once("#L")?;
-    if path != url_path(&c.path) || commit.is_empty() {
+    if path != encoded_file_path(&c.path) || commit.is_empty() {
         return None;
     }
     let (start_line, line) = match lines.split_once("-L") {
@@ -445,7 +413,7 @@ pub fn file_comment_anchor<'a>(
 }
 
 /// `path` as a URL's path: each part percent-encoded, the slashes kept.
-fn url_path(path: &str) -> String {
+pub fn encoded_file_path(path: &str) -> String {
     const PART: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'.')
@@ -1247,6 +1215,10 @@ mod tests {
         assert_eq!(none.resumable_session("claude-code"), None);
     }
 
+    fn review_threads_of(discussion: &Discussion, item_id: &str, head: &str) -> Vec<CommentThread> {
+        project_review_threads(discussion, item_id, head, |_, _| None)
+    }
+
     fn at(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
@@ -1322,90 +1294,6 @@ mod tests {
         assert_eq!(first.messages[2].thread_id, "gh-1");
         assert!(first.is_github_bound() && first.has_github_message());
         assert_eq!(threads[0].messages.len(), 1);
-    }
-
-    #[test]
-    fn a_comment_on_a_file_is_on_the_lines_its_permalink_names() {
-        let body = file_comment_body(
-            "https://github.com/a/b",
-            "orig",
-            "src/my file.rs",
-            861,
-            863,
-            "Unsigned types are untested.",
-        );
-        assert_eq!(
-            body,
-            "https://github.com/a/b/blob/orig/src/my%20file.rs#L861-L863\n\n\
-             Unsigned types are untested."
-        );
-        let mut root = comment(1, None, "2026-09-16T11:38:00Z");
-        root.path = "src/my file.rs".into();
-        root.line = None;
-        root.original_line = None;
-        root.body = body;
-        let threads = review_threads_of(&discussion(vec![root.clone()]), "w", "fallback");
-        let thread = &threads[0];
-        assert_eq!(
-            thread.anchor,
-            Some(Anchor {
-                path: "src/my file.rs".into(),
-                start_line: 861,
-                line: 863,
-                side: Side::Right,
-                commit_sha: "orig".into(),
-            })
-        );
-        assert!(!thread.outdated, "a comment on a file stays on it");
-        assert_eq!(thread.messages[0].body, "Unsigned types are untested.");
-
-        // A link at another commit is to the base side's lines.
-        root.body = file_comment_body(
-            "https://github.com/a/b",
-            "base",
-            "src/my file.rs",
-            7,
-            7,
-            "x",
-        );
-        let (anchor, body) = file_comment_anchor(&root, "fallback").unwrap();
-        assert_eq!(
-            (anchor.side, anchor.start_line, anchor.line),
-            (Side::Left, 7, 7)
-        );
-        assert_eq!(anchor.commit_sha, "orig");
-        assert_eq!(body, "x");
-
-        // Anything else on a file has no lines.
-        for other in [
-            "Looks fine.".to_string(),
-            file_comment_body(
-                "https://github.com/o/other",
-                "orig",
-                "src/my file.rs",
-                7,
-                7,
-                "x",
-            ),
-            file_comment_body("https://github.com/a/b", "orig", "src/other.rs", 7, 7, "x"),
-            "https://github.com/a/b/blob/orig/src/my%20file.rs#L9-L3".to_string(),
-        ] {
-            root.body = other;
-            assert_eq!(
-                file_comment_anchor(&root, "fallback"),
-                None,
-                "{}",
-                root.body
-            );
-        }
-        let threads = review_threads_of(&discussion(vec![root.clone()]), "w", "fallback");
-        assert_eq!(threads[0].anchor, None);
-        assert!(threads[0].outdated);
-
-        // A comment on lines is on them, whatever it opens with.
-        let mut on_lines = comment(2, None, "2026-09-16T11:38:00Z");
-        on_lines.body = file_comment_body("https://github.com/a/b", "orig", "a.rs", 7, 7, "x");
-        assert_eq!(file_comment_anchor(&on_lines, "fallback"), None);
     }
 
     #[test]

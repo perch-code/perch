@@ -399,7 +399,11 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     let rediscover = held.swap_file_agent(&file.agent);
     let mut running = file.clone();
     running.agent = patched(&before.agent, &file.agent);
-    ctx.replace_config(running.clone());
+    if !ctx.replace_config(running.clone()) {
+        // A reload also retries probes even when the provider tables stayed
+        // the same, for instance after credentials or certificates changed.
+        ctx.refresh_forges();
+    }
 
     if running.poll_interval_secs != before.poll_interval_secs {
         held.poll_interval.notify_one();
@@ -412,7 +416,6 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     ctx.send_work_approvals();
     let _ = ctx.events.send(Event::WorkDefaults(running.work.clone()));
     let _ = ctx.events.send(Event::GithubHosts(running.github_hosts()));
-    ctx.refresh_forges();
     if running.agent != before.agent {
         let _ = ctx.events.send(Event::AgentConfig(running.agent.clone()));
     }

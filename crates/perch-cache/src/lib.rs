@@ -877,6 +877,15 @@ fn migrate_16_to_17(tx: &Transaction<'_>) -> Result<(), CacheError> {
     Ok(())
 }
 
+/// Schema 21 projects stored discussions into thread rows. File-level comments
+/// in that representation embed a GitHub blob permalink in their message.
+fn cached_review_threads(discussion: &Discussion, item_id: &str, head: &str) -> Vec<CommentThread> {
+    comments::project_review_threads(discussion, item_id, head, |comment, head| {
+        let (repo, _) = comment.html_url.rsplit_once("/pull/")?;
+        comments::anchor_from_permalink(comment, head, &format!("{repo}/blob/"))
+    })
+}
+
 /// GitHub's review threads become comment threads. The columns a comment
 /// from GitHub needs are added, and every discussion already kept is
 /// ingested so an upgraded install shows its threads before its first
@@ -913,7 +922,7 @@ fn migrate_20_to_21(tx: &Transaction<'_>) -> Result<(), CacheError> {
             continue;
         };
         let head_sha = item_head_sha_on(tx, &item_id)?;
-        let threads = comments::review_threads_of(&discussion, &item_id, &head_sha);
+        let threads = cached_review_threads(&discussion, &item_id, &head_sha);
         ingest_review_threads(tx, &item_id, &threads)?;
     }
     Ok(())
@@ -4816,7 +4825,7 @@ impl Cache {
             ],
         )?;
         let head_sha = item_head_sha_on(&tx, item_id)?;
-        let threads = comments::review_threads_of(to_store, item_id, &head_sha);
+        let threads = cached_review_threads(to_store, item_id, &head_sha);
         ingest_review_threads(&tx, item_id, &threads)?;
         tx.commit()?;
         Ok(())

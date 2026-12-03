@@ -20,98 +20,83 @@ pub fn build_registry(
     let mut summaries = Vec::new();
 
     for forge_cfg in config.resolved_forges() {
-        match forge_cfg.kind {
-            ForgeKind::GitHub if !forge_cfg.host.eq_ignore_ascii_case(GITHUB_COM) => {
-                summaries.push(ForgeSummary {
-                    id: forge_cfg.id,
-                    kind: forge_cfg.kind,
-                    host: forge_cfg.host,
-                    capabilities: ForgeCapabilities::empty(),
-                    auth_status: ForgeAuthStatus::Error {
-                        message: "GitHub Enterprise API connections are not supported yet".into(),
-                    },
-                });
-            }
-            ForgeKind::GitHub => {
-                if let Some(client) = &github {
-                    let forge: Arc<dyn Forge> = Arc::new(GitHubForge::new(
+        // Keep login-shell discovery for a public provider using the defaults.
+        let registered: Result<Option<Arc<dyn Forge>>, perch_forge::ForgeError> = match forge_cfg
+            .kind
+        {
+            ForgeKind::GitHub
+                if uses_public_session(config, forge_cfg.kind, &forge_cfg.host, &forge_cfg.id) =>
+            {
+                Ok(github.as_ref().map(|client| {
+                    Arc::new(GitHubForge::new(
                         forge_cfg.id.clone(),
                         forge_cfg.host.clone(),
-                        Arc::clone(client),
-                    ));
-                    summaries.push(ForgeSummary {
-                        id: forge_cfg.id,
-                        kind: ForgeKind::GitHub,
-                        host: forge_cfg.host,
-                        capabilities: forge.capabilities(),
-                        auth_status: ForgeAuthStatus::Connected { viewer: None },
-                    });
-                    registry.register(forge);
-                } else {
-                    summaries.push(ForgeSummary {
-                        id: forge_cfg.id,
-                        kind: ForgeKind::GitHub,
-                        host: forge_cfg.host,
-                        capabilities: ForgeCapabilities::empty(),
-                        auth_status: ForgeAuthStatus::Unconfigured,
-                    });
-                }
+                        client.clone(),
+                    )) as Arc<dyn Forge>
+                }))
             }
-            ForgeKind::GitLab => match GitLabForge::from_config(&forge_cfg) {
-                Ok(gl) => {
-                    let forge: Arc<dyn Forge> = Arc::new(gl);
-                    summaries.push(ForgeSummary {
-                        id: forge_cfg.id,
-                        kind: ForgeKind::GitLab,
-                        host: forge_cfg.host,
-                        capabilities: forge.capabilities(),
-                        auth_status: ForgeAuthStatus::Connected { viewer: None },
-                    });
-                    registry.register(forge);
-                }
-                Err(err) => {
-                    summaries.push(ForgeSummary {
-                        id: forge_cfg.id,
-                        kind: ForgeKind::GitLab,
-                        host: forge_cfg.host,
-                        capabilities: ForgeCapabilities::empty(),
-                        auth_status: ForgeAuthStatus::Error {
-                            message: err.to_string(),
-                        },
-                    });
-                }
-            },
+            ForgeKind::GitHub => {
+                GitHubForge::from_config(&forge_cfg).map(|f| Some(Arc::new(f) as Arc<dyn Forge>))
+            }
+            ForgeKind::GitLab => {
+                GitLabForge::from_config(&forge_cfg).map(|f| Some(Arc::new(f) as Arc<dyn Forge>))
+            }
             ForgeKind::BitbucketCloud | ForgeKind::BitbucketDataCenter => {
-                match BitbucketForge::from_config(&forge_cfg) {
-                    Ok(bb) => {
-                        let forge: Arc<dyn Forge> = Arc::new(bb);
-                        summaries.push(ForgeSummary {
-                            id: forge_cfg.id,
-                            kind: forge_cfg.kind,
-                            host: forge_cfg.host,
-                            capabilities: forge.capabilities(),
-                            auth_status: ForgeAuthStatus::Connected { viewer: None },
-                        });
-                        registry.register(forge);
-                    }
-                    Err(err) => {
-                        summaries.push(ForgeSummary {
-                            id: forge_cfg.id,
-                            kind: forge_cfg.kind,
-                            host: forge_cfg.host,
-                            capabilities: ForgeCapabilities::empty(),
-                            auth_status: ForgeAuthStatus::Error {
-                                message: err.to_string(),
-                            },
-                        });
-                    }
-                }
+                BitbucketForge::from_config(&forge_cfg).map(|f| Some(Arc::new(f) as Arc<dyn Forge>))
             }
-            ForgeKind::Local => {}
-        }
+            ForgeKind::Local => continue,
+        };
+        let (capabilities, auth_status) = match registered {
+            Ok(Some(forge)) => {
+                let capabilities = forge.capabilities();
+                registry.register(forge);
+                (capabilities, ForgeAuthStatus::Connected { viewer: None })
+            }
+            Ok(None) => (ForgeCapabilities::empty(), ForgeAuthStatus::Unconfigured),
+            Err(err) => (
+                ForgeCapabilities::empty(),
+                ForgeAuthStatus::Error {
+                    message: err.to_string(),
+                },
+            ),
+        };
+        summaries.push(ForgeSummary {
+            id: forge_cfg.id,
+            kind: forge_cfg.kind,
+            host: forge_cfg.host,
+            capabilities,
+            auth_status,
+        });
     }
 
     (registry, summaries)
+}
+
+/// The legacy session also provides Finder/login-shell credential discovery.
+pub(crate) fn uses_public_session(
+    config: &Config,
+    kind: ForgeKind,
+    host: &str,
+    id: &perch_core::ForgeId,
+) -> bool {
+    kind == ForgeKind::GitHub
+        && host.eq_ignore_ascii_case(GITHUB_COM)
+        && config.forge.providers.get(id.as_str()).is_none_or(|p| {
+            p.auth == perch_core::ForgeAuthConfig::default()
+                && p.api_url.is_none()
+                && p.graphql_url.is_none()
+                && p.tls.is_none()
+                && p.access.is_none()
+                && p.connect_timeout_secs.is_none()
+                && p.request_timeout_secs.is_none()
+        })
+}
+
+/// Whether the provider selected for github.com uses the legacy token resolver.
+pub(crate) fn public_session_enabled(config: &Config) -> bool {
+    config
+        .forge_for_host(GITHUB_COM)
+        .is_some_and(|f| uses_public_session(config, f.kind, &f.host, &f.id))
 }
 
 /// Probe every registered forge's `viewer()` endpoint to produce live
@@ -174,7 +159,8 @@ pub fn resolve_repo_key(config: &Config, repo_identity: &str) -> Option<RepoKey>
         }
     }
     // Legacy two-segment GitHub slug defaults to github.com.
-    RepoKey::new(GITHUB_COM, repo_identity).ok()
+    let slug = perch_forge_github::client::github_repo_slug(repo_identity)?;
+    RepoKey::github(slug).ok()
 }
 
 /// Look up the owning `Forge` and canonical `RepoKey` for a repository identity.
@@ -184,7 +170,10 @@ pub fn forge_for_repo_identity(
     repo_identity: &str,
 ) -> Option<(Arc<dyn Forge>, RepoKey)> {
     let key = resolve_repo_key(config, repo_identity)?;
-    let forge = registry.for_repo(&key)?;
+    let owner = config.forge_for_host(key.host())?;
+    let forge = registry
+        .by_id(&owner.id)
+        .filter(|f| f.host().eq_ignore_ascii_case(&owner.host) && f.kind() == owner.kind)?;
     Some((forge, key))
 }
 
@@ -193,8 +182,33 @@ mod tests {
     use super::*;
     use perch_core::ItemKind;
 
-    #[tokio::test]
-    async fn enterprise_hosts_keep_their_error_without_using_the_public_client() {
+    #[test]
+    fn an_unknown_host_cannot_fall_through_to_a_configured_public_account() {
+        let config = Config::parse(
+            r#"
+            [forge.providers.personal]
+            kind = "github"
+            host = "github.com"
+            [forge.providers.personal.auth]
+            token = "configured-account"
+        "#,
+        )
+        .unwrap();
+        let (registry, _) = build_registry(&config, None);
+        assert!(
+            forge_for_repo_identity(&registry, &config, "unknown.example/team/project").is_none()
+        );
+        assert_eq!(
+            forge_for_repo_identity(&registry, &config, "team/project")
+                .unwrap()
+                .1
+                .host(),
+            GITHUB_COM
+        );
+    }
+
+    #[test]
+    fn enterprise_hosts_have_independent_clients_without_a_public_session() {
         let config = Config::parse(
             r#"
             github_host = "legacy.example"
@@ -204,23 +218,16 @@ mod tests {
         "#,
         )
         .unwrap();
-        let public = Arc::new(GitHub::with_base_uri("test", "http://127.0.0.1:1").unwrap());
-        let (registry, summaries) = build_registry(&config, Some(public));
-        assert_eq!(registry.hosts(), vec![GITHUB_COM]);
-        for host in ["github.internal", "legacy.example"] {
-            assert!(config.github_hosts().iter().any(|h| h == host));
-            let entry = summaries.iter().find(|s| s.host == host).unwrap();
-            assert!(matches!(entry.auth_status, ForgeAuthStatus::Error { .. }));
-            assert!(entry.capabilities.is_empty());
-        }
-        let (registry, offline) = build_registry(&config, None);
-        assert!(offline
+        let (registry, summaries) = build_registry(&config, None);
+        assert!(registry.by_host(GITHUB_COM).is_none());
+        assert!(summaries
             .iter()
             .any(|s| s.host == GITHUB_COM && s.auth_status == ForgeAuthStatus::Unconfigured));
-        assert_eq!(
-            probe_forge_summaries(&registry, offline.clone()).await,
-            offline
-        );
+        for host in ["github.internal", "legacy.example"] {
+            assert_eq!(registry.by_host(host).unwrap().kind(), ForgeKind::GitHub);
+            let summary = summaries.iter().find(|s| s.host == host).unwrap();
+            assert!(summary.capabilities.contains(ForgeCapabilities::REACTIONS));
+        }
     }
 
     #[tokio::test]

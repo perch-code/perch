@@ -34,6 +34,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check crate boundaries
+        shell: bash
+        run: |
+          check_tree() {
+            local tree
+            tree=$(cargo tree --locked --prefix none -p "$1")
+            if grep -E "^($2) v" <<< "$tree"; then
+              echo "::error::$1 includes a dependency outside its crate boundary"
+              return 1
+            fi
+          }
+          check_tree perch-core 'rusqlite|reqwest'
+          check_tree perch-http 'perch-(forge.*|agent|github|cache)'
+          check_tree perch-forge-github 'octocrab'
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
       - name: Build
         run: cargo build --locked --workspace --all-targets
 

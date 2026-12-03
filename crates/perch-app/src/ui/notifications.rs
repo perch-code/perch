@@ -649,12 +649,14 @@ fn notification_glyph(thread: &Thread) -> impl IntoView {
                 .map_or(open, |snapshot| snapshot.state);
             return state_glyph(state, move || icons::state_color(state)).into_any();
         }
-        SubjectKind::CheckSuite => match perch_core::announced_verdict(&thread.subject.title) {
-            Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
-            Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
-            Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
-            _ => (SidebarIcon::Check, theme::nav_muted),
-        },
+        SubjectKind::CheckSuite => {
+            match perch_github::wire::workflow_runs::announced_verdict(&thread.subject.title) {
+                Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
+                Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
+                Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
+                _ => (SidebarIcon::Check, theme::nav_muted),
+            }
+        }
         SubjectKind::Commit => (SidebarIcon::Branch, theme::nav_muted),
         SubjectKind::Discussion => (SidebarIcon::ThreadHollow, theme::nav_muted),
         SubjectKind::RepositoryVulnerabilityAlert => (SidebarIcon::Warning, theme::nav_muted),

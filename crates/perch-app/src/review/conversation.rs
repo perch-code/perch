@@ -1228,18 +1228,18 @@ mod tests {
         // The pills, and the picker at their end; the description, with
         // nothing on it, has the row hidden; the review, kept without a
         // node id, has no picker at all.
-        let pill = |harness: &HeadlessHarness, kind: &str| {
-            let id = find(comment, &format!("reaction:{kind}"))
-                .unwrap_or_else(|| panic!("no {kind} pill"));
+        let pill = |harness: &HeadlessHarness, kind: ReactionKind| {
+            let id = find(comment, &format!("reaction:{kind:?}"))
+                .unwrap_or_else(|| panic!("no {kind:?} pill"));
             let mut all = Vec::new();
             names(id, &mut all);
             (id, all.join(" "), harness.get_layout_rect(id).height())
         };
-        let (thumbs, text, height) = pill(&harness, "THUMBS_UP");
+        let (thumbs, text, height) = pill(&harness, ReactionKind::ThumbsUp);
         assert!(text.contains("\"2\""), "{text}");
         assert_eq!(height, crate::theme::REACTION_PILL_HEIGHT);
-        assert!(pill(&harness, "ROCKET").1.contains("\"1\""));
-        assert!(find(comment, "reaction:EYES").is_none(), "nobody left one");
+        assert!(pill(&harness, ReactionKind::Rocket).1.contains("\"1\""));
+        assert!(find(comment, "reaction:Eyes").is_none(), "nobody left one");
         assert!(find(comment, "react-button").is_some());
         let row = find(description, "reactions").unwrap();
         assert_eq!(
@@ -1274,7 +1274,7 @@ mod tests {
             .viewer_reacted(ReactionKind::ThumbsUp));
         harness.rebuild();
         harness.paint();
-        let (thumbs, text, _) = pill(&harness, "THUMBS_UP");
+        let (thumbs, text, _) = pill(&harness, ReactionKind::ThumbsUp);
         assert!(text.contains("\"3\""), "{text}");
 
         // A second click on the same pill waits for GitHub.
@@ -1303,10 +1303,10 @@ mod tests {
         );
         harness.rebuild();
         harness.paint();
-        let (thumbs, text, _) = pill(&harness, "THUMBS_UP");
+        let (thumbs, text, _) = pill(&harness, ReactionKind::ThumbsUp);
         assert!(text.contains("\"4\""), "{text}");
         assert!(
-            find(comment, "reaction:ROCKET").is_none(),
+            find(comment, "reaction:Rocket").is_none(),
             "GitHub says nobody's"
         );
         let c = thumbs.get_visual_rect_no_clip().center();
@@ -1453,7 +1453,7 @@ mod tests {
         assert_eq!(card.y1, at.y0 - 8.0, "not over the face");
         assert_eq!(card.x0, at.x0, "not from the face's left edge");
         for (i, kind) in ReactionKind::ALL.into_iter().enumerate() {
-            let pick = find(picker, &format!("react-pick:{}", kind.graphql()))
+            let pick = find(picker, &format!("react-pick:{kind:?}"))
                 .unwrap_or_else(|| panic!("no {kind:?}"));
             let rect = pick.get_visual_rect_no_clip();
             assert_eq!((rect.width(), rect.height()), (32.0, 32.0));
@@ -1476,12 +1476,12 @@ mod tests {
             "the entry is painted over the picker"
         );
         assert!(
-            harness.is_focused(find(picker, "react-pick:THUMBS_UP").unwrap()),
+            harness.is_focused(find(picker, "react-pick:ThumbsUp").unwrap()),
             "the first emoji did not take the focus"
         );
 
         // The reader's Rocket is taken back, and the picker goes.
-        let rocket = find(picker, "react-pick:ROCKET").unwrap();
+        let rocket = find(picker, "react-pick:Rocket").unwrap();
         click_on(&mut harness, rocket);
         assert!(matches!(
             commands.try_recv(),
@@ -1501,7 +1501,7 @@ mod tests {
 
         // An Eyes is left, and a pill is drawn for it.
         click_on(&mut harness, face);
-        let eyes = find(harness.root_id(), "react-pick:EYES").unwrap();
+        let eyes = find(harness.root_id(), "react-pick:Eyes").unwrap();
         click_on(&mut harness, eyes);
         assert!(matches!(
             commands.try_recv(),
@@ -1511,7 +1511,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(find(comment, "reaction:EYES").is_some());
+        assert!(find(comment, "reaction:Eyes").is_some());
     }
 
     /// The byline's face, drawn while the entry is under the pointer,
@@ -1601,7 +1601,7 @@ mod tests {
         let comment = find(harness.root_id(), "card:comment").unwrap();
         let row = find(comment, "reactions").unwrap();
         let face = find(row, "react-button").unwrap();
-        let thumbs = find(comment, "reaction:THUMBS_UP").unwrap();
+        let thumbs = find(comment, "reaction:ThumbsUp").unwrap();
 
         click_on(&mut harness, face);
         assert!(find(harness.root_id(), "react-picker").is_some());
@@ -1650,26 +1650,56 @@ mod tests {
         let face = find(find(comment, "reactions").unwrap(), "react-button").unwrap();
         click_on(&mut harness, face);
         let picker = find(harness.root_id(), "react-picker").unwrap();
-        let pick = |kind: &str| find(picker, &format!("react-pick:{kind}")).unwrap();
+        let pick = |kind: ReactionKind| find(picker, &format!("react-pick:{kind:?}")).unwrap();
         let none = Modifiers::empty();
         for (code, named, modifiers, then) in [
-            (Code::ArrowLeft, NamedKey::ArrowLeft, none, "EYES"),
-            (Code::ArrowRight, NamedKey::ArrowRight, none, "THUMBS_UP"),
-            (Code::Tab, NamedKey::Tab, none, "THUMBS_DOWN"),
-            (Code::Tab, NamedKey::Tab, Modifiers::SHIFT, "THUMBS_UP"),
-            (Code::Tab, NamedKey::Tab, Modifiers::SHIFT, "EYES"),
-            (Code::Tab, NamedKey::Tab, none, "THUMBS_UP"),
-            (Code::End, NamedKey::End, none, "EYES"),
-            (Code::Home, NamedKey::Home, none, "THUMBS_UP"),
-            (Code::ArrowRight, NamedKey::ArrowRight, none, "THUMBS_DOWN"),
-            (Code::ArrowRight, NamedKey::ArrowRight, none, "LAUGH"),
+            (
+                Code::ArrowLeft,
+                NamedKey::ArrowLeft,
+                none,
+                ReactionKind::Eyes,
+            ),
+            (
+                Code::ArrowRight,
+                NamedKey::ArrowRight,
+                none,
+                ReactionKind::ThumbsUp,
+            ),
+            (Code::Tab, NamedKey::Tab, none, ReactionKind::ThumbsDown),
+            (
+                Code::Tab,
+                NamedKey::Tab,
+                Modifiers::SHIFT,
+                ReactionKind::ThumbsUp,
+            ),
+            (
+                Code::Tab,
+                NamedKey::Tab,
+                Modifiers::SHIFT,
+                ReactionKind::Eyes,
+            ),
+            (Code::Tab, NamedKey::Tab, none, ReactionKind::ThumbsUp),
+            (Code::End, NamedKey::End, none, ReactionKind::Eyes),
+            (Code::Home, NamedKey::Home, none, ReactionKind::ThumbsUp),
+            (
+                Code::ArrowRight,
+                NamedKey::ArrowRight,
+                none,
+                ReactionKind::ThumbsDown,
+            ),
+            (
+                Code::ArrowRight,
+                NamedKey::ArrowRight,
+                none,
+                ReactionKind::Laugh,
+            ),
         ] {
             harness.dispatch_event(key(code, named, modifiers, false));
             harness.rebuild();
             harness.paint();
             assert!(
                 harness.is_focused(pick(then)),
-                "{code:?} did not reach {then}"
+                "{code:?} did not reach {then:?}"
             );
         }
 
@@ -3234,7 +3264,7 @@ mod tests {
         open.merged = false;
         state.pull_request.set(Some(Arc::new(open)));
         let discussion = discussion();
-        let mut github = perch_core::comments::review_threads_of(&discussion, "wt", "h");
+        let mut github = perch_github::comments::review_threads_of(&discussion, "wt", "h");
         assert_eq!(github.len(), 1);
         let github = github.remove(0);
         assert_eq!(github.id, "gh-31");

@@ -6750,7 +6750,7 @@ mod window {
             "not over the face"
         );
         for kind in ReactionKind::ALL {
-            let pick = find(picker, &format!("react-pick:{}", kind.graphql())).unwrap();
+            let pick = find(picker, &format!("react-pick:{kind:?}")).unwrap();
             let c = pick.get_visual_rect_no_clip().center();
             assert_eq!(
                 harness.element_id_at(c.x, c.y).map(|e| e.owning_id()),

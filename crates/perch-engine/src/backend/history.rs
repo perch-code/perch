@@ -62,7 +62,7 @@ pub(super) fn start(ctx: Ctx) -> JoinHandle<()> {
             let enabled: HashSet<_> = ctx
                 .config()
                 .history_sync_repos()
-                .filter(|repo| super::is_legacy_github_repo(repo))
+                .filter(|repo| ctx.legacy_github_for_repo(repo).is_some())
                 .map(str::to_ascii_lowercase)
                 .collect();
             running.retain(|repo, task: &mut tokio::task::AbortHandle| {
@@ -85,7 +85,7 @@ pub(super) fn start(ctx: Ctx) -> JoinHandle<()> {
 async fn run_repo(ctx: &Ctx, repo: &str) {
     let mut retry = RETRY_INTERVAL;
     loop {
-        let Some(github) = ctx.github() else {
+        let Some(github) = ctx.legacy_github_for_repo(repo) else {
             tokio::time::sleep(CONFIG_INTERVAL).await;
             continue;
         };

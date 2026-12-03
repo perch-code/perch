@@ -1,15 +1,9 @@
-//! Data model mirroring the GitHub notifications REST API.
-//!
-//! Enums deserialize unknown strings into an `Other` variant rather than
-//! failing. GitHub adds notification reasons and subject types without
-//! notice, and a new one must never take down the poll.
+//! Notification threads and their cached item and workflow snapshots.
 
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::items::SubjectKind as ItemKind;
-use crate::workflow_runs::WorkflowRunQuery;
-
 /// A notification thread, as returned by `GET /notifications`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
@@ -104,18 +98,6 @@ impl Thread {
                     || (snapshot.state.is_closed()
                         && (snapshot.closed_at.is_none() || snapshot.closed_by.is_none()))
             })
-    }
-
-    /// Whether the run wants looking for: a workflow run notification
-    /// whose title names one, with no run found yet or one found before
-    /// the thread's latest activity.
-    pub fn wants_run(&self) -> bool {
-        self.subject.kind == SubjectKind::CheckSuite
-            && WorkflowRunQuery::from_thread(self).is_some()
-            && self
-                .run_snapshot
-                .as_ref()
-                .is_none_or(|run| run.at < self.updated_at)
     }
 }
 
@@ -335,36 +317,25 @@ impl<'de> Deserialize<'de> for SubjectKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Repository {
     pub full_name: String,
-    /// Flattened out of the API's nested `owner` object.
-    ///
-    /// Serialized back under the same `owner` key as a bare string, and the
-    /// deserializer accepts either shape, so a cached thread round-trips
-    /// through SQLite without a second wire format.
-    #[serde(rename = "owner", default, deserialize_with = "owner_avatar")]
+    /// Stored under the historical cache key `owner`.
+    #[serde(rename = "owner", default, deserialize_with = "cached_owner_avatar")]
     pub owner_avatar_url: String,
 }
 
-/// Whether a face is a GitHub App's, which GitHub draws as a rounded
-/// square rather than a circle: a bot's avatar is served from under `/in/`.
-pub fn is_app_avatar(url: &str) -> bool {
-    url.contains("githubusercontent.com/in/")
-}
-
-fn owner_avatar<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+/// Older thread records can contain the original nested owner.
+fn cached_owner_avatar<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Shape {
-        /// What we write to the cache.
+    enum CachedAvatar {
         Flat(String),
-        /// What GitHub sends.
-        Nested {
+        Legacy {
             #[serde(default)]
             avatar_url: String,
         },
     }
-    Ok(match Shape::deserialize(d)? {
-        Shape::Flat(url) => url,
-        Shape::Nested { avatar_url } => avatar_url,
+    Ok(match CachedAvatar::deserialize(de)? {
+        CachedAvatar::Flat(url) => url,
+        CachedAvatar::Legacy { avatar_url } => avatar_url,
     })
 }
 
@@ -392,16 +363,6 @@ impl SubjectState {
                 | SubjectState::IssueNotPlanned
         )
     }
-}
-
-/// A user as GitHub nests one. Public because a workflow run carries its
-/// actor and the run is stored as it came.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserPayload {
-    #[serde(default)]
-    pub login: String,
-    #[serde(default)]
-    pub avatar_url: String,
 }
 
 /// GitHub emits RFC 3339 with a `Z` suffix, which `jiff::Timestamp` parses.
@@ -610,36 +571,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_wants_looking_for_until_one_is_found_after_the_latest_activity() {
-        let mut t = thread_with_url(None);
-        t.subject.kind = SubjectKind::CheckSuite;
-        t.subject.title = "CI workflow run failed for main branch".into();
-        assert!(t.wants_run());
-
-        // A run found for this revision of the thread settles it.
-        t.run_snapshot = Some(RunSnapshot {
-            html_url: "https://github.com/a/b/actions/runs/1".into(),
-            at: t.updated_at,
-        });
-        assert!(!t.wants_run());
-
-        // A re-run moves the thread on, and is a new attempt to find.
-        t.updated_at = "2026-09-18T18:00:00Z".parse().unwrap();
-        t.subject.title = "CI workflow run, Attempt #2 failed for main branch".into();
-        assert!(t.wants_run());
-
-        // A title that names no run is nothing to look for.
-        t.run_snapshot = None;
-        t.subject.title = "Something else entirely".into();
-        assert!(!t.wants_run());
-
-        // Only a workflow run notification has a run.
-        t.subject.title = "CI workflow run failed for main branch".into();
-        t.subject.kind = SubjectKind::Issue;
-        assert!(!t.wants_run());
-    }
-
-    #[test]
     fn a_found_run_round_trips_through_the_cache_and_is_absent_from_the_wire() {
         let mut t = thread_with_url(None);
         t.subject.kind = SubjectKind::CheckSuite;
@@ -686,68 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn a_workflow_run_notification_names_the_run_to_look_up() {
-        let mut t = thread_with_url(None);
-        t.subject.kind = SubjectKind::CheckSuite;
-        t.subject.title = "Hourly DST workflow run failed for main branch".into();
-        assert_eq!(
-            WorkflowRunQuery::from_thread(&t),
-            Some(WorkflowRunQuery {
-                repo_full_name: "a/b".into(),
-                workflow: "Hourly DST".into(),
-                branch: "main".into(),
-                at: t.updated_at,
-            })
-        );
-
-        // A title that names no run is left alone rather than guessed at.
-        t.subject.title = "Something else entirely".into();
-        assert_eq!(WorkflowRunQuery::from_thread(&t), None);
-    }
-
-    #[test]
-    fn full_thread_payload_deserializes() {
-        let json = r#"{
-            "id": "123",
-            "unread": true,
-            "reason": "mention",
-            "updated_at": "2026-09-17T18:00:00Z",
-            "last_read_at": null,
-            "subject": {
-                "title": "RFC 0035 - incremental compaction",
-                "type": "PullRequest",
-                "url": "https://api.github.com/repos/slatedb/slatedb/pulls/2091",
-                "latest_comment_url": null
-            },
-            "repository": {
-                "full_name": "slatedb/slatedb",
-                "owner": { "avatar_url": "https://avatars.githubusercontent.com/u/1" }
-            }
-        }"#;
-        let t: Thread = serde_json::from_str(json).unwrap();
-        assert!(!t.local_unread);
-        assert_eq!(t.restored_at, None);
-        assert_eq!(t.reason, Reason::Mention);
-        assert_eq!(t.subject.kind, SubjectKind::PullRequest);
-        assert_eq!(t.number_hint(), Some(2091));
-        assert_eq!(
-            t.repository.owner_avatar_url,
-            "https://avatars.githubusercontent.com/u/1"
-        );
-
-        // What Perch keeps of its own on a thread comes back from the
-        // cache with it.
-        let mut cached = t;
-        cached.local_unread = true;
-        let restored_at: Timestamp = "2026-09-17T19:00:00Z".parse().unwrap();
-        cached.restored_at = Some(restored_at);
-        let round_tripped: Thread =
-            serde_json::from_str(&serde_json::to_string(&cached).unwrap()).unwrap();
-        assert!(round_tripped.local_unread);
-        assert_eq!(round_tripped.restored_at, Some(restored_at));
-    }
-
-    #[test]
     fn enums_round_trip_through_their_wire_format() {
         for reason in [
             Reason::ReviewRequested,
@@ -770,18 +639,15 @@ mod tests {
     }
 
     #[test]
-    fn repository_avatar_round_trips_through_both_shapes() {
-        // GitHub's shape.
-        let from_api: Repository = serde_json::from_str(
-            r#"{"full_name":"a/b","owner":{"avatar_url":"https://avatars/9"}}"#,
-        )
+    fn an_older_cached_owner_reads_and_is_stored_flat() {
+        let repo: Repository = serde_json::from_value(serde_json::json!({
+            "full_name": "a/b", "owner": {"avatar_url": "https://avatars/9"}
+        }))
         .unwrap();
-        assert_eq!(from_api.owner_avatar_url, "https://avatars/9");
-
-        // Our own shape, as written to the cache.
-        let json = serde_json::to_string(&from_api).unwrap();
-        let round_tripped: Repository = serde_json::from_str(&json).unwrap();
-        assert_eq!(round_tripped, from_api);
+        assert_eq!(
+            serde_json::to_value(repo).unwrap()["owner"],
+            "https://avatars/9"
+        );
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub use config_edit::{
 };
 pub use discussion::{
     CommentPlace, Discussion, IssueComment, PullReviewEvent, Review, ReviewComment,
-    ReviewCommentDraft, ReviewThreadState,
+    ReviewThreadState,
 };
 pub use history::{HistoryPage, HistoryStream, HistorySubject};
 pub use id::{
@@ -60,8 +60,8 @@ pub use items::{
 };
 pub use mentions::MentionableUser;
 pub use model::{
-    is_app_avatar, Participant, Reason, Repository, RunSnapshot, Subject, SubjectKind,
-    SubjectSnapshot, SubjectState, Thread,
+    Participant, Reason, Repository, RunSnapshot, Subject, SubjectKind, SubjectSnapshot,
+    SubjectState, Thread,
 };
 pub use pulls::{
     CheckStatus, CommitMessage, MergeMethod, MergeMethods, MergeResult, MergeState, MergeableState,
@@ -84,7 +84,4 @@ pub use search::{SearchHit, SearchPage};
 pub use subscription::IssueViewerState;
 pub use timeline::{PullEvent, PullEventKind, Reference};
 pub use users::Profile;
-pub use workflow_runs::{
-    announced_verdict, Check, CheckKind, CheckRunState, CheckState, Checks, WorkflowRunPayload,
-    WorkflowRunQuery,
-};
+pub use workflow_runs::{Check, CheckKind, CheckRunState, CheckState, Checks};

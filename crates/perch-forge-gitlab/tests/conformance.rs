@@ -184,6 +184,8 @@ fn gitlab_config(api_url: String) -> ForgeConfig {
         host: "gitlab.internal.example".into(),
         api_url: Some(api_url),
         graphql_url: None,
+        connect_timeout_secs: None,
+        request_timeout_secs: None,
         git_protocol: GitProtocol::Ssh,
         auth: ForgeAuthConfig {
             token_env: vec![],
