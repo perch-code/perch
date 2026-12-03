@@ -175,7 +175,10 @@ fn unavailable_note(state: ReviewState) -> Option<(String, bool)> {
         None
     } else if state.offline.get() {
         Some((
-            "Offline. The drafts are kept until GitHub can be reached.".into(),
+            format!(
+                "Offline. The drafts are kept until {} can be reached.",
+                state.forge_name()
+            ),
             false,
         ))
     } else if let Some(number) = state

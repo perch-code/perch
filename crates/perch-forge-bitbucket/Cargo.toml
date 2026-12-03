@@ -1,0 +1,21 @@
+[package]
+name = "perch-forge-bitbucket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+perch-core = { path = "../perch-core" }
+perch-forge = { path = "../perch-forge" }
+http = "1"
+jiff.workspace = true
+percent-encoding = "2"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url = "2"
+
+[dev-dependencies]
+perch-forge-conformance = { path = "../perch-forge-conformance" }
+tokio = { version = "1", features = ["full"] }

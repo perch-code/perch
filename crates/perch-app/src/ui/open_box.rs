@@ -119,9 +119,9 @@ pub fn default_repo(state: AppState) -> Option<String> {
 
 /// What the text names, with its repository filled in, or why not.
 pub fn target(state: AppState, text: &str) -> Result<(String, Reference), String> {
-    let hosts = state.github_hosts.get_untracked();
+    let hosts = state.configured_forge_hosts();
     let Some(reference) = reference::parse(text, &hosts) else {
-        return Err("Paste a pull request or issue URL, or type owner/repo#57".into());
+        return Err("Paste a pull/merge request or issue URL, or type owner/repo#57".into());
     };
     let repo = match reference.repo.clone() {
         Some(repo) => repo,

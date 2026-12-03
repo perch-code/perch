@@ -942,6 +942,14 @@ fn number(thread: &Thread) -> Option<u64> {
 /// workflow run opens the run once a look has found it, and the
 /// repository's Actions page until then.
 pub(crate) fn github_url(thread: &Thread) -> Option<String> {
+    if let Some(url) = thread.subject.url.as_deref() {
+        if url.starts_with("https://")
+            && !url.starts_with("https://api.github.com/")
+            && !url.contains("/api/v3/")
+        {
+            return Some(url.to_string());
+        }
+    }
     let repo = &thread.repository.full_name;
     let repository = format!("https://github.com/{repo}");
     match &thread.subject.kind {

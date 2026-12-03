@@ -178,6 +178,129 @@ enum Target {
 /// `item_id` if it is currently open and has everything needed.
 pub(super) fn maybe_start(ctx: &Ctx, item_id: &str) {
     let agent = ctx.config().agent.clone();
+
+    // If `[agent] summary_provider` points to a configured single-shot HTTP
+    // gateway provider (`http_openai` / `http_anthropic`), run through it
+    // directly without spawning a coding-agent CLI subprocess.
+    if let Some(provider) = crate::providers::summary_provider(&agent) {
+        let target = ctx.slot.lock().ok().and_then(|slot| {
+            let open = slot.as_ref().filter(|c| c.item_id == item_id)?;
+            if let Some(pr) = open.pull_request.as_ref() {
+                let body = open.body.as_ref()?.clone();
+                Some(Target::Pull {
+                    pull: (**pr).clone(),
+                    body,
+                    worktree: open.checkout.worktree.clone(),
+                    merge_base: open.checkout.merge_base.clone(),
+                })
+            } else if let Some(issue_and_comments) = open.issue.as_ref() {
+                Some(Target::Issue {
+                    issue: issue_and_comments.0.clone(),
+                    workdir: std::env::temp_dir(),
+                })
+            } else {
+                None
+            }
+        });
+        let Some(target) = target else {
+            return;
+        };
+        let (system_prompt, user_prompt, hash) = match &target {
+            Target::Pull { pull, body, .. } => {
+                let sys = pr_system_prompt(&ctx.config().prompts);
+                let h = source_hash("pr", &sys, &pull.title, body, Some(&pull.head_sha));
+                let prompt = format!("Title: {}\n\nDescription:\n{}", pull.title, body);
+                (sys, prompt, h)
+            }
+            Target::Issue { issue, .. } => {
+                let sys = issue_system_prompt(&ctx.config().prompts);
+                let h = source_hash("issue", &sys, &issue.title, &issue.body, None);
+                let prompt = format!("Title: {}\n\nDescription:\n{}", issue.title, issue.body);
+                (sys, prompt, h)
+            }
+        };
+        let model_label = provider.id().as_str().to_string();
+        if let Some(cached) = ctx
+            .with_cache(|c| c.load_description_rewrite(item_id).ok().flatten())
+            .flatten()
+        {
+            if cached.source_hash == hash && cached.model == model_label {
+                let _ = ctx.events.send(Event::DescriptionRewrite {
+                    item_id: item_id.to_string(),
+                    state: DescriptionRewrite::Ready {
+                        model: cached.model,
+                        effort: cached.effort,
+                        body: cached.rewritten,
+                        fresh: false,
+                    },
+                });
+                return;
+            }
+        }
+        let flight_key = format!("{hash}:{model_label}:");
+        {
+            let Ok(mut flights) = IN_FLIGHT.lock() else {
+                return;
+            };
+            if flights.get(item_id).is_some_and(|k| k == &flight_key) {
+                return;
+            }
+            flights.insert(item_id.to_string(), flight_key.clone());
+        }
+        let _ = ctx.events.send(Event::DescriptionRewrite {
+            item_id: item_id.to_string(),
+            state: DescriptionRewrite::Running {
+                model: model_label.clone(),
+                effort: String::new(),
+            },
+        });
+        let ctx = ctx.clone();
+        let item_id = item_id.to_string();
+        tokio::spawn(async move {
+            let spec = perch_agent::SingleShotSpec {
+                model: None,
+                system: Some(system_prompt),
+                prompt: user_prompt,
+                max_tokens: Some(2048),
+            };
+            let outcome = provider.run_single_shot(spec).await;
+            if !finish_flight(&item_id, &flight_key) {
+                return;
+            }
+            match outcome {
+                Ok(body) => {
+                    let record = DescriptionRewriteRecord {
+                        item_id: item_id.clone(),
+                        source_hash: hash,
+                        model: model_label.clone(),
+                        effort: String::new(),
+                        rewritten: body.clone(),
+                    };
+                    let _ = ctx.with_cache(|c| c.save_description_rewrite(&record));
+                    let _ = ctx.events.send(Event::DescriptionRewrite {
+                        item_id,
+                        state: DescriptionRewrite::Ready {
+                            model: model_label,
+                            effort: String::new(),
+                            body,
+                            fresh: true,
+                        },
+                    });
+                }
+                Err(error) => {
+                    tracing::info!(item = %item_id, %error, "single-shot description rewrite failed");
+                    let _ = ctx.events.send(Event::DescriptionRewrite {
+                        item_id,
+                        state: DescriptionRewrite::Failed {
+                            message: error.to_string(),
+                        },
+                    });
+                }
+            }
+        });
+        return;
+    }
+
     let Some((backend, model, effort)) = resolve_summary_model(&agent) else {
         return;
     };
@@ -409,7 +532,10 @@ async fn run_rewrite(
         return Err("Superseded".into());
     }
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let run = perch_agent::Run::spawn(spec, events)
+    let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
+        .resolve_async()
+        .await;
+    let run = perch_agent::Run::spawn_with_env(spec, &env_cfg, events)
         .map_err(|e| crate::ask::spawn_failure(&e, backend))?;
     let mut said = String::new();
     while let Some(event) = received.recv().await {

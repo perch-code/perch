@@ -981,7 +981,22 @@ fn head(state: ReviewState, rows: impl Fn() -> bool + 'static) -> impl IntoView 
         glyph_button(
             SidebarIcon::External,
             "open on github",
-            || keymap::tip("Open on GitHub", Action::OpenOnGithub),
+            move || {
+                let label = page()
+                    .map(|u| {
+                        let lower = u.to_ascii_lowercase();
+                        let name = if lower.contains("gitlab") {
+                            "GitLab"
+                        } else if lower.contains("bitbucket") {
+                            "Bitbucket"
+                        } else {
+                            "GitHub"
+                        };
+                        format!("Open on {name}")
+                    })
+                    .unwrap_or_else(|| "Open on GitHub".to_string());
+                keymap::tip(&label, Action::OpenOnGithub)
+            },
             move || {
                 dropdown::close(state, true);
                 if let Some(url) = page() {

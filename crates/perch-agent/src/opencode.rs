@@ -163,22 +163,45 @@ fn config_value(work: bool, external_reads: &[PathBuf], read_only: &[PathBuf]) -
     })
 }
 
-pub(crate) fn configure(
+pub(crate) fn configure_with_user_config(
     command: &mut Command,
     work: bool,
     external_reads: &[PathBuf],
     read_only: &[PathBuf],
+    respect_user_config: bool,
 ) -> Result<(), String> {
     let home = perch_home()?;
-    configure_in(command, &home, work, external_reads, read_only)
+    configure_in_with_user_config(
+        command,
+        &home,
+        work,
+        external_reads,
+        read_only,
+        respect_user_config,
+    )
 }
 
+#[cfg(test)]
 fn configure_in(
     command: &mut Command,
     home: &Path,
     work: bool,
     external_reads: &[PathBuf],
     read_only: &[PathBuf],
+) -> Result<(), String> {
+    configure_in_with_user_config(command, home, work, external_reads, read_only, false)
+}
+
+/// Configure `command` for an OpenCode ACP run. When `respect_user_config` is
+/// `true`, preserve the user's `OPENCODE_CONFIG` and `OPENCODE_CONFIG_DIR` so
+/// custom corporate gateway/provider configs are not clobbered.
+pub(crate) fn configure_in_with_user_config(
+    command: &mut Command,
+    home: &Path,
+    work: bool,
+    external_reads: &[PathBuf],
+    read_only: &[PathBuf],
+    respect_user_config: bool,
 ) -> Result<(), String> {
     // OpenCode applies previously saved "always allow" decisions after
     // agent-level "ask" rules. Keep Perch sessions in their own database
@@ -196,12 +219,15 @@ fn configure_in(
     command
         .current_dir("/")
         .env("OPENCODE_DB", opencode_dir.join("opencode.db"))
-        .env_remove("OPENCODE_CONFIG")
-        .env("OPENCODE_CONFIG_DIR", config_dir)
         .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
         .env("OPENCODE_CONFIG_CONTENT", config.to_string());
+    if !respect_user_config {
+        command
+            .env_remove("OPENCODE_CONFIG")
+            .env("OPENCODE_CONFIG_DIR", config_dir);
+    }
     Ok(())
 }
 
@@ -379,9 +405,19 @@ fn vet_dir_instructions(
 
 /// OpenCode lists one provider-qualified model ID on each line.
 pub async fn opencode_catalog(binary: &Path) -> Result<Vec<String>, String> {
+    opencode_catalog_with_env(binary, &crate::AgentEnvConfig::default()).await
+}
+
+/// Like [`opencode_catalog`] honoring `[agent.opencode]` gateway environment
+/// settings and `respect_user_config`.
+pub async fn opencode_catalog_with_env(
+    binary: &Path,
+    env_cfg: &crate::AgentEnvConfig,
+) -> Result<Vec<String>, String> {
+    let resolved = env_cfg.resolve_async().await;
     let mut cmd = Command::new(binary);
-    crate::scrub_env(&mut cmd);
-    configure(&mut cmd, false, &[], &[])?;
+    crate::apply_agent_env(&mut cmd, &resolved.env_passthrough, &resolved.env);
+    configure_with_user_config(&mut cmd, false, &[], &[], resolved.respect_user_config)?;
     cmd.args(["models", "--standalone"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);

@@ -458,7 +458,14 @@ pub(crate) fn more_button(hovered: RwSignal<bool>, more: More) -> impl IntoView 
         }
         if let Some(post) = post.as_ref().filter(|_| may_post.get_untracked()) {
             let post = post.action.clone();
-            menu = menu.item("Post to GitHub", |item| {
+            let post_label = if url.to_ascii_lowercase().contains("gitlab") {
+                "Post to GitLab"
+            } else if url.to_ascii_lowercase().contains("bitbucket") {
+                "Post to Bitbucket"
+            } else {
+                "Post to GitHub"
+            };
+            menu = menu.item(post_label, |item| {
                 item.icon(SidebarIcon::PullRequest).action(move || post())
             });
         }
@@ -470,12 +477,19 @@ pub(crate) fn more_button(hovered: RwSignal<bool>, more: More) -> impl IntoView 
         }
         if !url.is_empty() {
             let (copy, open) = (url.clone(), url.clone());
+            let open_label = if url.to_ascii_lowercase().contains("gitlab") {
+                "Open on GitLab"
+            } else if url.to_ascii_lowercase().contains("bitbucket") {
+                "Open on Bitbucket"
+            } else {
+                "Open on GitHub"
+            };
             menu = menu
                 .item("Copy Link", |item| {
                     item.icon(SidebarIcon::Link)
                         .action(move || copy_to_clipboard(copy.clone()))
                 })
-                .item("Open on GitHub", |item| {
+                .item(open_label, |item| {
                     item.icon(SidebarIcon::External)
                         .action(move || open_in_browser(&open))
                 });
@@ -801,6 +815,21 @@ pub(crate) fn reactions_under(
     backend: Rc<Backend>,
     react: &Option<String>,
 ) -> floem::AnyView {
+    let supports_reactions = state
+        .pull_request
+        .with_untracked(|pr| pr.as_ref().map(|p| p.repo_full_name.clone()))
+        .or_else(|| {
+            state
+                .issue
+                .with_untracked(|i| i.as_ref().map(|issue| issue.repo_full_name.clone()))
+        })
+        .is_none_or(|repo| {
+            app.forge_capabilities_for(&repo)
+                .contains(perch_forge::ForgeCapabilities::REACTIONS)
+        });
+    if !supports_reactions {
+        return Empty::new().into_any();
+    }
     match react {
         Some(node_id) => reactions_row(app, state, backend, node_id.clone()).into_any(),
         None => Empty::new().into_any(),

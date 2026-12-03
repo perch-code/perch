@@ -62,6 +62,15 @@ pub enum ForgeKind {
 }
 
 impl ForgeKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::GitLab => "GitLab",
+            Self::BitbucketCloud | Self::BitbucketDataCenter => "Bitbucket",
+            Self::Local => "Local",
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GitHub => "github",

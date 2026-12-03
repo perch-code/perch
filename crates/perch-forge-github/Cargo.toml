@@ -1,0 +1,19 @@
+[package]
+name = "perch-forge-github"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+perch-core = { path = "../perch-core" }
+perch-forge = { path = "../perch-forge" }
+perch-github = { path = "../perch-github" }
+jiff.workspace = true
+tokio.workspace = true
+url = "2"
+
+[dev-dependencies]
+perch-forge-conformance = { path = "../perch-forge-conformance" }
+tokio = { version = "1", features = ["full"] }
+serde_json.workspace = true

@@ -1,0 +1,406 @@
+//! Core `Forge` trait and optional capability sub-traits.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use jiff::Timestamp;
+use perch_core::{
+    ChangeRefSpec, Checks, CommentRef, CommitMessage, DiffRefs, Discussion, ForgeId, ForgeKind,
+    GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue, IssueCloseReason, IssueRights,
+    ItemKind, MentionableUser, MergeMethod, MergeResult, Profile, PullEvent, PullRequest,
+    PullRequestOverview, ReactionKind, Reactions, RemoteId, RepoKey, Side, SubjectKey, Thread,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::capabilities::ForgeCapabilities;
+use crate::error::ForgeError;
+use crate::query::{BrowsePage, BrowseQuery, Conditional};
+
+/// Boxed `Send` future for object-safe async trait methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Target for generating a browser URL on a forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebUrlTarget {
+    Repo(RepoKey),
+    Subject(SubjectKey),
+    Commit { repo: RepoKey, sha: String },
+    User(String),
+    Pipeline { repo: RepoKey, id: String },
+}
+
+/// What `Forge::parse_web_url` recognized from a pasted link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedForgeUrl {
+    pub subject: SubjectKey,
+    pub comment_id: Option<RemoteId>,
+}
+
+/// Anchor for posting a new inline diff comment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAnchor {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub side: Side,
+    pub start_line: Option<u32>,
+    pub line: u32,
+    pub commit_sha: String,
+    /// Full diff refs (`base_sha`, `start_sha`, `head_sha`) when available
+    /// (required by GitLab's Discussions API).
+    pub diff_refs: Option<DiffRefs>,
+}
+
+/// Draft inline comment to post directly or as part of a review batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineCommentDraft {
+    pub anchor: DiffAnchor,
+    pub body: String,
+}
+
+/// Verdict attached to a submitted review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+/// A review submission combining an optional verdict, summary body, and
+/// batched inline comments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSubmission {
+    pub verdict: ReviewVerdict,
+    pub body: Option<String>,
+    pub commit_sha: String,
+    pub comments: Vec<InlineCommentDraft>,
+}
+
+/// Parameters for opening a new pull/merge request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChangeRequest {
+    pub repo: RepoKey,
+    pub head_repo: Option<RepoKey>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+/// Parameters for merging a pull/merge request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeOptions {
+    pub head_sha: String,
+    pub method: MergeMethod,
+    pub commit_message: Option<CommitMessage>,
+    pub auto_merge: bool,
+    pub delete_source_branch: bool,
+}
+
+/// State transition for a pull/merge request or issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeStateAction {
+    Close,
+    Reopen,
+}
+
+/// Normalized viewer identity returned by `Forge::viewer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerIdentity {
+    pub login: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// Parameters for creating a new issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateIssueRequest {
+    pub repo: RepoKey,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+/// A posted remote comment returned after creation or edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostedComment {
+    pub id: RemoteId,
+    pub discussion_id: Option<RemoteId>,
+    pub body: String,
+    pub html_url: Option<String>,
+    /// The subject's modification time when the forge returns it after a description edit.
+    pub subject_updated_at: Option<Timestamp>,
+}
+
+/// Result of polling notifications / To-Dos from a forge.
+#[derive(Debug, Clone)]
+pub struct NotificationPoll {
+    pub threads: Vec<Thread>,
+    pub cursor: Option<String>,
+    pub poll_interval_secs: Option<u64>,
+}
+
+/// Core trait implemented by every source forge (GitHub, GitLab, Bitbucket).
+pub trait Forge: Send + Sync {
+    fn id(&self) -> &ForgeId;
+    fn kind(&self) -> ForgeKind;
+    fn host(&self) -> &str;
+    fn capabilities(&self) -> ForgeCapabilities;
+
+    // --- Identity, URLs, and Git integration ---
+
+    fn parse_remote_url(&self, url: &str) -> Option<RepoKey>;
+    fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String;
+    fn web_url(&self, target: &WebUrlTarget) -> String;
+    fn parse_web_url(&self, url: &str) -> Option<ParsedForgeUrl>;
+    fn change_ref_spec(&self, number: u64, head_sha: &str) -> ChangeRefSpec;
+    fn template_paths(&self, kind: ItemKind) -> &'static [&'static str];
+    fn git_credential_username(&self) -> &'static str;
+
+    // --- Auth & Viewer ---
+
+    fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>>;
+    fn profile<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<Profile>, ForgeError>>;
+    fn fetch_media<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>>;
+
+    // --- Change Requests (PR / MR) ---
+
+    fn fetch_change_request<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<PullRequest, ForgeError>>;
+
+    fn fetch_change_overview<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<PullRequestOverview, ForgeError>>;
+
+    fn find_change_for_branch<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        head_repo: &'a RepoKey,
+        branch: &'a str,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<Option<PullRequest>>, ForgeError>>;
+
+    fn create_change_request(
+        &self,
+        req: CreateChangeRequest,
+    ) -> BoxFuture<'_, Result<PullRequest, ForgeError>>;
+
+    fn merge_change_request<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        opts: MergeOptions,
+    ) -> BoxFuture<'a, Result<MergeResult, ForgeError>>;
+
+    fn set_change_state<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        action: ChangeStateAction,
+    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    fn set_change_draft<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    fn set_requested_reviewers<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        reviewers: &'a [String],
+    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    // --- Discussions & Comments ---
+
+    fn fetch_discussion<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<Discussion, ForgeError>>;
+
+    fn fetch_timeline<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>>;
+
+    fn create_conversation_comment<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    fn create_inline_comment<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        draft: InlineCommentDraft,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    fn reply_to_discussion<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        discussion_id: &'a RemoteId,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    fn update_comment<'a>(
+        &'a self,
+        target: &'a CommentRef,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    fn delete_comment<'a>(
+        &'a self,
+        target: &'a CommentRef,
+    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    fn set_discussion_resolved<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        discussion_id: &'a RemoteId,
+        resolved: bool,
+    ) -> BoxFuture<'a, Result<bool, ForgeError>>;
+
+    fn submit_review<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        review: ReviewSubmission,
+    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    // --- Browse & Mentions ---
+
+    fn browse<'a>(
+        &'a self,
+        query: &'a BrowseQuery,
+        cursor: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>>;
+
+    fn mentionable_users<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<MentionableUser>, ForgeError>>;
+
+    // --- Optional Capability Sub-Traits ---
+
+    fn notifications(&self) -> Option<&dyn NotificationForge> {
+        None
+    }
+    fn issues(&self) -> Option<&dyn IssueForge> {
+        None
+    }
+    fn ci(&self) -> Option<&dyn CiForge> {
+        None
+    }
+    fn reactions(&self) -> Option<&dyn ReactionForge> {
+        None
+    }
+    fn history(&self) -> Option<&dyn HistoryForge> {
+        None
+    }
+    fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
+        None
+    }
+    fn stars(&self) -> Option<&dyn StarForge> {
+        None
+    }
+}
+
+/// Optional inbox / notifications / To-Dos capability.
+pub trait NotificationForge: Send + Sync {
+    fn poll_notifications<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<NotificationPoll>, ForgeError>>;
+
+    fn mark_read<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    fn ignore<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
+}
+
+/// Optional native issue tracker capability.
+pub trait IssueForge: Send + Sync {
+    fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>>;
+
+    fn create_issue(&self, req: CreateIssueRequest) -> BoxFuture<'_, Result<Issue, ForgeError>>;
+
+    fn close_issue<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        reason: Option<IssueCloseReason>,
+    ) -> BoxFuture<'a, Result<Issue, ForgeError>>;
+
+    fn reopen_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>>;
+
+    fn viewer_issue_rights<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<IssueRights, ForgeError>>;
+}
+
+/// Optional CI checks / pipelines / build statuses capability.
+pub trait CiForge: Send + Sync {
+    fn fetch_checks<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        head_sha: &'a str,
+    ) -> BoxFuture<'a, Result<Checks, ForgeError>>;
+}
+
+/// Optional emoji reactions / award emoji capability.
+pub trait ReactionForge: Send + Sync {
+    fn set_reaction<'a>(
+        &'a self,
+        target: &'a CommentRef,
+        kind: ReactionKind,
+        add: bool,
+    ) -> BoxFuture<'a, Result<Reactions, ForgeError>>;
+}
+
+/// Optional repository-wide history archive synchronization capability.
+pub trait HistoryForge: Send + Sync {
+    fn history_page<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        stream: HistoryStream,
+        since: Option<Timestamp>,
+        next_path: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<HistoryPage, ForgeError>>;
+
+    fn fetch_history_subject<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        subject: HistorySubject,
+    ) -> BoxFuture<'a, Result<Option<(perch_core::ItemSubject, Discussion)>, ForgeError>>;
+}
+
+/// Optional remote file read & single-file commit capability (used for
+/// applying inline code suggestions directly to the remote branch).
+pub trait RemoteFileForge: Send + Sync {
+    fn read_file<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        git_ref: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ForgeError>>;
+
+    fn commit_file<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        branch: &'a str,
+        expected_head_sha: &'a str,
+        path: &'a str,
+        contents: &'a str,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<String, ForgeError>>;
+}
+
+/// Optional repository star capability.
+pub trait StarForge: Send + Sync {
+    fn is_starred<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<bool, ForgeError>>;
+    fn add_star<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<(), ForgeError>>;
+}

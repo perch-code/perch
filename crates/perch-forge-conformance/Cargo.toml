@@ -1,0 +1,11 @@
+[package]
+name = "perch-forge-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+perch-core = { path = "../perch-core" }
+perch-forge = { path = "../perch-forge" }
+tokio.workspace = true

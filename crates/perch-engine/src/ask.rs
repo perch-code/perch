@@ -309,7 +309,8 @@ async fn find_agents(agent: &mut perch_github::AgentConfig) -> Vec<String> {
             problems.push("Perch requires OpenCode 2.3.0 or newer".into());
             agent.opencode.models.clear();
         } else if agent.opencode.models.is_empty() {
-            match perch_agent::opencode_catalog(&binary).await {
+            let oc_env = crate::providers::agent_env_config(agent, perch_agent::Backend::OpenCode);
+            match perch_agent::opencode_catalog_with_env(&binary, &oc_env).await {
                 Ok(models) => agent.opencode.models = models,
                 Err(error) => problems.push(error),
             }

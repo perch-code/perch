@@ -51,15 +51,15 @@ impl Place {
 }
 
 fn repo_place(root: &Path, name: &str) -> Option<PathBuf> {
-    let (owner, repo) = name.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() {
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
         return None;
     }
-    Some(
-        root.join("knowledge/perch/repos")
-            .join(encode_component(&owner.to_lowercase()))
-            .join(encode_component(&repo.to_lowercase())),
-    )
+    let mut path = root.join("knowledge/perch/repos");
+    for part in parts {
+        path = path.join(encode_component(&part.to_lowercase()));
+    }
+    Some(path)
 }
 
 fn place(root: &Path, item: &Item) -> Option<Place> {

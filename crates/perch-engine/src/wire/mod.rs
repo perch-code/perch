@@ -53,8 +53,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// effort for models without configurable effort. 16: revoke all of a
 /// repository's grants at once. 17: Close as issue says whether it closes,
 /// so an issue can be opened from a closed pull request. 18: hover preview
-/// commands and events for GitHub links and code links.
-pub const PROTOCOL: u32 = 18;
+/// commands and events for GitHub links and code links. 19: multi-forge
+/// summaries (`Event::Forges`).
+pub const PROTOCOL: u32 = 19;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

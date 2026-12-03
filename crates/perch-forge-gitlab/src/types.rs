@@ -1,0 +1,725 @@
+//! GitLab REST API v4 payloads and conversions into `perch-core` domain models.
+
+use jiff::Timestamp;
+use perch_core::{
+    Check, CheckKind, CheckRunState, CheckState, Checks, Discussion, Issue, IssueComment, ItemKind,
+    Label, MergeMethods, MergeState, MergeableState, PullRequest, PullRequestOverview,
+    ReactionGroup, ReactionKind, Reactions, Reason, Repository, ReviewComment, ReviewDecision,
+    ReviewThreadState, Reviewer, SearchHit, Side, Subject, SubjectKind, Thread,
+};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabUser {
+    pub id: Option<u64>,
+    pub username: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub web_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitLabDiffRefs {
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default)]
+    pub start_sha: String,
+    #[serde(default)]
+    pub head_sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabMergeRequest {
+    pub iid: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub work_in_progress: bool,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub source_branch: String,
+    #[serde(default)]
+    pub target_branch: String,
+    #[serde(default)]
+    pub diff_refs: Option<GitLabDiffRefs>,
+    #[serde(default)]
+    pub author: Option<GitLabUser>,
+    #[serde(default)]
+    pub merged_by: Option<GitLabUser>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub assignees: Vec<GitLabUser>,
+    #[serde(default)]
+    pub reviewers: Vec<GitLabUser>,
+    #[serde(default)]
+    pub detailed_merge_status: Option<String>,
+    #[serde(default)]
+    pub has_conflicts: bool,
+    #[serde(default)]
+    pub user_notes_count: u32,
+    #[serde(default)]
+    pub references: Option<GitLabReferences>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabReferences {
+    #[serde(default)]
+    pub full: String,
+}
+
+impl GitLabMergeRequest {
+    pub fn into_pull_request(self, repo_full_name: &str) -> PullRequest {
+        let draft = self.draft || self.work_in_progress;
+        let merged = self.state.eq_ignore_ascii_case("merged") || self.merged_at.is_some();
+        let head_sha = self
+            .sha
+            .clone()
+            .or_else(|| self.diff_refs.as_ref().map(|r| r.head_sha.clone()))
+            .unwrap_or_default();
+        let base_sha = self
+            .diff_refs
+            .as_ref()
+            .map(|r| r.base_sha.clone())
+            .unwrap_or_default();
+        let (author_login, author_avatar_url) = self
+            .author
+            .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
+            .unwrap_or_default();
+
+        PullRequest {
+            number: self.iid,
+            title: self.title,
+            html_url: self.web_url,
+            author_login,
+            author_avatar_url,
+            head_sha,
+            head_ref: self.source_branch,
+            base_sha,
+            base_ref: self.target_branch,
+            draft,
+            merged,
+            state: normalize_state(&self.state),
+            repo_full_name: repo_full_name.to_string(),
+            head_repo_full_name: Some(repo_full_name.to_string()),
+            additions: 0,
+            deletions: 0,
+            changed_files: 0,
+            review_requested: false,
+            checks: None,
+            review_decision: None,
+            updated_at: parse_ts(self.updated_at.as_deref()),
+            merged_at: parse_ts(self.merged_at.as_deref()),
+            merged_by: self.merged_by.map(|u| u.username),
+            closed_at: parse_ts(self.closed_at.as_deref()),
+            requested_reviewers: self
+                .reviewers
+                .into_iter()
+                .map(|u| Reviewer {
+                    login: u.username,
+                    avatar_url: u.avatar_url.unwrap_or_default(),
+                })
+                .collect(),
+            milestone: None,
+            labels: self
+                .labels
+                .into_iter()
+                .map(|name| Label {
+                    name,
+                    color: String::new(),
+                })
+                .collect(),
+            assignees: self.assignees.into_iter().map(|u| u.username).collect(),
+        }
+    }
+
+    pub fn into_search_hit(self, host: &str, default_repo: &str) -> SearchHit {
+        let repo = self
+            .references
+            .as_ref()
+            .and_then(|r| r.full.split_once('!').map(|(p, _)| format!("{host}/{p}")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_repo.to_string());
+        let (author_login, author_avatar_url) = self
+            .author
+            .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
+            .unwrap_or_default();
+        SearchHit {
+            repo_full_name: repo,
+            kind: ItemKind::PullRequest,
+            number: self.iid,
+            title: self.title,
+            state: normalize_state(&self.state),
+            state_reason: None,
+            draft: self.draft || self.work_in_progress,
+            merged: self.state.eq_ignore_ascii_case("merged") || self.merged_at.is_some(),
+            author_login,
+            author_avatar_url,
+            updated_at: parse_ts(self.updated_at.as_deref()).unwrap_or_else(Timestamp::now),
+            html_url: self.web_url,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabApprovals {
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default)]
+    pub approvals_left: u32,
+}
+
+pub fn build_overview(
+    mr: &GitLabMergeRequest,
+    approvals: Option<&GitLabApprovals>,
+    checks: Checks,
+) -> PullRequestOverview {
+    let status = mr.detailed_merge_status.as_deref().unwrap_or("");
+    let mergeable = if mr.has_conflicts || status == "conflict" {
+        MergeableState::Conflicting
+    } else if status == "mergeable" {
+        MergeableState::Mergeable
+    } else {
+        MergeableState::Unknown
+    };
+
+    let merge_state = match status {
+        "mergeable" => MergeState::Clean,
+        "conflict" => MergeState::Dirty,
+        "draft_status" => MergeState::Draft,
+        "need_rebase" => MergeState::Behind,
+        "ci_must_pass" | "ci_still_running" => MergeState::Unstable,
+        "not_approved" | "discussions_not_resolved" | "blocked_status" => MergeState::Blocked,
+        _ => MergeState::Unknown,
+    };
+
+    let review_decision = approvals.map(|a| {
+        if a.approved || a.approvals_left == 0 {
+            ReviewDecision::Approved
+        } else {
+            ReviewDecision::ReviewRequested
+        }
+    });
+
+    PullRequestOverview {
+        head_sha: mr.sha.clone().unwrap_or_default(),
+        mergeable,
+        merge_state,
+        allowed_merge_methods: MergeMethods {
+            merge: true,
+            squash: true,
+            rebase: false,
+        },
+        review_decision,
+        viewer_can_merge_as_admin: false,
+        viewer_permission: None,
+        squash_message: perch_core::CommitMessage::default(),
+        merge_message: perch_core::CommitMessage::default(),
+        cross_repository: false,
+        maintainer_can_modify: true,
+        checks,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabDiscussion {
+    pub id: String,
+    #[serde(default)]
+    pub individual_note: bool,
+    #[serde(default)]
+    pub notes: Vec<GitLabNote>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabNote {
+    pub id: u64,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<GitLabUser>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub resolvable: bool,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub position: Option<GitLabPosition>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabPosition {
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub new_path: Option<String>,
+    #[serde(default)]
+    pub old_line: Option<u64>,
+    #[serde(default)]
+    pub new_line: Option<u64>,
+    #[serde(default)]
+    pub line_range: Option<GitLabLineRange>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabLineRange {
+    #[serde(default)]
+    pub start: Option<GitLabLinePoint>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabLinePoint {
+    #[serde(default)]
+    pub old_line: Option<u64>,
+    #[serde(default)]
+    pub new_line: Option<u64>,
+}
+
+pub fn build_discussion(mr: &GitLabMergeRequest, discussions: Vec<GitLabDiscussion>) -> Discussion {
+    let mut comments = Vec::new();
+    let mut review_comments = Vec::new();
+    let mut review_threads = Vec::new();
+
+    for disc in discussions {
+        let mut root_id: Option<u64> = None;
+        for note in disc.notes {
+            if note.system {
+                continue;
+            }
+            let (user, avatar) = note
+                .author
+                .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
+                .unwrap_or_default();
+            let created_at = parse_ts(note.created_at.as_deref()).unwrap_or_else(Timestamp::now);
+            let html_url = if !mr.web_url.is_empty() {
+                format!("{}#note_{}", mr.web_url, note.id)
+            } else {
+                String::new()
+            };
+
+            if let Some(pos) = note.position {
+                let is_left = pos.new_line.is_none() && pos.old_line.is_some();
+                let side = if is_left { Side::Left } else { Side::Right };
+                let line = if is_left { pos.old_line } else { pos.new_line };
+                let start_line = pos.line_range.as_ref().and_then(|lr| {
+                    lr.start
+                        .as_ref()
+                        .and_then(|s| if is_left { s.old_line } else { s.new_line })
+                });
+                let path = pos.new_path.or(pos.old_path).unwrap_or_default();
+                let in_reply_to_id = root_id;
+                if root_id.is_none() {
+                    root_id = Some(note.id);
+                    review_threads.push(ReviewThreadState {
+                        node_id: format!("gl:disc:{}", disc.id),
+                        root_comment_id: note.id,
+                        resolved: note.resolved,
+                        outdated: false,
+                        can_resolve: note.resolvable,
+                    });
+                }
+                let head_sha = pos.head_sha.unwrap_or_default();
+                review_comments.push(ReviewComment {
+                    id: note.id,
+                    node_id: format!("gl:note:{}", note.id),
+                    in_reply_to_id,
+                    pull_request_review_id: None,
+                    path,
+                    line,
+                    original_line: line,
+                    start_line,
+                    original_start_line: start_line,
+                    side,
+                    start_side: start_line.map(|_| side),
+                    commit_id: head_sha.clone(),
+                    original_commit_id: head_sha,
+                    user,
+                    user_avatar_url: avatar,
+                    body: note.body,
+                    diff_hunk: String::new(),
+                    created_at,
+                    updated_at: parse_ts(note.updated_at.as_deref()),
+                    html_url,
+                    reactions: Reactions::default(),
+                    viewer_can_update: false,
+                    viewer_can_delete: false,
+                });
+            } else {
+                comments.push(IssueComment {
+                    id: note.id,
+                    node_id: format!("gl:note:{}", note.id),
+                    user,
+                    user_avatar_url: avatar,
+                    body: note.body,
+                    created_at,
+                    updated_at: parse_ts(note.updated_at.as_deref()),
+                    html_url,
+                    reactions: Reactions::default(),
+                    viewer_can_update: false,
+                    viewer_can_delete: false,
+                });
+            }
+        }
+    }
+
+    Discussion {
+        node_id: format!("gl:mr:{}", mr.iid),
+        body: mr.description.clone().unwrap_or_default(),
+        opened_at: parse_ts(mr.created_at.as_deref()),
+        reactions: Reactions::default(),
+        viewer_can_update: false,
+        comments,
+        reviews: Vec::new(),
+        review_comments,
+        review_threads,
+        events: Vec::new(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabTodo {
+    pub id: u64,
+    #[serde(default)]
+    pub action_name: String,
+    #[serde(default)]
+    pub target_type: String,
+    #[serde(default)]
+    pub target_url: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub project: Option<GitLabTodoProject>,
+    #[serde(default)]
+    pub target: Option<GitLabTodoTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabTodoProject {
+    #[serde(default)]
+    pub path_with_namespace: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabTodoTarget {
+    #[serde(default)]
+    pub iid: Option<u64>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+impl GitLabTodo {
+    pub fn into_thread(self, host: &str) -> Thread {
+        let kind = match self.target_type.as_str() {
+            "MergeRequest" => SubjectKind::PullRequest,
+            "Issue" => SubjectKind::Issue,
+            other => SubjectKind::Other(other.to_string()),
+        };
+        let reason = match self.action_name.as_str() {
+            "assigned" => Reason::Assign,
+            "mentioned" | "directly_addressed" => Reason::Mention,
+            "review_requested" => Reason::ReviewRequested,
+            "build_failed" | "unmergeable" => Reason::CiActivity,
+            other => Reason::Other(other.to_string()),
+        };
+        let raw_repo = self
+            .project
+            .map(|p| p.path_with_namespace)
+            .unwrap_or_default();
+        let repo_name = if raw_repo.is_empty() || raw_repo.starts_with(&format!("{host}/")) {
+            raw_repo
+        } else {
+            format!("{host}/{raw_repo}")
+        };
+        let title = self
+            .target
+            .as_ref()
+            .and_then(|t| t.title.clone())
+            .unwrap_or_else(|| self.body.clone());
+        let subject_url = self
+            .target
+            .as_ref()
+            .and_then(|t| t.iid)
+            .map(|iid| format!("{}/{iid}", self.target_url.trim_end_matches('/')))
+            .or_else(|| (!self.target_url.is_empty()).then_some(self.target_url));
+
+        Thread {
+            id: format!("gl:todo:{}", self.id),
+            unread: self.state.eq_ignore_ascii_case("pending"),
+            local_unread: false,
+            local_read: false,
+            restored_at: None,
+            reason,
+            updated_at: parse_ts(self.updated_at.as_deref().or(self.created_at.as_deref()))
+                .unwrap_or_else(Timestamp::now),
+            last_read_at: None,
+            subject: Subject {
+                title,
+                url: subject_url,
+                latest_comment_url: None,
+                kind,
+            },
+            repository: Repository {
+                full_name: repo_name,
+                owner_avatar_url: String::new(),
+            },
+            subject_snapshot: None,
+            run_snapshot: None,
+            snoozed_until: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabPipeline {
+    pub id: u64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub web_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabJob {
+    pub name: String,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub web_url: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> Checks {
+    let url = pipeline.as_ref().and_then(|p| p.web_url.clone());
+    let runs: Vec<Check> = jobs
+        .into_iter()
+        .map(|j| {
+            let state = match j.status.as_str() {
+                "success" => CheckRunState::Success,
+                "failed" => CheckRunState::Failure,
+                "canceled" => CheckRunState::Cancelled,
+                "skipped" => CheckRunState::Skipped,
+                "running" | "pending" | "created" | "waiting_for_resource" | "preparing" => {
+                    CheckRunState::Pending
+                }
+                "manual" => CheckRunState::ActionRequired,
+                _ => CheckRunState::Unknown,
+            };
+            Check {
+                name: j.name,
+                workflow: j.stage,
+                event: None,
+                state,
+                kind: CheckKind::CheckRun,
+                description: None,
+                url: j.web_url,
+                started_at: parse_ts(j.started_at.as_deref()),
+                completed_at: parse_ts(j.finished_at.as_deref()),
+            }
+        })
+        .collect();
+
+    let state = match pipeline.as_ref().map(|p| p.status.as_str()) {
+        Some("success") => CheckState::Passing,
+        Some("failed") => {
+            let failed_name = runs
+                .iter()
+                .find(|r| r.state == CheckRunState::Failure)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "pipeline".into());
+            CheckState::Failing {
+                workflow: failed_name,
+            }
+        }
+        Some("running" | "pending" | "created" | "preparing" | "waiting_for_resource") => {
+            CheckState::Running
+        }
+        _ => CheckState::Unknown,
+    };
+
+    Checks { state, url, runs }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabIssue {
+    pub iid: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub author: Option<GitLabUser>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub assignees: Vec<GitLabUser>,
+    #[serde(default)]
+    pub user_notes_count: u32,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub closed_at: Option<String>,
+}
+
+impl GitLabIssue {
+    pub fn into_issue(self, repo_full_name: &str) -> Issue {
+        let (author_login, author_avatar_url) = self
+            .author
+            .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
+            .unwrap_or_default();
+        Issue {
+            number: self.iid,
+            node_id: format!("gl:issue:{}", self.iid),
+            title: self.title,
+            body: self.description.unwrap_or_default(),
+            author_login,
+            author_avatar_url,
+            state: normalize_state(&self.state),
+            state_reason: None,
+            repo_full_name: repo_full_name.to_string(),
+            labels: self
+                .labels
+                .into_iter()
+                .map(|name| Label {
+                    name,
+                    color: String::new(),
+                })
+                .collect(),
+            assignees: self.assignees.into_iter().map(|u| u.username).collect(),
+            comments: self.user_notes_count,
+            created_at: parse_ts(self.created_at.as_deref()),
+            updated_at: parse_ts(self.updated_at.as_deref()).unwrap_or_else(Timestamp::now),
+            reactions: Reactions::default(),
+            viewer_can_update: false,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabAwardEmoji {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub user: Option<GitLabUser>,
+}
+
+pub fn reaction_to_gitlab_emoji(kind: ReactionKind) -> &'static str {
+    match kind {
+        ReactionKind::ThumbsUp => "thumbsup",
+        ReactionKind::ThumbsDown => "thumbsdown",
+        ReactionKind::Laugh => "smile",
+        ReactionKind::Hooray => "tada",
+        ReactionKind::Confused => "confused",
+        ReactionKind::Heart => "heart",
+        ReactionKind::Rocket => "rocket",
+        ReactionKind::Eyes => "eyes",
+    }
+}
+
+pub fn gitlab_emoji_to_reaction(name: &str) -> Option<ReactionKind> {
+    match name {
+        "thumbsup" | "+1" => Some(ReactionKind::ThumbsUp),
+        "thumbsdown" | "-1" => Some(ReactionKind::ThumbsDown),
+        "smile" | "laughing" => Some(ReactionKind::Laugh),
+        "tada" | "hooray" => Some(ReactionKind::Hooray),
+        "confused" => Some(ReactionKind::Confused),
+        "heart" => Some(ReactionKind::Heart),
+        "rocket" => Some(ReactionKind::Rocket),
+        "eyes" => Some(ReactionKind::Eyes),
+        _ => None,
+    }
+}
+
+pub fn build_reactions(awards: Vec<GitLabAwardEmoji>, viewer: Option<&str>) -> Reactions {
+    let mut groups: Vec<ReactionGroup> = Vec::new();
+    for award in awards {
+        let Some(kind) = gitlab_emoji_to_reaction(&award.name) else {
+            continue;
+        };
+        let login = award.user.map(|u| u.username).unwrap_or_default();
+        let is_viewer = viewer.is_some_and(|v| v.eq_ignore_ascii_case(&login));
+        if let Some(group) = groups.iter_mut().find(|g| g.kind == kind) {
+            group.count += 1;
+            if is_viewer {
+                group.viewer_reacted = true;
+            }
+            if !login.is_empty() && !group.reactors.contains(&login) {
+                group.reactors.push(login);
+            }
+        } else {
+            groups.push(ReactionGroup {
+                kind,
+                count: 1,
+                viewer_reacted: is_viewer,
+                reactors: if login.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![login]
+                },
+            });
+        }
+    }
+    Reactions { groups }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabRepoFile {
+    pub content: String,
+    #[serde(default)]
+    pub encoding: String,
+}
+
+fn normalize_state(state: &str) -> String {
+    match state.to_ascii_lowercase().as_str() {
+        "opened" | "open" => "open".into(),
+        "merged" => "closed".into(),
+        "closed" => "closed".into(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_ts(raw: Option<&str>) -> Option<Timestamp> {
+    raw.and_then(|s| s.parse().ok())
+}
