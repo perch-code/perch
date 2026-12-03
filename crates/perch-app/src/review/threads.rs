@@ -7501,7 +7501,7 @@ mod tests {
     }
 
     /// A finding's message has Edit under the pointer, so the reader can
-    /// trim what the reviewer said, its signature too, before posting it.
+    /// trim what the reviewer said before posting it.
     /// Edit opens the composer in the message's row with the text and
     /// Save alone, and a save asks the backend to rewrite that message.
     #[test]
@@ -7509,7 +7509,7 @@ mod tests {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = state_with_pull_request();
-        let thread = finding_thread("**High · Lock**\n\nTaken twice.\n\n_Reported by Claude._");
+        let thread = finding_thread("**High · Lock**\n\nTaken twice.");
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, mut commands) = crate::backend::Backend::recording();
         let view = messages_view(

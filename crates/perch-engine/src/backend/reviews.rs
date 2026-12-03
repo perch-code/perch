@@ -2658,11 +2658,7 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
                 };
                 let initial_message = ReviewThreadMessage {
                     id: perch_github::comments::new_id(),
-                    body: if draft {
-                        draft_message(reported)
-                    } else {
-                        finding_message(reported, attempt)
-                    },
+                    body: finding_message(reported),
                 };
                 (
                     FindingTarget::New(Box::new(NewFinding {
@@ -3607,34 +3603,21 @@ fn finding_evidence(finding: &ReviewFinding, note: Option<String>) -> ReviewEvid
     }
 }
 
-/// A finding as the reviewer reports it in Perch's thread, signed as a
-/// byline names the agent, so it still says who found it once the reader
-/// posts it. The reader can edit it first, the signature too.
-fn finding_message(finding: &ReviewFinding, attempt: &ReviewerAttempt) -> String {
-    format!(
-        "**{} · {}**\n\n{}\n\n_Reported by {}._",
-        severity_label(finding.severity),
-        finding.title,
-        finding.body,
-        reviewer_name(attempt),
-    )
-}
-
-/// The reviewer as a byline names an agent: "Claude Opus 5.5 (xhigh)".
-fn reviewer_name(attempt: &ReviewerAttempt) -> String {
-    crate::review::threads::agent_name(&attempt.backend, &attempt.model, &attempt.effort)
-}
-
-/// A finding as the reader's draft says it on the pull request: what the
-/// reviewer found, without who found it or Perch's number for the review,
-/// which mean nothing on GitHub. The card says both.
-fn draft_message(finding: &ReviewFinding) -> String {
+/// A finding's opening message, whether in a reviewer thread or as a
+/// pull request draft: severity and title in bold, then the body. The
+/// comment header already names who reported it and in which review.
+fn finding_message(finding: &ReviewFinding) -> String {
     format!(
         "**{} · {}**\n\n{}",
         severity_label(finding.severity),
         finding.title,
         finding.body
     )
+}
+
+/// The reviewer as a byline names an agent: "Claude Opus 5.5 (xhigh)".
+fn reviewer_name(attempt: &ReviewerAttempt) -> String {
+    crate::review::threads::agent_name(&attempt.backend, &attempt.model, &attempt.effort)
 }
 
 fn severity_label(severity: ReviewSeverity) -> &'static str {
@@ -4656,5 +4639,26 @@ mod tests {
         assert!(validate_launch(&ctx, &bad)
             .unwrap_err()
             .contains("does not support medium effort"));
+    }
+
+    #[test]
+    fn finding_message_omits_reported_by_footer() {
+        let finding = ReviewFinding {
+            source_id: "src-1".into(),
+            source_index: 0,
+            title: "Missing rpath".into(),
+            body: "Pass -Wl,-install_name,@rpath/libfoo.dylib.".into(),
+            severity: ReviewSeverity::High,
+            location: None,
+            evidence: perch_agent::EvidenceSpan {
+                start: 0,
+                end: 0,
+                text: String::new(),
+            },
+        };
+        assert_eq!(
+            finding_message(&finding),
+            "**High · Missing rpath**\n\nPass -Wl,-install_name,@rpath/libfoo.dylib."
+        );
     }
 }

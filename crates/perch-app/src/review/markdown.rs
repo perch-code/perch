@@ -1812,7 +1812,7 @@ fn rewrite_footnote_spans(spans: &mut [Span], remap: &HashMap<usize, FootnoteKin
     }
 }
 
-/// Whether `block` is a finding's trailing `_Reported by <agent>._` byline.
+/// Whether `block` is a legacy finding's trailing `_Reported by <agent>._` byline.
 fn is_reported_by_block(block: &Block) -> bool {
     let Block::Paragraph(spans) = block else {
         return false;
@@ -1872,9 +1872,9 @@ fn is_finding_provenance_block(block: &Block) -> bool {
 fn lift_trailing_references(
     sourced: &mut Vec<(Block, Vec<Range<usize>>)>,
 ) -> (Vec<(String, String)>, Vec<Range<usize>>) {
-    // A finding message appends `_Reported by <agent>._` (and sometimes
-    // `Category: ... · Verdict: ...`) after the finding body; peel those
-    // footers temporarily so trailing source links before them still lift.
+    // Older finding messages appended `_Reported by <agent>._` (and findings
+    // sometimes end with `Category: ... · Verdict: ...`); peel those footers
+    // temporarily so trailing source links before them still lift.
     let mut footers = Vec::new();
     if sourced
         .last()
