@@ -454,6 +454,7 @@ impl Forge for GitHubForge {
                 discussion_id: None,
                 body: comment.body,
                 html_url: (!comment.html_url.is_empty()).then_some(comment.html_url),
+                subject_updated_at: None,
             })
         })
     }
@@ -484,6 +485,7 @@ impl Forge for GitHubForge {
                 discussion_id: Some(RemoteId::new(format!("gh:rest:{}", comment.id))),
                 body: comment.body,
                 html_url: (!comment.html_url.is_empty()).then_some(comment.html_url),
+                subject_updated_at: None,
             })
         })
     }
@@ -517,6 +519,7 @@ impl Forge for GitHubForge {
                 discussion_id: Some(discussion_id.clone()),
                 body: comment.body,
                 html_url: (!comment.html_url.is_empty()).then_some(comment.html_url),
+                subject_updated_at: None,
             })
         })
     }
@@ -539,6 +542,7 @@ impl Forge for GitHubForge {
                 discussion_id: target.discussion_id.clone(),
                 body: edited.body,
                 html_url: None,
+                subject_updated_at: edited.updated_at,
             })
         })
     }

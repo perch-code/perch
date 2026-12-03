@@ -526,6 +526,7 @@ impl Forge for GitLabForge {
                 discussion_id: None,
                 body: note.body,
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }
@@ -565,6 +566,7 @@ impl Forge for GitLabForge {
                 discussion_id: Some(RemoteId::new(format!("gl:disc:{}", disc.id))),
                 body: note.map(|n| n.body).unwrap_or(draft.body),
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }
@@ -590,6 +592,7 @@ impl Forge for GitLabForge {
                 discussion_id: Some(discussion_id.clone()),
                 body: note.body,
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }
@@ -636,6 +639,7 @@ impl Forge for GitLabForge {
                 discussion_id: target.discussion_id.clone(),
                 body: body.to_string(),
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }

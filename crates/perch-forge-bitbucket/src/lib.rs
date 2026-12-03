@@ -605,6 +605,7 @@ impl Forge for BitbucketForge {
                 discussion_id: None,
                 body: body.to_string(),
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }
@@ -651,6 +652,7 @@ impl Forge for BitbucketForge {
                 discussion_id: Some(RemoteId::new(format!("bb:comment:{id}"))),
                 body: draft.body,
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }
@@ -681,6 +683,7 @@ impl Forge for BitbucketForge {
                 discussion_id: Some(discussion_id.clone()),
                 body: body.to_string(),
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }
@@ -716,6 +719,7 @@ impl Forge for BitbucketForge {
                 discussion_id: target.discussion_id.clone(),
                 body: body.to_string(),
                 html_url: None,
+                subject_updated_at: None,
             })
         })
     }

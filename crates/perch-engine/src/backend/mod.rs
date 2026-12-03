@@ -13264,9 +13264,14 @@ async fn update_github_comment(
                 .await
                 .map(|posted| perch_github::EditedComment {
                     body: posted.body,
-                    updated_at: Some(Timestamp::now()),
+                    updated_at: posted.subject_updated_at,
                 })
-                .map_err(|error| format!("Could not edit the comment: {error}"))
+                .map_err(|error| {
+                    format!(
+                        "{} could not edit the comment: {error}",
+                        forge.kind().display_name()
+                    )
+                })
         }
         None => Err("The remote forge is unavailable while Perch is offline".to_string()),
     };
@@ -14148,7 +14153,10 @@ async fn change_draft(ctx: &Ctx, item_id: &str, draft: bool) -> bool {
         Ok(()) => draft,
         Err(error) => {
             tracing::info!(item = item_id, draft, %error, "draft state not changed");
-            ctx.notice(format!("Could not {doing}: {error}"));
+            ctx.notice(format!(
+                "{} could not {doing}: {error}",
+                forge.kind().display_name()
+            ));
             return false;
         }
     };
@@ -33719,6 +33727,7 @@ read eof || true
         open_in_slot(&ctx, &item);
 
         ctx.set_session(None);
+        assert!(matches!(received.try_recv(), Ok(Event::Forges(_))));
         post_issue_comment(&ctx, &item.id, 7, "Looks good").await;
         assert!(matches!(
             received.try_recv(),
@@ -35636,7 +35645,7 @@ read eof || true
         refresh(&ctx, NotificationPollMode::Reconcile).await;
 
         // The refusal, then the retry with the token that resolves now.
-        assert_eq!(paths.lock().unwrap().len(), 2);
+        assert_eq!(list_requests(&paths), [LIST_PAGE_ONE, LIST_PAGE_ONE]);
         assert_eq!(*ctx.notifications.lock().unwrap(), vec![incoming]);
         assert_eq!(ctx.session().unwrap().token, "rotated");
         let statuses = statuses(&received);
@@ -35675,7 +35684,7 @@ read eof || true
 
         refresh(&ctx, NotificationPollMode::Reconcile).await;
 
-        assert_eq!(paths.lock().unwrap().len(), 1);
+        assert_eq!(list_requests(&paths), [LIST_PAGE_ONE]);
         assert_eq!(ctx.session().unwrap().token, "late");
         assert!(!statuses(&received)
             .iter()

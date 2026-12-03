@@ -130,6 +130,8 @@ pub struct PostedComment {
     pub discussion_id: Option<RemoteId>,
     pub body: String,
     pub html_url: Option<String>,
+    /// The subject's modification time when the forge returns it after a description edit.
+    pub subject_updated_at: Option<Timestamp>,
 }
 
 /// Result of polling notifications / To-Dos from a forge.
