@@ -6,6 +6,9 @@ use thiserror::Error;
 /// Errors returned by a `Forge` implementation.
 #[derive(Debug, Error)]
 pub enum ForgeError {
+    #[error("forge `{forge}` has no credentials configured")]
+    Unconfigured { forge: ForgeId },
+
     #[error("forge `{forge}` rejected the credentials")]
     Unauthorized { forge: ForgeId },
 
@@ -68,6 +71,9 @@ impl From<perch_http::HttpError> for ForgeError {
         use perch_http::HttpError;
         let invalid_id = |error: perch_core::ForgeIdError| Self::InvalidRequest(error.to_string());
         match error {
+            HttpError::Unconfigured { provider } => {
+                ForgeId::new(provider).map_or_else(invalid_id, |forge| Self::Unconfigured { forge })
+            }
             HttpError::Unauthorized { provider } => {
                 ForgeId::new(provider).map_or_else(invalid_id, |forge| Self::Unauthorized { forge })
             }

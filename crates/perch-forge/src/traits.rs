@@ -345,6 +345,16 @@ pub trait Forge: Send + Sync {
     fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
         None
     }
+
+    /// Human-readable description of where the active credential was resolved from.
+    fn credential_source(&self) -> Option<String> {
+        None
+    }
+
+    /// Timestamp when an active API rate limit lifts, if currently in force.
+    fn rate_limited_until(&self) -> Option<Timestamp> {
+        None
+    }
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>>;
     /// Refresh any server-probed capability flags after viewer credentials succeed.
     fn probe_capabilities(&self) -> BoxFuture<'_, ()> {

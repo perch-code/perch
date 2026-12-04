@@ -137,6 +137,8 @@ enum Write {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("no GitHub token configured")]
+    Unconfigured,
     #[error("GitHub rejected the token")]
     Unauthorized,
     #[error("corporate access to {host} expired: {remediation}")]
@@ -333,6 +335,8 @@ impl GitHub {
                 },
                 access: None,
                 tls: None,
+                ambient_discovery: false,
+                login_shell_fallback: false,
             },
             routing: ForgeRouteConfig::default(),
         })?;
@@ -368,6 +372,11 @@ impl GitHub {
         });
         let http = HttpClient::new(config, AuthScheme::Bearer, &[&web_url, &rest, &graphql_url])
             .map_err(map_http_error)?;
+        let http = if public || config.connection.ambient_discovery {
+            http.require_auth()
+        } else {
+            http
+        };
         let http = if config
             .connection
             .web_base_path
@@ -2679,6 +2688,10 @@ impl GitHub {
         self.http.credential_version()
     }
 
+    pub fn credential_source(&self) -> Option<String> {
+        self.http.credential_source()
+    }
+
     /// Who the token belongs to: the login and the avatar, for the
     /// reader's own byline.
     pub async fn viewer(&self) -> Result<crate::model::UserPayload, Error> {
@@ -3926,6 +3939,7 @@ fn classify(
 
 fn map_http_error(error: HttpError) -> Error {
     match error {
+        HttpError::Unconfigured { .. } => Error::Unconfigured,
         HttpError::Unauthorized { .. } => Error::Unauthorized,
         HttpError::AccessExpired {
             host, remediation, ..

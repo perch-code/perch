@@ -1,9 +1,12 @@
 //! Non-interactive credentials for API requests and corporate access proxies.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use perch_core::{ForgeAccessConfig, ForgeAuthConfig, ForgeId};
@@ -15,6 +18,46 @@ use zeroize::Zeroizing;
 use crate::error::HttpError;
 
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Where a resolved token came from, formatted for status and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTokenSource {
+    EnvVar(String),
+    Command(String),
+    ConfigFile,
+    LoginShell(String),
+}
+
+impl ResolvedTokenSource {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::EnvVar(name) => name.clone(),
+            Self::Command(label) => label.clone(),
+            Self::ConfigFile => "config.toml".to_owned(),
+            Self::LoginShell(name) => format!("{name} in the login shell"),
+        }
+    }
+}
+
+fn command_label(argv: &[String]) -> String {
+    let is_gh = argv
+        .first()
+        .and_then(|program| Path::new(program).file_name())
+        .and_then(|name| name.to_str())
+        == Some("gh");
+    if is_gh
+        && argv.get(1).map(String::as_str) == Some("auth")
+        && argv.get(2).map(String::as_str) == Some("token")
+    {
+        return "gh auth token".to_owned();
+    }
+    argv.first()
+        .and_then(|program| Path::new(program).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("token_command")
+        .to_owned()
+}
 
 /// A credential whose contents are hidden in diagnostics and erased on drop.
 #[derive(Clone, PartialEq, Eq)]
@@ -109,9 +152,12 @@ impl<T> Cache<T> {
         self.generation
     }
 
-    fn invalidate(&mut self, generation: u64, revision: &AtomicU64) {
+    fn invalidate(&mut self, generation: u64, revision: &AtomicU64) -> bool {
         if self.generation == generation && self.entry.take().is_some() {
             revision.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
         }
     }
 
@@ -121,13 +167,21 @@ impl<T> Cache<T> {
     }
 }
 
-/// Resolves a token from environment variables, a command, or a static fallback.
+/// Resolves a token from environment variables, a command, a static fallback,
+/// or (when opted in) the user's interactive login shell.
 pub struct TokenProvider {
     id: ForgeId,
     config: ForgeAuthConfig,
+    ambient_discovery: bool,
+    login_shell_fallback: bool,
     timeout: Duration,
     cache: Mutex<Cache<Option<SecretString>>>,
     revision: AtomicU64,
+    source: RwLock<Option<ResolvedTokenSource>>,
+    #[cfg(unix)]
+    login_shell_cache: tokio::sync::OnceCell<Vec<(String, SecretString)>>,
+    #[cfg(all(test, unix))]
+    test_login_shell: Option<(PathBuf, Vec<(String, String)>)>,
 }
 
 impl TokenProvider {
@@ -139,10 +193,23 @@ impl TokenProvider {
         Self {
             id,
             config,
+            ambient_discovery: false,
+            login_shell_fallback: false,
             timeout: DEFAULT_COMMAND_TIMEOUT,
             cache: Mutex::default(),
             revision: AtomicU64::default(),
+            source: RwLock::new(None),
+            #[cfg(unix)]
+            login_shell_cache: tokio::sync::OnceCell::new(),
+            #[cfg(all(test, unix))]
+            test_login_shell: None,
         }
+    }
+
+    pub fn with_ambient_discovery(mut self, ambient: bool, login_shell: bool) -> Self {
+        self.ambient_discovery = ambient;
+        self.login_shell_fallback = login_shell;
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -150,12 +217,34 @@ impl TokenProvider {
         self
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_test_login_shell(
+        mut self,
+        shell: impl Into<PathBuf>,
+        env: Vec<(String, String)>,
+    ) -> Self {
+        self.test_login_shell = Some((shell.into(), env));
+        self
+    }
+
+    pub fn credential_source(&self) -> Option<String> {
+        self.source
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(ResolvedTokenSource::describe)
+    }
+
+    fn set_source(&self, source: Option<ResolvedTokenSource>) {
+        *self.source.write().unwrap_or_else(|e| e.into_inner()) = source;
+    }
+
     /// Discard only the credential used by the request that received a 401.
     pub async fn invalidate(&self, generation: u64) {
-        self.cache
-            .lock()
-            .await
-            .invalidate(generation, &self.revision);
+        let mut cache = self.cache.lock().await;
+        if cache.invalidate(generation, &self.revision) {
+            self.set_source(None);
+        }
     }
 
     /// The committed credential identity, available even while a command runs.
@@ -172,22 +261,43 @@ impl TokenProvider {
         if let Some(entry) = &cache.entry {
             return Ok((cache.generation, entry.clone()));
         }
-        let token = self
-            .fetch()
-            .await
-            .inspect_err(|_| cache.failed(&self.revision))?;
-        if let Some(token) = &token {
-            remember_secret(token, true).inspect_err(|_| cache.failed(&self.revision))?;
+        let resolved = self.fetch().await.inspect_err(|_| {
+            self.set_source(None);
+            cache.failed(&self.revision);
+        })?;
+        match resolved {
+            Some((token, source)) => {
+                remember_secret(&token, true).inspect_err(|_| {
+                    self.set_source(None);
+                    cache.failed(&self.revision);
+                })?;
+                self.set_source(Some(source));
+                let generation = cache.install(Some(token.clone()), false, &self.revision);
+                Ok((generation, Some(token)))
+            }
+            None if self.ambient_discovery => {
+                // Never cache Ok(None) for ambient providers so post-launch
+                // sign-ins (e.g. `gh auth login`) are picked up automatically.
+                cache.unavailable = true;
+                self.set_source(None);
+                Ok((cache.generation, None))
+            }
+            None => {
+                self.set_source(None);
+                let generation = cache.install(None, false, &self.revision);
+                Ok((generation, None))
+            }
         }
-        let generation = cache.install(token.clone(), false, &self.revision);
-        Ok((generation, token))
     }
 
-    async fn fetch(&self) -> Result<Option<SecretString>, HttpError> {
+    async fn fetch(&self) -> Result<Option<(SecretString, ResolvedTokenSource)>, HttpError> {
         for name in &self.config.token_env {
             if let Ok(value) = std::env::var(name) {
                 if !value.trim().is_empty() {
-                    return Ok(Some(SecretString::new(value.trim())));
+                    return Ok(Some((
+                        SecretString::new(value.trim()),
+                        ResolvedTokenSource::EnvVar(name.clone()),
+                    )));
                 }
             }
         }
@@ -200,12 +310,29 @@ impl TokenProvider {
         if !self.config.token_command.is_empty() {
             match run_command(&self.config.token_command, self.timeout).await {
                 Ok(output) if !output.trim().is_empty() => {
-                    return Ok(Some(SecretString::new(output.trim())));
+                    return Ok(Some((
+                        SecretString::new(output.trim()),
+                        ResolvedTokenSource::Command(command_label(&self.config.token_command)),
+                    )));
                 }
-                Err(CommandError::Config(message)) if fallback.is_none() => {
+                Err(CommandError::Config(message))
+                    if !self.ambient_discovery && fallback.is_none() =>
+                {
                     return Err(HttpError::InvalidRequest(message));
                 }
-                Ok(_) | Err(_) if fallback.is_none() => {
+                Err(CommandError::Config(message))
+                    if self.ambient_discovery
+                        && fallback.is_none()
+                        && !self.login_shell_fallback =>
+                {
+                    return Err(HttpError::InvalidRequest(message));
+                }
+                Err(CommandError::NotFound(message))
+                    if !self.ambient_discovery && fallback.is_none() =>
+                {
+                    return Err(HttpError::InvalidRequest(message));
+                }
+                Ok(_) | Err(_) if !self.ambient_discovery && fallback.is_none() => {
                     return Err(HttpError::Unauthorized {
                         provider: self.id.to_string(),
                     });
@@ -213,7 +340,54 @@ impl TokenProvider {
                 _ => {}
             }
         }
-        Ok(fallback.map(SecretString::new))
+        if let Some(token) = fallback {
+            return Ok(Some((
+                SecretString::new(token),
+                ResolvedTokenSource::ConfigFile,
+            )));
+        }
+        #[cfg(unix)]
+        if self.login_shell_fallback && !self.config.token_env.is_empty() {
+            if let Some(found) = self.login_shell_token().await {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(unix)]
+    async fn login_shell_token(&self) -> Option<(SecretString, ResolvedTokenSource)> {
+        let wanted = self.config.token_env.clone();
+        #[cfg(test)]
+        let test_shell = self.test_login_shell.clone();
+        let cached = self
+            .login_shell_cache
+            .get_or_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some((shell, env)) = test_shell {
+                        return read_login_shell_env_from(&shell, &env, &wanted);
+                    }
+                    read_login_shell_env(&wanted)
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await;
+        for (_, secret) in cached {
+            let _ = remember_secret(secret, true);
+        }
+        self.config.token_env.iter().find_map(|name| {
+            cached
+                .iter()
+                .find(|(found, _)| found == name)
+                .map(|(found, secret)| {
+                    (
+                        secret.clone(),
+                        ResolvedTokenSource::LoginShell(found.clone()),
+                    )
+                })
+        })
     }
 }
 
@@ -379,7 +553,9 @@ impl AccessHeaderProvider {
         run_command(argv, self.timeout)
             .await
             .map_err(|error| match error {
-                CommandError::Config(message) => HttpError::InvalidRequest(message),
+                CommandError::Config(message) | CommandError::NotFound(message) => {
+                    HttpError::InvalidRequest(message)
+                }
                 CommandError::Unavailable => self.expired_error(),
             })
     }
@@ -393,9 +569,57 @@ impl AccessHeaderProvider {
     }
 }
 
+#[derive(Debug)]
 enum CommandError {
     Config(String),
+    NotFound(String),
     Unavailable,
+}
+
+/// Where Homebrew, MacPorts, Nix, and user-local installs place tools such as
+/// `gh`. A Finder launch on macOS only receives `/usr/bin:/bin:/usr/sbin:/sbin`
+/// on `PATH`, which holds none of them.
+fn extra_install_dirs() -> Vec<PathBuf> {
+    let mut dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
+        .map(PathBuf::from)
+        .to_vec();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".nix-profile/bin"));
+        dirs.push(home.join(".local/bin"));
+    }
+    dirs
+}
+
+fn resolve_program_in(program: &str, path: Option<&OsStr>, extra: &[PathBuf]) -> PathBuf {
+    let is_bare = !program.contains('/') && !program.contains('\\');
+    if !is_bare || program.is_empty() {
+        return PathBuf::from(program);
+    }
+    let on_path = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .collect::<Vec<_>>();
+    on_path
+        .iter()
+        .chain(extra)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from(program))
+}
+
+fn augmented_path(path: Option<&OsStr>, extra: &[PathBuf]) -> Option<std::ffi::OsString> {
+    let mut dirs = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect::<Vec<_>>();
+    for dir in extra {
+        if !dirs.iter().any(|existing| existing == dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    std::env::join_paths(dirs).ok()
 }
 
 // A helper can spawn a child that inherits its output pipes. Killing just the
@@ -419,10 +643,24 @@ async fn run_command(
     argv: &[String],
     timeout: Duration,
 ) -> Result<Zeroizing<String>, CommandError> {
+    let path_env = std::env::var_os("PATH");
+    run_command_with_path(argv, timeout, path_env.as_deref(), &extra_install_dirs()).await
+}
+
+async fn run_command_with_path(
+    argv: &[String],
+    timeout: Duration,
+    path_env: Option<&OsStr>,
+    extra_dirs: &[PathBuf],
+) -> Result<Zeroizing<String>, CommandError> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| CommandError::Config("empty credential command".into()))?;
-    let mut cmd = Command::new(program);
+    let resolved = resolve_program_in(program, path_env, extra_dirs);
+    let mut cmd = Command::new(&resolved);
+    if let Some(child_path) = augmented_path(path_env, extra_dirs) {
+        cmd.env("PATH", child_path);
+    }
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -433,9 +671,14 @@ async fn run_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CommandError::Config(format!("start credential command {program}: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let msg = format!("start credential command {program}: {e}");
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CommandError::NotFound(msg)
+        } else {
+            CommandError::Config(msg)
+        }
+    })?;
     #[cfg(unix)]
     let mut group = CommandGroup(child.id());
     // Keep ownership of the leader until its pipes reach EOF. Its PID cannot be
@@ -494,6 +737,157 @@ async fn run_command(
                 "credential command {program} returned invalid UTF-8"
             ))
         })
+}
+
+/// Printed either side of the shell's environment, so what a startup file
+/// prints of its own is passed over.
+#[cfg(unix)]
+const MARK: &str = "__perch_shell_env__";
+
+/// How long the login shell gets, startup files and all.
+#[cfg(unix)]
+const SHELL_WAIT: Duration = Duration::from_secs(5);
+
+/// As much as is read of what the shell prints.
+#[cfg(unix)]
+const SHELL_SAYS_AT_MOST: usize = 1024 * 1024;
+
+#[cfg(unix)]
+fn read_login_shell_env(wanted: &[String]) -> Vec<(String, SecretString)> {
+    let Some(shell) = std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let said = said_within(shell_command(Path::new(&shell)), SHELL_WAIT);
+    let found = tokens_in(&said, wanted);
+    tracing::info!(%shell, found = !found.is_empty(), "login shell asked for a token");
+    found
+}
+
+#[cfg(all(test, unix))]
+fn read_login_shell_env_from(
+    shell: &Path,
+    env: &[(String, String)],
+    wanted: &[String],
+) -> Vec<(String, SecretString)> {
+    let mut command = shell_command(shell);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let said = said_within(command, SHELL_WAIT);
+    tokens_in(&said, wanted)
+}
+
+#[cfg(unix)]
+fn shell_command(shell: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(shell);
+    command.args([
+        "-l",
+        "-i",
+        "-c",
+        &format!("printf {MARK}; /usr/bin/env; printf {MARK}"),
+    ]);
+    command
+}
+
+#[cfg(unix)]
+fn said_within(mut command: std::process::Command, wait: Duration) -> String {
+    use std::os::unix::process::CommandExt;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe, and reading `errno` neither
+    // allocates nor locks, so both may run between `fork` and `exec`.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let Ok(mut child) = command.spawn() else {
+        return String::new();
+    };
+    let said = child
+        .stdout
+        .take()
+        .map(|mut stdout| read_marked(&mut stdout, std::time::Instant::now() + wait))
+        .unwrap_or_default();
+    // SAFETY: the child is not yet reaped, so its id still names it and
+    // the group it leads, and nothing else.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.wait();
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+#[cfg(unix)]
+fn read_marked(stdout: &mut std::process::ChildStdout, deadline: std::time::Instant) -> Vec<u8> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let mark = MARK.as_bytes();
+    let mut said = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let (mut marks, mut from) = (0, 0);
+    while marks < 2 && said.len() < SHELL_SAYS_AT_MOST {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut poll = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `poll` is one valid `pollfd`, alive for the call, on a
+        // descriptor `stdout` keeps open.
+        let ready = unsafe { libc::poll(&mut poll, 1, millis) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if ready <= 0 {
+            break;
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => said.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        while let Some(at) = said[from..].windows(mark.len()).position(|w| w == mark) {
+            marks += 1;
+            from += at + mark.len();
+        }
+        from = from.max(said.len().saturating_sub(mark.len() - 1));
+    }
+    said
+}
+
+#[cfg(unix)]
+fn tokens_in(said: &str, wanted: &[String]) -> Vec<(String, SecretString)> {
+    let Some((_, rest)) = said.split_once(MARK) else {
+        return Vec::new();
+    };
+    let Some((env, _)) = rest.rsplit_once(MARK) else {
+        return Vec::new();
+    };
+    wanted
+        .iter()
+        .filter_map(|key| {
+            let value = env
+                .lines()
+                .find_map(|line| line.strip_prefix(key.as_str())?.strip_prefix('='))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            Some((key.clone(), SecretString::new(value)))
+        })
+        .collect()
 }
 
 #[cfg(all(test, unix))]
@@ -715,5 +1109,238 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(450)).await;
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn resolved_token_source_renders_exact_status_strings() {
+        assert_eq!(
+            ResolvedTokenSource::EnvVar("GITHUB_TOKEN".into()).describe(),
+            "GITHUB_TOKEN"
+        );
+        assert_eq!(
+            ResolvedTokenSource::EnvVar("GH_TOKEN".into()).describe(),
+            "GH_TOKEN"
+        );
+        assert_eq!(
+            ResolvedTokenSource::Command(command_label(&[
+                "gh".into(),
+                "auth".into(),
+                "token".into(),
+                "--hostname".into(),
+                "github.com".into()
+            ]))
+            .describe(),
+            "gh auth token"
+        );
+        assert_eq!(ResolvedTokenSource::ConfigFile.describe(), "config.toml");
+        assert_eq!(
+            ResolvedTokenSource::LoginShell("GITHUB_TOKEN".into()).describe(),
+            "GITHUB_TOKEN in the login shell"
+        );
+        assert_eq!(
+            ResolvedTokenSource::LoginShell("GH_TOKEN".into()).describe(),
+            "GH_TOKEN in the login shell"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambient_provider_falls_through_on_enoent_nonzero_and_empty_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let rc = home.path().join("rc");
+        std::fs::write(home.path().join(".profile"), "").unwrap();
+        std::fs::write(
+            &rc,
+            "export PERCH_TEST_SHELL_TOKEN=shell-fallback-secret\nexport UNRELATED_VAR=should-not-leak\n",
+        )
+        .unwrap();
+
+        let shell_env = vec![
+            ("HOME".into(), home.path().to_string_lossy().into_owned()),
+            ("ENV".into(), rc.to_string_lossy().into_owned()),
+        ];
+
+        // 1. Missing binary (ENOENT) falls through to static config.token.
+        let missing_cmd = dir
+            .path()
+            .join("nonexistent-gh")
+            .to_string_lossy()
+            .into_owned();
+        let provider = TokenProvider::new(
+            id(),
+            ForgeAuthConfig {
+                token_env: vec!["PERCH_TEST_UNSET_A".into()],
+                token_command: vec![missing_cmd.clone()],
+                token: Some("static-fallback-token".into()),
+                ..Default::default()
+            },
+        )
+        .with_ambient_discovery(true, true);
+        assert_eq!(
+            provider.resolve().await.unwrap().unwrap().expose(),
+            "static-fallback-token"
+        );
+        assert_eq!(provider.credential_source().as_deref(), Some("config.toml"));
+
+        // 2. Non-zero exit and empty stdout fall through to login shell when config.token is absent.
+        for cmd in [
+            vec![missing_cmd],
+            vec!["sh".into(), "-c".into(), "exit 1".into()],
+            vec!["sh".into(), "-c".into(), "printf '   '".into()],
+        ] {
+            let provider = TokenProvider::new(
+                id(),
+                ForgeAuthConfig {
+                    token_env: vec!["PERCH_TEST_SHELL_TOKEN".into()],
+                    token_command: cmd,
+                    token: None,
+                    ..Default::default()
+                },
+            )
+            .with_ambient_discovery(true, true)
+            .with_test_login_shell("/bin/sh", shell_env.clone());
+            assert_eq!(
+                provider.resolve().await.unwrap().unwrap().expose(),
+                "shell-fallback-secret"
+            );
+            assert_eq!(
+                provider.credential_source().as_deref(),
+                Some("PERCH_TEST_SHELL_TOKEN in the login shell")
+            );
+        }
+
+        // Only requested token_env was recorded as a secret, never unrelated env vars.
+        let secrets = recent_auth_secrets();
+        assert!(secrets
+            .iter()
+            .any(|s| s.expose() == "shell-fallback-secret"));
+        assert!(!secrets.iter().any(|s| s.expose() == "should-not-leak"));
+
+        // 3. Without login shell token or config.token, returns Ok(None) rather than Unauthorized.
+        std::fs::write(&rc, "").unwrap();
+        let provider = TokenProvider::new(
+            id(),
+            ForgeAuthConfig {
+                token_env: vec!["PERCH_TEST_SHELL_TOKEN".into()],
+                token_command: vec!["sh".into(), "-c".into(), "exit 1".into()],
+                token: None,
+                ..Default::default()
+            },
+        )
+        .with_ambient_discovery(true, true)
+        .with_test_login_shell("/bin/sh", shell_env);
+        assert!(provider.resolve().await.unwrap().is_none());
+        assert_eq!(provider.credential_source(), None);
+    }
+
+    #[tokio::test]
+    async fn ambient_provider_never_caches_none_and_picks_up_later_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("gh-token");
+        let provider = TokenProvider::new(
+            id(),
+            ForgeAuthConfig {
+                token_command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "cat \"$1\"".into(),
+                    "sh".into(),
+                    token_file.to_string_lossy().into_owned(),
+                ],
+                ..Default::default()
+            },
+        )
+        .with_ambient_discovery(true, false);
+
+        // First resolve fails (non-zero exit because file does not exist yet) -> Ok(None).
+        let (gen0, tok0) = provider.resolve_versioned().await.unwrap();
+        assert!(tok0.is_none());
+        let v0 = provider.version();
+
+        // Write token (simulating `gh auth login` after launch).
+        std::fs::write(&token_file, "logged-in-after-launch\n").unwrap();
+        let (gen1, tok1) = provider.resolve_versioned().await.unwrap();
+        assert_ne!(gen0, gen1);
+        assert_eq!(tok1.unwrap().expose(), "logged-in-after-launch");
+        assert_ne!(v0, provider.version());
+    }
+
+    #[tokio::test]
+    async fn run_command_searches_extra_install_dirs_and_augments_child_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let empty = tempfile::tempdir().unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let sub_dir = tempfile::tempdir().unwrap();
+
+        let helper = install.path().join("fake-gh");
+        let sub_tool = sub_dir.path().join("fake-subtool");
+        std::fs::write(&sub_tool, "#!/bin/sh\nprintf subtool-token\n").unwrap();
+        std::fs::set_permissions(&sub_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Wrapper invokes `fake-subtool` by bare name, relying on augmented PATH.
+        std::fs::write(&helper, "#!/bin/sh\nfake-subtool\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bare = OsStr::new("/nonexistent-a:/nonexistent-b");
+        assert_eq!(
+            resolve_program_in(
+                "fake-gh",
+                Some(bare),
+                &[empty.path().to_path_buf(), install.path().to_path_buf()]
+            ),
+            helper
+        );
+        assert_eq!(
+            resolve_program_in("fake-gh", Some(bare), &[empty.path().to_path_buf()]),
+            PathBuf::from("fake-gh")
+        );
+
+        let extra = vec![install.path().to_path_buf(), sub_dir.path().to_path_buf()];
+        let out = run_command_with_path(
+            &["fake-gh".into()],
+            Duration::from_secs(3),
+            Some(bare),
+            &extra,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.as_str(), "subtool-token");
+    }
+
+    #[test]
+    fn login_shell_handles_marks_timeouts_and_background_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("beat");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!(
+                "(while :; do : > '{}'; sleep 0.05; done) & \
+                 printf '{MARK}GITHUB_TOKEN=ghp_prompt\\n{MARK}'; wait",
+                beat.display()
+            ),
+        ]);
+        let started = std::time::Instant::now();
+        let said = said_within(command, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let found = tokens_in(&said, &["GITHUB_TOKEN".into(), "GH_TOKEN".into()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "GITHUB_TOKEN");
+        assert_eq!(found[0].1.expose(), "ghp_prompt");
+
+        let _ = std::fs::remove_file(&beat);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!beat.exists(), "the job outlived the shell");
+
+        let mut slow = std::process::Command::new("/bin/sh");
+        slow.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        assert_eq!(said_within(slow, Duration::from_millis(200)), "");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            said_within(std::process::Command::new("/nonexistent/sh"), SHELL_WAIT),
+            ""
+        );
     }
 }

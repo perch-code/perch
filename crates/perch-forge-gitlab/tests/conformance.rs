@@ -272,6 +272,8 @@ fn gitlab_config(api_url: String) -> ForgeConfig {
                 remediation: None,
             }),
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     }

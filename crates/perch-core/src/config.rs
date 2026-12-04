@@ -405,6 +405,8 @@ impl RawForgeProviderConfig {
                 auth: self.auth,
                 access: self.access,
                 tls: self.tls,
+                ambient_discovery: false,
+                login_shell_fallback: false,
             },
             routing: ForgeRouteConfig {
                 owners: self.owners,
@@ -479,6 +481,14 @@ pub struct ForgeConnectionConfig {
     /// Optional custom CA bundle or mTLS client certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ForgeTlsConfig>,
+    /// Runtime-only: allow missing/failing token sources to fall through without
+    /// failing and avoid caching `Ok(None)` so post-launch sign-ins are picked up.
+    #[serde(default, skip)]
+    pub ambient_discovery: bool,
+    /// Runtime-only: check the interactive login shell for `token_env` variables
+    /// as a last resort when env, command, and static token are all empty.
+    #[serde(default, skip)]
+    pub login_shell_fallback: bool,
 }
 
 impl ForgeConnectionConfig {
@@ -541,7 +551,13 @@ pub struct ForgeAuthConfig {
 }
 
 impl ForgeConfig {
-    fn builtin_github(id: &str, host: &str, auth: ForgeAuthConfig) -> Self {
+    fn builtin_github(
+        id: &str,
+        host: &str,
+        auth: ForgeAuthConfig,
+        ambient_discovery: bool,
+        login_shell_fallback: bool,
+    ) -> Self {
         Self {
             id: ForgeId::new(id).expect("valid built-in provider id"),
             connection: ForgeConnectionConfig {
@@ -558,6 +574,8 @@ impl ForgeConfig {
                 auth,
                 access: None,
                 tls: None,
+                ambient_discovery,
+                login_shell_fallback,
             },
             routing: ForgeRouteConfig::default(),
         }
@@ -2794,6 +2812,8 @@ impl Config {
                 connection.host = connection.host.trim().to_ascii_lowercase();
                 if public == Some(id.as_str()) {
                     connection.auth = public_auth();
+                    connection.ambient_discovery = true;
+                    connection.login_shell_fallback = true;
                 }
                 Some(ForgeConfig {
                     id: ForgeId::new(id).ok()?,
@@ -2805,7 +2825,7 @@ impl Config {
         if !self.forge_declared("github", GITHUB_COM) {
             out.insert(
                 0,
-                ForgeConfig::builtin_github("github", GITHUB_COM, public_auth()),
+                ForgeConfig::builtin_github("github", GITHUB_COM, public_auth(), true, true),
             );
         }
         if let Some(host) = self
@@ -2832,6 +2852,8 @@ impl Config {
                 "github-enterprise",
                 &host,
                 auth,
+                true,
+                false,
             ));
         }
 
@@ -5837,5 +5859,39 @@ path = "team/repo"
             Config::parse_repo_block_with(block, &forges, &BuiltinForgeValidationRules).is_ok()
         );
         assert!(Config::parse_repo_block_with(block, &forges, &DenyAllPaths).is_err());
+    }
+
+    #[test]
+    fn resolved_forges_set_runtime_ambient_flags_off_the_wire() {
+        let cfg = Config::parse(
+            r#"
+            github_host = "ghe.example"
+            [forge.providers.lab]
+            kind = "gitlab"
+            host = "gitlab.example"
+        "#,
+        )
+        .unwrap();
+        let resolved = cfg.resolved_forges();
+        let github = resolved.iter().find(|f| f.id.as_str() == "github").unwrap();
+        assert!(github.connection.ambient_discovery);
+        assert!(github.connection.login_shell_fallback);
+
+        let ghe = resolved
+            .iter()
+            .find(|f| f.id.as_str() == "github-enterprise")
+            .unwrap();
+        assert!(ghe.connection.ambient_discovery);
+        assert!(!ghe.connection.login_shell_fallback);
+
+        let lab = resolved.iter().find(|f| f.id.as_str() == "lab").unwrap();
+        assert!(!lab.connection.ambient_discovery);
+        assert!(!lab.connection.login_shell_fallback);
+
+        // ClientConfig never carries runtime flags on the wire.
+        let client = cfg.to_client_config();
+        let json = serde_json::to_string(&client).unwrap();
+        assert!(!json.contains("ambient_discovery"));
+        assert!(!json.contains("login_shell_fallback"));
     }
 }

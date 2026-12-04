@@ -485,6 +485,10 @@ impl Forge for GitLabForge {
         self.http.credential_version()
     }
 
+    fn credential_source(&self) -> Option<String> {
+        self.http.credential_source()
+    }
+
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
         Box::pin(async move {
             let user: GitLabUser = self

@@ -87,6 +87,9 @@ impl GitHubForge {
 
     fn map_err(&self, err: GitHubError) -> ForgeError {
         match err {
+            GitHubError::Unconfigured => ForgeError::Unconfigured {
+                forge: self.id.clone(),
+            },
             GitHubError::Unauthorized => ForgeError::Unauthorized {
                 forge: self.id.clone(),
             },
@@ -610,6 +613,16 @@ impl Forge for GitHubForge {
 
     fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
         self.client.credential_version()
+    }
+
+    fn credential_source(&self) -> Option<String> {
+        self.client.credential_source()
+    }
+
+    fn rate_limited_until(&self) -> Option<Timestamp> {
+        self.client
+            .rate_limited_until()
+            .and_then(|sec| Timestamp::from_second(sec).ok())
     }
 
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {

@@ -6,7 +6,8 @@ mod http;
 mod tls;
 
 pub use auth::{
-    recent_auth_secrets, AccessHeaderProvider, ResolvedCredentials, SecretString, TokenProvider,
+    recent_auth_secrets, AccessHeaderProvider, ResolvedCredentials, ResolvedTokenSource,
+    SecretString, TokenProvider,
 };
 pub use error::HttpError;
 pub use http::{

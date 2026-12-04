@@ -156,6 +156,8 @@ pub async fn assert_transport_contract<F: Forge>(
                 remediation: Some("sign in again".into()),
             }),
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     };

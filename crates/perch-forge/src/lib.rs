@@ -15,7 +15,7 @@ pub use error::ForgeError;
 pub use git_remote::{decode_url_path, encode_url_path, GitRemoteUrls};
 pub use perch_http::{
     AccessHeaderProvider, AuthScheme, CredentialVersion, HttpClient, HttpError, HttpResponse,
-    ResolvedCredentials, SecretString, TokenProvider, MAX_MEDIA_BYTES,
+    ResolvedCredentials, ResolvedTokenSource, SecretString, TokenProvider, MAX_MEDIA_BYTES,
 };
 mod browse_merge;
 pub use browse_merge::merge_browse_pages;

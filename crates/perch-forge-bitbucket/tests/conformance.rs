@@ -152,6 +152,8 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
             },
             access: None,
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     };
@@ -320,6 +322,8 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
             },
             access: None,
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     };

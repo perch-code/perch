@@ -85,6 +85,8 @@ async fn access_header_is_cached_and_sent_with_gitlab_private_token() {
                 remediation: None,
             }),
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     };
@@ -159,6 +161,8 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
                 ),
             }),
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     };
@@ -221,6 +225,8 @@ async fn hanging_access_command_times_out_cleanly() {
                 remediation: None,
             }),
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     };
@@ -262,6 +268,8 @@ async fn rate_limit_429_preserves_retry_after() {
             auth: ForgeAuthConfig::default(),
             access: None,
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     };
@@ -300,6 +308,8 @@ fn configured(base: &str) -> ForgeConfig {
             },
             access: None,
             tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
         routing: ForgeRouteConfig::default(),
     }
@@ -658,5 +668,36 @@ async fn viewer_specific_write_never_replays_with_a_refreshed_account() {
         Err(HttpError::Conflict(_))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn require_auth_refuses_api_requests_before_http_and_allows_anonymous_git() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let (base, server) = start_mock_server(move |_req| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".into()
+    })
+    .await;
+
+    let mut cfg = configured(&base);
+    cfg.connection.auth = ForgeAuthConfig::default();
+    cfg.connection.ambient_discovery = true;
+
+    let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&base])
+        .unwrap()
+        .require_auth();
+
+    let err = client
+        .get_json::<serde_json::Value>(&format!("{base}/user"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HttpError::Unconfigured { .. }), "{err:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // Anonymous Git transport credentials remain available without error.
+    let creds = client.resolve_credentials().await.unwrap();
+    assert!(creds.token.is_none());
     server.abort();
 }
