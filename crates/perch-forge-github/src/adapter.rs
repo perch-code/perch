@@ -482,6 +482,7 @@ impl Forge for GitHubForge {
             | ForgeCapabilities::CHANGE_REOPEN
             | ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST
             | ForgeCapabilities::MERGE
+            | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE
             | ForgeCapabilities::ISSUE_CLOSE_REASONS
             | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE
             | ForgeCapabilities::BROWSE_INVOLVEMENT

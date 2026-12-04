@@ -565,14 +565,21 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
                     r#"{"account_id":"557058:alice-id","uuid":"{11111111-1111-1111-1111-111111111111}","username":"alice","nickname":"alice","display_name":"Alice"}"#
                 } else if path == "/2.0/repositories/our/project/pullrequests/7" {
                     r#"{"id":7,"title":"PR","description":"Desc","state":"OPEN","author":{"account_id":"557058:alice-id","nickname":"alice"}}"#
+                } else if path == "/2.0/repositories/our/project/pullrequests/8" {
+                    r#"{"id":8,"title":"Merged PR","description":"Desc","state":"MERGED","author":{"account_id":"557058:alice-id","nickname":"alice"}}"#
                 } else if path
                     == "/2.0/repositories/our/project/pullrequests/7/comments?pagelen=100"
                 {
                     r#"{"values":[
                         {"id":1,"user":{"account_id":"557058:alice-id","nickname":"alice"},"content":{"raw":"mine by account_id"}},
                         {"id":2,"user":{"account_id":"557058:other-id","nickname":"alice"},"content":{"raw":"not mine despite nickname"}},
-                        {"id":3,"user":{"uuid":"{11111111-1111-1111-1111-111111111111}","nickname":"alice2"},"inline":{"to":5,"path":"a.rs"},"content":{"raw":"mine by uuid"}}
+                        {"id":3,"user":{"uuid":"{11111111-1111-1111-1111-111111111111}","nickname":"alice2"},"inline":{"to":5,"path":"a.rs"},"content":{"raw":"mine by uuid"}},
+                        {"id":4,"deleted":true,"user":{"account_id":"557058:alice-id","nickname":"alice"},"content":{"raw":"deleted by viewer"}}
                     ]}"#
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/8/comments?pagelen=100"
+                {
+                    r#"{"values":[]}"#
                 } else {
                     "{}"
                 };
@@ -619,6 +626,22 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
         .find(|c| c.id == 3)
         .unwrap();
     assert!(own_inline.viewer_can_update && own_inline.viewer_can_delete);
+    let deleted_own = discussion.comments.iter().find(|c| c.id == 4).unwrap();
+    assert!(
+        !deleted_own.viewer_can_update && !deleted_own.viewer_can_delete,
+        "deleted comment must not be marked editable or deletable"
+    );
+
+    let merged_key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        8,
+    );
+    let merged_discussion = forge.fetch_discussion(&merged_key).await.unwrap();
+    assert!(
+        !merged_discussion.viewer_can_update,
+        "merged PR description must not be marked editable"
+    );
 
     // Pre-batch validation must reject a multi-line comment before posting any earlier comment.
     let err = forge
@@ -666,5 +689,77 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
         .unwrap_err();
     assert!(matches!(err, ForgeError::Unsupported(_)), "{err:?}");
     assert_eq!(comment_posts.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cloud_viewer_failure_is_cached_per_credential_version() {
+    use perch_core::Config;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let user_gets = Arc::new(AtomicUsize::new(0));
+    let user_gets_copy = user_gets.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let user_gets = user_gets_copy.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if path == "/2.0/user" {
+                    user_gets.fetch_add(1, Ordering::SeqCst);
+                    ("404 Not Found", "{}")
+                } else if path == "/2.0/repositories/our/project/pullrequests/7" {
+                    (
+                        "200 OK",
+                        r#"{"id":7,"title":"PR","description":"Desc","state":"OPEN","author":{"account_id":"557058:alice-id"}}"#,
+                    )
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/7/comments?pagelen=100"
+                {
+                    ("200 OK", r#"{"values":[]}"#)
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let config = Config::parse(&format!(
+        "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+    ))
+    .unwrap();
+    let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        7,
+    );
+
+    let first = forge.fetch_discussion(&key).await.unwrap();
+    let second = forge.fetch_discussion(&key).await.unwrap();
+    assert!(!first.viewer_can_update && !second.viewer_can_update);
+    assert_eq!(
+        user_gets.load(Ordering::SeqCst),
+        1,
+        "failed /user lookup should be cached per credential version"
+    );
     server.abort();
 }

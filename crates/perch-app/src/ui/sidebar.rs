@@ -1119,24 +1119,13 @@ fn browse_menu(state: AppState) -> Menu {
     let f = state.item_filters.get_untracked();
     let set = setter(state);
     let routing = state.forge_routing();
-    let supports_involvement = match f
-        .repository
-        .as_deref()
-        .and_then(|r| RepoKey::parse_identity(r).ok())
-    {
-        Some(key) => state.repo_supports(&key, Cap::BROWSE_INVOLVEMENT),
-        None => routing.any_forge_supports(Cap::BROWSE_INVOLVEMENT),
-    };
+    let supports_involvement = state.browse_supports_involvement(&f);
     let view_choices: &[BrowseView] = if supports_involvement {
         &BrowseView::ALL
     } else {
         &[BrowseView::All]
     };
-    let shown_view = if supports_involvement {
-        f.browse.view
-    } else {
-        BrowseView::All
-    };
+    let shown_view = state.effective_browse_view(&f);
     let mut menu = view_submenu(
         Menu::new(),
         SidebarIcon::Search,
@@ -1161,6 +1150,8 @@ fn browse_menu(state: AppState) -> Menu {
             .with_untracked(|items| crate::items::browse_repository_options(repos, items, &inbox));
         (options, declared)
     });
+    // Without involvement filtering (`All` only), browsing across all declared repos stays available
+    // even when a forge lacks `BROWSE_ALL_REPOS` over unconfigured repositories.
     let allow_all_repos = routing.any_forge_supports(Cap::BROWSE_ALL_REPOS)
         || (!supports_involvement && declared_remote);
     menu = browse_repository_submenu(
@@ -3323,5 +3314,21 @@ mod tests {
             repos.iter().any(|r| r.contains("(All repositories)")),
             "All repositories should be disabled without BROWSE_ALL_REPOS or declared repos: {repos:?}"
         );
+
+        // Switching to a Bitbucket repo while `BrowseView::Yours` is selected from another tab
+        // must degrade both the query and the View submenu cleanly to `All`.
+        set_filters(state, |f| {
+            f.repository = Some("bitbucket.org/ws/repo".into());
+            f.browse.view = BrowseView::Yours;
+        });
+        assert!(
+            state
+                .browse_query()
+                .is_some_and(|q| !q.contains("involves:")),
+            "expected degraded All query for Bitbucket repo, got {:?}",
+            state.browse_query()
+        );
+        let menu = browse_menu(state);
+        assert_eq!(menu.submenu_named("View").unwrap().outline(), ["✓ All"]);
     }
 }

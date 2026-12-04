@@ -1833,37 +1833,64 @@ mod reads {
 
     #[tokio::test]
     async fn probe_capabilities_updates_request_changes_and_retains_static_default_on_failure() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        std::fs::write(&path, "glpat-v1").unwrap();
+        let token_file = path.clone();
+        let next_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let next_token_copy = next_token.clone();
+
         let mode = Arc::new(AtomicUsize::new(0));
         let posts = Arc::new(AtomicUsize::new(0));
         let mode_copy = mode.clone();
         let posts_copy = posts.clone();
-        let (forge, _server) = mock(move |path, request| {
-            if request.starts_with("post ") && path == "/api/graphql" {
-                posts_copy.fetch_add(1, Ordering::SeqCst);
-                match mode_copy.load(Ordering::SeqCst) {
-                    // Older schema omitting `mergeRequestRequestChanges`
-                    0 => Reply::json(r#"{"data":{"__type":{"fields":[{"name":"createNote"}]}}}"#),
-                    // Newer schema advertising `mergeRequestRequestChanges`
-                    1 => Reply::json(
-                        r#"{"data":{"__type":{"fields":[{"name":"mergeRequestRequestChanges"}]}}}"#,
-                    ),
-                    // Failed probe must retain static default
-                    _ => Reply::status(500),
+        let (forge, _server) = mock_with(
+            |config| {
+                config.connection.auth.token = None;
+                config.connection.auth.token_command =
+                    vec!["cat".into(), path.to_str().unwrap().into()];
+            },
+            move |path, request| {
+                if request.starts_with("get ") && path == "/api/v4/user" {
+                    let mut next = next_token_copy.lock().unwrap();
+                    if let Some(rotated) = next.take() {
+                        std::fs::write(&token_file, rotated).unwrap();
+                        return Reply::status(401);
+                    }
+                    return Reply::json(r#"{"username":"alice"}"#);
                 }
-            } else {
-                Reply::status(404)
-            }
-        })
+                if request.starts_with("post ") && path == "/api/graphql" {
+                    posts_copy.fetch_add(1, Ordering::SeqCst);
+                    match mode_copy.load(Ordering::SeqCst) {
+                        // Older schema omitting `mergeRequestRequestChanges`
+                        0 => {
+                            Reply::json(r#"{"data":{"__type":{"fields":[{"name":"createNote"}]}}}"#)
+                        }
+                        // Newer schema advertising `mergeRequestRequestChanges`
+                        1 => Reply::json(
+                            r#"{"data":{"__type":{"fields":[{"name":"mergeRequestRequestChanges"}]}}}"#,
+                        ),
+                        // Transient error must preserve previous definitive state
+                        _ => Reply::status(500),
+                    }
+                } else {
+                    Reply::status(404)
+                }
+            },
+        )
         .await;
         assert!(forge
             .capabilities()
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
 
+        // 1. Initial probe learns schema lacks `mergeRequestRequestChanges`.
         forge.probe_capabilities().await;
         assert!(!forge
             .capabilities()
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
-        let before_submit = posts.load(Ordering::SeqCst);
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // submit_review with RequestChanges fails before touching HTTP.
         let err = forge
             .submit_review(
                 &key(ItemKind::PullRequest, 5),
@@ -1877,14 +1904,40 @@ mod reads {
             .await
             .unwrap_err();
         assert!(matches!(err, ForgeError::Unsupported(_)), "{err:?}");
-        assert_eq!(posts.load(Ordering::SeqCst), before_submit);
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
 
+        // 2. Repeated probe on the same credential version is memoized (no extra POST).
         mode.store(1, Ordering::SeqCst);
         forge.probe_capabilities().await;
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(!forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+
+        // 3. Rotate credentials, then fail transiently (500): UNSUPPORTED must be preserved!
+        *next_token.lock().unwrap() = Some("glpat-v2".into());
+        forge.viewer().await.unwrap();
+        mode.store(2, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert!(
+            !forge
+                .capabilities()
+                .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES),
+            "transient error must not erase prior definitive UNSUPPORTED result"
+        );
+
+        // 4. Subsequent retry (since error didn't lock v2) sees newer schema -> SUPPORTED.
+        mode.store(1, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
         assert!(forge
             .capabilities()
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
 
+        // 5. Rotate credentials again, then fail transiently: SUPPORTED stays preserved.
+        *next_token.lock().unwrap() = Some("glpat-v3".into());
+        forge.viewer().await.unwrap();
         mode.store(2, Ordering::SeqCst);
         forge.probe_capabilities().await;
         assert!(forge

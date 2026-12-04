@@ -62,6 +62,8 @@ pub struct GitLabForge {
     cached_viewer:
         tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, ViewerIdentity)>>,
     probed_request_changes: AtomicU8,
+    probed_request_changes_version:
+        std::sync::Mutex<Option<Option<perch_forge::CredentialVersion>>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -134,6 +136,7 @@ impl GitLabForge {
             mention_searches: Default::default(),
             cached_viewer: Default::default(),
             probed_request_changes: AtomicU8::new(REQUEST_CHANGES_UNPROBED),
+            probed_request_changes_version: Default::default(),
         })
     }
 
@@ -427,7 +430,6 @@ impl Forge for GitLabForge {
             | ForgeCapabilities::CHANGE_REOPEN
             | ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST
             | ForgeCapabilities::MERGE
-            | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE
             | ForgeCapabilities::BROWSE_INVOLVEMENT
             | ForgeCapabilities::BROWSE_TEXT
             | ForgeCapabilities::BROWSE_ALL_REPOS
@@ -503,29 +505,33 @@ impl Forge for GitLabForge {
     fn probe_capabilities(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let revision = self.credential_version();
+            if self.probed_request_changes.load(Ordering::Acquire) != REQUEST_CHANGES_UNPROBED
+                && *self.probed_request_changes_version.lock().unwrap() == Some(revision)
+            {
+                return;
+            }
             let query =
                 "query PerchCapabilities { __type(name: \"Mutation\") { fields { name } } }";
-            let state = match self
+            let Ok(data) = self
                 .graphql(query, serde_json::Value::Object(Default::default()), None)
                 .await
+            else {
+                return;
+            };
+            let Some(fields) = data["__type"]["fields"].as_array() else {
+                return;
+            };
+            let state = if fields
+                .iter()
+                .any(|f| f["name"].as_str() == Some("mergeRequestRequestChanges"))
             {
-                Ok(data) => match data["__type"]["fields"].as_array() {
-                    Some(fields) => {
-                        if fields
-                            .iter()
-                            .any(|f| f["name"].as_str() == Some("mergeRequestRequestChanges"))
-                        {
-                            REQUEST_CHANGES_SUPPORTED
-                        } else {
-                            REQUEST_CHANGES_UNSUPPORTED
-                        }
-                    }
-                    None => REQUEST_CHANGES_UNPROBED,
-                },
-                Err(_) => REQUEST_CHANGES_UNPROBED,
+                REQUEST_CHANGES_SUPPORTED
+            } else {
+                REQUEST_CHANGES_UNSUPPORTED
             };
             if self.credential_version() == revision {
                 self.probed_request_changes.store(state, Ordering::Release);
+                *self.probed_request_changes_version.lock().unwrap() = Some(revision);
             }
         })
     }

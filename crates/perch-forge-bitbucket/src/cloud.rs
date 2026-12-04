@@ -76,9 +76,10 @@ impl BitbucketForge {
 
         let viewer_account = self.cloud_viewer_account().await;
         let pr: CloudPr = self.http.get_json(&pr_url).await?;
-        let viewer_can_update_pr = viewer_account
-            .as_ref()
-            .is_some_and(|viewer| viewer.matches(pr.author.as_ref()));
+        let viewer_can_update_pr = (pr.state.is_empty() || pr.state.eq_ignore_ascii_case("OPEN"))
+            && viewer_account
+                .as_ref()
+                .is_some_and(|viewer| viewer.matches(pr.author.as_ref()));
         let comments_page = self.cloud_values::<CloudComment>(&comments_url).await?;
         let mut ids = std::collections::HashSet::new();
         if comments_page.iter().any(|c| c.id == 0 || !ids.insert(c.id)) {
@@ -106,9 +107,10 @@ impl BitbucketForge {
                 root = parent;
             }
             let node = format!("bb:comment:{}", c.id);
-            let viewer_can_edit = viewer_account
-                .as_ref()
-                .is_some_and(|viewer| viewer.matches(c.user.as_ref()));
+            let viewer_can_edit = !c.deleted
+                && viewer_account
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.matches(c.user.as_ref()));
             let author = c
                 .user
                 .and_then(|u| u.username.or(u.nickname))
@@ -456,6 +458,8 @@ struct CloudComment {
     inline: Option<CloudInline>,
     resolution: Option<serde_json::Value>,
     created_on: Option<String>,
+    #[serde(default)]
+    deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]

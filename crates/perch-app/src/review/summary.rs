@@ -1661,12 +1661,13 @@ fn state_word(state: SubjectState) -> &'static str {
 /// The legacy viewer belongs to the ambient public GitHub session. A named
 /// account (including on github.com) must use its own verified identity.
 fn viewer_authored(app: AppState, repo: &perch_core::RepoKey, author: &str) -> bool {
-    // GitLab's target-project permissions take precedence over authorship on forks.
-    !app.forge_for_repo(repo)
-        .is_some_and(|f| f.kind == perch_core::ForgeKind::GitLab)
-        && app
-            .viewer_for_repo(repo)
-            .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
+    // Target-project permissions govern fork MRs on forges where author fallback is off.
+    app.repo_supports(
+        repo,
+        perch_forge::ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE,
+    ) && app
+        .viewer_for_repo(repo)
+        .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
 }
 
 fn may_update_pull(

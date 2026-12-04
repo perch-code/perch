@@ -8870,9 +8870,6 @@ impl Ctx {
                 continue;
             };
             tokio::spawn(async move {
-                if !forge.supports_participants() {
-                    return;
-                }
                 for (i, batch) in wanted.chunks(SUBJECTS_PER_LOOK).enumerate() {
                     let pairs = batch
                         .iter()

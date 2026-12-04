@@ -48,8 +48,12 @@ pub struct BitbucketForge {
     git_username: Option<String>,
     urls: perch_forge::GitRemoteUrls,
     http: HttpClient,
-    cached_cloud_viewer:
-        tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, CloudViewerAccount)>>,
+    cached_cloud_viewer: tokio::sync::Mutex<
+        Option<(
+            Option<perch_forge::CredentialVersion>,
+            Option<CloudViewerAccount>,
+        )>,
+    >,
 }
 
 impl BitbucketForge {
@@ -135,20 +139,20 @@ impl BitbucketForge {
             let guard = self.cached_cloud_viewer.lock().await;
             if let Some((cached_ver, account)) = guard.as_ref() {
                 if *cached_ver == version {
-                    return Some(account.clone());
+                    return account.clone();
                 }
             }
         }
-        let user: CloudUser = self
+        let account = self
             .http
-            .get_json(&format!("{}/user", self.api_base))
+            .get_json::<CloudUser>(&format!("{}/user", self.api_base))
             .await
-            .ok()?;
-        let account = CloudViewerAccount::from_user(&user);
+            .ok()
+            .map(|user| CloudViewerAccount::from_user(&user));
         if self.credential_version() == version {
             *self.cached_cloud_viewer.lock().await = Some((version, account.clone()));
         }
-        Some(account)
+        account
     }
 
     fn https_clone_prefix(&self) -> &'static str {
@@ -225,6 +229,7 @@ impl Forge for BitbucketForge {
                     | ForgeCapabilities::REVIEW_APPROVE
                     | ForgeCapabilities::REVIEW_REQUEST_CHANGES
                     | ForgeCapabilities::CHANGE_CLOSE
+                    | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE
             }
             Dialect::DataCenter => ForgeCapabilities::empty(),
         }
@@ -343,7 +348,7 @@ impl Forge for BitbucketForge {
                         .await?;
                     let account = CloudViewerAccount::from_user(&u);
                     if self.credential_version() == version {
-                        *self.cached_cloud_viewer.lock().await = Some((version, account));
+                        *self.cached_cloud_viewer.lock().await = Some((version, Some(account)));
                     }
                     Ok(ViewerIdentity {
                         login: u

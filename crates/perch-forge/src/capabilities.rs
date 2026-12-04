@@ -59,7 +59,7 @@ bitflags! {
         const CROSS_REPO_CHANGE_REQUEST  = 1 << 22;
         /// Merging a change request through the forge API.
         const MERGE                      = 1 << 23;
-        /// Forge-provided author-can-update-change metadata on overview payloads.
+        /// Change-request authors may update/manage their own change request when overview omits `viewer_can_update_change` (true on GitHub and Bitbucket Cloud; false on GitLab where target-project permissions govern fork MRs).
         const AUTHOR_CAN_UPDATE_CHANGE   = 1 << 24;
         /// Closing issues with explicit close reasons (completed, not planned, duplicate).
         const ISSUE_CLOSE_REASONS        = 1 << 25;
@@ -103,6 +103,7 @@ impl ForgeCapabilities {
             | Self::CHANGE_REOPEN
             | Self::CROSS_REPO_CHANGE_REQUEST
             | Self::MERGE
+            | Self::AUTHOR_CAN_UPDATE_CHANGE
             | Self::ISSUE_CLOSE_REASONS
             | Self::NOTIFICATION_UNSUBSCRIBE
             | Self::BROWSE_INVOLVEMENT
@@ -241,12 +242,12 @@ mod tests {
         );
 
         let gh = ForgeCapabilities::github_defaults();
-        assert!(!gh.contains(ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE));
+        assert!(gh.contains(ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE));
         assert!(!gh.contains(ForgeCapabilities::NESTED_REPO_PATHS));
         assert_eq!(
             gh.bits().count_ones(),
-            29,
-            "GitHub defaults should contain 29 of the 31 capability bits"
+            30,
+            "GitHub defaults should contain 30 of the 31 capability bits"
         );
     }
 }

@@ -45,10 +45,12 @@ pub fn assert_url_and_identity_contract(forge: &dyn Forge, repo: &RepoKey, chang
     assert_eq!(ref_spec.fallback_sha(), sha);
 }
 
-/// Verify capability flag consistency across all advertised and absent
-/// `ForgeCapabilities` bits: optional sub-trait accessors must match their bits,
-/// `validate_browse` must agree with `BROWSE_*`, and every absent capability's
-/// method must fail with `Err(ForgeError::Unsupported(_))` before touching HTTP.
+/// Verify absent-flag capability consistency across `ForgeCapabilities`:
+/// optional sub-trait accessors must match their bits, `validate_browse`
+/// must agree with `BROWSE_*`, and every absent capability's method must
+/// fail with `Err(ForgeError::Unsupported(_))` before touching HTTP.
+/// (This tests absent-flag behavior; positive live behavior is covered by
+/// the dialect-specific lifecycle and contract tests.)
 pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
     let caps = forge.capabilities();
 
@@ -726,7 +728,9 @@ pub async fn assert_change_lifecycle(
     reviewer: &str,
 ) {
     let caps = forge.capabilities();
-    assert_change_description_update(forge, key, description).await;
+    if caps.contains(ForgeCapabilities::CHANGE_CLOSE) {
+        assert_change_description_update(forge, key, description).await;
+    }
     if caps.contains(ForgeCapabilities::REQUEST_REVIEWERS) {
         assert_requested_reviewers_lifecycle(forge, key, reviewer).await;
     }

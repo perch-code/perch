@@ -4522,31 +4522,47 @@ impl AppState {
             .collect()
     }
 
+    /// Whether involvement filters (`Yours`, etc.) are supported for the current Browse target.
+    pub(crate) fn browse_supports_involvement(&self, f: &crate::items::ItemFilters) -> bool {
+        use perch_forge::ForgeCapabilities as Cap;
+        match f
+            .repository
+            .as_deref()
+            .and_then(|r| perch_core::RepoKey::parse_identity(r).ok())
+        {
+            Some(key) => self.repo_supports(&key, Cap::BROWSE_INVOLVEMENT),
+            None => self
+                .forge_routing()
+                .any_forge_supports(Cap::BROWSE_INVOLVEMENT),
+        }
+    }
+
+    /// Effective Browse view after degrading unsupported involvement filters to `All`.
+    pub(crate) fn effective_browse_view(
+        &self,
+        f: &crate::items::ItemFilters,
+    ) -> crate::items::BrowseView {
+        if self.browse_supports_involvement(f) {
+            f.browse.view
+        } else {
+            crate::items::BrowseView::All
+        }
+    }
+
     /// The search Browse is showing, if it is the tab and has one.
     pub fn browse_query(&self) -> Option<String> {
         let query = self.item_filters.with(|f| {
-            let need_involvement = f.browse.view != crate::items::BrowseView::All;
-            if let Some(repo) = f.repository.as_deref() {
-                if let Ok(key) = perch_core::RepoKey::parse_identity(repo) {
-                    if need_involvement
-                        && !self
-                            .repo_supports(&key, perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT)
-                    {
-                        return None;
-                    }
-                }
-            } else if need_involvement
-                && !self.forge_routing().any_forge_supports(
-                    perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT
-                        | perch_forge::ForgeCapabilities::BROWSE_ALL_REPOS,
-                )
-            {
-                return None;
-            }
+            let effective = self.effective_browse_view(f);
             let github = self
                 .repos
                 .with(|repos| crate::items::github_repositories(repos));
-            f.browse_query(&github)
+            if effective != f.browse.view {
+                let mut degraded = f.clone();
+                degraded.browse.view = effective;
+                degraded.browse_query(&github)
+            } else {
+                f.browse_query(&github)
+            }
         });
         query
     }
