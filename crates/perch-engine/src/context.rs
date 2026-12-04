@@ -10,8 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use perch_github::comments::{review_threads_of, Author};
-use perch_github::{Anchor, Checks, Discussion, PullEvent, PullEventKind};
+use perch_core::Author;
+use perch_core::{Anchor, Checks, Discussion, PullEvent, PullEventKind};
+use perch_forge_github::comments::review_threads_of;
 use perch_knowledge::discussion::{
     self as files, CheckEntry, CheckOutcome, DiscussionArchive, EntryKey, EventLine, Manifest,
     Post, ReviewEntry, ThreadEntry, Verdict,
@@ -717,7 +718,7 @@ pub fn drop_unreferenced(
 mod tests {
     use super::*;
     use jiff::Timestamp;
-    use perch_github::Side;
+    use perch_core::Side;
 
     fn at(s: &str) -> Timestamp {
         s.parse().unwrap()
@@ -820,8 +821,8 @@ mod tests {
         reply_to: Option<u64>,
         user: &str,
         body: &str,
-    ) -> perch_github::ReviewComment {
-        perch_github::ReviewComment {
+    ) -> perch_core::ReviewComment {
+        perch_core::ReviewComment {
             id,
             node_id: String::new(),
             pull_request_review_id: Some(if user == "me" { 3 } else { 1 }),
@@ -850,7 +851,7 @@ mod tests {
 
     #[test]
     fn a_discussion_becomes_an_archive_without_the_reader_s_pending_review() {
-        let review = |id: u64, user: &str, state: &str| perch_github::Review {
+        let review = |id: u64, user: &str, state: &str| perch_core::Review {
             viewer_can_update: false,
             id,
             node_id: String::new(),
@@ -888,20 +889,20 @@ mod tests {
             ..Default::default()
         };
         let checks = Checks {
-            state: perch_github::CheckState::Failing {
+            state: perch_core::CheckState::Failing {
                 workflow: "CI".into(),
             },
             url: None,
-            runs: vec![perch_github::Check {
+            runs: vec![perch_core::Check {
                 name: "clippy".into(),
                 workflow: Some("CI".into()),
                 event: None,
-                state: perch_github::CheckRunState::Failure,
+                state: perch_core::CheckRunState::Failure,
                 description: None,
                 url: None,
                 started_at: None,
                 completed_at: None,
-                kind: perch_github::CheckKind::CheckRun,
+                kind: perch_core::CheckKind::CheckRun,
             }],
         };
         let archive = archive(&discussion, "item", "h", "rohan", Some(&checks));

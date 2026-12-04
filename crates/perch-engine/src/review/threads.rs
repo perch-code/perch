@@ -2,7 +2,7 @@
 //! its model and the effort it ran with. The threads themselves are
 //! perch-app's `review::threads`.
 
-use perch_github::RunRecord;
+use perch_core::RunRecord;
 
 /// A model as the screen shows it, without its maker: "Sonnet" for the
 /// alias `sonnet`, "Opus 5.5" for `claude-opus-5-5`, "Sol 6.1" for

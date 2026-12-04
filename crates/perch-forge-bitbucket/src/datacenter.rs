@@ -36,7 +36,7 @@ struct DcAuthor {
 pub(super) struct DcPr {
     pub(super) id: u64,
     #[serde(rename = "createdDate")]
-    created_date: Option<i64>,
+    pub(super) created_date: Option<i64>,
     #[serde(rename = "updatedDate")]
     updated_date: Option<i64>,
     #[serde(default)]

@@ -67,8 +67,8 @@ const API_CONCURRENCY: usize = 4;
 /// Leave this many points in each API budget for interactive use.
 const HISTORY_RATE_RESERVE: i64 = 250;
 /// The log target for each request's rate-limit cost. Off unless asked
-/// for: `RUST_LOG=perch=info,perch_github::spend=debug,warn`.
-const SPEND: &str = "perch_github::spend";
+/// for: `RUST_LOG=perch=info,perch_core::spend=debug,warn`.
+const SPEND: &str = "perch_core::spend";
 /// How long a pull request read stands for the discussion asked for after
 /// it.
 const JUST_READ: Duration = Duration::from_secs(5);

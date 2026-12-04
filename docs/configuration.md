@@ -211,6 +211,12 @@ Perch connects to `github.com` by default. Add `[forge.providers.<id>]` tables
 to work with self-hosted GitLab, `gitlab.com`, Bitbucket Cloud, Bitbucket Data
 Center, or GitHub Enterprise alongside `github.com` in the same window.
 
+In **Settings → General → Source forges**, add an account or edit an existing
+one. Use an environment variable name or a token command for credentials.
+For multiple accounts on one host, set their owners and choose a default
+account. Under **Settings → Repositories**, enter a repository URL or
+`account:path` to bind that repository to a particular account.
+
 ```toml
 [forge.providers.work-gitlab]
 kind = "gitlab"                     # github | gitlab | bitbucket_cloud | bitbucket_data_center
@@ -357,6 +363,9 @@ Use `summary_model` to override it or `summary_model = "off"` to disable
 rewrites. Interactive Ask, Work, and Review sessions use their configured
 CLI backends. Custom adapter names other than `http_openai` and
 `http_anthropic` produce a configuration warning.
+
+In **Settings → Agents → Custom providers**, add the gateway and its model.
+Select it under **Summary provider** to use it for description rewrites.
 
 ```toml
 [agent]

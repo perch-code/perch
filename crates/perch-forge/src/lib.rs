@@ -8,6 +8,7 @@ pub mod preview;
 pub mod query;
 pub mod registry;
 pub mod traits;
+pub mod web;
 
 pub use capabilities::{ForgeAuthStatus, ForgeCapabilities, ForgeSummary};
 pub use error::ForgeError;

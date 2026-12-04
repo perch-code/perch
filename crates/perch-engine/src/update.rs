@@ -123,7 +123,7 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
 /// Where downloads are unpacked: `~/.perch/updates`, one directory per
 /// version.
 pub fn updates_dir() -> PathBuf {
-    perch_github::config::perch_home().join("updates")
+    perch_core::config::perch_home().join("updates")
 }
 
 /// The app unpacked for `version`, if it's there.

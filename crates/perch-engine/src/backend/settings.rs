@@ -1,5 +1,5 @@
 //! config.toml as the Settings page edits it. A write goes through
-//! `perch_github::write_settings`, which changes only the keys it is given,
+//! `perch_core::write_settings`, which changes only the keys it is given,
 //! and then the whole file is taken up again, as it is after an edit made
 //! by hand while Perch runs: the file stays the one place settings live.
 
@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use perch_core::{AgentConfig, Config};
 use perch_git::cmd::Git;
-use perch_github::{AgentConfig, Config};
 
 use super::{
     detect_review_capabilities, hold_untrusted_servers, scan_roots, start_held_servers_everywhere,
@@ -47,17 +47,29 @@ pub struct SettingsFile {
     /// it, or too many files to check. Checked on the engine's machine.
     #[serde(default)]
     pub knowledge_problems: BTreeMap<PathBuf, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub editable_providers: perch_core::config_edit::EditableProviders,
+    /// The client synthesized `config` from local UI settings before a
+    /// readable engine config arrived. It contains no engine routing state.
+    #[serde(skip)]
+    pub client_overlay_only: bool,
 }
 
 impl SettingsFile {
+    pub fn engine_config(&self) -> Option<&Config> {
+        self.config.as_deref().filter(|_| !self.client_overlay_only)
+    }
+
     pub(super) fn read(path: &Path, text: &str, config: &Config) -> Self {
         SettingsFile {
             path: path.to_path_buf(),
-            present: perch_github::present_keys(text, &config.repo),
+            present: perch_core::present_keys(text, &config.repo),
             warnings: config.warnings.clone(),
             config: Some(Arc::new(config.clone())),
             error: None,
             knowledge_problems: BTreeMap::new(),
+            client_overlay_only: false,
+            editable_providers: perch_core::config_edit::editable_providers(text),
         }
     }
 
@@ -69,6 +81,8 @@ impl SettingsFile {
             present: BTreeSet::new(),
             warnings: Vec::new(),
             knowledge_problems: BTreeMap::new(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
         }
     }
 }
@@ -351,11 +365,11 @@ fn patched(discovered: &AgentConfig, file: &AgentConfig, previous: &AgentConfig)
 /// Make `changes` to the file at `path` and take the result up. A refused
 /// write is said, and the page is sent the file as it was, so a control
 /// that showed the new value goes back.
-pub(super) async fn write(ctx: &Ctx, path: &Path, changes: Vec<perch_github::Setting>) {
+pub(super) async fn write(ctx: &Ctx, path: &Path, changes: Vec<perch_core::Setting>) {
     let known = ctx.config().repo.clone();
     let written = {
         let _turn = ctx.settings.turn.lock().await;
-        perch_github::write_settings(path, &changes, &known)
+        perch_core::write_settings(path, &changes, &known)
     };
     match written {
         Ok(_) => {
@@ -577,6 +591,63 @@ fn discover_again(ctx: &Ctx, mut agent: AgentConfig, hard_scrub: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn write_settings_applies_provider_routes_and_the_selected_gateway_to_running_config() {
+        use perch_core::config_edit::{ProviderEdit, ProviderFields, ProviderScope, ProviderValue};
+        use perch_core::Setting;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (ctx, _) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
+        let create = |scope, id: &str, fields| Setting::Provider {
+            scope,
+            id: id.into(),
+            edit: ProviderEdit::Add(fields),
+        };
+        let text = |v: &str| Some(ProviderValue::Text(v.into()));
+        write(
+            &ctx,
+            &path,
+            vec![
+                create(
+                    ProviderScope::Forge,
+                    "lab",
+                    ProviderFields::from([
+                        ("kind".into(), text("gitlab")),
+                        ("host".into(), text("lab.example")),
+                        (
+                            "owners".into(),
+                            Some(ProviderValue::List(vec!["group".into()])),
+                        ),
+                    ]),
+                ),
+                create(
+                    ProviderScope::Agent,
+                    "corp",
+                    ProviderFields::from([
+                        ("adapter".into(), text("http_openai")),
+                        ("model".into(), text("gateway-model")),
+                        ("base_url".into(), text("https://gateway.example/v1")),
+                    ]),
+                ),
+                Setting::AgentSummaryProvider(Some("corp".into())),
+            ],
+        )
+        .await;
+        let cfg = ctx.config();
+        let repo = perch_core::RepoKey::new("lab.example", "group/repo").unwrap();
+        assert_eq!(cfg.forge_for_repo(&repo).unwrap().id.as_str(), "lab");
+        assert_eq!(cfg.agent.summary_provider.as_deref(), Some("corp"));
+        assert_eq!(
+            cfg.agent.providers["corp"].gateway_model(),
+            Some("gateway-model")
+        );
+        let ui = SettingsFile::read(&path, &std::fs::read_to_string(&path).unwrap(), &cfg);
+        assert_eq!(
+            ui.editable_providers[&ProviderScope::Forge]["lab"]["owners"][0],
+            "group"
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

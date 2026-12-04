@@ -2,7 +2,7 @@
 //! tests build the same pull request and issue rather than copies that
 //! drift apart.
 
-use perch_github::{Issue, PullRequest};
+use perch_core::{Issue, PullRequest};
 
 /// An open pull request on slatedb/slatedb, from `feature` into `main`.
 pub fn pull_request(number: u64) -> PullRequest {

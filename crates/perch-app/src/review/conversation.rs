@@ -798,7 +798,7 @@ fn card_view(
                 let item = i.as_deref()?;
                 Some((
                     item.subject.as_ref()?.number(),
-                    crate::ui::items::github_url(app, item)?,
+                    crate::ui::items::web_url(app, item)?,
                 ))
             });
             cards::event_row(
@@ -1193,6 +1193,38 @@ mod tests {
         harness.rebuild();
         harness.paint();
         (harness, app, state)
+    }
+
+    #[test]
+    fn an_open_comment_gains_and_loses_the_hover_reaction_picker_with_its_forge() {
+        let mut discussion = discussion();
+        discussion.comments[0].node_id = "IC_1".into();
+        let (mut harness, app, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
+        let visible = |h: &HeadlessHarness| {
+            find(h.root_id(), "card:comment")
+                .and_then(|card| find(card, "react-button"))
+                .is_some()
+        };
+        assert!(visible(&harness));
+        app.apply(crate::backend::Event::Forges(vec![]));
+        harness.rebuild();
+        harness.paint();
+        assert!(!visible(&harness));
+        app.apply(crate::backend::Event::Forges(vec![
+            perch_forge::ForgeSummary {
+                id: perch_core::ForgeId::new("github").unwrap(),
+                kind: perch_core::ForgeKind::GitHub,
+                host: "github.com".into(),
+                web_base_path: None,
+                capabilities: perch_forge::ForgeCapabilities::REACTIONS,
+                experimental: false,
+                auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                viewer_identity: None,
+            },
+        ]));
+        harness.rebuild();
+        harness.paint();
+        assert!(visible(&harness));
     }
 
     /// The reactions on a comment are pills under it, one a kind, and a
@@ -3268,7 +3300,8 @@ mod tests {
         open.merged = false;
         state.pull_request.set(Some(Arc::new(open)));
         let discussion = discussion();
-        let mut github = perch_github::comments::review_threads_of(&discussion, "wt", "h");
+        let mut github =
+            perch_core::comments::project_review_threads(&discussion, "wt", "h", |_, _| None);
         assert_eq!(github.len(), 1);
         let github = github.remove(0);
         let row_id = perch_core::comments::remote_row_id("wt", 31);

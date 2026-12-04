@@ -130,11 +130,13 @@ pub fn alone(path: std::path::PathBuf, local: &Local) -> SettingsFile {
     let mut file = merge(
         SettingsFile {
             path,
-            config: Some(Arc::new(Config::parse_text("").unwrap_or_default())),
+            config: None,
             error: None,
             present: Default::default(),
             warnings: Vec::new(),
             knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
         },
         local,
     );
@@ -148,6 +150,7 @@ pub fn alone(path: std::path::PathBuf, local: &Local) -> SettingsFile {
 /// defaults, so the page still shows this machine's host and appearance;
 /// the host's error stays, and with it the engine's rows stay off.
 pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
+    let client_overlay_only = engine.engine_config().is_none();
     let mut config = match engine.config {
         Some(config) => Config::clone(&config),
         None => Config::parse_text("").unwrap_or_default(),
@@ -185,6 +188,8 @@ pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
         present,
         warnings,
         knowledge_problems: engine.knowledge_problems,
+        editable_providers: engine.editable_providers,
+        client_overlay_only,
     }
 }
 
@@ -259,6 +264,8 @@ mod tests {
             present: Default::default(),
             warnings: Vec::new(),
             knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
         };
         let merged = merge(engine, &local);
         assert_eq!(merged.error.as_deref(), Some("line 1: expected `]`"));
@@ -317,6 +324,8 @@ mod tests {
             present: perch_core::present_keys(engine_text, &[]),
             warnings: Vec::new(),
             knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
             config: Some(Arc::new(engine_config)),
             error: None,
         };

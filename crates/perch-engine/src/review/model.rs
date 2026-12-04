@@ -640,9 +640,9 @@ pub struct ReviewPreferenceChoice {
 /// Everything needed to draw one immutable review in Conversation/history.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewGroupSummary {
-    pub group: perch_github::ReviewGroup,
-    pub snapshot: perch_github::ReviewSnapshot,
-    pub attempts: Vec<perch_github::ReviewerAttempt>,
+    pub group: perch_core::ReviewGroup,
+    pub snapshot: perch_core::ReviewSnapshot,
+    pub attempts: Vec<perch_core::ReviewerAttempt>,
 }
 
 impl ReviewGroupSummary {
@@ -656,8 +656,8 @@ impl ReviewGroupSummary {
 /// in the ordinary conversation and Files thread surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewFindingSummary {
-    pub finding: perch_github::Finding,
-    pub severity: perch_github::FindingSeverity,
+    pub finding: perch_core::Finding,
+    pub severity: perch_core::FindingSeverity,
     /// Every reviewer which has reported or verified this identity, as
     /// backend, model and effort.
     pub attributions: Vec<(String, String, String)>,
@@ -677,8 +677,8 @@ impl ReviewFindingSummary {
     /// Resolved and explicitly linked findings stay in review history, but
     /// do not crowd the default list of actionable threads.
     pub fn is_actionable(&self) -> bool {
-        self.finding.disposition == perch_github::FindingDisposition::Open
-            && self.finding.verification != perch_github::FindingVerification::Fixed
+        self.finding.disposition == perch_core::FindingDisposition::Open
+            && self.finding.verification != perch_core::FindingVerification::Fixed
             && self.finding.duplicate_of.is_none()
     }
 }

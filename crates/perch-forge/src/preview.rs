@@ -116,41 +116,224 @@ impl Target {
     }
 }
 
-/// Parse a modern or historical GitLab subject URL against the configured web mount.
-pub fn parse_gitlab_subject(
-    urls: &crate::GitRemoteUrls,
-    raw: &str,
-) -> Option<crate::ParsedForgeUrl> {
-    use crate::{decode_url_path, ParsedForgeUrl};
-    use perch_core::{ItemKind, RemoteId, RepoKey, SubjectKey};
-    let url = url::Url::parse(raw.trim()).ok()?;
+/// Top-level GitHub paths that are never repository owners.
+fn is_reserved_owner(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "about"
+            | "account"
+            | "apps"
+            | "codespaces"
+            | "collections"
+            | "contact"
+            | "copilot"
+            | "customer-stories"
+            | "enterprise"
+            | "events"
+            | "explore"
+            | "features"
+            | "gist"
+            | "issues"
+            | "login"
+            | "logout"
+            | "marketplace"
+            | "new"
+            | "notifications"
+            | "organizations"
+            | "orgs"
+            | "pricing"
+            | "pulls"
+            | "readme"
+            | "search"
+            | "security"
+            | "sessions"
+            | "settings"
+            | "signup"
+            | "site"
+            | "sponsors"
+            | "stars"
+            | "team"
+            | "topics"
+            | "trending"
+            | "users"
+            | "watching"
+    )
+}
+
+fn is_sha(text: &str) -> bool {
+    (7..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn positive_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|n| *n > 0)
+}
+
+fn positive_usize(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|n| *n > 0)
+}
+
+/// Parse a GitHub blob line fragment like `L17`, `L17-L22`, `L17C5-L22C3`.
+fn parse_line_fragment(fragment: &str) -> (Option<usize>, Option<usize>) {
+    let Some(rest) = fragment.strip_prefix('L') else {
+        return (None, None);
+    };
+    let one = |part: &str| -> Option<usize> {
+        let digits = part.split_once('C').map_or(part, |(line, _)| line);
+        positive_usize(digits)
+    };
+    match rest.split_once('-') {
+        Some((start, end)) => {
+            let Some(s) = one(start) else {
+                return (None, None);
+            };
+            let e = one(end.strip_prefix('L').unwrap_or(end));
+            (Some(s), e.filter(|&e| e >= s))
+        }
+        None => (one(rest), None),
+    }
+}
+
+/// Parse a URL on `github.com` or any configured enterprise `hosts` into
+/// a [`Target`]. Returns `None` for non-GitHub URLs or unsupported
+/// paths (such as `/actions` or `/settings`).
+pub fn parse_github(url: &str, hosts: &[String]) -> Option<Target> {
+    let url = crate::web::browser_url(url)?;
+    let endpoint = hosts
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(perch_core::GITHUB_COM))
+        .filter_map(|host| crate::GitRemoteUrls::new(host, None, None, None))
+        .find(|endpoint| endpoint.web_path(&url).is_some())?;
+    github_on_endpoint(&endpoint, &url)
+}
+
+/// Parse a GitHub preview relative to its configured web mount.
+pub fn github_on_endpoint(endpoint: &crate::GitRemoteUrls, url: &url::Url) -> Option<Target> {
     if !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    let path = urls.web_path(&url)?;
-    fn subject(route: &str) -> Option<(ItemKind, u64)> {
+    let host = endpoint.host();
+    let path = endpoint.web_path(url)?;
+    let fragment = url.fragment();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let owner = parts[0];
+    let name = parts[1];
+    if owner.contains(char::is_whitespace) || name.contains(char::is_whitespace) {
+        return None;
+    }
+    let path = crate::decode_url_path(&format!("{owner}/{name}"))?;
+    let repo = perch_core::RepoKey::new(host, &path)
+        .ok()?
+        .legacy_full_name();
+
+    match parts.as_slice() {
+        [_, _] if !is_reserved_owner(owner) => Some(Target::Repository { repo }),
+        [_, _, "pull" | "pulls", num, "commits", sha, ..]
+            if positive_u64(num).is_some() && is_sha(sha) =>
+        {
+            Some(Target::Commit {
+                repo,
+                sha: sha.to_ascii_lowercase(),
+            })
+        }
+        [_, _, "pull" | "pulls" | "issues", num, ..] => {
+            let number = positive_u64(num)?;
+            Some(Target::Subject { repo, number })
+        }
+        [_, _, "commit", sha, ..] if is_sha(sha) => Some(Target::Commit {
+            repo,
+            sha: sha.to_ascii_lowercase(),
+        }),
+        [_, _, "discussions", num, ..] => {
+            let number = positive_u64(num)?;
+            Some(Target::Discussion { repo, number })
+        }
+        [_, _, "releases", "tag", tag_parts @ ..] if !tag_parts.is_empty() => {
+            let raw = tag_parts.join("/");
+            let tag = percent_encoding::percent_decode_str(&raw)
+                .decode_utf8_lossy()
+                .into_owned();
+            Some(Target::Release { repo, tag })
+        }
+        [_, _, "blob", rev, file_parts @ ..] if !file_parts.is_empty() => {
+            let raw_path = file_parts.join("/");
+            let file_path = percent_encoding::percent_decode_str(&raw_path)
+                .decode_utf8_lossy()
+                .into_owned();
+            let rev = percent_encoding::percent_decode_str(rev)
+                .decode_utf8_lossy()
+                .into_owned();
+            let (line, end_line) = fragment.map_or((None, None), parse_line_fragment);
+            Some(Target::Blob {
+                repo,
+                rev,
+                path: file_path,
+                line,
+                end_line,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// GitLab used both `project/-/issues/N` and `project/issues/N`. Work from
+/// the right so a subgroup named `issues` remains part of the project.
+fn gitlab_subject_path(path: &str) -> Option<(&str, perch_core::ItemKind, u64)> {
+    use perch_core::ItemKind;
+    let subject = |repo, route: &str| {
         let (kind, tail) = route.split_once('/')?;
         let kind = match kind {
             "merge_requests" => ItemKind::PullRequest,
             "issues" | "work_items" => ItemKind::Issue,
             _ => return None,
         };
-        let number = tail
-            .split('/')
-            .next()?
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)?;
-        Some((kind, number))
-    }
-    let (repo, (kind, number)) = if let Some((repo, route)) = path.split_once("/-/") {
-        (repo, subject(route)?)
-    } else {
-        // Old GitLab links omitted /-/. Take the last numbered subject
-        // route so a subgroup named "issues" remains part of the project.
-        path.rmatch_indices('/')
-            .find_map(|(index, _)| Some((&path[..index], subject(&path[index + 1..])?)))?
+        Some((repo, kind, positive_u64(tail.split('/').next()?)?))
     };
+    if let Some((repo, route)) = path.split_once("/-/") {
+        return subject(repo, route);
+    }
+    path.rmatch_indices('/').find_map(|(index, _)| {
+        let repo = &path[..index];
+        if !repo.contains('/') {
+            return None;
+        }
+        subject(repo, &path[index + 1..])
+    })
+}
+
+/// A GitLab project path supplied as a name or decoded from a web/clone URL.
+pub fn is_gitlab_project_path(path: &str) -> bool {
+    perch_core::config::is_repo_path(path)
+        && !path.split('/').any(|segment| segment == "-")
+        && gitlab_subject_path(path).is_none()
+}
+
+/// Parse a modern or historical GitLab subject URL against the configured web mount.
+pub fn parse_gitlab_subject(
+    urls: &crate::GitRemoteUrls,
+    raw: &str,
+) -> Option<crate::ParsedForgeUrl> {
+    let url = crate::web::browser_url(raw)?;
+    gitlab_on_endpoint(urls, &url)
+}
+
+pub(crate) fn gitlab_on_endpoint(
+    urls: &crate::GitRemoteUrls,
+    url: &url::Url,
+) -> Option<crate::ParsedForgeUrl> {
+    use crate::{decode_url_path, ParsedForgeUrl};
+    use perch_core::{RemoteId, RepoKey, SubjectKey};
+    let path = urls.web_path(url)?;
+    let (repo, kind, number) = gitlab_subject_path(path)?;
     let repo = RepoKey::new(urls.host(), &decode_url_path(repo)?).ok()?;
     let comment_id = url
         .fragment()
@@ -258,6 +441,33 @@ pub enum Preview {
 }
 
 impl Preview {
+    pub fn pull_request(
+        pull: perch_core::PullRequest,
+        description: &str,
+        created_at: Option<Timestamp>,
+        comments: u32,
+    ) -> Self {
+        Self::PullRequest {
+            repo: pull.repo.to_string(),
+            number: pull.number,
+            state: pull.subject_state(),
+            title: pull.title,
+            author_login: pull.author_login,
+            author_avatar_url: pull.author_avatar_url,
+            created_at,
+            merged_at: pull.merged_at,
+            closed_at: pull.closed_at,
+            body_excerpt: excerpt(description, EXCERPT_CHARS),
+            labels: pull.labels,
+            additions: pull.additions,
+            deletions: pull.deletions,
+            changed_files: pull.changed_files,
+            comments,
+            head_ref: pull.head_ref,
+            base_ref: pull.base_ref,
+        }
+    }
+
     /// The author avatar URL to prefetch, if any.
     pub fn avatar_url(&self) -> Option<&str> {
         let url = match self {

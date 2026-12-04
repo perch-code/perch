@@ -16,10 +16,10 @@ flate2 = "1"
 sha2 = "0.10"
 
 [dependencies]
+shlex = "2"
 perch-cache = { path = "../perch-cache" }
 perch-core = { path = "../perch-core" }
 perch-forge = { path = "../perch-forge" }
-perch-github = { path = "../perch-github" }
 perch-git = { path = "../perch-git" }
 perch-knowledge = { path = "../perch-knowledge" }
 perch-syntax = { path = "../perch-syntax" }
@@ -33,6 +33,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 jiff.workspace = true
+url = "2"
 toml.workspace = true
 tempfile = "3"
 # vger, floem's default renderer, named so the choice is on record: vello

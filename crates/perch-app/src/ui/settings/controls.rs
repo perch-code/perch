@@ -770,7 +770,7 @@ pub(crate) fn entry_input(
     draft: RwSignal<String>,
     placeholder: &str,
     submit: impl Fn() + 'static,
-    debug: &'static str,
+    debug: impl Into<String>,
 ) -> impl View {
     let editing = settings.editing;
     let input = TextInput::new(draft)

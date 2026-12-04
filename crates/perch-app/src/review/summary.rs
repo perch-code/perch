@@ -265,6 +265,7 @@ fn worktree_summary(
                                 }),
                                 Container::new(
                                     more_button(
+                                        state,
                                         hovered,
                                         More {
                                             edit: Some(edit_action(|| true, start_edit)),
@@ -981,20 +982,8 @@ fn head(app: AppState, state: ReviewState, rows: impl Fn() -> bool + 'static) ->
             SidebarIcon::External,
             "open on github",
             move || {
-                let label = page()
-                    .map(|u| {
-                        let lower = u.to_ascii_lowercase();
-                        let name = if lower.contains("gitlab") {
-                            "GitLab"
-                        } else if lower.contains("bitbucket") {
-                            "Bitbucket"
-                        } else {
-                            "GitHub"
-                        };
-                        format!("Open on {name}")
-                    })
-                    .unwrap_or_else(|| "Open on GitHub".to_string());
-                keymap::tip(&label, Action::OpenOnGithub)
+                let label = format!("Open on {}", state.forge_name());
+                keymap::tip(&label, Action::OpenInBrowser)
             },
             move || {
                 dropdown::close(state, true);
@@ -1630,10 +1619,9 @@ fn repo_of(state: ReviewState) -> String {
 /// The pull request's or the issue's page, which the repository line
 /// opens. A branch has none.
 fn url_of(app: AppState, state: ReviewState) -> Option<String> {
-    state.item.with(|i| {
-        i.as_deref()
-            .and_then(|i| crate::ui::items::github_url(app, i))
-    })
+    state
+        .item
+        .with(|i| i.as_deref().and_then(|i| crate::ui::items::web_url(app, i)))
 }
 
 /// A commit as a base reads as its short hash; a branch as its name.
@@ -1700,7 +1688,8 @@ fn may_update_pull(
 }
 
 pub(crate) fn may_set_draft(app: AppState, state: ReviewState) -> bool {
-    !state.offline.get()
+    state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE)
+        && !state.offline.get()
         && state.historical_review.with(Option::is_none)
         && state.pull_request.with(|pull| {
             pull.as_ref().is_some_and(|pull| {
@@ -1719,6 +1708,9 @@ pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
                 .is_some_and(|pull| !pull.merged && may_update_pull(app, state, pull, true))
         });
     }
+    if !state.supports(perch_forge::ForgeCapabilities::ISSUES) {
+        return false;
+    }
     let (closable, reopenable) = (state.issue_closable.get(), state.issue_reopenable.get());
     state.issue.with(|issue| {
         issue.as_ref().is_some_and(|issue| {
@@ -1734,6 +1726,9 @@ pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
 /// Convert the pull request to a draft, or mark it ready for review, as
 /// the state pill's menu and the merge box do.
 pub(crate) fn set_draft(state: ReviewState, backend: &Backend, draft: bool) {
+    if !state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE) {
+        return;
+    }
     let Some(item_id) = state
         .item
         .with_untracked(|i| i.as_ref().map(|i| i.id.clone()))
@@ -1818,6 +1813,9 @@ fn state_menu(
         }
         SubjectState::PrClosed if may_state => {
             menu = change("Reopen pull request", StateChange::Reopen)(menu);
+            if !state.supports(perch_forge::ForgeCapabilities::ISSUES) {
+                return menu;
+            }
             menu = menu
                 .separator()
                 .item("Convert to issue\u{2026}", move |item| {
@@ -1879,7 +1877,8 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                 .is_some_and(|(repo, _)| repo.host() == perch_core::GITHUB_COM)
                 && prev.is_some_and(|(was, may)| pick(may) && reading && *was == pull)
         };
-        let may_draft = kept(|may| may.0) || may_set_draft(app, state);
+        let may_draft = state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE)
+            && (kept(|may| may.0) || may_set_draft(app, state));
         let may_state = kept(|may| may.1) || may_change_state(app, state);
         (pull, (may_draft, may_state))
     });
@@ -2469,7 +2468,11 @@ fn checks_page(state: ReviewState, checks: Option<&Checks>) -> Option<String> {
                 pull.as_ref()
                     .map(|pull| pull.html_url.trim_end_matches('/'))
                     .filter(|url| !url.is_empty())
-                    .map(|url| format!("{url}/checks"))
+                    .and_then(|url| match state.forge_kind()? {
+                        perch_core::ForgeKind::GitHub => Some(format!("{url}/checks")),
+                        perch_core::ForgeKind::GitLab => Some(format!("{url}/pipelines")),
+                        _ => Some(url.to_owned()),
+                    })
             })
         })
 }
@@ -2522,10 +2525,13 @@ fn checks_menu(state: ReviewState) -> Menu {
     }
     if let Some(page) = page {
         // Under the list, in sight however long it runs.
-        menu = menu.footer().item("Open checks on GitHub", move |item| {
-            item.icon(SidebarIcon::External)
-                .action(move || open_in_browser(&page))
-        });
+        menu = menu.footer().item(
+            format!("Open checks on {}", state.forge_name()),
+            move |item| {
+                item.icon(SidebarIcon::External)
+                    .action(move || open_in_browser(&page))
+            },
+        );
     }
     menu
 }
@@ -3271,10 +3277,9 @@ fn notice_lines(state: ReviewState) -> Option<(String, String, NoticeAction)> {
     if state.offline.get() {
         return Some((
             "Offline; showing the checkout as it was last left".to_string(),
-            "GitHub could not be reached, so the pull request was not \
+            "The forge could not be reached, so the pull request was not \
              fetched. The files here are the worktree as it was last left, \
-             and may be behind the pull request. Check again asks GitHub \
-             again."
+             and may be behind the pull request. Choose Check again to retry."
                 .to_string(),
             NoticeAction::CheckAgain,
         ));
@@ -5629,7 +5634,19 @@ pub(crate) mod tests {
     fn forge_permission_controls_draft_close_and_reopen_independently_of_the_public_viewer() {
         let _root = floem::headless::TestRoot::new();
         let app = AppState::new();
-        let state = ReviewState::new();
+        let state = ReviewState::new().with_forges(app);
+        app.apply(crate::backend::Event::Forges(vec![
+            perch_forge::ForgeSummary {
+                id: perch_core::ForgeId::new("team").unwrap(),
+                kind: perch_core::ForgeKind::GitLab,
+                host: "gitlab.example".into(),
+                web_base_path: None,
+                capabilities: perch_forge::ForgeCapabilities::DRAFT_TOGGLE,
+                experimental: false,
+                auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                viewer_identity: None,
+            },
+        ]));
         let mut pull = pull_request(7);
         pull.repo = perch_core::RepoKey::new("gitlab.example", "team/one").unwrap();
         app.viewer

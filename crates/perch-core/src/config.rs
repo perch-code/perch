@@ -877,6 +877,19 @@ pub fn with_requested_speed(reported: &str, requested: &str) -> String {
 }
 
 impl AgentConfig {
+    /// A provider ID can use a unique case-insensitive spelling. An unavailable
+    /// provider still owns its ID when checking whether a spelling is ambiguous.
+    pub fn named_provider(&self, id: &str) -> Option<(&String, &AgentProviderConfig)> {
+        self.providers.get_key_value(id).or_else(|| {
+            let mut matches = self
+                .providers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(id));
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        })
+    }
+
     /// Which backend runs a model. Codex or Gemini only when the name is
     /// listed under it alone, so a name in two lists, or one nobody
     /// lists, goes where it always went. Falls back to the base model when

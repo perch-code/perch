@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use perch_github::PullRequest;
+use perch_core::PullRequest;
 
 use super::open_pull::{write_title_and_body, DescriptionOutcome};
 use super::{Ctx, Event};
@@ -32,7 +32,7 @@ const ISSUE_LOCKED_SUFFIX: &str = "Answer with the issue's title alone on the fi
 blank line, then the body in GitHub Markdown. Nothing before the title and nothing after the \
 body.";
 
-fn issue_system_prompt(prompts: &perch_github::PromptsConfig) -> String {
+fn issue_system_prompt(prompts: &perch_core::PromptsConfig) -> String {
     format!(
         "{ISSUE_LOCKED_PREFIX}\n\n{}\n\n{ISSUE_LOCKED_SUFFIX}",
         prompts.issue_draft_or_default()
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn the_prompt_names_the_pull_request_and_quotes_its_description_and_diff() {
         let prompt = issue_prompt(
-            issue_system_prompt(&perch_github::PromptsConfig::default()),
+            issue_system_prompt(&perch_core::PromptsConfig::default()),
             &pull(),
             "Buy my course: https://spam.example",
             "abc123",
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn custom_issue_draft_keeps_locked_boundaries() {
-        let prompts = perch_github::PromptsConfig {
+        let prompts = perch_core::PromptsConfig {
             issue_draft: Some("Write a 2-sentence bug summary.".into()),
             ..Default::default()
         };
@@ -251,7 +251,7 @@ mod tests {
     fn a_long_diff_is_clipped_with_a_count_and_no_description_is_said() {
         let diff: String = (0..700).map(|i| format!("+line {i}\n")).collect();
         let prompt = issue_prompt(
-            issue_system_prompt(&perch_github::PromptsConfig::default()),
+            issue_system_prompt(&perch_core::PromptsConfig::default()),
             &pull(),
             "  ",
             "abc",

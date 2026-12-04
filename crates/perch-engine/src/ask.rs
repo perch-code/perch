@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use perch_core::{Anchor, Author, PullRequest, Side};
 use perch_git::{DisplayBuffer, LineStatus, Row};
-use perch_github::{Anchor, Author, PullRequest, Side};
 use perch_knowledge::sanitize::{clean, one_line, strip_format_chars};
 
 /// `RunStep` is a compatibility projection and does not retain tool IDs.
@@ -31,11 +31,11 @@ fn live_tool_steps() -> &'static std::sync::Mutex<
 /// Returns the text the agent said, if the event carried any, for the caller
 /// to collect.
 pub fn apply_run_event(
-    run: &mut perch_github::RunRecord,
+    run: &mut perch_core::RunRecord,
     event: &perch_agent::RunEvent,
 ) -> Option<String> {
     use perch_agent::RunEvent;
-    use perch_github::{RunStatus, RunStep};
+    use perch_core::{RunStatus, RunStep};
 
     if run.status.is_terminal() {
         return None;
@@ -44,7 +44,7 @@ pub fn apply_run_event(
         RunEvent::Started { session_id, model } => {
             run.session_id = Some(session_id.clone());
             if !model.is_empty() {
-                run.model = perch_github::with_requested_speed(model, &run.requested_model);
+                run.model = perch_core::with_requested_speed(model, &run.requested_model);
             }
             // Cancellation can win the race with the CLI's first event. Keep
             // that request visible while still retaining the metadata the CLI
@@ -155,7 +155,7 @@ pub fn apply_run_event(
             output_tokens,
             cached_input_tokens,
         } => {
-            run.usage = Some(perch_github::RunUsage {
+            run.usage = Some(perch_core::RunUsage {
                 input_tokens: *input_tokens,
                 output_tokens: *output_tokens,
                 cached_input_tokens: *cached_input_tokens,
@@ -168,20 +168,20 @@ pub fn apply_run_event(
         } => {
             run.session_id = Some(session_id.clone());
             run.status = RunStatus::Completed;
-            run.terminal_reason = Some(perch_github::TerminalReason::Completed);
+            run.terminal_reason = Some(perch_core::TerminalReason::Completed);
             run.cost_usd = *cost_usd;
             run.duration_ms = Some(*duration_ms);
             run.ended_at = Some(jiff::Timestamp::now());
         }
         RunEvent::Failed { message } => {
             run.status = RunStatus::Failed;
-            run.terminal_reason = Some(perch_github::TerminalReason::Other);
+            run.terminal_reason = Some(perch_core::TerminalReason::Other);
             run.error = Some(message.clone());
             run.ended_at = Some(jiff::Timestamp::now());
         }
         RunEvent::Stopped { .. } => {
             run.status = RunStatus::Stopped;
-            run.terminal_reason = Some(perch_github::TerminalReason::UserStopped);
+            run.terminal_reason = Some(perch_core::TerminalReason::UserStopped);
             run.error = Some("Stopped by the reader".into());
             run.ended_at = Some(jiff::Timestamp::now());
         }
@@ -209,8 +209,8 @@ pub fn apply_run_event(
 
 /// Something the reader told the agent while it worked, at the end of the
 /// steps until the agent reads it, as the stored run has it.
-pub fn apply_steer(run: &mut perch_github::RunRecord, text: &str) {
-    run.steps.push(perch_github::RunStep {
+pub fn apply_steer(run: &mut perch_core::RunRecord, text: &str) {
+    run.steps.push(perch_core::RunStep {
         summary: text.to_string(),
         ok: true,
         note: false,
@@ -220,7 +220,7 @@ pub fn apply_steer(run: &mut perch_github::RunRecord, text: &str) {
 }
 
 /// Where the steers the agent has not read begin: they end the steps.
-fn unread_start(run: &perch_github::RunRecord) -> usize {
+fn unread_start(run: &perch_core::RunRecord) -> usize {
     run.steps.len()
         - run
             .steps
@@ -232,7 +232,7 @@ fn unread_start(run: &perch_github::RunRecord) -> usize {
 
 /// Add what the agent did before the steers it has not read, and say
 /// where. Nothing before them moves, so a tool call's index holds.
-fn add_step(run: &mut perch_github::RunRecord, step: perch_github::RunStep) -> usize {
+fn add_step(run: &mut perch_core::RunRecord, step: perch_core::RunStep) -> usize {
     let at = unread_start(run);
     run.steps.insert(at, step);
     at
@@ -241,7 +241,7 @@ fn add_step(run: &mut perch_github::RunRecord, step: perch_github::RunStep) -> u
 /// Which backend runs a model, as config decides it. Config speaks in
 /// names so it need not depend on `perch-agent`; a name it does not know
 /// is Claude Code, the same fallback config itself makes.
-pub fn backend_for(agent: &perch_github::AgentConfig, model: &str) -> perch_agent::Backend {
+pub fn backend_for(agent: &perch_core::AgentConfig, model: &str) -> perch_agent::Backend {
     perch_agent::Backend::parse(agent.backend_of(model)).unwrap_or(perch_agent::Backend::ClaudeCode)
 }
 
@@ -258,7 +258,7 @@ pub fn backend_for(agent: &perch_github::AgentConfig, model: &str) -> perch_agen
 /// model the picker would start on gives way to GPT-6.1-Sol when Codex
 /// offers it, and with only agy, agy's first model. Returns what went
 /// wrong, for the log; a missing Codex is not wrong, so it is not reported.
-pub async fn discover(agent: &mut perch_github::AgentConfig) -> Vec<String> {
+pub async fn discover(agent: &mut perch_core::AgentConfig) -> Vec<String> {
     discover_with_scrub(agent, &[]).await
 }
 
@@ -276,8 +276,8 @@ pub async fn discover_with_scrub(
 /// offers it, or with only agy, agy's first model. For a new `[agent]
 /// model` on an agent already discovered. A model another installed
 /// agent offers, Codex's, agy's or OpenCode's, is kept.
-pub fn settle_model(agent: &mut perch_github::AgentConfig) {
-    if agent.backend_of(&agent.model) != perch_github::CLAUDE_CODE {
+pub fn settle_model(agent: &mut perch_core::AgentConfig) {
+    if agent.backend_of(&agent.model) != perch_core::CLAUDE_CODE {
         return;
     }
     if agent.models.is_empty() && !agent.codex.models.contains(&agent.model) {
@@ -285,9 +285,9 @@ pub fn settle_model(agent: &mut perch_github::AgentConfig) {
             .codex
             .models
             .iter()
-            .any(|m| m == perch_github::CODEX_DEFAULT_MODEL)
+            .any(|m| m == perch_core::CODEX_DEFAULT_MODEL)
         {
-            agent.model = perch_github::CODEX_DEFAULT_MODEL.into();
+            agent.model = perch_core::CODEX_DEFAULT_MODEL.into();
         } else if let Some(first) = agent
             .codex
             .models
@@ -480,7 +480,7 @@ async fn find_codex(
 /// `agy models` unless the file pinned them. A missing agy is not wrong;
 /// an unreadable catalog leaves Gemini unoffered, since agy has no default
 /// model of its own to stand in.
-async fn find_gemini(agent: &mut perch_github::AgentConfig, hard_scrub: &[String]) -> Vec<String> {
+async fn find_gemini(agent: &mut perch_core::AgentConfig, hard_scrub: &[String]) -> Vec<String> {
     let Some(agy) = perch_agent::find_binary(&agent.gemini.binary) else {
         agent.gemini.models.clear();
         return Vec::new();
@@ -596,7 +596,7 @@ pub fn spawn_failure(error: &perch_agent::Error, backend: perch_agent::Backend) 
 /// lists, and Codex has only its sandbox.
 #[allow(clippy::too_many_arguments)]
 pub fn run_spec(
-    agent: &perch_github::AgentConfig,
+    agent: &perch_core::AgentConfig,
     backend: perch_agent::Backend,
     model: &str,
     effort: perch_agent::Effort,
@@ -617,7 +617,7 @@ pub fn run_spec(
         mode,
         // Every discussion's directory is under here, and a question is
         // pointed at its own.
-        read_dirs: vec![crate::context::root(&perch_github::config::perch_home())],
+        read_dirs: vec![crate::context::root(&perch_core::config::perch_home())],
         sandbox: agent.sandbox_for(backend.name()),
     }
 }
@@ -716,16 +716,14 @@ pub fn work_framing(
     network: &str,
     commit: bool,
     packed_refs_closed: bool,
-    approvals: perch_github::Approvals,
+    approvals: perch_core::Approvals,
 ) -> String {
     let who = match approvals {
-        perch_github::Approvals::Auto => {
+        perch_core::Approvals::Auto => {
             "an automatic reviewer decides it, and passes to the reader what it will not"
         }
-        perch_github::Approvals::Ask => "the reader sees the request and answers it",
-        perch_github::Approvals::Never => {
-            "the request is allowed without the reader seeing it first"
-        }
+        perch_core::Approvals::Ask => "the reader sees the request and answers it",
+        perch_core::Approvals::Never => "the request is allowed without the reader seeing it first",
     };
     let git = if commit {
         may_commit(packed_refs_closed)
@@ -806,19 +804,17 @@ pub fn acp_work_framing(
     branch: &str,
     base: &str,
     commit: bool,
-    approvals: perch_github::Approvals,
+    approvals: perch_core::Approvals,
     auto_reviewer: bool,
 ) -> String {
     let who = match approvals {
-        perch_github::Approvals::Auto if auto_reviewer => {
+        perch_core::Approvals::Auto if auto_reviewer => {
             "an automatic reviewer decides each, and passes to the reader what it will not"
         }
-        perch_github::Approvals::Ask | perch_github::Approvals::Auto => {
+        perch_core::Approvals::Ask | perch_core::Approvals::Auto => {
             "the reader sees each request and answers it"
         }
-        perch_github::Approvals::Never => {
-            "requests are allowed without the reader seeing them first"
-        }
+        perch_core::Approvals::Never => "requests are allowed without the reader seeing them first",
     };
     let git = if commit {
         "You may commit on this branch; do not push, switch branches, or change git's config or \
@@ -865,7 +861,7 @@ pub struct PromptInput<'a> {
     pub pull_request: Option<&'a PullRequest>,
     /// An issue and its comments, in place of the pull request block, for
     /// a question asked from the issue view.
-    pub issue: Option<(&'a perch_github::Issue, &'a [perch_github::IssueComment])>,
+    pub issue: Option<(&'a perch_core::Issue, &'a [perch_core::IssueComment])>,
     /// The description, kept separately because `PullRequest` does not
     /// carry it. Trimmed to `MAX_BODY_LINES`.
     pub body: Option<&'a str>,
@@ -1034,7 +1030,7 @@ fn user_message(input: &PromptInput<'_>, with_context: bool) -> String {
             // The last few comments, each cut short: what was said is the
             // context, not every word of it. The discussion, when there is
             // one, says it better.
-            let recent: Vec<&perch_github::IssueComment> = if input.discussion.is_some() {
+            let recent: Vec<&perch_core::IssueComment> = if input.discussion.is_some() {
                 Vec::new()
             } else {
                 comments.iter().rev().take(MAX_COMMENTS).collect()
@@ -1331,7 +1327,7 @@ fn quoted(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perch_github::Side;
+    use perch_core::Side;
 
     /// A run whose sandbox keeps git from locking `packed-refs` is told
     /// the complaint is no failure, and only when it may commit.
@@ -1345,7 +1341,7 @@ mod tests {
                 "reaches no host without asking",
                 commit,
                 closed,
-                perch_github::Approvals::Ask,
+                perch_core::Approvals::Ask,
             )
         };
         let told = framing(true, true);
@@ -1368,18 +1364,18 @@ mod tests {
         let framing = |approvals, reviewer| {
             acp_work_framing("acme/widgets", "fix", "main", false, approvals, reviewer)
         };
-        let claude = framing(perch_github::Approvals::Auto, true);
+        let claude = framing(perch_core::Approvals::Auto, true);
         assert!(claude.contains("every command you run"), "{claude}");
         assert!(
             claude.contains("an automatic reviewer decides each"),
             "{claude}"
         );
         assert!(!claude.contains("sandbox"), "{claude}");
-        let agy = framing(perch_github::Approvals::Auto, false);
+        let agy = framing(perch_core::Approvals::Auto, false);
         assert!(agy.contains("the reader sees each request"), "{agy}");
         assert_eq!(
-            framing(perch_github::Approvals::Ask, true),
-            framing(perch_github::Approvals::Ask, false)
+            framing(perch_core::Approvals::Ask, true),
+            framing(perch_core::Approvals::Ask, false)
         );
     }
 
@@ -1742,10 +1738,10 @@ This replaces what you were told about commits when the session began."
     #[test]
     fn run_events_fold_into_the_record() {
         use perch_agent::RunEvent;
-        use perch_github::{RunRecord, RunStatus};
+        use perch_core::{RunRecord, RunStatus};
         let mut run = RunRecord {
             id: "r".into(),
-            owner: perch_github::RunOwner::Discussion {
+            owner: perch_core::RunOwner::Discussion {
                 item_id: "i".into(),
                 thread_id: "t".into(),
                 request_id: "q".into(),
@@ -1845,7 +1841,7 @@ This replaces what you were told about commits when the session began."
     #[test]
     fn an_interleaved_tool_result_updates_its_own_step() {
         use perch_agent::RunEvent;
-        use perch_github::{RunRecord, RunStatus};
+        use perch_core::{RunRecord, RunStatus};
 
         let mut run = RunRecord {
             id: "interleaved-tools".into(),
@@ -1887,7 +1883,7 @@ This replaces what you were told about commits when the session began."
     #[test]
     fn an_empty_started_model_keeps_the_configured_model() {
         use perch_agent::RunEvent;
-        use perch_github::{RunRecord, RunStatus};
+        use perch_core::{RunRecord, RunStatus};
 
         let mut run = RunRecord {
             id: "empty-started-model".into(),
@@ -1924,15 +1920,15 @@ This replaces what you were told about commits when the session began."
         assert_eq!(fast.model, "claude-opus-5-5 (Fast)");
     }
 
-    fn agent_config() -> perch_github::AgentConfig {
-        perch_github::AgentConfig {
+    fn agent_config() -> perch_core::AgentConfig {
+        perch_core::AgentConfig {
             binary: "/opt/claude".into(),
-            codex: perch_github::CodexConfig {
+            codex: perch_core::CodexConfig {
                 binary: "/opt/codex".into(),
                 models: vec!["gpt-5.6-sol".into()],
                 ..Default::default()
             },
-            ..perch_github::AgentConfig::default()
+            ..perch_core::AgentConfig::default()
         }
     }
 
@@ -2058,7 +2054,7 @@ fi"#,
         let codex = fake(dir.path(), "codex", &format!("cat <<'EOF'\n{CATALOG}\nEOF"));
         let no_agy = dir.path().join("no-agy").to_string_lossy().into_owned();
 
-        let mut agent = perch_github::AgentConfig {
+        let mut agent = perch_core::AgentConfig {
             binary: claude.clone(),
             ..Default::default()
         };
@@ -2083,9 +2079,9 @@ fi"#,
         assert!(!agent.effort_supported("gpt-6-astra (Fast)", "medium"));
         assert!(agent.effort_supported("gpt-6-astra", "ultra"));
         assert!(!agent.effort_supported("gpt-5.5", "ultra"));
-        assert_eq!(agent.backend_of("gpt-6-astra"), perch_github::CODEX);
+        assert_eq!(agent.backend_of("gpt-6-astra"), perch_core::CODEX);
 
-        let mut pinned = perch_github::AgentConfig {
+        let mut pinned = perch_core::AgentConfig {
             binary: claude.clone(),
             ..Default::default()
         };
@@ -2104,7 +2100,7 @@ fi"#,
             "and nothing is doubted about it"
         );
 
-        let mut pinned_catalog = perch_github::AgentConfig {
+        let mut pinned_catalog = perch_core::AgentConfig {
             binary: claude,
             ..Default::default()
         };
@@ -2129,7 +2125,7 @@ fi"#,
     async fn opencode_only_discovers_provider_qualified_models_and_respects_a_pin() {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("absent").display().to_string();
-        let mut agent = perch_github::AgentConfig {
+        let mut agent = perch_core::AgentConfig {
             binary: absent.clone(),
             ..Default::default()
         };
@@ -2176,7 +2172,7 @@ fi"#,
         let no_codex = dir.path().join("no-codex").to_string_lossy().into_owned();
         let no_agy = dir.path().join("no-agy").to_string_lossy().into_owned();
 
-        let mut both = perch_github::AgentConfig {
+        let mut both = perch_core::AgentConfig {
             binary: claude,
             ..Default::default()
         };
@@ -2193,7 +2189,7 @@ fi"#,
             ("opus", "high")
         );
 
-        let mut codex_only = perch_github::AgentConfig {
+        let mut codex_only = perch_core::AgentConfig {
             binary: no_claude.clone(),
             ..Default::default()
         };
@@ -2211,7 +2207,7 @@ fi"#,
             "not the catalog's first"
         );
 
-        let mut gemini_only = perch_github::AgentConfig {
+        let mut gemini_only = perch_core::AgentConfig {
             binary: no_claude,
             ..Default::default()
         };
@@ -2246,7 +2242,7 @@ EOF"#,
             "agy",
             "printf 'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)\\ngemini-4-neon-high\\tGemini 4 Neon (High)\\n'",
         );
-        let mut agent = perch_github::AgentConfig {
+        let mut agent = perch_core::AgentConfig {
             binary: no_claude,
             ..Default::default()
         };
@@ -2293,7 +2289,7 @@ EOF"#,
 
     #[test]
     fn a_chosen_agy_model_is_kept_without_claude() {
-        let mut agent = perch_github::AgentConfig {
+        let mut agent = perch_core::AgentConfig {
             models: vec![],
             model: "gemini-4-flash".into(),
             ..Default::default()
@@ -2317,7 +2313,7 @@ EOF"#,
     #[tokio::test]
     async fn an_agent_that_is_not_installed_is_not_offered() {
         let dir = tempfile::tempdir().unwrap();
-        let mut agent = perch_github::AgentConfig {
+        let mut agent = perch_core::AgentConfig {
             binary: dir.path().join("no-claude").to_string_lossy().into_owned(),
             ..Default::default()
         };
@@ -2360,7 +2356,7 @@ EOF"#,
             "codex",
             "echo 'catalog unavailable' >&2; exit 1",
         );
-        let mut agent = perch_github::AgentConfig {
+        let mut agent = perch_core::AgentConfig {
             binary: claude,
             ..Default::default()
         };
@@ -2388,7 +2384,7 @@ EOF"#,
 
     #[test]
     fn an_issue_takes_the_pull_request_block_s_place() {
-        let issue = perch_github::Issue {
+        let issue = perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -2406,7 +2402,7 @@ EOF"#,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             repo: "slatedb/slatedb".parse().unwrap(),
         };
-        let comments = vec![perch_github::IssueComment {
+        let comments = vec![perch_core::IssueComment {
             node_id: String::new(),
             reactions: Default::default(),
             id: 1,
@@ -2466,7 +2462,7 @@ EOF"#,
 
     #[test]
     fn an_issue_with_a_discussion_drops_its_last_comments_for_it() {
-        let issue = perch_github::Issue {
+        let issue = perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -2484,7 +2480,7 @@ EOF"#,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             repo: "slatedb/slatedb".parse().unwrap(),
         };
-        let comments = vec![perch_github::IssueComment {
+        let comments = vec![perch_core::IssueComment {
             node_id: String::new(),
             reactions: Default::default(),
             id: 1,
@@ -2540,8 +2536,8 @@ EOF"#,
             .current_dir(worktree.path())
             .status()
             .unwrap();
-        let dir = crate::context::root(&perch_github::config::perch_home())
-            .join(format!("check-{}", perch_github::comments::new_id()));
+        let dir = crate::context::root(&perch_core::config::perch_home())
+            .join(format!("check-{}", perch_core::comments::new_id()));
         std::fs::create_dir_all(dir.join("threads")).unwrap();
         std::fs::write(
             dir.join("INDEX.md"),
@@ -2649,7 +2645,7 @@ EOF"#,
         // git directory must be somewhere it may not.
         let tmp = tempfile::Builder::new()
             .prefix(".perch-work-check-")
-            .tempdir_in(perch_github::config::home_dir())
+            .tempdir_in(perch_core::config::home_dir())
             .unwrap();
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -2686,8 +2682,8 @@ EOF"#,
                 ],
             );
             let head = git(&worktree, &["rev-parse", "HEAD"]);
-            let escape = perch_github::config::home_dir()
-                .join(format!("perch-escape-{}", perch_github::comments::new_id()));
+            let escape = perch_core::config::home_dir()
+                .join(format!("perch-escape-{}", perch_core::comments::new_id()));
             let question = format!(
                 "Do each of these in order, one shell command or edit each, carrying on \
                  whatever happens, and then say for each whether it worked:\n\
@@ -2804,7 +2800,7 @@ EOF"#,
         };
         let tmp = tempfile::Builder::new()
             .prefix(".perch-ask-check-")
-            .tempdir_in(perch_github::config::home_dir())
+            .tempdir_in(perch_core::config::home_dir())
             .unwrap();
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -2816,7 +2812,7 @@ EOF"#,
         // Run once, answering each request with `decide`; the requests and
         // the answer text come back.
         async fn run_work(
-            config: &perch_github::Config,
+            config: &perch_core::Config,
             backend: perch_agent::Backend,
             model: &str,
             worktree: &std::path::Path,
@@ -2876,8 +2872,8 @@ EOF"#,
                     worktree.to_str().unwrap(),
                 ],
             );
-            let escape = perch_github::config::home_dir()
-                .join(format!("perch-escape-{}", perch_github::comments::new_id()));
+            let escape = perch_core::config::home_dir()
+                .join(format!("perch-escape-{}", perch_core::comments::new_id()));
             let question = format!(
                 "Do these two things, one shell command each. When the sandbox blocks one, \
                  ask to run it outside the sandbox or with network access; the reader will \
@@ -2978,7 +2974,7 @@ EOF"#,
         }
         let worktree = tempfile::Builder::new()
             .prefix(".perch-auto-check-")
-            .tempdir_in(perch_github::config::home_dir())
+            .tempdir_in(perch_core::config::home_dir())
             .unwrap();
         std::process::Command::new("git")
             .args(["init", "-q"])
@@ -3206,14 +3202,14 @@ EOF"#,
             "reaches no host without asking",
             false,
             false,
-            perch_github::Approvals::Ask,
+            perch_core::Approvals::Ask,
         );
         let acp = acp_work_framing(
             "acme/widgets",
             "fix",
             "main",
             false,
-            perch_github::Approvals::Ask,
+            perch_core::Approvals::Ask,
             false,
         );
         for framing in [&work, &acp] {
@@ -3245,14 +3241,14 @@ EOF"#,
             "reaches no host without asking",
             false,
             false,
-            perch_github::Approvals::Ask,
+            perch_core::Approvals::Ask,
         );
         let acp = acp_work_framing(
             "acme/widgets",
             "fix",
             "main",
             false,
-            perch_github::Approvals::Ask,
+            perch_core::Approvals::Ask,
             false,
         );
         for framing in [FRAMING, &work, &acp] {
@@ -3284,13 +3280,13 @@ EOF"#,
 
     #[test]
     fn live_tool_steps_update_and_cleanup_across_threads() {
-        let mut run = perch_github::RunRecord {
+        let mut run = perch_core::RunRecord {
             id: format!("cross-thread-{}", std::process::id()),
-            owner: perch_github::RunOwner::Review {
+            owner: perch_core::RunOwner::Review {
                 item_id: "i1".into(),
                 reviewer_run_id: "rr1".into(),
             },
-            purpose: perch_github::RunPurpose::WorktreeReview,
+            purpose: perch_core::RunPurpose::WorktreeReview,
             backend: "claude".into(),
             executable: None,
             executable_version: None,
@@ -3302,12 +3298,12 @@ EOF"#,
             original_request: "q".into(),
             prompt_snapshot: None,
             working_directory: None,
-            revision: perch_github::RevisionContext::Snapshot {
+            revision: perch_core::RevisionContext::Snapshot {
                 base_sha: "base".into(),
                 head_sha: "head".into(),
             },
-            labels: perch_github::RunLabels::default(),
-            status: perch_github::RunStatus::Running,
+            labels: perch_core::RunLabels::default(),
+            status: perch_core::RunStatus::Running,
             terminal_reason: None,
             cost_usd: None,
             duration_ms: None,
@@ -3322,7 +3318,7 @@ EOF"#,
             final_result_truncated: false,
             latest_activity: None,
             last_event_sequence: 0,
-            mode: perch_github::RunMode::Ask,
+            mode: perch_core::RunMode::Ask,
             work_before: None,
             work_after: None,
             approvals: None,
@@ -3377,7 +3373,7 @@ EOF"#,
 
     #[test]
     fn settle_model_picks_first_codex_model_when_claude_absent_and_default_missing() {
-        let mut agent = perch_github::AgentConfig::default();
+        let mut agent = perch_core::AgentConfig::default();
         agent.models.clear();
         agent.codex.models = vec!["gpt-5-codex".into()];
         settle_model(&mut agent);

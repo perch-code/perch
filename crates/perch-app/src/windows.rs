@@ -405,7 +405,7 @@ fn travel_in_focused(back: bool) {
 
 fn new_state() -> AppState {
     let state = AppState::new();
-    let mut review = ReviewState::new();
+    let mut review = ReviewState::new().with_forges(state);
     review.agent = state.agent;
     state.review.set(Some(review));
     state
@@ -1256,7 +1256,11 @@ pub fn want_profile(
 }
 
 /// Ask GitHub for a hover preview of a link, for every window.
-pub fn want_github_preview(state: Option<AppState>, key: String, target: perch_github::GitHubLink) {
+pub fn want_github_preview(
+    state: Option<AppState>,
+    key: String,
+    target: perch_forge::preview::Target,
+) {
     if let Some(app) = state.and_then(for_state) {
         app.backend.want_github_preview(key, target);
     }

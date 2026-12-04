@@ -17,6 +17,80 @@ use crate::backend::{Event, Status};
 use crate::items::{InboxView, SidebarTab};
 use crate::ui::agents::model::AgentRunSummary;
 
+/// Signals shared by the window and its review. Repository overrides, owners
+/// and defaults are resolved by the same configuration code as the engine.
+#[derive(Clone, Copy)]
+pub(crate) struct ForgeRouting {
+    summaries: RwSignal<Vec<perch_forge::ForgeSummary>>,
+    known: RwSignal<bool>,
+    settings: RwSignal<Option<crate::backend::SettingsFile>>,
+}
+
+impl ForgeRouting {
+    fn configured(self, repo: &perch_core::RepoKey) -> Option<Option<perch_core::ForgeConfig>> {
+        self.settings
+            .with(|s| Some(s.as_ref()?.engine_config()?.forge_for_repo(repo)))
+    }
+
+    fn summary(self, repo: &perch_core::RepoKey) -> Option<perch_forge::ForgeSummary> {
+        let configured = self.configured(repo);
+        self.summaries.with(|summaries| {
+            if let Some(route) = configured {
+                let id = route?.id;
+                return summaries
+                    .iter()
+                    .find(|f| f.id == id && f.host.eq_ignore_ascii_case(repo.host()))
+                    .cloned();
+            }
+            let mut matches = summaries
+                .iter()
+                .filter(|f| f.host.eq_ignore_ascii_case(repo.host()));
+            let first = matches.next()?;
+            matches.next().is_none().then(|| first.clone())
+        })
+    }
+
+    fn legacy_public(self, repo: &perch_core::RepoKey) -> bool {
+        repo.host() == perch_core::GITHUB_COM
+            && !self.known.get()
+            && self.summaries.with(Vec::is_empty)
+            && self.settings.with(|s| {
+                s.as_ref().and_then(|s| s.engine_config()).is_none_or(|c| {
+                    c.forge_for_repo(repo)
+                        .is_some_and(|f| c.public_auth_provider() == Some(f.id.as_str()))
+                })
+            })
+    }
+
+    pub(crate) fn kind(self, repo: &perch_core::RepoKey) -> Option<perch_core::ForgeKind> {
+        if repo.is_local() {
+            return Some(perch_core::ForgeKind::Local);
+        }
+        self.summary(repo)
+            .map(|f| f.kind)
+            .or_else(|| self.configured(repo).flatten().map(|f| f.kind))
+            .or_else(|| {
+                self.legacy_public(repo)
+                    .then_some(perch_core::ForgeKind::GitHub)
+            })
+    }
+
+    pub(crate) fn capabilities(self, repo: &perch_core::RepoKey) -> perch_forge::ForgeCapabilities {
+        if repo.is_local() {
+            return perch_forge::ForgeCapabilities::empty();
+        }
+        self.summary(repo)
+            .map(|f| f.capabilities)
+            .unwrap_or_else(|| {
+                if self.legacy_public(repo) {
+                    perch_forge::ForgeCapabilities::all()
+                } else {
+                    perch_forge::ForgeCapabilities::empty()
+                }
+            })
+    }
+}
+
 /// Each window reveals its toolbar hints after one continuous modifier hold.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShortcutHints {
@@ -259,6 +333,7 @@ pub struct AppState {
     /// The hosts a pull request's or an issue's URL is read on.
     pub github_hosts: RwSignal<Vec<String>>,
     pub forges: RwSignal<Vec<perch_forge::ForgeSummary>>,
+    forges_known: RwSignal<bool>,
     /// config.toml as the backend last read it, for the Settings page.
     /// `None` until the backend says, or when there is no place for it.
     /// While the file doesn't parse, its `config` is the one read last,
@@ -550,6 +625,7 @@ impl AppState {
             repos_known: RwSignal::new(false),
             github_hosts: RwSignal::new(vec!["github.com".to_string()]),
             forges: RwSignal::new(Vec::new()),
+            forges_known: RwSignal::new(false),
             settings_file: RwSignal::new(None),
             link: RwSignal::new(None),
             place: RwSignal::new(Default::default()),
@@ -660,6 +736,7 @@ impl AppState {
         copy(self.repos_known, data.repos_known);
         copy(self.trusted_servers, data.trusted_servers);
         copy(self.github_hosts, data.github_hosts);
+        copy(self.forges_known, data.forges_known);
         copy(self.forges, data.forges);
         copy(self.settings_file, data.settings_file);
         copy(self.link, data.link);
@@ -722,47 +799,12 @@ impl AppState {
         }
     }
 
-    /// All configured forge hostnames (GitHub, GitHub Enterprise, GitLab,
-    /// Bitbucket) so open-by-URL recognizes links across every forge.
-    pub fn configured_forge_hosts(&self) -> Vec<String> {
-        let mut hosts = self.github_hosts.get_untracked();
-        for forge in self.forges.get_untracked() {
-            if !hosts
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&forge.host))
-            {
-                hosts.push(forge.host);
-            }
-        }
-        hosts
-    }
-
-    /// Human-readable forge name (`"GitLab"`, `"Bitbucket"`, or `"GitHub"`)
-    /// for a repository identity.
-    pub fn forge_name_for_repo(&self, repo: &perch_core::RepoKey) -> &'static str {
-        self.forges.with_untracked(|forges| {
-            if let Some(found) = forges.iter().find(|f| f.host == repo.host()) {
-                return found.kind.display_name();
-            }
-            match repo.host() {
-                host if host.contains("gitlab") => "GitLab",
-                host if host.contains("bitbucket") => "Bitbucket",
-                _ => "GitHub",
-            }
-        })
-    }
-
-    /// Advertised `ForgeCapabilities` for the forge owning `repo_identity`.
-    pub fn forge_capabilities_for(
-        &self,
-        repo: &perch_core::RepoKey,
-    ) -> perch_forge::ForgeCapabilities {
-        self.forges.with_untracked(|forges| {
-            forges
-                .iter()
-                .find(|f| f.host == repo.host())
-                .map(|f| f.capabilities)
-                .unwrap_or_else(perch_forge::ForgeCapabilities::all)
+    /// Track both broadcasts so a pasted URL is re-evaluated when the engine's
+    /// configured authorities, mounts, or forge dialects arrive or change.
+    pub fn configured_forge_hosts(&self) -> crate::reference::ForgeHosts {
+        self.github_hosts.with(|legacy| {
+            self.forges
+                .with(|forges| crate::reference::ForgeHosts::configured(legacy, forges))
         })
     }
 
@@ -1163,7 +1205,12 @@ impl AppState {
     /// Ask for a star on GitHub. The backend says to once.
     fn ask_for_star(&self) {
         self.drop_toasts(|kind| matches!(kind, ToastKind::Star));
-        self.show_toast(ToastKind::Star);
+        if self.repo_supports(
+            &perch_engine::feedback::REPO_KEY,
+            perch_forge::ForgeCapabilities::STARS,
+        ) {
+            self.show_toast(ToastKind::Star);
+        }
     }
 
     /// The star the reader asked for was added, or couldn't be, in which
@@ -3758,6 +3805,7 @@ impl AppState {
             Event::TrustedServers(trusted) => self.trusted_servers.set(trusted),
             Event::GithubHosts(hosts) => self.github_hosts.set(hosts),
             Event::Forges(forges) => {
+                self.forges_known.set(true);
                 self.browse.update(|pages| pages.clear());
                 self.browse_revision
                     .update(|revision| *revision = revision.wrapping_add(1));
@@ -3793,9 +3841,12 @@ impl AppState {
                 // A file that doesn't parse leaves Perch on the settings
                 // it read last, so the page keeps showing those.
                 if file.config.is_none() {
-                    file.config = self
-                        .settings_file
-                        .with_untracked(|last| last.as_ref().and_then(|last| last.config.clone()));
+                    self.settings_file.with_untracked(|last| {
+                        if let Some(last) = last {
+                            file.config = last.config.clone();
+                            file.client_overlay_only = last.client_overlay_only;
+                        }
+                    });
                 }
                 self.settings_file.set(Some(file));
             }
@@ -3844,6 +3895,8 @@ impl AppState {
                 // first, long enough to have looked away.
                 if let Some(host) = self.place.get_untracked().host() {
                     self.notify(format!("Added {identity} on {host}."), Tone::Success);
+                } else if self.settings.adding_sent.get_untracked().is_some() {
+                    self.notify(format!("Added {identity}."), Tone::Success);
                 }
                 // The Add box empties if it still holds what was added;
                 // anything typed since is left.
@@ -4580,29 +4633,108 @@ impl AppState {
             .with(|items| crate::items::local_items(items, &filters, &unread))
     }
 
+    pub(crate) fn forge_routing(self) -> ForgeRouting {
+        ForgeRouting {
+            summaries: self.forges,
+            known: self.forges_known,
+            settings: self.settings_file,
+        }
+    }
+
+    pub(crate) fn forge_kind_for_repo(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> Option<perch_core::ForgeKind> {
+        self.forge_routing().kind(repo)
+    }
+
+    pub fn forge_name_for_repo(&self, repo: &perch_core::RepoKey) -> &'static str {
+        self.forge_kind_for_repo(repo)
+            .map_or("forge", |kind| kind.display_name())
+    }
+
+    pub fn forge_capabilities_for(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> perch_forge::ForgeCapabilities {
+        self.forge_routing().capabilities(repo)
+    }
+
+    pub(crate) fn repo_supports(
+        &self,
+        repo: &perch_core::RepoKey,
+        needed: perch_forge::ForgeCapabilities,
+    ) -> bool {
+        self.forge_capabilities_for(repo).contains(needed)
+    }
+
+    pub(crate) fn forge_web_base(&self, repo: &perch_core::RepoKey) -> Option<String> {
+        let summary = self.forge_for_repo(repo);
+        let config = self.forge_routing().configured(repo).flatten();
+        let kind = self.forge_kind_for_repo(repo)?;
+        if kind == perch_core::ForgeKind::Local {
+            return None;
+        }
+        let mount = summary
+            .as_ref()
+            .and_then(|s| s.web_base_path.as_deref())
+            .or_else(|| config.as_ref().and_then(|f| f.web_base_path.as_deref()));
+        let base = perch_forge::GitRemoteUrls::new(repo.host(), mount, None, None)?.web_base();
+        let http = config
+            .as_ref()
+            .and_then(|f| f.api_url.as_deref())
+            .and_then(|api| api.strip_prefix("http://"))
+            .and_then(|s| s.split('/').next())
+            .is_some_and(|host| host.eq_ignore_ascii_case(repo.host()));
+        Some(if http {
+            base.replacen("https://", "http://", 1)
+        } else {
+            base
+        })
+    }
+
+    pub(crate) fn repo_web_url(&self, repo: &perch_core::RepoKey) -> Option<String> {
+        let base = self.forge_web_base(repo)?;
+        let path = perch_forge::encode_url_path(repo.path());
+        Some(match self.forge_kind_for_repo(repo)? {
+            perch_core::ForgeKind::BitbucketDataCenter => {
+                let (project, slug) = path.split_once('/')?;
+                format!("{base}/projects/{project}/repos/{slug}")
+            }
+            _ => format!("{base}/{path}"),
+        })
+    }
+
+    pub(crate) fn subject_web_url(
+        &self,
+        repo: &perch_core::RepoKey,
+        kind: perch_core::ItemKind,
+        number: u64,
+    ) -> Option<String> {
+        use perch_core::{ForgeKind, ItemKind};
+        let base = self.repo_web_url(repo)?;
+        let path = match (self.forge_kind_for_repo(repo)?, kind) {
+            (ForgeKind::GitHub, ItemKind::PullRequest) => "pull",
+            (ForgeKind::GitHub, ItemKind::Issue) | (ForgeKind::BitbucketCloud, ItemKind::Issue) => {
+                "issues"
+            }
+            (ForgeKind::GitLab, ItemKind::PullRequest) => "-/merge_requests",
+            (ForgeKind::GitLab, ItemKind::Issue) => "-/issues",
+            (ForgeKind::BitbucketCloud | ForgeKind::BitbucketDataCenter, ItemKind::PullRequest) => {
+                "pull-requests"
+            }
+            _ => return None,
+        };
+        Some(format!("{base}/{path}/{number}"))
+    }
+
     /// Pick the same configured account as the engine. Before Settings arrives,
     /// only a unique account on this host can identify the repository's viewer.
     pub(crate) fn forge_for_repo(
         &self,
         repo: &perch_core::RepoKey,
     ) -> Option<perch_forge::ForgeSummary> {
-        let settings = self.settings_file.with(|entry| {
-            entry
-                .as_ref()
-                .and_then(|s| s.config.as_ref())
-                .map(|c| c.forge_for_repo(repo).map(|p| p.id))
-        });
-        self.forges.with(|forges| {
-            if let Some(id) = settings {
-                let id = id?;
-                return forges.iter().find(|f| f.id == id).cloned();
-            }
-            let mut matching = forges
-                .iter()
-                .filter(|f| f.host.eq_ignore_ascii_case(repo.host()));
-            let first = matching.next()?;
-            matching.next().is_none().then(|| first.clone())
-        })
+        self.forge_routing().summary(repo)
     }
 
     pub(crate) fn viewer_for_repo(&self, repo: &perch_core::RepoKey) -> Option<(String, String)> {
@@ -4620,15 +4752,7 @@ impl AppState {
                 .unwrap_or_default();
             return Some((login, avatar));
         }
-        if repo.host() == perch_core::GITHUB_COM
-            && self.forges.with(Vec::is_empty)
-            && self.settings_file.with(|s| {
-                s.as_ref().and_then(|s| s.config.as_ref()).is_none_or(|c| {
-                    c.forge_for_repo(repo)
-                        .is_some_and(|f| c.public_auth_provider() == Some(f.id.as_str()))
-                })
-            })
-        {
+        if self.forge_routing().legacy_public(repo) {
             self.viewer.get()
         } else {
             None
@@ -5020,6 +5144,172 @@ mod tests {
     }
 
     #[test]
+    fn remote_client_overlay_preserves_unique_routes_and_real_settings_take_precedence() {
+        use crate::client_settings::{alone, merge, Local};
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities as Cap, ForgeSummary};
+        let app = AppState::new();
+        let local = Local::of("[remote]\nhost='engine'".into());
+        let repo: perch_core::RepoKey = "review.example/team/repo".parse().unwrap();
+        let account = ForgeSummary {
+            id: perch_core::ForgeId::new("lab").unwrap(),
+            host: repo.host().into(),
+            kind: perch_core::ForgeKind::GitLab,
+            web_base_path: Some("/lab".into()),
+            capabilities: Cap::REACTIONS,
+            experimental: false,
+            auth_status: ForgeAuthStatus::Connected {
+                viewer: Some("reader".into()),
+            },
+            viewer_identity: None,
+        };
+        let overlay = alone("client.toml".into(), &local);
+        app.apply(Event::Settings(overlay.clone()));
+        app.apply(Event::Forges(vec![account.clone()]));
+        let assert_routed = || {
+            assert_eq!(app.viewer_for_repo(&repo).unwrap().0, "reader");
+            assert!(app.repo_supports(&repo, Cap::REACTIONS));
+            assert_eq!(
+                app.subject_web_url(&repo, perch_core::ItemKind::PullRequest, 13)
+                    .as_deref(),
+                Some("https://review.example/lab/team/repo/-/merge_requests/13")
+            );
+        };
+        assert_routed();
+        let broken = crate::backend::SettingsFile {
+            config: None,
+            error: Some("invalid engine config".into()),
+            client_overlay_only: false,
+            ..overlay.clone()
+        };
+        app.apply(Event::Settings(merge(broken.clone(), &local)));
+        assert_routed();
+        let sibling = ForgeSummary {
+            id: perch_core::ForgeId::new("other").unwrap(),
+            ..account.clone()
+        };
+        app.apply(Event::Forges(vec![account.clone(), sibling]));
+        assert!(app.viewer_for_repo(&repo).is_none());
+        assert!(!app.repo_supports(&repo, Cap::REACTIONS));
+        app.apply(Event::Forges(vec![account]));
+        // A successfully read engine file (including one with an invalid provider
+        // declaration) reserves its own routes even while an older summary remains.
+        for config in [
+            "",
+            "[forge.providers.lab]\nkind='gitlab'\nhost='review.example'\nssh_port=0",
+        ] {
+            let engine = crate::backend::SettingsFile {
+                config: Some(Arc::new(perch_core::Config::parse(config).unwrap())),
+                error: None,
+                ..broken.clone()
+            };
+            app.apply(Event::Settings(merge(engine, &local)));
+            assert!(app.forge_for_repo(&repo).is_none());
+            assert!(app.viewer_for_repo(&repo).is_none());
+            assert!(!app.repo_supports(&repo, Cap::REACTIONS));
+        }
+    }
+
+    #[test]
+    fn a_new_window_keeps_the_engines_definitive_empty_forge_list() {
+        let source = AppState::new();
+        let new = AppState::new();
+        let repo = perch_core::RepoKey::github("team/project").unwrap();
+        assert!(new.repo_supports(&repo, perch_forge::ForgeCapabilities::DRAFT_TOGGLE));
+        source.apply(Event::Forges(vec![]));
+        new.seed_from(&source, &source);
+        assert!(!new.repo_supports(&repo, perch_forge::ForgeCapabilities::DRAFT_TOGGLE));
+        assert_eq!(new.forge_kind_for_repo(&repo), None);
+    }
+
+    #[test]
+    fn review_capabilities_track_the_selected_account_and_mounted_subject_urls() {
+        use perch_core::{ForgeKind, ItemKind, RepoKey};
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities as Cap, ForgeSummary};
+
+        let app = AppState::new();
+        let repo: RepoKey = "code.example:9443/team/sub/repo".parse().unwrap();
+        let config = perch_core::Config::parse(
+            r#"
+            [forge.providers.fallback]
+            kind = "gitlab"
+            host = "code.example:9443"
+            default = true
+            [forge.providers.team]
+            kind = "gitlab"
+            host = "code.example:9443"
+            owners = ["team"]
+            web_base_path = "/lab"
+            api_url = "http://code.example:9443/lab/api/v4"
+        "#,
+        )
+        .unwrap();
+        app.settings_file.set(Some(crate::backend::SettingsFile {
+            path: Default::default(),
+            config: Some(Arc::new(config)),
+            error: None,
+            present: Default::default(),
+            warnings: vec![],
+            knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
+        }));
+        let summary = |id: &str, caps| ForgeSummary {
+            id: perch_core::ForgeId::new(id).unwrap(),
+            kind: ForgeKind::GitLab,
+            host: "code.example:9443".into(),
+            web_base_path: (id == "team").then(|| "/lab".into()),
+            capabilities: caps,
+            experimental: false,
+            auth_status: ForgeAuthStatus::Connected { viewer: None },
+            viewer_identity: None,
+        };
+
+        let state = crate::review::model::ReviewState::new().with_forges(app);
+        let mut pull = pull_request(7, "head", "open");
+        pull.repo = repo.clone();
+        state.pull_request.set(Some(Arc::new(pull)));
+        let reactions = floem::reactive::Memo::new(move |_| state.supports(Cap::REACTIONS));
+        assert!(!reactions.get());
+        let sibling = summary("fallback", Cap::all());
+        app.apply(Event::Forges(vec![
+            sibling.clone(),
+            summary("team", Cap::REACTIONS),
+        ]));
+        assert!(reactions.get());
+        assert_eq!(state.forge_name(), "GitLab");
+        assert!(!state.supports(Cap::BATCH_REVIEWS));
+        assert_eq!(
+            app.subject_web_url(&repo, ItemKind::PullRequest, 7)
+                .as_deref(),
+            Some("http://code.example:9443/lab/team/sub/repo/-/merge_requests/7")
+        );
+        assert_eq!(
+            app.subject_web_url(&repo, ItemKind::Issue, 7).as_deref(),
+            Some("http://code.example:9443/lab/team/sub/repo/-/issues/7")
+        );
+        app.apply(Event::Forges(vec![
+            sibling.clone(),
+            summary("team", Cap::CI_CHECKS),
+        ]));
+        assert!(!reactions.get());
+        assert!(state.supports(Cap::CI_CHECKS));
+        app.apply(Event::Forges(vec![sibling]));
+        assert!(app.forge_capabilities_for(&repo).is_empty());
+        assert!(!state.supports(Cap::CI_CHECKS));
+        assert_eq!(
+            app.subject_web_url(
+                &"looks-like-gitlab.example/o/r".parse().unwrap(),
+                ItemKind::PullRequest,
+                7
+            ),
+            None
+        );
+        assert!(app
+            .forge_capabilities_for(&"local/o".parse().unwrap())
+            .is_empty());
+    }
+
+    #[test]
     fn verified_viewers_and_their_avatars_follow_the_repository_owner_on_a_shared_host() {
         let state = AppState::new();
         let config=perch_core::Config::parse("[forge.providers.personal]\nkind='github'\nhost='github.com'\ndefault=true\n[forge.providers.company]\nkind='github'\nhost='github.com'\nowners=['team']").unwrap();
@@ -5030,6 +5320,8 @@ mod tests {
             present: Default::default(),
             warnings: vec![],
             knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
         }));
         let account = |id: &str, login: &str| perch_forge::ForgeSummary {
             id: perch_core::ForgeId::new(id).unwrap(),
@@ -7272,10 +7564,10 @@ mod tests {
         let app = AppState::new();
         let review = review_of_pull("wt", 7, "old");
         let mut item = (*review.item.get().unwrap()).clone();
-        item.subject = Some(perch_github::ItemSubject::PullRequest(pull_request(
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pull_request(
             7, "old", "open",
         )));
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "feature".into(),
             base_ref: "main".into(),
             head_sha: "pushed".into(),
@@ -7285,7 +7577,7 @@ mod tests {
             churn: None,
             last_seen_head: None,
             source: None,
-            divergence: Some(perch_github::Divergence {
+            divergence: Some(perch_core::Divergence {
                 head: "pushed".into(),
                 pr_head: "old".into(),
                 ahead: 1,
@@ -7300,7 +7592,7 @@ mod tests {
         // does: `Event::Items` first, then `Event::PullRequestUpdated`.
         let pushed_pr = pull_request(7, "pushed", "open");
         let mut synced = item;
-        synced.subject = Some(perch_github::ItemSubject::PullRequest(pushed_pr.clone()));
+        synced.subject = Some(perch_core::ItemSubject::PullRequest(pushed_pr.clone()));
         app.apply_with_review(Event::Items(vec![synced.clone()]), review);
         app.apply_with_review(
             Event::PullRequestUpdated {

@@ -31,6 +31,7 @@ use crate::ui::items::OpenItem;
 use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::nav_row;
 use crate::ui::widgets::{icon_button, open_in_browser, sidebar_glyph, state_glyph};
+use perch_forge::ForgeCapabilities;
 
 /// The notification list under the current search, repository, and reason
 /// filters. GitHub's ordering is retained.
@@ -314,8 +315,7 @@ fn notification_row(
     let title = thread.subject.title.clone();
     let opened = thread.clone();
     let open_backend = backend.clone();
-    let url = github_url(&thread);
-    let opens_inside = opens_inside(&thread);
+
     let menu_thread = thread.clone();
     let menu_backend = backend.clone();
     let action_thread = thread.clone();
@@ -341,12 +341,14 @@ fn notification_row(
     let row = Container::new(content)
         .debug_name(format!("notification row:{}", thread.id))
         .on_event_stop(el::Click, move |_, _| {
-            if opens_inside {
+            if opens_inside(state, &opened) {
                 open_thread(state, &open_backend, &opened);
             } else {
-                open_backend.open_notification(&opened);
-                if let Some(url) = &url {
-                    open_in_browser(url);
+                if state.repo_supports(&opened.repository.key, ForgeCapabilities::NOTIFICATIONS) {
+                    open_backend.visit_notification(&opened, None);
+                }
+                if let Some(url) = web_url(state, &opened) {
+                    open_in_browser(&url);
                 }
             }
         })
@@ -381,16 +383,34 @@ fn hover(state: AppState, hovered: RwSignal<bool>, key: &str, on: bool) {
 
 /// Whether the thread's subject opens in Perch, a pull request or an
 /// issue, rather than in the browser.
-pub(crate) fn opens_inside(thread: &Thread) -> bool {
+pub(crate) fn opens_inside(state: AppState, thread: &Thread) -> bool {
     matches!(
         &thread.subject.kind,
         SubjectKind::PullRequest | SubjectKind::Issue
     ) && thread.number_hint().is_some()
+        && (thread.subject.kind != SubjectKind::Issue
+            || state.repo_supports(&thread.repository.key, ForgeCapabilities::ISSUES))
 }
 
 /// Open a thread that opens inside, as a click on its row does.
 pub(crate) fn open_thread(state: AppState, backend: &Backend, thread: &Thread) {
-    if let Some(navigation_id) = backend.open_notification(thread) {
+    if !opens_inside(state, thread) {
+        return;
+    }
+    let navigation_id =
+        if state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS) {
+            backend.open_notification(thread)
+        } else {
+            thread.number_hint().map(|number| {
+                let kind = if thread.subject.kind == SubjectKind::Issue {
+                    perch_core::ItemKind::Issue
+                } else {
+                    perch_core::ItemKind::PullRequest
+                };
+                backend.open_subject(&thread.repository.key, kind, number)
+            })
+        };
+    if let Some(navigation_id) = navigation_id {
         state.begin_open("Reading the notification", navigation_id);
         if let Some(review) = state.review.get_untracked() {
             crate::review::notified::follow(review, thread);
@@ -485,11 +505,20 @@ pub(crate) enum InboxStanding {
 /// Where `item` stands in the inbox, tracked. None when the inbox never
 /// had anything about it, or has nothing left to bring back.
 pub(crate) fn standing(state: AppState, item: &Item) -> Option<InboxStanding> {
+    if let Some(subject) = &item.subject {
+        if !state.repo_supports(subject.repo(), ForgeCapabilities::NOTIFICATIONS) {
+            return None;
+        }
+    }
     if let Some(row) = row_about(state.inbox_rows(InboxView::Inbox), item) {
         return Some(match row {
             InboxRow::Thread(thread) => InboxStanding::Here {
                 notification: true,
-                read: !thread.unread,
+                read: !thread.unread
+                    && state.repo_supports(
+                        &thread.repository.key,
+                        ForgeCapabilities::NOTIFICATION_UNREAD,
+                    ),
             },
             InboxRow::Local { activity, .. } => InboxStanding::Here {
                 notification: false,
@@ -517,7 +546,12 @@ pub(crate) fn standing(state: AppState, item: &Item) -> Option<InboxStanding> {
 /// the inbox has no row about it.
 pub(crate) fn done_item(state: AppState, backend: &Backend, item: &Item) -> bool {
     match inbox_row_of(state, item) {
-        Some(InboxRow::Thread(thread)) => done(state, backend, &thread),
+        Some(InboxRow::Thread(thread))
+            if state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS) =>
+        {
+            done(state, backend, &thread)
+        }
+        Some(InboxRow::Thread(_)) => return false,
         Some(InboxRow::Local { item, .. }) => local_done(backend, &item),
         None => return false,
     }
@@ -528,7 +562,11 @@ pub(crate) fn done_item(state: AppState, backend: &Backend, item: &Item) -> bool
 /// them. Empty when the inbox has no notification about it.
 pub(crate) fn snooze_menu_of(state: AppState, backend: Rc<Backend>, item: &Item) -> Menu {
     match inbox_row_of(state, item) {
-        Some(InboxRow::Thread(thread)) => snooze_menu(state, backend, &thread),
+        Some(InboxRow::Thread(thread))
+            if state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS) =>
+        {
+            snooze_menu(state, backend, &thread)
+        }
         _ => Menu::new(),
     }
 }
@@ -538,7 +576,13 @@ pub(crate) fn snooze_menu_of(state: AppState, backend: Rc<Backend>, item: &Item)
 pub(crate) fn more_menu_of(state: AppState, backend: Rc<Backend>, item: &Item) -> Menu {
     let row = inbox_row_of(state, item);
     let read = match &row {
-        Some(InboxRow::Thread(thread)) => !thread.unread,
+        Some(InboxRow::Thread(thread)) => {
+            !thread.unread
+                && state.repo_supports(
+                    &thread.repository.key,
+                    ForgeCapabilities::NOTIFICATION_UNREAD,
+                )
+        }
         Some(InboxRow::Local { activity, .. }) => !activity.is_unread(),
         None => false,
     };
@@ -559,7 +603,11 @@ pub(crate) fn more_menu_of(state: AppState, backend: Rc<Backend>, item: &Item) -
                 None => {}
             })
     });
-    if let Some(InboxRow::Thread(thread)) = row {
+    if let Some(InboxRow::Thread(thread)) = row.filter(|row| {
+        row.thread().is_some_and(|thread| {
+            state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS)
+        })
+    }) {
         let id = thread.id;
         menu = menu.item("Unsubscribe", move |entry| {
             entry
@@ -596,7 +644,12 @@ pub(crate) fn done_by_key(state: AppState, backend: &Backend) -> bool {
         Some(KeyTarget::Item(item)) => return done_item(state, backend, &item),
     };
     match row {
-        InboxRow::Thread(thread) => done(state, backend, &thread),
+        InboxRow::Thread(thread)
+            if state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS) =>
+        {
+            done(state, backend, &thread)
+        }
+        InboxRow::Thread(_) => return false,
         InboxRow::Local { item, .. } => local_done(backend, &item),
     }
     true
@@ -607,7 +660,13 @@ pub(crate) fn done_by_key(state: AppState, backend: &Backend) -> bool {
 /// already, or in Done or Snoozed.
 pub(crate) fn mark_unread_by_key(state: AppState, backend: &Backend) -> bool {
     match key_target(state) {
-        Some(KeyTarget::Thread(thread, false)) if !thread.unread => {
+        Some(KeyTarget::Thread(thread, false))
+            if !thread.unread
+                && state.repo_supports(
+                    &thread.repository.key,
+                    ForgeCapabilities::NOTIFICATION_UNREAD,
+                ) =>
+        {
             backend.mark_notification_unread(&thread.id);
             true
         }
@@ -622,11 +681,11 @@ pub(crate) fn mark_unread_by_key(state: AppState, backend: &Backend) -> bool {
 
 /// The page on github.com of what the key is for, as its row's or the
 /// details' Open on GitHub goes to.
-pub(crate) fn github_url_by_key(state: AppState) -> Option<String> {
+pub(crate) fn web_url_by_key(state: AppState) -> Option<String> {
     match key_target(state)? {
-        KeyTarget::Thread(thread, _) => github_url(&thread),
+        KeyTarget::Thread(thread, _) => web_url(state, &thread),
         KeyTarget::Local(item, _) | KeyTarget::Item(item) => {
-            crate::ui::items::github_url(state, &item)
+            crate::ui::items::web_url(state, &item)
         }
     }
 }
@@ -650,7 +709,7 @@ fn notification_glyph(thread: &Thread) -> impl IntoView {
             return state_glyph(state, move || icons::state_color(state)).into_any();
         }
         SubjectKind::CheckSuite => {
-            match perch_github::wire::workflow_runs::announced_verdict(&thread.subject.title) {
+            match perch_engine::inbox::announced_check_verdict(&thread.subject.title) {
                 Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
                 Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
                 Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
@@ -726,7 +785,13 @@ fn notification_trailing(
     let unread = thread.unread;
     let snoozed_until = thread.snoozed_until;
     dyn_container(
-        move || hovered.get(),
+        {
+            let repo = thread.repository.key.clone();
+            move || {
+                hovered.get()
+                    && (away || state.repo_supports(&repo, ForgeCapabilities::NOTIFICATIONS))
+            }
+        },
         move |hovered| {
             if !hovered {
                 let when = match snoozed_until {
@@ -804,6 +869,9 @@ fn snoozed_until_label(state: AppState, until: jiff::Timestamp) -> impl IntoView
 /// holding back newer unread activity on it: the backend will leave the
 /// row for that, and the pane is where it shows.
 pub(super) fn done(state: AppState, backend: &Backend, thread: &Thread) {
+    if !state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS) {
+        return;
+    }
     // Asked before the command goes, whose answer clears what is held.
     let stays = state.held_back_unseen(thread);
     backend.done_notification(thread);
@@ -815,7 +883,11 @@ pub(super) fn done(state: AppState, backend: &Backend, thread: &Thread) {
 /// Mark N Done: every row given, as each row's Done would, the threads in
 /// one request to the backend so a failure is told once.
 pub(crate) fn done_all(state: AppState, backend: &Backend, rows: &[InboxRow]) {
-    let threads: Vec<&Thread> = rows.iter().filter_map(InboxRow::thread).collect();
+    let threads: Vec<&Thread> = rows
+        .iter()
+        .filter_map(InboxRow::thread)
+        .filter(|t| state.repo_supports(&t.repository.key, ForgeCapabilities::NOTIFICATIONS))
+        .collect();
     for row in rows {
         if let InboxRow::Local { item, .. } = row {
             backend.done_item_activity(&item.id);
@@ -876,7 +948,12 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
     }
     let unread_backend = backend.clone();
     let unread_id = thread.id.clone();
-    let unread = thread.unread;
+    let unread = thread.unread
+        || !state.repo_supports(
+            &thread.repository.key,
+            ForgeCapabilities::NOTIFICATION_UNREAD,
+        );
+    let has_inbox = state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS);
     let done_backend = backend.clone();
     let done_thread = thread.clone();
     let unsubscribe_backend = backend.clone();
@@ -886,7 +963,7 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
     let mut menu = Menu::new();
     // A pull request's or an issue's row starts work on it, greyed once a
     // look has found it merged or closed. Other kinds have nothing to cut.
-    if start_work::thread_subject(thread).is_some() {
+    if opens_inside(state, thread) && start_work::thread_subject(thread).is_some() {
         let open = start_work::thread_open_for_work(thread);
         let thread = thread.clone();
         menu = menu
@@ -907,6 +984,7 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
         let backend = done_backend.clone();
         let thread = done_thread.clone();
         item.icon(SidebarIcon::Check)
+            .enabled(has_inbox)
             .accelerator_for(Action::MarkDone)
             .action(move || done(state, &backend, &thread))
     })
@@ -925,6 +1003,7 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
         let backend = unsubscribe_backend.clone();
         let id = unsubscribe_id.clone();
         item.icon(SidebarIcon::BellOff)
+            .enabled(has_inbox)
             .action(move || backend.unsubscribe_notification(&id))
     })
 }
@@ -941,55 +1020,51 @@ fn number(thread: &Thread) -> Option<u64> {
     }
 }
 
-/// A GitHub web URL derived without trusting notification text as a URL.
-/// Subjects without a reliable page fall back to their repository. A
-/// workflow run opens the run once a look has found it, and the
-/// repository's Actions page until then.
-pub(crate) fn github_url(thread: &Thread) -> Option<String> {
-    if let Some(url) = thread.subject.url.as_deref() {
-        if url.starts_with("https://")
-            && !url.starts_with("https://api.github.com/")
-            && !url.contains("/api/v3/")
-        {
-            return Some(url.to_string());
-        }
-    }
+/// Prefer a web page supplied by the owning forge. API subject URLs need
+/// the forge's configured web root and dialect before opening in a browser.
+pub(crate) fn web_url(state: AppState, thread: &Thread) -> Option<String> {
     let repo = &thread.repository.key;
-    let repository = format!("https://{repo}");
-    match &thread.subject.kind {
-        SubjectKind::PullRequest => thread
-            .number_hint()
-            .map(|number| format!("https://{repo}/pull/{number}"))
-            .or(Some(repository)),
-        SubjectKind::Issue => thread
-            .number_hint()
-            .map(|number| format!("https://{repo}/issues/{number}"))
-            .or(Some(repository)),
-        SubjectKind::Discussion => thread
-            .number_hint()
-            .map(|number| format!("https://{repo}/discussions/{number}"))
-            .or(Some(repository)),
-        SubjectKind::Commit => {
-            let sha = thread
-                .subject
-                .url
-                .as_deref()
-                .and_then(|url| url.rsplit('/').next());
-            sha.filter(|sha| !sha.is_empty())
-                .map(|sha| format!("https://{repo}/commit/{sha}"))
-                .or(Some(repository))
+    let base = state.repo_web_url(repo)?;
+    if let Some(url) = thread.subject.url.as_ref().filter(|url| {
+        url.strip_prefix(&base)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+    }) {
+        return Some(url.clone());
+    }
+    let github = state.forge_kind_for_repo(repo) == Some(perch_core::ForgeKind::GitHub);
+    let page = match &thread.subject.kind {
+        SubjectKind::Issue | SubjectKind::PullRequest => {
+            let kind = if thread.subject.kind == SubjectKind::Issue {
+                perch_core::ItemKind::Issue
+            } else {
+                perch_core::ItemKind::PullRequest
+            };
+            thread
+                .number_hint()
+                .and_then(|n| state.subject_web_url(repo, kind, n))
         }
-        SubjectKind::Release => Some(format!("{repository}/releases")),
+        SubjectKind::Discussion if github => thread
+            .number_hint()
+            .map(|n| format!("{base}/discussions/{n}")),
+        SubjectKind::Commit if github => thread
+            .subject
+            .url
+            .as_deref()
+            .and_then(|url| url.rsplit('/').next())
+            .filter(|sha| !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|sha| format!("{base}/commit/{sha}")),
+        SubjectKind::Release if github => Some(format!("{base}/releases")),
         SubjectKind::CheckSuite => thread
             .run_snapshot
             .as_ref()
             .map(|run| run.html_url.clone())
-            .or_else(|| Some(format!("{repository}/actions"))),
-        SubjectKind::RepositoryVulnerabilityAlert => {
-            Some(format!("{repository}/security/dependabot"))
+            .or_else(|| github.then(|| format!("{base}/actions"))),
+        SubjectKind::RepositoryVulnerabilityAlert if github => {
+            Some(format!("{base}/security/dependabot"))
         }
-        SubjectKind::Other(_) => Some(repository),
-    }
+        _ => None,
+    };
+    page.or(Some(base))
 }
 
 #[cfg(test)]
@@ -1076,7 +1151,8 @@ mod tests {
             })
         );
         let (backend, mut commands) = Backend::recording();
-        let menu = more_menu_of(state, Rc::new(backend), &item);
+        let backend = Rc::new(backend);
+        let menu = more_menu_of(state, backend.clone(), &item);
         assert_eq!(menu.outline(), ["Mark Unread", "Unsubscribe"]);
         menu.choose("Mark Unread");
         let sent: Vec<Command> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
@@ -1084,6 +1160,16 @@ mod tests {
             matches!(&sent[..], [Command::MarkNotificationUnread { thread_id }] if thread_id == "7"),
             "{sent:?}"
         );
+        state.apply(crate::backend::Event::Forges(vec![]));
+        assert!(standing(state, &item).is_none());
+        assert!(snooze_menu_of(state, backend, &item).outline().is_empty());
+        assert!(matches!(
+            standing(state, &branch),
+            Some(InboxStanding::Here {
+                notification: false,
+                ..
+            })
+        ));
     }
 
     fn thread(
@@ -1317,7 +1403,51 @@ mod tests {
     }
 
     #[test]
+    fn provider_reload_changes_cached_notification_actions_and_uses_the_mounted_web_url() {
+        let _root = floem::headless::TestRoot::new();
+        let state = AppState::new();
+        let (backend, mut commands) = Backend::recording();
+        let backend = Rc::new(backend);
+        let mut thread = thread(
+            "42",
+            "org/repo",
+            "Issue",
+            SubjectKind::Issue,
+            Reason::Mention,
+            false,
+        );
+        thread.repository.key = perch_core::RepoKey::new("code.example:8443", "org/repo").unwrap();
+        let mut forge = perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("work").unwrap(),
+            kind: perch_core::ForgeKind::GitLab,
+            host: "code.example:8443".into(),
+            web_base_path: Some("/engineering".into()),
+            capabilities: ForgeCapabilities::ISSUES | ForgeCapabilities::NOTIFICATIONS,
+            experimental: false,
+            auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
+            viewer_identity: None,
+        };
+        let menu = || notification_menu(state, backend.clone(), &thread, false).outline();
+        state.apply(crate::backend::Event::Forges(vec![forge.clone()]));
+        assert!(opens_inside(state, &thread));
+        assert_eq!(
+            web_url(state, &thread).as_deref(),
+            Some("https://code.example:8443/engineering/org/repo/-/issues/42")
+        );
+        assert!(menu().contains(&"Done".into()));
+        assert!(menu().contains(&"(Mark Unread)".into()));
+        forge.capabilities = ForgeCapabilities::empty();
+        state.apply(crate::backend::Event::Forges(vec![forge]));
+        assert!(!opens_inside(state, &thread));
+        assert!(menu().contains(&"(Done)".into()));
+        done_all(state, &backend, &[InboxRow::Thread(thread)]);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn web_urls_use_specific_subject_pages_or_the_repository_fallback() {
+        let _root = floem::headless::TestRoot::new();
+        let state = AppState::new();
         let pull = thread(
             "42",
             "org/repo",
@@ -1327,7 +1457,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            github_url(&pull).as_deref(),
+            web_url(state, &pull).as_deref(),
             Some("https://github.com/org/repo/pull/42")
         );
         let commit = thread(
@@ -1339,7 +1469,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            github_url(&commit).as_deref(),
+            web_url(state, &commit).as_deref(),
             Some("https://github.com/org/repo/commit/abc123")
         );
         let release = thread(
@@ -1351,13 +1481,15 @@ mod tests {
             true,
         );
         assert_eq!(
-            github_url(&release).as_deref(),
+            web_url(state, &release).as_deref(),
             Some("https://github.com/org/repo/releases")
         );
     }
 
     #[test]
     fn a_workflow_run_opens_its_run_once_found_and_the_actions_page_until_then() {
+        let _root = floem::headless::TestRoot::new();
+        let state = AppState::new();
         let mut run = thread(
             "5",
             "org/repo",
@@ -1367,7 +1499,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            github_url(&run).as_deref(),
+            web_url(state, &run).as_deref(),
             Some("https://github.com/org/repo/actions")
         );
         run.run_snapshot = Some(perch_core::RunSnapshot {
@@ -1375,7 +1507,7 @@ mod tests {
             at: run.updated_at,
         });
         assert_eq!(
-            github_url(&run).as_deref(),
+            web_url(state, &run).as_deref(),
             Some("https://github.com/org/repo/actions/runs/35614559713")
         );
     }

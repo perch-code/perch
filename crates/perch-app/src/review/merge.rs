@@ -43,6 +43,7 @@ struct MergeConfirmation {
     head_sha: String,
     method: MergeMethod,
     bypass_requirements: bool,
+    auto_merge: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -61,6 +62,9 @@ struct MergeSnapshot {
     /// on screen are not at. Nothing here is merged until it is read.
     moved: Option<String>,
     selected_method: MergeMethod,
+    can_bypass: bool,
+    can_auto_merge: bool,
+    forge_kind: Option<perch_core::ForgeKind>,
     bypass_requirements: bool,
     confirmation: Option<MergeConfirmation>,
     /// Whether Push can bring the pull request to the worktree, which is
@@ -205,7 +209,7 @@ struct MergeFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictRoute {
     Agent,
-    GitHub,
+    Forge,
 }
 
 /// What the merge box needs to offer an agent for conflicts.
@@ -299,13 +303,17 @@ impl MergeBox {
         // rules, or permissions. Bypass consent is therefore one-shot for
         // the live status generation that presented it, not a sticky
         // preference.
-        Effect::new(move |previous: Option<u64>| {
-            let generation = state.pull_request_status_generation.get();
-            if previous != Some(generation) {
+        Effect::new(move |previous| {
+            let account = app.review_repo(state).and_then(|r| app.forge_for_repo(&r));
+            let current = (
+                state.pull_request_status_generation.get(),
+                account.map(|f| (f.id, f.capabilities, f.auth_status)),
+            );
+            if previous.as_ref() != Some(&current) {
                 merge.bypass_requirements.set(false);
                 merge.confirmation.set(None);
             }
-            generation
+            current
         });
         merge
     }
@@ -438,6 +446,9 @@ pub(crate) fn may_merge(state: ReviewState) -> bool {
 /// The checks for the head: the live overview's when it has come, else
 /// the cached rollup. Tracked.
 pub(crate) fn current_checks(state: ReviewState) -> Option<Arc<Checks>> {
+    if !state.supports(perch_forge::ForgeCapabilities::CI_CHECKS) {
+        return None;
+    }
     state
         .pull_request_overview
         .with(|overview| {
@@ -565,6 +576,9 @@ fn merge_section(
             stale: state.stale_head.with(Option::is_some),
             moved: crate::review::moved_head(state),
             selected_method: selected_method.get(),
+            can_bypass: state.supports(perch_forge::ForgeCapabilities::MERGE_ADMIN_BYPASS),
+            can_auto_merge: state.supports(perch_forge::ForgeCapabilities::AUTO_MERGE),
+            forge_kind: state.forge_kind(),
             bypass_requirements: bypass_requirements.get(),
             confirmation: confirmation.get(),
             can_push: can_push.get(),
@@ -704,7 +718,7 @@ fn merge_status(
             SidebarIcon::Refresh,
             theme::draft_yellow,
             "Checking merge requirements".to_string(),
-            "Fetching a fresh status from GitHub.".to_string(),
+            "Fetching the latest merge status.".to_string(),
         ),
         MergeDecision::Conflicts => (
             SidebarIcon::Warning,
@@ -874,10 +888,12 @@ fn merge_controls(
             )
             .into_any()
         }
-        MergeDecision::Disabled(_) => {
+        MergeDecision::Disabled(reason)
+            if reason != DisabledReason::Requirements || !snapshot.can_auto_merge =>
+        {
             merge_button("Merge unavailable".to_string(), false, || false, || {}).into_any()
         }
-        MergeDecision::Ready | MergeDecision::Bypass => {
+        MergeDecision::Ready | MergeDecision::Bypass | MergeDecision::Disabled(_) => {
             let Some(overview) = snapshot.overview.as_ref() else {
                 return Empty::new().into_any();
             };
@@ -898,7 +914,11 @@ fn merge_controls(
                     && candidate.number == pull.number
                     && candidate.head_sha == overview.head_sha
                     && candidate.method == method
-                    && candidate.bypass_requirements == bypass
+                    && if candidate.auto_merge {
+                        snapshot.can_auto_merge && !candidate.bypass_requirements
+                    } else {
+                        candidate.bypass_requirements == bypass
+                    }
             });
 
             if let Some(request) = valid_confirmation.cloned() {
@@ -920,15 +940,17 @@ fn merge_controls(
                 head_sha: overview.head_sha.clone(),
                 method,
                 bypass_requirements: bypass,
+                auto_merge: false,
             };
             let start_request = request.clone();
             let default_message = overview.commit_message(method).cloned();
-            let start_enabled = !bypass_needed || bypass;
+            let start_enabled = decision == MergeDecision::Ready || bypass;
             let action_label = if bypass_needed {
                 format!("Bypass rules and merge ({})", method_short(method))
             } else {
                 method_label(method).to_string()
             };
+            let default_auto = default_message.clone();
             let action = merge_button(
                 action_label,
                 true,
@@ -941,7 +963,29 @@ fn merge_controls(
             .style(|s| s.flex_grow(1.0_f32));
             // The method is picked from the chevron beside the bar's Merge,
             // which names it; the box has no picker of its own.
-            Stack::vertical((bypass_control, action))
+            let auto = if snapshot.can_auto_merge {
+                let request = MergeConfirmation {
+                    auto_merge: true,
+                    bypass_requirements: false,
+                    ..request
+                };
+                merge_button(
+                    "Enable auto-merge".into(),
+                    false,
+                    || true,
+                    move || {
+                        if !request_is_current(state, &request) {
+                            return;
+                        }
+                        message.fill(&request, default_auto.as_ref());
+                        confirmation.set(Some(request.clone()));
+                    },
+                )
+                .into_any()
+            } else {
+                Empty::new().style(|s| s.hide()).into_any()
+            };
+            Stack::vertical((bypass_control, action, auto))
                 .style(|s| s.flex_col().width_full().gap(8.0))
                 .into_any()
         }
@@ -1006,8 +1050,13 @@ fn confirmation_controls(
     pull: Arc<PullRequest>,
 ) -> impl IntoView {
     let with_message = takes_message(request.method);
+    let action = if request.auto_merge {
+        "Queue auto-merge of"
+    } else {
+        "Merge"
+    };
     let summary = format!(
-        "Merge {} into {} using {}?",
+        "{action} {} into {} using {}?",
         short_sha(&request.head_sha),
         pull.base_ref,
         method_short(request.method),
@@ -1022,7 +1071,9 @@ fn confirmation_controls(
     let enabled_request = request.clone();
     let submit_request = request.clone();
     let submit = merge_button(
-        if request.bypass_requirements {
+        if request.auto_merge {
+            "Confirm auto-merge".to_owned()
+        } else if request.bypass_requirements {
             "Confirm bypass and merge".to_string()
         } else {
             "Confirm merge".to_string()
@@ -1054,6 +1105,7 @@ fn confirmation_controls(
                 &submit_request.head_sha,
                 submit_request.method,
                 submit_request.bypass_requirements,
+                submit_request.auto_merge,
                 message,
             );
         },
@@ -1206,11 +1258,16 @@ fn conflict_controls(
     pull: &PullRequest,
     item_id: &str,
 ) -> AnyView {
-    let on_github = || {
-        let url = conflicts_url(&pull.html_url);
+    let on_forge = || {
+        let url = match snapshot.forge_kind {
+            Some(perch_core::ForgeKind::GitHub | perch_core::ForgeKind::GitLab) => {
+                conflicts_url(&pull.html_url)
+            }
+            _ => (!pull.html_url.is_empty()).then(|| pull.html_url.clone()),
+        };
         let open_url = url.clone();
         merge_button(
-            "Resolve conflicts on GitHub".to_string(),
+            format!("Resolve conflicts on {}", state.forge_name()),
             false,
             move || url.is_some(),
             move || {
@@ -1221,13 +1278,13 @@ fn conflict_controls(
         )
     };
     let Some(agent) = snapshot.resolver else {
-        return on_github().into_any();
+        return on_forge().into_any();
     };
     if snapshot.resolving {
         return merge_button("Resolving conflicts…".to_string(), true, || false, || {}).into_any();
     }
     let action = match snapshot.conflict_route {
-        ConflictRoute::GitHub => on_github().into_any(),
+        ConflictRoute::Forge => on_forge().into_any(),
         ConflictRoute::Agent => {
             let item_id = item_id.to_string();
             merge_button(
@@ -1252,9 +1309,9 @@ fn conflict_controls(
         picker(
             move || match route.get() {
                 ConflictRoute::Agent => agent_name(agent).to_string(),
-                ConflictRoute::GitHub => "GitHub".to_string(),
+                ConflictRoute::Forge => state.forge_name().to_string(),
             },
-            move || conflict_route_menu(agent, route, &base),
+            move || conflict_route_menu(agent, route, &base, state.forge_name()),
         )
         .debug_name("conflict-route"),
     ))
@@ -1266,6 +1323,7 @@ fn conflict_route_menu(
     agent: perch_agent::Backend,
     route: RwSignal<ConflictRoute>,
     base: &str,
+    forge: &str,
 ) -> Menu {
     let current = route.get_untracked();
     Menu::new()
@@ -1274,10 +1332,10 @@ fn conflict_route_menu(
                 .detail(format!("Merge {base} into this branch here"))
                 .action(move || route.set(ConflictRoute::Agent))
         })
-        .item("Resolve on GitHub", move |item| {
-            item.checked(current == ConflictRoute::GitHub)
-                .detail("Open GitHub's conflict editor")
-                .action(move || route.set(ConflictRoute::GitHub))
+        .item(format!("Resolve on {forge}"), move |item| {
+            item.checked(current == ConflictRoute::Forge)
+                .detail(format!("Open the conflict page on {forge}"))
+                .action(move || route.set(ConflictRoute::Forge))
         })
 }
 
@@ -1293,7 +1351,7 @@ fn conflicts_detail(snapshot: &MergeSnapshot, base: &str) -> String {
             "{} can merge {base} into this branch here and resolve them, for you to push.",
             agent_name(agent)
         ),
-        _ => "Resolve the conflicts on GitHub before continuing.".to_string(),
+        _ => "Resolve the conflicts on the remote branch before continuing.".to_string(),
     }
 }
 
@@ -1351,7 +1409,7 @@ fn merge_button(
 }
 
 fn merge_decision(snapshot: &MergeSnapshot, pull: &PullRequest, item: &Item) -> MergeDecision {
-    decide_merge(merge_facts(
+    let mut facts = merge_facts(
         pull,
         item,
         snapshot.overview.as_deref(),
@@ -1359,7 +1417,9 @@ fn merge_decision(snapshot: &MergeSnapshot, pull: &PullRequest, item: &Item) -> 
         snapshot.historical,
         snapshot.stale,
         snapshot.overview_loading,
-    ))
+    );
+    facts.can_bypass &= snapshot.can_bypass;
+    decide_merge(facts)
 }
 
 fn merge_facts(
@@ -1476,7 +1536,7 @@ fn request_is_current(state: ReviewState, request: &MergeConfirmation) -> bool {
         return false;
     };
     let overview = state.pull_request_overview.get_untracked();
-    let facts = merge_facts(
+    let mut facts = merge_facts(
         &pull,
         &item,
         overview.as_deref(),
@@ -1485,6 +1545,7 @@ fn request_is_current(state: ReviewState, request: &MergeConfirmation) -> bool {
         state.stale_head.with_untracked(Option::is_some),
         state.pull_request_overview_loading.get_untracked(),
     );
+    facts.can_bypass &= state.supports(perch_forge::ForgeCapabilities::MERGE_ADMIN_BYPASS);
     let decision = decide_merge(facts);
     let Some(overview) = overview else {
         return false;
@@ -1494,21 +1555,32 @@ fn request_is_current(state: ReviewState, request: &MergeConfirmation) -> bool {
         && request.number == pull.number
         && request.head_sha == overview.head_sha
         && overview.allowed_merge_methods.allows(request.method)
-        && matches!(
-            (decision, request.bypass_requirements),
-            (MergeDecision::Ready, false) | (MergeDecision::Bypass, true)
-        )
+        && if request.auto_merge {
+            state.supports(perch_forge::ForgeCapabilities::AUTO_MERGE)
+                && !request.bypass_requirements
+                && matches!(
+                    decision,
+                    MergeDecision::Ready
+                        | MergeDecision::Bypass
+                        | MergeDecision::Disabled(DisabledReason::Requirements)
+                )
+        } else {
+            matches!(
+                (decision, request.bypass_requirements),
+                (MergeDecision::Ready, false) | (MergeDecision::Bypass, true)
+            )
+        }
 }
 
 fn ready_detail(overview: Option<&PullRequestOverview>) -> String {
     match overview.map(|overview| overview.merge_state) {
         Some(MergeState::Behind) => {
-            "The branch is behind its base. GitHub will verify it again when merging.".to_string()
+            "The branch is behind its base. It will be verified again when merging.".to_string()
         }
         Some(MergeState::Unstable) => {
             "Some checks are not successful, but they are not required for this merge.".to_string()
         }
-        Some(MergeState::HasHooks) => "GitHub reports this pull request is mergeable.".to_string(),
+        Some(MergeState::HasHooks) => "This pull request is mergeable.".to_string(),
         _ => "All merge requirements are met.".to_string(),
     }
 }
@@ -1549,14 +1621,14 @@ fn disabled_copy(
         );
     }
     let detail = match reason {
-        DisabledReason::Offline => "Reconnect to GitHub to check and merge this pull request.",
+        DisabledReason::Offline => "Reconnect to check and merge this pull request.",
         DisabledReason::Historical => "Return to the current review before merging.",
         DisabledReason::StaleCheckout => {
-            "The files on screen do not match GitHub's current pull request head."
+            "The files on screen do not match the current pull request head."
         }
         DisabledReason::Closed => "This pull request is no longer open.",
         DisabledReason::Draft => "Mark the pull request ready for review before merging.",
-        DisabledReason::Unknown => "GitHub has not reported a safe merge state yet.",
+        DisabledReason::Unknown => "The forge has not reported a safe merge state yet.",
         DisabledReason::NoWritePermission => {
             "Write access to this repository is required to merge."
         }
@@ -1877,7 +1949,7 @@ mod tests {
         let (_, detail) = disabled_copy(DisabledReason::StaleCheckout, None, None);
         assert_eq!(
             detail,
-            "The files on screen do not match GitHub's current pull request head."
+            "The files on screen do not match the current pull request head."
         );
     }
 
@@ -1925,6 +1997,65 @@ mod tests {
         assert_eq!(check_status_label(&detailed), "Passed in 10m");
         assert_eq!(compact_duration(6), "6s");
         assert_eq!(compact_duration(3_900), "1h 5m");
+    }
+
+    #[test]
+    fn auto_merge_tracks_capability_changes_and_confirms_without_bypass() {
+        use crate::backend::{Command, Event};
+        use perch_forge::ForgeCapabilities as Cap;
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = review_state(MergeState::Blocked, true).with_forges(app);
+        let set_caps = |capabilities| {
+            app.apply(Event::Forges(vec![perch_forge::ForgeSummary {
+                id: perch_core::ForgeId::new("selected").unwrap(),
+                kind: perch_core::ForgeKind::GitHub,
+                host: "github.com".into(),
+                web_base_path: None,
+                capabilities,
+                experimental: false,
+                auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                viewer_identity: None,
+            }]))
+        };
+        set_caps(Cap::AUTO_MERGE);
+        let (backend, mut commands) = Backend::recording();
+        let merge = MergeBox::new(app, state);
+        merge.selected_method.set(MergeMethod::Rebase);
+        let view = merge.section(state, Rc::new(backend));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 650.0);
+        let press = |harness: &mut HeadlessHarness, name: &str| {
+            let id = named(harness.root_id(), name).unwrap_or_else(|| panic!("no view {name}"));
+            id.request_focus();
+            harness.rebuild();
+            harness.dispatch_event(key(Code::Enter));
+            harness.rebuild();
+            harness.paint();
+        };
+        harness.rebuild();
+        harness.paint();
+        assert!(named(harness.root_id(), "merge-bypass").is_none());
+        press(&mut harness, "merge-action:Enable-auto-merge");
+        set_caps(Cap::empty());
+        harness.rebuild();
+        harness.paint();
+        assert!(named(harness.root_id(), "merge-action:Confirm-auto-merge").is_none());
+        assert!(named(harness.root_id(), "merge-action:Enable-auto-merge").is_none());
+        assert!(commands.try_recv().is_err());
+        set_caps(Cap::AUTO_MERGE);
+        harness.rebuild();
+        harness.paint();
+        assert!(named(harness.root_id(), "merge-action:Confirm-auto-merge").is_none());
+        press(&mut harness, "merge-action:Enable-auto-merge");
+        press(&mut harness, "merge-action:Confirm-auto-merge");
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter().any(|c| matches!(c, Command::MergePullRequest {
+            item_id, number: 42, expected_head_sha, method: MergeMethod::Rebase,
+            auto_merge: true, bypass_requirements: false, ..
+        } if item_id == "item-42" && expected_head_sha == "head-42")),
+            "{sent:?}"
+        );
     }
 
     #[test]
@@ -2183,7 +2314,7 @@ mod tests {
 
         // Done, and GitHub picked: the choice is back, going to GitHub.
         state.resolving_conflicts.set(false);
-        resolver.route.set(ConflictRoute::GitHub);
+        resolver.route.set(ConflictRoute::Forge);
         harness.rebuild();
         harness.paint();
         assert!(named(
@@ -2356,7 +2487,7 @@ mod tests {
         assert!(
             sent.iter().any(|c| matches!(
                 c,
-                Command::MergePullRequest { method: MergeMethod::Squash, message: Some(m), .. }
+                Command::MergePullRequest { method: MergeMethod::Squash, auto_merge: false, bypass_requirements: false, message: Some(m), .. }
                     if m.title == "Add a merge box (#42)" && m.body.is_empty()
             )),
             "{sent:?}"

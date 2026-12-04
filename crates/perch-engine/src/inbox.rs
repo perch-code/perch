@@ -5,11 +5,14 @@
 //! in by time, or the whole list turned over for Oldest first; filtering
 //! only removes rows from it.
 
+/// The outcome a GitHub check-suite notification announces before its run loads.
+pub use perch_forge_github::announced_verdict as announced_check_verdict;
+
 use std::collections::HashMap;
 
 use jiff::Timestamp;
 use perch_core::RepoKey;
-use perch_github::{ActivityEvent, ActivityOutcome, Item, ItemActivity, Reason, RunMode, Thread};
+use perch_core::{ActivityEvent, ActivityOutcome, Item, ItemActivity, Reason, RunMode, Thread};
 
 use crate::items::{BrowseView, Direction, InboxFilters};
 
@@ -219,12 +222,9 @@ fn admits_thread(
             matches!(
                 (kind, &thread.subject.kind),
                 (
-                    perch_github::ItemKind::PullRequest,
-                    perch_github::SubjectKind::PullRequest
-                ) | (
-                    perch_github::ItemKind::Issue,
-                    perch_github::SubjectKind::Issue
-                )
+                    perch_core::ItemKind::PullRequest,
+                    perch_core::SubjectKind::PullRequest
+                ) | (perch_core::ItemKind::Issue, perch_core::SubjectKind::Issue)
             )
         })
         && filters.state.admits(closed(thread))
@@ -385,7 +385,7 @@ mod tests {
             .filter_map(|row| row.thread().cloned())
             .collect()
     }
-    use perch_github::{Reason, Repository, Subject, SubjectKind, SubjectState};
+    use perch_core::{Reason, Repository, Subject, SubjectKind, SubjectState};
 
     fn thread(
         id: &str,
@@ -565,7 +565,7 @@ mod tests {
                 Reason::Subscribed,
                 true,
             );
-            thread.subject_snapshot = Some(perch_github::SubjectSnapshot {
+            thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: None,
                 author_login: login.into(),
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn state_narrows_on_the_look_and_oldest_first_turns_the_order_over() {
         use crate::items::StateFilter;
-        let snapshot = |state| perch_github::SubjectSnapshot {
+        let snapshot = |state| perch_core::SubjectSnapshot {
             closed_at: None,
             closed_by: None,
             author_login: String::new(),
@@ -726,7 +726,7 @@ mod tests {
             Reason::Mention,
             true,
         );
-        mentioned_on_mine.subject_snapshot = Some(perch_github::SubjectSnapshot {
+        mentioned_on_mine.subject_snapshot = Some(perch_core::SubjectSnapshot {
             closed_at: None,
             closed_by: None,
             author_login: "Reader".into(),
@@ -821,7 +821,7 @@ mod tests {
             "2026-09-19T12:00:00Z".parse().unwrap(),
         );
         item.id = id.into();
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: format!("fix-{id}"),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -943,10 +943,10 @@ mod tests {
         issue_item.id = "issue".into();
         let mut issue = crate::test_support::issue("");
         issue.repo = "org/one".parse().unwrap();
-        issue_item.subject = Some(perch_github::ItemSubject::Issue(issue));
+        issue_item.subject = Some(perch_core::ItemSubject::Issue(issue));
 
         let mut pr_item = branch("pr");
-        pr_item.subject = Some(perch_github::ItemSubject::PullRequest(
+        pr_item.subject = Some(perch_core::ItemSubject::PullRequest(
             crate::test_support::pull_request(9),
         ));
 

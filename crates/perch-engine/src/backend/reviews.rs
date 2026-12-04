@@ -14,8 +14,7 @@ use perch_agent::{
     Backend as AgentBackend, ReviewExtraction, ReviewFinding, ReviewManifest, ReviewManifestEntry,
     ReviewSeverity, ReviewSide,
 };
-use perch_git::{CaptureOutcome, DiffSide, SnapshotAnchor, SnapshotCapture};
-use perch_github::{
+use perch_core::{
     Finding, FindingTarget, NewFinding, NewObservation, NewReviewerAttempt, Observation,
     ObservationKind, ReconciledObservation, ReviewAdmission, ReviewAnchor, ReviewEvidence,
     ReviewEvidenceSpan, ReviewGroupStatus, ReviewIngestion, ReviewPreference, ReviewResultKind,
@@ -23,6 +22,7 @@ use perch_github::{
     RevisionContext, RunEvent as StoredRunEvent, RunOwner, RunPurpose, RunRecord, RunStatus, Side,
     StoredReviewerOutput, TerminalReason, MAX_REVIEW_VERIFICATION_FINDINGS,
 };
+use perch_git::{CaptureOutcome, DiffSide, SnapshotAnchor, SnapshotCapture};
 use serde::Deserialize;
 
 use crate::review::model::{
@@ -236,7 +236,7 @@ fn summary_of(
         finding,
         severity: latest
             .map(|observation| observation.severity)
-            .unwrap_or(perch_github::FindingSeverity::Unknown),
+            .unwrap_or(perch_core::FindingSeverity::Unknown),
         attributions: attributions.into_iter().collect(),
         seen_in_reviews: seen_in_reviews.into_iter().collect(),
         backend: attempt.map(|attempt| attempt.backend.clone()),
@@ -279,7 +279,7 @@ fn reported_title(observations: &[Observation]) -> String {
 /// an older History view.
 fn historical_finding_summaries(
     ctx: &Ctx,
-    group: &perch_github::ReviewGroup,
+    group: &perch_core::ReviewGroup,
 ) -> Result<Vec<ReviewFindingSummary>, String> {
     let cutoff = group.ended_at.unwrap_or_else(Timestamp::now);
     let group_attempts = cache(ctx, |cache| cache.list_reviewer_attempts(&group.id))?
@@ -307,8 +307,8 @@ fn historical_finding_summaries(
         // A finding begins open/unverified. Every later lifecycle mutation is
         // represented in the audit stream, so replay only entries visible at
         // this group's cutoff.
-        finding.disposition = perch_github::FindingDisposition::Open;
-        finding.verification = perch_github::FindingVerification::Unverified;
+        finding.disposition = perch_core::FindingDisposition::Open;
+        finding.verification = perch_core::FindingVerification::Unverified;
         finding.dismissal_reason = None;
         finding.possible_duplicate_of = None;
         finding.duplicate_of = None;
@@ -321,24 +321,24 @@ fn historical_finding_summaries(
             finding.disposition = audit.to_disposition;
             finding.updated_at = finding.updated_at.max(audit.created_at);
             match audit.action {
-                perch_github::FindingAuditAction::Dismissed => {
+                perch_core::FindingAuditAction::Dismissed => {
                     finding.dismissal_reason = audit.reason.clone()
                 }
-                perch_github::FindingAuditAction::Reopened => finding.dismissal_reason = None,
-                perch_github::FindingAuditAction::PossibleDuplicateSet => {
+                perch_core::FindingAuditAction::Reopened => finding.dismissal_reason = None,
+                perch_core::FindingAuditAction::PossibleDuplicateSet => {
                     finding.possible_duplicate_of = audit.related_finding_id.clone()
                 }
-                perch_github::FindingAuditAction::PossibleDuplicateCleared => {
+                perch_core::FindingAuditAction::PossibleDuplicateCleared => {
                     finding.possible_duplicate_of = None
                 }
-                perch_github::FindingAuditAction::DuplicateLinked => {
+                perch_core::FindingAuditAction::DuplicateLinked => {
                     finding.duplicate_of = audit.related_finding_id.clone();
                     finding.possible_duplicate_of = None;
                 }
-                perch_github::FindingAuditAction::DuplicateUnlinked => finding.duplicate_of = None,
-                perch_github::FindingAuditAction::VerifiedFixed
-                | perch_github::FindingAuditAction::NotVerified
-                | perch_github::FindingAuditAction::Recurrence => {}
+                perch_core::FindingAuditAction::DuplicateUnlinked => finding.duplicate_of = None,
+                perch_core::FindingAuditAction::VerifiedFixed
+                | perch_core::FindingAuditAction::NotVerified
+                | perch_core::FindingAuditAction::Recurrence => {}
             }
         }
 
@@ -346,11 +346,11 @@ fn historical_finding_summaries(
             finding.updated_at = finding.updated_at.max(latest.created_at);
             finding.verification = match latest.kind {
                 ObservationKind::Reported | ObservationKind::VerifiedPresent => {
-                    perch_github::FindingVerification::Present
+                    perch_core::FindingVerification::Present
                 }
-                ObservationKind::VerifiedFixed => perch_github::FindingVerification::Fixed,
-                ObservationKind::NotVerified => perch_github::FindingVerification::NotVerified,
-                ObservationKind::Disagreement => perch_github::FindingVerification::Disputed,
+                ObservationKind::VerifiedFixed => perch_core::FindingVerification::Fixed,
+                ObservationKind::NotVerified => perch_core::FindingVerification::NotVerified,
+                ObservationKind::Disagreement => perch_core::FindingVerification::Disputed,
             };
             finding.last_checked_snapshot_id = Some(latest.snapshot_id.clone());
             if let Some(snapshot) =
@@ -428,8 +428,8 @@ async fn start_inner(ctx: &Ctx, request: ReviewLaunchRequest) -> Result<(), Stri
         .await
         .unwrap_or_else(|| request.base_ref.clone());
 
-    let group_id = perch_github::comments::new_id();
-    let snapshot_id = perch_github::comments::new_id();
+    let group_id = perch_core::comments::new_id();
+    let snapshot_id = perch_core::comments::new_id();
     let capturing = std::time::Instant::now();
     let captured = ctx
         .review_snapshots
@@ -624,7 +624,7 @@ async fn retry_attempt_inner(ctx: &Ctx, attempt_id: &str) -> Result<(), String> 
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "The retained review source is gone".to_string())?;
     let retry = NewReviewerAttempt {
-        id: perch_github::comments::new_id(),
+        id: perch_core::comments::new_id(),
         run_id: None,
         backend: previous.backend.clone(),
         executable: previous.executable.clone(),
@@ -856,7 +856,7 @@ pub(super) async fn open_snapshot(ctx: &Ctx, group_id: &str, request_id: u64) {
     }
 }
 
-fn valid_empty_snapshot(group: &perch_github::ReviewGroup, snapshot: &ReviewSnapshot) -> bool {
+fn valid_empty_snapshot(group: &perch_core::ReviewGroup, snapshot: &ReviewSnapshot) -> bool {
     group.status == ReviewGroupStatus::Empty
         && snapshot.retained_ref.is_none()
         && snapshot.manifest_path.is_none()
@@ -956,7 +956,7 @@ pub(super) async fn recover(ctx: &Ctx) {
 #[allow(clippy::too_many_arguments)]
 async fn queue_attempt(
     ctx: &Ctx,
-    item: &perch_github::Item,
+    item: &perch_core::Item,
     snapshot: &ReviewSnapshot,
     captured: &perch_git::ReviewSnapshot,
     instructions: Option<&str>,
@@ -968,7 +968,7 @@ async fn queue_attempt(
         finish_cancelled_attempt(ctx, &attempt.id);
         return;
     }
-    let run_id = perch_github::comments::new_id();
+    let run_id = perch_core::comments::new_id();
     let run = RunRecord {
         id: run_id.clone(),
         owner: RunOwner::Review {
@@ -1023,7 +1023,7 @@ async fn queue_attempt(
         final_result_truncated: false,
         latest_activity: Some("Waiting for an execution slot".into()),
         last_event_sequence: 0,
-        mode: perch_github::RunMode::Ask,
+        mode: perch_core::RunMode::Ask,
         work_before: None,
         work_after: None,
         approvals: None,
@@ -1758,8 +1758,8 @@ pub(super) async fn dashboard(
 /// Any other base is a ref the reader picked, read as named.
 pub(super) async fn base_rev(
     ctx: &Ctx,
-    item: &perch_github::Item,
-    checkout: &perch_github::ItemCheckout,
+    item: &perch_core::Item,
+    checkout: &perch_core::ItemCheckout,
     base: &str,
 ) -> Option<String> {
     let mut revs = if base == checkout.base_ref {
@@ -1873,7 +1873,7 @@ async fn begin_admission(ctx: &Ctx, item_id: &str) -> Result<AdmissionToken, Str
     }
     let token = AdmissionToken {
         item_id: item_id.to_string(),
-        id: perch_github::comments::new_id(),
+        id: perch_core::comments::new_id(),
     };
     active.insert(token.item_id.clone(), token.id.clone());
     Ok(token)
@@ -1897,7 +1897,7 @@ fn new_attempt(
         .iter()
         .find(|capability| capability.backend == choice.backend);
     NewReviewerAttempt {
-        id: perch_github::comments::new_id(),
+        id: perch_core::comments::new_id(),
         run_id,
         backend: choice.backend.name().to_string(),
         executable: Some(
@@ -2051,7 +2051,7 @@ pub(super) fn stored_process_event(event: &perch_agent::RunEvent) -> Option<Stor
             output_tokens,
             cached_input_tokens,
         } => Some(StoredRunEvent::Usage {
-            usage: perch_github::RunUsage {
+            usage: perch_core::RunUsage {
                 input_tokens: *input_tokens,
                 output_tokens: *output_tokens,
                 cached_input_tokens: *cached_input_tokens,
@@ -2107,7 +2107,7 @@ enum VerificationStage {
         diagnostics: Vec<String>,
         cost_usd: Option<f64>,
         duration_ms: u64,
-        usage: Option<perch_github::RunUsage>,
+        usage: Option<perch_core::RunUsage>,
     },
     Stopped,
 }
@@ -2317,7 +2317,7 @@ async fn run_verification(
                     cached_input_tokens,
                 } = &event
                 {
-                    verification_usage = Some(perch_github::RunUsage {
+                    verification_usage = Some(perch_core::RunUsage {
                         input_tokens: *input_tokens,
                         output_tokens: *output_tokens,
                         cached_input_tokens: *cached_input_tokens,
@@ -2574,9 +2574,9 @@ fn sum_optional_f64(left: Option<f64>, right: Option<f64>) -> Option<f64> {
 }
 
 fn sum_usage(
-    left: Option<perch_github::RunUsage>,
-    right: Option<perch_github::RunUsage>,
-) -> Option<perch_github::RunUsage> {
+    left: Option<perch_core::RunUsage>,
+    right: Option<perch_core::RunUsage>,
+) -> Option<perch_core::RunUsage> {
     fn add(left: Option<u64>, right: Option<u64>) -> Option<u64> {
         match (left, right) {
             (Some(left), Some(right)) => Some(left.saturating_add(right)),
@@ -2585,7 +2585,7 @@ fn sum_usage(
         }
     }
     match (left, right) {
-        (Some(left), Some(right)) => Some(perch_github::RunUsage {
+        (Some(left), Some(right)) => Some(perch_core::RunUsage {
             input_tokens: add(left.input_tokens, right.input_tokens),
             output_tokens: add(left.output_tokens, right.output_tokens),
             cached_input_tokens: add(left.cached_input_tokens, right.cached_input_tokens),
@@ -2669,7 +2669,7 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
                     },
                     ObservationKind::VerifiedPresent,
                     materially_different.then(|| ReviewThreadMessage {
-                        id: perch_github::comments::new_id(),
+                        id: perch_core::comments::new_id(),
                         body: format!(
                             "Seen again by {} in review #{}:\n\n{}",
                             reviewer_name(attempt),
@@ -2680,20 +2680,20 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
                 )
             }
             Association::New { possible_duplicate } => {
-                let finding_id = perch_github::comments::new_id();
-                let thread_id = perch_github::comments::new_id();
+                let finding_id = perch_core::comments::new_id();
+                let thread_id = perch_core::comments::new_id();
                 let draft = match (drafts.as_mut(), anchor.as_ref()) {
                     (Some(lines), Some(anchor)) => lines.takes(anchor).await,
                     _ => false,
                 };
                 let initial_message = ReviewThreadMessage {
-                    id: perch_github::comments::new_id(),
+                    id: perch_core::comments::new_id(),
                     body: finding_message(reported),
                 };
                 (
                     FindingTarget::New(Box::new(NewFinding {
                         id: finding_id,
-                        stable_key: perch_github::comments::new_id(),
+                        stable_key: perch_core::comments::new_id(),
                         thread_id,
                         initial_message,
                         draft,
@@ -2718,7 +2718,7 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
         reconciled.push(ReconciledObservation {
             finding: target,
             observation: NewObservation {
-                id: perch_github::comments::new_id(),
+                id: perch_core::comments::new_id(),
                 source_output_id: format!("{}:{}", reported.source_id, reported.source_index),
                 kind,
                 title: reported.title.clone(),
@@ -2783,7 +2783,7 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
                 finding_id: candidate.finding.id.clone(),
             },
             observation: NewObservation {
-                id: perch_github::comments::new_id(),
+                id: perch_core::comments::new_id(),
                 source_output_id: format!("verification:{}", candidate.finding.id),
                 kind,
                 title: latest.title.clone(),
@@ -2862,7 +2862,7 @@ async fn reread_outdated_outputs(ctx: &Ctx) {
 /// against the snapshot it reviewed.
 struct SavedExtraction<'a> {
     snapshot: perch_git::ReviewSnapshot,
-    group: perch_github::ReviewGroup,
+    group: perch_core::ReviewGroup,
     native_raw: &'a str,
     verification_raw: Option<&'a str>,
     manifest: ReviewManifest,
@@ -3092,7 +3092,7 @@ struct MappingCache {
     attempt_id: String,
     target: perch_git::MappingSnapshot,
     sources: HashMap<String, perch_git::MappingSnapshot>,
-    records: Vec<perch_github::AnchorMapping>,
+    records: Vec<perch_core::AnchorMapping>,
 }
 
 impl MappingCache {
@@ -3147,8 +3147,8 @@ impl<'a> WorktreeProjection<'a> {
 
     pub(super) fn shows(&self, snapshot: &ReviewSnapshot, anchor: &ReviewAnchor) -> bool {
         match anchor.side {
-            perch_github::Side::Left => snapshot.merge_base_sha == self.left,
-            perch_github::Side::Right => self.files.iter().any(|file| {
+            perch_core::Side::Left => snapshot.merge_base_sha == self.left,
+            perch_core::Side::Right => self.files.iter().any(|file| {
                 file.path == anchor.path && file.head_blob.as_deref() == Some(&anchor.blob_sha)
             }),
         }
@@ -3322,12 +3322,12 @@ async fn location_match(
                 LocationMatch::None
             };
             let method = match mapped.method {
-                perch_git::MappingMethod::ExactBlob => perch_github::AnchorMappingMethod::Exact,
-                perch_git::MappingMethod::RenameBlob => perch_github::AnchorMappingMethod::Rename,
+                perch_git::MappingMethod::ExactBlob => perch_core::AnchorMappingMethod::Exact,
+                perch_git::MappingMethod::RenameBlob => perch_core::AnchorMappingMethod::Rename,
                 perch_git::MappingMethod::UniqueContext => {
-                    perch_github::AnchorMappingMethod::Semantic
+                    perch_core::AnchorMappingMethod::Semantic
                 }
-                perch_git::MappingMethod::Diff => perch_github::AnchorMappingMethod::Diff,
+                perch_git::MappingMethod::Diff => perch_core::AnchorMappingMethod::Diff,
             };
             let confidence = match mapped.confidence {
                 perch_git::MappingConfidence::Exact => 1.0,
@@ -3336,12 +3336,12 @@ async fn location_match(
             };
             (
                 location,
-                perch_github::AnchorMapping {
-                    id: perch_github::comments::new_id(),
+                perch_core::AnchorMapping {
+                    id: perch_core::comments::new_id(),
                     finding_id: candidate.finding.id.clone(),
                     source_snapshot_id: source.snapshot_id.clone(),
                     target_snapshot_id: target.manifest.snapshot_id.clone(),
-                    status: perch_github::AnchorMappingStatus::Mapped,
+                    status: perch_core::AnchorMappingStatus::Mapped,
                     method,
                     confidence: Some(confidence),
                     source_anchor: source.clone(),
@@ -3357,13 +3357,13 @@ async fn location_match(
         }
         perch_git::AnchorMapping::Ambiguous { evidence, .. } => (
             LocationMatch::Ambiguous,
-            perch_github::AnchorMapping {
-                id: perch_github::comments::new_id(),
+            perch_core::AnchorMapping {
+                id: perch_core::comments::new_id(),
                 finding_id: candidate.finding.id.clone(),
                 source_snapshot_id: source.snapshot_id.clone(),
                 target_snapshot_id: target.manifest.snapshot_id.clone(),
-                status: perch_github::AnchorMappingStatus::Unmapped,
-                method: perch_github::AnchorMappingMethod::Unavailable,
+                status: perch_core::AnchorMappingStatus::Unmapped,
+                method: perch_core::AnchorMappingMethod::Unavailable,
                 confidence: None,
                 source_anchor: source.clone(),
                 target_anchor: None,
@@ -3377,13 +3377,13 @@ async fn location_match(
         ),
         perch_git::AnchorMapping::Unmapped { evidence, .. } => (
             LocationMatch::None,
-            perch_github::AnchorMapping {
-                id: perch_github::comments::new_id(),
+            perch_core::AnchorMapping {
+                id: perch_core::comments::new_id(),
                 finding_id: candidate.finding.id.clone(),
                 source_snapshot_id: source.snapshot_id.clone(),
                 target_snapshot_id: target.manifest.snapshot_id.clone(),
-                status: perch_github::AnchorMappingStatus::Unmapped,
-                method: perch_github::AnchorMappingMethod::Unavailable,
+                status: perch_core::AnchorMappingStatus::Unmapped,
+                method: perch_core::AnchorMappingMethod::Unavailable,
                 confidence: None,
                 source_anchor: source.clone(),
                 target_anchor: None,
@@ -3660,13 +3660,13 @@ fn severity_label(severity: ReviewSeverity) -> &'static str {
     }
 }
 
-fn stored_severity(severity: ReviewSeverity) -> perch_github::FindingSeverity {
+fn stored_severity(severity: ReviewSeverity) -> perch_core::FindingSeverity {
     match severity {
-        ReviewSeverity::Critical => perch_github::FindingSeverity::Critical,
-        ReviewSeverity::High => perch_github::FindingSeverity::High,
-        ReviewSeverity::Medium => perch_github::FindingSeverity::Medium,
-        ReviewSeverity::Low => perch_github::FindingSeverity::Low,
-        ReviewSeverity::Info => perch_github::FindingSeverity::Note,
+        ReviewSeverity::Critical => perch_core::FindingSeverity::Critical,
+        ReviewSeverity::High => perch_core::FindingSeverity::High,
+        ReviewSeverity::Medium => perch_core::FindingSeverity::Medium,
+        ReviewSeverity::Low => perch_core::FindingSeverity::Low,
+        ReviewSeverity::Info => perch_core::FindingSeverity::Note,
     }
 }
 
@@ -3682,7 +3682,7 @@ fn cache<T>(
 fn list_all_review_groups(
     ctx: &Ctx,
     item_id: &str,
-) -> Result<Vec<perch_github::ReviewGroup>, String> {
+) -> Result<Vec<perch_core::ReviewGroup>, String> {
     cache(ctx, |cache| all_review_groups(cache, item_id))
 }
 
@@ -3690,7 +3690,7 @@ fn list_all_review_groups(
 fn all_review_groups(
     cache: &perch_cache::Cache,
     item_id: &str,
-) -> Result<Vec<perch_github::ReviewGroup>, perch_cache::CacheError> {
+) -> Result<Vec<perch_core::ReviewGroup>, perch_cache::CacheError> {
     let mut groups = Vec::new();
     let mut before = None;
     loop {
@@ -3879,8 +3879,8 @@ pub(super) fn settle_group(ctx: &Ctx, group_id: &str) {
     // Once for the review, however many reviewers it had. One the reader
     // stopped, or that Perch's quitting cut off, isn't news.
     let activity = match outcome {
-        ReviewGroupStatus::Completed => Some(perch_github::ActivityOutcome::Completed),
-        ReviewGroupStatus::Failed => Some(perch_github::ActivityOutcome::Failed),
+        ReviewGroupStatus::Completed => Some(perch_core::ActivityOutcome::Completed),
+        ReviewGroupStatus::Failed => Some(perch_core::ActivityOutcome::Failed),
         _ => None,
     };
     if let Some(activity) = activity {
@@ -3891,7 +3891,7 @@ pub(super) fn settle_group(ctx: &Ctx, group_id: &str) {
             .unwrap_or(0);
         ctx.record_activity(
             &group.item_id,
-            perch_github::ActivityEvent::Review {
+            perch_core::ActivityEvent::Review {
                 group_id: group_id.to_string(),
                 outcome: activity,
                 findings,
@@ -3983,8 +3983,8 @@ fn launch_failed(ctx: &Ctx, item_id: &str, message: String) {
 /// Reads `cache` alone, so a reader with no engine builds the same thing.
 pub fn review_archive(
     cache: &perch_cache::Cache,
-    item: &perch_github::Item,
-    threads: &[perch_github::CommentThread],
+    item: &perch_core::Item,
+    threads: &[perch_core::CommentThread],
 ) -> Result<perch_knowledge::ReviewArchive, perch_cache::CacheError> {
     let groups = all_review_groups(cache, &item.id)?;
     let mut attempts_by_id = HashMap::new();
@@ -4073,10 +4073,10 @@ pub fn review_archive(
         }
         for audit in audits {
             let kind = match audit.action {
-                perch_github::FindingAuditAction::DuplicateLinked
-                | perch_github::FindingAuditAction::DuplicateUnlinked
-                | perch_github::FindingAuditAction::PossibleDuplicateSet
-                | perch_github::FindingAuditAction::PossibleDuplicateCleared => {
+                perch_core::FindingAuditAction::DuplicateLinked
+                | perch_core::FindingAuditAction::DuplicateUnlinked
+                | perch_core::FindingAuditAction::PossibleDuplicateSet
+                | perch_core::FindingAuditAction::PossibleDuplicateCleared => {
                     perch_knowledge::FindingEntryKind::DuplicateAssociation
                 }
                 _ => perch_knowledge::FindingEntryKind::Disposition,
@@ -4105,7 +4105,7 @@ pub fn review_archive(
                     continue;
                 }
                 let (backend, model) = match &message.author {
-                    perch_github::Author::Agent { backend, model } => {
+                    perch_core::Author::Agent { backend, model } => {
                         (Some(backend.clone()), Some(model.clone()))
                     }
                     _ => (None, None),
@@ -4246,7 +4246,7 @@ mod tests {
             binary: false,
             head_blob: Some(blob.into()),
         };
-        let anchor = |path: &str, side: perch_github::Side, blob: &str| ReviewAnchor {
+        let anchor = |path: &str, side: perch_core::Side, blob: &str| ReviewAnchor {
             snapshot_id: snapshot.id.clone(),
             path: path.into(),
             side,
@@ -4256,8 +4256,8 @@ mod tests {
             blob_sha: blob.into(),
         };
         let files = [file("a.rs", "reviewed"), file("b.rs", "edited-since")];
-        let right = perch_github::Side::Right;
-        let left = perch_github::Side::Left;
+        let right = perch_core::Side::Right;
+        let left = perch_core::Side::Left;
 
         // Uncommitted diffs from HEAD, the review's merge base here.
         let view =
@@ -4295,7 +4295,7 @@ mod tests {
             worktree_parent: None,
         };
         let snapshot = stored_empty_snapshot("item", "snapshot", &range, now);
-        let mut group = perch_github::ReviewGroup {
+        let mut group = perch_core::ReviewGroup {
             id: "group".into(),
             item_id: "item".into(),
             snapshot_id: snapshot.id.clone(),
@@ -4349,11 +4349,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _events) =
             super::super::tests::ctx(dir.path(), &super::super::tests::nowhere(), &[]);
-        let mut item = perch_github::Item::new(
+        let mut item = perch_core::Item::new(
             &"a/b".parse().unwrap(),
             "2026-09-10T00:00:00Z".parse().unwrap(),
         );
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "chris/readme".into(),
             base_ref: "main".into(),
             head_sha: "def".into(),
@@ -4434,7 +4434,7 @@ mod tests {
                             kind,
                             title: "The freeze flag can drift".into(),
                             body: "It always equals result_tx.is_none().".into(),
-                            severity: perch_github::FindingSeverity::Medium,
+                            severity: perch_core::FindingSeverity::Medium,
                             anchor: None,
                             evidence: ReviewEvidence::default(),
                             additional_message: None,
@@ -4496,7 +4496,7 @@ mod tests {
         let finding = &history[0].finding;
         assert_eq!(
             finding.verification,
-            perch_github::FindingVerification::NotVerified
+            perch_core::FindingVerification::NotVerified
         );
         assert_eq!(finding.last_checked_head_sha.as_deref(), Some("def"));
         assert_eq!(finding.last_verified_head_sha.as_deref(), Some("abc"));

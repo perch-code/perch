@@ -18,7 +18,6 @@ perch-forge = { path = "../perch-forge" }
 perch-forge-github = { path = "../perch-forge-github" }
 perch-forge-gitlab = { path = "../perch-forge-gitlab" }
 perch-forge-bitbucket = { path = "../perch-forge-bitbucket" }
-perch-github = { path = "../perch-github" }
 perch-git = { path = "../perch-git" }
 perch-syntax = { path = "../perch-syntax" }
 perch-lsp = { path = "../perch-lsp" }

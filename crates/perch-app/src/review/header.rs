@@ -26,7 +26,7 @@ use crate::review::model::{Phase, ReviewState};
 use crate::review::summary::subject_state;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::items::github_url;
+use crate::ui::items::web_url;
 use crate::ui::titlebar::{part_of_bar, title_bar};
 use crate::ui::widgets::{
     icon_button, shortcut_overhang, shortcut_width, sidebar_glyph, without_shortcuts, ShortcutHint,
@@ -206,7 +206,7 @@ fn trailing(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Int
 pub(crate) fn page(app: AppState, state: ReviewState) -> Option<String> {
     state
         .item
-        .with_untracked(|item| item.as_deref().and_then(|i| github_url(app, i)))
+        .with_untracked(|item| item.as_deref().and_then(|i| web_url(app, i)))
 }
 
 /// The name Copy Branch Name copies: the pull request's head, or the

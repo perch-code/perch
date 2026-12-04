@@ -303,7 +303,7 @@ async fn diagnose(
         .and_then(|item| item.checkout)
         .filter(|checkout| checkout.on_disk && checkout.path.is_dir())
         .map(|checkout| checkout.path);
-    let home = perch_github::config::perch_home();
+    let home = perch_core::config::perch_home();
     let worktree = checkout.unwrap_or_else(|| home.clone());
     let prompt = crate::ask::Prompt {
         system: None,
@@ -590,14 +590,14 @@ async fn collect(ctx: &Ctx, request: &PrepareRequest) -> FeedbackContext {
         }
     ));
 
-    let config_lines = config_summary(&perch_github::config::perch_home().join("config.toml"));
+    let config_lines = config_summary(&perch_core::config::perch_home().join("config.toml"));
 
     let mut item = Vec::new();
     match request.item_id.as_deref().and_then(|id| ctx.item(id)) {
         Some(open) => {
             let kind = match open.subject.as_ref().map(|s| s.kind()) {
-                Some(perch_github::ItemKind::PullRequest) => "pull request",
-                Some(perch_github::ItemKind::Issue) => "issue",
+                Some(perch_core::ItemKind::PullRequest) => "pull request",
+                Some(perch_core::ItemKind::Issue) => "issue",
                 None => "branch",
             };
             item.push(format!("Kind: {kind}"));

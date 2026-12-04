@@ -157,6 +157,14 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     let repo = RepoKey::new("bitbucket.org", "my-ws/service").unwrap();
 
     assert_url_and_identity_contract(&forge, &repo, 5);
+    let target = perch_forge::preview::Target::ChangeRequest {
+        repo: repo.as_str().into(),
+        number: 5,
+    };
+    assert!(
+        matches!(forge.link_preview(&target).await.unwrap(),Some(perch_forge::preview::Preview::PullRequest{number:5, body_excerpt,..}) if body_excerpt=="Cloud body")
+    );
+
     assert_capability_consistency(&forge);
     assert!(!forge
         .capabilities()
@@ -316,6 +324,14 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     let repo = RepoKey::new("bitbucket.internal.example", "PROJ/service").unwrap();
 
     assert_url_and_identity_contract(&forge, &repo, 9);
+    let target = perch_forge::preview::Target::ChangeRequest {
+        repo: repo.as_str().into(),
+        number: 9,
+    };
+    assert!(
+        matches!(forge.link_preview(&target).await.unwrap(),Some(perch_forge::preview::Preview::PullRequest{number:9, body_excerpt,..}) if body_excerpt=="DC body")
+    );
+
     assert_capability_consistency(&forge);
     assert_eq!(
         forge

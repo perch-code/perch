@@ -706,7 +706,7 @@ mod tests {
         assert!(std::fs::read_to_string(archived.join("conversation.md"))
             .unwrap()
             .contains("A design decision"));
-        let mut item = perch_github::Item::new(&REPO.parse().unwrap(), Timestamp::now());
+        let mut item = perch_core::Item::new(&REPO.parse().unwrap(), Timestamp::now());
         item.subject = Some(subject);
         assert_eq!(engine.knowledge_dir(&item).await, Some(repo_dir));
         export.abort();

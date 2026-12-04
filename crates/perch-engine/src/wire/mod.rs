@@ -57,8 +57,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// summaries (`Event::Forges`). 20: repository references carry validated
 /// host-qualified keys in commands, events and domain snapshots. 21: issue
 /// and pull request timelines can carry forge system notes. 22: Browse pages
-/// carry account-specific continuation cursors and typed subject links.
-pub const PROTOCOL: u32 = 22;
+/// carry account-specific continuation cursors and typed subject links. 23: Settings
+/// can edit forge accounts, completion providers, and the summary provider.
+pub const PROTOCOL: u32 = 23;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -454,8 +455,8 @@ fn welcome(engine: &Engine, connection: u64) -> Welcome {
         engine_version: VERSION.to_string(),
         connection,
         host: host_name(),
-        home: perch_github::config::home_dir(),
-        data_root: perch_github::config::data_dir().unwrap_or_default(),
+        home: perch_core::config::home_dir(),
+        data_root: perch_core::config::data_dir().unwrap_or_default(),
         clients: engine.connections().saturating_sub(1),
         runs: engine.active_runs(),
         build: build().to_string(),

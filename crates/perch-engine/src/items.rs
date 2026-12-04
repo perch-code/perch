@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 use perch_core::RepoKey;
-use perch_github::{DeclaredRepo, Item, ItemKind, ItemSubject, SearchHit};
+use perch_core::{DeclaredRepo, Item, ItemKind, ItemSubject, SearchHit};
 
 /// What an item's shape makes it. Not stored anywhere: derived from which
 /// parts the item has, as the spec asks.
@@ -767,7 +767,7 @@ impl ItemFilters {
         (self.tab == SidebarTab::Browse)
             .then_some(self.repository.as_deref())
             .flatten()
-            .filter(|repo| !perch_github::is_local(repo))
+            .filter(|repo| !perch_core::is_local(repo))
     }
 
     /// Whether the tab's menu is anywhere but its defaults, which lights
@@ -1016,7 +1016,7 @@ pub fn work_allowed(item: &Item, viewer: Option<&str>) -> bool {
 pub fn may_push_pull(
     item: &Item,
     viewer: Option<&str>,
-    overview: Option<&perch_github::PullRequestOverview>,
+    overview: Option<&perch_core::PullRequestOverview>,
 ) -> bool {
     if item.pull_request().is_none() {
         return false;
@@ -1024,7 +1024,7 @@ pub fn may_push_pull(
     work_allowed(item, viewer)
         || (!item.is_archived()
             && item.checkout.as_ref().is_some_and(|c| c.on_disk)
-            && overview.is_some_and(perch_github::PullRequestOverview::viewer_can_push_head))
+            && overview.is_some_and(perch_core::PullRequestOverview::viewer_can_push_head))
 }
 
 /// Whether rust-analyzer or jdtls, which run a checkout's own code as they
@@ -1044,7 +1044,7 @@ pub fn may_push_pull(
 pub fn code_trusted(
     item: &Item,
     viewer: Option<&str>,
-    config: &perch_github::Config,
+    config: &perch_core::Config,
     granted: Option<bool>,
     server_trusted: bool,
 ) -> bool {
@@ -1196,7 +1196,7 @@ pub fn full_reference(item: &Item) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perch_github::{Issue, ItemCheckout, PullRequest};
+    use perch_core::{Issue, ItemCheckout, PullRequest};
 
     fn at(s: &str) -> Timestamp {
         s.parse().unwrap()
@@ -1655,7 +1655,7 @@ mod tests {
     /// fork also needs its author's leave for maintainers to edit it.
     #[test]
     fn a_committer_may_push_to_someone_else_s_pull_request() {
-        use perch_github::RepositoryPermission::{Admin, Triage, Write};
+        use perch_core::RepositoryPermission::{Admin, Triage, Write};
 
         let (_, items) = fixture();
         let mut pull = items
@@ -1670,19 +1670,19 @@ mod tests {
             .and_then(|i| i.checkout.clone());
         pull.checkout.as_mut().unwrap().on_disk = true;
         let author = pull.pull_request().unwrap().author_login.clone();
-        let overview = |permission, cross_repository, maintainer_can_modify| {
-            perch_github::PullRequestOverview {
+        let overview =
+            |permission, cross_repository, maintainer_can_modify| perch_core::PullRequestOverview {
                 head_sha: "h".into(),
-                mergeable: perch_github::MergeableState::Conflicting,
-                merge_state: perch_github::MergeState::Dirty,
+                mergeable: perch_core::MergeableState::Conflicting,
+                merge_state: perch_core::MergeState::Dirty,
                 review_decision: None,
                 viewer_can_merge_as_admin: false,
                 viewer_can_merge: None,
                 viewer_can_update_change: None,
                 viewer_permission: Some(permission),
                 allowed_merge_methods: Default::default(),
-                checks: perch_github::Checks {
-                    state: perch_github::CheckState::Passing,
+                checks: perch_core::Checks {
+                    state: perch_core::CheckState::Passing,
                     url: None,
                     runs: Vec::new(),
                 },
@@ -1690,8 +1690,7 @@ mod tests {
                 merge_message: Default::default(),
                 cross_repository,
                 maintainer_can_modify,
-            }
-        };
+            };
 
         assert!(
             may_push_pull(&pull, Some(&author), None),
@@ -1731,13 +1730,13 @@ mod tests {
     fn code_runs_unasked_only_on_the_reader_s_own_work() {
         let (_, items) = fixture();
         let find = |id: &str| items.iter().find(|i| i.id == id).cloned().unwrap();
-        let mut config = perch_github::Config::default();
-        let mut perch = perch_github::RepoConfig::default();
+        let mut config = perch_core::Config::default();
+        let mut perch = perch_core::RepoConfig::default();
         perch.github = Some("criccomini/perch".into());
-        let mut slatedb = perch_github::RepoConfig::default();
+        let mut slatedb = perch_core::RepoConfig::default();
         slatedb.github = Some("slatedb/slatedb".into());
         slatedb.lsp.trust = true;
-        let mut notes = perch_github::RepoConfig::default();
+        let mut notes = perch_core::RepoConfig::default();
         notes.root = Some("/x/notes".into());
         notes.resolve(None); // local/notes, as the startup scan resolves it
         config.repo = vec![perch, slatedb, notes];
@@ -1837,7 +1836,7 @@ mod tests {
         assert!(!code_trusted(
             &note,
             None,
-            &perch_github::Config::default(),
+            &perch_core::Config::default(),
             None,
             false
         ));

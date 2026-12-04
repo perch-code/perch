@@ -486,7 +486,7 @@ impl Forge for GitLabForge {
             let found = async {
                 match target {
                     Target::ChangeRequest { number, .. } => {
-                        let mr = self
+                        let mut mr = self
                             .fetch_mr_raw(&SubjectKey::new(
                                 repo.clone(),
                                 ItemKind::PullRequest,
@@ -495,28 +495,14 @@ impl Forge for GitLabForge {
                             .await?;
                         let created_at = mr.created_at.as_ref().and_then(|s| s.parse().ok());
                         let comments = mr.user_notes_count;
-                        let body_excerpt =
-                            excerpt(mr.description.as_deref().unwrap_or_default(), EXCERPT_CHARS);
+                        let description = mr.description.take().unwrap_or_default();
                         let pull = mr.into_pull_request(&repo, None);
-                        Ok(Some(Preview::PullRequest {
-                            repo: repo.to_string(),
-                            number: *number,
-                            state: pull.subject_state(),
-                            title: pull.title,
-                            author_login: pull.author_login,
-                            author_avatar_url: pull.author_avatar_url,
+                        Ok(Some(Preview::pull_request(
+                            pull,
+                            &description,
                             created_at,
-                            merged_at: pull.merged_at,
-                            closed_at: pull.closed_at,
-                            body_excerpt,
-                            labels: pull.labels,
-                            additions: pull.additions,
-                            deletions: pull.deletions,
-                            changed_files: pull.changed_files,
                             comments,
-                            head_ref: pull.head_ref,
-                            base_ref: pull.base_ref,
-                        }))
+                        )))
                     }
                     Target::Subject { number, .. } => {
                         let issue = self

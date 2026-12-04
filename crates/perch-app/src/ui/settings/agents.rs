@@ -21,10 +21,15 @@ use crate::ui::menu::Menu;
 const MOST_RUNS: usize = 8;
 
 pub(super) fn groups(page: &Page) -> Vec<Group> {
-    let mut groups = vec![Group::new(
-        "Defaults",
-        vec![model(page), summary_model(page), summary_effort(page)],
-    )];
+    let mut defaults = vec![
+        model(page),
+        super::providers::summary_provider(page),
+        summary_model(page),
+    ];
+    if page.with_config(|cfg| cfg.agent.summary_provider.is_none()) {
+        defaults.push(summary_effort(page));
+    }
+    let mut groups = vec![Group::new("Defaults", defaults)];
     groups.extend(AgentBackend::ALL.into_iter().map(|backend| {
         let mut rows = vec![
             binary(page, backend),
@@ -37,44 +42,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
         }
         Group::new(title(backend), rows)
     }));
-    let custom_providers = page.with_config(|c| c.agent.providers.clone());
-    if !custom_providers.is_empty() {
-        let rows: Vec<Row> = custom_providers
-            .into_iter()
-            .map(|(id, cfg)| {
-                let target = cfg
-                    .binary
-                    .as_deref()
-                    .or(cfg.base_url.as_deref())
-                    .unwrap_or("(unconfigured)");
-                let desc = format!(
-                    "adapter = {} · {} · {} env_passthrough",
-                    cfg.adapter,
-                    target,
-                    cfg.env_passthrough.len()
-                );
-                let page_c = page.clone();
-                let key = format!("agent-provider-{id}");
-                Row::new(
-                    key,
-                    format!("[agent.providers.{id}]"),
-                    move || desc.clone(),
-                    move || {
-                        super::controls::open_in_editor_button(
-                            page_c.clone(),
-                            "settings-agent-provider-open-config",
-                        )
-                        .into_any()
-                    },
-                )
-                .keywords(&["provider", "acp", "gateway", "http", "pi"])
-            })
-            .collect();
-        groups.push(
-            Group::new("Custom providers", rows)
-                .subtitle("Configured under [agent.providers.<id>] in config.toml."),
-        );
-    }
+    groups.push(super::providers::agent_group(page));
     groups
 }
 
@@ -238,6 +206,22 @@ fn model_menu(page: &Page) -> Menu {
     menu
 }
 
+/// Resolve a configured summary gateway with the same exact/unique alias rule as the engine.
+fn summary_gateway(page: &Page) -> Option<(String, Vec<String>)> {
+    page.with_config(|c| {
+        let id = c.agent.summary_provider.as_ref()?;
+        let entry = c.agent.named_provider(id).map(|(_, entry)| entry);
+        Some((
+            id.clone(),
+            entry
+                .into_iter()
+                .flat_map(|provider| provider.gateway_models())
+                .map(str::to_owned)
+                .collect(),
+        ))
+    })
+}
+
 fn summary_model(page: &Page) -> Row {
     let control = {
         let page = page.clone();
@@ -247,6 +231,12 @@ fn summary_model(page: &Page) -> Row {
                 move || {
                     let configured = label_page.with_config(|c| c.agent.summary_model.clone());
                     match configured.as_deref().map(str::trim) {
+                        None if summary_gateway(&label_page).is_some() => {
+                            summary_gateway(&label_page)
+                                .and_then(|(_, models)| models.into_iter().next())
+                                .map(|m| format!("Auto ({m})"))
+                                .unwrap_or_else(|| "Auto".into())
+                        }
                         None => label_page.state.agent.with(|agent| {
                             let mut auto = agent.clone();
                             auto.summary_model = None;
@@ -275,10 +265,7 @@ fn summary_model(page: &Page) -> Row {
     Row::new(
         "agent-summary-model",
         "Summary model",
-        || {
-            "Automatically rewrites PR and issue descriptions. Auto prefers Neon, then Opus 5.5, then Astra 6.2."
-                .to_string()
-        },
+        || "Select a model for automatic pull request and issue description rewrites.".into(),
         control,
     )
     .keywords(&[
@@ -295,6 +282,32 @@ fn summary_model(page: &Page) -> Row {
 }
 
 fn summary_model_menu(page: &Page) -> Menu {
+    if let Some((id, models)) = summary_gateway(page) {
+        let current = page.with_config(|c| c.agent.summary_model.clone());
+        let mut options = vec![
+            ("Auto".to_string(), None),
+            ("Off".to_string(), Some("off".to_string())),
+        ];
+        for model in models {
+            if !options
+                .iter()
+                .any(|(_, value)| value.as_ref() == Some(&model))
+            {
+                options.push((model.clone(), Some(model)));
+            }
+        }
+        if let Some(model) = &current {
+            if !options.iter().any(|(_, value)| value == &current) {
+                options.push((format!("{model} (configured for {id})"), current.clone()));
+            }
+        }
+        let page = page.clone();
+        return super::controls::choices(
+            options,
+            &current,
+            std::rc::Rc::new(move |model| page.write(Setting::AgentSummaryModel(model))),
+        );
+    }
     let current = page.with_config(|c| c.agent.summary_model.clone());
     let current_trimmed = current.as_deref().map(str::trim);
     let is_auto = current_trimmed.is_none();

@@ -594,7 +594,7 @@ pub(crate) fn step(
             .into_iter()
             .filter_map(|row| match row {
                 crate::inbox::InboxRow::Thread(thread) => {
-                    crate::ui::notifications::opens_inside(&thread)
+                    crate::ui::notifications::opens_inside(state, &thread)
                         .then(|| Row::Thread(Box::new(thread)))
                 }
                 crate::inbox::InboxRow::Local { item, .. } => Some(Row::Item(Box::new(item))),
@@ -659,7 +659,7 @@ fn search_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                 .item_filters
                 .with_untracked(|f| f.tab == SidebarTab::Browse);
             let text = state.item_query.get_untracked();
-            let hosts = state.github_hosts.get_untracked();
+            let hosts = state.configured_forge_hosts();
             if enter && browsing && crate::reference::parse(&text, &hosts).is_some() {
                 crate::ui::open_box::open_from_search(state, &backend, &text);
                 return EventPropagation::Stop;
@@ -1035,7 +1035,17 @@ fn inbox_menu(state: AppState, backend: Rc<Backend>) -> Menu {
 /// Mark N Done over the rows the inbox is showing, or on Done and Snoozed
 /// Move N to Inbox, as each row's own action does there.
 fn bulk_item(menu: Menu, state: AppState, backend: Rc<Backend>, view: InboxView) -> Menu {
-    let shown = state.visible_inbox();
+    let mut shown = state.visible_inbox();
+    if !view.is_put_away() {
+        shown.retain(|row| {
+            row.thread().is_none_or(|thread| {
+                state.repo_supports(
+                    &thread.repository.key,
+                    perch_forge::ForgeCapabilities::NOTIFICATIONS,
+                )
+            })
+        });
+    }
     let n = shown.len();
     let label = if view.is_put_away() {
         format!("Move {n} to Inbox")
@@ -1662,6 +1672,27 @@ mod tests {
         assert!(find(harness.root_id(), "Pull pr").is_none());
         click_tab(&mut harness, SidebarTab::Worktrees);
         assert!(find(harness.root_id(), "Pull pr").is_some());
+    }
+
+    #[test]
+    fn cached_check_chip_tracks_the_forge_while_the_sidebar_row_is_open() {
+        let root = TestRoot::new();
+        let state = AppState::new();
+        let mut item = pull_request("pr", "org/one", "me");
+        let Some(ItemSubject::PullRequest(pr)) = &mut item.subject else {
+            unreachable!()
+        };
+        pr.checks = Some(perch_core::CheckStatus::Success);
+        pr.review_decision = Some(perch_core::ReviewDecision::Approved);
+        let row =
+            crate::ui::items::item_row(state, Rc::new(Backend::detached()), item, Rc::new(|_| {}));
+        let mut window = HeadlessHarness::new_with_size(root, row, 400.0, 100.0);
+        repaint(&mut window);
+        assert!(find(window.root_id(), "checks passed").is_some());
+        state.apply(crate::backend::Event::Forges(vec![]));
+        repaint(&mut window);
+        assert!(find(window.root_id(), "checks passed").is_none());
+        assert!(find(window.root_id(), "approved").is_some());
     }
 
     fn repaint(harness: &mut HeadlessHarness) {

@@ -363,7 +363,21 @@ fn star_ask(state: AppState, backend: Rc<Backend>, token: u64) -> impl IntoView 
     });
     let star = offer_button("Star", move || {
         state.dismiss_toast(token);
-        backend.star();
+        if state.repo_supports(
+            &perch_engine::feedback::REPO_KEY,
+            perch_forge::ForgeCapabilities::STARS,
+        ) {
+            backend.star();
+        }
+    })
+    .style(move |s| {
+        s.apply_if(
+            !state.repo_supports(
+                &perch_engine::feedback::REPO_KEY,
+                perch_forge::ForgeCapabilities::STARS,
+            ),
+            |s| s.hide(),
+        )
     });
     let close = widgets::icon_action(
         SidebarIcon::Close,

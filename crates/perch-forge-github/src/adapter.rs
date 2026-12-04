@@ -544,35 +544,8 @@ impl Forge for GitHubForge {
     }
 
     fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
-        let mut parsed = url::Url::parse(raw.trim()).ok()?;
-        if self.host == "github.com" && parsed.host_str() == Some("www.github.com") {
-            parsed.set_host(Some("github.com")).ok()?;
-        }
-        let path = self.urls.as_ref()?.web_path(&parsed)?;
-        let segments = path.split('/').collect::<Vec<_>>();
-        let [owner, repo, what, number, ..] = segments.as_slice() else {
-            return None;
-        };
-        let kind = match *what {
-            "pull" | "pulls" => ItemKind::PullRequest,
-            "issues" => ItemKind::Issue,
-            _ => return None,
-        };
-        let number = number.parse::<u64>().ok().filter(|n| *n > 0)?;
-        let repo_key = RepoKey::new(
-            &self.host,
-            &perch_forge::decode_url_path(&format!("{owner}/{repo}"))?,
-        )
-        .ok()?;
-        let comment_id = parsed.fragment().and_then(|frag| {
-            frag.strip_prefix("issuecomment-")
-                .or_else(|| frag.strip_prefix("discussion_r"))
-                .map(|id| RemoteId::new(format!("gh:rest:{id}")))
-        });
-        Some(ParsedForgeUrl {
-            subject: SubjectKey::new(repo_key, kind, number),
-            comment_id,
-        })
+        let url = perch_forge::web::browser_url(raw)?;
+        perch_forge::web::subject(self.urls.as_ref()?, self.kind(), &url)
     }
 
     fn change_ref_spec(

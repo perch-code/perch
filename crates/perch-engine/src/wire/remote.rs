@@ -1500,7 +1500,7 @@ pub fn over_ssh(
     };
     // What an app from before engines were carried downloaded here.
     runtime.spawn_blocking(|| {
-        provision::clear_old_downloads(&perch_github::config::perch_home().join("perchd"))
+        provision::clear_old_downloads(&perch_core::config::perch_home().join("perchd"))
     });
     let (dial, install) = dial_for(host, bridge);
     let (link, received) = start(host, dial, install, Backoff::default(), runtime.handle());

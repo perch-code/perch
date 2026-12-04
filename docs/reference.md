@@ -154,18 +154,18 @@ reads up to ten pages of 100 entries per item.
 
 Click a reaction below a description, comment, or review to add yours. Click it
 again to remove yours. Blue means you’ve reacted. Hover over the count to see
-who else reacted (up to ten names), or click the smiley to choose from all eight
-GitHub reactions. Perch updates the count right away and restores it if GitHub
-rejects the change.
+who else reacted (up to ten names), or click the smiley to choose a reaction.
+The picker appears on repositories whose forge supports reactions. Perch updates
+the count right away and restores it if the forge rejects the change.
 
 Perch fetches reactions with the discussion in batches of 100 through GitHub’s
 GraphQL API. Older cached discussions show reactions after their next refresh.
 
 ## Posting
 
-Choose a model to ask a private question or **GitHub** to reach the author.
-A GitHub line comment becomes a review draft. At the bottom of Conversation,
-a GitHub comment posts when you confirm.
+Choose a model to ask a private question or the repository’s forge to reach
+the author. A line comment becomes a review draft. At the bottom of
+Conversation, a forge comment posts when you confirm.
 
 Type `@` to mention a participant, another repository user, or a file, in that
 order. Your own account is excluded. Move with the arrows or `Ctrl-N` and
@@ -819,6 +819,13 @@ commit count on the Branch row, or **Push 3 commits** in the merge box. Perch
 refreshes the PR afterwards so you can submit a review or merge. If the branches
 have diverged or you’re behind, update the branch first. Perch never
 force-pushes.
+
+### Queue a merge
+
+When the forge supports automatic merging and the reviewed change is waiting
+on requirements, choose **Enable auto-merge**, then **Confirm auto-merge**.
+The change stays open until the forge merges it. Perch sends the head commit
+you reviewed with the request.
 
 ## Agents
 

@@ -196,14 +196,14 @@ const FILLER: &[&str] = &["a", "an", "the", "please"];
 /// anything git would object to left out. A link stands for what it
 /// points at, so `Fix https://github.com/o/r/pull/12` is `fix-pr-12`.
 /// `work` when there are no words.
-pub fn suggested_branch(prefix: &str, text: &str) -> String {
+fn suggested_branch(prefix: &str, text: &str, hosts: &crate::reference::ForgeHosts) -> String {
     const MAX_WORDS: usize = 5;
     const MAX_LEN: usize = 48;
     let words = text
         .split_whitespace()
         .flat_map(|word| {
             if word.starts_with("http://") || word.starts_with("https://") {
-                link_words(word)
+                link_words(word, hosts)
             } else {
                 slug_words(&word.replace(['\'', '\u{2019}', '`', '"'], ""))
             }
@@ -238,24 +238,41 @@ fn slug_words(word: &str) -> Vec<String> {
 /// What a link points at, in a few words: a GitHub pull request, issue,
 /// commit or Actions run by its kind and number, anything else by the
 /// last part of its path, or its host when it has none.
-fn link_words(url: &str) -> Vec<String> {
+fn link_words(url: &str, hosts: &crate::reference::ForgeHosts) -> Vec<String> {
+    if let Some((kind, key)) = hosts.subject(url) {
+        let label = match (kind, key.kind) {
+            (_, perch_core::ItemKind::Issue) => "issue",
+            (perch_core::ForgeKind::GitLab, _) => "mr",
+            _ => "pr",
+        };
+        return vec![label.into(), key.number.to_string()];
+    }
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     let mut parts = rest.split('/').filter(|part| !part.is_empty());
     let host = parts.next().unwrap_or_default().to_ascii_lowercase();
     let path: Vec<&str> = parts.collect();
-    if host == "github.com" || host == "www.github.com" {
-        let named = match path.as_slice() {
-            [_, _, "pull", n, ..] => Some(format!("pr {n}")),
-            [_, _, "issues", n, ..] => Some(format!("issue {n}")),
-            [_, _, "commit", sha, ..] => Some(format!("commit {}", short_sha(sha))),
-            [_, _, "actions", "runs", n, ..] => Some(format!("ci {n}")),
-            [_, repo, ..] => Some(repo.to_string()),
-            _ => None,
-        };
-        if let Some(named) = named {
-            return slug_words(&named);
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some((kind, relative)) = hosts.web_path(&parsed) {
+            let segments: Vec<_> = relative.trim_matches('/').split('/').collect();
+            let named = match (kind, segments.as_slice()) {
+                (perch_core::ForgeKind::GitHub, [_, _, "actions", "runs", n, ..])
+                | (perch_core::ForgeKind::GitLab, [.., "-", "pipelines", n]) => {
+                    Some(format!("ci {n}"))
+                }
+                (perch_core::ForgeKind::GitLab, [.., "-", "commit", sha])
+                | (perch_core::ForgeKind::GitHub, [_, _, "commit", sha]) => {
+                    Some(format!("commit {}", short_sha(sha)))
+                }
+                _ => None,
+            };
+            if let Some(named) = named {
+                return slug_words(&named);
+            }
         }
+    }
+    if let Some(perch_forge::preview::Target::Repository { repo }) = hosts.preview(url) {
+        return slug_words(repo.rsplit('/').next().unwrap_or(&repo));
     }
     let site = host.trim_start_matches("www.");
     match path.last() {
@@ -279,7 +296,7 @@ fn request(state: AppState) -> Result<NewWork, String> {
         })
     })?;
     let text = nw.text.get();
-    let branch = suggested_branch(&nw.prefix.get(), &text);
+    let branch = suggested_branch(&nw.prefix.get(), &text, &state.configured_forge_hosts());
     let run = (!text.trim().is_empty()).then(|| {
         let (backend, model, effort) = chosen_agent(state);
         FirstRun {
@@ -655,6 +672,13 @@ fn base_chip(state: AppState) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn suggested_branch(prefix: &str, text: &str) -> String {
+        super::suggested_branch(
+            prefix,
+            text,
+            &crate::reference::ForgeHosts::configured(&[], &[]),
+        )
+    }
     use floem::headless::{HeadlessHarness, TestRoot};
 
     fn named(id: floem::ViewId, name: &str) -> Option<floem::ViewId> {
@@ -809,6 +833,28 @@ mod tests {
             suggested_branch("", &long),
             "internationalization-internationalization"
         );
+    }
+
+    #[test]
+    fn mounted_merge_requests_and_pipelines_name_the_work_branch() {
+        let host = perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("work").unwrap(),
+            host: "code.example:8443".into(),
+            web_base_path: Some("/engineering".into()),
+            kind: perch_core::ForgeKind::GitLab,
+            auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
+            viewer_identity: None,
+            capabilities: perch_forge::ForgeCapabilities::empty(),
+            experimental: false,
+        };
+        let hosts = crate::reference::ForgeHosts::configured(&[], &[host]);
+        for (path, expected) in [
+            ("group/sub/repo/-/merge_requests/7", "fix-mr-7"),
+            ("group/sub/repo/-/pipelines/42", "fix-ci-42"),
+        ] {
+            let description = format!("Fix https://code.example:8443/engineering/{path}");
+            assert_eq!(super::suggested_branch("", &description, &hosts), expected);
+        }
     }
 
     #[test]

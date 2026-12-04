@@ -6,6 +6,12 @@
 //! still loads. A key set to nothing is taken out, which puts it back to
 //! its default.
 
+mod providers;
+pub use providers::{
+    editable_providers, provider_field_type, EditableProviders, FieldType, ProviderEdit,
+    ProviderFields, ProviderScope, ProviderValue,
+};
+
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -141,6 +147,12 @@ pub enum Setting {
     CloneRoot(Option<String>),
     AgentModel(Option<String>),
     AgentSummaryModel(Option<String>),
+    AgentSummaryProvider(Option<String>),
+    Provider {
+        scope: ProviderScope,
+        id: String,
+        edit: ProviderEdit,
+    },
     AgentSummaryEffort(Option<String>),
     AgentEffort {
         backend: AgentBackend,
@@ -355,6 +367,7 @@ fn edit_text(
     let after = Config::parse_text(&edited).map_err(|e| {
         format!("That change would leave config.toml unreadable, so it wasn't made: {e}")
     })?;
+    providers::validate_changes(&doc, &before, &after, changes)?;
     // An entry the file loaded before has to load after: a rename onto
     // another repository's name would drop one of the two. An entry that
     // was skipped may come back, as when a rename settles a clash.
@@ -416,6 +429,9 @@ fn apply(
     known: &[RepoConfig],
     config: &Config,
 ) -> Result<(), String> {
+    if let Setting::Provider { scope, id, edit } = change {
+        return providers::apply_provider(doc, *scope, id, edit);
+    }
     if let Setting::Knowledge { dir, change } = change {
         return edit_knowledge(doc, dir, change);
     }
@@ -600,6 +616,10 @@ fn place_of(change: &Setting) -> Result<(Place, Option<Value>), String> {
         Setting::GithubHost(host) => (top(&[], "github_host".into()), string(host)),
         Setting::CloneRoot(root) => (top(&[], "clone_root".into()), string(root)),
         Setting::AgentModel(model) => (top(&["agent"], "model".into()), string(model)),
+        Setting::Provider { .. } => unreachable!("handled in apply_provider"),
+        Setting::AgentSummaryProvider(id) => {
+            (top(&["agent"], "summary_provider".into()), string(id))
+        }
         Setting::AgentSummaryModel(model) => {
             (top(&["agent"], "summary_model".into()), string(model))
         }

@@ -153,11 +153,6 @@ fn launch_hooks(
     // A development hook: open a pull request at launch rather than by
     // clicking, so the whole chain can be exercised from a terminal.
     //   PERCH_OPEN_PR=slatedb/slatedb#2092 perch
-    let open_at_launch = std::env::var("PERCH_OPEN_PR")
-        .ok()
-        .and_then(|spec| reference::launch_hook(&spec));
-    tracing::info!(hook = ?open_at_launch, "launch hook");
-
     // PERCH_OPEN_BRANCH=owner/repo:branch opens a branch item once
     // the cache has painted it. Its id is not known until then.
     if let Ok(spec) = std::env::var("PERCH_OPEN_BRANCH") {
@@ -190,12 +185,21 @@ fn launch_hooks(
     }
 
     // PERCH_OPEN_ISSUE=owner/repo#N opens an issue the same way.
-    if let Some((repo, number)) = std::env::var("PERCH_OPEN_ISSUE")
-        .ok()
-        .and_then(|spec| reference::launch_hook(&spec))
-    {
-        let navigation_id = backend.open_subject(&repo, perch_core::ItemKind::Issue, number);
-        state.begin_open("Reading the issue", navigation_id);
+    if let Ok(spec) = std::env::var("PERCH_OPEN_ISSUE") {
+        let backend = backend.clone();
+        floem::reactive::Effect::new(move |opened: Option<bool>| {
+            if opened == Some(true) {
+                return true;
+            }
+            let Some((repo, number)) =
+                reference::launch_hook(&spec, &state.configured_forge_hosts())
+            else {
+                return false;
+            };
+            let navigation_id = backend.open_subject(&repo, perch_core::ItemKind::Issue, number);
+            state.begin_open("Reading the issue", navigation_id);
+            true
+        });
     }
 
     // PERCH_START_WORK=1 presses Start work once the issue is up.
@@ -220,25 +224,37 @@ fn launch_hooks(
         });
     }
 
-    if let Some((repo, number)) = open_at_launch.clone() {
-        let navigation_id = backend.open_subject(&repo, perch_core::ItemKind::PullRequest, number);
-        state.begin_open("Reading the pull request", navigation_id);
+    if let Ok(spec) = std::env::var("PERCH_OPEN_PR") {
+        floem::reactive::Effect::new(move |launched: Option<bool>| {
+            if launched == Some(true) {
+                return true;
+            }
+            let Some((repo, number)) =
+                reference::launch_hook(&spec, &state.configured_forge_hosts())
+            else {
+                return false;
+            };
+            let navigation_id =
+                backend.open_subject(&repo, perch_core::ItemKind::PullRequest, number);
+            state.begin_open("Reading the pull request", navigation_id);
 
-        // Optionally open a file once the checkout lands, so the
-        // whole path can be exercised without a pointer.
-        if let Ok(path) = std::env::var("PERCH_OPEN_FILE") {
-            let backend = backend.clone();
-            floem::reactive::Effect::new(move |opened: Option<bool>| {
-                if opened == Some(true) || !review.is_open() {
-                    return opened.unwrap_or(false);
-                }
-                if review.open_tab(&path) {
-                    backend.open_file(&path);
-                }
-                review.show_in_tree(&path);
-                true
-            });
-        }
+            // Optionally open a file once the checkout lands, so the
+            // whole path can be exercised without a pointer.
+            if let Ok(path) = std::env::var("PERCH_OPEN_FILE") {
+                let backend = backend.clone();
+                floem::reactive::Effect::new(move |opened: Option<bool>| {
+                    if opened == Some(true) || !review.is_open() {
+                        return opened.unwrap_or(false);
+                    }
+                    if review.open_tab(&path) {
+                        backend.open_file(&path);
+                    }
+                    review.show_in_tree(&path);
+                    true
+                });
+            }
+            true
+        });
     }
 }
 

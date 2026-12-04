@@ -39,7 +39,7 @@ jobs:
         run: |
           check_tree() {
             local tree
-            tree=$(cargo tree --locked --prefix none -p "$1")
+            tree=$(cargo tree --locked --prefix none -p "$1" "${@:3}")
             if grep -E "^($2) v" <<< "$tree"; then
               echo "::error::$1 includes a dependency outside its crate boundary"
               return 1
@@ -49,6 +49,7 @@ jobs:
           check_tree perch-http 'perch-(forge.*|agent|github|cache)'
           check_tree perch-forge-github 'octocrab'
           check_tree perch-git 'perch-(http|forge.*|github)'
+          check_tree perch-app 'perch-(github|forge-github)' --depth 1
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

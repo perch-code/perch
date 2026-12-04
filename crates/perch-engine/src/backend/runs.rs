@@ -1,7 +1,7 @@
 //! Admission, lifetime, and cancellation for every agent Perch launches.
 //!
 //! A run is durable before it enters the fair semaphore queue.  The live
-//! entry is deliberately small: durable history belongs to `perch-github`,
+//! entry is deliberately small: durable history belongs to `perch-cache`,
 //! while this module owns only the process and the right to execute it.
 
 use std::collections::HashMap;
@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use perch_github::{
-    NewRunEvent, RunEvent, RunMode, RunOwner, RunRecord, RunStatus, TerminalReason,
-};
+use perch_core::{NewRunEvent, RunEvent, RunMode, RunOwner, RunRecord, RunStatus, TerminalReason};
 use tokio::sync::{watch, Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use super::{Event, SharedCache};
@@ -33,12 +31,12 @@ pub(crate) struct BackendLimits {
 }
 
 impl BackendLimits {
-    pub(crate) fn from_agent(agent: &perch_github::AgentConfig) -> Self {
+    pub(crate) fn from_agent(agent: &perch_core::AgentConfig) -> Self {
         Self {
-            claude: agent.max_concurrent_runs_for(perch_github::CLAUDE_CODE),
-            codex: agent.max_concurrent_runs_for(perch_github::CODEX),
-            gemini: agent.max_concurrent_runs_for(perch_github::GEMINI),
-            opencode: agent.max_concurrent_runs_for(perch_github::OPENCODE),
+            claude: agent.max_concurrent_runs_for(perch_core::CLAUDE_CODE),
+            codex: agent.max_concurrent_runs_for(perch_core::CODEX),
+            gemini: agent.max_concurrent_runs_for(perch_core::GEMINI),
+            opencode: agent.max_concurrent_runs_for(perch_core::OPENCODE),
         }
     }
 }
@@ -258,9 +256,9 @@ impl RunManager {
 
     fn pool(&self, backend: &str) -> &Pool {
         match backend {
-            perch_github::CODEX => &self.inner.codex,
-            perch_github::GEMINI => &self.inner.gemini,
-            perch_github::OPENCODE => &self.inner.opencode,
+            perch_core::CODEX => &self.inner.codex,
+            perch_core::GEMINI => &self.inner.gemini,
+            perch_core::OPENCODE => &self.inner.opencode,
             _ => &self.inner.claude,
         }
     }
@@ -551,7 +549,7 @@ impl RunManager {
                 target: pool.target.clone(),
             },
             Err(_) => {
-                if entry.backend == perch_github::GEMINI {
+                if entry.backend == perch_core::GEMINI {
                     self.set_activity(&entry.id, "Waiting for a Gemini execution slot");
                 }
                 let acquire = pool.limit.clone().acquire_owned();
@@ -1153,9 +1151,9 @@ mod tests {
     fn manager(limit: usize) -> RunManager {
         let cache = perch_cache::Cache::open_in_memory().unwrap();
         let now = Timestamp::now();
-        let mut item = perch_github::Item::new(&"acme/widgets".parse().unwrap(), now);
+        let mut item = perch_core::Item::new(&"acme/widgets".parse().unwrap(), now);
         item.id = "item".into();
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: "feature".into(),
             base_ref: "main".into(),
             head_sha: "abc123".into(),
@@ -1191,10 +1189,10 @@ mod tests {
             .any(|thread| thread.id == thread_id);
         if !has_thread {
             cache
-                .insert_comment_thread(&perch_github::CommentThread {
+                .insert_comment_thread(&perch_core::CommentThread {
                     id: thread_id.into(),
                     worktree_id: "item".into(),
-                    origin: perch_github::ThreadOrigin::Local,
+                    origin: perch_core::ThreadOrigin::Local,
                     remote_id: None,
                     github_id: None,
                     anchor: None,
@@ -1208,11 +1206,11 @@ mod tests {
                 .unwrap();
         }
         cache
-            .insert_comment_message(&perch_github::CommentMessage {
+            .insert_comment_message(&perch_core::CommentMessage {
                 id: request_id.into(),
                 thread_id: thread_id.into(),
-                origin: perch_github::ThreadOrigin::Local,
-                author: perch_github::Author::User,
+                origin: perch_core::ThreadOrigin::Local,
+                author: perch_core::Author::User,
                 body: "Why?".into(),
                 created_at: Timestamp::now(),
                 run: None,
@@ -1311,7 +1309,7 @@ mod tests {
             Some(TerminalReason::UnavailableConfiguration)
         );
         assert!(failed.error.unwrap().contains("environment changed"));
-        assert_eq!(manager.free_slots_for(perch_github::CODEX), 1);
+        assert_eq!(manager.free_slots_for(perch_core::CODEX), 1);
     }
 
     #[tokio::test]
@@ -1345,14 +1343,14 @@ mod tests {
     #[tokio::test]
     async fn a_higher_limit_frees_slots_at_once_and_a_lower_one_as_runs_end() {
         let manager = manager(1);
-        let free = |manager: &RunManager| manager.free_slots_for(perch_github::CODEX);
+        let free = |manager: &RunManager| manager.free_slots_for(perch_core::CODEX);
         assert_eq!(free(&manager), 1);
 
-        manager.set_limit_for(perch_github::CODEX, 3);
+        manager.set_limit_for(perch_core::CODEX, 3);
         assert_eq!(free(&manager), 3);
-        manager.set_limit_for(perch_github::CODEX, 0);
+        manager.set_limit_for(perch_core::CODEX, 0);
         assert_eq!(free(&manager), 1, "never below one");
-        manager.set_limit_for(perch_github::CODEX, 2);
+        manager.set_limit_for(perch_core::CODEX, 2);
         assert_eq!(free(&manager), 2);
 
         // Both slots in use, then the limit drops to one: nothing stops,
@@ -1365,7 +1363,7 @@ mod tests {
             .start(admit(&manager, run("two", "thread-two", "request-two")))
             .await
             .unwrap();
-        manager.set_limit_for(perch_github::CODEX, 1);
+        manager.set_limit_for(perch_core::CODEX, 1);
         assert_eq!(free(&manager), 0);
         let three = admit(&manager, run("three", "thread-three", "request-three"));
         let waiter = {
@@ -1391,14 +1389,14 @@ mod tests {
             .start(admit(&manager, run("four", "thread-four", "request-four")))
             .await
             .unwrap();
-        manager.set_limit_for(perch_github::CODEX, 3);
+        manager.set_limit_for(perch_core::CODEX, 3);
         let five = manager
             .start(admit(&manager, run("five", "thread-five", "request-five")))
             .await
             .unwrap();
-        manager.set_limit_for(perch_github::CODEX, 1);
+        manager.set_limit_for(perch_core::CODEX, 1);
         assert_eq!(free(&manager), 0);
-        manager.set_limit_for(perch_github::CODEX, 2);
+        manager.set_limit_for(perch_core::CODEX, 2);
         assert_eq!(free(&manager), 0, "two runs hold the two slots");
         end(&manager, four);
         end(&manager, five);
@@ -1408,19 +1406,19 @@ mod tests {
     #[tokio::test]
     async fn a_slot_let_go_before_its_lease_is_made_still_repays_a_lower_limit() {
         let manager = manager(2);
-        let free = |manager: &RunManager| manager.free_slots_for(perch_github::CODEX);
+        let free = |manager: &RunManager| manager.free_slots_for(perch_core::CODEX);
         let one = manager
             .start(admit(&manager, run("one", "thread-one", "request-one")))
             .await
             .unwrap();
         // What `start` holds between acquiring and building the lease,
         // when a cancel makes it let go there.
-        let pool = manager.pool(perch_github::CODEX);
+        let pool = manager.pool(perch_core::CODEX);
         let slot = Slot {
             permit: Some(pool.limit.clone().try_acquire_owned().unwrap()),
             target: pool.target.clone(),
         };
-        manager.set_limit_for(perch_github::CODEX, 1);
+        manager.set_limit_for(perch_core::CODEX, 1);
         assert_eq!(free(&manager), 0);
         drop(slot);
         assert_eq!(free(&manager), 0, "one still holds the one slot");
@@ -1768,7 +1766,7 @@ mod tests {
     async fn gemini_runs_one_at_a_time_without_holding_slots_from_other_backends() {
         let manager = manager(2);
         let gemini = |id: &str| RunRecord {
-            backend: perch_github::GEMINI.into(),
+            backend: perch_core::GEMINI.into(),
             ..run(id, &format!("thread-{id}"), &format!("request-{id}"))
         };
 
@@ -1830,7 +1828,7 @@ mod tests {
         assert_eq!(third.entry.id, "g3");
 
         // Raising Gemini's per-agent limit allows a second concurrent Gemini run.
-        manager.set_limit_for(perch_github::GEMINI, 2);
+        manager.set_limit_for(perch_core::GEMINI, 2);
         let fourth = manager
             .start(admit(&manager, gemini("g4")))
             .await
@@ -1851,7 +1849,7 @@ mod tests {
     async fn a_background_slot_keeps_to_its_backends_limit() {
         let manager = manager(2);
         let gemini = |id: &str| RunRecord {
-            backend: perch_github::GEMINI.into(),
+            backend: perch_core::GEMINI.into(),
             ..run(id, &format!("thread-{id}"), &format!("request-{id}"))
         };
 
@@ -1859,7 +1857,7 @@ mod tests {
         let first = manager.start(admit(&manager, gemini("g1"))).await.unwrap();
         let background = {
             let manager = manager.clone();
-            tokio::spawn(async move { manager.background_slot(perch_github::GEMINI).await })
+            tokio::spawn(async move { manager.background_slot(perch_core::GEMINI).await })
         };
         tokio::task::yield_now().await;
         assert!(
@@ -1878,7 +1876,7 @@ mod tests {
             .expect("the background slot did not wake when the run finished")
             .unwrap()
             .expect("the pool is open");
-        assert_eq!(manager.free_slots_for(perch_github::GEMINI), 0);
+        assert_eq!(manager.free_slots_for(perch_core::GEMINI), 0);
 
         // And a Gemini run waits for the background process in turn.
         let second = admit(&manager, gemini("g2"));
@@ -1903,9 +1901,6 @@ mod tests {
         manager.finish(second);
 
         manager.shutdown().await;
-        assert!(manager
-            .background_slot(perch_github::GEMINI)
-            .await
-            .is_none());
+        assert!(manager.background_slot(perch_core::GEMINI).await.is_none());
     }
 }

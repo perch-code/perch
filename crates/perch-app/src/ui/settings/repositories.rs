@@ -31,10 +31,9 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             rows.extend([root(page, &identity), base(page, &identity)]);
             if page
                 .with_config(|config| repo.repo_key(config))
-                .and_then(|r| page.state.forge_for_repo(&r))
-                .is_some_and(|f| {
-                    f.capabilities
-                        .contains(perch_forge::ForgeCapabilities::HISTORY_SYNC)
+                .is_some_and(|r| {
+                    page.state
+                        .repo_supports(&r, perch_forge::ForgeCapabilities::HISTORY_SYNC)
                 })
             {
                 rows.push(sync_history(page, &identity));
@@ -67,11 +66,13 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             Group::new(repo.display_name(), rows).subtitle(subtitle)
         })
         .collect();
-    let mut adding = vec![add(page)];
-    // Only a host clones: on this machine a folder is picked.
-    if let Some(host) = page.state.place.get().host() {
-        adding.push(clone_root(page, host));
+    let host = page.state.place.get().host();
+    let engine = host.as_deref().unwrap_or("this machine").to_owned();
+    let mut adding = vec![add_on_host(page, engine.clone())];
+    if host.is_none() {
+        adding.push(pick_folder(page));
     }
+    adding.push(clone_root(page, engine));
     groups.push(Group::new("Add a repository", adding));
     groups
 }
@@ -238,8 +239,8 @@ fn name(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
         .keywords(&["rename", "name", "local"]);
     }
     // Without `github`, a blank name falls back to the checkout's folder.
-    let (empty_means, placeholder) = if repo.github.is_some() {
-        ("the repository's name on GitHub", "As on GitHub")
+    let (empty_means, placeholder) = if repo.github.is_some() || repo.path.is_some() {
+        ("the repository's remote name", "Repository name")
     } else {
         ("the checkout's folder name", "As the folder")
     };
@@ -749,7 +750,7 @@ fn add_on_host(page: &Page, host: String) -> Row {
                 state.settings.adding,
                 state.settings.adding_sent,
                 controls::EntryLabels {
-                    placeholder: "Repository URL, forge:path, or folder",
+                    placeholder: "Repository URL, account:path, or folder",
                     button: "Add",
                 },
                 move |typed| {
@@ -772,7 +773,7 @@ fn add_on_host(page: &Page, host: String) -> Row {
         title,
         move || {
             format!(
-                "Enter a repository URL, forge:path, or GitHub owner/name to clone into {} on {said}. To add an existing checkout, enter its path on {said}.",
+                "Enter a repository URL or GitHub owner/name to clone into {} on {said}. Use account:path to choose a configured forge account, or enter an existing checkout’s folder.",
                 clone_root_of(&where_to)
             )
         },
@@ -781,17 +782,14 @@ fn add_on_host(page: &Page, host: String) -> Row {
     .keywords(&["add", "new", "repository", "folder", "clone", "host"])
 }
 
-fn add(page: &Page) -> Row {
-    if let Some(host) = page.state.place.get().host() {
-        return add_on_host(page, host);
-    }
+fn pick_folder(page: &Page) -> Row {
     let control = {
         let page = page.clone();
         move || {
             let (enabled, backend, state) = (page.clone(), page.backend.clone(), page.state);
             controls::button(
-                "Add repository…",
-                "settings-add-repository",
+                "Choose folder…",
+                "settings-add-folder",
                 move || enabled.writable(),
                 move || crate::ui::new_work::add_repository(state, backend.clone()),
             )
@@ -799,8 +797,8 @@ fn add(page: &Page) -> Row {
         }
     };
     Row::new(
-        "add-repository",
-        "A checkout on this machine",
+        "pick-folder",
+        "Existing checkout",
         || "Pick its folder. Perch adds it to config.toml and lists it in the sidebar.".to_string(),
         control,
     )
@@ -906,6 +904,8 @@ mod tests {
         for source in [
             "work:team/group/service",
             "https://gitlab.example/dev/team/tool.git",
+            "https://bitbucket.example/bitbucket/projects/OPS/repos/tool/browse",
+            "https://ghe.example:8443/Org/Tool",
         ] {
             enter_in(&mut harness, "settings-add-repository", source);
             assert_eq!(added(&mut commands), [source]);
@@ -918,6 +918,19 @@ mod tests {
         assert_eq!(state.notice().as_deref(), Some("Unknown repository"));
         assert_eq!(state.settings.adding.get_untracked(), "notes");
         state.place.set(crate::remote::Place::ThisMac);
+    }
+
+    #[test]
+    fn a_local_engine_can_add_by_account_as_well_as_pick_a_folder() {
+        let (mut harness, state, mut commands) = window(1200.0, 2000.0, "");
+        open_on(&mut harness, state, Section::Repositories);
+        assert!(shown(&harness, "settings-add-folder"));
+        enter_in(
+            &mut harness,
+            "settings-add-repository",
+            "staging:team/sub/worker",
+        );
+        assert_eq!(added(&mut commands), ["staging:team/sub/worker"]);
     }
 
     #[test]
@@ -1008,15 +1021,25 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_the_history_capability_has_no_history_setting() {
+    fn the_open_repository_settings_follow_changes_to_history_support() {
         let (mut harness, state, _) = window(1400.0, 2600.0, FILE);
+        open_on(&mut harness, state, Section::Repositories);
+        let control = "settings-repo:acme/widgets:sync-history";
+        assert!(shown(&harness, control));
         state.forges.update(|providers| {
             providers[0]
                 .capabilities
                 .remove(perch_forge::ForgeCapabilities::HISTORY_SYNC)
         });
-        open_on(&mut harness, state, Section::Repositories);
-        assert!(!shown(&harness, "settings-repo:acme/widgets:sync-history"));
+        super::super::tests::settle(&mut harness);
+        assert!(!shown(&harness, control));
+        state.forges.update(|providers| {
+            providers[0]
+                .capabilities
+                .insert(perch_forge::ForgeCapabilities::HISTORY_SYNC)
+        });
+        super::super::tests::settle(&mut harness);
+        assert!(shown(&harness, control));
     }
 
     #[test]

@@ -6,7 +6,6 @@
 //! the same round trip via `issueOrPullRequest`.
 
 use jiff::Timestamp;
-use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 use crate::items::Label;
@@ -17,177 +16,7 @@ pub use perch_forge::preview::{
     PREVIEW_CODE_LINES,
 };
 
-/// Top-level GitHub paths that are never repository owners.
-fn is_reserved_owner(segment: &str) -> bool {
-    matches!(
-        segment.to_ascii_lowercase().as_str(),
-        "about"
-            | "account"
-            | "apps"
-            | "codespaces"
-            | "collections"
-            | "contact"
-            | "copilot"
-            | "customer-stories"
-            | "enterprise"
-            | "events"
-            | "explore"
-            | "features"
-            | "gist"
-            | "issues"
-            | "login"
-            | "logout"
-            | "marketplace"
-            | "new"
-            | "notifications"
-            | "organizations"
-            | "orgs"
-            | "pricing"
-            | "pulls"
-            | "readme"
-            | "search"
-            | "security"
-            | "sessions"
-            | "settings"
-            | "signup"
-            | "site"
-            | "sponsors"
-            | "stars"
-            | "team"
-            | "topics"
-            | "trending"
-            | "users"
-            | "watching"
-    )
-}
-
-fn is_sha(text: &str) -> bool {
-    (7..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn positive_u64(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok().filter(|n| *n > 0)
-}
-
-fn positive_usize(text: &str) -> Option<usize> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok().filter(|n| *n > 0)
-}
-
-/// Parse a GitHub blob line fragment like `L17`, `L17-L22`, `L17C5-L22C3`.
-fn parse_line_fragment(fragment: &str) -> (Option<usize>, Option<usize>) {
-    let Some(rest) = fragment.strip_prefix('L') else {
-        return (None, None);
-    };
-    let one = |part: &str| -> Option<usize> {
-        let digits = part.split_once('C').map_or(part, |(line, _)| line);
-        positive_usize(digits)
-    };
-    match rest.split_once('-') {
-        Some((start, end)) => {
-            let Some(s) = one(start) else {
-                return (None, None);
-            };
-            let e = one(end.strip_prefix('L').unwrap_or(end));
-            (Some(s), e.filter(|&e| e >= s))
-        }
-        None => (one(rest), None),
-    }
-}
-
-/// Parse a URL on `github.com` or any configured enterprise `hosts` into
-/// a [`GitHubLink`]. Returns `None` for non-GitHub URLs or unsupported
-/// paths (such as `/actions` or `/settings`).
-pub fn parse(url: &str, hosts: &[String]) -> Option<GitHubLink> {
-    let text = url.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let lower = text.to_ascii_lowercase();
-    let rest = ["https://", "http://"]
-        .iter()
-        .find_map(|scheme| lower.starts_with(scheme).then(|| &text[scheme.len()..]))
-        .unwrap_or(text);
-    let (host, path_and_more) = rest.split_once('/')?;
-    let host = perch_core::RepoKey::normalize_host(host).ok()?;
-    let host = if host == "www.github.com" {
-        "github.com"
-    } else {
-        host.as_str()
-    };
-    let known = host == "github.com" || hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
-    if !known {
-        return None;
-    }
-
-    let (without_frag, fragment) = match path_and_more.split_once('#') {
-        Some((before, frag)) => (before, Some(frag)),
-        None => (path_and_more, None),
-    };
-    let path = without_frag.split('?').next().unwrap_or_default();
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let owner = parts[0];
-    let name = parts[1];
-    if owner.contains(char::is_whitespace) || name.contains(char::is_whitespace) {
-        return None;
-    }
-    let repo = crate::wire::repo_key(host, &format!("{owner}/{name}"))
-        .ok()?
-        .legacy_full_name();
-
-    match parts.as_slice() {
-        [_, _] if !is_reserved_owner(owner) => Some(GitHubLink::Repository { repo }),
-        [_, _, "pull" | "pulls", num, "commits", sha, ..]
-            if positive_u64(num).is_some() && is_sha(sha) =>
-        {
-            Some(GitHubLink::Commit {
-                repo,
-                sha: sha.to_ascii_lowercase(),
-            })
-        }
-        [_, _, "pull" | "pulls" | "issues", num, ..] => {
-            let number = positive_u64(num)?;
-            Some(GitHubLink::Subject { repo, number })
-        }
-        [_, _, "commit", sha, ..] if is_sha(sha) => Some(GitHubLink::Commit {
-            repo,
-            sha: sha.to_ascii_lowercase(),
-        }),
-        [_, _, "discussions", num, ..] => {
-            let number = positive_u64(num)?;
-            Some(GitHubLink::Discussion { repo, number })
-        }
-        [_, _, "releases", "tag", tag_parts @ ..] if !tag_parts.is_empty() => {
-            let raw = tag_parts.join("/");
-            let tag = percent_decode_str(&raw).decode_utf8_lossy().into_owned();
-            Some(GitHubLink::Release { repo, tag })
-        }
-        [_, _, "blob", rev, file_parts @ ..] if !file_parts.is_empty() => {
-            let raw_path = file_parts.join("/");
-            let file_path = percent_decode_str(&raw_path)
-                .decode_utf8_lossy()
-                .into_owned();
-            let rev = percent_decode_str(rev).decode_utf8_lossy().into_owned();
-            let (line, end_line) = fragment.map_or((None, None), parse_line_fragment);
-            Some(GitHubLink::Blob {
-                repo,
-                rev,
-                path: file_path,
-                line,
-                end_line,
-            })
-        }
-        _ => None,
-    }
-}
+pub use perch_forge::preview::parse_github as parse;
 
 // ---------------------------------------------------------------------
 // GraphQL queries & response decoding
@@ -758,6 +587,10 @@ mod tests {
     #[test]
     fn parses_github_issues_prs_commits_discussions_releases_blobs_and_repos() {
         let none: &[String] = &[];
+        assert_eq!(
+            parse("https://www.github.com:443/slatedb/slatedb/pull/57", none),
+            parse("github.com/slatedb/slatedb/pull/57", none)
+        );
         assert_eq!(
             parse("https://github.com/slatedb/slatedb/issues/2245", none),
             Some(GitHubLink::Subject {

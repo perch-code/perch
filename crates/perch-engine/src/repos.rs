@@ -60,8 +60,7 @@ pub fn remote_key(registry: &ForgeRegistry, url: &str) -> Option<RepoKey> {
         })
 }
 
-/// What a reader typed to add a repository where no folder can be
-/// picked, the engine being on a host.
+/// A repository Add request, interpreted on the engine that owns the checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoSource {
     /// A folder on the engine's machine, as typed: `/srv/widgets`,
@@ -74,6 +73,69 @@ pub enum RepoSource {
 /// Parse a path or public GitHub repository with the built-in configuration.
 pub fn repo_source(typed: &str) -> Result<RepoSource, String> {
     repo_source_for(typed, &Config::default(), &ForgeRegistry::new())
+}
+
+/// Match web routes against the configured endpoint metadata, which is
+/// available even while an account is signed out. Only that repo's owning
+/// account can claim a URL; a broader mount must not reinterpret it.
+fn configured_repository(
+    typed: &str,
+    config: &Config,
+    providers: &[perch_core::ForgeConfig],
+) -> Result<Option<RepoKey>, String> {
+    let explicit_http = typed
+        .split_once("://")
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+    let web = perch_forge::web::repository_url(typed);
+    if explicit_http && web.is_none() {
+        return Err("Invalid repository URL; use a configured web host without a password".into());
+    }
+    let mut matches = Vec::new();
+    for provider in providers {
+        let Some(endpoint) = perch_forge::GitRemoteUrls::new(
+            &provider.host,
+            provider.web_base_path.as_deref(),
+            provider.ssh_user.as_deref(),
+            provider.ssh_port,
+        ) else {
+            continue;
+        };
+        if let Some(url) = &web {
+            if let Some(path) = endpoint.web_path(url) {
+                matches.push((
+                    path.len(),
+                    provider,
+                    perch_forge::web::repository(&endpoint, provider.kind, url),
+                ));
+            }
+        } else if let Some(key) = endpoint.parse_remote_url(typed, "") {
+            matches.push((0, provider, Some(key)));
+        }
+    }
+    let shortest = matches.iter().map(|(len, _, _)| *len).min();
+    let mut keys = matches
+        .into_iter()
+        .filter(|(len, _, _)| Some(*len) == shortest)
+        .filter_map(|(_, provider, key)| {
+            key.filter(|key| {
+                config
+                    .forge_for_repo(key)
+                    .is_some_and(|owner| owner.id == provider.id)
+            })
+        });
+    if let Some(key) = keys.next() {
+        if keys.any(|other| other != key) {
+            return Err(
+                "This remote matches multiple configured repositories; specify account:path".into(),
+            );
+        }
+        return Ok(Some(key));
+    }
+    if explicit_http || (web.is_some() && shortest.is_some()) {
+        Err("Enter the repository or HTTPS clone URL on its configured forge, or specify account:path".into())
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn repo_source_for(
@@ -91,15 +153,19 @@ pub fn repo_source_for(
     let qualified = RepoKey::parse_canonical(typed)
         .ok()
         .filter(|key| providers.iter().any(|provider| provider.host == key.host()));
-    let explicit = typed.split_once(':').and_then(|(id, path)| {
-        if qualified.is_some() || path.starts_with("//") {
-            return None;
-        }
-        let provider = providers
-            .iter()
-            .find(|p| p.id.as_str().eq_ignore_ascii_case(id))?;
-        Some((provider, path))
-    });
+    let explicit = if qualified.is_some() || typed.contains("://") {
+        None
+    } else {
+        typed
+            .split_once(':')
+            .or_else(|| typed.split_once('/').filter(|(_, path)| path.contains('/')))
+            .and_then(|(id, path)| {
+                providers
+                    .iter()
+                    .find(|provider| provider.id.as_str().eq_ignore_ascii_case(id))
+                    .map(|provider| (provider, path))
+            })
+    };
     let (key, provider, id) = if let Some((provider, path)) = explicit {
         (
             RepoKey::new(&provider.host, path).map_err(|e| e.to_string())?,
@@ -107,23 +173,27 @@ pub fn repo_source_for(
             Some(provider.id.clone()),
         )
     } else {
-        let key = qualified
+        let key = configured_repository(typed, config, &providers)?
+            .or(qualified)
             .or_else(|| remote_key(registry, typed))
             .or_else(|| RepoKey::parse_identity(typed).ok())
-            .ok_or_else(|| format!(
-                "Enter a configured repository URL, forge:path, owner/name, or a path starting with / or ~/ instead of {typed:?}"
-            ))?;
+            .ok_or("Enter a configured repository URL, forge:path, owner/name, or a path starting with / or ~/")?;
         let provider = config
             .forge_for_repo(&key)
             .ok_or_else(|| format!("No forge configured for {key}"))?;
         (key, provider, None)
     };
+    if provider.kind == ForgeKind::GitLab
+        && !perch_forge::preview::is_gitlab_project_path(key.path())
+    {
+        return Err("Enter a GitLab project path or clone URL".into());
+    }
     if provider.kind == ForgeKind::GitHub {
         let valid_owner = key.namespace().is_some_and(|owner| {
             !owner.starts_with('-')
                 && owner
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         });
         let leaf = key.leaf_name();
         if !valid_owner
@@ -132,8 +202,20 @@ pub fn repo_source_for(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
-            return Err(format!("Invalid GitHub repository name in {typed:?}"));
+            return Err(format!("Invalid GitHub repository name in {key}"));
         }
+    }
+    if matches!(
+        provider.kind,
+        ForgeKind::BitbucketCloud | ForgeKind::BitbucketDataCenter
+    ) && key.path().split('/').count() != 2
+    {
+        return Err(
+            "A Bitbucket repository requires a workspace or project and a repository name".into(),
+        );
+    }
+    if provider.kind == ForgeKind::Local {
+        return Err("Enter the local checkout's folder path".into());
     }
     // Cloned to its name under clone_root, a dot-prefixed repository could
     // occupy a configuration directory such as .ssh or .cargo.
@@ -159,7 +241,7 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use perch_github::RepoConfig;
+    use perch_core::RepoConfig;
 
     use super::*;
 
@@ -251,6 +333,7 @@ web_base_path = "/dev"
         for text in [
             "https://gitlab.local:9443/dev/team/sub/project.git",
             "gitlab.local:9443/team/sub/project",
+            "gitlab.local:9443/dev/team/sub/project",
         ] {
             assert_eq!(
                 repo_source_for(text, &config, &registry),
@@ -264,12 +347,113 @@ web_base_path = "/dev"
                 Some(ForgeId::new("personal").unwrap())
             ))
         );
+        assert_eq!(
+            repo_source_for(
+                "ssh://git@gitlab.local/team/sub/project.git",
+                &config,
+                &ForgeRegistry::new()
+            ),
+            Ok(RepoSource::Remote(
+                RepoKey::new("gitlab.local:9443", "team/sub/project").unwrap(),
+                None
+            ))
+        );
         assert!(repo_source_for(
             "https://gitlab.local:9443/other/team/sub/project",
             &config,
             &registry
         )
         .is_err());
+    }
+
+    #[test]
+    fn add_accepts_web_clone_and_account_forms_for_each_dialect() {
+        let cfg = Config::parse(
+            r#"
+            [forge.providers.ghe]
+            kind="github"
+            host="enterprise.test"
+            web_base_path="/ghe"
+            [forge.providers.lab]
+            kind="gitlab"
+            host="example.test:8443"
+            web_base_path="/lab"
+            [forge.providers.cloud_lab]
+            kind="gitlab"
+            host="gitlab.com"
+            [forge.providers.cloud]
+            kind="bitbucket_cloud"
+            host="bitbucket.org"
+            [forge.providers.dc]
+            kind="bitbucket_data_center"
+            host="bit.example:7990"
+            web_base_path="/bitbucket"
+        "#,
+        )
+        .unwrap();
+        let (registry, _) = crate::forges::build_registry(&cfg, None);
+        for (input, identity, account) in [
+            (
+                "https://ENTERPRISE.test:443/ghe/Team/Repo/",
+                "enterprise.test/Team/Repo",
+                None,
+            ),
+            (
+                "https://example.test:08443/lab/Team/Sub/Pr%6Fject",
+                "example.test:8443/Team/Sub/Project",
+                None,
+            ),
+            (
+                "https://jdoe@bitbucket.org/Workspace/Repo.git",
+                "bitbucket.org/Workspace/Repo",
+                None,
+            ),
+            (
+                "bit.example:7990/bitbucket/projects/PROJ/repos/R/browse?at=release",
+                "bit.example:7990/PROJ/R",
+                None,
+            ),
+            (
+                "https://bit.example:7990/bitbucket/scm/PROJ/R.git",
+                "bit.example:7990/PROJ/R",
+                None,
+            ),
+            ("dc:PROJ/R", "bit.example:7990/PROJ/R", Some("dc")),
+            (
+                "lab/Team/Sub/Project",
+                "example.test:8443/Team/Sub/Project",
+                Some("lab"),
+            ),
+        ] {
+            assert_eq!(
+                repo_source_for(input, &cfg, &registry),
+                Ok(RepoSource::Remote(
+                    RepoKey::parse_canonical(identity).unwrap(),
+                    account.map(|a| ForgeId::new(a).unwrap())
+                )),
+                "{input}"
+            );
+        }
+        for input in [
+            "https://example.test:8443/lab/Team/Sub/Project/-/issues/12",
+            "example.test:8443/lab/Team/Sub/Project/-/issues/12",
+            "example.test:8443/lab/Team/Sub/Project/issues/12",
+            "example.test:8443/Team/Sub/Project/-/merge_requests/5",
+            "example.test:8443/Team/Sub/Project/issues/12",
+            "gitlab.com/team/project/-/merge_requests/5",
+            "gitlab.com/team/project/issues/12",
+            "lab:Team/Project/-/issues/12",
+            "lab:Team/Project/merge_requests/5",
+            "lab/Team/Project/-/tree/main",
+            "https://bit.example:7990/bitbucket/projects/P/repos/R/pull-requests/7",
+            "https://user:secret@bitbucket.org/Workspace/Repo",
+            "https://secret@github.com/-invalid/Repo",
+            "ftp://user:secret@bitbucket.org/Workspace/Repo",
+            "dc:one/two/three",
+        ] {
+            let error = repo_source_for(input, &cfg, &registry).unwrap_err();
+            assert!(!error.contains("secret"), "URL password was echoed");
+        }
     }
 
     fn git(dir: &Path, args: &[&str]) {

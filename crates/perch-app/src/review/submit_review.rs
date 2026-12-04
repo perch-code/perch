@@ -123,6 +123,22 @@ pub(crate) fn section(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             },
         ),
         drafts,
+        Label::new("Draft comments are posted individually before the review verdict.").style(
+            move |s| {
+                s.font_size(theme::TEXT_META)
+                    .color(theme::fg_muted())
+                    .text_wrap()
+                    .apply_if(
+                        state.supports(perch_forge::ForgeCapabilities::BATCH_REVIEWS)
+                            || state.comment_threads.with(|threads| {
+                                !threads.iter().any(|thread| {
+                                    thread.messages.iter().any(|message| message.is_draft())
+                                })
+                            }),
+                        |s| s.hide(),
+                    )
+            },
+        ),
         editor,
         outcome_group(state),
         dyn_container(

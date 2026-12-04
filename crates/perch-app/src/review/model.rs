@@ -1087,6 +1087,7 @@ type SubjectUsers<K> = HashMap<K, Option<Arc<Vec<perch_core::MentionableUser>>>>
 /// struct is `Copy` and can be handed to any view closure.
 #[derive(Clone, Copy)]
 pub struct ReviewState {
+    forge_routing: Option<crate::state::ForgeRouting>,
     /// `None` until a pull request is open: an issue and a bare branch
     /// have none.
     pub pull_request: RwSignal<Option<Arc<PullRequest>>>,
@@ -1780,26 +1781,44 @@ impl Default for ReviewState {
 }
 
 impl ReviewState {
-    /// Human-readable forge name (`"GitLab"`, `"Bitbucket"`, or `"GitHub"`)
-    /// for the currently open pull/merge request or issue.
-    pub fn forge_name(&self) -> &'static str {
-        let repo = self
-            .pull_request
-            .with_untracked(|pr| pr.as_ref().map(|p| p.repo.clone()))
+    pub(crate) fn with_forges(mut self, app: crate::state::AppState) -> Self {
+        self.forge_routing = Some(app.forge_routing());
+        self
+    }
+
+    fn subject_repo(self) -> Option<perch_core::RepoKey> {
+        self.pull_request
+            .with(|pr| pr.as_ref().map(|p| p.repo.clone()))
+            .or_else(|| self.issue.with(|i| i.as_ref().map(|i| i.repo.clone())))
             .or_else(|| {
-                self.issue
-                    .with_untracked(|i| i.as_ref().map(|issue| issue.repo.clone()))
-            });
-        if let Some(repo) = repo {
-            let lower = repo.host();
-            if lower.contains("gitlab") {
-                return "GitLab";
-            }
-            if lower.contains("bitbucket") {
-                return "Bitbucket";
+                self.item
+                    .with(|i| i.as_ref().map(|i| i.subject_repo().clone()))
+            })
+    }
+
+    pub(crate) fn forge_kind(self) -> Option<perch_core::ForgeKind> {
+        let repo = self.subject_repo()?;
+        match self.forge_routing {
+            Some(routes) => routes.kind(&repo),
+            None => {
+                (repo.host() == perch_core::GITHUB_COM).then_some(perch_core::ForgeKind::GitHub)
             }
         }
-        "GitHub"
+    }
+
+    pub(crate) fn supports(self, capability: perch_forge::ForgeCapabilities) -> bool {
+        match self.forge_routing {
+            Some(routes) => self
+                .subject_repo()
+                .is_some_and(|r| routes.capabilities(&r).contains(capability)),
+            None => self
+                .subject_repo()
+                .is_none_or(|r| r.host() == perch_core::GITHUB_COM),
+        }
+    }
+
+    pub fn forge_name(&self) -> &'static str {
+        self.forge_kind().map_or("forge", |k| k.display_name())
     }
     /// Keep what the server of `kind` last said.
     pub fn set_server_status(&self, kind: perch_lsp::ServerKind, status: perch_lsp::Status) {
@@ -1809,6 +1828,7 @@ impl ReviewState {
 
     pub fn new() -> Self {
         Self {
+            forge_routing: None,
             pull_request: RwSignal::new(None),
             item: RwSignal::new(None),
             ready: RwSignal::new(false),

@@ -3,7 +3,7 @@
 //! cutting itself, and the dialog that asks, are perch-app's
 //! `review::start_work`.
 
-use perch_github::{Issue, Item, ItemSubject, PullRequest};
+use perch_core::{Issue, Item, ItemSubject, PullRequest};
 
 /// What waits in the composer of a branch cut from `source`: a prompt to
 /// work on its issue or to continue its pull request. None from a worktree.

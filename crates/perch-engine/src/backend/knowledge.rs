@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use perch_cache::{Cache, CacheError, HISTORY_SUBJECT_ID_PREFIX};
 use perch_core::RepoKey;
-use perch_github::{Config, Item, ItemKind, ItemSubject, SubjectState};
+use perch_core::{Config, Item, ItemKind, ItemSubject, SubjectState};
 use perch_knowledge::sanitize::{clean, one_line};
 use perch_knowledge::{
     child_dirs, encode_component, ensure_dir, prune_temporary_files, remove_dir, remove_empty_dir,
@@ -923,7 +923,7 @@ pub(super) mod tests {
         tests::{ctx, nowhere, pull_request},
     };
     use jiff::Timestamp;
-    use perch_github::{
+    use perch_core::{
         Author, CheckState, Checks, CommentMessage, CommentThread, Discussion, ItemCheckout,
         ItemSubject, NewReviewerAttempt, ReviewAdmission, ReviewGroupStatus, ReviewSnapshot,
         ReviewerPhase, ThreadOrigin,
@@ -1482,16 +1482,16 @@ dir = "missing"
                     &Checks {
                         state: CheckState::Passing,
                         url: None,
-                        runs: vec![perch_github::Check {
+                        runs: vec![perch_core::Check {
                             name: "unit tests".into(),
                             workflow: None,
                             event: None,
-                            state: perch_github::CheckRunState::Success,
+                            state: perch_core::CheckRunState::Success,
                             description: None,
                             url: None,
                             started_at: None,
                             completed_at: None,
-                            kind: perch_github::CheckKind::StatusContext,
+                            kind: perch_core::CheckKind::StatusContext,
                         }],
                     },
                 )

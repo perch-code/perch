@@ -185,11 +185,24 @@ pub fn opens_here(state: AppState, url: &str) -> bool {
 }
 
 /// The repository, number and kind of a pull request's or an issue's
-/// link on one of the GitHub hosts.
-fn item_link(state: AppState, url: &str) -> Option<(perch_core::RepoKey, u64, ItemKind)> {
-    let hosts = state.github_hosts.get_untracked();
-    let reference = reference::parse(url, &hosts)?;
-    Some((reference.repo?, reference.number, reference.kind?))
+/// link the routed provider can open in Perch.
+fn item_link(
+    state: AppState,
+    url: &str,
+) -> Option<(perch_core::ForgeKind, perch_core::SubjectKey)> {
+    let (kind, subject) = state.configured_forge_hosts().subject(url)?;
+    if state
+        .forge_kind_for_repo(&subject.repo)
+        .is_some_and(|routed| routed != kind)
+    {
+        return None;
+    }
+    if subject.kind == ItemKind::Issue
+        && !state.repo_supports(&subject.repo, perch_forge::ForgeCapabilities::ISSUES)
+    {
+        return None;
+    }
+    Some((kind, subject))
 }
 
 /// Follow a link to a pull request or an issue on GitHub by opening it
@@ -200,11 +213,12 @@ fn item_link(state: AppState, url: &str) -> Option<(perch_core::RepoKey, u64, It
 /// there on to `/pull/N` and a `#N` in text is written as the former, so
 /// GitHub is asked which it is.
 pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
-    let Some((repo, number, kind)) = item_link(state, url) else {
+    let Some((forge, subject)) = item_link(state, url) else {
         return false;
     };
-    let kind = (kind == ItemKind::PullRequest).then_some(kind);
-    let navigation_id = backend.open_reference(&repo, number, kind);
+    let github_issue = forge == perch_core::ForgeKind::GitHub && subject.kind == ItemKind::Issue;
+    let kind = (!github_issue).then_some(subject.kind);
+    let navigation_id = backend.open_reference(&subject.repo, subject.number, kind);
     if let Some(kind) = kind {
         state.open_box.link.set(None);
         state.begin_open(reading(kind), navigation_id);
@@ -591,12 +605,98 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_issue_links_keep_their_kind_in_open_and_browse() {
+        let state = AppState::new();
+        state
+            .review
+            .set(Some(crate::review::model::ReviewState::new()));
+        state.forges.set(vec![perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("lab").unwrap(),
+            kind: perch_core::ForgeKind::GitLab,
+            host: "review.test:8443".into(),
+            web_base_path: Some("/forge".into()),
+            capabilities: perch_forge::ForgeCapabilities::ISSUES,
+            experimental: false,
+            auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+            viewer_identity: None,
+        }]);
+        let key = perch_core::RepoKey::new("review.test:8443", "team/sub/tools").unwrap();
+        let (backend, mut commands) = Backend::recording();
+        for url in [
+            "https://review.test:8443/forge/team/sub/tools/issues/7",
+            "https://review.test:8443/forge/team/sub/tools/-/issues/7",
+        ] {
+            assert!(opens_here(state, url));
+            assert!(open_link(state, &backend, url));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::OpenReference { repo, number: 7, kind: Some(ItemKind::Issue), .. }) if repo == key
+            ));
+            open_from_search(state, &backend, url);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::OpenReference { repo, number: 7, kind: Some(ItemKind::Issue), .. }) if repo == key
+            ));
+        }
+    }
+
+    #[test]
+    fn markdown_leaves_unsupported_issue_links_to_the_browser() {
+        let state = AppState::new();
+        let (backend, mut commands) = Backend::recording();
+        let lab = perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("lab").unwrap(),
+            kind: perch_core::ForgeKind::GitLab,
+            host: "code.example".into(),
+            web_base_path: None,
+            capabilities: perch_forge::ForgeCapabilities::empty(),
+            experimental: false,
+            auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
+            viewer_identity: None,
+        };
+        state.forges.set(vec![lab.clone()]);
+        let url = "https://code.example/Org/Proj/-/issues/2";
+        assert!(!opens_here(state, url));
+        assert!(!open_link(state, &backend, url));
+        assert!(commands.try_recv().is_err());
+        state.forges.set(vec![perch_forge::ForgeSummary {
+            capabilities: perch_forge::ForgeCapabilities::ISSUES,
+            ..lab
+        }]);
+        assert!(opens_here(state, url));
+        assert!(open_link(state, &backend, url));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::OpenReference {
+                number: 2,
+                kind: Some(ItemKind::Issue),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn a_link_to_an_item_opens_here_and_one_github_cant_place_goes_to_the_browser() {
         let state = AppState::new();
         state
             .review
             .set(Some(crate::review::model::ReviewState::new()));
-        state.github_hosts.set(vec!["ghe.example.com".into()]);
+        state.forges.set(
+            ["ghe.example.com", "github.com"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, host)| perch_forge::ForgeSummary {
+                    id: perch_core::ForgeId::new(format!("github-{index}")).unwrap(),
+                    kind: perch_core::ForgeKind::GitHub,
+                    host: host.into(),
+                    web_base_path: None,
+                    capabilities: perch_forge::ForgeCapabilities::ISSUES,
+                    experimental: false,
+                    auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                    viewer_identity: None,
+                })
+                .collect(),
+        );
         let (backend, mut commands) = Backend::recording();
 
         for url in [

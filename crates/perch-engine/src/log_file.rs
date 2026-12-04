@@ -16,7 +16,7 @@ const SUFFIX: &str = "log";
 
 /// Where the logs live.
 pub fn dir() -> PathBuf {
-    perch_github::config::perch_home().join("logs")
+    perch_core::config::perch_home().join("logs")
 }
 
 /// The file writer, written to as each event happens rather than from a

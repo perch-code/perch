@@ -35,7 +35,7 @@ pub fn browse(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     let label = move || {
         let text = state.item_query.get();
-        let hosts = state.github_hosts.get();
+        let hosts = state.configured_forge_hosts();
         crate::reference::parse(&text, &hosts)?;
         Some(match crate::ui::open_box::target(state, &text) {
             Ok((repo, reference)) => format!("Open {}#{}", repo.display_name(), reference.number),
@@ -128,7 +128,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     .item_filters
                     .with(|f| f.repository.as_deref().is_some_and(perch_core::is_local));
                 return if local {
-                    "Not a repository on GitHub"
+                    "No forge repository to search"
                 } else {
                     "Pick a repository"
                 }
@@ -287,6 +287,13 @@ pub(crate) fn open_hit(
     kind: ItemKind,
     number: u64,
 ) {
+    if kind == ItemKind::Issue && !state.repo_supports(repo, perch_forge::ForgeCapabilities::ISSUES)
+    {
+        if let Some(url) = state.subject_web_url(repo, kind, number) {
+            open_in_browser(&url);
+        }
+        return;
+    }
     let navigation_id = backend.open_subject(repo, kind, number);
     state.begin_open(
         match kind {
@@ -328,7 +335,9 @@ fn search_menu(
             .find(|thread| thread.is_about(repo, kind, number))
             .cloned()
     });
-    if let Some(thread) = active {
+    if let Some(thread) =
+        active.filter(|_| state.repo_supports(repo, perch_forge::ForgeCapabilities::NOTIFICATIONS))
+    {
         menu = menu
             .item("Done", move |item| {
                 let backend = backend.clone();
@@ -348,11 +357,14 @@ fn search_menu(
             .separator();
     }
     let url = url.to_string();
-    menu.item("Open on GitHub", move |m| {
-        let url = url.clone();
-        m.icon(SidebarIcon::External)
-            .action(move || open_in_browser(&url))
-    })
+    menu.item(
+        format!("Open on {}", state.forge_name_for_repo(repo)),
+        move |m| {
+            let url = url.clone();
+            m.icon(SidebarIcon::External)
+                .action(move || open_in_browser(&url))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -509,7 +521,7 @@ mod tests {
         crate::ui::sidebar::set_filters(state, |f| f.repository = Some("local/notes".into()));
         repaint(&mut harness);
         assert!(searches(&mut commands).is_empty());
-        assert!(find(harness.root_id(), "Not a repository on GitHub").is_some());
+        assert!(find(harness.root_id(), "No forge repository to search").is_some());
     }
 
     /// Browse can mark active notifications Done and restore Done or snoozed ones.

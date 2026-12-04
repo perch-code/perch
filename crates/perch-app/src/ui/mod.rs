@@ -86,6 +86,7 @@ pub(crate) fn open_item(
 }
 
 pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+    let review = review.with_forges(state);
     state.review.set(Some(review));
 
     let review_backend = backend.clone();
@@ -841,8 +842,8 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         return EventPropagation::Stop;
                     }
                 }
-                if pressed(Action::OpenOnGithub) {
-                    if let Some(url) = notifications::github_url_by_key(state) {
+                if pressed(Action::OpenInBrowser) {
+                    if let Some(url) = notifications::web_url_by_key(state) {
                         widgets::open_in_browser(&url);
                         return EventPropagation::Stop;
                     }

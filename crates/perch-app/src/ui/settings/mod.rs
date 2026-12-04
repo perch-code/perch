@@ -18,6 +18,7 @@ mod keyboard;
 mod knowledge;
 mod language_servers;
 mod prompts;
+mod providers;
 mod repositories;
 mod work;
 
@@ -1308,6 +1309,8 @@ mod tests {
             present: Default::default(),
             warnings: Vec::new(),
             knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
         };
         let broken_host = file(Some("line 1"));
         let whole = file(None);
@@ -1413,6 +1416,8 @@ mod tests {
             config: Some(Arc::new(config)),
             error: None,
             knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: perch_core::config_edit::editable_providers(text),
         }
     }
 

@@ -79,7 +79,7 @@ fn commands_cross_the_wire_whole() {
         Command::RevokeGrants { repo: "a/b".into() },
         Command::WantGitHubPreview {
             key: "subject:a/b#7".into(),
-            target: perch_github::GitHubLink::Subject {
+            target: perch_forge::preview::Target::Subject {
                 repo: "a/b".into(),
                 number: 7,
             },
@@ -146,7 +146,7 @@ fn events_cross_the_wire_whole() {
     };
     assert_eq!(back.path, path);
 
-    let run = perch_github::RunRecord {
+    let run = perch_core::RunRecord {
         id: "run".into(),
         model: "opus".into(),
         ..Default::default()
@@ -206,11 +206,11 @@ fn events_cross_the_wire_whole() {
 
     let Event::GitHubPreview { key, answer } = round_trip(&Event::GitHubPreview {
         key: "subject:a/b#7".into(),
-        answer: LinkPreviewAnswer::Found(Box::new(perch_github::GitHubPreview::Issue {
+        answer: LinkPreviewAnswer::Found(Box::new(perch_forge::preview::Preview::Issue {
             repo: "a/b".parse().unwrap(),
             number: 7,
             title: "Fix bug".into(),
-            state: perch_github::SubjectState::IssueOpen,
+            state: perch_core::SubjectState::IssueOpen,
             author_login: "alice".into(),
             author_avatar_url: String::new(),
             created_at: None,
@@ -274,6 +274,8 @@ fn the_token_stays_with_the_engine() {
         present: ["token".to_string()].into(),
         warnings: Vec::new(),
         knowledge_problems: Default::default(),
+        client_overlay_only: false,
+        editable_providers: Default::default(),
     });
     let json = serde_json::to_string(&settings).unwrap();
     assert!(!json.contains("ghp_secret"), "{json}");
@@ -1002,7 +1004,7 @@ async fn a_resync_gives_a_late_client_what_one_there_all_along_has() {
         // A look at who acted last happened before the client came.
         ctx.participants.lock().unwrap().insert(
             ("a/b".parse().unwrap(), 7),
-            vec![perch_github::Participant {
+            vec![perch_core::Participant {
                 login: "octocat".into(),
                 avatar_url: String::new(),
             }],
@@ -1228,7 +1230,7 @@ async fn a_hung_notification_poll_does_not_block_open_reference() {
         Command::OpenReference {
             repo: "slatedb/slatedb".parse().unwrap(),
             number: 2293,
-            kind: Some(perch_github::ItemKind::PullRequest),
+            kind: Some(perch_core::ItemKind::PullRequest),
             navigation_id: 77,
         },
     )
@@ -1245,7 +1247,7 @@ async fn a_hung_notification_poll_does_not_block_open_reference() {
             event,
             Event::OpenReferenceResolved {
                 navigation_id: 77,
-                kind: perch_github::ItemKind::PullRequest,
+                kind: perch_core::ItemKind::PullRequest,
             }
         ) {
             assert_eq!(window, 1);

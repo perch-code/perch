@@ -14,15 +14,16 @@ use std::time::Duration;
 use jiff::Timestamp;
 use perch_cache::{Cache, CacheError, CacheOpen, DraftRow};
 use perch_core::RepoKey;
-use perch_git::{Preparer, ReviewSnapshotStore, Store};
-use perch_github::{
-    resolve_token, Anchor, Author, CommentMessage, CommentPlace, CommentThread, CommitMessage,
-    Config, GitHub, Item, ItemCheckout, ItemKind, ItemSubject, MergeMethod, MergeState,
-    MergeableState, NewRunEvent, PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind,
-    Reactions, Review, RevisionContext, RunEvent as StoredRunEvent, RunEventRecord,
-    RunHistoryFilter, RunLabels, RunMode, RunOwner, RunPurpose, RunRecord, RunStatus, RunSummary,
-    SubjectKind, TerminalReason, Thread, ThreadOrigin,
+use perch_core::{
+    Anchor, Author, CommentMessage, CommentPlace, CommentThread, CommitMessage, Config, Item,
+    ItemCheckout, ItemKind, ItemSubject, MergeMethod, MergeState, MergeableState, NewRunEvent,
+    PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind, Reactions, Review,
+    RevisionContext, RunEvent as StoredRunEvent, RunEventRecord, RunHistoryFilter, RunLabels,
+    RunMode, RunOwner, RunPurpose, RunRecord, RunStatus, RunSummary, SubjectKind, TerminalReason,
+    Thread, ThreadOrigin,
 };
+use perch_forge_github::{resolve_token, GitHub};
+use perch_git::{Preparer, ReviewSnapshotStore, Store};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
 
@@ -215,6 +216,8 @@ pub enum Command {
         expected_head_sha: String,
         method: MergeMethod,
         bypass_requirements: bool,
+        #[serde(default)]
+        auto_merge: bool,
         message: Option<CommitMessage>,
     },
     /// How the branch stands for a pull request into `base`, or into its
@@ -605,7 +608,7 @@ pub enum Command {
     },
     /// Change keys in config.toml, from the Settings page, and take the
     /// file up.
-    WriteSettings(Vec<perch_github::Setting>),
+    WriteSettings(Vec<perch_core::Setting>),
     /// The reader's answer to a Work run's request.
     AnswerApproval {
         run_id: String,
@@ -682,7 +685,7 @@ pub enum Command {
     /// Ask GitHub for a hover preview of a link, for every window.
     WantGitHubPreview {
         key: String,
-        target: perch_github::GitHubLink,
+        target: perch_forge::preview::Target,
     },
     /// Read a short code snippet around a file or symbol link in the open
     /// checkout for its hover preview card.
@@ -699,7 +702,7 @@ pub enum Command {
     /// Who decides an item's Work requests from now on, over config.
     SetApprovals {
         item_id: String,
-        approvals: perch_github::Approvals,
+        approvals: perch_core::Approvals,
     },
     /// Ask the agent a question in an item's checkout. `thread_id` of `None`
     /// starts a thread; the anchor is ignored on a follow-up.
@@ -766,7 +769,7 @@ pub enum Command {
     /// `before`, the last row of the page before, or from the newest.
     LoadItemRuns {
         item_id: String,
-        before: Option<perch_github::RunHistoryCursor>,
+        before: Option<perch_core::RunHistoryCursor>,
         limit: usize,
     },
     LoadAgentRunDetail {
@@ -887,7 +890,7 @@ pub enum Command {
         item_id: String,
         token: u64,
         body: String,
-        reason: perch_github::IssueCloseReason,
+        reason: perch_core::IssueCloseReason,
     },
     /// Open an issue from the item's pull request, comment on the pull
     /// request with `comment`, where `{issue}` is the issue's number, and,
@@ -1075,12 +1078,12 @@ impl LastRun {
 /// until Perch quits.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkApprovals {
-    pub config: perch_github::ApprovalsTable,
-    pub items: std::collections::HashMap<String, perch_github::Approvals>,
+    pub config: perch_core::ApprovalsTable,
+    pub items: std::collections::HashMap<String, perch_core::Approvals>,
 }
 
 impl WorkApprovals {
-    pub fn for_item(&self, item_id: &str, repo: &str) -> perch_github::Approvals {
+    pub fn for_item(&self, item_id: &str, repo: &str) -> perch_core::Approvals {
         self.items
             .get(item_id)
             .copied()
@@ -1091,7 +1094,7 @@ impl WorkApprovals {
 /// What came of asking GitHub who a login is.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProfileAnswer {
-    Found(perch_github::Profile),
+    Found(perch_core::Profile),
     /// GitHub has no account by the name.
     NoAccount,
     /// It could not be asked: to ask again the next time.
@@ -1101,7 +1104,7 @@ pub enum ProfileAnswer {
 /// What came of asking GitHub for a hover preview of a link.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LinkPreviewAnswer {
-    Found(Box<perch_github::GitHubPreview>),
+    Found(Box<perch_forge::preview::Preview>),
     /// GitHub has no resource at that address.
     NotFound,
     /// It could not be asked: to ask again the next time.
@@ -1169,16 +1172,16 @@ pub enum Event {
     },
     /// Who acted last on pull requests and issues, by repository and
     /// number: the faces on item and Browse rows.
-    Participants(Vec<((RepoKey, u64), Vec<perch_github::Participant>)>),
+    Participants(Vec<((RepoKey, u64), Vec<perch_core::Participant>)>),
     /// Declared repository identities and display names for filters and
     /// item context. Sent at startup, and again whenever config.toml is
     /// taken up.
-    Repos(Vec<perch_github::DeclaredRepo>),
+    Repos(Vec<perch_core::DeclaredRepo>),
     /// The servers the reader trusts on everything in a repository, as
     /// `(repository, server)`: sent at startup and after each change.
     TrustedServers(Vec<(String, perch_lsp::ServerKind)>),
     /// `[work]` from the config, for the new-work view.
-    WorkDefaults(perch_github::WorkDefaults),
+    WorkDefaults(perch_core::WorkDefaults),
     /// The hosts a pull request's or an issue's URL is read on, for
     /// Open… and the Browse search box.
     GithubHosts(Vec<String>),
@@ -1237,10 +1240,10 @@ pub enum Event {
     ItemsPolled(Vec<Item>),
     /// Every item's latest local activity: the runs and reviews that
     /// ended there. Whole, with the items.
-    ItemActivity(Vec<perch_github::ItemActivity>),
+    ItemActivity(Vec<perch_core::ItemActivity>),
     /// The same, after something the reader didn't do: a run ended. The
     /// drawer may hold these back until asked.
-    ItemActivityPolled(Vec<perch_github::ItemActivity>),
+    ItemActivityPolled(Vec<perch_core::ItemActivity>),
     /// Perch's visible notification list, in GitHub response order. Read
     /// threads remain; threads marked Done in Perch stay hidden until
     /// newer unread activity arrives.
@@ -1276,10 +1279,10 @@ pub enum Event {
         navigation_id: u64,
         scope_gen: u64,
         item: Arc<Item>,
-        issue: Arc<perch_github::Issue>,
-        comments: Arc<Vec<perch_github::IssueComment>>,
+        issue: Arc<perch_core::Issue>,
+        comments: Arc<Vec<perch_core::IssueComment>>,
         /// What GitHub's timeline says was done to the issue.
-        events: Arc<Vec<perch_github::PullEvent>>,
+        events: Arc<Vec<perch_core::PullEvent>>,
         /// True when the fetch failed and this is the snapshot alone.
         offline: bool,
         /// When the issue's conversation was last fetched from GitHub.
@@ -1293,7 +1296,7 @@ pub enum Event {
     Done(String),
     /// The agents config.toml names, as discovery found them, for the
     /// pickers: at startup and whenever either changes.
-    AgentConfig(perch_github::AgentConfig),
+    AgentConfig(perch_core::AgentConfig),
     /// config.toml as written, for the Settings page: at startup, after
     /// each write, and when an edit made outside Perch is noticed.
     Settings(SettingsFile),
@@ -1457,7 +1460,7 @@ pub enum Event {
     ReviewDashboard {
         item_id: String,
         capabilities: Vec<perch_agent::ReviewCapability>,
-        preferences: Vec<perch_github::ReviewPreference>,
+        preferences: Vec<perch_core::ReviewPreference>,
         base_refs: Vec<String>,
         groups: Vec<crate::review::model::ReviewGroupSummary>,
         findings: Vec<crate::review::model::ReviewFindingSummary>,
@@ -1580,7 +1583,7 @@ pub enum Event {
     /// from GitHub.
     DiscussionReady {
         item_id: String,
-        discussion: Arc<perch_github::Discussion>,
+        discussion: Arc<perch_core::Discussion>,
         /// When this discussion was fetched from GitHub. `None` when
         /// rewriting the kept copy after a local change.
         #[serde(default)]
@@ -1591,8 +1594,8 @@ pub enum Event {
     /// the issue's own body, read with them.
     IssueComments {
         item_id: String,
-        comments: Arc<Vec<perch_github::IssueComment>>,
-        events: Arc<Vec<perch_github::PullEvent>>,
+        comments: Arc<Vec<perch_core::IssueComment>>,
+        events: Arc<Vec<perch_core::PullEvent>>,
         body_reactions: Reactions,
         /// When this conversation was fetched from GitHub. `None` when
         /// rewriting the kept copy after a local change.
@@ -1604,7 +1607,7 @@ pub enum Event {
     MentionableUsers {
         item_id: String,
         query: String,
-        users: Vec<perch_github::MentionableUser>,
+        users: Vec<perch_core::MentionableUser>,
     },
     /// Who issue or pull request `number` can be assigned to, when the
     /// reader may assign them; none when they may not.
@@ -1613,21 +1616,21 @@ pub enum Event {
         kind: Option<ItemKind>,
         repo: RepoKey,
         number: u64,
-        users: Option<Arc<Vec<perch_github::MentionableUser>>>,
+        users: Option<Arc<Vec<perch_core::MentionableUser>>>,
     },
     /// Who open pull request `number` can request a review from, when the
     /// reader may request reviewers; none when they may not.
     RequestableReviewers {
         repo: RepoKey,
         number: u64,
-        users: Option<Arc<Vec<perch_github::MentionableUser>>>,
+        users: Option<Arc<Vec<perch_core::MentionableUser>>>,
     },
     /// The issues and pull requests of the item's repository that
     /// matched `query`. Nothing when GitHub could not be asked.
     IssueReferences {
         item_id: String,
         query: String,
-        references: Vec<perch_github::IssueReference>,
+        references: Vec<perch_core::IssueReference>,
     },
     /// GitHub took the reader's reaction: the subject's reactions as they
     /// stand now.
@@ -1660,7 +1663,7 @@ pub enum Event {
         number: u64,
         head_sha: String,
         status_generation: u64,
-        checks: Arc<perch_github::Checks>,
+        checks: Arc<perch_core::Checks>,
     },
     PullRequestOverviewLoading {
         item_id: String,
@@ -1676,7 +1679,7 @@ pub enum Event {
         repo: RepoKey,
         number: u64,
         status_generation: u64,
-        overview: Arc<perch_github::PullRequestOverview>,
+        overview: Arc<perch_core::PullRequestOverview>,
     },
     PullRequestOverviewFailed {
         item_id: String,
@@ -1760,7 +1763,7 @@ pub enum Event {
     IssueCommentPosted {
         item_id: String,
         token: u64,
-        result: Result<Arc<perch_github::IssueComment>, String>,
+        result: Result<Arc<perch_core::IssueComment>, String>,
     },
     /// GitHub took the reply under a thread, or said why not. On success
     /// the reply is already in the threads sent out before this.
@@ -1810,7 +1813,7 @@ pub enum Event {
     IssueUpdated {
         item_id: String,
         item: Arc<Item>,
-        issue: Arc<perch_github::Issue>,
+        issue: Arc<perch_core::Issue>,
     },
     /// Whether the reader may close the open issue, and reopen it, as
     /// GitHub says.
@@ -1818,7 +1821,7 @@ pub enum Event {
         item_id: String,
         repo: RepoKey,
         number: u64,
-        rights: perch_github::IssueRights,
+        rights: perch_core::IssueRights,
     },
     /// The issue's number once it is open, whatever came after it, or why
     /// nothing happened. A comment or close GitHub refused after the issue
@@ -3296,11 +3299,16 @@ impl Backend {
             SubjectKind::PullRequest | SubjectKind::Issue
         ) && thread.number_hint().is_some();
         let navigation_id = opens_inside.then(|| self.navigations.begin(self.window));
+        self.visit_notification(thread, navigation_id);
+        navigation_id
+    }
+
+    /// Record a visit to this notification, including subjects opened in a browser.
+    pub fn visit_notification(&self, thread: &Thread, navigation_id: Option<u64>) {
         let _ = self.commands.send(Command::OpenNotification {
             thread: Box::new(thread.clone()),
             navigation_id,
         });
-        navigation_id
     }
 
     /// Done on the thread as the reader's row shows it. The thread, not
@@ -3374,6 +3382,7 @@ impl Backend {
         expected_head_sha: &str,
         method: MergeMethod,
         bypass_requirements: bool,
+        auto_merge: bool,
         message: Option<CommitMessage>,
     ) {
         let attempt_id = self.next_attempt();
@@ -3385,6 +3394,7 @@ impl Backend {
             expected_head_sha: expected_head_sha.to_string(),
             method,
             bypass_requirements,
+            auto_merge,
             message,
         });
     }
@@ -3974,7 +3984,7 @@ impl Backend {
     /// Write `changes` to config.toml. Every window hears the file as it
     /// then is in `Event::Settings`, or this one a notice when the write
     /// is refused.
-    pub fn write_settings(&self, changes: Vec<perch_github::Setting>) {
+    pub fn write_settings(&self, changes: Vec<perch_core::Setting>) {
         let _ = self.commands.send(Command::WriteSettings(changes));
     }
 
@@ -4051,7 +4061,7 @@ impl Backend {
     }
 
     /// Ask GitHub for a hover preview of a link.
-    pub fn want_github_preview(&self, key: String, target: perch_github::GitHubLink) {
+    pub fn want_github_preview(&self, key: String, target: perch_forge::preview::Target) {
         let _ = self
             .commands
             .send(Command::WantGitHubPreview { key, target });
@@ -4087,7 +4097,7 @@ impl Backend {
         });
     }
 
-    pub fn set_approvals(&self, item_id: &str, approvals: perch_github::Approvals) {
+    pub fn set_approvals(&self, item_id: &str, approvals: perch_core::Approvals) {
         let _ = self.commands.send(Command::SetApprovals {
             item_id: item_id.to_string(),
             approvals,
@@ -4208,7 +4218,7 @@ impl Backend {
     pub fn load_item_runs(
         &self,
         item_id: &str,
-        before: Option<perch_github::RunHistoryCursor>,
+        before: Option<perch_core::RunHistoryCursor>,
         limit: usize,
     ) {
         let _ = self.commands.send(Command::LoadItemRuns {
@@ -4424,7 +4434,7 @@ impl Backend {
         &self,
         item_id: &str,
         body: &str,
-        reason: perch_github::IssueCloseReason,
+        reason: perch_core::IssueCloseReason,
     ) -> u64 {
         let token = next_posting_token();
         let _ = self.commands.send(Command::CloseIssue {
@@ -4688,7 +4698,7 @@ fn watch_usage(
 
 /// What each agent's CLI says it can do as a native reviewer.
 async fn detect_review_capabilities(
-    agent: &perch_github::AgentConfig,
+    agent: &perch_core::AgentConfig,
     hard_scrub: &[String],
 ) -> Vec<perch_agent::ReviewCapability> {
     let detect = |backend: perch_agent::Backend| async move {
@@ -4765,7 +4775,7 @@ impl Engine {
     /// home locked to it. `start` runs it. Fails when another engine has
     /// the home, saying which.
     pub fn build(lifetime: Lifetime) -> std::io::Result<Unstarted> {
-        let lock = crate::lock::EngineLock::take(&perch_github::config::perch_home())
+        let lock = crate::lock::EngineLock::take(&perch_core::config::perch_home())
             .map_err(std::io::Error::other)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -4838,7 +4848,7 @@ async fn run(
     // The file is read once, for the running config and the Settings page
     // both. Stamped first, so an edit landing during the read is looked
     // at again.
-    let config_file = perch_github::config::config_path();
+    let config_file = perch_core::config::config_path();
     let config_stamp = config_file.as_deref().and_then(settings::stamp);
     let (mut config, config_text, config_error) = match config_file.as_deref().map(settings::read) {
         Some(Ok((text, config))) => (config, Some(text), None),
@@ -4909,7 +4919,7 @@ async fn run(
     if let Some(cache) = cache.as_ref() {
         if let Ok(guard) = cache.lock() {
             match guard.interrupt_active_runs(
-                perch_github::TerminalReason::AppRestart,
+                perch_core::TerminalReason::AppRestart,
                 "Perch quit before the agent finished",
             ) {
                 Ok(n) if n > 0 => tracing::info!(n, "marked interrupted runs"),
@@ -4942,13 +4952,12 @@ async fn run(
 
     // Checkout retirement is local bookkeeping. Finish an archive that was
     // interrupted by a crash before entering the command loop.
-    let data_root =
-        perch_github::config::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let data_root = perch_core::config::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let knowledge = knowledge::Archive::new(data_root.clone(), data_root.join("perch.db"));
     if let Some(mut writer) = cache.as_ref().and_then(|cache| cache.lock().ok()) {
         knowledge.watch(&mut writer);
     }
-    let worktrees_dir = config.worktrees_dir_in(&data_root, &perch_github::config::home_dir());
+    let worktrees_dir = config.worktrees_dir_in(&data_root, &perch_core::config::home_dir());
     let store = Store::new(data_root.clone()).with_worktrees_dir(worktrees_dir);
     let local_preparer = Preparer::new(store.clone(), None);
     retire_archived_checkouts_from_cache(&cache, &local_preparer, &events).await;
@@ -5512,6 +5521,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 expected_head_sha,
                 method,
                 bypass_requirements,
+                auto_merge,
                 message,
             } => {
                 // One merge of an item at a time, from whichever window or
@@ -5539,6 +5549,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                         &expected_head_sha,
                         method,
                         bypass_requirements,
+                        auto_merge,
                         message.as_ref(),
                     )
                     .await;
@@ -5881,7 +5892,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 ctx.clear_notice();
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let Some(config) = perch_github::config::config_path() else {
+                    let Some(config) = perch_core::config::config_path() else {
                         let _ = ctx
                             .events
                             .send(Event::Notice("There is no place for config.toml".into()));
@@ -5906,13 +5917,13 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 let working = ctx.runs.working();
                 tokio::spawn(async move {
                     let _working = working;
-                    let Some(config) = perch_github::config::config_path() else {
+                    let Some(config) = perch_core::config::config_path() else {
                         let _ = ctx
                             .events
                             .send(Event::Notice("There is no place for config.toml".into()));
                         return;
                     };
-                    let home = perch_github::config::home_dir();
+                    let home = perch_core::config::home_dir();
                     match add_repository_from(&ctx, &source, &home, &config).await {
                         Ok(identity) => {
                             let _ = ctx.events.send(Event::RepositoryAdded(identity));
@@ -5927,7 +5938,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 ctx.clear_notice();
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let Some(config) = perch_github::config::config_path() else {
+                    let Some(config) = perch_core::config::config_path() else {
                         return;
                     };
                     if let Err(message) = remove_repository(&ctx, &identity, &config).await {
@@ -5942,7 +5953,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 ctx.clear_notice();
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let Some(path) = perch_github::config::config_path() else {
+                    let Some(path) = perch_core::config::config_path() else {
                         ctx.notice("There is no place for config.toml");
                         return;
                     };
@@ -7623,8 +7634,7 @@ struct Ctx {
     approval_timeout: Duration,
     /// Who the reader picked to decide each item's Work requests, by item
     /// id, over config. Kept until Perch quits.
-    approval_picks:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, perch_github::Approvals>>>,
+    approval_picks: Arc<std::sync::Mutex<std::collections::HashMap<String, perch_core::Approvals>>>,
     /// GitHub's inbox as the last successful poll saw it. This is distinct
     /// from durable items and remains usable when the SQLite cache cannot
     /// be opened.
@@ -7700,8 +7710,8 @@ struct Credentials {
     build: Box<ClientBuilder>,
 }
 
-type TokenResolver = dyn Fn(&Config) -> Option<perch_github::Token> + Send + Sync;
-type ClientBuilder = dyn Fn(&str) -> Result<GitHub, perch_github::Error> + Send + Sync;
+type TokenResolver = dyn Fn(&Config) -> Option<perch_forge_github::Token> + Send + Sync;
+type ClientBuilder = dyn Fn(&str) -> Result<GitHub, perch_forge_github::Error> + Send + Sync;
 
 impl Ctx {
     /// Say `status` on every client's status line, and keep it for the
@@ -7732,7 +7742,7 @@ impl Ctx {
 
     /// Who decides a Work request on an item: the reader's pick for it,
     /// else config's for its repository.
-    fn approvals_for(&self, item_id: &str, repo: &str) -> perch_github::Approvals {
+    fn approvals_for(&self, item_id: &str, repo: &str) -> perch_core::Approvals {
         self.work_approvals().for_item(item_id, repo)
     }
 
@@ -7823,7 +7833,7 @@ impl Ctx {
 
     /// Put what discovery found about the agents in place, keeping
     /// everything else.
-    fn replace_agent(&self, agent: perch_github::AgentConfig) {
+    fn replace_agent(&self, agent: perch_core::AgentConfig) {
         let mut guard = self
             .config
             .write()
@@ -8419,7 +8429,7 @@ impl Ctx {
 
     /// Ask GitHub for a lightweight preview of `target`, and fetch the
     /// author's avatar when one is returned.
-    fn want_github_preview(&self, key: String, target: perch_github::GitHubLink) {
+    fn want_github_preview(&self, key: String, target: perch_forge::preview::Target) {
         let connections = self.forge_connections();
         let repo = RepoKey::parse_identity(target.repo()).ok();
         let Some(forge) = repo
@@ -8643,8 +8653,8 @@ impl Ctx {
                     (observation.snapshot_id == target_snapshot.id
                         && matches!(
                             observation.kind,
-                            perch_github::ObservationKind::Reported
-                                | perch_github::ObservationKind::VerifiedPresent
+                            perch_core::ObservationKind::Reported
+                                | perch_core::ObservationKind::VerifiedPresent
                         ))
                     .then(|| observation.anchor.clone())
                     .flatten()
@@ -8665,7 +8675,7 @@ impl Ctx {
                                     )
                             })
                             .and_then(|mapping| {
-                                (mapping.status == perch_github::AnchorMappingStatus::Mapped)
+                                (mapping.status == perch_core::AnchorMappingStatus::Mapped)
                                     .then_some(mapping.target_anchor)
                                     .flatten()
                             })
@@ -8684,7 +8694,7 @@ impl Ctx {
                         .is_none_or(|worktree| worktree.shows(&target_snapshot, anchor))
                 });
                 let Some(projected) = projected else { continue };
-                thread.anchor = Some(perch_github::Anchor {
+                thread.anchor = Some(perch_core::Anchor {
                     path: projected.path,
                     start_line: projected.start_line,
                     line: projected.end_line,
@@ -8771,7 +8781,7 @@ impl Ctx {
     /// Every item's latest activity, as `event`: `Event::ItemActivity`
     /// after something the reader did, `Event::ItemActivityPolled` after
     /// something that happened on its own.
-    fn send_item_activity(&self, event: fn(Vec<perch_github::ItemActivity>) -> Event) {
+    fn send_item_activity(&self, event: fn(Vec<perch_core::ItemActivity>) -> Event) {
         match self.with_cache(Cache::load_item_activity) {
             Some(Ok(activity)) => {
                 let _ = self.events.send(event(activity));
@@ -8785,7 +8795,7 @@ impl Ctx {
     /// GitHub subject (pull request or issue), whose notifications say what
     /// happens there, or the reader is looking at it: open in a window that
     /// is key. Whether it was recorded.
-    fn record_activity(&self, item_id: &str, event: perch_github::ActivityEvent) -> bool {
+    fn record_activity(&self, item_id: &str, event: perch_core::ActivityEvent) -> bool {
         let Some(item) = self.item(item_id) else {
             return false;
         };
@@ -9278,7 +9288,7 @@ impl Ctx {
         repo: &RepoKey,
         kind: ItemKind,
         number: u64,
-        state: perch_github::SubjectState,
+        state: perch_core::SubjectState,
     ) {
         let stale = |thread: &Thread| {
             thread.is_about(repo, kind, number)
@@ -9861,7 +9871,7 @@ struct RowFaces {
 
 /// Who acted last on each pull request or issue looked at, by repository
 /// and number.
-type ParticipantsFound = std::collections::HashMap<(RepoKey, u64), Vec<perch_github::Participant>>;
+type ParticipantsFound = std::collections::HashMap<(RepoKey, u64), Vec<perch_core::Participant>>;
 
 /// What every window starts from, and where to read it.
 struct Standing<'a> {
@@ -9992,7 +10002,7 @@ fn send_standing(ctx: &Ctx) {
         .unwrap_or_default();
     if !participants.is_empty() {
         ctx.want_avatars(participants.iter().flat_map(
-            |((repo, _), found): &((RepoKey, u64), Vec<perch_github::Participant>)| {
+            |((repo, _), found): &((RepoKey, u64), Vec<perch_core::Participant>)| {
                 found
                     .iter()
                     .map(|p| (Some(repo.clone()), p.avatar_url.clone()))
@@ -10092,7 +10102,7 @@ fn notification_avatars<'a>(
 
 /// The faces a look found for one subject: whoever opened it, and who
 /// acted there last.
-fn snapshot_avatars(snapshot: &perch_github::SubjectSnapshot) -> impl Iterator<Item = String> + '_ {
+fn snapshot_avatars(snapshot: &perch_core::SubjectSnapshot) -> impl Iterator<Item = String> + '_ {
     std::iter::once(snapshot.author_avatar_url.clone()).chain(
         snapshot
             .participants
@@ -10390,7 +10400,7 @@ fn send_item_runs(
     cache: &SharedCache,
     events: &EventSender<Event>,
     item_id: &str,
-    before: Option<&perch_github::RunHistoryCursor>,
+    before: Option<&perch_core::RunHistoryCursor>,
     limit: usize,
 ) {
     let Some(cache) = cache.as_ref() else {
@@ -10738,7 +10748,7 @@ async fn removable(ctx: &Ctx, item: &Item) -> Result<bool, String> {
 /// was open when last seen, to see it end; an issue either way, since
 /// issues are reopened. Anything else would be drawn as it was until it
 /// was opened again.
-fn shown_subjects(items: Vec<Item>, activity: &[perch_github::ItemActivity]) -> Vec<Item> {
+fn shown_subjects(items: Vec<Item>, activity: &[perch_core::ItemActivity]) -> Vec<Item> {
     let in_inbox: std::collections::HashSet<&str> = activity
         .iter()
         .filter(|a| a.is_visible())
@@ -12832,6 +12842,7 @@ async fn merge_open_pull_request(
     expected_head_sha: &str,
     method: MergeMethod,
     bypass_requirements: bool,
+    auto_merge: bool,
     message: Option<&CommitMessage>,
 ) {
     let send_merge_failure = |message: String, moved_to: Option<String>| {
@@ -12881,6 +12892,11 @@ async fn merge_open_pull_request(
         );
         return;
     };
+    let capabilities = reader.forge.capabilities();
+    if let Err(reason) = validate_merge_mode(capabilities, bypass_requirements, auto_merge) {
+        send_merge_failure(reason.to_owned(), None);
+        return;
+    }
     let account = reader.forge.credential_version();
     let overview_result = reader
         .stable(|| reader.forge.fetch_change_overview(&reader.key))
@@ -12900,6 +12916,7 @@ async fn merge_open_pull_request(
         expected_head_sha,
         method,
         bypass_requirements,
+        auto_merge,
     ) {
         // Told with the refusal, so the view can offer the new head.
         let moved_to = (overview.head_sha != expected_head_sha).then(|| overview.head_sha.clone());
@@ -12922,7 +12939,7 @@ async fn merge_open_pull_request(
                 head_sha: expected_head_sha.to_owned(),
                 method,
                 commit_message: message.filter(|_| method != MergeMethod::Rebase).cloned(),
-                auto_merge: false,
+                auto_merge,
                 delete_source_branch: false,
                 admin_bypass: bypass_requirements,
             },
@@ -12935,7 +12952,7 @@ async fn merge_open_pull_request(
             return;
         }
     };
-    if !result.merged {
+    if !result.merged && !auto_merge {
         let message = if result.message.trim().is_empty() {
             format!(
                 "{} did not merge this pull request",
@@ -12965,7 +12982,7 @@ async fn merge_open_pull_request(
             (*pull_request).clone()
         }
     };
-    if !merged.merged {
+    if result.merged && !merged.merged {
         let now = Timestamp::now();
         merged.merged = true;
         merged.state = "closed".into();
@@ -12974,15 +12991,25 @@ async fn merge_open_pull_request(
         merged.updated_at = Some(now);
     }
 
+    let completed = merged.merged;
     let installed = install_pull_request_snapshot(ctx, item_id, merged, Some(attempt_id));
     ctx.done(format!(
-        "Merged {}#{number} ({})",
+        "{} {}#{number} ({})",
+        if completed {
+            "Merged"
+        } else {
+            "Auto-merge enabled for"
+        },
         repo.display_name(),
         method.as_str()
     ));
     if let Some((_, pull_request)) = installed {
-        let discussion_generation = ctx.discussion_requests.begin(item_id);
-        fetch_discussion(ctx, item_id, &pull_request, discussion_generation).await;
+        if !completed && pull_request.is_open() {
+            refresh_open_pull_details(ctx, item_id, &pull_request, None, &[]).await;
+        } else {
+            let discussion_generation = ctx.discussion_requests.begin(item_id);
+            fetch_discussion(ctx, item_id, &pull_request, discussion_generation).await;
+        }
     }
 }
 
@@ -14281,7 +14308,7 @@ async fn update_github_comment(
                     }
                 }),
             }
-            .map(|edited| perch_github::EditedComment {
+            .map(|edited| perch_forge_github::EditedComment {
                 body: edited.body,
                 updated_at: edited.updated_at,
             })
@@ -14349,7 +14376,7 @@ async fn read_after_comment_change(ctx: &Ctx, item_id: &str) {
 }
 
 /// The discussion kept for `item_id`, when one was kept and still reads.
-fn kept_discussion(ctx: &Ctx, item_id: &str) -> Option<perch_github::Discussion> {
+fn kept_discussion(ctx: &Ctx, item_id: &str) -> Option<perch_core::Discussion> {
     ctx.with_cache(|cache| cache.load_discussion(item_id))
         .and_then(Result::ok)
         .flatten()
@@ -14364,8 +14391,8 @@ fn edit_kept_discussion(
     ctx: &Ctx,
     item_id: &str,
     failed: &str,
-    edit: impl FnOnce(&mut perch_github::Discussion) -> bool,
-) -> Option<(perch_github::Discussion, bool)> {
+    edit: impl FnOnce(&mut perch_core::Discussion) -> bool,
+) -> Option<(perch_core::Discussion, bool)> {
     let (discussion, changed, kept) = ctx
         .with_cache(|cache| {
             let (_, mut discussion) = cache.load_discussion(item_id).ok().flatten()?;
@@ -14383,8 +14410,8 @@ fn edit_kept_discussion(
 /// Put `comment` at the end of the conversation unless it is there
 /// already. Whether it was put.
 fn push_new_comment(
-    discussion: &mut perch_github::Discussion,
-    comment: &perch_github::IssueComment,
+    discussion: &mut perch_core::Discussion,
+    comment: &perch_core::IssueComment,
     target: Option<&perch_core::CommentRef>,
 ) -> bool {
     let mut changed_ref = false;
@@ -14433,7 +14460,7 @@ fn rewrite_cached_comment(
     item_id: &str,
     node_id: &str,
     place: CommentPlace,
-    edited: &perch_github::EditedComment,
+    edited: &perch_forge_github::EditedComment,
 ) {
     let body = edited.body.as_str();
     ctx.forget_item_reads(item_id);
@@ -14680,7 +14707,7 @@ fn next_posting_token() -> u64 {
 /// that was already under way is fenced off by the post. The event
 /// carries the comment or the reason it did not post.
 async fn post_issue_comment(ctx: &Ctx, item_id: &str, token: u64, body: &str) {
-    let answer = |result: Result<Arc<perch_github::IssueComment>, String>| {
+    let answer = |result: Result<Arc<perch_core::IssueComment>, String>| {
         if let Err(message) = &result {
             tracing::info!(item = item_id, %message, "issue comment not posted");
         }
@@ -14844,7 +14871,7 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
         _ => None,
     };
     let message = CommentMessage {
-        id: perch_github::comments::new_id(),
+        id: perch_core::comments::new_id(),
         thread_id: thread_id.to_owned(),
         origin: ThreadOrigin::Remote,
         author: Author::User,
@@ -15093,7 +15120,7 @@ async fn show_applied_suggestion(
 async fn show_posted_issue_comment(
     ctx: &Ctx,
     item_id: &str,
-    comment: &perch_github::IssueComment,
+    comment: &perch_core::IssueComment,
     target: Option<&perch_core::CommentRef>,
 ) {
     // Whichever window has the issue open now, which the posting one may
@@ -15149,7 +15176,7 @@ async fn show_posted_comment(
     ctx: &Ctx,
     item_id: &str,
     pull_request: &PullRequest,
-    comment: &perch_github::IssueComment,
+    comment: &perch_core::IssueComment,
     target: Option<&perch_core::CommentRef>,
 ) {
     ctx.forget_item_reads(item_id);
@@ -15279,7 +15306,7 @@ async fn close_issue(
     item_id: &str,
     token: u64,
     body: &str,
-    reason: perch_github::IssueCloseReason,
+    reason: perch_core::IssueCloseReason,
 ) {
     let answer = |result: Result<(), String>| {
         if let Err(message) = &result {
@@ -15346,7 +15373,7 @@ async fn close_issue(
 /// Put an issue GitHub just answered with in its item, its row and the
 /// open view. The answer carries no reactions and does not say whether
 /// the reader may edit the body, so the issue keeps what it had of both.
-fn install_issue_snapshot(ctx: &Ctx, item_id: &str, mut fetched: perch_github::Issue) {
+fn install_issue_snapshot(ctx: &Ctx, item_id: &str, mut fetched: perch_core::Issue) {
     let Some(mut item) = ctx.item(item_id) else {
         return;
     };
@@ -15415,7 +15442,7 @@ async fn learn_issue_closable(ctx: &Ctx, item_id: &str, repo: &RepoKey, number: 
 /// A close or a reopen from the state pill's menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StateChange {
-    CloseIssue(perch_github::IssueCloseReason),
+    CloseIssue(perch_core::IssueCloseReason),
     ClosePullRequest,
     Reopen,
 }
@@ -15783,7 +15810,7 @@ async fn refetch_closed_discussion(
 fn append_cached_issue_comment(
     ctx: &Ctx,
     item_id: &str,
-    comment: &perch_github::IssueComment,
+    comment: &perch_core::IssueComment,
     target: Option<&perch_core::CommentRef>,
 ) -> bool {
     let posted = edit_kept_discussion(ctx, item_id, "could not cache the posted comment", |d| {
@@ -15863,6 +15890,24 @@ fn send_pull_request_review_failure(
     }
 }
 
+fn validate_merge_mode(
+    caps: perch_forge::ForgeCapabilities,
+    bypass: bool,
+    auto_merge: bool,
+) -> Result<(), &'static str> {
+    use perch_forge::ForgeCapabilities as Cap;
+    if bypass && auto_merge {
+        return Err("Auto-merge cannot bypass repository requirements");
+    }
+    if auto_merge && !caps.contains(Cap::AUTO_MERGE) {
+        return Err("This forge does not support auto-merge");
+    }
+    if bypass && !caps.contains(Cap::MERGE_ADMIN_BYPASS) {
+        return Err("This forge does not allow bypassing merge requirements");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_merge_attempt(
     pull_request: &PullRequest,
@@ -15872,6 +15917,7 @@ fn validate_merge_attempt(
     expected_head_sha: &str,
     method: MergeMethod,
     bypass_requirements: bool,
+    auto_merge: bool,
 ) -> Result<(), String> {
     if historical {
         return Err("Return to the current review before merging".into());
@@ -15938,6 +15984,7 @@ fn validate_merge_attempt(
         MergeState::Unknown => {
             Err("The forge is still calculating whether this pull request can merge".into())
         }
+        MergeState::Blocked if auto_merge => Ok(()),
         MergeState::Blocked if !bypass_requirements => {
             Err("Merging is blocked until the repository requirements are met".into())
         }
@@ -16558,7 +16605,7 @@ async fn add_repository_from(
     let registry = ctx.forges();
     let (id, explicit) = match crate::repos::repo_source_for(source, &ctx.config(), &registry)? {
         crate::repos::RepoSource::Path(typed) => {
-            let folder = perch_github::config::expand_home_in(&typed, home);
+            let folder = perch_core::config::expand_home_in(&typed, home);
             if !folder.is_dir() {
                 return Err(format!("There is no folder at {}", folder.display()));
             }
@@ -16630,7 +16677,7 @@ async fn remove_repository(ctx: &Ctx, identity: &str, path: &Path) -> Result<(),
     let Some(entry) = config.entry(identity) else {
         return Ok(());
     };
-    match perch_github::remove_repo(path, entry) {
+    match perch_core::remove_repo(path, entry) {
         Ok(true) => {}
         Ok(false) => {
             return Err(format!(
@@ -17288,7 +17335,7 @@ struct ReviewContext {
     /// The description, once the discussion has been fetched.
     body: Option<String>,
     /// The issue and its comments, for a question about an issue.
-    issue: Option<Arc<(perch_github::Issue, Vec<perch_github::IssueComment>)>>,
+    issue: Option<Arc<(perch_core::Issue, Vec<perch_core::IssueComment>)>>,
     /// Exact retained snapshot shown by History. Normal live views leave
     /// this empty and may only use an exact range match as a projection
     /// target.
@@ -17678,9 +17725,9 @@ async fn look_at_subjects(ctx: &Ctx) {
             thread.subject_snapshot.as_ref().is_some_and(|snapshot| {
                 matches!(
                     snapshot.state,
-                    perch_github::SubjectState::PrOpen
-                        | perch_github::SubjectState::PrDraft
-                        | perch_github::SubjectState::IssueOpen
+                    perch_core::SubjectState::PrOpen
+                        | perch_core::SubjectState::PrDraft
+                        | perch_core::SubjectState::IssueOpen
                 )
             }) && rechecked
                 .get(&thread.id)
@@ -18006,7 +18053,7 @@ async fn refresh_open_pull_details(
 async fn refresh_open_issue(
     ctx: &Ctx,
     item_id: &str,
-    issue: &perch_github::Issue,
+    issue: &perch_core::Issue,
     discussion_generation: u64,
 ) -> Option<bool> {
     let source = IssueSource::for_repo(ctx, &issue.repo, issue.number)?;
@@ -18084,9 +18131,9 @@ async fn refresh_open_issue(
 fn install_fetched_issue(
     ctx: &Ctx,
     item_id: &str,
-    mut fetched: perch_github::Issue,
+    mut fetched: perch_core::Issue,
     read_nodes: bool,
-) -> Option<perch_github::Issue> {
+) -> Option<perch_core::Issue> {
     let mut item = ctx.item(item_id)?;
     let current = item.issue()?;
     if current.repo != fetched.repo || current.number != fetched.number {
@@ -18177,7 +18224,7 @@ fn keep_issue_discussion(ctx: &Ctx, item_id: &str, discussion: &perch_core::Disc
 /// request's repository and head branch. A run on any other branch waits
 /// until the reader opens it.
 async fn refresh_open_checks(ctx: &Ctx, thread: &Thread) {
-    let Some(query) = perch_github::WorkflowRunQuery::from_thread(thread) else {
+    let Some(query) = perch_forge_github::WorkflowRunQuery::from_thread(thread) else {
         return;
     };
     let open = ctx.slot.lock().ok().and_then(|g| {
@@ -19358,7 +19405,7 @@ async fn open_subject(
     number: u64,
     navigation_id: u64,
 ) -> bool {
-    if perch_github::is_local(repo.as_str()) {
+    if perch_core::is_local(repo.as_str()) {
         ctx.send_navigation_event(
             navigation_id,
             Event::ReviewFailed {
@@ -20675,7 +20722,7 @@ async fn count_divergence(git: &perch_git::cmd::Git, item: &mut Item) -> bool {
         return false;
     };
     if let Some(checkout) = item.checkout.as_mut() {
-        checkout.divergence = Some(perch_github::Divergence {
+        checkout.divergence = Some(perch_core::Divergence {
             head,
             pr_head,
             ahead,
@@ -20775,7 +20822,7 @@ async fn open_own_checkout(
 async fn fetch_discussion(
     ctx: &Ctx,
     item_id: &str,
-    pr: &perch_github::PullRequest,
+    pr: &perch_core::PullRequest,
     discussion_generation: u64,
 ) -> bool {
     let Some(reader) = ForgeReader::new(ctx, &pr.repo, ItemKind::PullRequest, pr.number) else {
@@ -20834,7 +20881,7 @@ async fn fetch_discussion(
 fn publish_discussion(
     ctx: &Ctx,
     item_id: &str,
-    discussion: perch_github::Discussion,
+    discussion: perch_core::Discussion,
     fetched_at: Option<Timestamp>,
 ) {
     let views = ctx.views_for(item_id);
@@ -20862,7 +20909,7 @@ fn publish_discussion(
 
 /// The faces a discussion shows: whoever commented on the conversation
 /// or on a line.
-fn discussion_avatars(discussion: &perch_github::Discussion) -> Vec<String> {
+fn discussion_avatars(discussion: &perch_core::Discussion) -> Vec<String> {
     discussion
         .comments
         .iter()
@@ -20927,7 +20974,7 @@ async fn follow_moved_threads(ctx: &Ctx, item_id: &str, head: &str, worktree: &P
         if !changed {
             continue;
         }
-        let moved = if anchor.side == perch_github::Side::Right && !findings.contains(&thread.id) {
+        let moved = if anchor.side == perch_core::Side::Right && !findings.contains(&thread.id) {
             let read = |sha: &str| {
                 let rev = perch_git::Rev::Sha(sha.to_string());
                 async move {
@@ -20998,7 +21045,7 @@ async fn review_finding_followup(
             let observations = cache.list_finding_observations(&finding.id)?;
             let original = observations
                 .iter()
-                .find(|observation| observation.kind == perch_github::ObservationKind::Reported)
+                .find(|observation| observation.kind == perch_core::ObservationKind::Reported)
                 .or_else(|| observations.first())
                 .cloned();
             let original_snapshot = original
@@ -21061,8 +21108,8 @@ async fn review_finding_followup(
                 observation.snapshot_id == snapshot.id
                     && matches!(
                         observation.kind,
-                        perch_github::ObservationKind::Reported
-                            | perch_github::ObservationKind::VerifiedPresent
+                        perch_core::ObservationKind::Reported
+                            | perch_core::ObservationKind::VerifiedPresent
                     )
                     && (displayed_group_id.is_none()
                         || historical_attempts.contains(&observation.attempt_id))
@@ -21083,7 +21130,7 @@ async fn review_finding_followup(
                                 .is_some_and(|attempt_id| historical_attempts.contains(attempt_id))
                     })
                     .and_then(|mapping| {
-                        (mapping.status == perch_github::AnchorMappingStatus::Mapped)
+                        (mapping.status == perch_core::AnchorMappingStatus::Mapped)
                             .then(|| mapping.target_anchor.clone())
                             .flatten()
                     })
@@ -21243,7 +21290,7 @@ async fn review_finding_followup(
     }))
 }
 
-fn review_anchor_label(anchor: &perch_github::ReviewAnchor) -> String {
+fn review_anchor_label(anchor: &perch_core::ReviewAnchor) -> String {
     let lines = if anchor.start_line == anchor.end_line {
         anchor.start_line.to_string()
     } else {
@@ -21273,7 +21320,7 @@ fn bounded_review_text(value: &str, max_lines: usize, max_chars: usize) -> Strin
 async fn retained_excerpt(
     ctx: &Ctx,
     snapshot_id: &str,
-    anchor: &perch_github::ReviewAnchor,
+    anchor: &perch_core::ReviewAnchor,
     unavailable: impl FnOnce() -> String,
 ) -> Result<Option<String>, String> {
     let retained = ctx
@@ -21288,7 +21335,7 @@ async fn retained_excerpt(
     Ok(bytes.and_then(|bytes| finding_excerpt(&bytes, anchor)))
 }
 
-fn finding_excerpt(bytes: &[u8], anchor: &perch_github::ReviewAnchor) -> Option<String> {
+fn finding_excerpt(bytes: &[u8], anchor: &perch_core::ReviewAnchor) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     let lines = text.lines().collect::<Vec<_>>();
     let first = anchor.start_line.saturating_sub(4).max(1) as usize;
@@ -21388,7 +21435,7 @@ async fn ask_as(
     let thread = match existing {
         Some(t) => t,
         None => CommentThread {
-            id: perch_github::comments::new_id(),
+            id: perch_core::comments::new_id(),
             worktree_id: item_id.clone(),
             origin: ThreadOrigin::Local,
             remote_id: None,
@@ -21497,9 +21544,9 @@ async fn ask_as(
     } else {
         String::new()
     };
-    let request_id = perch_github::comments::new_id();
+    let request_id = perch_core::comments::new_id();
     let mut run = RunRecord {
-        id: perch_github::comments::new_id(),
+        id: perch_core::comments::new_id(),
         owner: RunOwner::Discussion {
             item_id: item_id.clone(),
             thread_id: thread.id.clone(),
@@ -21822,7 +21869,7 @@ async fn on_approval(
         .and_then(Result::ok)
         .unwrap_or_default();
     let line = crate::approvals::one_line(request);
-    if ctx.approvals_for(item_id, repo.as_str()) == perch_github::Approvals::Never {
+    if ctx.approvals_for(item_id, repo.as_str()) == perch_core::Approvals::Never {
         handle.answer(id, perch_agent::Decision::Allow);
         record_approval_step(
             ctx,
@@ -22013,7 +22060,7 @@ async fn settle(ctx: &Ctx, run_id: &str, id: &str, how: Settle, only: Option<u64
         Settle::Answered(ApprovalAnswer::Always) => {
             let (grant_key, label) = crate::approvals::always(&pending.request);
             let grant = perch_cache::WorkGrantRecord {
-                id: perch_github::comments::new_id(),
+                id: perch_core::comments::new_id(),
                 repo: pending.repo.clone(),
                 key: grant_key,
                 label,
@@ -22159,7 +22206,7 @@ async fn record_work(ctx: &Ctx, run: &RunRecord, side: WorkSide) {
 /// cut off, but not one the reader stopped or cancelled, or one Perch's
 /// quitting ended. A Work run says how many files it changed.
 async fn record_run_activity(ctx: &Ctx, item_id: &str, run: &RunRecord) {
-    use perch_github::{ActivityEvent, ActivityOutcome};
+    use perch_core::{ActivityEvent, ActivityOutcome};
     let outcome = match run.status {
         RunStatus::Completed => ActivityOutcome::Completed,
         RunStatus::Failed => ActivityOutcome::Failed,
@@ -22274,7 +22321,7 @@ fn work_setup(
     backend: perch_agent::Backend,
     committer: bool,
     sandbox: bool,
-) -> Result<(perch_agent::Mode, String, perch_github::Approvals), String> {
+) -> Result<(perch_agent::Mode, String, perch_core::Approvals), String> {
     let (config, viewer) = author_context(ctx, item);
     if !committer && !crate::items::work_allowed(item, viewer.as_deref()) {
         return Err("Work runs only on your own worktrees and pull requests".into());
@@ -22291,7 +22338,7 @@ fn work_setup(
         commit: crate::approvals::commits_granted(&grants),
         trust: repo.is_some_and(|r| r.work.trust),
         // Under `never` every request comes to Perch, which allows it.
-        auto_review: approvals == perch_github::Approvals::Auto,
+        auto_review: approvals == perch_core::Approvals::Auto,
     };
     // Codex's profile has no allowlist, so it starts with no network
     // whatever the grant says, and asks for each host.
@@ -22546,7 +22593,7 @@ fn discussion_archive(
     ctx: &Ctx,
     item_id: &str,
     pull_request: Option<&PullRequest>,
-    issue: Option<&perch_github::Issue>,
+    issue: Option<&perch_core::Issue>,
     head_sha: &str,
 ) -> Option<perch_knowledge::discussion::DiscussionArchive> {
     if pull_request.is_none() && issue.is_none() {
@@ -23245,7 +23292,7 @@ async fn execute_question(
 
     if final_run.status == RunStatus::Completed {
         let reply = CommentMessage {
-            id: perch_github::comments::new_id(),
+            id: perch_core::comments::new_id(),
             thread_id: thread.id.clone(),
             origin: ThreadOrigin::Local,
             author: Author::Agent {
@@ -23305,7 +23352,7 @@ fn steer_run(ctx: &Ctx, run_id: &str, text: String) {
     let stored = append_stored_event(
         ctx,
         run_id,
-        &format!("steer-{}", perch_github::comments::new_id()),
+        &format!("steer-{}", perch_core::comments::new_id()),
         StoredRunEvent::Steer { text: text.clone() },
     );
     match stored {
@@ -23681,7 +23728,7 @@ async fn retry_run(ctx: &Ctx, old_run_id: &str) {
     };
     let now = Timestamp::now();
     let run = RunRecord {
-        id: perch_github::comments::new_id(),
+        id: perch_core::comments::new_id(),
         owner: RunOwner::Discussion {
             item_id: item_id.clone(),
             thread_id: thread_id.clone(),
@@ -23900,14 +23947,14 @@ async fn github_anchor(
     let (from, from_path, to, to_path) = match anchor.side {
         // GitHub's left of a renamed file is the merge base's under the
         // name it had there.
-        perch_github::Side::Left => (
+        perch_core::Side::Left => (
             left,
             picked.base_path.clone(),
             merge_base.clone(),
             file.and_then(|f| f.path_on(perch_git::DiffSide::Left))
                 .map_or_else(|| picked.base_path.clone(), str::to_string),
         ),
-        perch_github::Side::Right => (right, anchor.path.clone(), head.clone(), head_path.clone()),
+        perch_core::Side::Right => (right, anchor.path.clone(), head.clone(), head_path.clone()),
     };
     let git = ctx.preparer.git();
     let read = |rev: perch_git::Rev, path: String| {
@@ -23969,11 +24016,11 @@ async fn github_anchor(
     }
     match anchor.side {
         // On its own commit already, which `anchor_on` named.
-        perch_github::Side::Right if commit == anchor.commit_sha => Ok(anchor),
-        perch_github::Side::Right => Err(nowhere()),
-        perch_github::Side::Left => {
+        perch_core::Side::Right if commit == anchor.commit_sha => Ok(anchor),
+        perch_core::Side::Right => Err(nowhere()),
+        perch_core::Side::Left => {
             anchor.path = from_path;
-            anchor.side = perch_github::Side::Right;
+            anchor.side = perch_core::Side::Right;
             anchor.commit_sha = commit;
             Ok(anchor)
         }
@@ -24023,7 +24070,7 @@ fn write_draft(
     }
     let now = Timestamp::now();
     let draft = |thread_id: String| CommentMessage {
-        id: perch_github::comments::new_id(),
+        id: perch_core::comments::new_id(),
         thread_id,
         origin: ThreadOrigin::Remote,
         author: Author::User,
@@ -24058,7 +24105,7 @@ fn write_draft(
             let Some(anchor) = anchor else {
                 return Err("A comment for GitHub needs lines to go on".into());
             };
-            let id = perch_github::comments::new_id();
+            let id = perch_core::comments::new_id();
             let thread = CommentThread {
                 id: id.clone(),
                 worktree_id: item_id.to_string(),
@@ -24221,11 +24268,11 @@ async fn load_code_preview(
         return match String::from_utf8(bytes) {
             Ok(text) => {
                 let (start_line, focus_start, focus_end, lines, total_lines) =
-                    perch_github::link_preview::slice_lines(
+                    perch_forge::preview::slice_lines(
                         &text,
                         line,
                         end_line,
-                        perch_github::link_preview::PREVIEW_CODE_LINES,
+                        perch_forge::preview::PREVIEW_CODE_LINES,
                     );
                 CodePreviewAnswer::Found(CodePreview {
                     path: path.to_string(),
@@ -24309,11 +24356,11 @@ async fn load_code_preview(
     match text {
         Ok(text) => {
             let (start_line, focus_start, focus_end, lines, total_lines) =
-                perch_github::link_preview::slice_lines(
+                perch_forge::preview::slice_lines(
                     &text,
                     line,
                     end_line,
-                    perch_github::link_preview::PREVIEW_CODE_LINES,
+                    perch_forge::preview::PREVIEW_CODE_LINES,
                 );
             CodePreviewAnswer::Found(CodePreview {
                 path: path.to_string(),
@@ -25323,7 +25370,7 @@ fn close_window(ctx: Ctx) {
 /// Where Perch installs the servers that belong to no toolchain:
 /// `~/.perch/servers`.
 fn servers_dir() -> PathBuf {
-    perch_github::config::perch_home().join("servers")
+    perch_core::config::perch_home().join("servers")
 }
 
 /// Remove what a language server kept for a worktree that's gone: jdtls's
@@ -25886,8 +25933,8 @@ pub fn build_loaded_file(
 type SharedCache = Option<Arc<std::sync::Mutex<Cache>>>;
 
 fn open_cache_for_app(events: &EventSender<Event>) -> SharedCache {
-    let path = perch_github::config::db_path()?;
-    let avatars = perch_github::config::avatar_dir();
+    let path = perch_core::config::db_path()?;
+    let avatars = perch_core::config::avatar_dir();
     match Cache::open_with_outcome(&path, avatars) {
         Ok((cache, outcome)) => {
             if let CacheOpen::Migrated { from, to } = outcome {
@@ -26271,7 +26318,7 @@ mod tests {
         }
     }
 
-    use perch_github::{Reason, Repository, Subject, SubjectKind};
+    use perch_core::{Reason, Repository, Subject, SubjectKind};
 
     pub(super) fn thread(id: &str, title: &str) -> Thread {
         Thread {
@@ -26412,16 +26459,16 @@ mod tests {
     /// A `[[repo]]` with `github = "owner/repo"`, resolved from the file.
     /// Field by field: the entry's identity is a field of its own, and a
     /// private one, so the struct cannot be spelled out from here.
-    fn github_repo(slug: &str) -> perch_github::RepoConfig {
-        let mut repo = perch_github::RepoConfig::default();
+    fn github_repo(slug: &str) -> perch_core::RepoConfig {
+        let mut repo = perch_core::RepoConfig::default();
         repo.github = Some(slug.to_string());
         repo
     }
 
     /// A `[[repo]]` with a root and no GitHub remote, resolved the way the
     /// startup scan resolves one: `local/<name>`.
-    fn local_repo(name: &str) -> perch_github::RepoConfig {
-        let mut repo = perch_github::RepoConfig::default();
+    fn local_repo(name: &str) -> perch_core::RepoConfig {
+        let mut repo = perch_core::RepoConfig::default();
         repo.root = Some(format!("/x/{name}"));
         repo.resolve(None);
         repo
@@ -26430,7 +26477,7 @@ mod tests {
     fn ctx_declaring(
         dir: &Path,
         base: &str,
-        repos: Vec<perch_github::RepoConfig>,
+        repos: Vec<perch_core::RepoConfig>,
     ) -> (Ctx, Receiver<Event>) {
         let (events, received) = std::sync::mpsc::channel();
         let mut cache = Cache::open(&dir.join("perch.db"), None).unwrap();
@@ -26462,7 +26509,7 @@ mod tests {
             })),
             credentials: Arc::new(Credentials {
                 resolve: Box::new(|_| None),
-                build: Box::new(|_| Err(perch_github::Error::Network("no builder".into()))),
+                build: Box::new(|_| Err(perch_forge_github::Error::Network("no builder".into()))),
             }),
             preparer: Arc::new(Preparer::new(Store::new(dir.join("store")), None)),
             cache,
@@ -28665,12 +28712,12 @@ mod tests {
                 };
                 // No faces: fetching one needs the runtime, and the poll
                 // is on a plain thread.
-                thread.subject_snapshot = Some(perch_github::SubjectSnapshot {
+                thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                     closed_at: None,
                     closed_by: None,
                     author_login: "someone".into(),
                     author_avatar_url: String::new(),
-                    state: perch_github::SubjectState::PrOpen,
+                    state: perch_core::SubjectState::PrOpen,
                     churn: None,
                     review_requested: false,
                     participants: None,
@@ -28806,13 +28853,13 @@ mod tests {
             merge_message: Default::default(),
             cross_repository: false,
             maintainer_can_modify: false,
-            allowed_merge_methods: perch_github::MergeMethods {
+            allowed_merge_methods: perch_core::MergeMethods {
                 merge: true,
                 squash: true,
                 rebase: true,
             },
-            checks: perch_github::Checks {
-                state: perch_github::CheckState::Passing,
+            checks: perch_core::Checks {
+                state: perch_core::CheckState::Passing,
                 url: None,
                 runs: Vec::new(),
             },
@@ -28830,9 +28877,49 @@ mod tests {
                 "h7",
                 MergeMethod::Squash,
                 false,
+                false
             ),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn a_forge_without_auto_merge_refuses_the_merge_command_before_network_io() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, calls) = serve_by_method(|_, _, _| ("500 Unexpected", String::new()));
+        let (ctx, events) = ctx(temp.path(), &base, &[]);
+        let cfg = Config::parse(&format!(
+            r#"
+            [forge.providers.bb]
+            kind="bitbucket_cloud"
+            host="bitbucket.org"
+            api_url="{base}"
+            [forge.providers.bb.auth]
+            token="fixture"
+        "#
+        ))
+        .unwrap();
+        ctx.replace_config(cfg);
+        let mut pull = pull_request(7);
+        pull.repo = "bitbucket.org/team/r".parse().unwrap();
+        let mut item = Item::new(&pull.repo, Timestamp::now());
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pull.clone()));
+        open_in_slot_at(&ctx, &item, &pull.head_sha);
+        merge_open_pull_request(
+            &ctx,
+            11,
+            &item.id,
+            &pull.repo,
+            7,
+            &pull.head_sha,
+            MergeMethod::Merge,
+            false,
+            true,
+            None,
+        )
+        .await;
+        assert!(events.try_iter().any(|event| matches!(event, Event::PullRequestMergeFailed { attempt_id: 11, message, .. } if message.contains("does not support auto-merge"))));
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -28847,6 +28934,7 @@ mod tests {
             "h7",
             MergeMethod::Merge,
             false,
+            false
         )
         .unwrap_err()
         .contains("requirements"));
@@ -28862,6 +28950,7 @@ mod tests {
                 "h7",
                 MergeMethod::Merge,
                 true,
+                false
             ),
             Ok(())
         );
@@ -28881,6 +28970,7 @@ mod tests {
             "h7",
             MergeMethod::Rebase,
             true,
+            false
         )
         .unwrap_err()
         .contains("conflicts"));
@@ -28894,6 +28984,7 @@ mod tests {
             "h7",
             MergeMethod::Rebase,
             false,
+            false
         )
         .unwrap_err()
         .contains("the worktree is at old-head, not the pull request's head h7"));
@@ -28913,6 +29004,7 @@ mod tests {
             "h7",
             MergeMethod::Squash,
             false,
+            false
         )
         .unwrap_err()
         .contains("new commits moved the pull request from h7 to h8"));
@@ -28931,6 +29023,7 @@ mod tests {
             "h6",
             MergeMethod::Squash,
             false,
+            false
         )
         .unwrap_err()
         .contains("Perch read the pull request at h7, not the h6 confirmed"));
@@ -28949,6 +29042,7 @@ mod tests {
             "h7",
             MergeMethod::Squash,
             false,
+            false
         )
         .unwrap_err()
         .contains("disabled"));
@@ -28960,6 +29054,7 @@ mod tests {
             "h7",
             MergeMethod::Merge,
             false,
+            false
         )
         .unwrap_err()
         .contains("current review"));
@@ -29280,7 +29375,7 @@ mod tests {
                 path: "src/x.rs".into(),
                 start_line: 41,
                 line: 41,
-                side: perch_github::Side::Right,
+                side: perch_core::Side::Right,
                 commit_sha: commit.into(),
             }),
             body: format!("draft {id}"),
@@ -29356,7 +29451,7 @@ mod tests {
         let ranged = review_comment_draft(&ranged);
         assert_eq!(
             (ranged.anchor.start_line, ranged.anchor.start_side),
-            (Some(39), Some(perch_github::Side::Right))
+            (Some(39), Some(perch_core::Side::Right))
         );
     }
 
@@ -29413,7 +29508,7 @@ mod tests {
             ..draft_row(id, &format!("t-{id}"), &head, None, 0)
         };
         let at = |id: &str, start_line, line| {
-            on(id, "code.rs", perch_github::Side::Right, start_line, line)
+            on(id, "code.rs", perch_core::Side::Right, start_line, line)
         };
         let split = |in_review| SplitDrafts {
             in_review,
@@ -29430,15 +29525,15 @@ mod tests {
             at("hunk", 7, 13),
             at("below", 20, 20),
             at("across", 12, 15),
-            on("untouched", "same.rs", perch_github::Side::Right, 1, 1),
-            on("removed", "code.rs", perch_github::Side::Left, 10, 10),
+            on("untouched", "same.rs", perch_core::Side::Right, 1, 1),
+            on("removed", "code.rs", perch_core::Side::Left, 10, 10),
         ]);
         let repo_url = "https://github.com/a/b";
         let key = "a/b".parse().unwrap();
         let (forge, _) = ctx.forge_for_repo(&key).unwrap();
         drafts
             .in_review
-            .push(on("base", "code.rs", perch_github::Side::Left, 25, 26));
+            .push(on("base", "code.rs", perch_core::Side::Left, 25, 26));
         hold_back_outside_diff(
             &ctx,
             &checkout,
@@ -29546,7 +29641,7 @@ mod tests {
                 path: path.into(),
                 start_line: line,
                 line,
-                side: perch_github::Side::Right,
+                side: perch_core::Side::Right,
                 commit_sha: commit.into(),
             }),
             ..draft_row(id, &format!("t-{id}"), commit, root, 0)
@@ -29616,12 +29711,12 @@ mod tests {
         let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
         let looked = |mut thread: Thread| {
-            thread.subject_snapshot = Some(perch_github::SubjectSnapshot {
+            thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: None,
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
-                state: perch_github::SubjectState::PrOpen,
+                state: perch_core::SubjectState::PrOpen,
                 churn: Some((1, 1)),
                 review_requested: false,
                 participants: Some(vec![]),
@@ -29657,8 +29752,8 @@ mod tests {
                 .unwrap()
                 .state
         };
-        assert_eq!(state("7"), perch_github::SubjectState::PrMerged);
-        assert_eq!(state("8"), perch_github::SubjectState::PrOpen);
+        assert_eq!(state("7"), perch_core::SubjectState::PrMerged);
+        assert_eq!(state("8"), perch_core::SubjectState::PrOpen);
         // The next look asks when, for marking it Done on GitHub.
         assert!(ctx.notifications.lock().unwrap()[0].wants_snapshot());
         assert!(ctx.asked_subjects.lock().unwrap().is_empty());
@@ -29672,7 +29767,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .state,
-            perch_github::SubjectState::PrMerged,
+            perch_core::SubjectState::PrMerged,
             "kept for the next launch"
         );
     }
@@ -29688,12 +29783,12 @@ mod tests {
         let mut about = thread("7", "seven");
         about.subject.kind = SubjectKind::Issue;
         about.subject.url = Some("https://api.github.com/repos/a/b/issues/7".into());
-        about.subject_snapshot = Some(perch_github::SubjectSnapshot {
+        about.subject_snapshot = Some(perch_core::SubjectSnapshot {
             closed_at: None,
             closed_by: None,
             author_login: "rohan".into(),
             author_avatar_url: String::new(),
-            state: perch_github::SubjectState::IssueOpen,
+            state: perch_core::SubjectState::IssueOpen,
             churn: None,
             review_requested: false,
             participants: Some(vec![]),
@@ -29710,7 +29805,7 @@ mod tests {
         let threads = ctx.notifications.lock().unwrap().clone();
         assert_eq!(
             threads[0].subject_snapshot.as_ref().unwrap().state,
-            perch_github::SubjectState::IssueClosed
+            perch_core::SubjectState::IssueClosed
         );
     }
 
@@ -29720,7 +29815,7 @@ mod tests {
             &"a/b".parse().unwrap(),
             "2026-09-10T00:00:00Z".parse().unwrap(),
         );
-        item.subject = Some(ItemSubject::Issue(perch_github::Issue {
+        item.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -29956,7 +30051,7 @@ mod tests {
         };
 
         let older_read = ctx.discussion_requests.begin(&item.id);
-        let fixed = perch_github::EditedComment {
+        let fixed = perch_forge_github::EditedComment {
             body: "fixed".into(),
             updated_at: None,
         };
@@ -30320,7 +30415,7 @@ mod tests {
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_editable_issue(&ctx, 8);
         open_issue_in_slot(&ctx, &item);
-        let posted = perch_github::IssueComment {
+        let posted = perch_core::IssueComment {
             id: 2,
             node_id: "IC_2".into(),
             user: "chris".into(),
@@ -30382,7 +30477,7 @@ mod tests {
         two_windows(&ctx);
         let item = store_editable_issue(&ctx, 8);
         open_issue_in_slot(&ctx.for_window(2), &item);
-        let posted = perch_github::IssueComment {
+        let posted = perch_core::IssueComment {
             id: 2,
             node_id: "IC_2".into(),
             user: "chris".into(),
@@ -30514,7 +30609,7 @@ mod tests {
             .await
             .unwrap();
         edited.store(true, std::sync::atomic::Ordering::SeqCst);
-        let fixed = perch_github::EditedComment {
+        let fixed = perch_forge_github::EditedComment {
             body: "fixed".into(),
             updated_at: None,
         };
@@ -30574,7 +30669,7 @@ mod tests {
         let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
         ctx.with_cache(|cache| {
-            cache.store_discussion(&item.id, &perch_github::Discussion::default())
+            cache.store_discussion(&item.id, &perch_core::Discussion::default())
         })
         .unwrap()
         .unwrap();
@@ -31628,7 +31723,7 @@ while True:
         open_in_slot(&ctx.for_window(2), &item);
 
         // From the worker's own context, as a poll would.
-        publish_discussion(&ctx, &item.id, perch_github::Discussion::default(), None);
+        publish_discussion(&ctx, &item.id, perch_core::Discussion::default(), None);
 
         let sent: Vec<_> = received.try_iter().collect();
         assert!(sent.iter().any(|(window, event)| *window == 2
@@ -31651,13 +31746,13 @@ while True:
 
     /// A kept discussion with one conversation comment, `IC_1`.
     fn store_commented_discussion(ctx: &Ctx, item: &Item) {
-        let discussion = perch_github::Discussion {
+        let discussion = perch_core::Discussion {
             node_id: match &item.subject {
                 Some(ItemSubject::PullRequest(pr)) => format!("PR_{}", pr.number),
                 Some(ItemSubject::Issue(issue)) => issue.node_id.clone(),
                 _ => String::new(),
             },
-            comments: vec![perch_github::IssueComment {
+            comments: vec![perch_core::IssueComment {
                 id: 1,
                 node_id: "IC_1".into(),
                 user: "chris".into(),
@@ -31782,7 +31877,7 @@ while True:
             .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].mode, RunMode::Work);
-        assert_eq!(runs[0].approvals, Some(perch_github::Approvals::Auto));
+        assert_eq!(runs[0].approvals, Some(perch_core::Approvals::Auto));
         assert_eq!(runs[0].status, RunStatus::Completed, "{:?}", runs[0].error);
         let args = std::fs::read_to_string(dir.path().join("args-1")).unwrap();
         assert!(args.contains("\"autoAllowBashIfSandboxed\":true"), "{args}");
@@ -32026,7 +32121,7 @@ while True:
     /// is refused.
     #[tokio::test]
     async fn work_on_a_finding_goes_in_the_live_worktree() {
-        use perch_github::{
+        use perch_core::{
             FindingSeverity, FindingTarget, NewFinding, NewObservation, NewReviewerAttempt,
             ObservationKind, ReconciledObservation, ReviewAdmission, ReviewAnchor, ReviewEvidence,
             ReviewIngestion, ReviewResultKind, ReviewSnapshot, ReviewThreadMessage,
@@ -32132,7 +32227,7 @@ while True:
                         anchor: Some(ReviewAnchor {
                             snapshot_id: "s1".into(),
                             path: "src/writer.rs".into(),
-                            side: perch_github::comments::Side::Right,
+                            side: perch_core::comments::Side::Right,
                             start_line: 464,
                             end_line: 464,
                             commit_sha: "h".into(),
@@ -32229,7 +32324,7 @@ while True:
             let mut item = load();
             let mut pr = pull_request(7);
             pr.head_sha = head.to_string();
-            item.subject = Some(perch_github::ItemSubject::PullRequest(pr));
+            item.subject = Some(perch_core::ItemSubject::PullRequest(pr));
             ctx.with_cache(|c| c.update_item(&item).unwrap());
         };
         let pushed = git(&worktree, &["rev-parse", "HEAD"]);
@@ -32716,20 +32811,20 @@ while True:
         };
 
         // A line the merge base has too is that line of it.
-        let moved = github_anchor(&ctx, &item.id, &since, anchor(perch_github::Side::Left, 1))
+        let moved = github_anchor(&ctx, &item.id, &since, anchor(perch_core::Side::Left, 1))
             .await
             .unwrap();
-        assert_eq!(moved, anchor(perch_github::Side::Left, 1));
+        assert_eq!(moved, anchor(perch_core::Side::Left, 1));
         // One only the earlier push had stays on that push's commit.
-        let kept = github_anchor(&ctx, &item.id, &since, anchor(perch_github::Side::Left, 2))
+        let kept = github_anchor(&ctx, &item.id, &since, anchor(perch_core::Side::Left, 2))
             .await
             .unwrap();
         assert_eq!(
             kept,
             Anchor {
-                side: perch_github::Side::Right,
+                side: perch_core::Side::Right,
                 commit_sha: looked,
-                ..anchor(perch_github::Side::Right, 2)
+                ..anchor(perch_core::Side::Right, 2)
             }
         );
 
@@ -32745,16 +32840,16 @@ while True:
             &ctx,
             &item.id,
             &uncommitted,
-            anchor(perch_github::Side::Right, 3),
+            anchor(perch_core::Side::Right, 3),
         )
         .await
         .unwrap();
-        assert_eq!(moved, anchor(perch_github::Side::Right, 2));
+        assert_eq!(moved, anchor(perch_core::Side::Right, 2));
         assert!(github_anchor(
             &ctx,
             &item.id,
             &uncommitted,
-            anchor(perch_github::Side::Right, 1)
+            anchor(perch_core::Side::Right, 1)
         )
         .await
         .is_err());
@@ -32766,10 +32861,10 @@ while True:
             source: Some("new\none\ny".into()),
             ..uncommitted
         };
-        let moved = github_anchor(&ctx, &item.id, &shown, anchor(perch_github::Side::Right, 3))
+        let moved = github_anchor(&ctx, &item.id, &shown, anchor(perch_core::Side::Right, 3))
             .await
             .unwrap();
-        assert_eq!(moved, anchor(perch_github::Side::Right, 2));
+        assert_eq!(moved, anchor(perch_core::Side::Right, 2));
     }
 
     #[tokio::test]
@@ -32814,7 +32909,7 @@ while True:
             source: None,
         };
 
-        for side in [perch_github::Side::Left, perch_github::Side::Right] {
+        for side in [perch_core::Side::Left, perch_core::Side::Right] {
             let moved = github_anchor(&ctx, &item.id, &picked, anchor("one.txt", side, 1))
                 .await
                 .unwrap();
@@ -32824,11 +32919,11 @@ while True:
             &ctx,
             &item.id,
             &picked,
-            anchor("one.txt", perch_github::Side::Right, 2),
+            anchor("one.txt", perch_core::Side::Right, 2),
         )
         .await
         .unwrap();
-        assert_eq!(moved, anchor("three.txt", perch_github::Side::Right, 2));
+        assert_eq!(moved, anchor("three.txt", perch_core::Side::Right, 2));
     }
 
     /// A suggestion put in the file under Branch, which shows the head
@@ -33217,9 +33312,9 @@ read eof || true
             dir.path(),
             r#"{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git push","dangerouslyDisableSandbox":true}}"#,
         );
-        let mut repo = perch_github::RepoConfig::default();
+        let mut repo = perch_core::RepoConfig::default();
         repo.github = Some("a/b".into());
-        repo.work.approvals = Some(perch_github::Approvals::Never);
+        repo.work.approvals = Some(perch_core::Approvals::Never);
         config.repo.push(repo);
         ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
         let worktree = dir.path().join("worktree");
@@ -33424,9 +33519,9 @@ read eof || true
             dir.path(),
             r#"{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git push","dangerouslyDisableSandbox":true}}"#,
         );
-        let mut repo = perch_github::RepoConfig::default();
+        let mut repo = perch_core::RepoConfig::default();
         repo.github = Some("a/b".into());
-        repo.work.approvals = Some(perch_github::Approvals::Never);
+        repo.work.approvals = Some(perch_core::Approvals::Never);
         config.repo.push(repo);
         ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
         ctx.approval_timeout = Duration::from_millis(200);
@@ -33435,7 +33530,7 @@ read eof || true
         let item = work_branch(&ctx, &worktree);
         assert_eq!(
             ctx.approvals_for(&item.id, "a/b"),
-            perch_github::Approvals::Never
+            perch_core::Approvals::Never
         );
 
         // Ask me on the item, over the repository's never: the request
@@ -33443,7 +33538,7 @@ read eof || true
         ctx.approval_picks
             .lock()
             .unwrap()
-            .insert(item.id.clone(), perch_github::Approvals::Ask);
+            .insert(item.id.clone(), perch_core::Approvals::Ask);
         ctx.send_work_approvals();
         let heard = received.try_iter().find_map(|e| match e {
             Event::WorkApprovals(a) => Some(a),
@@ -33451,7 +33546,7 @@ read eof || true
         });
         assert_eq!(
             heard.map(|a| a.for_item(&item.id, "a/b")),
-            Some(perch_github::Approvals::Ask)
+            Some(perch_core::Approvals::Ask)
         );
         ask(
             &ctx,
@@ -33478,7 +33573,7 @@ read eof || true
         // Another item in the repository keeps config's level.
         assert_eq!(
             ctx.approvals_for("another", "a/b"),
-            perch_github::Approvals::Never
+            perch_core::Approvals::Never
         );
     }
 
@@ -33651,12 +33746,10 @@ read eof || true
         let external = ctx.preparer.store().root().join("knowledge/discord");
         std::fs::create_dir_all(&external).unwrap();
         let mut config = (*ctx.config()).clone();
-        config
-            .knowledge
-            .push(perch_github::config::KnowledgeSource {
-                dir: "discord".into(),
-                repos: Some(vec![item.repo.to_string()]),
-            });
+        config.knowledge.push(perch_core::config::KnowledgeSource {
+            dir: "discord".into(),
+            repos: Some(vec![item.repo.to_string()]),
+        });
         ctx.replace_config(config);
         let exporter = ctx.knowledge.start(ctx.item_lifecycle.clone());
         let archive = tokio::time::timeout(Duration::from_secs(5), async {
@@ -33737,7 +33830,7 @@ read eof || true
             path: "src/x.rs".into(),
             start_line: 45,
             line: 45,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h7".into(),
         };
         let context_root = crate::context::root(ctx.preparer.store().root());
@@ -33796,7 +33889,7 @@ read eof || true
         let mut discussion = ctx
             .with_cache(|c| c.load_discussion(&item.id).unwrap().unwrap().1)
             .unwrap();
-        discussion.comments.push(perch_github::IssueComment {
+        discussion.comments.push(perch_core::IssueComment {
             id: 5,
             node_id: String::new(),
             user: "carol".into(),
@@ -33919,8 +34012,8 @@ read eof || true
     /// A kept discussion with one review comment on a line, `PRRC_31`,
     /// which the cache keeps as the thread `gh-31`.
     fn store_line_commented_discussion(ctx: &Ctx, item: &Item) {
-        let discussion = perch_github::Discussion {
-            review_comments: vec![perch_github::ReviewComment {
+        let discussion = perch_core::Discussion {
+            review_comments: vec![perch_core::ReviewComment {
                 id: 31,
                 node_id: "PRRC_31".into(),
                 pull_request_review_id: Some(9),
@@ -33937,7 +34030,7 @@ read eof || true
                 commit_id: String::new(),
                 original_commit_id: String::new(),
                 diff_hunk: String::new(),
-                side: perch_github::Side::Right,
+                side: perch_core::Side::Right,
                 created_at: "2026-09-16T11:38:00Z".parse().unwrap(),
                 updated_at: None,
                 html_url: String::new(),
@@ -34025,7 +34118,7 @@ read eof || true
             path: "src/x.rs".into(),
             start_line: start,
             line,
-            side: perch_github::Side::Right,
+            side: perch_core::Side::Right,
             commit_sha: "h".into(),
         }
     }
@@ -34365,7 +34458,7 @@ read eof || true
         store_line_commented_discussion(ctx, item);
         ctx.with_cache(|c| {
             let mut kept = c.load_discussion(&item.id).unwrap().unwrap().1;
-            kept.review_threads = vec![perch_github::ReviewThreadState {
+            kept.review_threads = vec![perch_core::ReviewThreadState {
                 node_id: "PRRT_31".into(),
                 root_comment_id: 31,
                 resolved,
@@ -34974,7 +35067,7 @@ read eof || true
                     path: path.into(),
                     start_line: line,
                     line,
-                    side: perch_github::Side::Right,
+                    side: perch_core::Side::Right,
                     commit_sha: head.clone(),
                 }),
                 outdated: false,
@@ -35528,7 +35621,7 @@ read eof || true
                 )
             }
         });
-        let mut private_repo = perch_github::RepoConfig::default();
+        let mut private_repo = perch_core::RepoConfig::default();
         private_repo.forge = Some("github".into());
         private_repo.path = Some("acme/rocket".into());
         let (ctx, received) = ctx_declaring(dir.path(), &base, vec![private_repo]);
@@ -36565,7 +36658,7 @@ read eof || true
             &issue.id,
             12,
             " Won't do ",
-            perch_github::IssueCloseReason::NotPlanned,
+            perch_core::IssueCloseReason::NotPlanned,
         )
         .await;
 
@@ -36685,7 +36778,7 @@ read eof || true
         change_state(
             &ctx,
             &issue.id,
-            StateChange::CloseIssue(perch_github::IssueCloseReason::Completed),
+            StateChange::CloseIssue(perch_core::IssueCloseReason::Completed),
         )
         .await;
         assert!(!ctx.item(&issue.id).unwrap().issue().unwrap().is_open());
@@ -36811,7 +36904,7 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
-        let discussion = perch_github::Discussion {
+        let discussion = perch_core::Discussion {
             comment_refs: Default::default(),
             viewer_can_update: false,
             node_id: String::new(),
@@ -37200,12 +37293,12 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let open = |mut thread: Thread| {
-            thread.subject_snapshot = Some(perch_github::SubjectSnapshot {
+            thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: None,
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
-                state: perch_github::SubjectState::PrOpen,
+                state: perch_core::SubjectState::PrOpen,
                 churn: Some((12, 3)),
                 review_requested: false,
                 participants: Some(vec![]),
@@ -37239,8 +37332,8 @@ read eof || true
         // Launch: every open row is looked at once.
         look_at_subjects(&ctx).await;
         assert_eq!(paths.lock().unwrap().len(), 1);
-        assert_eq!(state("7"), perch_github::SubjectState::PrMerged);
-        assert_eq!(state("9"), perch_github::SubjectState::PrOpen);
+        assert_eq!(state("7"), perch_core::SubjectState::PrMerged);
+        assert_eq!(state("9"), perch_core::SubjectState::PrOpen);
 
         // Not again until the recheck is due.
         look_at_subjects(&ctx).await;
@@ -37394,11 +37487,11 @@ read eof || true
 
     /// A merged pull request's snapshot, merged by the reader, for a
     /// thread set down already looked at.
-    fn merged(closed_at: Timestamp) -> perch_github::SubjectSnapshot {
-        perch_github::SubjectSnapshot {
+    fn merged(closed_at: Timestamp) -> perch_core::SubjectSnapshot {
+        perch_core::SubjectSnapshot {
             author_login: "someone".into(),
             author_avatar_url: String::new(),
-            state: perch_github::SubjectState::PrMerged,
+            state: perch_core::SubjectState::PrMerged,
             churn: Some((1, 1)),
             review_requested: false,
             participants: Some(vec![]),
@@ -37871,13 +37964,13 @@ read eof || true
     #[test]
     fn a_closed_snapshot_without_its_time_wants_a_look() {
         for state in [
-            perch_github::SubjectState::PrMerged,
-            perch_github::SubjectState::PrClosed,
-            perch_github::SubjectState::IssueClosed,
-            perch_github::SubjectState::IssueNotPlanned,
+            perch_core::SubjectState::PrMerged,
+            perch_core::SubjectState::PrClosed,
+            perch_core::SubjectState::IssueClosed,
+            perch_core::SubjectState::IssueNotPlanned,
         ] {
             let mut closed = thread("7", "seven");
-            closed.subject_snapshot = Some(perch_github::SubjectSnapshot {
+            closed.subject_snapshot = Some(perch_core::SubjectSnapshot {
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
                 state,
@@ -37950,12 +38043,12 @@ read eof || true
         let threads = ctx.notifications.lock().unwrap().clone();
         assert_eq!(
             threads[0].subject_snapshot,
-            Some(perch_github::SubjectSnapshot {
+            Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: Some(String::new()),
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
-                state: perch_github::SubjectState::PrMerged,
+                state: perch_core::SubjectState::PrMerged,
                 churn: Some((12, 3)),
                 review_requested: false,
                 participants: Some(vec![]),
@@ -38071,7 +38164,7 @@ read eof || true
         let threads = ctx.notifications.lock().unwrap().clone();
         assert_eq!(
             threads[0].run_snapshot,
-            Some(perch_github::RunSnapshot {
+            Some(perch_core::RunSnapshot {
                 html_url: "https://github.com/a/b/actions/runs/2".into(),
                 at: threads[0].updated_at,
             })
@@ -38141,7 +38234,7 @@ read eof || true
         assert_eq!(paths.lock().unwrap().len(), asked + 2);
         assert_eq!(
             ctx.notifications.lock().unwrap()[0].run_snapshot,
-            Some(perch_github::RunSnapshot {
+            Some(perch_core::RunSnapshot {
                 html_url: "https://github.com/a/b/actions/runs/3".into(),
                 at: carried.updated_at,
             })
@@ -38266,9 +38359,9 @@ read eof || true
         let base = base.to_string();
         ctx.credentials = Arc::new(Credentials {
             resolve: Box::new(move |_| {
-                Some(perch_github::Token {
+                Some(perch_forge_github::Token {
                     value: token.into(),
-                    source: perch_github::TokenSource::GhCli,
+                    source: perch_forge_github::TokenSource::GhCli,
                 })
             }),
             build: Box::new(move |token| GitHub::with_base_uri(token, &base)),
@@ -38299,9 +38392,9 @@ read eof || true
         let (mut ctx, _received) = ctx(dir.path(), &base, &[]);
         ctx.credentials = Arc::new(Credentials {
             resolve: Box::new(|config| {
-                Some(perch_github::Token {
+                Some(perch_forge_github::Token {
                     value: config.token.clone()?,
-                    source: perch_github::TokenSource::ConfigFile,
+                    source: perch_forge_github::TokenSource::ConfigFile,
                 })
             }),
             build: Box::new(move |token| GitHub::with_base_uri(token, &base)),
@@ -38376,9 +38469,9 @@ read eof || true
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
-                Some(perch_github::Token {
+                Some(perch_forge_github::Token {
                     value: config.token.clone()?,
-                    source: perch_github::TokenSource::ConfigFile,
+                    source: perch_forge_github::TokenSource::ConfigFile,
                 })
             }),
             build: Box::new(move |token| GitHub::with_base_uri(token, &base)),
@@ -38674,7 +38767,7 @@ read eof || true
         assert_eq!(ids, ["working", "new", "review"]);
         assert!(more);
 
-        let cursor = perch_github::RunHistoryCursor {
+        let cursor = perch_core::RunHistoryCursor {
             ended_at: at(2),
             id: "review".into(),
         };
@@ -38901,8 +38994,8 @@ read eof || true
             .unwrap();
         assert!(matches!(
             checks,
-            Some(perch_github::Checks {
-                state: perch_github::CheckState::Failing { .. },
+            Some(perch_core::Checks {
+                state: perch_core::CheckState::Failing { .. },
                 ..
             })
         ));
@@ -39600,8 +39693,8 @@ esac
     }
 
     /// A `[[repo]]` with one root and, when given, a `github`.
-    fn rooted(github: Option<&str>, root: &Path) -> perch_github::RepoConfig {
-        let mut repo = perch_github::RepoConfig::default();
+    fn rooted(github: Option<&str>, root: &Path) -> perch_core::RepoConfig {
+        let mut repo = perch_core::RepoConfig::default();
         repo.github = github.map(str::to_string);
         repo.root = Some(root.to_string_lossy().into_owned());
         repo
@@ -40269,6 +40362,56 @@ esac
         assert_eq!(ctx.config().declared(), ["Acme/widgets", "local/notes"]);
     }
 
+    #[tokio::test]
+    async fn add_from_explicit_account_persists_it_for_a_reused_shared_host_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let (ctx, _received) = ctx_declaring(&home, &nowhere(), Vec::new());
+        let file = home.join("config.toml");
+        std::fs::write(
+            &file,
+            r#"
+            clone_root="~/Code"
+            [forge.providers.work]
+            kind="gitlab"
+            host="lab.example:8443"
+            web_base_path="/lab"
+            api_url="http://127.0.0.1:9/api/v4"
+            default=true
+            [forge.providers.other]
+            kind="gitlab"
+            host="lab.example:8443"
+            web_base_path="/lab"
+            api_url="http://127.0.0.1:9/api/v4"
+        "#,
+        )
+        .unwrap();
+        take_up_config(&ctx, &file).await;
+        let folder = home.join("Code/Widget");
+        root_with_branch(&folder, "feature");
+        git(
+            &folder,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://lab.example:8443/lab/Group/Sub/Widget.git",
+            ],
+        );
+        let key = RepoKey::new("lab.example:8443", "Group/Sub/Widget").unwrap();
+        assert_eq!(
+            ctx.config().forge_for_repo(&key).unwrap().id.as_str(),
+            "work"
+        );
+        let identity = add_repository_from(&ctx, "other:Group/Sub/Widget", &home, &file)
+            .await
+            .unwrap();
+        assert_eq!(identity, key.as_str());
+        let persisted = perch_core::Config::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(persisted.forge_for_repo(&key).unwrap().id.as_str(), "other");
+        assert_eq!(persisted.entry(&key).unwrap().root_path().unwrap(), folder);
+    }
+
     /// The Settings the backend sent, oldest first.
     fn settings_sent(events: &[Event]) -> Vec<SettingsFile> {
         events
@@ -40291,9 +40434,9 @@ esac
             &ctx,
             &config,
             vec![
-                perch_github::Setting::PollIntervalSecs(Some(120)),
-                perch_github::Setting::WorkBranchPrefix(Some("cr/".into())),
-                perch_github::Setting::LspMaxMemoryMb(Some(4096)),
+                perch_core::Setting::PollIntervalSecs(Some(120)),
+                perch_core::Setting::WorkBranchPrefix(Some("cr/".into())),
+                perch_core::Setting::LspMaxMemoryMb(Some(4096)),
             ],
         )
         .await;
@@ -40347,8 +40490,8 @@ esac
         settings::write(
             &ctx,
             &config,
-            vec![perch_github::Setting::AgentSandbox {
-                backend: perch_github::AgentBackend::Gemini,
+            vec![perch_core::Setting::AgentSandbox {
+                backend: perch_core::AgentBackend::Gemini,
                 sandbox: Some(false),
             }],
         )
@@ -40361,8 +40504,8 @@ esac
         settings::write(
             &ctx,
             &config,
-            vec![perch_github::Setting::AgentSandbox {
-                backend: perch_github::AgentBackend::Claude,
+            vec![perch_core::Setting::AgentSandbox {
+                backend: perch_core::AgentBackend::Claude,
                 sandbox: Some(false),
             }],
         )
@@ -40374,12 +40517,12 @@ esac
             &ctx,
             &config,
             vec![
-                perch_github::Setting::AgentSandbox {
-                    backend: perch_github::AgentBackend::Claude,
+                perch_core::Setting::AgentSandbox {
+                    backend: perch_core::AgentBackend::Claude,
                     sandbox: None,
                 },
-                perch_github::Setting::AgentSandbox {
-                    backend: perch_github::AgentBackend::Gemini,
+                perch_core::Setting::AgentSandbox {
+                    backend: perch_core::AgentBackend::Gemini,
                     sandbox: None,
                 },
             ],
@@ -40405,21 +40548,21 @@ esac
             &ctx,
             &config,
             vec![
-                perch_github::Setting::AgentModel(Some("sonnet".into())),
-                perch_github::Setting::AgentEffort {
-                    backend: perch_github::AgentBackend::Claude,
+                perch_core::Setting::AgentModel(Some("sonnet".into())),
+                perch_core::Setting::AgentEffort {
+                    backend: perch_core::AgentBackend::Claude,
                     effort: Some("max".into()),
                 },
-                perch_github::Setting::AgentEffort {
-                    backend: perch_github::AgentBackend::Gemini,
+                perch_core::Setting::AgentEffort {
+                    backend: perch_core::AgentBackend::Gemini,
                     effort: Some("medium".into()),
                 },
-                perch_github::Setting::AgentMaxConcurrentRuns {
-                    backend: perch_github::AgentBackend::Claude,
+                perch_core::Setting::AgentMaxConcurrentRuns {
+                    backend: perch_core::AgentBackend::Claude,
                     runs: Some(2),
                 },
-                perch_github::Setting::AgentMaxConcurrentRuns {
-                    backend: perch_github::AgentBackend::Gemini,
+                perch_core::Setting::AgentMaxConcurrentRuns {
+                    backend: perch_core::AgentBackend::Gemini,
                     runs: Some(3),
                 },
             ],
@@ -40435,9 +40578,9 @@ esac
         assert_eq!(agent.binary, "/opt/claude/bin/claude");
         assert_eq!(agent.binary_version.as_deref(), Some("2.1.0"));
         assert_eq!(agent.codex.models, ["gpt-6.1-sol"]);
-        assert_eq!(ctx.runs.free_slots_for(perch_github::CLAUDE_CODE), 2);
-        assert_eq!(ctx.runs.free_slots_for(perch_github::GEMINI), 3);
-        assert_eq!(ctx.runs.free_slots_for(perch_github::CODEX), 4);
+        assert_eq!(ctx.runs.free_slots_for(perch_core::CLAUDE_CODE), 2);
+        assert_eq!(ctx.runs.free_slots_for(perch_core::GEMINI), 3);
+        assert_eq!(ctx.runs.free_slots_for(perch_core::CODEX), 4);
         let events: Vec<Event> = received.try_iter().collect();
         let told = events
             .iter()
@@ -40577,7 +40720,7 @@ esac
         settings::write(
             &ctx,
             &config,
-            vec![perch_github::Setting::PollIntervalSecs(Some(60))],
+            vec![perch_core::Setting::PollIntervalSecs(Some(60))],
         )
         .await;
         assert_eq!(
@@ -40602,7 +40745,7 @@ esac
         let (mut ctx, received) = ctx_declaring(dir.path(), &nowhere(), Vec::new());
         ctx.settings = Arc::new(settings::Held::new(
             None,
-            perch_github::AgentConfig::default(),
+            perch_core::AgentConfig::default(),
             &[],
             None,
             |config| config.warnings.push("checked by the app".into()),
@@ -41317,7 +41460,7 @@ esac
     /// from GitHub's merge base, and then only on the head lines of a hunk.
     #[tokio::test]
     async fn a_finding_is_a_draft_only_on_the_open_pull_requests_diff() {
-        use perch_github::Side::{Left, Right};
+        use perch_core::Side::{Left, Right};
 
         async fn drafts(ctx: &Ctx, item_id: &str, snapshot: &perch_git::ReviewSnapshot) -> bool {
             let lines = reviews::DraftLines::of(ctx, item_id, snapshot).await;
@@ -41388,7 +41531,7 @@ esac
             item.subject = Some(ItemSubject::PullRequest(pull.clone()));
             ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
         };
-        let anchor = |side, start_line, end_line| perch_github::ReviewAnchor {
+        let anchor = |side, start_line, end_line| perch_core::ReviewAnchor {
             snapshot_id: "s1".into(),
             path: "code.rs".into(),
             side,
@@ -42041,7 +42184,7 @@ esac
         let snapshot = pull_seven_on_github(&ctx, dir.path());
 
         let pr = store_pull_snapshot(&ctx, snapshot);
-        let discussion = perch_github::Discussion {
+        let discussion = perch_core::Discussion {
             body: "Implements the fence guard.".into(),
             ..Default::default()
         };
@@ -42532,7 +42675,7 @@ esac
         pr.head_sha = old.clone();
         pr.head_ref = "feature".into();
         pr.head_repo = Some("a/b".parse().unwrap());
-        item.subject = Some(perch_github::ItemSubject::PullRequest(pr));
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pr));
         git(&worktree, &["commit", "-q", "--allow-empty", "-m", "three"]);
         let new = git(&worktree, &["rev-parse", "HEAD"]);
         item.checkout.as_mut().unwrap().head_sha = new.clone();
@@ -42563,7 +42706,7 @@ esac
         pr.head_sha = old.clone();
         pr.head_ref = "feature".into();
         pr.head_repo = Some("a/b".parse().unwrap());
-        item.subject = Some(perch_github::ItemSubject::PullRequest(pr));
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pr));
         git(&worktree, &["commit", "-q", "--allow-empty", "-m", "three"]);
         let new = git(&worktree, &["rev-parse", "HEAD"]);
         item.checkout.as_mut().unwrap().head_sha = new.clone();
@@ -42815,7 +42958,7 @@ esac
         pr.head_sha = moved.clone();
         pr.head_ref = "feature".into();
         pr.head_repo = Some("a/b".parse().unwrap());
-        item.subject = Some(perch_github::ItemSubject::PullRequest(pr));
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pr));
         ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
         (item, worktree, moved)
     }
@@ -42969,7 +43112,7 @@ esac
         std::fs::write(worktree.join("one.txt"), "mine\n").unwrap();
         git(&worktree, &["commit", "-q", "-am", "mine"]);
         let mine = git(&worktree, &["rev-parse", "HEAD"]);
-        if let Some(perch_github::ItemSubject::PullRequest(pr)) = item.subject.as_mut() {
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = item.subject.as_mut() {
             pr.head_sha = theirs;
         }
         item.checkout.as_mut().unwrap().head_sha = mine.clone();
@@ -43354,12 +43497,12 @@ esac
         let resolved = cli.clone();
         ctx.credentials = Arc::new(Credentials {
             resolve: Box::new(move |config| {
-                Some(perch_github::Token {
+                Some(perch_forge_github::Token {
                     value: config
                         .token
                         .clone()
                         .or_else(|| resolved.lock().unwrap().clone())?,
-                    source: perch_github::TokenSource::GhCli,
+                    source: perch_forge_github::TokenSource::GhCli,
                 })
             }),
             build: Box::new(move |token| GitHub::with_base_uri(token, &api)),
@@ -43393,9 +43536,9 @@ esac
                 let pending = paused.lock().unwrap().take()?;
                 resolving.notify_one();
                 pending.recv_timeout(Duration::from_secs(5)).unwrap();
-                Some(perch_github::Token {
+                Some(perch_forge_github::Token {
                     value: "old-cli".into(),
-                    source: perch_github::TokenSource::GhCli,
+                    source: perch_forge_github::TokenSource::GhCli,
                 })
             }),
             build: Box::new(move |token| GitHub::with_base_uri(token, &api)),
@@ -44798,7 +44941,7 @@ esac
     /// A worktree of the reader's own, with no pull request.
     fn worktree_item(name: &str) -> Item {
         let mut item = branch_item(name);
-        item.checkout = Some(perch_github::ItemCheckout {
+        item.checkout = Some(perch_core::ItemCheckout {
             branch: name.into(),
             base_ref: "main".into(),
             head_sha: "h".into(),
@@ -44813,7 +44956,7 @@ esac
         item
     }
 
-    fn activity(ctx: &Ctx, item_id: &str) -> Option<perch_github::ItemActivity> {
+    fn activity(ctx: &Ctx, item_id: &str) -> Option<perch_core::ItemActivity> {
         ctx.with_cache(|c| c.item_activity(item_id).unwrap())
             .unwrap()
     }
@@ -44824,7 +44967,7 @@ esac
     /// item the reader is looking at.
     #[tokio::test]
     async fn only_runs_that_ended_on_their_own_on_a_branch_are_recorded() {
-        use perch_github::{ActivityEvent, ActivityOutcome};
+        use perch_core::{ActivityEvent, ActivityOutcome};
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
         let item = worktree_item("feature");
@@ -44914,7 +45057,7 @@ esac
     /// A review is news once, when its last reviewer ends.
     #[tokio::test]
     async fn a_review_is_recorded_once_when_its_last_reviewer_ends() {
-        use perch_github::{
+        use perch_core::{
             ActivityEvent, ActivityOutcome, NewReviewerAttempt, ReviewAdmission, ReviewSnapshot,
             ReviewerPhase,
         };
@@ -45325,7 +45468,7 @@ esac
         let closed = ctx.item(&closed.id).unwrap();
         assert_eq!(
             closed.subject.as_ref().map(|s| s.subject_state()),
-            Some(perch_github::SubjectState::IssueNotPlanned)
+            Some(perch_core::SubjectState::IssueNotPlanned)
         );
         assert_eq!(
             closed.issue().unwrap().state_reason.as_deref(),
@@ -45438,7 +45581,7 @@ esac
             let mut item = Item::new(&"a/b".parse().unwrap(), at(0));
             item.id = format!("i{number}");
             item.last_opened_at = at(opened);
-            item.subject = Some(ItemSubject::Issue(perch_github::Issue {
+            item.subject = Some(ItemSubject::Issue(perch_core::Issue {
                 viewer_can_update: false,
                 node_id: String::new(),
                 reactions: Default::default(),
@@ -45502,14 +45645,14 @@ esac
         items.extend([
             stale, pinned, worktree, in_inbox, done, closed, merged, theirs,
         ]);
-        let ran = |id: &str, done_at: Option<Timestamp>| perch_github::ItemActivity {
+        let ran = |id: &str, done_at: Option<Timestamp>| perch_core::ItemActivity {
             item_id: id.into(),
             at: at(10),
-            event: perch_github::ActivityEvent::Run {
+            event: perch_core::ActivityEvent::Run {
                 run_id: "r".into(),
                 backend: "claude-code".into(),
                 mode: RunMode::Ask,
-                outcome: perch_github::ActivityOutcome::Completed,
+                outcome: perch_core::ActivityOutcome::Completed,
                 files: None,
             },
             read_at: None,

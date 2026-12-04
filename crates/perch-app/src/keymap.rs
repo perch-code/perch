@@ -196,7 +196,7 @@ actions! {
     NextTab { id: "next_tab", title: "Next Tab", group: Item, context: Window, keys: ["super+shift+]"] },
     PreviousTab { id: "previous_tab", title: "Previous Tab", group: Item, context: Window, keys: ["super+shift+["] },
     Refresh { id: "refresh", title: "Refresh", group: Item, context: Window, keys: ["super+r"] },
-    OpenOnGithub { id: "open_on_github", title: "Open on GitHub", group: Item, context: Window, keys: ["super+shift+o"] },
+    OpenInBrowser { id: "open_on_github", title: "Open in Browser", group: Item, context: Window, keys: ["super+shift+o"] },
     CopyLink { id: "copy_link", title: "Copy Link", group: Item, context: Window, keys: ["super+shift+c"] },
     CopyBranchName { id: "copy_branch_name", title: "Copy Branch Name", group: Item, context: Window, keys: [] },
     StartWork { id: "start_work", title: "Start Work", group: Item, context: Window, keys: [] },
@@ -283,7 +283,7 @@ impl Action {
                 | Action::NextTab
                 | Action::PreviousTab
                 | Action::Refresh
-                | Action::OpenOnGithub
+                | Action::OpenInBrowser
                 | Action::CopyLink
                 | Action::CopyBranchName
                 | Action::StartWork
@@ -342,8 +342,8 @@ impl Action {
             Action::ShowCode => "Show the open item's Code tab.",
             Action::NextTab => "Go to the next file tab.",
             Action::PreviousTab => "Go to the file tab before.",
-            Action::Refresh => "Fetch the open item from GitHub again.",
-            Action::OpenOnGithub => "Open the item in the browser.",
+            Action::Refresh => "Fetch the open item from its forge again.",
+            Action::OpenInBrowser => "Open the item in the browser.",
             Action::CopyLink => "Copy the open item's link.",
             Action::CopyBranchName => "Copy the open pull request's branch name.",
             Action::StartWork => "Start work on the open item in a new worktree.",

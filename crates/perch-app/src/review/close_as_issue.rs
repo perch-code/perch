@@ -118,6 +118,9 @@ fn pull_of(state: ReviewState) -> Option<(String, u64)> {
 /// issue. Unfolded the other way than it was, what was typed stays, but
 /// a comment left as it started takes the other way's.
 pub fn unfold(app: AppState, state: ReviewState, item_id: &str) {
+    if !state.supports(perch_forge::ForgeCapabilities::ISSUES) {
+        return;
+    }
     let pull = state.pull_request.with_untracked(|p| {
         p.as_ref()
             .map(|p| (p.title.clone(), p.number, p.is_open() && !p.merged))
@@ -153,6 +156,9 @@ fn fold(app: AppState, item_id: &str) {
 /// when it can. A form that `closes` the pull request needs it open; one
 /// closed since without merging is pointed at Convert to issue….
 pub(crate) fn refusal(state: ReviewState, closes: bool, title: &str) -> Option<String> {
+    if !state.supports(perch_forge::ForgeCapabilities::ISSUES) {
+        return Some("Issues are unavailable on this forge.".into());
+    }
     if state.offline.get() {
         return Some(format!(
             "{} is unavailable while Perch is offline.",

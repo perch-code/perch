@@ -76,7 +76,7 @@ fn refusal(
     if unchanged {
         Some("This suggestion is invalid because no changes were made to the code.")
     } else if state.offline.get() {
-        Some("GitHub is unavailable while Perch is offline.")
+        Some("The forge is unavailable while Perch is offline.")
     } else if state.is_resolved(thread_id) {
         Some("This suggestion has been applied or marked resolved.")
     } else if !may_push_head(app, state) {
@@ -90,6 +90,13 @@ fn refusal(
 /// pull request, or one GitHub says they may push to, which on a fork
 /// needs its author to allow edits by maintainers. Until GitHub has said,
 /// the button stays on, and GitHub's own refusal is shown if it comes.
+fn supports_commit(state: ReviewState) -> bool {
+    state.supports(
+        perch_forge::ForgeCapabilities::SUGGESTIONS
+            | perch_forge::ForgeCapabilities::REMOTE_FILE_COMMIT,
+    )
+}
+
 fn may_push_head(app: AppState, state: ReviewState) -> bool {
     let Some(can_push) = state
         .pull_request_overview
@@ -119,9 +126,10 @@ fn bar(
 ) -> AnyView {
     let unchanged = lines == original.lines;
     let open = Memo::new(move |_| {
-        state
-            .pull_request
-            .with(|p| p.as_ref().is_some_and(|p| p.is_open() && !p.merged))
+        supports_commit(state)
+            && state
+                .pull_request
+                .with(|p| p.as_ref().is_some_and(|p| p.is_open() && !p.merged))
     });
     let refused_id = thread_id.clone();
     let refused = Memo::new(move |_| refusal(app, state, &refused_id, unchanged));
@@ -298,7 +306,7 @@ fn popover(
     });
     let commit: Rc<dyn Fn()> = Rc::new(move || {
         let text = headline.get_untracked();
-        if Effect::untrack(pending) || text.trim().is_empty() {
+        if !supports_commit(state) || Effect::untrack(pending) || text.trim().is_empty() {
             return;
         }
         let commit = Commit {

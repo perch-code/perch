@@ -383,7 +383,7 @@ pub fn built_perchd(messages: &str) -> Option<PathBuf> {
 fn path_with_cargo() -> std::ffi::OsString {
     let cargo_bin = match std::env::var_os("CARGO_HOME").filter(|home| !home.is_empty()) {
         Some(home) => PathBuf::from(home).join("bin"),
-        None => perch_github::config::home_dir().join(".cargo/bin"),
+        None => perch_core::config::home_dir().join(".cargo/bin"),
     };
     let dirs = std::env::var_os("PATH")
         .iter()

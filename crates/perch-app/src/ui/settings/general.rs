@@ -26,68 +26,9 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             "Applies to repositories on {}.",
             host.as_deref().unwrap_or(perch_engine::host::HERE)
         )),
-        source_forges_group(page),
+        super::providers::forge_group(page),
         Group::new("Configuration files", files),
     ]
-}
-
-fn source_forges_group(page: &Page) -> Group {
-    let state = page.state;
-    let page_btn = page.clone();
-    let row = Row::new(
-        "forge-providers",
-        "Configured forges",
-        move || {
-            state.forges.with(|forges| {
-                if forges.is_empty() {
-                    "github.com (github) — add [forge.providers.<id>] in config.toml for GitLab or Bitbucket.".to_string()
-                } else {
-                    forges
-                        .iter()
-                        .map(|forge| {
-                            let status = match &forge.auth_status {
-                                perch_forge::ForgeAuthStatus::Connected { viewer: Some(v) } => {
-                                    format!("connected as {v}")
-                                }
-                                perch_forge::ForgeAuthStatus::Connected { viewer: None } => {
-                                    "configured".to_string()
-                                }
-                                perch_forge::ForgeAuthStatus::Unconfigured => {
-                                    "no credentials".to_string()
-                                }
-                                perch_forge::ForgeAuthStatus::Unauthorized => {
-                                    "credentials rejected".to_string()
-                                }
-                                perch_forge::ForgeAuthStatus::AccessExpired { remediation } => {
-                                    format!("access expired ({remediation})")
-                                }
-                                perch_forge::ForgeAuthStatus::Error { message } => {
-                                    format!("error: {message}")
-                                }
-                            };
-                            format!(
-                                "{} on {} ({}{}, {})",
-                                forge.id,
-                                forge.host,
-                                forge.kind.as_str(),
-                                if forge.experimental || forge.kind.experimental() { ", Experimental" } else { "" },
-                                status
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                }
-            })
-        },
-        move || {
-            controls::open_in_editor_button(page_btn.clone(), "settings-forges-open-config")
-                .into_any()
-        },
-    )
-    .keywords(&["forge", "gitlab", "bitbucket", "github", "providers"]);
-    Group::new("Source forges", vec![row]).subtitle(
-        "Configure GitHub, self-hosted GitLab, or Bitbucket under [forge.providers.<id>] in config.toml.",
-    )
 }
 
 /// `secs` as a person would say it: "30 seconds", "1 minute".

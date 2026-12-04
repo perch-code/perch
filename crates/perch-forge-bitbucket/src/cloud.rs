@@ -247,7 +247,9 @@ pub(super) struct CloudPr {
     source: Option<CloudBranchRef>,
     destination: Option<CloudBranchRef>,
     updated_on: Option<String>,
-    created_on: Option<String>,
+    pub(super) created_on: Option<String>,
+    #[serde(default)]
+    pub(super) comment_count: u32,
 }
 
 impl CloudPr {

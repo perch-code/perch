@@ -54,7 +54,7 @@ impl Releases {
     /// Perch's own repository, with no token.
     pub(crate) fn anonymous() -> Releases {
         Releases::Anonymous {
-            latest: perch_github::releases::PERCH_LATEST.to_string(),
+            latest: perch_forge_github::releases::PERCH_LATEST.to_string(),
         }
     }
 
@@ -73,7 +73,7 @@ impl Releases {
                     .await
                     .map_err(|e| e.to_string())
             }
-            Releases::Anonymous { latest } => perch_github::releases::latest(latest)
+            Releases::Anonymous { latest } => perch_forge_github::releases::latest(latest)
                 .await
                 .map_err(|e| e.to_string()),
         }
@@ -96,7 +96,7 @@ impl Releases {
             }
             Releases::Anonymous { .. } => {
                 let bytes =
-                    perch_github::releases::download(&asset.browser_download_url, asset.size)
+                    perch_forge_github::releases::download(&asset.browser_download_url, asset.size)
                         .await
                         .map_err(|e| e.to_string())?;
                 if bytes.len() as u64 != asset.size {

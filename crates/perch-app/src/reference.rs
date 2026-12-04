@@ -4,7 +4,118 @@
 //! Pure, so the box, the search row and the launch hooks read a reference
 //! the same way.
 
-use perch_core::{ItemKind, RepoKey};
+use perch_core::{ForgeKind, ItemKind, RepoKey, SubjectKey};
+use perch_forge::{preview::Target, ForgeSummary, GitRemoteUrls};
+
+/// The web dialect and mount belonging to each configured account. Older
+/// engines only report GitHub hostnames, which imply an unmounted GitHub site.
+#[derive(Default)]
+pub struct ForgeHosts(Vec<(ForgeKind, GitRemoteUrls)>);
+
+impl ForgeHosts {
+    pub fn configured(github: &[String], forges: &[ForgeSummary]) -> Self {
+        let mut sites = Self::default();
+        for forge in forges {
+            sites.add(forge.kind, &forge.host, forge.web_base_path.as_deref());
+        }
+        for host in std::iter::once(perch_core::GITHUB_COM).chain(github.iter().map(String::as_str))
+        {
+            if !sites
+                .0
+                .iter()
+                .any(|(_, endpoint)| endpoint.host().eq_ignore_ascii_case(host))
+            {
+                sites.add(ForgeKind::GitHub, host, None);
+            }
+        }
+        sites
+    }
+
+    fn add(&mut self, kind: ForgeKind, host: &str, mount: Option<&str>) {
+        if let Some(endpoint) = GitRemoteUrls::new(host, mount, None, None) {
+            self.0.push((kind, endpoint));
+        }
+    }
+
+    /// Match the most specific mount first, including unsupported URLs under it.
+    /// Distinct dialects or canonical authorities tied at that mount are ambiguous.
+    fn endpoint(&self, url: &url::Url) -> Option<&(ForgeKind, GitRemoteUrls)> {
+        let matches = || {
+            self.0
+                .iter()
+                .filter_map(|site| Some((site, site.1.web_path(url)?.len())))
+        };
+        let (site, length) = matches().min_by_key(|(_, len)| *len)?;
+        matches()
+            .all(|(other, len)| {
+                len != length || (other.0 == site.0 && other.1.host() == site.1.host())
+            })
+            .then_some(site)
+    }
+
+    /// A project!N reference can omit its host when one GitLab host is configured.
+    fn merge_repo(&self, path: &str) -> Option<RepoKey> {
+        if let Ok(key) = RepoKey::parse_canonical(path) {
+            if self
+                .0
+                .iter()
+                .any(|(_, endpoint)| endpoint.host() == key.host())
+            {
+                return Some(key);
+            }
+        }
+        if path
+            .split_once('/')
+            .is_some_and(|(head, _)| head.contains(['.', ':', '[']))
+        {
+            return None;
+        }
+        let mut labs = self
+            .0
+            .iter()
+            .filter(|(kind, _)| *kind == ForgeKind::GitLab)
+            .map(|(_, endpoint)| endpoint.host());
+        if let Some(host) = labs.next() {
+            if labs.any(|other| other != host) {
+                return None;
+            }
+            return RepoKey::new(host, path).ok();
+        }
+        RepoKey::parse_identity(path).ok()
+    }
+
+    pub fn web_path<'a>(&self, url: &'a url::Url) -> Option<(ForgeKind, &'a str)> {
+        if !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        let (kind, endpoint) = self.endpoint(url)?;
+        Some((*kind, endpoint.web_path(url)?))
+    }
+
+    pub fn subject(&self, text: &str) -> Option<(ForgeKind, SubjectKey)> {
+        let url = perch_forge::web::browser_url(text)?;
+        let (kind, endpoint) = self.endpoint(&url)?;
+        Some((
+            *kind,
+            perch_forge::web::subject(endpoint, *kind, &url)?.subject,
+        ))
+    }
+
+    pub fn preview(&self, text: &str) -> Option<Target> {
+        let url = perch_forge::web::browser_url(text)?;
+        let (kind, endpoint) = self.endpoint(&url)?;
+        if *kind == ForgeKind::GitHub {
+            return perch_forge::preview::github_on_endpoint(endpoint, &url);
+        }
+        let subject = perch_forge::web::subject(endpoint, *kind, &url)?.subject;
+        let repo = subject.repo.as_str().to_owned();
+        let number = subject.number;
+        Some(match subject.kind {
+            ItemKind::Issue => Target::Subject { repo, number },
+            ItemKind::PullRequest => Target::ChangeRequest { repo, number },
+        })
+    }
+}
 
 /// A pull request or an issue, as named.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,22 +128,29 @@ pub struct Reference {
     pub kind: Option<ItemKind>,
 }
 
-/// Read `text` as a reference. A URL counts on `github.com` and on any of
-/// `hosts`, the configured GitHub hosts; anything after the number in one
-/// is ignored.
-pub fn parse(text: &str, hosts: &[String]) -> Option<Reference> {
+/// Read a pasted browser URL, a host-qualified or legacy repository reference,
+/// or a number whose repository comes from the current view.
+pub fn parse(text: &str, hosts: &ForgeHosts) -> Option<Reference> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    if let Some(reference) = url(text, hosts) {
-        return Some(reference);
+    if let Some((_, subject)) = hosts.subject(text) {
+        return Some(Reference {
+            repo: Some(subject.repo),
+            number: subject.number,
+            kind: Some(subject.kind),
+        });
     }
     if let Some((repo, number)) = text.split_once('!') {
         let repo = repo.trim();
         let number = positive(number)?;
         return Some(Reference {
-            repo: Some(repo.parse().ok()?),
+            repo: if repo.is_empty() {
+                None
+            } else {
+                Some(hosts.merge_repo(repo)?)
+            },
             number,
             kind: Some(ItemKind::PullRequest),
         });
@@ -60,80 +178,9 @@ pub fn parse(text: &str, hosts: &[String]) -> Option<Reference> {
     })
 }
 
-/// `https://<host>/<owner>/<repo>/pull/<n>` or `/issues/<n>`, with or
-/// without the scheme.
-fn url(text: &str, hosts: &[String]) -> Option<Reference> {
-    let lower = text.to_ascii_lowercase();
-    let rest = ["https://", "http://"]
-        .iter()
-        .find_map(|scheme| lower.starts_with(scheme).then(|| &text[scheme.len()..]))
-        .unwrap_or(text);
-    let (host, path) = rest.split_once('/')?;
-    let host = host.to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
-    let known = host == "github.com" || hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
-    if !known {
-        return None;
-    }
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-
-    // GitLab: /<group>/[sub/...]/<project>/-/merge_requests/<n> or /-/issues/<n>
-    if let Some(dash_idx) = parts.iter().position(|p| *p == "-") {
-        if dash_idx >= 2 {
-            let what = *parts.get(dash_idx + 1)?;
-            let number = positive(parts.get(dash_idx + 2)?)?;
-            let kind = match what {
-                "merge_requests" => ItemKind::PullRequest,
-                "issues" => ItemKind::Issue,
-                _ => return None,
-            };
-            let repo_path = parts[..dash_idx].join("/");
-            return Some(Reference {
-                repo: Some(RepoKey::new(host, &repo_path).ok()?),
-                number,
-                kind: Some(kind),
-            });
-        }
-    }
-
-    // Bitbucket Data Center: /projects/<PROJ>/repos/<slug>/pull-requests/<n>
-    if let ["projects", proj, "repos", slug, "pull-requests", number, ..] = parts.as_slice() {
-        return Some(Reference {
-            repo: Some(RepoKey::new(host, &format!("{proj}/{slug}")).ok()?),
-            number: positive(number)?,
-            kind: Some(ItemKind::PullRequest),
-        });
-    }
-
-    // Bitbucket Cloud: /<workspace>/<slug>/pull-requests/<n>
-    if let [ws, slug, "pull-requests", number, ..] = parts.as_slice() {
-        return Some(Reference {
-            repo: Some(RepoKey::new(host, &format!("{ws}/{slug}")).ok()?),
-            number: positive(number)?,
-            kind: Some(ItemKind::PullRequest),
-        });
-    }
-
-    // GitHub / GHE: /<owner>/<repo>/pull/<n> or /issues/<n>
-    let [owner, repo, what, number, ..] = parts.as_slice() else {
-        return None;
-    };
-    let kind = match *what {
-        "pull" | "pulls" => ItemKind::PullRequest,
-        "issues" => ItemKind::Issue,
-        _ => return None,
-    };
-    Some(Reference {
-        repo: Some(RepoKey::new(host, &format!("{owner}/{repo}")).ok()?),
-        number: positive(number)?,
-        kind: Some(kind),
-    })
-}
-
-/// A launch hook's `owner/repo#N`, or a URL to one on github.com.
-pub fn launch_hook(spec: &str) -> Option<(RepoKey, u64)> {
-    let reference = parse(spec, &[])?;
+/// A named reference for a development launch hook. Bare numbers require UI context.
+pub fn launch_hook(spec: &str, hosts: &ForgeHosts) -> Option<(RepoKey, u64)> {
+    let reference = parse(spec, hosts)?;
     Some((reference.repo?, reference.number))
 }
 
@@ -167,7 +214,7 @@ mod tests {
 
     #[test]
     fn urls_on_github_say_what_they_are() {
-        let none: &[String] = &[];
+        let none = &ForgeHosts::configured(&[], &[]);
         assert_eq!(
             parse("https://github.com/slatedb/slatedb/pull/57", none),
             named("slatedb/slatedb", 57, Some(ItemKind::PullRequest))
@@ -198,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_configured_host_counts_and_others_do_not() {
-        let hosts = vec!["github.com".to_string(), "git.corp.example".to_string()];
+        let hosts = ForgeHosts::configured(&["git.corp.example".to_owned()], &[]);
         assert_eq!(
             parse("https://git.corp.example/team/app/pull/12", &hosts),
             named("git.corp.example/team/app", 12, Some(ItemKind::PullRequest))
@@ -208,7 +255,7 @@ mod tests {
 
     #[test]
     fn references_and_bare_numbers() {
-        let none: &[String] = &[];
+        let none = &ForgeHosts::configured(&[], &[]);
         assert_eq!(
             parse("slatedb/slatedb#57", none),
             named("slatedb/slatedb", 57, None)
@@ -229,12 +276,84 @@ mod tests {
     }
 
     #[test]
+    fn mounted_port_qualified_links_agree_in_open_launch_and_preview() {
+        let mut hosts = ForgeHosts::configured(&[], &[]);
+        hosts.add(ForgeKind::GitLab, "code.example:8443", Some("/apps/lab"));
+        hosts.add(ForgeKind::GitHub, "code.example:8443", Some("/apps/ghe"));
+        hosts.add(ForgeKind::GitHub, "ghe.example", None);
+        hosts.add(
+            ForgeKind::BitbucketDataCenter,
+            "code.example:8443",
+            Some("/projects/bb"),
+        );
+        assert_eq!(
+            parse("Org/Sub/Project!42", &hosts),
+            named(
+                "code.example:8443/Org/Sub/Project",
+                42,
+                Some(ItemKind::PullRequest)
+            )
+        );
+        assert_eq!(
+            parse("!42", &hosts),
+            Some(Reference {
+                repo: None,
+                number: 42,
+                kind: Some(ItemKind::PullRequest)
+            })
+        );
+        for (input, identity, kind) in [
+            (
+                "https://CODE.example:08443/apps/lab/Org/issues/Sub/Project/merge_requests/42/diffs",
+                "code.example:8443/Org/issues/Sub/Project",
+                ItemKind::PullRequest,
+            ),
+            (
+                "code.example:8443/apps/lab/Org/Sub/Project/-/issues/42#note_3",
+                "code.example:8443/Org/Sub/Project",
+                ItemKind::Issue,
+            ),
+            (
+                "https://ghe.example:443/Or%67/Repo/pull/42",
+                "ghe.example/Org/Repo",
+                ItemKind::PullRequest,
+            ),
+            (
+                "https://code.example:8443/apps/ghe/Org/Project/issues/42",
+                "code.example:8443/Org/Project",
+                ItemKind::Issue,
+            ),
+            (
+                "https://code.example:8443/projects/bb/projects/PROJ/repos/Tool/pull-requests/42/overview",
+                "code.example:8443/PROJ/Tool",
+                ItemKind::PullRequest,
+            ),
+        ] {
+            let key = RepoKey::parse_canonical(identity).unwrap();
+            assert_eq!(parse(input, &hosts), named(identity, 42, Some(kind)), "{input}");
+            assert_eq!(launch_hook(input, &hosts), Some((key, 42)));
+            assert_eq!(hosts.preview(input).unwrap().repo(), identity);
+        }
+        assert!(parse("other.example/Team/Project!42", &hosts).is_none());
+        for url in [
+            "https://code.example:8444/apps/lab/Org/Sub/Project/-/issues/42",
+            "https://code.example:8443/sibling/Org/Sub/Project/-/issues/42",
+            "https://code.example:8443/apps/ghe/Org/Project/-/merge_requests/42",
+            "https://code.example:8443/apps/lab/Org/Project/pull/42",
+            "https://code.example:8443/projects/bb/workspace/project/pull-requests/42",
+            "https://unrelated@code.example:8443/apps/ghe/Org/Project/issues/42",
+        ] {
+            assert!(parse(url, &hosts).is_none(), "{url}");
+            assert!(hosts.preview(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
     fn urls_on_gitlab_and_bitbucket_parse_with_host_and_nested_groups() {
-        let hosts = vec![
-            "gitlab.internal.example".to_string(),
-            "bitbucket.org".to_string(),
-            "bb.internal.example".to_string(),
-        ];
+        let mut hosts = ForgeHosts::configured(&[], &[]);
+        hosts.add(ForgeKind::GitLab, "gitlab.internal.example", None);
+        hosts.add(ForgeKind::BitbucketCloud, "bitbucket.org", None);
+        hosts.add(ForgeKind::BitbucketDataCenter, "bb.internal.example", None);
         assert_eq!(
             parse(
                 "https://gitlab.internal.example/org/storage/r2/worker/-/merge_requests/42#note_9",

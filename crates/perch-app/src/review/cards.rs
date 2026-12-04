@@ -352,10 +352,21 @@ pub(crate) fn actions(
 ) -> floem::AnyView {
     Stack::horizontal((
         match react {
-            Some(node_id) => react_button(state, backend, node_id, Some(hovered)).into_any(),
+            Some(node_id) => dyn_container(
+                move || state.supports(perch_forge::ForgeCapabilities::REACTIONS),
+                move |supported| {
+                    if supported {
+                        react_button(state, backend.clone(), node_id.clone(), Some(hovered))
+                            .into_any()
+                    } else {
+                        Empty::new().into_any()
+                    }
+                },
+            )
+            .into_any(),
             None => Empty::new().into_any(),
         },
-        more_button(hovered, more).style(|s| s.margin_right(-4.0)),
+        more_button(state, hovered, more).style(|s| s.margin_right(-4.0)),
     ))
     .style(|s| s.items_center().gap(4.0).flex_shrink(0.0_f32))
     .into_any()
@@ -371,7 +382,11 @@ pub(crate) fn actions(
 /// on the `⋯` takes the focus the selection lives by. So the selection is
 /// held from the pointer coming onto the `⋯` until it leaves or the menu
 /// goes, and the text has the focus back as the menu goes.
-pub(crate) fn more_button(hovered: RwSignal<bool>, more: More) -> impl IntoView {
+pub(crate) fn more_button(
+    state: ReviewState,
+    hovered: RwSignal<bool>,
+    more: More,
+) -> impl IntoView {
     use crate::ui::menu::{Menu, MenuExt};
 
     let More {
@@ -466,13 +481,7 @@ pub(crate) fn more_button(hovered: RwSignal<bool>, more: More) -> impl IntoView 
         }
         if let Some(post) = post.as_ref().filter(|_| may_post.get_untracked()) {
             let post = post.action.clone();
-            let post_label = if url.to_ascii_lowercase().contains("gitlab") {
-                "Post to GitLab"
-            } else if url.to_ascii_lowercase().contains("bitbucket") {
-                "Post to Bitbucket"
-            } else {
-                "Post to GitHub"
-            };
+            let post_label = format!("Post to {}", state.forge_name());
             menu = menu.item(post_label, |item| {
                 item.icon(SidebarIcon::PullRequest).action(move || post())
             });
@@ -485,13 +494,7 @@ pub(crate) fn more_button(hovered: RwSignal<bool>, more: More) -> impl IntoView 
         }
         if !url.is_empty() {
             let (copy, open) = (url.clone(), url.clone());
-            let open_label = if url.to_ascii_lowercase().contains("gitlab") {
-                "Open on GitLab"
-            } else if url.to_ascii_lowercase().contains("bitbucket") {
-                "Open on Bitbucket"
-            } else {
-                "Open on GitHub"
-            };
+            let open_label = format!("Open on {}", state.forge_name());
             menu = menu
                 .item("Copy Link", |item| {
                     item.icon(SidebarIcon::Link)
@@ -750,7 +753,10 @@ pub(crate) fn delete_comment_confirmation(
             confirmation(
                 "delete-comment",
                 "Delete this comment?".to_string(),
-                "It goes from GitHub for good, for everyone.".to_string(),
+                format!(
+                    "It goes from {} for good, for everyone.",
+                    state.forge_name()
+                ),
                 "Delete",
                 move || {
                     state.confirm_comment.set(None);
@@ -822,30 +828,28 @@ pub(crate) fn reactions_under(
     backend: Rc<Backend>,
     react: &Option<String>,
 ) -> floem::AnyView {
-    let supports_reactions = state
-        .pull_request
-        .with_untracked(|pr| pr.as_ref().map(|p| p.repo.clone()))
-        .or_else(|| {
-            state
-                .issue
-                .with_untracked(|i| i.as_ref().map(|issue| issue.repo.clone()))
-        })
-        .is_none_or(|repo| {
-            app.forge_capabilities_for(&repo)
-                .contains(perch_forge::ForgeCapabilities::REACTIONS)
-        });
-    if !supports_reactions {
+    let Some(node) = react.clone() else {
         return Empty::new().into_any();
-    }
-    match react {
-        Some(node_id) => reactions_row(app, state, backend, node_id.clone()).into_any(),
-        None => Empty::new().into_any(),
-    }
+    };
+    dyn_container(
+        move || state.supports(perch_forge::ForgeCapabilities::REACTIONS),
+        move |supported| {
+            if supported {
+                reactions_row(app, state, backend.clone(), node.clone()).into_any()
+            } else {
+                Empty::new().into_any()
+            }
+        },
+    )
+    .into_any()
 }
 
 /// Toggle the reader's reaction where it is shown, then ask GitHub. A
 /// pill already asked about takes no second click until GitHub answers.
 fn react(state: ReviewState, backend: &Backend, node_id: &str, kind: ReactionKind) {
+    if !state.supports(perch_forge::ForgeCapabilities::REACTIONS) {
+        return;
+    }
     let Some(item_id) = state
         .item
         .with_untracked(|i| i.as_ref().map(|i| i.id.clone()))
@@ -2948,8 +2952,7 @@ fn event_target(
         Goes::Commit(sha) => {
             // The commit on GitHub, which Copy Link copies even when a
             // click shows it here.
-            let link = floem::reactive::Effect::untrack(|| pull_url(state))
-                .map(|url| format!("{url}/commits/{sha}"));
+            let link = floem::reactive::Effect::untrack(|| commit_url(state, &sha));
             let tip = match &link {
                 Some(link) if !has_commit(state, &sha) => link.clone(),
                 _ => sha.clone(),
@@ -3059,14 +3062,33 @@ fn pull_url(state: ReviewState) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
+fn commit_url(state: ReviewState, sha: &str) -> Option<String> {
+    if sha.is_empty() || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pull = pull_url(state)?;
+    let pull = pull.trim_end_matches('/');
+    match state.forge_kind()? {
+        perch_core::ForgeKind::GitHub => Some(format!("{pull}/commits/{sha}")),
+        perch_core::ForgeKind::GitLab => Some(format!(
+            "{}/-/commit/{sha}",
+            pull.rsplit_once("/-/merge_requests/")?.0
+        )),
+        perch_core::ForgeKind::BitbucketCloud | perch_core::ForgeKind::BitbucketDataCenter => Some(
+            format!("{}/commits/{sha}", pull.rsplit_once("/pull-requests/")?.0),
+        ),
+        perch_core::ForgeKind::Local => None,
+    }
+}
+
 /// Open a head commit: on Files, as the one commit's changes, when the
 /// checkout has it, and else under the pull request on GitHub.
 fn open_commit(state: ReviewState, sha: &str) {
     if state.show_commit(sha) {
         return;
     }
-    if let Some(url) = floem::reactive::Effect::untrack(|| pull_url(state)) {
-        open_in_browser(&format!("{url}/commits/{sha}"));
+    if let Some(url) = floem::reactive::Effect::untrack(|| commit_url(state, sha)) {
+        open_in_browser(&url);
     }
 }
 

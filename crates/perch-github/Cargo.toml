@@ -1,9 +1,0 @@
-[package]
-name = "perch-github"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-
-[dependencies]
-perch-forge-github = { path = "../perch-forge-github" }

@@ -7,9 +7,9 @@ use std::time::Duration;
 use perch_core::{Config, ForgeKind, RepoKey, GITHUB_COM};
 use perch_forge::{Forge, ForgeAuthStatus, ForgeCapabilities, ForgeRegistry, ForgeSummary};
 use perch_forge_bitbucket::BitbucketForge;
+use perch_forge_github::GitHub;
 use perch_forge_github::GitHubForge;
 use perch_forge_gitlab::GitLabForge;
-use perch_github::GitHub;
 
 /// Construct a `ForgeRegistry` and wire-safe `ForgeSummary` list from the
 /// active `Config` and optional authenticated GitHub client.
@@ -148,7 +148,7 @@ pub fn github_for_cli(
         .filter(|p| p.kind == ForgeKind::GitHub && !missing_public_auth(p))
         .ok_or_else(|| format!("A GitHub account must be configured for {repo}"))?;
     if uses_public_session(config, provider.kind, &provider.host, &provider.id) {
-        let token = perch_github::resolve_token(config).ok_or("No GitHub token available")?;
+        let token = perch_forge_github::resolve_token(config).ok_or("No GitHub token available")?;
         let github = GitHub::new(&token.value).map_err(|e| e.to_string())?;
         let forge = GitHubForge::new(provider.id, provider.host, Arc::new(github));
         Ok((

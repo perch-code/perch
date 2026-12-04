@@ -417,6 +417,11 @@ pub fn composer_view(
                 }
                 let body = question.trim().to_string();
                 if closing {
+                    if !close_offered(app, state) {
+                        state.composer_closing.set(false);
+                        state.composer_confirming.set(false);
+                        return;
+                    }
                     let token = if state.pull_request.with_untracked(Option::is_some) {
                         backend.close_pull_request(&item_id, &body)
                     } else {
@@ -541,7 +546,15 @@ pub fn composer_view(
     // A composer on lines has Suggest, on its thread's lines where it is
     // a follow-up, since those are the ones GitHub's hunk has.
     let tabs = crate::review::markdown_toolbar::Tabs::new(editor.editor(), posting_here)
-        .suggesting(move || composer_original(state).map(|(_, original)| original));
+        .suggesting(move || {
+            let remote = state
+                .composer
+                .with(|c| c.as_ref().is_some_and(|c| c.destination.is_github()));
+            if remote && !state.supports(perch_forge::ForgeCapabilities::SUGGESTIONS) {
+                return None;
+            }
+            composer_original(state).map(|(_, original)| original)
+        });
     let key_tabs = tabs.clone();
     let editor = editor
         // Cmd-Enter sends, before the editor can take it for a line. While
@@ -1086,18 +1099,25 @@ fn composer_footer(
         .into_any(),
         FooterMode::Confirming => Stack::horizontal((
             Label::derived(move || {
-                let pull = state.pull_request.with(|pull| {
-                    pull.as_ref()
-                        .map(|pull| format!("{}/pull/{}", pull.repo, pull.number))
-                });
-                let issue = move || {
-                    state.issue.with(|issue| {
-                        issue
-                            .as_ref()
-                            .map(|issue| format!("{}/issues/{}", issue.repo, issue.number))
+                let target = state
+                    .pull_request
+                    .with(|pull| {
+                        pull.as_ref()
+                            .map(|p| (p.repo.clone(), perch_core::ItemKind::PullRequest, p.number))
                     })
-                };
-                let target = pull.or_else(issue).unwrap_or_else(|| "GitHub".to_string());
+                    .or_else(|| {
+                        state.issue.with(|issue| {
+                            issue
+                                .as_ref()
+                                .map(|i| (i.repo.clone(), perch_core::ItemKind::Issue, i.number))
+                        })
+                    })
+                    .map(|(repo, kind, number)| {
+                        app.subject_web_url(&repo, kind, number)
+                            .and_then(|s| s.split_once("://").map(|(_, target)| target.to_owned()))
+                            .unwrap_or_else(|| format!("{}#{number}", repo.display_name()))
+                    })
+                    .unwrap_or_else(|| state.forge_name().to_owned());
                 // An issue says why it closes, but for completed, the
                 // close GitHub takes a plain one for.
                 let why = if state.issue.with(Option::is_some) {
@@ -1362,8 +1382,10 @@ fn send_label(state: ReviewState) -> String {
                 "Comment".to_string()
             } else if state.posts_reply(c) {
                 "Reply".to_string()
-            } else {
+            } else if state.supports(perch_forge::ForgeCapabilities::BATCH_REVIEWS) {
                 "Add to review".to_string()
+            } else {
+                "Save draft".to_string()
             }
         }
         Some(c) if c.mode == perch_core::RunMode::Work && start_work_offered(state) => {
@@ -1455,7 +1477,7 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
                     .issue
                     .with(|i| i.as_ref().map(|issue| app.forge_name_for_repo(&issue.repo)))
             })
-            .unwrap_or("GitHub")
+            .unwrap_or("forge")
     };
     let name = move || match choice() {
         Some((_, model, _)) => model_label(&model),
@@ -2657,12 +2679,12 @@ pub fn delete_confirmation(
             let (title, copy) = if github_bound {
                 (
                     "Delete Perch's messages?",
-                    "The questions and answers asked here go. Nothing on GitHub is touched.",
+                    "The questions and answers asked here go. Remote comments are kept.",
                 )
             } else {
                 (
                     "Delete this thread?",
-                    "The question, its answers and the anchor go. Nothing on GitHub is touched.",
+                    "The question, its answers and the anchor go. Remote comments are kept.",
                 )
             };
             confirmation(
@@ -3094,7 +3116,12 @@ fn resolve_offered(app: AppState, state: ReviewState, thread_id: String) -> Memo
                 .find(|t| t.id == thread_id)
                 .map_or((false, false), |t| (t.resolvable(), t.on_github()))
         });
-        resolvable && (on_github || cards::finding_of(app, state, &thread_id).is_none())
+        resolvable
+            && if on_github {
+                state.supports(perch_forge::ForgeCapabilities::THREAD_RESOLUTION)
+            } else {
+                cards::finding_of(app, state, &thread_id).is_none()
+            }
     })
 }
 
@@ -3133,6 +3160,9 @@ fn resolve_foot(
             let id = thread_id.clone();
             let busy_id = thread_id.clone();
             foot_button(label, face, move || {
+                if !offered.get_untracked() {
+                    return;
+                }
                 let Some(item_id) = state
                     .item
                     .with_untracked(|i| i.as_ref().map(|i| i.id.clone()))
@@ -3394,7 +3424,7 @@ fn author_label(state: ReviewState, login: impl Fn() -> Option<String> + 'static
 pub(crate) fn perch_only_label() -> impl IntoView {
     cards::tip(
         byline_label("Perch only", "perch-only"),
-        "Only Perch shows this; nothing here is on GitHub.".to_string(),
+        "Only you can see this in Perch.".to_string(),
     )
 }
 
@@ -3643,7 +3673,7 @@ fn unsettled_actions(
                 copy: Some(cards::copy_action(move || said.get())),
                 ..cards::More::default()
             };
-            cards::more_button(hovered, more)
+            cards::more_button(state, hovered, more)
                 .style(|s| s.margin_right(-4.0))
                 .into_any()
         },
@@ -3719,7 +3749,7 @@ fn agent_actions(
         edit,
         ..cards::More::default()
     };
-    Container::new(cards::more_button(hovered, more).style(|s| s.margin_right(-4.0)))
+    Container::new(cards::more_button(state, hovered, more).style(|s| s.margin_right(-4.0)))
         .debug_name("agent-actions")
         .style(|s| s.items_center().flex_shrink(0.0_f32))
         .into_any()
@@ -3916,7 +3946,7 @@ fn draft_message_view(
         delete: Some(cards::delete_now(delete)),
         ..cards::More::default()
     };
-    let actions = cards::more_button(hovered, more)
+    let actions = cards::more_button(state, hovered, more)
         .style(|s| s.margin_right(-4.0).flex_shrink(0.0_f32))
         .into_any();
     let byline = byline_row(
@@ -4070,7 +4100,7 @@ pub fn draft_pill() -> impl IntoView {
         )
         .debug_name("draft-pill")
         .style(|s| s.margin_left(8.0)),
-        "Not on GitHub until the review is submitted.".to_string(),
+        "Saved locally until you submit the review.".to_string(),
     )
 }
 
@@ -5603,7 +5633,7 @@ mod tests {
         assert!(find(root_id, "Delete Perch's messages?").is_some());
         assert!(find(
             root_id,
-            "The questions and answers asked here go. Nothing on GitHub is touched."
+            "The questions and answers asked here go. Remote comments are kept."
         )
         .is_some());
         let delete = find(root_id, "Label: \"Delete\"").expect("a Delete button");

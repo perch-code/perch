@@ -392,8 +392,10 @@ fn reasons(app: AppState, state: ReviewState) -> impl IntoView {
         ))
         .into_any()
     } else {
-        let as_issue =
-            Memo::new(move |_| crate::review::threads::pull_request_close_offered(app, state));
+        let as_issue = Memo::new(move |_| {
+            state.supports(perch_forge::ForgeCapabilities::ISSUES)
+                && crate::review::threads::pull_request_close_offered(app, state)
+        });
         Stack::vertical((
             row(
                 || true,

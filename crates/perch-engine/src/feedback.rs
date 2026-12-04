@@ -19,7 +19,7 @@ pub enum Tone {
 
 /// Where every report goes.
 pub const REPO: &str = "perch-code/perch";
-pub(crate) static REPO_KEY: std::sync::LazyLock<perch_core::RepoKey> =
+pub static REPO_KEY: std::sync::LazyLock<perch_core::RepoKey> =
     std::sync::LazyLock::new(|| perch_core::RepoKey::github(REPO).expect("valid Perch repository"));
 /// Perch's page on GitHub.
 pub const REPO_URL: &str = "https://github.com/perch-code/perch";

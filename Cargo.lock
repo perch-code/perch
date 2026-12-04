@@ -3368,7 +3368,6 @@ dependencies = [
  "perch-engine",
  "perch-forge",
  "perch-git",
- "perch-github",
  "perch-knowledge",
  "perch-lsp",
  "perch-syntax",
@@ -3378,12 +3377,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "url",
 ]
 
 [[package]]
@@ -3439,7 +3440,6 @@ dependencies = [
  "perch-forge-github",
  "perch-forge-gitlab",
  "perch-git",
- "perch-github",
  "perch-http",
  "perch-knowledge",
  "perch-lsp",
@@ -3564,13 +3564,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "perch-github"
-version = "0.13.0"
-dependencies = [
- "perch-forge-github",
 ]
 
 [[package]]

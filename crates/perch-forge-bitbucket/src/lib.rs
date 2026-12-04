@@ -258,29 +258,8 @@ impl Forge for BitbucketForge {
     }
 
     fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
-        let url = url::Url::parse(raw.trim()).ok()?;
-        let segments: Vec<_> = self
-            .urls
-            .web_path(&url)?
-            .trim_end_matches('/')
-            .split('/')
-            .collect();
-        let (owner, slug, num) = match (self.dialect, segments.as_slice()) {
-            (Dialect::DataCenter, ["projects", owner, "repos", slug, "pull-requests", num, ..])
-            | (Dialect::Cloud, [owner, slug, "pull-requests", num, ..]) => (owner, slug, num),
-            _ => return None,
-        };
-        let number = num.parse::<u64>().ok().filter(|n| *n > 0)?;
-        let repo = RepoKey::new(
-            &self.host,
-            &perch_forge::decode_url_path(&format!("{owner}/{slug}"))?,
-        )
-        .ok()?;
-        self.repo_parts(&repo).ok()?;
-        Some(ParsedForgeUrl {
-            subject: SubjectKey::new(repo, ItemKind::PullRequest, number),
-            comment_id: None,
-        })
+        let url = perch_forge::web::browser_url(raw)?;
+        perch_forge::web::subject(&self.urls, self.kind(), &url)
     }
 
     fn change_ref_spec(
@@ -352,6 +331,53 @@ impl Forge for BitbucketForge {
 
     fn authenticates_media(&self, url: &str) -> bool {
         self.http.authenticates_media(url)
+    }
+
+    fn link_preview<'a>(
+        &'a self,
+        target: &'a perch_forge::preview::Target,
+    ) -> BoxFuture<'a, Result<Option<perch_forge::preview::Preview>, ForgeError>> {
+        use perch_forge::preview::{Preview, Target};
+        Box::pin(async move {
+            let Target::ChangeRequest { repo, number } = target else {
+                return Ok(None);
+            };
+            let repo = RepoKey::parse_identity(repo)
+                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
+            let key = SubjectKey::new(repo.clone(), ItemKind::PullRequest, *number);
+            let url = self.subject_url(&key)?;
+            let web = self.web_url(&WebUrlTarget::Subject(key));
+            let result = async {
+                let (pull, body, created, comments) = match self.dialect {
+                    Dialect::Cloud => {
+                        let mut pr: CloudPr = self.http.get_json(&url).await?;
+                        let body = pr.description.take().unwrap_or_default();
+                        let created = parse_ts(pr.created_on.as_deref());
+                        let comments = pr.comment_count;
+                        (pr.into_pull_request(&repo, web)?, body, created, comments)
+                    }
+                    Dialect::DataCenter => {
+                        let mut pr: DcPr = self.http.get_json(&url).await?;
+                        let body = pr.description.take().unwrap_or_default();
+                        let created = pr
+                            .created_date
+                            .and_then(|t| Timestamp::from_millisecond(t).ok());
+                        (pr.into_pull_request(&repo, web)?, body, created, 0)
+                    }
+                };
+                if pull.number != *number {
+                    return Err(ForgeError::Decode(
+                        "Bitbucket returned a different pull request".into(),
+                    ));
+                }
+                Ok(Some(Preview::pull_request(pull, &body, created, comments)))
+            }
+            .await;
+            match result {
+                Err(ForgeError::NotFound(_)) => Ok(None),
+                other => other,
+            }
+        })
     }
 
     fn fetch_media<'a>(&'a self, media_url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {

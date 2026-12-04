@@ -81,21 +81,7 @@ pub fn summary_provider(
     registry: &ProviderRegistry,
 ) -> Option<Arc<dyn AgentProvider>> {
     let id = config.summary_provider.as_deref()?;
-    let configured_id = if let Some((exact, _)) = config.providers.get_key_value(id) {
-        exact
-    } else {
-        // Failed providers still own their name. A folded alias must be unique
-        // across all declarations, including unavailable gateways.
-        let mut aliases = config
-            .providers
-            .keys()
-            .filter(|name| name.eq_ignore_ascii_case(id));
-        let candidate = aliases.next()?;
-        if aliases.next().is_some() {
-            return None;
-        }
-        candidate
-    };
+    let (configured_id, _) = config.named_provider(id)?;
     let provider = registry.get(&perch_agent::ProviderId::new(configured_id))?;
     provider
         .capabilities()

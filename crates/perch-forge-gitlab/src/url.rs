@@ -188,6 +188,8 @@ mod tests {
         );
         for raw in [
             web.clone(),
+            web.strip_prefix("https://").unwrap().to_string(),
+            web.strip_prefix("https://").unwrap().replace("/-/", "/"),
             web.replace("/-/", "/"),
             format!("{}/diffs", web.replace("/-/", "/")),
         ] {

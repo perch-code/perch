@@ -240,7 +240,7 @@ async fn read_again(ctx: &Ctx, item_id: &str, pr: &PullRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perch_github::{Check, CheckKind, CheckRunState};
+    use perch_core::{Check, CheckKind, CheckRunState};
 
     fn run(state: CheckRunState, completed_at: Option<Timestamp>) -> Check {
         Check {

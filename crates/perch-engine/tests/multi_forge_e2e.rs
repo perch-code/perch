@@ -9,8 +9,8 @@ use perch_cache::Cache;
 use perch_core::{Config, ForgeKind, ItemKind, RepoKey, SubjectKey};
 use perch_engine::forges::{build_registry, forge_for_repo_identity};
 use perch_forge::ForgeCapabilities;
+use perch_forge_github::GitHub;
 use perch_git::Store;
-use perch_github::GitHub;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -321,6 +321,14 @@ fn gitlab_ce_engine_merges_a_disposable_request() {
     with_live_merge_request(LIFECYCLE, false);
 }
 
+const AUTO_MERGE: &str = "gitlab_ce_engine_queues_auto_merge_for_the_reviewed_head";
+
+#[test]
+#[ignore = "requires the writable live GitLab CE fixture"]
+fn gitlab_ce_engine_queues_auto_merge_for_the_reviewed_head() {
+    with_live_merge_request(AUTO_MERGE, false);
+}
+
 fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
     use perch_engine::backend::{Backend, Engine, Event, Lifetime};
     use std::process::Command;
@@ -332,6 +340,25 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
     let exercise_summary = test_name == "gitlab_ce_engine_opens_and_refreshes_a_merge_request";
     let project = std::env::var("GITLAB_TEST_PROJECT").expect("set GITLAB_TEST_PROJECT");
     if std::env::var_os("PERCH_TEST_LIVE_ENGINE_CHILD").is_none() {
+        let lifecycle = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../perch-forge-gitlab/tests/live_ce/lifecycle.py"
+        );
+        let queued = (test_name == AUTO_MERGE).then(|| {
+            let setup = Command::new("python3")
+                .args(["-B", lifecycle, "prepare-queued"])
+                .output()
+                .unwrap();
+            assert!(
+                setup.status.success(),
+                "could not prepare pending GitLab pipeline"
+            );
+            serde_json::from_slice::<serde_json::Value>(&setup.stdout).unwrap()
+        });
+        let project = queued
+            .as_ref()
+            .and_then(|row| row["repo"].as_str())
+            .unwrap_or(&project);
         let home = tempfile::tempdir().unwrap();
         let mut proxy = Command::new("python3")
             .arg(concat!(
@@ -410,7 +437,7 @@ path = {}
                 tls_path("ca.pem"),
                 tls_path("client.pem"),
                 tls_path("client.key"),
-                quote(&project)
+                quote(project)
             ),
         )
         .unwrap();
@@ -444,6 +471,12 @@ path = {}
                 );
             }
         }
+        if let Some(row) = &queued {
+            command.env("GITLAB_TEST_PROJECT", project).env(
+                "GITLAB_TEST_MR_IID",
+                row["iid"].as_u64().unwrap().to_string(),
+            );
+        }
         let status = command
             .args(["--exact", test_name, "--ignored", "--nocapture"])
             .env("PERCH_HOME", home.path())
@@ -456,6 +489,21 @@ path = {}
             .unwrap();
         drop(proxy.stdin.take());
         assert!(proxy.wait().unwrap().success());
+        if let Some(row) = queued {
+            let receipt = Command::new("python3")
+                .args([
+                    "-B",
+                    lifecycle,
+                    "finish-queued",
+                    &row["iid"].as_u64().unwrap().to_string(),
+                ])
+                .status()
+                .unwrap();
+            assert!(
+                receipt.success(),
+                "the forge did not enable auto-merge on the open MR"
+            );
+        }
         assert!(status.success());
         if exercise_summary {
             assert!(home.path().join("completion-requested").is_file());
@@ -509,6 +557,79 @@ path = {}
                 ..
             } if navigation_id == nav => {
                 assert_eq!(pull.repo, key);
+                if test_name == AUTO_MERGE {
+                    assert!(!offline && files.iter().any(|f| f.path == ".gitlab-ci.yml"));
+                    window.merge_pull_request(
+                        &item.id,
+                        &key,
+                        number,
+                        &pull.head_sha,
+                        perch_core::MergeMethod::Merge,
+                        false,
+                        true,
+                        None,
+                    );
+                    let mut queued = false;
+                    let mut refresh = None;
+                    loop {
+                        match events
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .unwrap()
+                            .1
+                        {
+                            Event::PullRequestMergeFailed { message, .. } => {
+                                panic!("auto-merge failed: {message}")
+                            }
+                            Event::PullRequestUpdated {
+                                item_id,
+                                pull_request,
+                                merge_attempt_id: Some(_),
+                                ..
+                            } if item_id == item.id => {
+                                assert!(pull_request.is_open() && !pull_request.merged);
+                                queued = true;
+                            }
+                            Event::PullRequestOverviewLoading {
+                                item_id,
+                                repo,
+                                number: iid,
+                                head_sha,
+                                status_generation,
+                            } if queued
+                                && item.id == item_id
+                                && repo == key
+                                && iid == number
+                                && head_sha == pull.head_sha =>
+                            {
+                                refresh = Some(status_generation);
+                            }
+                            Event::PullRequestOverviewFailed {
+                                item_id,
+                                status_generation,
+                                message,
+                                ..
+                            } if item.id == item_id && refresh == Some(status_generation) => {
+                                panic!("queued merge request overview failed: {message}");
+                            }
+                            Event::PullRequestOverviewReady {
+                                item_id,
+                                repo,
+                                number: iid,
+                                overview,
+                                status_generation,
+                            } if item.id == item_id && refresh == Some(status_generation) => {
+                                assert_eq!(
+                                    (&repo, iid, &overview.head_sha),
+                                    (&key, number, &pull.head_sha)
+                                );
+                                assert!(overview.may_merge());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
                 assert!(!offline && files.iter().any(|file| file.path == "perch.txt"));
                 subject = Some((item.id.clone(), pull.head_sha.clone()));
                 if test_name == LIFECYCLE {
@@ -522,7 +643,7 @@ path = {}
                 discussion,
                 fetched_at: Some(at),
             } if subject.as_ref().is_some_and(|(id, _)| *id == item_id) => {
-                if test_name == LIFECYCLE {
+                if test_name == LIFECYCLE || test_name == AUTO_MERGE {
                     continue;
                 }
                 assert!(discussion
@@ -542,7 +663,7 @@ path = {}
                 .as_ref()
                 .is_some_and(|(id, sha)| id == &item_id && sha == &head_sha) =>
             {
-                if test_name == LIFECYCLE {
+                if test_name == LIFECYCLE || test_name == AUTO_MERGE {
                     continue;
                 }
                 assert_eq!((repo, iid), (key.clone(), number));
@@ -820,6 +941,7 @@ fn live_lifecycle(
         number,
         head,
         perch_core::MergeMethod::Merge,
+        false,
         false,
         None,
     );

@@ -231,6 +231,12 @@ fn read_threads(state: AppState, item: &Item) -> Vec<String> {
     let Some(subject) = item.subject.as_ref() else {
         return Vec::new();
     };
+    if !state.repo_supports(
+        subject.repo(),
+        perch_forge::ForgeCapabilities::NOTIFICATION_UNREAD,
+    ) {
+        return Vec::new();
+    }
     state.notifications.with_untracked(|threads| {
         threads
             .iter()
@@ -346,6 +352,7 @@ fn byline_with(
         ),
         None => (None, None),
     };
+    let subject_repo = item.subject_repo().clone();
     nav_row::byline(
         state,
         faces,
@@ -353,7 +360,15 @@ fn byline_with(
         Some(item.subject_repo().as_str()),
         reference,
         Stack::horizontal((
-            nav_row::chips(checks, review),
+            dyn_container(
+                move || {
+                    checks.filter(|_| {
+                        state
+                            .repo_supports(&subject_repo, perch_forge::ForgeCapabilities::CI_CHECKS)
+                    })
+                },
+                move |checks| nav_row::chips(checks, review),
+            ),
             activity_note(activity),
             nav_row::note(item.divergence().map(|d| d.label()), theme::draft_yellow),
         ))
@@ -451,61 +466,14 @@ fn key(code: Code) -> Shortcut {
 
 /// The pull/merge request's or issue's page on its forge. A worktree of the
 /// reader's own has none.
-pub fn github_url(state: AppState, item: &Item) -> Option<String> {
+pub fn web_url(state: AppState, item: &Item) -> Option<String> {
     let subject = item.subject.as_ref()?;
     if let ItemSubject::PullRequest(pr) = subject {
         if !pr.html_url.is_empty() {
             return Some(pr.html_url.clone());
         }
     }
-    let repo = subject.repo();
-    if repo.is_local() {
-        return None;
-    }
-    let provider = state
-        .settings_file
-        .get_untracked()
-        .and_then(|settings| settings.config.as_ref()?.forge_for_repo(repo));
-    let kind = provider
-        .as_ref()
-        .map(|f| f.kind)
-        .or_else(|| {
-            state.forges.with_untracked(|forges| {
-                forges
-                    .iter()
-                    .find(|forge| forge.host == repo.host())
-                    .map(|forge| forge.kind)
-            })
-        })
-        .unwrap_or(perch_core::ForgeKind::GitHub);
-    let base = format!(
-        "https://{}{}",
-        repo.host(),
-        provider
-            .as_ref()
-            .and_then(|p| p.web_base_path.as_deref())
-            .unwrap_or_default()
-    );
-    let path = repo.path();
-    let number = subject.number();
-    let url = match (kind, subject) {
-        (perch_core::ForgeKind::GitLab, ItemSubject::Issue(_)) => {
-            format!("{base}/{path}/-/issues/{number}")
-        }
-        (perch_core::ForgeKind::GitLab, ItemSubject::PullRequest(_)) => {
-            format!("{base}/{path}/-/merge_requests/{number}")
-        }
-        (perch_core::ForgeKind::BitbucketCloud, ItemSubject::PullRequest(_)) => {
-            format!("{base}/{path}/pull-requests/{number}")
-        }
-        (perch_core::ForgeKind::BitbucketDataCenter, ItemSubject::PullRequest(_)) => {
-            let (project, slug) = path.split_once('/')?;
-            format!("{base}/projects/{project}/repos/{slug}/pull-requests/{number}")
-        }
-        (_, ItemSubject::Issue(_)) => format!("{base}/{path}/issues/{number}"),
-        (_, ItemSubject::PullRequest(_)) => format!("{base}/{path}/pull/{number}"),
-    };
-    Some(url)
+    state.subject_web_url(subject.repo(), subject.kind(), subject.number())
 }
 
 /// The menu every row has, in one shape.
@@ -517,18 +485,18 @@ pub fn item_menu(state: AppState, backend: Rc<Backend>, item: Item) -> Menu {
     let has_subject = item.subject.is_some();
     let on_disk = item.checkout.as_ref().is_some_and(|c| c.on_disk);
     let path = item.checkout.as_ref().map(|c| c.path.clone());
-    let github_url = github_url(state, &item);
+    let web_url = web_url(state, &item);
     let pinned = item.is_pinned();
 
     let forge_label = state.forge_name_for_repo(item.subject_repo());
     let mut menu = Menu::new().submenu("Open in", {
         let path = path.clone();
-        let github_url = github_url.clone();
+        let web_url = web_url.clone();
         move |sub| {
             let (reveal, terminal, copy) = (path.clone(), path.clone(), path.clone());
             sub.icon(SidebarIcon::ArrowUpRight)
                 .item(forge_label, {
-                    let url = github_url.clone();
+                    let url = web_url.clone();
                     move |i| {
                         let url = url.clone();
                         i.icon(SidebarIcon::External)

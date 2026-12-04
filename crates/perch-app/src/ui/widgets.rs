@@ -198,31 +198,8 @@ pub(crate) fn profile_url_for(
     let Some((app, repo)) = app.zip(repo) else {
         return profile_url(login);
     };
-    let Some(forge) = app.forge_for_repo(repo) else {
-        return (repo.host() == perch_core::GITHUB_COM)
-            .then(|| profile_url(login))
-            .flatten();
-    };
-    let endpoint =
-        perch_forge::GitRemoteUrls::new(&forge.host, forge.web_base_path.as_deref(), None, None)?;
-    let base = endpoint.web_base();
-    let http = app.settings_file.with(|s| {
-        s.as_ref()
-            .and_then(|s| s.config.as_ref())
-            .and_then(|c| c.forge_for_repo(repo))
-            .and_then(|f| f.api_url)
-            .is_some_and(|api| {
-                api.strip_prefix("http://")
-                    .and_then(|s| s.split('/').next())
-                    == Some(repo.host())
-            })
-    });
-    let base = if http {
-        base.replacen("https://", "http://", 1)
-    } else {
-        base
-    };
-    Some(match forge.kind {
+    let base = app.forge_web_base(repo)?;
+    Some(match app.forge_kind_for_repo(repo)? {
         perch_core::ForgeKind::GitHub => format!(
             "{base}{}",
             profile_url(login)?.strip_prefix("https://github.com")?
@@ -1083,7 +1060,7 @@ pub(crate) fn error_line(message: Option<String>, debug: &'static str) -> floem:
 /// How round a face of `size` is: a circle, or for an app's face the
 /// rounded square GitHub draws a bot with.
 pub fn avatar_radius(size: f64, url: &str) -> f64 {
-    if perch_github::wire::model::is_app_avatar(url) {
+    if url.contains("githubusercontent.com/in/") {
         size * theme::APP_AVATAR_CORNER
     } else {
         size / 2.0

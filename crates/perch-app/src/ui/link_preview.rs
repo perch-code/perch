@@ -31,7 +31,8 @@ use floem::style::{
 use floem::text::{Attrs, AttrsList, FamilyOwned, LineHeightValue};
 use floem::views::{dyn_container, rich_text, ClipExt, Container, Decorators, Empty, Label, Stack};
 use floem::{AnyView, ViewId};
-use perch_github::{GitHubLink, GitHubPreview, ItemSubject, Label as GhLabel, SubjectState};
+use perch_core::{ItemSubject, Label as GhLabel, SubjectState};
+use perch_forge::preview::{Preview as GitHubPreview, Target as GitHubLink};
 
 use crate::backend::{CodePreview, CodePreviewAnswer, LinkPreviewAnswer};
 use crate::icons::{self, SidebarIcon};
@@ -600,39 +601,10 @@ pub fn with_link_preview<V: IntoView + 'static>(view: V, target: Target) -> impl
 // ---------------------------------------------------------------------
 
 fn parse_forge_url(state: Option<AppState>, url: &str) -> Option<GitHubLink> {
-    if let Some(subject) = state.and_then(|state| {
-        state.forges.with_untracked(|forges| {
-            forges
-                .iter()
-                .filter(|f| f.kind == perch_core::ForgeKind::GitLab)
-                .filter_map(|f| {
-                    let endpoint = perch_forge::GitRemoteUrls::new(
-                        &f.host,
-                        f.web_base_path.as_deref(),
-                        None,
-                        None,
-                    )?;
-                    let parsed = perch_forge::preview::parse_gitlab_subject(&endpoint, url)?;
-                    Some((
-                        f.web_base_path.as_ref().map_or(0, String::len),
-                        parsed.subject,
-                    ))
-                })
-                .max_by_key(|(prefix, _)| *prefix)
-                .map(|(_, key)| key)
-        })
-    }) {
-        let repo = subject.repo.as_str().to_owned();
-        let number = subject.number;
-        return Some(match subject.kind {
-            perch_core::ItemKind::Issue => GitHubLink::Subject { repo, number },
-            perch_core::ItemKind::PullRequest => GitHubLink::ChangeRequest { repo, number },
-        });
-    }
-    let hosts = state
-        .map(|app| app.github_hosts.get_untracked())
-        .unwrap_or_default();
-    perch_github::link_preview::parse(url, &hosts)
+    state
+        .map(|app| app.configured_forge_hosts())
+        .unwrap_or_else(|| crate::reference::ForgeHosts::configured(&[], &[]))
+        .preview(url)
 }
 
 /// Seed a GitHub subject preview from `AppState.items` if the item is
@@ -645,11 +617,7 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
         }
         GitHubLink::Subject { repo, number } => {
             let key = perch_core::RepoKey::parse_identity(repo).ok()?;
-            let issue_only = app.forges.with_untracked(|forges| {
-                forges
-                    .iter()
-                    .any(|f| f.kind == perch_core::ForgeKind::GitLab && f.host == key.host())
-            });
+            let issue_only = app.forge_kind_for_repo(&key)? == perch_core::ForgeKind::GitLab;
             (
                 repo,
                 *number,
@@ -678,9 +646,9 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
                     author_avatar_url: issue.author_avatar_url.clone(),
                     created_at: issue.created_at,
                     closed_at: None,
-                    body_excerpt: perch_github::link_preview::excerpt(
+                    body_excerpt: perch_forge::preview::excerpt(
                         &issue.body,
-                        perch_github::link_preview::EXCERPT_CHARS,
+                        perch_forge::preview::EXCERPT_CHARS,
                     ),
                     labels: issue.labels.clone(),
                     comments: issue.comments,
@@ -721,9 +689,9 @@ fn local_commit_preview(state: ReviewState, repo: &str, sha: &str) -> Option<Git
                 sha: c.sha.clone(),
                 short_sha: c.short_sha().to_string(),
                 subject: c.subject.clone(),
-                body_excerpt: perch_github::link_preview::excerpt(
+                body_excerpt: perch_forge::preview::excerpt(
                     &c.body,
-                    perch_github::link_preview::EXCERPT_CHARS,
+                    perch_forge::preview::EXCERPT_CHARS,
                 ),
                 author_login: String::new(),
                 author_name: c.author.clone(),
@@ -741,7 +709,7 @@ fn local_commit_preview(state: ReviewState, repo: &str, sha: &str) -> Option<Git
         d.iter()
             .flat_map(|d| &d.events)
             .find_map(|e| match &e.kind {
-                perch_github::PullEventKind::Committed {
+                perch_core::PullEventKind::Committed {
                     sha: s,
                     subject,
                     author,
@@ -822,11 +790,11 @@ fn code_preview_from_loaded(
         head_lines.join("\n")
     };
     let (start_line, focus_start, focus_end, lines, total_lines) =
-        perch_github::link_preview::slice_lines(
+        perch_forge::preview::slice_lines(
             &source,
             line,
             end_line,
-            perch_github::link_preview::PREVIEW_CODE_LINES,
+            perch_forge::preview::PREVIEW_CODE_LINES,
         );
     Some(CodePreview {
         path: path.to_string(),
@@ -1210,7 +1178,7 @@ fn github_preview_view(
                     body_excerpt: body_excerpt.clone(),
                     labels: labels.clone(),
                     comments: *comments,
-                    churn: Some((*additions, *deletions)),
+                    churn: (*additions > 0 || *deletions > 0).then_some((*additions, *deletions)),
                     branches,
                 },
                 target,
@@ -2699,6 +2667,40 @@ mod tests {
             },
             viewer_identity: None,
         }]);
+        let config = perch_core::Config::parse(
+            r#"
+            [forge.providers.company]
+            kind="gitlab"
+            host="lab.example:8443"
+            web_base_path="/apps/git"
+            default=true
+            [forge.providers.enterprise]
+            kind="github"
+            host="lab.example:8443"
+            web_base_path="/ghe"
+            owners=["other"]
+        "#,
+        )
+        .unwrap();
+        app.settings_file.set(Some(crate::backend::SettingsFile {
+            path: Default::default(),
+            config: Some(std::sync::Arc::new(config)),
+            error: None,
+            present: Default::default(),
+            warnings: vec![],
+            knowledge_problems: Default::default(),
+            client_overlay_only: false,
+            editable_providers: Default::default(),
+        }));
+        app.forges.update(|forges| {
+            forges.push(perch_forge::ForgeSummary {
+                id: perch_core::ForgeId::new("enterprise").unwrap(),
+                kind: perch_core::ForgeKind::GitHub,
+                web_base_path: Some("/ghe".into()),
+                capabilities: perch_forge::ForgeCapabilities::ISSUES,
+                ..forges[0].clone()
+            })
+        });
         let issue = ItemSubject::Issue(serde_json::from_value(serde_json::json!({
             "repo":repo,"number":7,"title":"Issue seven","state":"open","updated_at":"2026-10-01T00:00:00Z"
         })).unwrap());
@@ -2707,11 +2709,35 @@ mod tests {
             "head_sha":"head","head_ref":"topic","base_sha":"base","base_ref":"main","draft":false,"merged":false,
             "additions":0,"deletions":0,"changed_files":0
         })).unwrap());
-        let item = |subject| {
-            let mut item = perch_core::Item::new(&repo, jiff::Timestamp::UNIX_EPOCH);
+        let item = |subject: ItemSubject| {
+            let mut item = perch_core::Item::new(subject.repo(), jiff::Timestamp::UNIX_EPOCH);
             item.subject = Some(subject);
             item
         };
+        let ItemSubject::PullRequest(mut gh_pr) = pr.clone() else {
+            unreachable!()
+        };
+        gh_pr.repo = perch_core::RepoKey::new(repo.host(), "other/tools").unwrap();
+        gh_pr.title = "Enterprise PR".into();
+        app.items.set(vec![item(ItemSubject::PullRequest(gh_pr))]);
+        let gh_url = "https://lab.example:8443/ghe/other/tools/pull/7";
+        let gh_target = app.configured_forge_hosts().preview(gh_url).unwrap();
+        assert!(
+            matches!(seed_from_items(Some(app), &gh_target), Some(GitHubPreview::PullRequest {title,..}) if title == "Enterprise PR")
+        );
+        for (url, opens) in [
+            ("https://lab.example:8443/ghe/other/tools/issues/7", true),
+            (
+                "https://lab.example:8443/apps/git/Team/Sub/Widget/-/issues/7",
+                false,
+            ),
+            (
+                "https://lab.example:8443/apps/git/other/tools/-/issues/7",
+                false,
+            ),
+        ] {
+            assert_eq!(crate::ui::open_box::opens_here(app, url), opens, "{url}");
+        }
         let issues_first = vec![item(issue.clone()), item(pr.clone())];
         let mrs_first = vec![item(pr), item(issue)];
         let store = LinkPreviews::default();
