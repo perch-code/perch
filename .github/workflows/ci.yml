@@ -47,6 +47,7 @@ jobs:
           }
           check_tree perch-core 'rusqlite|reqwest'
           check_tree perch-http 'perch-(forge.*|agent|github|cache)'
+          check_tree perch-agent 'perch-http|reqwest'
           check_tree perch-forge-github 'octocrab'
           check_tree perch-git 'perch-(http|forge.*|github)'
           check_tree perch-app 'perch-(github|forge-github)' --depth 1

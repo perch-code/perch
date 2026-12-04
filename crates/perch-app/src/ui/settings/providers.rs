@@ -1,4 +1,4 @@
-//! Editors for explicit forge accounts and custom completion gateways.
+//! Editor for explicit source forge accounts.
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -45,34 +45,6 @@ const FORGE_ADVANCED: &[Field] = &[
         "auth.basic_username",
         "Basic auth username",
         "Bitbucket Cloud account email",
-    ),
-];
-const AGENT: &[Field] = &[
-    ("adapter", "API format", ""),
-    ("base_url", "Gateway URL", "https://gateway.example.com/v1"),
-    ("model", "Default model", "model ID"),
-    ("token_env", "Token environment variables", "GATEWAY_TOKEN"),
-    ("token_command", "Token command", "company-auth print-token"),
-];
-const AGENT_ADVANCED: &[Field] = &[
-    ("auth_scheme", "Authentication header", ""),
-    ("models", "Additional models", "model-a, model-b"),
-    (
-        "max_concurrent_runs",
-        "Concurrent run limit",
-        "Use the configured agent limit",
-    ),
-];
-const CLI: &[Field] = &[
-    ("binary", "Executable", "program or absolute path"),
-    ("args", "Arguments", "--profile 'team west'"),
-    ("effort", "Default effort", "medium"),
-    ("sandbox", "Sandbox", ""),
-    ("respect_user_config", "Use user configuration", ""),
-    (
-        "env_passthrough",
-        "Environment passthrough",
-        "GATEWAY_REGION, CORP_AUTH",
     ),
 ];
 const TRANSPORT: &[Field] = &[
@@ -123,52 +95,42 @@ fn choices(key: &str) -> Option<&'static [(&'static str, &'static str)]> {
                 "bitbucket_data_center",
             ),
         ],
-        "adapter" => &[("OpenAI", "http_openai"), ("Anthropic", "http_anthropic")],
         "git_protocol" => &[("Forge default", ""), ("SSH", "ssh"), ("HTTPS", "https")],
-        "auth_scheme" => &[
-            ("API default", ""),
-            ("Bearer token", "bearer"),
-            ("API key", "x-api-key"),
-        ],
         _ => return None,
     })
 }
 
-fn configured(page: &Page, scope: ProviderScope, id: &str) -> Option<Value> {
+fn configured(page: &Page, id: &str) -> Option<Value> {
     if let Some(entry) = page.state.settings_file.with(|file| {
         file.as_ref()?
             .editable_providers
-            .get(&scope)
+            .get(&ProviderScope::Forge)
             .map(|entries| entries.get(id).cloned())
     }) {
         return entry;
     }
-    page.with_config(|config| match scope {
-        ProviderScope::Forge => serde_json::to_value(config.forge.providers.get(id)?).ok(),
-        ProviderScope::Agent => serde_json::to_value(config.agent.providers.get(id)?).ok(),
+    page.with_config(|config| {
+        serde_json::to_value(config.forge.providers.get(&id.to_ascii_lowercase())?).ok()
     })
 }
 
-fn provider_ids(page: &Page, scope: ProviderScope) -> Vec<String> {
+fn provider_ids(page: &Page) -> Vec<String> {
     if let Some(ids) = page.state.settings_file.with(|file| {
         file.as_ref()?
             .editable_providers
-            .get(&scope)
+            .get(&ProviderScope::Forge)
             .map(|entries| entries.keys().cloned().collect())
     }) {
         return ids;
     }
-    page.with_config(|cfg| match scope {
-        ProviderScope::Forge => cfg.forge.providers.keys().cloned().collect(),
-        ProviderScope::Agent => cfg.agent.providers.keys().cloned().collect(),
-    })
+    page.with_config(|cfg| cfg.forge.providers.keys().cloned().collect())
 }
 
 pub(super) fn forge_group(page: &Page) -> Group {
-    let ids = provider_ids(page, ProviderScope::Forge);
+    let ids = provider_ids(page);
     let mut rows: Vec<_> = ids
         .iter()
-        .map(|id| provider_row(page, ProviderScope::Forge, Some(id.clone())))
+        .map(|id| provider_row(page, Some(id.clone())))
         .collect();
     for forge in page.state.forges.get() {
         if !ids
@@ -186,7 +148,7 @@ pub(super) fn forge_group(page: &Page) -> Group {
             ));
         }
     }
-    rows.push(provider_row(page, ProviderScope::Forge, None));
+    rows.push(provider_row(page, None));
     Group::new("Source forges", rows)
 }
 
@@ -222,65 +184,6 @@ fn forge_status(state: crate::state::AppState, id: &str) -> String {
     })
 }
 
-pub(super) fn agent_group(page: &Page) -> Group {
-    let mut rows: Vec<_> = provider_ids(page, ProviderScope::Agent)
-        .into_iter()
-        .map(|id| provider_row(page, ProviderScope::Agent, Some(id)))
-        .collect();
-    rows.push(provider_row(page, ProviderScope::Agent, None));
-    Group::new("Custom providers", rows)
-}
-
-pub(super) fn summary_provider(page: &Page) -> Row {
-    let page = page.clone();
-    Row::new(
-        "agent-summary-provider",
-        "Summary provider",
-        || "Choose the provider used to rewrite pull request and issue descriptions.".into(),
-        move || {
-            controls::dropdown(
-                &page,
-                |p| {
-                    p.with_config(|cfg| {
-                        let current = cfg.agent.summary_provider.as_ref().map(|id| {
-                            cfg.agent
-                                .named_provider(id)
-                                .map(|(name, _)| name)
-                                .unwrap_or(id)
-                                .clone()
-                        });
-                        let mut options = vec![("Installed agent".into(), None)];
-                        options.extend(
-                            cfg.agent
-                                .providers
-                                .iter()
-                                .filter(|(_, c)| {
-                                    matches!(
-                                        c.adapter.to_ascii_lowercase().as_str(),
-                                        "http_openai" | "http_anthropic"
-                                    ) && c.gateway_base_url().is_ok()
-                                })
-                                .map(|(id, _)| (id.clone(), Some(id.clone()))),
-                        );
-                        if let Some(id) = &current {
-                            if !options.iter().any(|(_, v)| v == &current) {
-                                options.push((format!("{id} (unavailable)"), current.clone()));
-                            }
-                        }
-                        (options, current)
-                    })
-                },
-                Setting::AgentSummaryProvider,
-                "settings-agent-summary-provider",
-            )
-        },
-    )
-    .reset(
-        "agent.summary_provider",
-        Setting::AgentSummaryProvider(None),
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Closed,
@@ -288,54 +191,30 @@ enum Mode {
     Remove,
 }
 
-fn provider_row(page: &Page, scope: ProviderScope, id: Option<String>) -> Row {
-    let target = id.as_deref().unwrap_or("add");
-    let slug = format!(
-        "{}-provider-{}",
-        scope.table(),
-        if id.is_some() {
-            format!("entry-{target}")
-        } else {
-            "add".to_string()
-        }
-    );
-    let title = id.clone().unwrap_or_else(|| match scope {
-        ProviderScope::Forge => "Add a forge account".into(),
-        ProviderScope::Agent => "Add a custom provider".into(),
-    });
+fn provider_row(page: &Page, id: Option<String>) -> Row {
+    let slug = match &id {
+        Some(id) => format!("forge-provider-entry-{id}"),
+        None => "forge-provider-add".to_owned(),
+    };
+    let title = id.clone().unwrap_or_else(|| "Add a forge account".into());
     let mode = Rc::new(OnceCell::new());
     let mode = move || *mode.get_or_init(|| RwSignal::new(Mode::Closed));
     let description = {
         let id = id.clone();
         let page = page.clone();
-        move || match (scope, &id) {
-            (_, None) => String::new(),
-            (ProviderScope::Forge, Some(id)) => {
-                let status = forge_status(page.state, id);
-                if status.is_empty() {
-                    configured(&page, ProviderScope::Forge, id)
-                        .and_then(|entry| entry.get("host")?.as_str().map(str::to_owned))
-                        .unwrap_or_default()
-                } else {
-                    status
-                }
-            }
-            (ProviderScope::Agent, Some(id)) => page.with_config(|cfg| {
-                cfg.agent
-                    .providers
-                    .get(id)
-                    .map(|c| {
-                        format!(
-                            "{} · {}",
-                            c.adapter,
-                            c.base_url
-                                .as_deref()
-                                .or(c.binary.as_deref())
-                                .unwrap_or("Unconfigured")
-                        )
-                    })
-                    .unwrap_or_default()
-            }),
+        move || {
+            id.as_ref()
+                .map(|id| {
+                    let status = forge_status(page.state, id);
+                    if status.is_empty() {
+                        configured(&page, id)
+                            .and_then(|entry| entry.get("host")?.as_str().map(str::to_owned))
+                            .unwrap_or_default()
+                    } else {
+                        status
+                    }
+                })
+                .unwrap_or_default()
         }
     };
     let control = {
@@ -383,7 +262,7 @@ fn provider_row(page: &Page, scope: ProviderScope, id: Option<String>) -> Row {
                 move || mode.get(),
                 move |show| match show {
                     Mode::Closed => Empty::new().style(|s| s.hide()).into_any(),
-                    Mode::Edit => form(&page, scope, id.as_deref(), &slug, mode),
+                    Mode::Edit => form(&page, id.as_deref(), &slug, mode),
                     Mode::Remove => {
                         let Some(id) = id.clone() else {
                             return Empty::new().into_any();
@@ -397,7 +276,7 @@ fn provider_row(page: &Page, scope: ProviderScope, id: Option<String>) -> Row {
                             move || {
                                 if page.writable() {
                                     page.write(Setting::Provider {
-                                        scope,
+                                        scope: ProviderScope::Forge,
                                         id: id.clone(),
                                         edit: ProviderEdit::Remove,
                                     });
@@ -414,7 +293,7 @@ fn provider_row(page: &Page, scope: ProviderScope, id: Option<String>) -> Row {
 }
 
 fn command_field(key: &str) -> bool {
-    key.ends_with("_command") || key == "args"
+    key.ends_with("_command")
 }
 
 fn field_text(value: Option<&Value>, key: &str) -> String {
@@ -434,34 +313,29 @@ fn field_text(value: Option<&Value>, key: &str) -> String {
     }
 }
 
-fn field_value(
-    scope: ProviderScope,
-    field: Field,
-    text: &str,
-) -> Result<Option<ProviderValue>, String> {
+fn field_value(field: Field, text: &str) -> Result<Option<ProviderValue>, String> {
     let (key, label, _) = field;
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
-    let value = match provider_field_type(scope, key).expect("known provider form field") {
-        FieldType::Text => ProviderValue::Text(text.into()),
-        FieldType::Number => ProviderValue::Number(
-            text.parse()
-                .map_err(|_| format!("{label} must be a whole number"))?,
-        ),
-        FieldType::Bool => {
-            ProviderValue::Bool(text.parse().map_err(|_| format!("Invalid {label}"))?)
-        }
-        FieldType::List if command_field(key) => ProviderValue::List(
-            shlex::split(text)
-                .filter(|words| {
-                    key == "args" || words.first().is_some_and(|s| !s.trim().is_empty())
-                })
-                .ok_or_else(|| format!("Enter a command with balanced quotes for {label}"))?,
-        ),
-        FieldType::List => ProviderValue::List(controls::split_list(text)),
-    };
+    let value =
+        match provider_field_type(ProviderScope::Forge, key).expect("known provider form field") {
+            FieldType::Text => ProviderValue::Text(text.into()),
+            FieldType::Number => ProviderValue::Number(
+                text.parse()
+                    .map_err(|_| format!("{label} must be a whole number"))?,
+            ),
+            FieldType::Bool => {
+                ProviderValue::Bool(text.parse().map_err(|_| format!("Invalid {label}"))?)
+            }
+            FieldType::List if command_field(key) => ProviderValue::List(
+                shlex::split(text)
+                    .filter(|words| words.first().is_some_and(|s| !s.trim().is_empty()))
+                    .ok_or_else(|| format!("Enter a command with balanced quotes for {label}"))?,
+            ),
+            FieldType::List => ProviderValue::List(controls::split_list(text)),
+        };
     Ok(Some(value))
 }
 
@@ -471,39 +345,13 @@ struct Draft {
     value: RwSignal<String>,
 }
 
-fn form(
-    page: &Page,
-    scope: ProviderScope,
-    id: Option<&str>,
-    slug: &str,
-    mode: RwSignal<Mode>,
-) -> floem::AnyView {
-    let prior = id.and_then(|id| configured(page, scope, id));
+fn form(page: &Page, id: Option<&str>, slug: &str, mode: RwSignal<Mode>) -> floem::AnyView {
+    let prior = id.and_then(|id| configured(page, id));
     let id_field = RwSignal::new(id.unwrap_or_default().to_owned());
-    let (basic, advanced) = match scope {
-        ProviderScope::Forge => (FORGE, FORGE_ADVANCED),
-        ProviderScope::Agent => (AGENT, AGENT_ADVANCED),
-    };
-    let cli = if scope == ProviderScope::Agent
-        && prior
-            .as_ref()
-            .and_then(|v| v.get("adapter"))
-            .and_then(Value::as_str)
-            .is_some_and(|a| {
-                !matches!(
-                    a.to_ascii_lowercase().as_str(),
-                    "http_openai" | "http_anthropic"
-                )
-            }) {
-        CLI
-    } else {
-        &[]
-    };
     let fields: Rc<Vec<Draft>> = Rc::new(
-        basic
+        FORGE
             .iter()
-            .chain(advanced)
-            .chain(cli)
+            .chain(FORGE_ADVANCED)
             .chain(TRANSPORT)
             .map(|&field| {
                 let key = field.0;
@@ -516,7 +364,6 @@ fn form(
                 let initial = if original.is_empty() && prior.is_none() {
                     match key {
                         "kind" => "github",
-                        "adapter" => "http_openai",
                         _ => "",
                     }
                     .into()
@@ -547,7 +394,7 @@ fn form(
                 return;
             }
             if !edit
-                && provider_ids(&page, scope)
+                && provider_ids(&page)
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&id))
             {
@@ -560,7 +407,7 @@ fn form(
                 if typed == field.original {
                     continue;
                 }
-                match field_value(scope, field.field, &typed) {
+                match field_value(field.field, &typed) {
                     Ok(value) => {
                         patch.insert(field.field.0.into(), value);
                     }
@@ -577,7 +424,7 @@ fn form(
             error.set(String::new());
             submitted_id.set(Some(id.clone()));
             page.write(Setting::Provider {
-                scope,
+                scope: ProviderScope::Forge,
                 id,
                 edit: if edit {
                     ProviderEdit::Edit(patch)
@@ -591,9 +438,7 @@ fn form(
     let observed = page.clone();
     Effect::new(move |_| {
         if let Some(id) = submitted_id.get() {
-            if configured(&observed, scope, &id)
-                .is_some_and(|current| Some(&current) != prior.as_ref())
-            {
+            if configured(&observed, &id).is_some_and(|current| Some(&current) != prior.as_ref()) {
                 mode.set(Mode::Closed);
             }
         }
@@ -617,7 +462,7 @@ fn form(
     }
     let expanded = RwSignal::new(false);
     for (index, draft) in fields.iter().enumerate() {
-        if index == basic.len() {
+        if index == FORGE.len() {
             let button = crate::ui::widgets::action_button(
                 move || {
                     if expanded.get() {
@@ -661,7 +506,7 @@ fn form(
                 debug,
             )
             .into_any()
-        } else if provider_field_type(scope, key) == Some(FieldType::Bool) {
+        } else if provider_field_type(ProviderScope::Forge, key) == Some(FieldType::Bool) {
             controls::toggle(
                 move || value.get() == "true",
                 move || enabled.writable(),
@@ -683,7 +528,7 @@ fn form(
         };
         let row = field_row(label, input);
         rows.push(
-            row.style(move |s| s.apply_if(index >= basic.len() && !expanded.get(), |s| s.hide()))
+            row.style(move |s| s.apply_if(index >= FORGE.len() && !expanded.get(), |s| s.hide()))
                 .into_any(),
         );
     }
@@ -735,7 +580,7 @@ fn field_row(label: &str, input: floem::AnyView) -> floem::AnyView {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        tests::{click, file, open_on, pick, settle, shown, type_text, window, written},
+        tests::{click, file, open_on, settle, shown, type_text, window, written},
         Section,
     };
     use super::*;
@@ -822,54 +667,12 @@ token="never-send-or-replace-this"
     }
 
     #[test]
-    fn a_gateway_added_in_settings_is_available_to_the_summary_picker() {
-        let (mut ui, state, mut commands) = window(1100., 6400., "");
-        open_on(&mut ui, state, Section::Agents);
-        state.settings.query.set("add a custom provider".into());
-        settle(&mut ui);
-        click(&mut ui, "settings-agent-provider-add-edit");
-        for (field, input) in [
-            ("id", "corp"),
-            ("base_url", "https://gateway.example/v1"),
-            ("model", "enterprise-model"),
-        ] {
-            click(&mut ui, &format!("settings-agent-provider-add-{field}"));
-            type_text(&mut ui, input);
-        }
-        click(&mut ui, "settings-agent-provider-add-save");
-        let changes = written(&mut commands);
-        assert!(
-            matches!(changes.as_slice(),[Setting::Provider{scope:ProviderScope::Agent,id,edit:ProviderEdit::Add(_)}] if id=="corp")
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let written_gateway = perch_core::write_settings(&path, &changes, &[]).unwrap();
-        assert_eq!(
-            written_gateway.config.agent.providers["corp"].gateway_model(),
-            Some("enterprise-model")
-        );
-        state
-            .settings_file
-            .set(Some(file(&std::fs::read_to_string(&path).unwrap())));
-        settle(&mut ui);
-        assert!(shown(&ui, "settings-agent-provider-add-edit"));
-        assert!(!shown(&ui, "settings-agent-provider-add-save"));
-        state.settings.query.set(String::new());
-        settle(&mut ui);
-        pick(&mut ui, "settings-agent-summary-provider", "corp");
-        assert_eq!(
-            written(&mut commands),
-            [Setting::AgentSummaryProvider(Some("corp".into()))]
-        );
-    }
-
-    #[test]
     fn access_command_arguments_roundtrip_including_quoted_whitespace() {
         let field = ("access.header_command", "Access command", "");
         let args = serde_json::json!(["corp-auth", "team west", "", "a'b"]);
         let text = field_text(Some(&args), field.0);
         assert_eq!(
-            field_value(ProviderScope::Forge, field, &text).unwrap(),
+            field_value(field, &text).unwrap(),
             Some(ProviderValue::List(vec![
                 "corp-auth".into(),
                 "team west".into(),
@@ -877,6 +680,6 @@ token="never-send-or-replace-this"
                 "a'b".into()
             ]))
         );
-        assert!(field_value(ProviderScope::Forge, field, "corp-auth 'unterminated").is_err());
+        assert!(field_value(field, "corp-auth 'unterminated").is_err());
     }
 }

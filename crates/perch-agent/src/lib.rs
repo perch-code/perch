@@ -8,7 +8,6 @@ mod codex;
 mod discover;
 mod env;
 mod gemini;
-pub mod http_completion;
 mod interactive;
 mod opencode;
 mod parse;
@@ -46,7 +45,6 @@ pub use gemini::{
     read_only_settings as gemini_read_only_settings, GeminiParser,
     CONFIG_DIRS as GEMINI_CONFIG_DIRS,
 };
-pub use http_completion::{HttpCompletionConfig, HttpCompletionProvider, HttpDialect};
 pub use interactive::{ApprovalKind, ApprovalRequest, Decision};
 use interactive::{ClaudeHost, CodexServer, CodexThread, Conversation};
 pub use opencode::{opencode_catalog, opencode_catalog_with_env, MIN_OPENCODE_VERSION};

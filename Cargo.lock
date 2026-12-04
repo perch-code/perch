@@ -3332,17 +3332,13 @@ dependencies = [
  "jiff",
  "libc",
  "perch-core",
- "perch-http",
- "rcgen",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
- "tokio-rustls",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -3407,7 +3403,6 @@ version = "0.13.0"
 dependencies = [
  "anyhow",
  "directories",
- "http",
  "jiff",
  "libc",
  "percent-encoding",
@@ -3420,7 +3415,6 @@ dependencies = [
  "toml_edit 0.25.15+spec-1.1.0",
  "tracing",
  "unicase",
- "url",
 ]
 
 [[package]]

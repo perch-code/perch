@@ -164,12 +164,10 @@ pub struct HttpClient {
     host: String,
     trusted: Vec<Url>,
     restrict_paths: bool,
-    follow_redirects: bool,
-    max_response_bytes: usize,
     connect_timeout: Duration,
     request_timeout: Duration,
     scheme: AuthScheme,
-    tokens: TokenProvider<String>,
+    tokens: TokenProvider,
     access: Option<AccessHeaderProvider>,
     tls: Option<ForgeTlsConfig>,
     trusted_client: OnceCell<reqwest::Client>,
@@ -212,7 +210,7 @@ impl HttpClient {
     pub fn with_providers(
         provider: &str,
         host: &str,
-        tokens: TokenProvider<impl std::fmt::Display>,
+        tokens: TokenProvider,
         access: Option<AccessHeaderProvider>,
         tls: Option<ForgeTlsConfig>,
         scheme: AuthScheme,
@@ -240,12 +238,10 @@ impl HttpClient {
             host: host.into(),
             trusted,
             restrict_paths: false,
-            follow_redirects: true,
-            max_response_bytes: usize::MAX,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme,
-            tokens: tokens.into_service(),
+            tokens,
             access,
             tls,
             trusted_client: OnceCell::new(),
@@ -352,7 +348,7 @@ impl HttpClient {
                 body,
                 headers,
                 media: false,
-                limit: self.max_response_bytes,
+                limit: usize::MAX,
                 timeout: self.request_timeout,
             },
             retryable,
@@ -445,19 +441,6 @@ impl HttpClient {
         self.send(Method::DELETE, url, None, &[]).await
     }
 
-    /// Maximum decompressed bytes for a successful API response.
-    pub fn with_max_response_bytes(mut self, limit: usize) -> Self {
-        self.max_response_bytes = limit;
-        self
-    }
-
-    /// Keep sensitive request bodies on their original endpoint. An intercepted
-    /// authentication challenge can still refresh access at the original URL.
-    pub fn without_redirects(mut self) -> Self {
-        self.follow_redirects = false;
-        self
-    }
-
     /// Restrict credentials and TLS identity to the configured URL mounts on
     /// their trusted origins. Each redirect is checked against the same mounts.
     pub fn restrict_to_base_paths(mut self) -> Self {
@@ -517,12 +500,13 @@ impl HttpClient {
             host: String::new(),
             trusted: Vec::new(),
             restrict_paths: false,
-            follow_redirects: true,
-            max_response_bytes: usize::MAX,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme: AuthScheme::Bearer,
-            tokens: TokenProvider::new("public-media".to_owned(), Default::default()),
+            tokens: TokenProvider::new(
+                perch_core::ForgeId::new("public-media").expect("valid provider id"),
+                Default::default(),
+            ),
             access: None,
             tls: None,
             trusted_client: OnceCell::new(),
@@ -724,9 +708,8 @@ impl HttpClient {
                     }
                     if (trusted && login_path(&next)) || (!req.media && !next_trusted) {
                         intercepted = true;
-                    } else if self.follow_redirects
-                        && (matches!(req.method, Method::GET | Method::HEAD)
-                            || matches!(status.as_u16(), 307 | 308))
+                    } else if matches!(req.method, Method::GET | Method::HEAD)
+                        || matches!(status.as_u16(), 307 | 308)
                     {
                         if hops == MAX_REDIRECTS {
                             return Err(HttpError::Network("too many HTTP redirects".into()));
@@ -835,14 +818,7 @@ async fn read_body(mut response: reqwest::Response, req: &Request<'_>) -> Result
     } else {
         req.limit
     };
-    let too_large = || {
-        let message = format!("response exceeds {limit} bytes");
-        if req.media {
-            HttpError::InvalidRequest(message)
-        } else {
-            HttpError::Decode(message)
-        }
-    };
+    let too_large = || HttpError::InvalidRequest(format!("response exceeds {limit} bytes"));
     if !truncate && response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(too_large());
     }

@@ -21,14 +21,12 @@ use crate::ui::menu::Menu;
 const MOST_RUNS: usize = 8;
 
 pub(super) fn groups(page: &Page) -> Vec<Group> {
-    let mut defaults = vec![
+    let defaults = vec![
         model(page),
-        super::providers::summary_provider(page),
+        summary_provider(page),
         summary_model(page),
+        summary_effort(page),
     ];
-    if page.with_config(|cfg| cfg.agent.summary_provider.is_none()) {
-        defaults.push(summary_effort(page));
-    }
     let mut groups = vec![Group::new("Defaults", defaults)];
     groups.extend(AgentBackend::ALL.into_iter().map(|backend| {
         let mut rows = vec![
@@ -42,7 +40,6 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
         }
         Group::new(title(backend), rows)
     }));
-    groups.push(super::providers::agent_group(page));
     groups
 }
 
@@ -62,16 +59,6 @@ fn slug(backend: AgentBackend) -> &'static str {
         AgentBackend::Codex => "codex",
         AgentBackend::Gemini => "gemini",
         AgentBackend::OpenCode => "opencode",
-    }
-}
-
-/// The backend name string used by `AgentConfig::*_for`.
-fn backend_name(backend: AgentBackend) -> &'static str {
-    match backend {
-        AgentBackend::Claude => perch_core::CLAUDE_CODE,
-        AgentBackend::Codex => perch_core::CODEX,
-        AgentBackend::Gemini => perch_core::GEMINI,
-        AgentBackend::OpenCode => perch_core::OPENCODE,
     }
 }
 
@@ -206,20 +193,117 @@ fn model_menu(page: &Page) -> Menu {
     menu
 }
 
-/// Resolve a configured summary gateway with the same exact/unique alias rule as the engine.
-fn summary_gateway(page: &Page) -> Option<(String, Vec<String>)> {
+fn summary_provider(page: &Page) -> Row {
+    let page = page.clone();
+    Row::new(
+        "agent-summary-provider",
+        "Summary provider",
+        || "Choose the installed CLI that rewrites pull request and issue descriptions.".into(),
+        move || {
+            let label = page.clone();
+            let menu = page.clone();
+            let enabled = page.clone();
+            select(
+                move || summary_provider_label(&label),
+                move || summary_provider_menu(&menu),
+                move || enabled.writable(),
+                "settings-agent-summary-provider",
+            )
+            .into_any()
+        },
+    )
+    .reset(
+        "agent.summary_provider",
+        Setting::AgentSummaryProvider(None),
+    )
+}
+
+fn summary_provider_label(page: &Page) -> String {
     page.with_config(|c| {
-        let id = c.agent.summary_provider.as_ref()?;
-        let entry = c.agent.named_provider(id).map(|(_, entry)| entry);
-        Some((
-            id.clone(),
-            entry
-                .into_iter()
-                .flat_map(|provider| provider.gateway_models())
-                .map(str::to_owned)
-                .collect(),
-        ))
+        let Some(id) = &c.agent.summary_provider else {
+            return "Automatic".to_owned();
+        };
+        match AgentBackend::parse(id) {
+            Some(backend)
+                if page
+                    .state
+                    .agent
+                    .with(|agent| !agent.models_for(backend.name()).is_empty()) =>
+            {
+                title(backend).to_owned()
+            }
+            Some(backend) => format!("{} (unavailable)", title(backend)),
+            None => format!("{id} (unavailable)"),
+        }
     })
+}
+
+fn select_summary_provider(page: &Page, backend: AgentBackend) {
+    let (selected, model) = page.with_config(|cfg| {
+        (
+            cfg.agent
+                .summary_provider
+                .as_deref()
+                .and_then(AgentBackend::parse),
+            cfg.agent.summary_model.clone(),
+        )
+    });
+    let mut settings = vec![Setting::AgentSummaryProvider(Some(
+        backend.name().to_owned(),
+    ))];
+    if selected != Some(backend) {
+        if let Some(model) = model.as_deref().map(str::trim) {
+            let off = model.is_empty()
+                || model.eq_ignore_ascii_case("off")
+                || model.eq_ignore_ascii_case("none");
+            if !off
+                && !page.state.agent.with(|agent| {
+                    agent
+                        .models_for(backend.name())
+                        .iter()
+                        .any(|offered| offered == model)
+                })
+            {
+                settings.push(Setting::AgentSummaryModel(None));
+            }
+        }
+    }
+    page.write_settings(settings);
+}
+
+fn summary_provider_menu(page: &Page) -> Menu {
+    let current = page.with_config(|cfg| cfg.agent.summary_provider.clone());
+    let automatic = current.is_none();
+    let write = page.clone();
+    let mut menu = Menu::new().item("Automatic", move |item| {
+        item.checked(automatic)
+            .action(move || write.write(Setting::AgentSummaryProvider(None)))
+    });
+    for backend in AgentBackend::ALL {
+        let name = backend.name();
+        let selected = current.as_deref().and_then(AgentBackend::parse) == Some(backend);
+        let available = page
+            .state
+            .agent
+            .with(|agent| !agent.models_for(name).is_empty());
+        let write = page.clone();
+        menu = menu.item(title(backend), move |item| {
+            let item = item.checked(selected).enabled(available);
+            if available {
+                item.action(move || select_summary_provider(&write, backend))
+            } else {
+                item.note("Unavailable on this host")
+            }
+        });
+    }
+    if let Some(id) = current.filter(|id| AgentBackend::parse(id).is_none()) {
+        menu = menu.item(id, |item| {
+            item.checked(true)
+                .enabled(false)
+                .note("Choose an installed CLI")
+        });
+    }
+    menu
 }
 
 fn summary_model(page: &Page) -> Row {
@@ -231,15 +315,11 @@ fn summary_model(page: &Page) -> Row {
                 move || {
                     let configured = label_page.with_config(|c| c.agent.summary_model.clone());
                     match configured.as_deref().map(str::trim) {
-                        None if summary_gateway(&label_page).is_some() => {
-                            summary_gateway(&label_page)
-                                .and_then(|(_, models)| models.into_iter().next())
-                                .map(|m| format!("Auto ({m})"))
-                                .unwrap_or_else(|| "Auto".into())
-                        }
                         None => label_page.state.agent.with(|agent| {
                             let mut auto = agent.clone();
                             auto.summary_model = None;
+                            auto.summary_provider =
+                                label_page.with_config(|c| c.agent.summary_provider.clone());
                             match perch_engine::backend::resolve_summary_model(&auto) {
                                 Some((_, model, _)) => format!("Auto ({})", model_label(&model)),
                                 None => "Auto".to_string(),
@@ -282,39 +362,30 @@ fn summary_model(page: &Page) -> Row {
 }
 
 fn summary_model_menu(page: &Page) -> Menu {
-    if let Some((id, models)) = summary_gateway(page) {
-        let current = page.with_config(|c| c.agent.summary_model.clone());
-        let mut options = vec![
-            ("Auto".to_string(), None),
-            ("Off".to_string(), Some("off".to_string())),
-        ];
-        for model in models {
-            if !options
-                .iter()
-                .any(|(_, value)| value.as_ref() == Some(&model))
-            {
-                options.push((model.clone(), Some(model)));
-            }
-        }
-        if let Some(model) = &current {
-            if !options.iter().any(|(_, value)| value == &current) {
-                options.push((format!("{model} (configured for {id})"), current.clone()));
-            }
-        }
-        let page = page.clone();
-        return super::controls::choices(
-            options,
-            &current,
-            std::rc::Rc::new(move |model| page.write(Setting::AgentSummaryModel(model))),
-        );
-    }
-    let current = page.with_config(|c| c.agent.summary_model.clone());
+    let (current, provider) = page.with_config(|c| {
+        (
+            c.agent.summary_model.clone(),
+            c.agent.summary_provider.clone(),
+        )
+    });
     let current_trimmed = current.as_deref().map(str::trim);
     let is_auto = current_trimmed.is_none();
     let is_off = current_trimmed.is_some_and(|m| {
         m.is_empty() || m.eq_ignore_ascii_case("off") || m.eq_ignore_ascii_case("none")
     });
-    let offered = page.state.agent.with(model_groups);
+    let offered = page.state.agent.with(|agent| match &provider {
+        None => model_groups(agent),
+        Some(id) => perch_agent::Backend::parse(id)
+            .map(|backend| {
+                agent
+                    .models_for(backend.name())
+                    .iter()
+                    .map(|model| (backend, model.clone()))
+                    .collect()
+            })
+            .into_iter()
+            .collect(),
+    });
     let mut listed = is_auto || is_off;
 
     let write_auto = page.clone();
@@ -322,7 +393,11 @@ fn summary_model_menu(page: &Page) -> Menu {
     let mut menu = Menu::new()
         .item("Auto", move |item| {
             item.checked(is_auto)
-                .detail("Neon → Opus → Astra")
+                .detail(if provider.is_some() {
+                    "Provider default"
+                } else {
+                    "Neon → Opus → Astra"
+                })
                 .action(move || write_auto.write(Setting::AgentSummaryModel(None)))
         })
         .item("Off", move |item| {
@@ -349,7 +424,7 @@ fn summary_model_menu(page: &Page) -> Menu {
             menu = menu.separator().item(model_label(current), |item| {
                 item.checked(true)
                     .enabled(false)
-                    .note("Not offered: its agent wasn't found")
+                    .note("Outside the available model catalog")
             });
         }
     }
@@ -411,7 +486,7 @@ fn effort(page: &Page, backend: AgentBackend) -> Row {
                 &page,
                 move |page| {
                     let current =
-                        page.with_config(|c| c.agent.effort_for(backend_name(backend)).to_string());
+                        page.with_config(|c| c.agent.effort_for(backend.name()).to_string());
                     let mut offered: Vec<(String, String)> = perch_agent::Effort::ALL
                         .into_iter()
                         .map(|e| (e.label().to_string(), e.name().to_string()))
@@ -468,8 +543,8 @@ fn concurrent_runs(page: &Page, backend: AgentBackend) -> Row {
             dropdown(
                 &page,
                 move |page| {
-                    let current = page
-                        .with_config(|c| c.agent.max_concurrent_runs_for(backend_name(backend)));
+                    let current =
+                        page.with_config(|c| c.agent.max_concurrent_runs_for(backend.name()));
                     let mut offered: Vec<usize> = (1..=MOST_RUNS).collect();
                     if !offered.contains(&current) {
                         offered.push(current);
@@ -577,7 +652,7 @@ fn sandbox(page: &Page, backend: AgentBackend) -> Row {
         move || {
             let (on_page, enabled, write) = (page.clone(), page.clone(), page.clone());
             toggle(
-                move || on_page.with_config(|c| c.agent.sandbox_for(backend_name(backend))),
+                move || on_page.with_config(|c| c.agent.sandbox_for(backend.name())),
                 move || enabled.writable(),
                 move |on| {
                     write.write(Setting::AgentSandbox {
@@ -733,6 +808,100 @@ mod tests {
 
     const FILE: &str = "[agent]\nmodel = \"sonnet\"\neffort = \"max\"\n\n\
                         [agent.codex]\nbinary = \"/opt/perch-test/codex\"\n";
+
+    #[test]
+    fn summary_picker_selects_installed_clis_and_uses_their_discovered_models() {
+        let (mut ui, state, mut commands) = window(
+            1300.,
+            2400.,
+            "[agent]\nsummary_provider = 'codex'\nsummary_effort = 'high'\n",
+        );
+        let mut agent = discovered();
+        agent.models = vec!["claude-only".into(), "shared".into()];
+        agent.codex.models.push("shared".into());
+        agent.opencode.models = vec!["local-model".into()];
+        state.agent.set(agent);
+        open_on(&mut ui, state, Section::Agents);
+        assert!(shown(&ui, "settings-agent-summary-effort"));
+        assert!(!shown(&ui, "settings-agent-provider-add-edit"));
+        let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
+        let menu = summary_model_menu(&page).outline();
+        assert!(menu.iter().any(|row| row.contains("Shared")), "{menu:?}");
+        assert!(menu.iter().any(|row| row.contains("Sol 6.1")), "{menu:?}");
+        assert!(!menu.iter().any(|row| row.contains("Claude")), "{menu:?}");
+        let options = summary_provider_menu(&page).outline();
+        assert!(
+            options
+                .iter()
+                .any(|row| row.contains("(Gemini (Antigravity))")),
+            "{options:?}"
+        );
+        for (label, id) in [("Claude Code", "claude-code"), ("OpenCode", "opencode")] {
+            pick(&mut ui, "settings-agent-summary-provider", label);
+            assert_eq!(
+                written(&mut commands),
+                [Setting::AgentSummaryProvider(Some(id.into()))]
+            );
+        }
+        pick(&mut ui, "settings-agent-summary-model", "Sol 6.1");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentSummaryModel(Some("gpt-6.1-sol".into()))]
+        );
+        pick(&mut ui, "settings-agent-summary-effort", "High");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentSummaryEffort(Some("high".into()))]
+        );
+        pick(&mut ui, "settings-agent-summary-provider", "Automatic");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentSummaryProvider(None)]
+        );
+    }
+
+    #[test]
+    fn switching_summary_cli_resets_only_an_incompatible_model_in_the_same_write() {
+        use super::super::tests::{file, sent};
+        use crate::backend::Command;
+        let (mut ui, state, mut commands) = window(1200., 2300., "");
+        let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
+        let mut agent = discovered();
+        agent.codex.models.push("shared".into());
+        agent.models = vec!["claude-only".into(), "shared".into()];
+        state.agent.set(agent);
+        open_on(&mut ui, state, Section::Agents);
+        for (current, model, reset) in [
+            ("claude-code", "claude-only", true),
+            ("codex", "private-model", false),
+            ("claude-code", "shared", false),
+            ("claude-code", "off", false),
+        ] {
+            let text = format!("[agent]\nsummary_provider = '{current}'\nsummary_model = '{model}'\nsummary_effort = 'high'\n");
+            state.settings_file.set(Some(file(&text)));
+            settle(&mut ui);
+            pick(&mut ui, "settings-agent-summary-provider", "Codex");
+            let writes: Vec<_> = sent(&mut commands)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    Command::WriteSettings(changes) => Some(changes),
+                    _ => None,
+                })
+                .collect();
+            let mut expected = vec![Setting::AgentSummaryProvider(Some("codex".into()))];
+            if reset {
+                expected.push(Setting::AgentSummaryModel(None));
+            }
+            assert_eq!(writes, [expected]);
+        }
+        state
+            .settings_file
+            .set(Some(file("[agent]\nsummary_provider='gemini'")));
+        assert_eq!(
+            summary_provider_label(&page),
+            "Gemini (Antigravity) (unavailable)"
+        );
+    }
 
     #[test]
     fn the_agents_say_what_was_found_and_offer_what_was_found() {

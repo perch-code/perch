@@ -1,4 +1,4 @@
-//! HTTP transport shared by source forges and completion providers.
+//! HTTP transport shared by source forge providers.
 
 pub mod auth;
 pub mod error;

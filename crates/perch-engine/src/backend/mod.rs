@@ -5032,7 +5032,7 @@ async fn run(
     let _ = hub.runs.set(run_manager.clone());
     let ctx = Ctx {
         rewrites: Arc::new(std::sync::Mutex::new(
-            description_rewrite::RewriteState::new(&config.agent, &run_manager),
+            description_rewrite::RewriteState::default(),
         )),
         session: Arc::new(std::sync::RwLock::new(session)),
         forges: Default::default(),
@@ -7803,7 +7803,7 @@ impl Ctx {
             .rewrites
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .reload(&previous, &next, explicit_reload, &self.runs);
+            .reload(&previous, &next, explicit_reload);
         *current = next.clone();
         if changed_forges {
             self.rebuild_forges(&mut state, &next, false);
@@ -7844,7 +7844,7 @@ impl Ctx {
             .rewrites
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .reload(&guard, &config, false, &self.runs);
+            .reload(&guard, &config, false);
         *guard = Arc::new(config);
         drop(guard);
         description_rewrite::restart(self, interrupted);
@@ -26496,7 +26496,7 @@ mod tests {
         let (test_registry, _) = crate::forges::build_registry(&config, Some(test_github.clone()));
         let ctx = Ctx {
             rewrites: Arc::new(std::sync::Mutex::new(
-                description_rewrite::RewriteState::new(&config.agent, &runs),
+                description_rewrite::RewriteState::default(),
             )),
             session: Arc::new(std::sync::RwLock::new(Some(Session {
                 github: test_github,

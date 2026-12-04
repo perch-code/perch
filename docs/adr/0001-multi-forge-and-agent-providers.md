@@ -17,10 +17,10 @@ Before the split, Perch coupled its domain types, configuration, SQLite cache, a
 ## Decision
 
 1. **Extract forge-neutral types and persistence.** `perch-core` owns domain models, identifiers, and configuration. `perch-cache` owns SQLite storage and backup-before-migration.
-2. **Introduce forge and HTTP interfaces.** `perch-forge` owns the capability-based `Forge` trait, optional sub-traits, Browse queries, and registry. `perch-http` supplies the HTTP client, token commands, custom TLS/mTLS, and reverse-proxy access headers to forge and completion providers.
+2. **Introduce forge and HTTP interfaces.** `perch-forge` owns the capability-based `Forge` trait, optional sub-traits, Browse queries, and registry. `perch-http` supplies the HTTP client, token commands, custom TLS/mTLS, and reverse-proxy access headers to forge providers.
 3. **Implement three forge crates:** `perch-forge-github` (GitHub and GitHub Enterprise), `perch-forge-gitlab` (GitLab.com and self-hosted GitLab), and `perch-forge-bitbucket` (Bitbucket Cloud and Data Center), all verified against a shared `perch-forge-conformance` contract suite.
 4. **Generalize `perch-git` and SQLite (schema v42):** Key repositories by `(host, arbitrary-depth path)`, parameterize change-request fetch refs via `Forge::change_ref_spec` / `ChangeRefSpec`, support SSH-first git transport and per-host HTTPS credentials, and migrate v41 SQLite databases in place.
-5. **Extend `perch-agent` for corporate gateways and pluggable providers:** Add per-backend `env`, `env_passthrough`, and async bounded-timeout `env_commands` (while unconditionally scrubbing forge tokens), add `[agent.opencode] respect_user_config`, and introduce `AgentProvider` / `ProviderRegistry` with `HttpCompletionProvider` (wired for `[agent] summary_provider`).
+5. **Run automatic summaries through coding-agent CLIs.** `[agent] summary_provider` selects the CLI used to rewrite descriptions. Each CLI owns its gateway protocol and authentication. Perch supports per-backend `env`, `env_passthrough`, and bounded-timeout `env_commands`, scrubs forge tokens, and can use OpenCode’s existing gateway configuration through `[agent.opencode] respect_user_config`.
 
 ## Consequences
 

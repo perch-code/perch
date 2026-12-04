@@ -1,6 +1,5 @@
 """Loopback mTLS and access-header gateway for the live GitLab engine tests."""
 import http.client
-import json
 import os
 import ssl
 import subprocess
@@ -37,40 +36,8 @@ class Gateway(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def complete(self):
-        try:
-            Path("completion-requested").touch(exist_ok=False)
-        except FileExistsError:
-            Path("duplicate-completion").touch()
-            self.send_error(409, "duplicate completion")
-            return
-        if "X-Perch-Live" in self.headers or "PRIVATE-TOKEN" in self.headers:
-            self.send_error(403, "forge headers on a completion request")
-            return
-        if (self.command != "POST" or self.headers.get("Authorization") != "Bearer completion-fixture"
-                or self.headers.get("X-Gateway-Access") != "fixture-summary"):
-            self.send_error(403)
-            return
-        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        prompt = payload["messages"][-1]["content"]
-        if (payload["model"] != "ce-summary" or
-                not all(part in prompt for part in ("<description>", "Commit", "Seed CE fixture",
-                                                     "perch.txt", "+read contract"))):
-            self.send_error(422, "missing fixture merge request source")
-            return
-        body = json.dumps({"choices": [{"message": {"content": "## Summary\n\nReviewed the CE fixture diff."}}]}).encode()
-        self.send_response_only(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
     def forward(self):
-        if self.path == "/summary/v1/chat/completions":
-            return self.complete()
-        if ("X-Gateway-Access" in self.headers or
-                self.headers.get("Authorization") == "Bearer completion-fixture" or
-                self.headers.get("X-Perch-Live") != "fixture-access"):
+        if self.headers.get("X-Perch-Live") != "fixture-access":
             self.send_error(403)
             return
         if self.headers.get("Transfer-Encoding"):

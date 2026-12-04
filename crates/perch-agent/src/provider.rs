@@ -1,9 +1,7 @@
 //! Trait-based agent/model provider abstraction (`AgentProvider`),
 //! capability bitflags, and dynamic `ProviderRegistry`.
 //!
-//! Replaces closed four-variant backend dispatch for new providers (ACP agents
-//! such as `pi` or OpenCode, and single-shot HTTP gateway providers) while
-//! remaining compatible with existing CLI backends.
+//! Describes the operations a registered agent supports.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,9 +16,7 @@ use thiserror::Error;
 /// Boxed `Send` future for object-safe async provider methods.
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Stable configuration identifier for an agent/model provider, matching the
-/// table key in `[agent.providers.<id>]` (e.g. `"claude"`, `"codex"`,
-/// `"opencode"`, `"pi"`, `"corp-http"`).
+/// Stable identifier for a registered agent provider.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderId(pub String);
@@ -76,12 +72,6 @@ pub enum ProviderError {
     InvalidConfig {
         provider: ProviderId,
         detail: String,
-    },
-    #[error("provider `{provider}` returned HTTP {status}: {body}")]
-    HttpStatus {
-        provider: ProviderId,
-        status: u16,
-        body: String,
     },
     #[error("network error talking to provider `{provider}`: {message}")]
     Network {
@@ -229,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_never_routes_ambiguous_case_aliases_to_another_gateway() {
+    fn registry_never_routes_ambiguous_case_aliases_to_another_provider() {
         let mut registry = ProviderRegistry::new();
         for name in ["Cloud", "cloud"] {
             registry.register(Arc::new(StubProvider {
@@ -251,14 +241,14 @@ mod tests {
                 | AgentCapabilities::STRUCTURED_REVIEW,
         }));
         reg.register(Arc::new(StubProvider {
-            id: ProviderId::new("corp-http"),
+            id: ProviderId::new("summarizer"),
             caps: AgentCapabilities::SINGLE_SHOT_TEXT,
         }));
 
         assert_eq!(reg.len(), 2);
         let single_shot = reg.with_capability(AgentCapabilities::SINGLE_SHOT_TEXT);
         assert_eq!(single_shot.len(), 1);
-        assert_eq!(single_shot[0].id().as_str(), "corp-http");
+        assert_eq!(single_shot[0].id().as_str(), "summarizer");
 
         let interactive = reg.with_capability(AgentCapabilities::INTERACTIVE_ASK);
         assert_eq!(interactive.len(), 1);

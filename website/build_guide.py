@@ -87,7 +87,7 @@ PARTS = [
                 "title": "The inbox",
                 "kind": "reference",
                 "lede": "Read GitHub notifications, set a reminder, or clear finished work from your inbox.",
-                "sources": [("reference.md", ["GitHub inbox"], False)],
+                "sources": [("reference.md", ["Forge inbox"], False)],
                 "promote": True,
                 "aliases": ["github-inbox"],
             },
@@ -442,9 +442,10 @@ def build_custom_markdown(
                 work_lsp_sec,
                 keys_sec,
                 cfg_secs["Worktree directory"],
-                cfg_secs["GitHub history"],
+                cfg_secs["Repository history"],
                 cfg_secs["External knowledge"],
                 cfg_secs["OpenCode"],
+                cfg_secs["Summary provider and corporate AI gateways"],
                 env_sec,
             ]
         )

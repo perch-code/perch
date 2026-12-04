@@ -325,8 +325,12 @@ impl Page {
     /// client's own settings go to this machine's file instead (see
     /// `client_settings`).
     pub(crate) fn write(&self, setting: Setting) {
+        self.write_settings(vec![setting]);
+    }
+
+    pub(crate) fn write_settings(&self, settings: Vec<Setting>) {
         let (here, engine) =
-            crate::client_settings::route(vec![setting], self.state.place.get().host().is_some());
+            crate::client_settings::route(settings, self.state.place.get().host().is_some());
         if !here.is_empty() {
             match crate::client_settings::write_here(&here) {
                 Ok(()) => crate::windows::client_settings_written(),

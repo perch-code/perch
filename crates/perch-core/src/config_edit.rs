@@ -127,6 +127,21 @@ pub enum AgentBackend {
 impl AgentBackend {
     pub const ALL: [AgentBackend; 4] = [Self::Claude, Self::Codex, Self::Gemini, Self::OpenCode];
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => crate::CLAUDE_CODE,
+            Self::Codex => crate::CODEX,
+            Self::Gemini => crate::GEMINI,
+            Self::OpenCode => crate::OPENCODE,
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.name().eq_ignore_ascii_case(id.trim()))
+    }
+
     fn table(self) -> &'static [&'static str] {
         match self {
             Self::Claude => &["agent"],

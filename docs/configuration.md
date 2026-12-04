@@ -41,10 +41,11 @@ change `token`, `worktrees_dir`, or an existing repository’s `github` and
 | `[forge.providers.<id>]` | none | Additional source forge (`kind`: `github`, `gitlab`, `bitbucket_cloud`, `bitbucket_data_center`; `host`, `git_protocol`, `.auth`, `.access`, `.tls`) |
 | `[[repo]] forge`, `path` | none | Forge provider id and arbitrary-depth repository path (for example `org/group/sub/repo`) |
 | `[agent] binary` | `"claude"` | Claude Code executable, a name on `PATH` or a path |
-| `[agent] summary_provider` | none | Optional `[agent.providers.<id>]` HTTP provider for single-shot description rewrites |
+| `[agent] summary_provider` | none | CLI for automatic PR and issue description rewrites. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
 | `[agent] env_passthrough` | `[]` | Env var names kept through secret scrubbing for gateway auth (forge tokens remain unconditionally scrubbed; also supported on `codex`, `gemini`, `opencode`) |
 | `[agent.env]`, `[agent.env_commands]` | `{}` | Static env vars and bounded-timeout command outputs injected into agent runs (also supported on `codex`, `gemini`, `opencode`) |
-| `[agent.providers.<id>]` | none | Custom single-shot HTTP gateway provider (`adapter`: `http_openai`, `http_anthropic`) |
+| `[agent] summary_model` | automatic | Model for description rewrites. Set to `"off"` to disable them. |
+| `[agent] summary_effort` | `"medium"` | Effort for description rewrites |
 | `[agent] model` | `"opus"` | Model the composer's picker starts on |
 | `[agent] effort` | `"high"` | Claude Code's default effort: `low`, `medium`, `high`, `xhigh`, `max` or `ultra` |
 | `[agent] models` | `["fable", "opus", "sonnet", "haiku"]` | Claude models the picker offers |
@@ -354,72 +355,37 @@ token_env = ["WORK_GHE_TOKEN"]
 token_command = ["gh", "auth", "token", "--hostname", "git.example.com"]
 ```
 
-## Agent providers and corporate AI gateways
+## Summary provider and corporate AI gateways
 
-Perch can send pull-request description rewrites to an OpenAI- or
-Anthropic-compatible HTTP gateway. Set `summary_provider` to the name of
-a gateway entry. Its `model` (or the first non-empty entry in `models`) is the default.
-Use `summary_model` to override it or `summary_model = "off"` to disable
-rewrites. Interactive Ask, Work, and Review sessions use their configured
-CLI backends. Custom adapter names other than `http_openai` and
-`http_anthropic` produce a configuration warning.
+Choose a CLI under **Settings → Agents → Summary provider** to generate the
+automatic description shown when you open a pull request or issue. The model
+and effort settings apply to that CLI. If you select a CLI and leave the
+model on **Auto**, Perch uses your default agent model when the CLI offers
+it, or the first model in that CLI’s list. With both settings on automatic,
+Perch looks for Gemini Neon, Claude Opus, then Codex Astra, in that order.
+If you select a specific CLI and it is unavailable, Perch reports that it
+could not generate the summary.
 
-In **Settings → Agents → Custom providers**, add the gateway and its model.
-Select it under **Summary provider** to use it for description rewrites.
+When you click **Write with…** to draft a PR or issue, Perch uses the model
+and effort you last used to ask an agent in that review. On first use, it
+uses your default agent settings.
+
+For example, to use a model served by your company’s OpenCode gateway, use
+its ID from `opencode models` and enable your existing OpenCode configuration.
 
 ```toml
 [agent]
-summary_provider = "corp-http"
+summary_provider = "opencode"
+summary_model = "company/review-model"
+summary_effort = "medium"
 
-[agent.providers.corp-http]
-adapter = "http_openai"
-base_url = "https://gateway.internal.example/openai/v1"
-model = "gpt-5"
-token_env = ["MY_GATEWAY_TOKEN"]
-token_command = ["company-auth", "token", "--service", "completion"]
-connect_timeout_secs = 10
-request_timeout_secs = 60
+[agent.opencode]
+respect_user_config = true
 ```
 
-Perch checks the listed environment variables in order, then runs
-`token_command` if it still needs a token. The helper must be non-interactive
-and print the token to stdout. Configuring a token source makes authentication
-mandatory. Leave both fields out for a gateway that accepts anonymous requests
-or authenticates through mTLS. Connect and total request timeouts default to
-10 and 60 seconds. Prompt requests stay on the configured endpoint. A completion
-response can contain up to 2 MiB of decompressed JSON.
-
-OpenAI-compatible gateways receive `POST {base_url}/chat/completions` with
-`Authorization: Bearer`. Anthropic-compatible gateways receive `POST
-{base_url}/v1/messages` with `x-api-key`. A trailing `/v1` in an Anthropic
-base URL is used once. Either adapter accepts `auth_scheme = "bearer"` or
-`auth_scheme = "x-api-key"`. This example uses Bearer auth and a separate
-access header for a mounted Anthropic gateway. The TLS settings add private
-CA certificates to the normal trust store and present a client identity.
-
-```toml
-[agent.providers.corp-anthropic]
-adapter = "http_anthropic"
-base_url = "https://gateway.internal.example/anthropic"
-model = "claude-sonnet-4-6"
-auth_scheme = "bearer"
-token_env = ["MY_GATEWAY_TOKEN"]
-
-[agent.providers.corp-anthropic.access]
-header_name = "X-Gateway-Access"
-header_command = ["company-access", "session-token"]
-ttl_secs = 300
-
-[agent.providers.corp-anthropic.tls]
-ca_cert = "~/certs/company-ca.pem"
-client_cert = "~/certs/gateway-client.pem"
-client_key = "~/certs/gateway-client.key"
-```
-
-For multiple access headers, use `headers_json_command` with a helper that
-prints a JSON object mapping header names to values. Configure `client_cert`
-and `client_key` together. Configured gateways become available when Perch
-reloads Settings.
+If you previously set `summary_provider` to a custom HTTP provider, select
+the CLI that can reach your gateway and configure the gateway in that CLI.
+Use `summary_model = "off"` to turn off automatic rewrites.
 
 For a Claude Code gateway connection, configure the backend environment
 variables and header commands in its own settings.

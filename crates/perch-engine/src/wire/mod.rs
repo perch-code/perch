@@ -59,7 +59,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// and pull request timelines can carry forge system notes. 22: Browse pages
 /// carry account-specific continuation cursors and typed subject links. 23: Settings
 /// can edit forge accounts, completion providers, and the summary provider.
-pub const PROTOCOL: u32 = 23;
+/// 24: the summary provider setting selects a coding-agent CLI.
+pub const PROTOCOL: u32 = 24;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

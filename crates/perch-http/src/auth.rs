@@ -122,54 +122,32 @@ impl<T> Cache<T> {
 }
 
 /// Resolves a token from environment variables, a command, or a static fallback.
-pub struct TokenProvider<I = ForgeId> {
-    id: I,
+pub struct TokenProvider {
+    id: ForgeId,
     config: ForgeAuthConfig,
-    require_token: bool,
     timeout: Duration,
     cache: Mutex<Cache<Option<SecretString>>>,
     revision: AtomicU64,
 }
 
-impl TokenProvider<ForgeId> {
+impl TokenProvider {
     pub fn forge_id(&self) -> &ForgeId {
         &self.id
     }
-}
 
-impl<I: fmt::Display> TokenProvider<I> {
-    pub fn new(id: I, config: ForgeAuthConfig) -> Self {
+    pub fn new(id: ForgeId, config: ForgeAuthConfig) -> Self {
         Self {
             id,
             config,
-            require_token: false,
             timeout: DEFAULT_COMMAND_TIMEOUT,
             cache: Mutex::default(),
             revision: AtomicU64::default(),
         }
     }
 
-    /// A configured credential source must produce a token on initial resolution
-    /// and after authentication is invalidated. Failed resolutions are retried.
-    pub fn require_token(mut self) -> Self {
-        self.require_token = true;
-        self
-    }
-
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
-    }
-
-    pub(crate) fn into_service(self) -> TokenProvider<String> {
-        TokenProvider {
-            id: self.id.to_string(),
-            config: self.config,
-            require_token: self.require_token,
-            timeout: self.timeout,
-            cache: self.cache,
-            revision: self.revision,
-        }
     }
 
     /// Discard only the credential used by the request that received a 401.
@@ -227,11 +205,6 @@ impl<I: fmt::Display> TokenProvider<I> {
                 Err(CommandError::Config(message)) if fallback.is_none() => {
                     return Err(HttpError::InvalidRequest(message));
                 }
-                Ok(_) | Err(_) if self.require_token && fallback.is_none() => {
-                    return Err(HttpError::InvalidRequest(
-                        "configured token_command failed to produce a token".into(),
-                    ));
-                }
                 Ok(_) | Err(_) if fallback.is_none() => {
                     return Err(HttpError::Unauthorized {
                         provider: self.id.to_string(),
@@ -239,12 +212,6 @@ impl<I: fmt::Display> TokenProvider<I> {
                 }
                 _ => {}
             }
-        }
-        if self.require_token && fallback.is_none() {
-            return Err(HttpError::InvalidRequest(format!(
-                "no token available from token_env ({})",
-                self.config.token_env.join(", ")
-            )));
         }
         Ok(fallback.map(SecretString::new))
     }
@@ -269,7 +236,7 @@ pub(crate) fn same_access_headers(left: &AccessHeaders, right: &AccessHeaders) -
 
 /// Resolves and caches the additional headers required by an access proxy.
 pub struct AccessHeaderProvider {
-    id: String,
+    id: ForgeId,
     host: String,
     config: ForgeAccessConfig,
     timeout: Duration,
@@ -278,9 +245,9 @@ pub struct AccessHeaderProvider {
 }
 
 impl AccessHeaderProvider {
-    pub fn new(id: impl fmt::Display, host: impl Into<String>, config: ForgeAccessConfig) -> Self {
+    pub fn new(id: ForgeId, host: impl Into<String>, config: ForgeAccessConfig) -> Self {
         Self {
-            id: id.to_string(),
+            id,
             host: host.into(),
             config,
             timeout: DEFAULT_COMMAND_TIMEOUT,

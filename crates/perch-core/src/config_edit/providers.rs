@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProviderScope {
     Forge,
+    /// Read older wire snapshots and reject writes from the retired custom-provider form.
     Agent,
 }
 
@@ -48,38 +49,30 @@ pub enum FieldType {
 /// static token and arbitrarily named environment fields are never writable.
 pub fn provider_field_type(scope: ProviderScope, key: &str) -> Option<FieldType> {
     use FieldType::*;
-    Some(match (scope, key) {
-        (
-            _,
-            "access.header_name" | "access.remediation" | "tls.ca_cert" | "tls.client_cert"
-            | "tls.client_key",
-        ) => Text,
-        (_, "access.header_command" | "access.headers_json_command") => List,
-        (_, "access.ttl_secs" | "connect_timeout_secs" | "request_timeout_secs") => Number,
-        (
-            ProviderScope::Forge,
-            "kind"
-            | "host"
-            | "api_url"
-            | "graphql_url"
-            | "git_protocol"
-            | "ssh_user"
-            | "web_base_path"
-            | "auth.basic_username",
-        ) => Text,
-        (ProviderScope::Forge, "owners" | "auth.token_env" | "auth.token_command") => List,
-        (ProviderScope::Forge, "ssh_port") => Number,
-        (ProviderScope::Forge, "default") => Bool,
-        (
-            ProviderScope::Agent,
-            "adapter" | "base_url" | "model" | "auth_scheme" | "binary" | "effort",
-        ) => Text,
-        (
-            ProviderScope::Agent,
-            "models" | "token_env" | "token_command" | "args" | "env_passthrough",
-        ) => List,
-        (ProviderScope::Agent, "max_concurrent_runs") => Number,
-        (ProviderScope::Agent, "sandbox" | "respect_user_config") => Bool,
+    if scope != ProviderScope::Forge {
+        return None;
+    }
+    Some(match key {
+        "kind"
+        | "host"
+        | "api_url"
+        | "graphql_url"
+        | "git_protocol"
+        | "ssh_user"
+        | "web_base_path"
+        | "auth.basic_username"
+        | "access.header_name"
+        | "access.remediation"
+        | "tls.ca_cert"
+        | "tls.client_cert"
+        | "tls.client_key" => Text,
+        "owners"
+        | "auth.token_env"
+        | "auth.token_command"
+        | "access.header_command"
+        | "access.headers_json_command" => List,
+        "ssh_port" | "access.ttl_secs" | "connect_timeout_secs" | "request_timeout_secs" => Number,
+        "default" => Bool,
         _ => return None,
     })
 }
@@ -94,42 +87,41 @@ pub fn editable_providers(text: &str) -> EditableProviders {
     let Ok(doc) = text.parse::<toml::Table>() else {
         return scopes;
     };
-    for scope in [ProviderScope::Forge, ProviderScope::Agent] {
-        let Some(entries) = doc
-            .get(scope.table())
-            .and_then(|t| t.get("providers"))
-            .and_then(toml::Value::as_table)
-        else {
+    let scope = ProviderScope::Forge;
+    let Some(entries) = doc
+        .get(scope.table())
+        .and_then(|t| t.get("providers"))
+        .and_then(toml::Value::as_table)
+    else {
+        return scopes;
+    };
+    let mut providers = BTreeMap::new();
+    for (id, entry) in entries {
+        let Some(table) = entry.as_table() else {
             continue;
         };
-        let mut providers = BTreeMap::new();
-        for (id, entry) in entries {
-            let Some(table) = entry.as_table() else {
-                continue;
-            };
-            let mut fields = serde_json::Map::new();
-            for (key, value) in table {
-                if matches!(key.as_str(), "auth" | "access" | "tls") {
-                    if let Some(nested) = value.as_table() {
-                        let safe: serde_json::Map<_, _> = nested
-                            .iter()
-                            .filter_map(|(name, value)| {
-                                editable_value(scope, &format!("{key}.{name}"), value)
-                                    .map(|v| (name.clone(), v))
-                            })
-                            .collect();
-                        if !safe.is_empty() {
-                            fields.insert(key.clone(), safe.into());
-                        }
+        let mut fields = serde_json::Map::new();
+        for (key, value) in table {
+            if matches!(key.as_str(), "auth" | "access" | "tls") {
+                if let Some(nested) = value.as_table() {
+                    let safe: serde_json::Map<_, _> = nested
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            editable_value(scope, &format!("{key}.{name}"), value)
+                                .map(|v| (name.clone(), v))
+                        })
+                        .collect();
+                    if !safe.is_empty() {
+                        fields.insert(key.clone(), safe.into());
                     }
-                } else if let Some(value) = editable_value(scope, key, value) {
-                    fields.insert(key.clone(), value);
                 }
+            } else if let Some(value) = editable_value(scope, key, value) {
+                fields.insert(key.clone(), value);
             }
-            providers.insert(id.clone(), fields.into());
         }
-        scopes.insert(scope, providers);
+        providers.insert(id.clone(), fields.into());
     }
+    scopes.insert(scope, providers);
     scopes
 }
 
@@ -157,6 +149,9 @@ pub(super) fn apply_provider(
     id: &str,
     edit: &ProviderEdit,
 ) -> Result<(), String> {
+    if scope != ProviderScope::Forge {
+        return Err("Custom agent providers are unavailable. Select an installed CLI under Summary provider".into());
+    }
     if id.trim().is_empty() {
         return Err("Enter a provider ID".into());
     }
@@ -183,9 +178,7 @@ pub(super) fn apply_provider(
     };
     let fields = match edit {
         ProviderEdit::Add(fields) => {
-            if scope == ProviderScope::Forge {
-                crate::ForgeId::new(id).map_err(|err| err.to_string())?;
-            }
+            crate::ForgeId::new(id).map_err(|err| err.to_string())?;
             if existing.is_some() {
                 return Err(format!("Provider {id} already exists"));
             }
@@ -253,14 +246,8 @@ pub(super) fn apply_provider(
 
 /// Selections keep their spelling on disk. Removing one case-colliding
 /// declaration can restore the selected provider through its surviving alias.
-fn validate_removal(
-    doc: &DocumentMut,
-    before: &Config,
-    after: &Config,
-    scope: ProviderScope,
-    id: &str,
-) -> Result<(), String> {
-    let section = doc.get(scope.table()).and_then(Item::as_table_like);
+fn validate_removal(doc: &DocumentMut, after: &Config, id: &str) -> Result<(), String> {
+    let section = doc.get("forge").and_then(Item::as_table_like);
     let remaining = section
         .and_then(|s| s.get("providers"))
         .and_then(Item::as_table_like)
@@ -268,60 +255,33 @@ fn validate_removal(
         .flat_map(|t| t.iter())
         .filter(|(name, _)| name.eq_ignore_ascii_case(id))
         .count();
-    let loses_reference = |value: &str, summary: bool| {
-        if !value.eq_ignore_ascii_case(id) {
-            return false;
-        }
-        match scope {
-            // With three or more spellings the route was already ambiguous.
-            // Allow successive removals until one valid declaration remains.
-            ProviderScope::Forge => {
-                remaining <= 1
-                    && !after
-                        .forge
-                        .providers
-                        .contains_key(&value.to_ascii_lowercase())
-            }
-            ProviderScope::Agent => match after.agent.named_provider(value) {
-                Some((_, entry)) => {
-                    summary
-                        && !(matches!(
-                            entry.adapter.to_ascii_lowercase().as_str(),
-                            "http_openai" | "http_anthropic"
-                        ) && entry.gateway_base_url().is_ok())
-                }
-                None => remaining <= 1 || before.agent.named_provider(value).is_some(),
-            },
-        }
-    };
-    for key in ["default_provider", "summary_provider"] {
-        if section
-            .and_then(|s| s.get(key))
-            .and_then(Item::as_str)
-            .is_some_and(|v| loses_reference(v, key == "summary_provider"))
-        {
-            return Err(format!(
-                "Change {}.{key} before removing provider {id}",
-                scope.table()
-            ));
-        }
+    // A third colliding spelling can be removed before the remaining two are repaired.
+    if remaining > 1 || after.forge.providers.contains_key(&id.to_ascii_lowercase()) {
+        return Ok(());
     }
-    if scope == ProviderScope::Forge {
-        let table_refs = repo_elements(doc).filter_map(|repo| repo.get("forge")?.as_str());
-        let inline_refs = doc
-            .get("repo")
-            .and_then(Item::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|repo| repo.as_inline_table()?.get("forge")?.as_str());
-        if table_refs
-            .chain(inline_refs)
-            .any(|value| loses_reference(value, false))
-        {
-            return Err(format!(
-                "A repository still uses {id}. Change its forge before removing this provider"
-            ));
-        }
+    if section
+        .and_then(|s| s.get("default_provider"))
+        .and_then(Item::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case(id))
+    {
+        return Err(format!(
+            "Change forge.default_provider before removing provider {id}"
+        ));
+    }
+    let table_refs = repo_elements(doc).filter_map(|repo| repo.get("forge")?.as_str());
+    let inline_refs = doc
+        .get("repo")
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|repo| repo.as_inline_table()?.get("forge")?.as_str());
+    if table_refs
+        .chain(inline_refs)
+        .any(|value| value.eq_ignore_ascii_case(id))
+    {
+        return Err(format!(
+            "A repository still uses {id}. Change its forge before removing this provider"
+        ));
     }
     Ok(())
 }
@@ -341,16 +301,7 @@ pub(super) fn validate_changes(
                 id,
                 edit: ProviderEdit::Add(_) | ProviderEdit::Edit(_),
             } => {
-                let available = match scope {
-                    ProviderScope::Forge => {
-                        after.forge.providers.contains_key(&id.to_ascii_lowercase())
-                    }
-                    ProviderScope::Agent => after
-                        .agent
-                        .providers
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case(id)),
-                };
+                let available = after.forge.providers.contains_key(&id.to_ascii_lowercase());
                 if let Some(warning) = after.warnings.iter().find(|w| {
                     w.contains(&format!("[{}.providers.", scope.table()))
                         && !before.warnings.contains(w)
@@ -362,24 +313,14 @@ pub(super) fn validate_changes(
                 }
             }
             Setting::Provider {
-                scope,
                 id,
                 edit: ProviderEdit::Remove,
+                ..
             } => {
-                validate_removal(doc, before, after, *scope, id)?;
+                validate_removal(doc, after, id)?;
             }
-            Setting::AgentSummaryProvider(Some(id)) if !id.trim().is_empty() => {
-                let (_, provider) = after
-                    .agent
-                    .named_provider(id)
-                    .ok_or_else(|| format!("No custom agent provider named {id}"))?;
-                if !matches!(
-                    provider.adapter.to_ascii_lowercase().as_str(),
-                    "http_openai" | "http_anthropic"
-                ) {
-                    return Err("Choose an HTTP provider for summaries".into());
-                }
-                provider.gateway_base_url().map_err(str::to_owned)?;
+            Setting::AgentSummaryProvider(Some(id)) if crate::AgentBackend::parse(id).is_none() => {
+                return Err("Choose claude-code, codex, gemini, or opencode for summaries".into());
             }
             _ => {}
         }
@@ -572,87 +513,51 @@ path = "team/repo"
     }
 
     #[test]
-    fn deleting_either_colliding_gateway_preserves_a_resolvable_summary_and_default() {
-        for reference in ["Work", "work", "WORK"] {
-            let source = format!(
-                r#"
-[agent]
-summary_provider = "{reference}"
-default_provider = "{reference}"
-[agent.providers.Work]
-adapter = "http_openai"
-base_url = "https://upper.example"
-model = "one"
-[agent.providers.work]
-adapter = "http_openai"
-base_url = "https://lower.example"
-model = "two"
-"#
-            );
-            for (removed, remaining) in [("Work", "work"), ("work", "Work")] {
-                let (_, cfg) = edit_text(
-                    &source,
-                    &[edit(ProviderScope::Agent, removed, ProviderEdit::Remove)],
-                    &[],
-                )
-                .unwrap();
-                assert_eq!(cfg.agent.default_provider.as_deref(), Some(reference));
-                let selected = cfg.agent.summary_provider.as_deref().unwrap();
-                assert_eq!(selected, reference);
-                assert_eq!(cfg.agent.named_provider(selected).unwrap().0, remaining);
-            }
-            let invalid_sibling = source.replace("https://lower.example", "invalid-url");
-            assert!(edit_text(
-                &invalid_sibling,
-                &[edit(ProviderScope::Agent, "Work", ProviderEdit::Remove)],
-                &[]
-            )
-            .is_err());
-        }
-    }
+    fn selecting_a_cli_preserves_legacy_custom_provider_toml_and_summary_preferences() {
+        let original = r#"[agent]
+summary_provider = "corp"
+summary_model = "team-model"
+summary_effort = "high"
 
-    #[test]
-    fn a_summary_gateway_can_be_added_selected_updated_and_removed() {
-        let create = edit(
-            ProviderScope::Agent,
-            "corp",
-            ProviderEdit::Add(BTreeMap::from([
-                ("adapter".into(), text("HTTP_ANTHROPIC")),
-                ("model".into(), text("sonnet")),
-                ("base_url".into(), text("https://gateway.example/company")),
-                (
-                    "token_env".into(),
-                    Some(ProviderValue::List(vec!["AI_GATEWAY_TOKEN".into()])),
-                ),
-            ])),
-        );
-        let (source, after) = edit_text(
-            "",
-            &[create, Setting::AgentSummaryProvider(Some("corp".into()))],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(after.agent.summary_provider.as_deref(), Some("corp"));
-        let update = edit(
-            ProviderScope::Agent,
-            "corp",
-            ProviderEdit::Edit(BTreeMap::from([("model".into(), text("replacement"))])),
-        );
-        let (updated, cfg) = edit_text(&source, std::slice::from_ref(&update), &[]).unwrap();
-        assert_eq!(
-            cfg.agent.providers["corp"].gateway_model(),
-            Some("replacement")
-        );
-        let json = serde_json::to_string(&update).unwrap();
-        assert_eq!(serde_json::from_str::<Setting>(&json).unwrap(), update);
-        let remove = edit(ProviderScope::Agent, "corp", ProviderEdit::Remove);
-        assert!(edit_text(&updated, std::slice::from_ref(&remove), &[]).is_err());
-        let (_, cfg) = edit_text(
-            &updated,
-            &[Setting::AgentSummaryProvider(None), remove],
-            &[],
-        )
-        .unwrap();
-        assert!(cfg.agent.providers.is_empty());
+[agent.providers.corp]
+adapter = "http_openai"
+base_url = "https://gateway.example/v1" # kept locally
+token_command = ["old-helper", "token"]
+"#;
+        assert!(!editable_providers(original).contains_key(&ProviderScope::Agent));
+        for cli in crate::AgentBackend::ALL {
+            let id = cli.name();
+            let (updated, cfg) = edit_text(
+                original,
+                &[Setting::AgentSummaryProvider(Some(id.into()))],
+                &[],
+            )
+            .unwrap();
+            assert_eq!(cfg.agent.summary_provider.as_deref(), Some(id));
+            assert_eq!(cfg.agent.summary_model.as_deref(), Some("team-model"));
+            assert_eq!(cfg.agent.summary_effort.as_deref(), Some("high"));
+            assert_eq!(
+                updated,
+                original.replacen(
+                    "summary_provider = \"corp\"",
+                    &format!("summary_provider = \"{id}\""),
+                    1
+                )
+            );
+            let (_, automatic) =
+                edit_text(&updated, &[Setting::AgentSummaryProvider(None)], &[]).unwrap();
+            assert!(automatic.agent.summary_provider.is_none());
+        }
+        for refused in [
+            Setting::AgentSummaryProvider(Some("corp".into())),
+            edit(ProviderScope::Agent, "corp", ProviderEdit::Remove),
+            edit(
+                ProviderScope::Agent,
+                "new",
+                ProviderEdit::Add(Default::default()),
+            ),
+        ] {
+            assert!(edit_text(original, &[refused], &[]).is_err());
+        }
     }
 }

@@ -82,7 +82,7 @@ struct Inner {
     codex: Pool,
     gemini: Pool,
     opencode: Pool,
-    /// Dynamic concurrency pools for custom `[agent.providers.<id>]` entries.
+    /// Reserved pools for future registered CLI backends.
     custom_pools: Mutex<HashMap<String, Arc<Pool>>>,
     /// One Work run at a time in a worktree, in the order they came. A
     /// Work run takes its worktree's lock before a slot, so one waiting
@@ -234,8 +234,8 @@ impl RunManager {
         }
     }
 
-    /// Register or update the concurrency limit for a custom
-    /// `[agent.providers.<id>]` provider.
+    /// Concurrency pool reserved for future registered CLI backends.
+    #[allow(dead_code)]
     pub(crate) fn set_provider_limit(&self, provider_id: &str, limit: usize) {
         let mut pools = self
             .inner

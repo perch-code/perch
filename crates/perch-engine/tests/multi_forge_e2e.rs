@@ -382,26 +382,18 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
         let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
         let tls_path = |file| quote(home.path().join(file).to_str().unwrap());
         let summary_config = if exercise_summary {
+            let binary = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/live_ce/summary_cli.py");
             format!(
                 r#"
 [agent]
-summary_provider = "live-summary"
-[agent.providers.live-summary]
-adapter = "http_openai"
-base_url = "https://{host}/summary/v1"
-model = "ce-summary"
-token_command = ["printf", "completion-fixture"]
-[agent.providers.live-summary.access]
-header_name = "X-Gateway-Access"
-header_command = ["printf", "fixture-summary"]
-[agent.providers.live-summary.tls]
-ca_cert = {}
-client_cert = {}
-client_key = {}
+binary = {}
+models = ["ce-summary"]
+summary_provider = "claude-code"
+summary_model = "ce-summary"
+[agent.env_commands]
+PERCH_CE_SUMMARY_FIXTURE = ["printf", "fixture-cli"]
 "#,
-                tls_path("ca.pem"),
-                tls_path("client.pem"),
-                tls_path("client.key")
+                quote(binary),
             )
         } else {
             "[agent]\nsummary_model = \"off\"\n".into()
@@ -506,8 +498,8 @@ path = {}
         }
         assert!(status.success());
         if exercise_summary {
-            assert!(home.path().join("completion-requested").is_file());
-            assert!(!home.path().join("duplicate-completion").exists());
+            assert!(home.path().join("cli-summary-requested").is_file());
+            assert!(!home.path().join("duplicate-cli-summary").exists());
         }
         return;
     }
@@ -699,7 +691,7 @@ path = {}
                         }
                     }
                     perch_engine::backend::DescriptionRewrite::Failed { message } => {
-                        panic!("gateway rewrite failed: {message}")
+                        panic!("CLI rewrite failed: {message}")
                     }
                     _ => {}
                 }

@@ -82,7 +82,7 @@
         <p class="lede">Open a GitHub pull request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with the PR.</p>
       </header>
       <article class="prose">
-<nav class="on-page" aria-label="On this page"><details><summary>On this page</summary><ul><li><a href="#fill-in-the-pull-request">Fill in the pull request</a></li><li><a href="#push-the-branch-and-open-the-pr">Push the branch and open the PR</a></li><li><a href="#add-commits-to-an-open-pr">Add commits to an open PR</a></li></ul></details></nav>
+<nav class="on-page" aria-label="On this page"><details><summary>On this page</summary><ul><li><a href="#fill-in-the-pull-request">Fill in the pull request</a></li><li><a href="#push-the-branch-and-open-the-pr">Push the branch and open the PR</a></li><li><a href="#add-commits-to-an-open-pr">Add commits to an open PR</a></li><li><a href="#queue-a-merge">Queue a merge</a></li></ul></details></nav>
 <h2 id="fill-in-the-pull-request"><span id="filling-the-pull-request-form"></span>Fill in the pull request</h2>
 <p>Check the <b>Pull request</b> row in Conversation. If it shows uncommitted files and no commits past the base, commit the changes you want to publish.</p>
 <figure class="plate-frame"><picture><source media="(prefers-color-scheme: dark)" srcset="../img/guide/branch-status-dark.png"><img src="../img/guide/branch-status-light.png" width="432" height="52" loading="lazy" alt="Pull request status showing nine uncommitted files and no commits past main"></picture></figure>
@@ -95,6 +95,8 @@
 <p>If the remote has commits you don’t have, pull or rebase in a terminal. If Git needs a password or SSH passphrase, push from the terminal, then click <b>Open pull request</b> again. Perch skips the completed push. The agent drafts text. You authorize the push and PR by submitting the form.</p>
 <h2 id="add-commits-to-an-open-pr"><span id="pushing-new-commits-to-an-open-pr"></span>Add commits to an open PR</h2>
 <p>When your PR branch is ahead of GitHub, click <b>Push</b> beside the unpushed commit count on the Branch row, or <b>Push 3 commits</b> in the merge box. Perch refreshes the PR afterwards so you can submit a review or merge. If the branches have diverged or you’re behind, update the branch first. Perch never force-pushes.</p>
+<h2 id="queue-a-merge">Queue a merge</h2>
+<p>When the forge supports automatic merging and the reviewed change is waiting on requirements, choose <b>Enable auto-merge</b>, then <b>Confirm auto-merge</b>. The change stays open until the forge merges it. Perch sends the head commit you reviewed with the request.</p>
       </article>
       <nav class="pager" aria-label="Chapter navigation"><a href="starting-work.html" rel="prev"><span>Previous</span>Worktrees</a>
 <a href="agents.html" rel="next"><span>Next</span>Agent sandbox and approvals</a></nav>

@@ -593,7 +593,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn write_settings_applies_provider_routes_and_the_selected_gateway_to_running_config() {
+    async fn write_settings_applies_routes_and_the_summary_cli_to_running_config() {
         use perch_core::config_edit::{ProviderEdit, ProviderFields, ProviderScope, ProviderValue};
         use perch_core::Setting;
         let dir = tempfile::tempdir().unwrap();
@@ -621,27 +621,18 @@ mod tests {
                         ),
                     ]),
                 ),
-                create(
-                    ProviderScope::Agent,
-                    "corp",
-                    ProviderFields::from([
-                        ("adapter".into(), text("http_openai")),
-                        ("model".into(), text("gateway-model")),
-                        ("base_url".into(), text("https://gateway.example/v1")),
-                    ]),
-                ),
-                Setting::AgentSummaryProvider(Some("corp".into())),
+                Setting::AgentSummaryProvider(Some("codex".into())),
+                Setting::AgentSummaryModel(Some("team-model".into())),
+                Setting::AgentSummaryEffort(Some("high".into())),
             ],
         )
         .await;
         let cfg = ctx.config();
         let repo = perch_core::RepoKey::new("lab.example", "group/repo").unwrap();
         assert_eq!(cfg.forge_for_repo(&repo).unwrap().id.as_str(), "lab");
-        assert_eq!(cfg.agent.summary_provider.as_deref(), Some("corp"));
-        assert_eq!(
-            cfg.agent.providers["corp"].gateway_model(),
-            Some("gateway-model")
-        );
+        assert_eq!(cfg.agent.summary_provider.as_deref(), Some("codex"));
+        assert_eq!(cfg.agent.summary_model.as_deref(), Some("team-model"));
+        assert_eq!(cfg.agent.summary_effort.as_deref(), Some("high"));
         let ui = SettingsFile::read(&path, &std::fs::read_to_string(&path).unwrap(), &cfg);
         assert_eq!(
             ui.editable_providers[&ProviderScope::Forge]["lab"]["owners"][0],
@@ -891,9 +882,9 @@ printf '{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":%s
         let mut file: AgentConfig = toml::from_str(
             r#"
             default_provider = "work"
-            summary_provider = "summary"
-            [providers.summary]
-            adapter = "http_openai"
+            summary_provider = "codex"
+            summary_model = "local-model"
+            summary_effort = "high"
             [env]
             BASE_URL = "gateway"
             [codex]

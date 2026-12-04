@@ -609,7 +609,9 @@ pub fn run_spec(
         backend,
         binary: agent.binary_for(backend.name()).into(),
         model: model.to_string(),
-        effort: agent.has_efforts(model).then_some(effort),
+        effort: agent
+            .has_efforts_for(backend.name(), model)
+            .then_some(effort),
         cwd,
         prompt: prompt.user.clone(),
         system: prompt.system.clone(),

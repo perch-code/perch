@@ -494,7 +494,7 @@ pub struct AgentConfig {
     /// Optional default provider id under `[agent.providers.<id>]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
-    /// Optional lightweight provider id for summaries, rewrites, and issue drafts.
+    /// CLI for automatic PR and issue description rewrites. When unset, discover the backend by model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_provider: Option<String>,
     /// Environment variable names explicitly allowed through `scrub_env` for
@@ -527,108 +527,22 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Default, serde::Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AgentProviderConfig {
-    /// Protocol adapter: `"claude_stream_json"`, `"codex_app_server"`, `"gemini_stream_json"`,
-    /// `"acp"`, `"http_openai"`, or `"http_anthropic"`.
+    /// Reserved custom CLI adapter (currently unavailable for execution).
     pub adapter: String,
     pub binary: Option<String>,
     pub args: Vec<String>,
-    pub base_url: Option<String>,
     pub model: Option<String>,
     pub models: Vec<String>,
     pub effort: Option<String>,
     pub max_concurrent_runs: Option<usize>,
     pub sandbox: Option<bool>,
     pub respect_user_config: bool,
+    /// Legacy completion-provider token variables still require feedback redaction.
+    #[serde(skip_serializing)]
     pub token_env: Vec<String>,
-    pub token_command: Vec<String>,
-    /// "bearer" or "x-api-key"; defaults to the dialect's native header.
-    pub auth_scheme: Option<String>,
-    pub access: Option<ForgeAccessConfig>,
-    pub tls: Option<ForgeTlsConfig>,
-    pub connect_timeout_secs: Option<u64>,
-    pub request_timeout_secs: Option<u64>,
     pub env_passthrough: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_commands: BTreeMap<String, Vec<String>>,
-}
-
-impl AgentProviderConfig {
-    pub fn gateway_models(&self) -> impl Iterator<Item = &str> {
-        self.model
-            .iter()
-            .chain(&self.models)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-    }
-
-    pub fn gateway_model(&self) -> Option<&str> {
-        self.gateway_models().next()
-    }
-
-    /// Validate the gateway before enabling the provider or sending a prompt.
-    pub fn gateway_base_url(&self) -> Result<url::Url, &'static str> {
-        let base = self.base_url.as_deref().unwrap_or_default().trim();
-        let url = url::Url::parse(base).map_err(|_| "base_url must be an absolute HTTP(S) URL")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.has_host()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("base_url must be an HTTP(S) URL without credentials, query, or fragment");
-        }
-        if self.gateway_model().is_none() {
-            return Err("a non-empty model or models entry is required");
-        }
-        if self
-            .auth_scheme
-            .as_deref()
-            .is_some_and(|scheme| !matches!(scheme, "bearer" | "x-api-key"))
-        {
-            return Err("auth_scheme must be bearer or x-api-key");
-        }
-        if self.connect_timeout_secs == Some(0) || self.request_timeout_secs == Some(0) {
-            return Err("HTTP timeouts must be positive");
-        }
-        if self
-            .tls
-            .as_ref()
-            .is_some_and(|tls| tls.client_cert.is_some() != tls.client_key.is_some())
-        {
-            return Err("client_cert and client_key must be configured together");
-        }
-        if self
-            .token_env
-            .iter()
-            .any(|name| name.is_empty() || name.contains(['=', '\0']))
-        {
-            return Err("token_env must contain valid environment variable names");
-        }
-        let invalid_command = |args: &[String]| {
-            args.first()
-                .is_some_and(|program| program.trim().is_empty() || program.contains('\0'))
-        };
-        if invalid_command(&self.token_command) {
-            return Err("token_command requires a non-empty executable");
-        }
-        if let Some(access) = &self.access {
-            if invalid_command(&access.header_command)
-                || invalid_command(&access.headers_json_command)
-            {
-                return Err("access header commands require a non-empty executable");
-            }
-            if let Some(name) = &access.header_name {
-                http::HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|_| "invalid access.header_name")?;
-            }
-            match (access.header_name.is_some(), access.header_command.is_empty(), access.headers_json_command.is_empty()) {
-                (true, false, true) | (false, true, false) => (),
-                _ => return Err("access requires either header_name and header_command, or headers_json_command"),
-            }
-        }
-        Ok(url)
-    }
 }
 
 /// The second backend. Absent from an old file is the usual case: the
@@ -877,19 +791,6 @@ pub fn with_requested_speed(reported: &str, requested: &str) -> String {
 }
 
 impl AgentConfig {
-    /// A provider ID can use a unique case-insensitive spelling. An unavailable
-    /// provider still owns its ID when checking whether a spelling is ambiguous.
-    pub fn named_provider(&self, id: &str) -> Option<(&String, &AgentProviderConfig)> {
-        self.providers.get_key_value(id).or_else(|| {
-            let mut matches = self
-                .providers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case(id));
-            let first = matches.next()?;
-            matches.next().is_none().then_some(first)
-        })
-    }
-
     /// Which backend runs a model. Codex or Gemini only when the name is
     /// listed under it alone, so a name in two lists, or one nobody
     /// lists, goes where it always went. Falls back to the base model when
@@ -991,15 +892,26 @@ impl AgentConfig {
     }
 
     fn listed_efforts(&self, model: &str) -> Option<&[String]> {
-        match self.backend_of(model) {
+        // An unscoped model may have a Codex effort entry before its model
+        // list arrives. Gemini and OpenCode have their own catalog semantics.
+        let catalog = match self.backend_of(model) {
+            GEMINI => GEMINI,
+            OPENCODE => OPENCODE,
+            _ => CODEX,
+        };
+        self.listed_efforts_for(catalog, model)
+    }
+
+    fn listed_efforts_for(&self, backend: &str, model: &str) -> Option<&[String]> {
+        match backend {
             GEMINI => self.gemini.efforts.get(model).map(Vec::as_slice),
-            OPENCODE => None, // ACP advertises variants after the model is selected.
-            _ => self
+            CODEX => self
                 .codex
                 .efforts
                 .get(model)
                 .or_else(|| self.codex.efforts.get(split_model_speed(model).0))
                 .map(Vec::as_slice),
+            _ => None,
         }
     }
 
@@ -1008,6 +920,12 @@ impl AgentConfig {
     /// model offers efforts.
     pub fn has_efforts(&self, model: &str) -> bool {
         !matches!(self.listed_efforts(model), Some([]))
+    }
+
+    /// Whether the selected CLI offers effort control for this model. Model names
+    /// can occur in more than one provider's catalog.
+    pub fn has_efforts_for(&self, backend: &str, model: &str) -> bool {
+        !matches!(self.listed_efforts_for(backend, model), Some([]))
     }
 
     /// Whether a model takes an effort level. Only Codex's and Gemini's
@@ -2407,17 +2325,20 @@ impl Config {
         }
         c.validate_forges();
         c.keep_well_formed_repos();
-        for (id, entry) in &c.agent.providers {
-            if !matches!(
-                entry.adapter.to_ascii_lowercase().as_str(),
-                "http_openai" | "http_anthropic"
-            ) {
-                c.warnings.push(format!("config.toml: [agent.providers.{id}] adapter {:?} is not implemented for custom providers", entry.adapter));
-            } else if let Err(problem) = entry.gateway_base_url() {
+        if let Some(id) = &mut c.agent.summary_provider {
+            if let Some(backend) = crate::AgentBackend::parse(id) {
+                *id = backend.name().to_owned();
+            } else {
                 c.warnings.push(format!(
-                    "config.toml: [agent.providers.{id}] is unavailable: {problem}"
+                    "config.toml: [agent] summary_provider {id:?} is unavailable; choose claude-code, codex, gemini, or opencode"
                 ));
             }
+        }
+        for (id, entry) in &c.agent.providers {
+            c.warnings.push(format!(
+                "config.toml: [agent.providers.{id}] adapter {:?} is unavailable; configure an installed CLI under [agent], [agent.codex], [agent.gemini], or [agent.opencode]",
+                entry.adapter
+            ));
         }
         let mut seen = std::collections::HashSet::new();
         c.knowledge.retain(|source| {
@@ -3420,6 +3341,24 @@ network = ["index.crates.io"]
             parsed.agent.codex.efforts.is_empty(),
             "the file never fills it"
         );
+    }
+
+    #[test]
+    fn explicit_cli_effort_uses_only_its_own_model_catalog() {
+        let mut agent = AgentConfig {
+            models: vec!["shared".into()],
+            ..Default::default()
+        };
+        agent.codex.models = vec!["shared".into()];
+        agent.gemini.models = vec!["shared".into()];
+        agent
+            .gemini
+            .efforts
+            .insert("shared".into(), vec!["high".into()]);
+        agent.codex.efforts.insert("shared".into(), vec![]);
+        assert!(agent.has_efforts_for(CLAUDE_CODE, "shared"));
+        assert!(agent.has_efforts_for(GEMINI, "shared"));
+        assert!(!agent.has_efforts_for(CODEX, "shared (Fast)"));
     }
 
     #[test]
@@ -4683,8 +4622,13 @@ identity = "someone/else"
         )
         .unwrap();
 
-        assert_eq!(config.warnings.len(), 1);
-        assert!(config.warnings[0].contains("acp"));
+        assert_eq!(config.warnings.len(), 3);
+        assert!(config.warnings.iter().any(|s| s.contains("acp")));
+        assert!(config.warnings.iter().any(|s| s.contains("http_openai")));
+        assert!(config
+            .warnings
+            .iter()
+            .any(|s| s.contains("summary_provider") && s.contains("corp-http")));
         assert_eq!(
             config.agent.default_provider.as_deref(),
             Some("claude-corp")
