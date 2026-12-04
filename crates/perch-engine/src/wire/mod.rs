@@ -66,7 +66,10 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// and wire repository identities (`Event::Repos`, `Event::RepositoryAdded`, `Event::Grants`,
 /// `Event::Bases`, `Event::TrustedServers`, `Command::{RemoveRepository,ListGrants,RevokeGrants,ListBases,TrustServerInRepo}`,
 /// `NewWork`, `ApprovalsTable`, `KnowledgeSource`, `Setting::Repo`) carry typed `RepoKey`,
-/// and `Event::Avatar` carries `is_app_avatar: bool`.
+/// `Event::Avatar` carries `is_app_avatar: bool`, comment mutations use `UpdateRemoteComment` and
+/// `DeleteRemoteComment`, comment threads carry `RemoteThread`/`RemoteHandle`/`ThreadRemoteState`,
+/// `Draft.in_reply_to` is `Option<RemoteId>`, `Thread.forge` is `ForgeId`, and `RawCommentRef`
+/// carries an opaque `handle`.
 pub const PROTOCOL: u32 = 25;
 
 /// The version of Perch this is, as each side names itself.

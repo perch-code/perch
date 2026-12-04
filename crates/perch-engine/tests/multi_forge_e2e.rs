@@ -1001,7 +1001,7 @@ fn live_review_actions(
     assert_ne!(created[0].id, created[1].id);
     let first = &created[0];
     let edited = format!("{unique} edited");
-    window.update_github_comment(id, &first.node_id, CommentPlace::Conversation, &edited);
+    window.update_remote_comment(id, &first.node_id, CommentPlace::Conversation, &edited);
     next(events, "editing a comment", |e| match e {
         Event::DiscussionReady { discussion, .. }
             if discussion
@@ -1119,7 +1119,7 @@ fn live_review_actions(
                 .map(|c| (c.node_id.clone(), CommentPlace::Conversation)),
         )
     {
-        window.delete_github_comment(id, &node, kind);
+        window.delete_remote_comment(id, &node, kind);
         next(events, "deleting the fixture note", |e| match e {
             Event::DiscussionReady {
                 discussion,

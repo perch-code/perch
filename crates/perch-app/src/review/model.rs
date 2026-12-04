@@ -584,7 +584,7 @@ pub struct Draft {
     pub thread_id: String,
     pub message_id: String,
     pub anchor: Option<Anchor>,
-    pub in_reply_to: Option<u64>,
+    pub in_reply_to: Option<perch_core::RemoteId>,
     pub reply: bool,
     pub body: String,
     pub commit_sha: String,
@@ -704,8 +704,8 @@ pub fn drafts_of(threads: &[CommentThread]) -> Vec<Draft> {
                     thread_id: t.id.clone(),
                     message_id: m.id.clone(),
                     anchor: t.anchor.clone(),
-                    in_reply_to: t.github_id,
-                    reply: t.github_id.is_some() || nth > 0,
+                    in_reply_to: t.remote.as_ref().map(|r| r.id.clone()),
+                    reply: t.remote.is_some() || nth > 0,
                     body: m.body.clone(),
                     commit_sha: t
                         .anchor
@@ -2901,7 +2901,7 @@ impl ReviewState {
                     let thread = threads.iter().find(|t| {
                         t.messages
                             .iter()
-                            .any(|m| m.node_id.as_deref() == Some(node_id))
+                            .any(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
                     })?;
                     // Before mutation targets were cached, all remote thread
                     // messages were GitHub review comments.
@@ -2953,7 +2953,7 @@ impl ReviewState {
         let holds = |t: &CommentThread| {
             t.messages
                 .iter()
-                .any(|m| m.node_id.as_deref() == Some(node_id))
+                .any(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
         };
         if self
             .comment_threads
@@ -2963,7 +2963,7 @@ impl ReviewState {
                 for m in Arc::make_mut(threads)
                     .iter_mut()
                     .flat_map(|t| t.messages.iter_mut())
-                    .filter(|m| m.node_id.as_deref() == Some(node_id))
+                    .filter(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
                 {
                     m.body = body.to_string();
                 }
@@ -3031,7 +3031,7 @@ impl ReviewState {
         let holds = |t: &CommentThread| {
             t.messages
                 .iter()
-                .any(|m| m.node_id.as_deref() == Some(node_id))
+                .any(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
         };
         if self
             .comment_threads
@@ -3043,7 +3043,8 @@ impl ReviewState {
                     if !holds(t) {
                         return true;
                     }
-                    t.messages.retain(|m| m.node_id.as_deref() != Some(node_id));
+                    t.messages
+                        .retain(|m| m.handle.as_ref().map(|h| h.as_str()) != Some(node_id));
                     !t.messages.is_empty()
                 });
             });
@@ -5440,7 +5441,7 @@ impl ReviewState {
             Some(id) => self.comment_threads.with_untracked(|t| {
                 t.iter()
                     .find(|t| t.id == id)
-                    .is_some_and(|t| t.anchor.is_none() && t.github_id.is_none())
+                    .is_some_and(|t| t.anchor.is_none() && t.remote.is_none())
             }),
         }
     }
@@ -5457,7 +5458,7 @@ impl ReviewState {
             && self.comment_threads.with_untracked(|t| {
                 t.iter()
                     .find(|t| t.id == id)
-                    .is_some_and(|t| t.github_id.is_some())
+                    .is_some_and(|t| t.remote.is_some())
             })
     }
 
@@ -5495,7 +5496,7 @@ impl ReviewState {
         }
         let on_github = thread_id.is_some_and(|id| {
             self.comment_threads
-                .with_untracked(|t| t.iter().any(|t| t.id == id && t.github_id.is_some()))
+                .with_untracked(|t| t.iter().any(|t| t.id == id && t.remote.is_some()))
         });
         if on_github {
             return open_pull;
@@ -5516,7 +5517,7 @@ impl ReviewState {
     /// tracked read of the pull request and the issue, which land after
     /// the threads do.
     pub fn github_offered_on(&self, thread: &CommentThread) -> bool {
-        let takes_draft = thread.anchor.is_some() || thread.github_id.is_some();
+        let takes_draft = thread.anchor.is_some() || thread.remote.is_some();
         let on_issue = self.issue.with(Option::is_some);
         self.pull_request.with(|pull| match pull.as_ref() {
             None => on_issue && !takes_draft,
@@ -6025,8 +6026,18 @@ mod tests {
                     } else {
                         ThreadOrigin::Local
                     },
-                    remote_id: None,
-                    github_id: id.strip_prefix("gh-").and_then(|n| n.parse().ok()),
+                    remote: id
+                        .strip_prefix("gh-")
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .map(|n| {
+                            let rid = perch_core::RemoteId::new(format!("gh:rc:{n}"));
+                            perch_core::RemoteThread {
+                                id: rid.clone(),
+                                root_comment_id: rid,
+                                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{n}")),
+                                remote_state: None,
+                            }
+                        }),
                     anchor: Some(Anchor {
                         path: path.into(),
                         start_line,
@@ -6036,7 +6047,6 @@ mod tests {
                     }),
                     outdated,
                     resolved: false,
-                    node_id: None,
                     can_resolve: false,
                     created_at: at,
                     messages: anchored(id, 1, 1, "2026-09-18T09:59:00Z", false).messages,
@@ -6118,8 +6128,7 @@ mod tests {
             id: id.into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: start,
@@ -6129,7 +6138,6 @@ mod tests {
             }),
             outdated,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at,
             messages: vec![CommentMessage {
@@ -6141,8 +6149,7 @@ mod tests {
                 created_at: at,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -6454,9 +6461,9 @@ mod tests {
     fn a_deleted_line_comment_leaves_its_thread_and_an_emptied_thread_goes() {
         let state = ReviewState::new();
         let mut one = github_thread(10, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
-        one.messages[0].node_id = Some("PRRC_10".into());
+        one.messages[0].handle = Some(perch_core::RemoteHandle::new("PRRC_10"));
         let mut two = github_thread(20, 5, perch_core::Side::Right, "2026-09-18T09:00:00Z", 1);
-        two.messages[1].node_id = Some("PRRC_21".into());
+        two.messages[1].handle = Some(perch_core::RemoteHandle::new("PRRC_21"));
         state.comment_threads.set(Arc::new(vec![one, two]));
 
         assert_eq!(
@@ -6493,7 +6500,7 @@ mod tests {
     fn an_edited_comment_shows_its_new_words_and_knows_its_place() {
         let state = ReviewState::new();
         let mut thread = github_thread(10, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
-        thread.messages[0].node_id = Some("PRRC_10".into());
+        thread.messages[0].handle = Some(perch_core::RemoteHandle::new("PRRC_10"));
         state.comment_threads.set(Arc::new(vec![thread]));
         state.issue_comments.set(Arc::new(vec![IssueComment {
             id: 1,
@@ -6609,12 +6616,17 @@ mod tests {
         use perch_core::{Author, CommentMessage, ThreadOrigin};
         let at = at.parse().unwrap();
         let thread_id = format!("gh-{id}");
+        let rid = perch_core::RemoteId::new(format!("gh:rc:{id}"));
         CommentThread {
             id: thread_id.clone(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Remote,
-            remote_id: None,
-            github_id: Some(id),
+            remote: Some(perch_core::RemoteThread {
+                id: rid.clone(),
+                root_comment_id: rid,
+                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{id}")),
+                remote_state: None,
+            }),
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: line,
@@ -6624,7 +6636,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at,
             messages: (0..=replies)
@@ -6636,9 +6647,11 @@ mod tests {
                     body: "nit".into(),
                     created_at: at,
                     run: None,
-                    remote_id: None,
-                    github_id: Some(id + i as u64),
-                    node_id: None,
+                    remote_id: Some(perch_core::RemoteId::new(format!(
+                        "gh:rc:{}",
+                        id + i as u64
+                    ))),
+                    handle: None,
                     html_url: None,
                     diff_hunk: None,
                     reactions: Default::default(),
@@ -8058,7 +8071,7 @@ mod tests {
         last.id = "t1-last".into();
         last.author = author;
         last.origin = origin;
-        last.github_id = github_id;
+        last.remote_id = github_id.map(|id| perch_core::RemoteId::new(format!("gh:rc:{id}")));
         last.run = run;
         thread.messages.push(last);
         thread
@@ -8401,7 +8414,7 @@ mod tests {
         let mut draft = reply.messages[0].clone();
         draft.id = "d1".into();
         draft.author = Author::User;
-        draft.github_id = None;
+        draft.remote_id = None;
         draft.body = "I will fix it".into();
         reply.messages.push(draft);
         let mut fresh = anchored("t2", 5, 6, "2026-09-18T10:01:00Z", false);
@@ -8418,7 +8431,10 @@ mod tests {
         assert_eq!(drafts.len(), 2);
         assert_eq!(drafts[0].thread_id, "gh-31");
         assert_eq!(drafts[0].message_id, "d1");
-        assert_eq!(drafts[0].in_reply_to, Some(31));
+        assert_eq!(
+            drafts[0].in_reply_to,
+            Some(perch_core::RemoteId::new("gh:rc:31"))
+        );
         assert_eq!(drafts[0].commit_sha, "h");
         assert_eq!(drafts[0].body, "I will fix it");
         assert_eq!(drafts[1].thread_id, "t2");
@@ -8456,7 +8472,7 @@ mod tests {
             thread_id: format!("t-{id}"),
             message_id: id.into(),
             anchor: None,
-            in_reply_to,
+            in_reply_to: in_reply_to.map(|n| perch_core::RemoteId::new(format!("gh:rc:{n}"))),
             reply: in_reply_to.is_some(),
             body: "x".into(),
             commit_sha: "h".into(),

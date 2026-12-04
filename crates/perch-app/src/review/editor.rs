@@ -5259,8 +5259,7 @@ mod window {
                 created_at,
                 run,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -5269,8 +5268,7 @@ mod window {
             id: id.into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: start,
@@ -5280,7 +5278,6 @@ mod window {
             }),
             outdated,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at,
             messages: vec![
@@ -5308,8 +5305,7 @@ mod window {
             id: id.into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: start,
@@ -5319,7 +5315,6 @@ mod window {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at,
             messages: bodies
@@ -5341,8 +5336,7 @@ mod window {
                     created_at,
                     run: None,
                     remote_id: None,
-                    github_id: None,
-                    node_id: None,
+                    handle: None,
                     html_url: None,
                     diff_hunk: None,
                     reactions: Default::default(),
@@ -6508,12 +6502,17 @@ mod window {
         use perch_core::{Anchor, Author, CommentMessage, CommentThread, Side, ThreadOrigin};
         let created_at: jiff::Timestamp = "2026-09-18T09:59:00Z".parse().unwrap();
         let thread_id = format!("gh-{id}");
+        let rid = perch_core::RemoteId::new(format!("gh:rc:{id}"));
         CommentThread {
             id: thread_id.clone(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Remote,
-            remote_id: None,
-            github_id: Some(id),
+            remote: Some(perch_core::RemoteThread {
+                id: rid.clone(),
+                root_comment_id: rid,
+                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{id}")),
+                remote_state: None,
+            }),
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: line,
@@ -6523,7 +6522,6 @@ mod window {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at,
             messages: bodies
@@ -6537,9 +6535,14 @@ mod window {
                     body: body.to_string(),
                     created_at: created_at + jiff::SignedDuration::from_secs(60 * i as i64),
                     run: None,
-                    remote_id: None,
-                    github_id: Some(id + i as u64),
-                    node_id: Some(format!("PRRC_{}", id + i as u64)),
+                    remote_id: Some(perch_core::RemoteId::new(format!(
+                        "gh:rc:{}",
+                        id + i as u64
+                    ))),
+                    handle: Some(perch_core::RemoteHandle::new(format!(
+                        "PRRC_{}",
+                        id + i as u64
+                    ))),
                     html_url: Some(format!(
                         "https://github.com/o/r/pull/1#discussion_r{}",
                         id + i as u64

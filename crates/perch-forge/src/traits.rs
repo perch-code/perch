@@ -13,8 +13,8 @@ use perch_core::{
     Discussion, DiscussionHandle, ForgeId, ForgeKind, GitProtocol, HistoryPage, HistoryStream,
     HistorySubject, Issue, IssueCloseReason, IssueComment, IssueRights, ItemKind, ItemSubject,
     MentionableUser, MergeMethod, MergeResult, Profile, PullEvent, PullRequest,
-    PullRequestOverview, ReactionKind, Reactions, RemoteId, RepoKey, Review, ReviewComment, Side,
-    SubjectKey, SubjectState, Thread,
+    PullRequestOverview, ReactionKind, Reactions, RemoteHandle, RemoteId, RepoKey, Review,
+    ReviewComment, Side, SubjectKey, SubjectState, Thread,
 };
 use serde::{Deserialize, Serialize};
 
@@ -184,6 +184,8 @@ pub enum PostedCommentData {
 /// inline comments only on the next discussion read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubmittedReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CommentRef>,
     pub review: Option<Review>,
     /// A standalone summary posted as a conversation comment.
     pub summary: Option<PostedComment>,
@@ -867,7 +869,7 @@ pub trait IssueForge: Send + Sync {
     fn subscribe<'a>(
         &'a self,
         _subject: &'a SubjectKey,
-        _node: &'a RemoteId,
+        _handle: &'a RemoteHandle,
     ) -> BoxFuture<'a, Result<bool, ForgeError>> {
         Box::pin(async { Err(ForgeError::Unsupported("subscribe to issue")) })
     }

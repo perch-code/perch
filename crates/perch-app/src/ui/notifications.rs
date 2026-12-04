@@ -1259,6 +1259,7 @@ mod tests {
         item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 7,
             title: "Issue".into(),

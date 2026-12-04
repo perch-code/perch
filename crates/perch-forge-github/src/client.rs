@@ -1939,12 +1939,25 @@ impl GitHub {
         #[derive(serde::Deserialize)]
         struct Node {
             id: u64,
+            number: Option<u64>,
             node_id: String,
             issue_url: Option<String>,
             pull_request_url: Option<String>,
         }
         let body = self.get_text(&format!("/repos/{repo}/{path}")).await?;
         let node: Node = serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        let is_body = matches!(
+            place,
+            CommentPlace::IssueBody | CommentPlace::PullRequestBody
+        );
+        if is_body {
+            if node.number.is_some_and(|n| n != key.number) {
+                return Err(Error::Decode(
+                    "GitHub returned another node for the subject number".into(),
+                ));
+            }
+            return Ok(node.node_id);
+        }
         if node.id != id {
             return Err(Error::Decode(
                 "GitHub returned another node for the database ID".into(),

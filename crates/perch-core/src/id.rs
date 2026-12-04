@@ -593,6 +593,83 @@ impl fmt::Display for RemoteId {
     }
 }
 
+/// Opaque forge-private handle used for remote mutations (edit, delete, react,
+/// reply, resolve, subscribe). Never parsed outside the owning forge crate.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RemoteHandle(pub String);
+
+impl RemoteHandle {
+    pub fn new(handle: impl Into<String>) -> Self {
+        Self(handle.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Display for RemoteHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Prefix for the `legacy_v0` handle envelope synthesized during v45 -> v46
+/// SQLite migration strictly from pre-v46 `(github_id, node_id, remote_id)`
+/// columns. Forge-neutral storage never interprets its contents; every forge
+/// crate's handle decoder accepts it alongside its native format.
+pub const LEGACY_HANDLE_V0_PREFIX: &str = "legacy_v0:";
+
+/// Legacy handle fields preserved across the v45 -> v46 SQLite migration for
+/// decoding by the owning forge crate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyHandleV0 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+}
+
+/// Synthesize a `legacy_v0` [`RemoteHandle`] envelope strictly from pre-v46
+/// `(github_id, node_id, remote_id)` columns. Returns `None` when all inputs
+/// are absent or empty.
+pub fn encode_legacy_v0(
+    github_id: Option<&str>,
+    node_id: Option<&str>,
+    remote_id: Option<&str>,
+) -> Option<RemoteHandle> {
+    let clean = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let payload = LegacyHandleV0 {
+        github_id: clean(github_id),
+        node_id: clean(node_id),
+        remote_id: clean(remote_id),
+    };
+    if payload.github_id.is_none() && payload.node_id.is_none() && payload.remote_id.is_none() {
+        return None;
+    }
+    let json = serde_json::to_string(&payload).ok()?;
+    Some(RemoteHandle::new(format!(
+        "{LEGACY_HANDLE_V0_PREFIX}{json}"
+    )))
+}
+
+/// Decode a `legacy_v0` [`RemoteHandle`] envelope if `handle` carries one.
+pub fn decode_legacy_v0(handle: &RemoteHandle) -> Option<LegacyHandleV0> {
+    let raw = handle.as_str().strip_prefix(LEGACY_HANDLE_V0_PREFIX)?;
+    serde_json::from_str(raw).ok()
+}
+
 /// The same comment locations used by daemon commands and forge implementations.
 pub use crate::discussion::CommentPlace as CommentKind;
 
@@ -653,6 +730,7 @@ impl TryFrom<RawCommentRef> for CommentRef {
             raw.discussion_id.map(|id| DiscussionHandle {
                 subject: raw.subject.clone(),
                 discussion_id: Some(id),
+                handle: None,
                 root_comment_id: None,
             })
         });
@@ -677,6 +755,9 @@ impl TryFrom<RawCommentRef> for CommentRef {
 pub struct DiscussionHandle {
     pub subject: SubjectKey,
     pub discussion_id: Option<RemoteId>,
+    /// Opaque forge-private handle used by the owning forge to reply or resolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<RemoteHandle>,
     /// Some providers address replies by the root comment's numeric database ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_comment_id: Option<u64>,
@@ -1182,13 +1263,13 @@ mod tests {
             SubjectKind::PullRequest,
             9,
         );
-        let value = serde_json::json!({"subject":subject,"discussion_id":"gh:rest:12","comment_id":"gh:node:PRRC_15","kind":"inline_diff"});
+        let value = serde_json::json!({"subject":subject,"discussion_id":"opaque:disc:12","comment_id":"opaque:comment:15","kind":"inline_diff"});
         let decoded: CommentRef = serde_json::from_value(value).unwrap();
         let thread = decoded.discussion.as_ref().unwrap();
         assert_eq!(thread.subject, subject);
         assert_eq!(
             thread.discussion_id.as_ref().unwrap().as_str(),
-            "gh:rest:12"
+            "opaque:disc:12"
         );
         assert_eq!(decoded.native_id, None);
         let mut encoded = serde_json::to_value(decoded).unwrap();
@@ -1204,11 +1285,12 @@ mod tests {
             subject: subject.clone(),
             discussion: Some(DiscussionHandle {
                 subject: subject.clone(),
-                discussion_id: Some(RemoteId::new("gl:disc:deadbeef")),
+                discussion_id: Some(RemoteId::new("opaque:disc:deadbeef")),
+                handle: Some(RemoteHandle::new("opaque:disc:deadbeef")),
                 root_comment_id: None,
             }),
             native_id: Some(101),
-            comment_id: RemoteId::new("gl:note:101"),
+            comment_id: RemoteId::new("opaque:note:101"),
             kind: CommentKind::Line,
         };
         let encoded = serde_json::to_string(&comment).unwrap();
@@ -1218,6 +1300,18 @@ mod tests {
         );
         let decoded: CommentRef = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, comment);
+    }
+
+    #[test]
+    fn legacy_v0_handle_envelope_round_trips() {
+        assert_eq!(encode_legacy_v0(None, Some("  "), None), None);
+        let handle = encode_legacy_v0(Some("42"), Some("NODE_42"), Some("opaque:42")).unwrap();
+        assert!(handle.as_str().starts_with(LEGACY_HANDLE_V0_PREFIX));
+        let decoded = decode_legacy_v0(&handle).unwrap();
+        assert_eq!(decoded.github_id.as_deref(), Some("42"));
+        assert_eq!(decoded.node_id.as_deref(), Some("NODE_42"));
+        assert_eq!(decoded.remote_id.as_deref(), Some("opaque:42"));
+        assert_eq!(decode_legacy_v0(&RemoteHandle::new("raw-handle")), None);
     }
 
     #[test]

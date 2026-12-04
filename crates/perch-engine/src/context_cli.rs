@@ -1014,7 +1014,9 @@ fn gather_item(
             id: thread.id.clone(),
             anchor: thread.anchor.clone(),
             under: thread
-                .github_id
+                .remote
+                .as_ref()
+                .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id))
                 .filter(|_| thread.origin == ThreadOrigin::Remote),
             messages: thread.messages,
         });
@@ -1083,7 +1085,10 @@ fn private_followups(
             private_threads.push(PrivateThread {
                 id: thread.id.clone(),
                 anchor: thread.anchor.clone(),
-                under: thread.github_id,
+                under: thread
+                    .remote
+                    .as_ref()
+                    .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id)),
                 messages,
             });
         }
@@ -1626,7 +1631,11 @@ fn draft_place(draft: &DraftRow) -> String {
         .as_ref()
         .map(|a| format!(" on `{}`", text_line(&a.label())))
         .unwrap_or_default();
-    match draft.thread_github_id {
+    match draft
+        .thread_remote_id
+        .as_ref()
+        .and_then(crate::context::remote_numeric_id)
+    {
         Some(root) => format!("reply in {}{lines}", files::thread_file(root)),
         None if lines.is_empty() => "a comment".to_string(),
         None => format!("new thread{lines}"),
@@ -2464,8 +2473,7 @@ mod tests {
                 ..perch_core::RunRecord::default()
             }),
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -2478,12 +2486,10 @@ mod tests {
             id: id.into(),
             worktree_id: "i".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-17T10:00:00Z"),
             messages,
@@ -2655,6 +2661,26 @@ mod tests {
                 ),
                 review_comment(200, "src/other.rs", 5, "Rename this."),
             ],
+            comment_refs: [100_u64, 200]
+                .into_iter()
+                .map(|id| {
+                    let key = perch_core::SubjectKey::new(
+                        item.repo.clone(),
+                        perch_core::ItemKind::PullRequest,
+                        12,
+                    );
+                    (
+                        format!("PRRC_{id}"),
+                        perch_core::CommentRef {
+                            subject: key,
+                            discussion: None,
+                            comment_id: perch_core::RemoteId::new(format!("gh:rc:{id}")),
+                            native_id: Some(id),
+                            kind: perch_core::CommentKind::Line,
+                        },
+                    )
+                })
+                .collect(),
             comments: vec![serde_json::from_value(serde_json::json!({
                 "id": 500,
                 "user": "carol",
@@ -2678,8 +2704,7 @@ mod tests {
             id: id.into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: path.into(),
                 start_line: line,
@@ -2689,7 +2714,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-17T10:00:00Z"),
             messages: Vec::new(),
@@ -2703,8 +2727,7 @@ mod tests {
             created_at: at("2026-09-17T10:00:00Z"),
             run: None,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -2900,8 +2923,7 @@ mod tests {
             created_at: at(time),
             run,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),

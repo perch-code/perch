@@ -80,12 +80,34 @@ fn discussion_hash(raw: &str) -> bool {
     raw.len() == 40 && raw.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-pub(super) fn thread_hash(handle: &DiscussionHandle) -> Result<&str, ForgeError> {
-    handle
-        .discussion_id
+pub(super) fn thread_hash(handle: &DiscussionHandle) -> Result<String, ForgeError> {
+    let raw = handle
+        .handle
         .as_ref()
-        .and_then(|id| id.as_str().strip_prefix("gl:disc:"))
+        .map(perch_core::RemoteHandle::as_str)
+        .or_else(|| {
+            handle
+                .discussion_id
+                .as_ref()
+                .map(perch_core::RemoteId::as_str)
+        })
+        .ok_or_else(|| invalid("discussion id"))?;
+    if let Some(v0) = perch_core::decode_legacy_v0(&perch_core::RemoteHandle::new(raw)) {
+        for candidate in [v0.node_id.as_deref(), v0.remote_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(hash) = candidate.strip_prefix("gl:disc:") {
+                if discussion_hash(hash) {
+                    return Ok(hash.to_owned());
+                }
+            }
+        }
+        return Err(invalid("discussion id"));
+    }
+    raw.strip_prefix("gl:disc:")
         .filter(|id| discussion_hash(id))
+        .map(str::to_owned)
         .ok_or_else(|| invalid("discussion id"))
 }
 
@@ -96,7 +118,24 @@ pub(super) fn note_id(target: &CommentRef) -> Result<Option<u64>, ForgeError> {
         }
         thread_hash(handle)?;
     }
-    let id = target.comment_id.as_str();
+    let raw_id = target.comment_id.as_str();
+    let id = if let Some(v0) = perch_core::decode_legacy_v0(&perch_core::RemoteHandle::new(raw_id))
+    {
+        if let Some(github_id) = v0
+            .github_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+        {
+            return Ok(Some(github_id));
+        }
+        v0.remote_id
+            .or(v0.node_id)
+            .ok_or_else(|| invalid("comment id or kind"))?
+    } else {
+        raw_id.to_owned()
+    };
+    let id = id.as_str();
     match (target.kind, target.subject.kind) {
         (CommentKind::IssueBody, ItemKind::Issue)
         | (CommentKind::PullRequestBody, ItemKind::PullRequest) => {

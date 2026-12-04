@@ -197,7 +197,10 @@ pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool)
     let subscription = match now {
         Some(Subscription::Ignored) => Subscribed::Ignored,
         Some(Subscription::Subscribed) => Subscribed::Yes,
-        _ => match issues.subscribe(&key, &node).await {
+        _ => match issues
+            .subscribe(&key, &perch_core::RemoteHandle::new(node_id))
+            .await
+        {
             Ok(true) => Subscribed::Yes,
             Ok(false) => Subscribed::Failed,
             Err(e) => {

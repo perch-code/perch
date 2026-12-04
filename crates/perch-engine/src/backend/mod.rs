@@ -345,17 +345,17 @@ pub enum Command {
         kind: ReactionKind,
         add: bool,
     },
-    /// Edit a comment on GitHub, in the conversation or on a line, by its
-    /// GraphQL id. The view already shows the new body.
-    UpdateGithubComment {
+    /// Edit a comment on a remote forge, in the conversation or on a line.
+    /// The view already shows the new body.
+    UpdateRemoteComment {
         item_id: String,
         node_id: String,
         place: CommentPlace,
         body: String,
     },
-    /// Delete a comment on GitHub, in the conversation or on a line, by
-    /// its GraphQL id. The view has already taken it out.
-    DeleteGithubComment {
+    /// Delete a comment on a remote forge, in the conversation or on a line.
+    /// The view has already taken it out.
+    DeleteRemoteComment {
         item_id: String,
         node_id: String,
         place: CommentPlace,
@@ -3663,17 +3663,17 @@ impl Backend {
         });
     }
 
-    /// Edit a comment of the open item on GitHub. The view already shows
-    /// the new body; the item is read again after, which puts back the
-    /// old one where GitHub refused.
-    pub fn update_github_comment(
+    /// Edit a comment of the open item on the remote forge. The view already
+    /// shows the new body; the item is read again after, which puts back the
+    /// old one where the forge refused.
+    pub fn update_remote_comment(
         &self,
         item_id: &str,
         node_id: &str,
         place: CommentPlace,
         body: &str,
     ) {
-        let _ = self.commands.send(Command::UpdateGithubComment {
+        let _ = self.commands.send(Command::UpdateRemoteComment {
             item_id: item_id.to_string(),
             node_id: node_id.to_string(),
             place,
@@ -3681,11 +3681,11 @@ impl Backend {
         });
     }
 
-    /// Delete a comment of the open item on GitHub, for good. The view has
-    /// already taken it out and put the deletion in the timeline; the item
-    /// is read again after, which puts back a comment GitHub kept.
-    pub fn delete_github_comment(&self, item_id: &str, node_id: &str, place: CommentPlace) {
-        let _ = self.commands.send(Command::DeleteGithubComment {
+    /// Delete a comment of the open item on the remote forge, for good. The
+    /// view has already taken it out and put the deletion in the timeline; the
+    /// item is read again after, which puts back a comment the forge kept.
+    pub fn delete_remote_comment(&self, item_id: &str, node_id: &str, place: CommentPlace) {
+        let _ = self.commands.send(Command::DeleteRemoteComment {
             item_id: item_id.to_string(),
             node_id: node_id.to_string(),
             place,
@@ -5705,7 +5705,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                     set_reaction(&ctx, &item_id, &node_id, kind, add).await;
                 });
             }
-            Command::UpdateGithubComment {
+            Command::UpdateRemoteComment {
                 item_id,
                 node_id,
                 place,
@@ -5713,17 +5713,17 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    update_github_comment(&ctx, &item_id, &node_id, place, &body).await;
+                    update_remote_comment(&ctx, &item_id, &node_id, place, &body).await;
                 });
             }
-            Command::DeleteGithubComment {
+            Command::DeleteRemoteComment {
                 item_id,
                 node_id,
                 place,
             } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    delete_github_comment(&ctx, &item_id, &node_id, place).await;
+                    delete_remote_comment(&ctx, &item_id, &node_id, place).await;
                 });
             }
             Command::ResolveThread {
@@ -13449,11 +13449,15 @@ fn draft_handle(
     subject: &perch_core::SubjectKey,
     draft: &DraftRow,
 ) -> Option<perch_core::DiscussionHandle> {
-    (draft.thread_remote_id.is_some() || draft.thread_github_id.is_some()).then(|| {
+    (draft.thread_remote_id.is_some() || draft.thread_reply_handle.is_some()).then(|| {
         perch_core::DiscussionHandle {
             subject: subject.clone(),
             discussion_id: draft.thread_remote_id.clone(),
-            root_comment_id: draft.thread_github_id,
+            handle: draft.thread_reply_handle.clone(),
+            root_comment_id: draft
+                .thread_remote_id
+                .as_ref()
+                .and_then(crate::context::remote_numeric_id),
         }
     })
 }
@@ -13542,9 +13546,9 @@ struct SplitDrafts {
     /// drafts still.
     outside_diff: Vec<DraftRow>,
     /// Posted one request each after the review, in the order the cache
-    /// lists them: a reply under a thread that is on GitHub (`thread_github_id`
-    /// set), or one that opens a thread at a commit the head has moved
-    /// past, on its own against that commit.
+    /// lists them: a reply under a thread that is already on the remote
+    /// (`thread_remote_id` set), or one that opens a thread at a commit the
+    /// head has moved past, on its own against that commit.
     after_review: Vec<DraftRow>,
     /// Under a thread another draft opens: a reply once that root is on
     /// GitHub.
@@ -13584,7 +13588,7 @@ fn split_drafts(drafts: Vec<DraftRow>, head_sha: &str) -> SplitDrafts {
     let mut split = SplitDrafts::default();
     let mut opened: std::collections::HashSet<String> = std::collections::HashSet::new();
     for draft in drafts {
-        if draft.thread_remote_id.is_some() || draft.thread_github_id.is_some() {
+        if draft.thread_remote_id.is_some() || draft.thread_reply_handle.is_some() {
             split.after_review.push(draft);
         } else if opened.contains(&draft.thread_id) {
             split.follow_ups.push(draft);
@@ -13644,7 +13648,7 @@ async fn hold_back_outside_diff(
     // A reply goes under its thread wherever that is; only a draft that
     // opens one has lines GitHub checks.
     for draft in std::mem::take(&mut drafts.after_review) {
-        let outside = if draft.thread_remote_id.is_some() || draft.thread_github_id.is_some() {
+        let outside = if draft.thread_remote_id.is_some() || draft.thread_reply_handle.is_some() {
             None
         } else {
             diffs
@@ -14260,7 +14264,7 @@ async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKin
 /// discussion too. Either way the open item is read again: the timeline then
 /// has the deletion, and a comment refused to delete comes back where the view
 /// took it out. Offline, nothing can be read, and what was kept is shown again.
-async fn delete_github_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: CommentPlace) {
+async fn delete_remote_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: CommentPlace) {
     let deleted = match ctx.forge_for_item(item_id) {
         Some((forge, subject)) => {
             let Some(target) = comment_target(ctx, item_id, subject, node_id, Some(place)) else {
@@ -14294,7 +14298,7 @@ async fn delete_github_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: C
 /// When GitHub took an edit of a pull request's description, the merge
 /// status is read again too, since the merge form's commit message is
 /// made from the description.
-async fn update_github_comment(
+async fn update_remote_comment(
     ctx: &Ctx,
     item_id: &str,
     node_id: &str,
@@ -14616,7 +14620,7 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
         refuse(format!("There is no thread here to {verb}"));
         return;
     };
-    let node_id = match resolved_in(&thread, finding, verb) {
+    let resolve_handle = match resolved_in(&thread, finding, verb) {
         Err(message) => {
             refuse(message);
             return;
@@ -14634,7 +14638,7 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
             settle();
             return;
         }
-        Ok(ResolvedIn::Remote { node_id }) => node_id,
+        Ok(ResolvedIn::Remote { handle }) => handle,
     };
     let Some((forge, subject)) = ctx.forge_for_item(item_id) else {
         refuse("The remote forge is unavailable while Perch is offline".into());
@@ -14642,11 +14646,12 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
     };
     let handle = perch_core::DiscussionHandle {
         subject,
-        discussion_id: thread
-            .remote_id
-            .clone()
-            .or_else(|| Some(perch_core::RemoteId::new(node_id))),
-        root_comment_id: thread.github_id,
+        discussion_id: thread.remote.as_ref().map(|r| r.id.clone()),
+        handle: Some(resolve_handle),
+        root_comment_id: thread
+            .remote
+            .as_ref()
+            .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id)),
     };
     let resolved = match forge.set_discussion_resolved(&handle, resolve).await {
         Ok(resolved) => resolved,
@@ -14672,26 +14677,24 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
 #[derive(Debug, PartialEq)]
 enum ResolvedIn {
     /// On the thread's row alone: Perch's own, or one on its way to
-    /// GitHub with a draft.
+    /// the remote forge with a draft.
     Perch,
-    /// On GitHub, asked by the thread's id there.
-    Remote { node_id: String },
+    /// On the remote forge, asked by the thread's opaque resolve handle.
+    Remote { handle: perch_core::RemoteHandle },
 }
 
 /// Where a thread's resolution goes, or why it cannot be resolved: one on
-/// GitHub that GitHub does not let the reader resolve, and a `finding`'s,
+/// the remote forge that does not let the reader resolve, and a `finding`'s,
 /// which is dismissed and reopened instead.
 fn resolved_in(thread: &CommentThread, finding: bool, verb: &str) -> Result<ResolvedIn, String> {
     if thread.on_github() {
-        return match (
-            thread.can_resolve,
-            thread
-                .remote_id
-                .as_ref()
-                .map(|r| r.as_str().to_owned())
-                .or_else(|| thread.node_id.clone()),
-        ) {
-            (true, Some(node_id)) => Ok(ResolvedIn::Remote { node_id }),
+        let resolve_handle = thread
+            .remote
+            .as_ref()
+            .and_then(|r| r.remote_state.as_ref())
+            .and_then(|s| s.resolve_handle.clone());
+        return match (thread.can_resolve, resolve_handle) {
+            (true, Some(handle)) => Ok(ResolvedIn::Remote { handle }),
             _ => Err(format!("GitHub does not let you {verb} this thread")),
         };
     }
@@ -14860,15 +14863,14 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
     let Some(thread) = found_thread else {
         return answer(Err("That discussion is no longer on this item".into()));
     };
-    if thread.remote_id.is_none() && thread.github_id.is_none() && thread.node_id.is_none() {
+    let Some(remote) = &thread.remote else {
         return answer(Err("That thread is not on the remote forge".into()));
-    }
+    };
     let handle = perch_core::DiscussionHandle {
         subject,
-        discussion_id: thread
-            .remote_id
-            .or_else(|| thread.node_id.map(perch_core::RemoteId::new)),
-        root_comment_id: thread.github_id,
+        discussion_id: Some(remote.id.clone()),
+        handle: Some(remote.reply_handle.clone()),
+        root_comment_id: crate::context::remote_numeric_id(&remote.root_comment_id),
     };
     let posted = match forge.reply_to_discussion(&handle, body).await {
         Ok(p) => p,
@@ -14892,9 +14894,8 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
         body: posted.body.clone(),
         created_at: detail.map_or_else(Timestamp::now, |c| c.created_at),
         run: None,
-        github_id: None,
-        node_id: None,
         remote_id: None,
+        handle: None,
         html_url: None,
         diff_hunk: None,
         reactions: Default::default(),
@@ -20889,7 +20890,7 @@ async fn follow_moved_threads(ctx: &Ctx, item_id: &str, head: &str, worktree: &P
     };
     let git = ctx.preparer.git();
     for thread in threads {
-        if thread.github_id.is_some() {
+        if thread.remote.is_some() {
             continue;
         }
         let Some(anchor) = &thread.anchor else {
@@ -21380,12 +21381,10 @@ async fn ask_as(
             id: perch_core::comments::new_id(),
             worktree_id: item_id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: anchor.clone(),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: now,
             messages: Vec::new(),
@@ -21558,8 +21557,7 @@ async fn ask_as(
         created_at: now,
         run: None,
         remote_id: None,
-        github_id: None,
-        node_id: None,
+        handle: None,
         html_url: None,
         diff_hunk: None,
         reactions: Default::default(),
@@ -21607,7 +21605,10 @@ async fn ask_as(
     // run's own, and what fits of it in the prompt. A follow-up that
     // resumes a session is told only what changed since the run it
     // continues.
-    let asked_in = thread.github_id;
+    let asked_in = thread
+        .remote
+        .as_ref()
+        .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id));
     let archive = discussion_archive(
         ctx,
         &item_id,
@@ -22614,7 +22615,11 @@ fn previous_manifest(
             .unwrap_or(thread.messages.len());
         let seen: Vec<u64> = thread.messages[..answered]
             .iter()
-            .filter_map(|m| m.github_id)
+            .filter_map(|m| {
+                m.remote_id
+                    .as_ref()
+                    .and_then(crate::context::remote_numeric_id)
+            })
             .collect();
         perch_knowledge::discussion::Manifest::of_replies(archive, &seen)
     })
@@ -23244,8 +23249,7 @@ async fn execute_question(
             created_at: Timestamp::now(),
             run: Some(final_run.clone()),
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -24027,8 +24031,7 @@ fn write_draft(
         created_at: now,
         run: None,
         remote_id: None,
-        github_id: None,
-        node_id: None,
+        handle: None,
         html_url: None,
         diff_hunk: None,
         reactions: Default::default(),
@@ -24044,7 +24047,7 @@ fn write_draft(
             else {
                 return Err("That thread is gone".into());
             };
-            if thread.anchor.is_none() && thread.github_id.is_none() {
+            if thread.anchor.is_none() && thread.remote.is_none() {
                 return Err("That thread has no lines for GitHub to put a comment on".into());
             }
             let draft = draft(id);
@@ -24059,12 +24062,10 @@ fn write_draft(
                 id: id.clone(),
                 worktree_id: item_id.to_string(),
                 origin: ThreadOrigin::Remote,
-                remote_id: None,
-                github_id: None,
+                remote: None,
                 anchor: Some(anchor),
                 outdated: false,
                 resolved: false,
-                node_id: None,
                 can_resolve: false,
                 created_at: now,
                 messages: vec![draft(id)],
@@ -26188,12 +26189,10 @@ mod tests {
             id: id.into(),
             worktree_id: "item".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: Timestamp::now(),
             messages: Vec::new(),
@@ -29329,9 +29328,9 @@ mod tests {
         DraftRow {
             message_id: id.into(),
             thread_id: thread.into(),
-            thread_github_id: root,
-            thread_remote_id: None,
-            thread_node_id: None,
+            thread_remote_id: root.map(|n| perch_core::RemoteId::new(format!("gh:rc:{n}"))),
+            thread_reply_handle: root.map(|n| perch_core::RemoteHandle::new(format!("gh:rc:{n}"))),
+            thread_resolve_handle: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: 41,
@@ -29779,6 +29778,7 @@ mod tests {
         item.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number,
             title: "t".into(),
@@ -29876,7 +29876,7 @@ mod tests {
             let item = store_editable_issue(&ctx, 8);
             open_issue_in_slot(&ctx, &item);
 
-            update_github_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten")
+            update_remote_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten")
                 .await;
 
             let events: Vec<Event> = received.try_iter().collect();
@@ -29916,7 +29916,7 @@ mod tests {
         let item = store_editable_issue(&ctx, 8);
         open_issue_in_slot(&ctx, &item);
 
-        update_github_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
+        update_remote_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
 
         assert_eq!(
             ctx.item(&item.id).unwrap().issue().unwrap().body,
@@ -30084,8 +30084,8 @@ mod tests {
         store_commented_discussion(&ctx, &item);
         open_issue_in_slot(&ctx, &item);
         let older_read = ctx.discussion_requests.begin(&item.id);
-        update_github_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
-        delete_github_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
+        update_remote_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
+        delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
         let _: Vec<Event> = received.try_iter().collect();
         stale.store(true, std::sync::atomic::Ordering::SeqCst);
         let read = refresh_open_issue(&ctx, &item.id, item.issue().unwrap(), older_read).await;
@@ -30142,7 +30142,7 @@ mod tests {
         open_issue_in_slot(&ctx, &item);
         ctx.refreshing.lock().unwrap().insert(item.id.clone());
 
-        update_github_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
+        update_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
 
         let asked = paths.lock().unwrap().clone();
         assert!(
@@ -30194,10 +30194,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("the view is not told: {events:?}"))
         };
 
-        update_github_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
+        update_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
         assert_eq!(shown()[0].body, "q");
 
-        delete_github_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
+        delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
         assert_eq!(shown()[0].node_id, "IC_1");
     }
 
@@ -30229,7 +30229,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("the view is not told: {events:?}"))
         };
 
-        update_github_comment(
+        update_remote_comment(
             &ctx,
             &item.id,
             "PR_7",
@@ -30239,7 +30239,7 @@ mod tests {
         .await;
         assert_eq!(shown().body, "As written");
 
-        delete_github_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
+        delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
         assert_eq!(shown().comments[0].node_id, "IC_1");
     }
 
@@ -30262,7 +30262,7 @@ mod tests {
 
         let issue = store_editable_issue(&ctx, 8);
         open_issue_in_slot(&ctx, &issue);
-        update_github_comment(&ctx, &issue.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
+        update_remote_comment(&ctx, &issue.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
         let open = ctx
             .slot
             .lock()
@@ -30277,7 +30277,7 @@ mod tests {
         let pull = store_pull(&ctx, 7);
         store_commented_discussion(&ctx, &pull);
         open_in_slot(&ctx, &pull);
-        update_github_comment(
+        update_remote_comment(
             &ctx,
             &pull.id,
             "PR_7",
@@ -32614,8 +32614,7 @@ while True:
             id: id.into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "poem.txt".into(),
                 commit_sha: before.clone(),
@@ -32623,7 +32622,6 @@ while True:
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
             messages: Vec::new(),
@@ -33923,8 +33921,7 @@ read eof || true
                 created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
                 run,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -33944,12 +33941,10 @@ read eof || true
             id: "t1".into(),
             worktree_id: "i".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
             messages: vec![
@@ -34006,6 +34001,31 @@ read eof || true
                 viewer_can_delete: false,
                 viewer_can_update: false,
             }],
+            comment_refs: [(
+                "PRRC_31".to_string(),
+                perch_core::CommentRef {
+                    subject: perch_core::SubjectKey::new(
+                        item.repo.clone(),
+                        perch_core::ItemKind::PullRequest,
+                        item.pull_request().map_or(1, |pr| pr.number),
+                    ),
+                    discussion: Some(perch_core::DiscussionHandle {
+                        subject: perch_core::SubjectKey::new(
+                            item.repo.clone(),
+                            perch_core::ItemKind::PullRequest,
+                            item.pull_request().map_or(1, |pr| pr.number),
+                        ),
+                        discussion_id: Some(perch_core::RemoteId::new("gh:rc:31")),
+                        handle: Some(perch_core::RemoteHandle::new("gh:rc:31")),
+                        root_comment_id: Some(31),
+                    }),
+                    comment_id: perch_core::RemoteId::new("gh:rc:31"),
+                    native_id: Some(31),
+                    kind: perch_core::CommentKind::Line,
+                },
+            )]
+            .into_iter()
+            .collect(),
             ..Default::default()
         };
         ctx.with_cache(|c| c.store_discussion(&item.id, &discussion))
@@ -34018,7 +34038,8 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot(&ctx, &item);
@@ -34031,8 +34052,7 @@ read eof || true
             created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
             run: None,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -34111,7 +34131,7 @@ read eof || true
         assert_eq!(threads.len(), 1);
         let t = &threads[0];
         assert_eq!(t.origin, ThreadOrigin::Remote);
-        assert_eq!(t.github_id, None);
+        assert_eq!(t.remote, None);
         assert_eq!(t.anchor, Some(lines(3, 4)));
         assert_eq!(t.messages.len(), 1);
         assert!(t.messages[0].is_draft());
@@ -34136,7 +34156,8 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot(&ctx, &item);
@@ -34153,7 +34174,11 @@ read eof || true
         let threads = threads_of(&ctx, &item);
         assert_eq!(threads.len(), 1);
         let t = &threads[0];
-        assert_eq!(t.github_id, Some(31), "still the thread it was");
+        assert_eq!(
+            t.remote.as_ref().map(|r| r.id.as_str()),
+            Some("gh:rc:31"),
+            "still the thread it was"
+        );
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], row);
@@ -34171,12 +34196,10 @@ read eof || true
             id: "t1".into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(lines(3, 3)),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
             messages: vec![CommentMessage {
@@ -34188,8 +34211,7 @@ read eof || true
                 created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -34210,7 +34232,7 @@ read eof || true
 
         let t = threads_of(&ctx, &item).pop().unwrap();
         assert_eq!(t.origin, ThreadOrigin::Remote);
-        assert_eq!(t.github_id, None);
+        assert_eq!(t.remote, None);
         assert_eq!(t.messages.len(), 2);
         assert!(t.messages[0].is_private(), "the question stays Perch's");
         assert!(t.messages[1].is_draft());
@@ -34259,7 +34281,8 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         open_in_slot(&ctx, &item);
         save_draft(
@@ -34300,7 +34323,8 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot(&ctx, &item);
@@ -34322,11 +34346,7 @@ read eof || true
         );
         let threads = threads_of(&ctx, &item);
         assert_eq!(threads.len(), 2);
-        let fresh = threads
-            .iter()
-            .find(|t| t.github_id.is_none())
-            .unwrap()
-            .clone();
+        let fresh = threads.iter().find(|t| t.remote.is_none()).unwrap().clone();
         let reply = threads.iter().find(|t| t.id == row).unwrap().clone();
         let _ = threads_sent(&received);
 
@@ -34338,7 +34358,10 @@ read eof || true
         delete_draft(&ctx, &item.id, &reply.messages[1].id);
         let threads = threads_of(&ctx, &item);
         assert_eq!(threads.len(), 1, "GitHub's thread stays");
-        assert_eq!(threads[0].github_id, Some(31));
+        assert_eq!(
+            threads[0].remote.as_ref().map(|r| r.id.as_str()),
+            Some("gh:rc:31")
+        );
         assert_eq!(threads[0].messages.len(), 1);
         assert_eq!(threads_sent(&received).len(), 2);
 
@@ -34451,7 +34474,8 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, false, true);
         open_in_slot(&ctx, &item);
@@ -34494,7 +34518,8 @@ read eof || true
         );
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, true, true);
         open_in_slot(&ctx, &item);
@@ -34524,7 +34549,8 @@ read eof || true
         let (base, paths) = serve("200 OK", "{}");
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, false, false);
         open_in_slot(&ctx, &item);
@@ -34560,12 +34586,10 @@ read eof || true
             id: "t1".into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(lines(3, 4)),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
             messages: Vec::new(),
@@ -34600,25 +34624,38 @@ read eof || true
 
     #[test]
     fn a_thread_resolves_on_github_where_it_is_there_and_in_perch_where_it_is_not() {
-        let thread =
-            |github_id: Option<u64>, node_id: Option<&str>, can_resolve: bool| CommentThread {
+        let thread = |root_id: Option<u64>, resolve_handle: Option<&str>, can_resolve: bool| {
+            let remote = root_id.map(|id| {
+                let id = perch_core::RemoteId::new(format!("gh:rc:{id}"));
+                perch_core::RemoteThread {
+                    id: id.clone(),
+                    root_comment_id: id,
+                    reply_handle: perch_core::RemoteHandle::new("gh:rc:reply"),
+                    remote_state: Some(perch_core::ThreadRemoteState {
+                        resolve_handle: resolve_handle.map(perch_core::RemoteHandle::new),
+                        outdated: false,
+                        resolved: false,
+                        can_resolve,
+                    }),
+                }
+            });
+            CommentThread {
                 id: "t".into(),
                 worktree_id: "w".into(),
-                origin: if github_id.is_some() {
+                origin: if remote.is_some() {
                     ThreadOrigin::Remote
                 } else {
                     ThreadOrigin::Local
                 },
-                github_id,
-                remote_id: None,
+                remote,
                 anchor: None,
                 outdated: false,
                 resolved: false,
-                node_id: node_id.map(str::to_string),
                 can_resolve,
                 created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
                 messages: Vec::new(),
-            };
+            }
+        };
         assert_eq!(
             resolved_in(&thread(None, None, false), false, "resolve"),
             Ok(ResolvedIn::Perch)
@@ -34633,7 +34670,7 @@ read eof || true
         assert_eq!(
             resolved_in(&thread(Some(31), Some("PRRT_31"), true), false, "resolve"),
             Ok(ResolvedIn::Remote {
-                node_id: "PRRT_31".into()
+                handle: perch_core::RemoteHandle::new("PRRT_31")
             })
         );
 
@@ -34728,7 +34765,8 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot_at(&ctx, &item, "h7");
@@ -34770,7 +34808,7 @@ read eof || true
         let replies: Vec<_> = threads[0]
             .messages
             .iter()
-            .filter(|m| m.github_id == Some(602))
+            .filter(|m| m.remote_id.as_ref().map(|r| r.as_str()) == Some("gh:rc:602"))
             .collect();
         assert_eq!(replies.len(), 1, "{:?}", threads[0].messages);
         assert_eq!(replies[0].author, Author::User);
@@ -34788,7 +34826,8 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         let before = threads_of(&ctx, &item);
@@ -34828,7 +34867,8 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot_at(&ctx, &item, "h7");
@@ -34841,8 +34881,7 @@ read eof || true
             created_at: "2026-09-20T12:00:00Z".parse().unwrap(),
             run: None,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -34912,7 +34951,10 @@ read eof || true
             .iter()
             .find(|m| m.id == "d1")
             .expect("kept its id");
-        assert_eq!(posted.github_id, Some(602));
+        assert_eq!(
+            posted.remote_id.as_ref().map(|r| r.as_str()),
+            Some("gh:rc:602")
+        );
         assert_eq!(posted.author, Author::User);
     }
 
@@ -35029,8 +35071,7 @@ read eof || true
                 id: format!("t-{id}"),
                 worktree_id: item.id.clone(),
                 origin: ThreadOrigin::Remote,
-                remote_id: None,
-                github_id: None,
+                remote: None,
                 anchor: Some(Anchor {
                     path: path.into(),
                     start_line: line,
@@ -35040,7 +35081,6 @@ read eof || true
                 }),
                 outdated: false,
                 resolved: false,
-                node_id: None,
                 can_resolve: false,
                 created_at: at,
                 messages: vec![CommentMessage {
@@ -35052,8 +35092,7 @@ read eof || true
                     created_at: at,
                     run: None,
                     remote_id: None,
-                    github_id: None,
-                    node_id: None,
+                    handle: None,
                     html_url: None,
                     diff_hunk: None,
                     reactions: Default::default(),
@@ -35138,7 +35177,10 @@ read eof || true
             .iter()
             .find(|t| t.messages.iter().any(|m| m.id == "outside"))
             .expect("kept its id");
-        assert_eq!(outside.github_id, Some(701));
+        assert_eq!(
+            outside.remote.as_ref().map(|r| r.id.as_str()),
+            Some("gh:rc:701")
+        );
         assert_eq!(
             outside
                 .anchor
@@ -35155,7 +35197,10 @@ read eof || true
             .flat_map(|t| &t.messages)
             .find(|m| m.id == "inside")
             .expect("kept its id");
-        assert_eq!(inside.github_id, Some(700));
+        assert_eq!(
+            inside.remote_id.as_ref().map(|r| r.as_str()),
+            Some("gh:rc:700")
+        );
     }
 
     #[tokio::test]
@@ -38970,7 +39015,8 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
-        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
         let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, false, true);
         let commit = |lines: &[&str]| crate::review::suggestion::Commit {
@@ -39199,11 +39245,11 @@ read eof || true
         open_in_slot(&ctx, &item);
         let overview_asked = || asked.lock().unwrap().iter().any(|a| a == "overview");
 
-        update_github_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
+        update_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
         assert!(!overview_asked(), "{:?}", asked.lock().unwrap());
 
         refuse.store(true, std::sync::atomic::Ordering::SeqCst);
-        update_github_comment(
+        update_remote_comment(
             &ctx,
             &item.id,
             "PR_7",
@@ -39215,7 +39261,7 @@ read eof || true
         let _: Vec<Event> = received.try_iter().collect();
 
         refuse.store(false, std::sync::atomic::Ordering::SeqCst);
-        update_github_comment(
+        update_remote_comment(
             &ctx,
             &item.id,
             "PR_7",
@@ -45980,6 +46026,7 @@ esac
             item.subject = Some(ItemSubject::Issue(perch_core::Issue {
                 viewer_can_update: false,
                 node_id: String::new(),
+                handle: None,
                 reactions: Default::default(),
                 number,
                 title: "t".into(),
@@ -46390,12 +46437,10 @@ while True:
             id: "t-orch".into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: Timestamp::now(),
             messages: vec![CommentMessage {
@@ -46407,8 +46452,7 @@ while True:
                 created_at: Timestamp::now(),
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -46557,12 +46601,10 @@ while True:
             id: "t-shared-retry".into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: Timestamp::now(),
             messages: vec![CommentMessage {
@@ -46574,8 +46616,7 @@ while True:
                 created_at: Timestamp::now(),
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),

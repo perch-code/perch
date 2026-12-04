@@ -32,6 +32,10 @@ pub const NEAR_LINES: u32 = 20;
 /// How many lines the prompt's index lists before `and N more`.
 pub const MAX_INDEX_LINES: usize = 60;
 
+pub(crate) fn remote_numeric_id(id: &perch_core::RemoteId) -> Option<u64> {
+    id.as_str().rsplit(':').next()?.parse().ok()
+}
+
 /// The discussion in the shape the files and the prompt are made from.
 /// Review threads come from the discussion itself, never from Perch's own
 /// threads, so the reader's private questions and an agent's answers stay
@@ -80,7 +84,7 @@ pub fn archive(
     let threads = review_threads_of(discussion, item_id, head_sha)
         .into_iter()
         .filter_map(|thread| {
-            let root_id = thread.github_id?;
+            let root_id = remote_numeric_id(&thread.remote.as_ref()?.root_comment_id)?;
             let anchor = thread.anchor.as_ref()?;
             Some(ThreadEntry {
                 root_id,
@@ -103,7 +107,7 @@ pub fn archive(
                             return None;
                         };
                         Some(Post {
-                            id: message.github_id?,
+                            id: remote_numeric_id(message.remote_id.as_ref()?)?,
                             author: login.clone(),
                             body: message.body.clone(),
                             created_at: message.created_at,
@@ -876,6 +880,26 @@ mod tests {
                 review_comment(32, Some(31), "rohan", "Because."),
                 review_comment(33, None, "me", "Draft on GitHub"),
             ],
+            comment_refs: [31_u64, 32, 33]
+                .into_iter()
+                .map(|id| {
+                    let key = perch_core::SubjectKey::new(
+                        "a/b".parse().unwrap(),
+                        perch_core::ItemKind::PullRequest,
+                        1,
+                    );
+                    (
+                        format!("PRRC_{id}"),
+                        perch_core::CommentRef {
+                            subject: key,
+                            discussion: None,
+                            comment_id: perch_core::RemoteId::new(format!("gh:rc:{id}")),
+                            native_id: Some(id),
+                            kind: perch_core::CommentKind::Line,
+                        },
+                    )
+                })
+                .collect(),
             events: vec![PullEvent::new(
                 PullEventKind::Committed {
                     sha: "a1b2c3d4e5".into(),

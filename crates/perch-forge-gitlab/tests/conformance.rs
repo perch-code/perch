@@ -353,7 +353,8 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
                 discussion_id: Some(RemoteId::new(
                     "gl:disc:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 )),
-                root_comment_id: Some(501)
+                root_comment_id: Some(501),
+                handle: None,
             },
             true
         )
@@ -1395,6 +1396,7 @@ mod reads {
             subject,
             discussion_id: Some(RemoteId::new("gl:disc:bad/1")),
             root_comment_id: None,
+            handle: None,
         };
         assert!(matches!(
             forge.reply_to_discussion(&handle, "oops").await,

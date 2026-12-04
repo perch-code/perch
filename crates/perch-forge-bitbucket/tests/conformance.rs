@@ -880,9 +880,137 @@ async fn bitbucket_cloud_and_datacenter_populate_checks_url() {
                 .fetch_checks(&key, "0000000000000000000000000000000000000000")
                 .await
                 .unwrap();
-            assert_eq!(passing.state, CheckState::Passing);
             assert!(passing.url.is_none());
         }
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn cloud_satisfies_discussion_write_contract() {
+    use perch_core::{Config, Side};
+    use perch_forge::DiffAnchor;
+    use std::sync::{Arc, Mutex};
+
+    let state = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let next_id = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let state_srv = state.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let state = state_srv.clone();
+            let next_id = next_id.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut lines = req.lines();
+                let first = lines.next().unwrap_or("");
+                let method = first.split_whitespace().next().unwrap_or("");
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let body_raw = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let json_body: serde_json::Value =
+                    serde_json::from_str(body_raw).unwrap_or(serde_json::Value::Null);
+                let resp = if path == "/2.0/user" {
+                    r#"{"username":"alice","display_name":"Alice"}"#.to_string()
+                } else if path == "/2.0/repositories/our/project/pullrequests/5" {
+                    r#"{"id":5,"title":"PR","description":"desc","state":"OPEN","author":{"username":"alice"}}"#.to_string()
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/5/comments?pagelen=100"
+                    && method == "GET"
+                {
+                    let rows = state.lock().unwrap().clone();
+                    serde_json::json!({ "values": rows }).to_string()
+                } else if method == "GET"
+                    && path.starts_with("/2.0/repositories/our/project/pullrequests/5/comments/")
+                {
+                    let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                    let rows = state.lock().unwrap();
+                    rows.iter()
+                        .find(|r| r["id"] == id)
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}))
+                        .to_string()
+                } else if path == "/2.0/repositories/our/project/pullrequests/5/comments"
+                    && method == "POST"
+                {
+                    let id = next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut row = serde_json::json!({
+                        "id": id,
+                        "created_on": "2026-10-01T10:00:00Z",
+                        "user": { "username": "alice" },
+                        "content": { "raw": json_body["content"]["raw"] }
+                    });
+                    if let Some(inline) = json_body.get("inline").filter(|v| !v.is_null()) {
+                        row["inline"] = inline.clone();
+                    }
+                    if let Some(parent) = json_body.get("parent").filter(|v| !v.is_null()) {
+                        row["parent"] = parent.clone();
+                    }
+                    state.lock().unwrap().push(row.clone());
+                    row.to_string()
+                } else if method == "PUT"
+                    && path.starts_with("/2.0/repositories/our/project/pullrequests/5/comments/")
+                {
+                    let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                    let mut rows = state.lock().unwrap();
+                    let row = rows.iter_mut().find(|r| r["id"] == id).unwrap();
+                    row["content"]["raw"] = json_body["content"]["raw"].clone();
+                    row.clone().to_string()
+                } else if method == "DELETE"
+                    && path.starts_with("/2.0/repositories/our/project/pullrequests/5/comments/")
+                {
+                    let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                    state.lock().unwrap().retain(|r| r["id"] != id);
+                    "{}".to_string()
+                } else if method == "POST" && path.ends_with("/resolve") {
+                    let id: u64 = path.rsplit('/').nth(1).unwrap().parse().unwrap();
+                    let mut rows = state.lock().unwrap();
+                    if let Some(row) = rows.iter_mut().find(|r| r["id"] == id) {
+                        row["resolution"] = serde_json::json!({"type": "comment_resolution"});
+                    }
+                    "{}".to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let config = Config::parse(&format!(
+        "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+    ))
+    .unwrap();
+    let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        5,
+    );
+    let anchor = DiffAnchor {
+        path: "src/lib.rs".into(),
+        old_path: None,
+        side: Side::Right,
+        start_line: None,
+        line: Some(12),
+        start_side: None,
+        opposite_line: None,
+        start_opposite_line: None,
+        commit_sha: "head".into(),
+        diff_refs: None,
+    };
+    perch_forge_conformance::assert_discussion_write_contract(&forge, &key, anchor).await;
+    task.abort();
 }

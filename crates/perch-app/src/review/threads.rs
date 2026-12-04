@@ -399,7 +399,7 @@ pub fn composer_view(
                 (Some(EditKind::Posted { node_id, place }), _) => {
                     let body = question.trim_end();
                     state.rewrite_github_comment(node_id, body);
-                    backend.update_github_comment(&item_id, node_id, *place, body);
+                    backend.update_remote_comment(&item_id, node_id, *place, body);
                     state.composer_sent();
                     return;
                 }
@@ -1361,7 +1361,11 @@ fn edit_kind(state: ReviewState, composer: &Composer) -> Option<EditKind> {
     match message {
         Some(m) if matches!(m.author, Author::Agent { .. }) => Some(EditKind::Reviewer),
         Some(m) if m.from_github() => {
-            let node_id = m.node_id.filter(|n| !n.is_empty())?;
+            let node_id = m
+                .handle
+                .as_ref()
+                .map(|h| h.as_str().to_owned())
+                .filter(|n| !n.is_empty())?;
             let place = state.github_comment_place(&node_id)?;
             Some(EditKind::Posted { node_id, place })
         }
@@ -2812,7 +2816,7 @@ pub fn messages_view(
     type MessageKey = (
         String,
         &'static str,
-        Option<u64>,
+        Option<perch_core::RemoteId>,
         u64,
         Option<(&'static str, Option<String>)>,
         Option<u64>,
@@ -2860,7 +2864,7 @@ pub fn messages_view(
                             let key = (
                                 m.id.clone(),
                                 m.origin.name(),
-                                m.github_id,
+                                m.remote_id.clone(),
                                 cards::body_hash(&m.body),
                                 m.run.as_ref().map(|r| (r.status.name(), r.error.clone())),
                                 opening,
@@ -3875,7 +3879,11 @@ fn github_message_view(
     let hovered = RwSignal::new(false);
     let text = message_body(state, thread, &message.body, Some((app, backend.clone())));
     let quote = quote_reply_action(state, thread, message.body.clone(), text.id());
-    let node_id = message.node_id.clone().unwrap_or_default();
+    let node_id = message
+        .handle
+        .as_ref()
+        .map(|h| h.as_str().to_owned())
+        .unwrap_or_default();
     let may = node_id.clone();
     let delete = cards::delete_action(state, node_id.clone(), move || {
         state
@@ -3891,8 +3899,8 @@ fn github_message_view(
         },
         edit_in_row(state, thread, message),
     );
-    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id);
-    let react = message.node_id.as_deref().and_then(cards::reactable);
+    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id.clone());
+    let react = cards::reactable(&node_id);
     let more = cards::More {
         quote: Some(quote),
         url: message.html_url.clone().unwrap_or_default(),
@@ -3998,7 +4006,11 @@ fn posted_message_view(
     let text = message_body(state, thread, &message.body, Some((app, backend.clone())));
     let quote = quote_reply_action(state, thread, message.body.clone(), text.id());
     // A fresh write belongs to the reader; use the forge's permissions once its row arrives.
-    let node_id = message.node_id.clone().unwrap_or_default();
+    let node_id = message
+        .handle
+        .as_ref()
+        .map(|h| h.as_str().to_owned())
+        .unwrap_or_default();
     let may = node_id.clone();
     let delete = cards::delete_action(state, node_id.clone(), move || {
         !may.is_empty()
@@ -4016,8 +4028,8 @@ fn posted_message_view(
         },
         edit_in_row(state, thread, message),
     );
-    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id);
-    let react = message.node_id.as_deref().and_then(cards::reactable);
+    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id.clone());
+    let react = cards::reactable(&node_id);
     let more = cards::More {
         quote: Some(quote),
         url: message.html_url.clone().unwrap_or_default(),
@@ -5154,9 +5166,9 @@ mod tests {
             body: body.into(),
             created_at: at,
             run: None,
-            remote_id: None,
-            github_id: (origin == ThreadOrigin::Remote).then_some(31),
-            node_id: None,
+            remote_id: (origin == ThreadOrigin::Remote)
+                .then(|| perch_core::RemoteId::new("gh:rc:31")),
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -5165,8 +5177,12 @@ mod tests {
             id: "gh-31".into(),
             worktree_id: "item-1".into(),
             origin: ThreadOrigin::Remote,
-            remote_id: None,
-            github_id: Some(31),
+            remote: Some(perch_core::RemoteThread {
+                id: perch_core::RemoteId::new("gh:rc:31"),
+                root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
+                reply_handle: perch_core::RemoteHandle::new("gh:rc:31"),
+                remote_state: None,
+            }),
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: 7,
@@ -5176,7 +5192,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at,
             messages: vec![
@@ -6927,7 +6942,7 @@ mod tests {
         let mut draft = thread.messages[0].clone();
         draft.id = "d1".into();
         draft.author = Author::User;
-        draft.github_id = None;
+        draft.remote_id = None;
         draft.body = "I will fix it".into();
         draft.created_at = said + jiff::SignedDuration::from_hours(1);
         thread.messages.push(draft);
@@ -7019,7 +7034,7 @@ mod tests {
         let mut draft = thread.messages[0].clone();
         draft.id = "d1".into();
         draft.author = Author::User;
-        draft.github_id = None;
+        draft.remote_id = None;
         draft.body = "I will fix it".into();
         thread.messages.push(draft);
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
@@ -7164,7 +7179,7 @@ mod tests {
         let state = state_with_pull_request();
         let mut thread = github_thread_with_private_messages();
         thread.messages.truncate(1);
-        thread.messages[0].node_id = Some("PRRC_31".into());
+        thread.messages[0].handle = Some(perch_core::RemoteHandle::new("PRRC_31"));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let line = perch_core::ReviewComment {
             node_id: "PRRC_31".into(),
@@ -7254,7 +7269,7 @@ mod tests {
         harness.dispatch_event(enter(crate::ui::OS_MOD));
         harness.rebuild();
         match commands.try_recv() {
-            Ok(Command::UpdateGithubComment {
+            Ok(Command::UpdateRemoteComment {
                 item_id,
                 node_id,
                 place,
@@ -7289,7 +7304,7 @@ mod tests {
             let mut thread = github_thread_with_private_messages();
             thread.messages.truncate(1);
             thread.anchor = None;
-            thread.messages[0].node_id = Some(node.into());
+            thread.messages[0].handle = Some(perch_core::RemoteHandle::new(node));
             thread.messages[0].remote_id = Some(perch_core::RemoteId::new(node));
             state.comment_threads.set(Arc::new(vec![thread.clone()]));
             let set_rights = |edit, delete| {
@@ -7342,12 +7357,12 @@ mod tests {
             harness.dispatch_event(enter(crate::ui::OS_MOD));
             harness.rebuild();
             assert!(
-                matches!(commands.try_recv(),Ok(Command::UpdateGithubComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
+                matches!(commands.try_recv(),Ok(Command::UpdateRemoteComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
             );
             cards::more::pick(&mut harness, card, "Delete…");
             click(&mut harness, "confirm-delete-comment");
             assert!(
-                matches!(commands.try_recv(), Ok(Command::DeleteGithubComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
+                matches!(commands.try_recv(), Ok(Command::DeleteRemoteComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
             );
             assert!(state.comment_threads.get().is_empty());
         }
@@ -7368,14 +7383,19 @@ mod tests {
         let mut posted = theirs.messages[0].clone();
         posted.id = "d1".into();
         posted.author = Author::User;
-        posted.github_id = Some(88);
-        posted.node_id = Some("PRRC_88".into());
+        posted.remote_id = Some(perch_core::RemoteId::new("gh:rc:88"));
+        posted.handle = Some(perch_core::RemoteHandle::new("PRRC_88"));
         posted.html_url = Some("https://github.com/acme/repo/pull/42#discussion_r88".into());
         posted.body = "I will fix it".into();
         theirs.messages.push(posted.clone());
         let mut ours = theirs.clone();
         ours.id = "t1".into();
-        ours.github_id = Some(88);
+        ours.remote = Some(perch_core::RemoteThread {
+            id: perch_core::RemoteId::new("gh:rc:88"),
+            root_comment_id: perch_core::RemoteId::new("gh:rc:88"),
+            reply_handle: perch_core::RemoteHandle::new("gh:rc:88"),
+            remote_state: None,
+        });
         ours.messages = vec![CommentMessage {
             thread_id: "t1".into(),
             ..posted
@@ -7881,7 +7901,7 @@ mod tests {
         let state = state_with_pull_request();
         let mut lines = github_thread_with_private_messages();
         lines.origin = ThreadOrigin::Local;
-        lines.github_id = None;
+        lines.remote = None;
         assert!(state.github_offered_on(&lines), "lines alone");
         let mut place = github_thread_with_private_messages();
         place.anchor = None;
@@ -7929,8 +7949,7 @@ mod tests {
             id: "finding-1".into(),
             worktree_id: "item-1".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: 7,
@@ -7940,7 +7959,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at,
             messages: vec![CommentMessage {
@@ -7955,8 +7973,7 @@ mod tests {
                 created_at: at,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -7980,10 +7997,10 @@ mod tests {
         ours.id = "ours".into();
         ours.origin = ThreadOrigin::Local;
         ours.anchor = None;
-        ours.github_id = None;
+        ours.remote = None;
         for m in &mut ours.messages {
             m.thread_id = "ours".into();
-            m.github_id = None;
+            m.remote_id = None;
         }
         state.comment_threads.set(Arc::new(vec![ours.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
@@ -8073,7 +8090,7 @@ mod tests {
         draft.id = "d1".into();
         draft.origin = ThreadOrigin::Remote;
         draft.author = Author::User;
-        draft.github_id = None;
+        draft.remote_id = None;
         draft.body = "I will fix it".into();
         draft
     }
@@ -8273,7 +8290,7 @@ mod tests {
         let mut ours = theirs.clone();
         ours.id = "t-ours".into();
         ours.origin = ThreadOrigin::Local;
-        ours.github_id = None;
+        ours.remote = None;
         ours.messages.remove(0);
         for thread in [&theirs, &ours] {
             state.toggle_card(&CardId::Thread(thread.id.clone()));
@@ -8309,7 +8326,7 @@ mod tests {
         let mut thread = github_thread_with_private_messages();
         thread.messages.remove(0);
         thread.origin = ThreadOrigin::Local;
-        thread.github_id = None;
+        thread.remote = None;
         thread.id = "t1".into();
         for m in &mut thread.messages {
             m.thread_id = "t1".into();
@@ -8419,6 +8436,7 @@ mod tests {
         perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 43,
             title: "Fence the manifest".into(),
@@ -8504,7 +8522,14 @@ mod tests {
         let mut thread = github_thread_with_private_messages();
         thread.messages.truncate(1);
         thread.resolved = resolved;
-        thread.node_id = Some("PRRT_31".into());
+        if let Some(remote) = &mut thread.remote {
+            remote.remote_state = Some(perch_core::ThreadRemoteState {
+                resolve_handle: Some(perch_core::RemoteHandle::new("PRRT_31")),
+                outdated: false,
+                resolved,
+                can_resolve: true,
+            });
+        }
         thread.can_resolve = true;
         thread
     }
@@ -8788,8 +8813,17 @@ mod tests {
 
         // Published, the finding's thread is GitHub's to resolve.
         let mut published = thread;
-        published.github_id = Some(4077107818);
-        published.node_id = Some("PRRT_1".into());
+        published.remote = Some(perch_core::RemoteThread {
+            id: perch_core::RemoteId::new("gh:rc:4077107818"),
+            root_comment_id: perch_core::RemoteId::new("gh:rc:4077107818"),
+            reply_handle: perch_core::RemoteHandle::new("PRRT_1"),
+            remote_state: Some(perch_core::ThreadRemoteState {
+                resolve_handle: Some(perch_core::RemoteHandle::new("PRRT_1")),
+                outdated: false,
+                resolved: false,
+                can_resolve: true,
+            }),
+        });
         published.can_resolve = true;
         state.comment_threads.set(Arc::new(vec![published]));
         harness.rebuild();
@@ -8916,7 +8950,7 @@ mod tests {
         let mut ours = theirs.clone();
         ours.id = "t1".into();
         ours.origin = ThreadOrigin::Local;
-        ours.github_id = None;
+        ours.remote = None;
         ours.resolved = false;
         ours.anchor = Some(Anchor {
             path: "src/x.rs".into(),
@@ -8931,7 +8965,6 @@ mod tests {
             origin: ThreadOrigin::Local,
             author: Author::User,
             remote_id: None,
-            github_id: None,
             body: "why?".into(),
             ..theirs.messages[0].clone()
         }];
@@ -9001,12 +9034,12 @@ mod tests {
         let mut thread = resolvable_thread(false);
         thread.id = "t1".into();
         thread.origin = ThreadOrigin::Local;
-        thread.github_id = None;
+        thread.remote = None;
         for message in &mut thread.messages {
             message.thread_id = "t1".into();
             message.origin = ThreadOrigin::Local;
             message.author = Author::User;
-            message.github_id = None;
+            message.remote_id = None;
         }
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, _commands) = crate::backend::Backend::recording();
@@ -9042,7 +9075,7 @@ mod tests {
         let mut reply = thread.messages[0].clone();
         reply.id = "gh-32".into();
         reply.author = Author::RemoteUser("octocat".into());
-        reply.github_id = Some(32);
+        reply.remote_id = Some(perch_core::RemoteId::new("gh:rc:32"));
         reply.body = "fixed".into();
         thread.messages.push(reply);
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
@@ -9086,7 +9119,7 @@ mod tests {
         let mut ours = github_thread_with_private_messages();
         ours.id = "ours".into();
         ours.anchor = None;
-        ours.github_id = None;
+        ours.remote = None;
         ours.origin = ThreadOrigin::Local;
         state.comment_threads.set(Arc::new(vec![theirs, ours]));
 

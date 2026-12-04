@@ -1158,12 +1158,20 @@ mod tests {
     /// of `commit`, replying under GitHub's comment `root` when given.
     fn draft_thread(id: &str, commit: &str, root: Option<u64>, body: &str) -> CommentThread {
         let at: jiff::Timestamp = "2026-09-20T10:00:00Z".parse().unwrap();
+        let remote = root.map(|id| {
+            let rid = perch_core::RemoteId::new(format!("gh:rc:{id}"));
+            perch_core::RemoteThread {
+                id: rid.clone(),
+                root_comment_id: rid,
+                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{id}")),
+                remote_state: None,
+            }
+        });
         CommentThread {
             id: id.into(),
             worktree_id: "item-42".into(),
             origin: ThreadOrigin::Remote,
-            remote_id: None,
-            github_id: root,
+            remote,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: 41,
@@ -1173,7 +1181,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at,
             messages: vec![CommentMessage {
@@ -1185,8 +1192,7 @@ mod tests {
                 created_at: at,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),

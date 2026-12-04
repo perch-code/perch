@@ -30,10 +30,10 @@ pub mod workflow_runs;
 pub use activity::{ActivityEvent, ActivityOutcome, ItemActivity};
 pub use assignees::{Assigned, MAX_ASSIGNEES};
 pub use comments::{
-    Anchor, Author, CommentMessage, CommentThread, NewRunEvent, RevisionContext, RunEvent,
-    RunEventRecord, RunHistoryCursor, RunHistoryFilter, RunHistoryPage, RunLabels, RunMode,
-    RunOwner, RunPurpose, RunRecord, RunStatus, RunStep, RunSummary, RunUsage, Side,
-    TerminalReason, ThreadOrigin,
+    Anchor, Author, CommentMessage, CommentThread, NewRunEvent, RemoteThread, RevisionContext,
+    RunEvent, RunEventRecord, RunHistoryCursor, RunHistoryFilter, RunHistoryPage, RunLabels,
+    RunMode, RunOwner, RunPurpose, RunRecord, RunStatus, RunStep, RunSummary, RunUsage, Side,
+    TerminalReason, ThreadOrigin, ThreadRemoteState,
 };
 pub use config::{
     append_repo, is_local, is_repo_path, remove_repo, split_model_speed, validate_knowledge_dir,
@@ -56,9 +56,10 @@ pub use discussion::{
 };
 pub use history::{HistoryPage, HistoryStream, HistorySubject};
 pub use id::{
-    parse_user_repo_input, ChangeRefError, ChangeRefSpec, CommentKind, CommentRef, DiffRefs,
-    DiscussionHandle, DiscussionRef, ForgeId, ForgeIdError, ForgeKind, GitProtocol, HostSpec,
-    RemoteId, RepoInputError, RepoKey, RepoKeyError, SubjectKey, GITHUB_COM, LOCAL_HOST,
+    decode_legacy_v0, encode_legacy_v0, parse_user_repo_input, ChangeRefError, ChangeRefSpec,
+    CommentKind, CommentRef, DiffRefs, DiscussionHandle, DiscussionRef, ForgeId, ForgeIdError,
+    ForgeKind, GitProtocol, HostSpec, LegacyHandleV0, RemoteHandle, RemoteId, RepoInputError,
+    RepoKey, RepoKeyError, SubjectKey, GITHUB_COM, LEGACY_HANDLE_V0_PREFIX, LOCAL_HOST,
 };
 pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,

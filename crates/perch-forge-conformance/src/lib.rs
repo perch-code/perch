@@ -158,6 +158,7 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
                         subject: pr,
                         discussion_id: Some(RemoteId::new("1")),
                         root_comment_id: Some(1),
+                        handle: None,
                     };
                     Some(
                         forge
@@ -605,19 +606,28 @@ pub async fn assert_core_read_contract(forge: &dyn Forge, subject: &SubjectKey) 
 mod transport;
 pub use transport::assert_transport_contract;
 
-/// Exercise a provider's returned identities through a complete inline discussion.
+/// Exercise a provider's returned identities through a complete inline and
+/// conversation discussion, verifying receipt `RemoteId` parity with `fetch_discussion`.
 pub async fn assert_discussion_write_contract(
     forge: &dyn Forge,
     key: &SubjectKey,
     anchor: perch_forge::DiffAnchor,
 ) {
-    use perch_core::CommentKind;
-    use perch_forge::{InlineCommentDraft, PostedCommentData};
+    use perch_core::{CommentKind, Discussion, RemoteId};
+    use perch_forge::{InlineCommentDraft, PostedCommentData, ReviewSubmission, ReviewVerdict};
+    let find_ref = |read: &Discussion, node: &str, id: &RemoteId, kind: CommentKind| {
+        if !node.is_empty() {
+            read.comment_ref(key, node, kind)
+        } else {
+            read.comment_ref(key, id.as_str(), kind)
+        }
+        .unwrap_or_else(|| panic!("missing fetched ref for {kind:?} {id} (node={node})"))
+    };
     let posted = forge
         .create_inline_comment(
             key,
             InlineCommentDraft {
-                anchor,
+                anchor: anchor.clone(),
                 body: "contract thread".into(),
             },
         )
@@ -626,13 +636,16 @@ pub async fn assert_discussion_write_contract(
     let Some(PostedCommentData::Inline(root)) = posted.data else {
         panic!("an inline write must return its persisted row")
     };
-    assert!(root.id > 0 && !root.node_id.is_empty() && !root.user.is_empty());
+    assert!(root.id > 0 && !root.user.is_empty());
     assert_eq!(posted.target.native_id, Some(root.id));
     assert_eq!(posted.target.subject, *key);
     let read = forge.fetch_discussion(key).await.unwrap();
-    let remote = read
-        .comment_ref(key, &root.node_id, CommentKind::Line)
-        .unwrap();
+    let remote = find_ref(
+        &read,
+        &root.node_id,
+        &posted.target.comment_id,
+        posted.target.kind,
+    );
     assert_eq!(remote.comment_id, posted.target.comment_id);
     let thread = remote.discussion.unwrap();
     assert_eq!(thread.subject, *key);
@@ -642,6 +655,18 @@ pub async fn assert_discussion_write_contract(
         .unwrap();
     assert_eq!(reply.target.subject, *key);
     assert_ne!(reply.target.native_id, posted.target.native_id);
+    let reply_node = match &reply.data {
+        Some(PostedCommentData::Inline(c)) => c.node_id.as_str(),
+        _ => "",
+    };
+    let read = forge.fetch_discussion(key).await.unwrap();
+    let reply_ref = find_ref(
+        &read,
+        reply_node,
+        &reply.target.comment_id,
+        reply.target.kind,
+    );
+    assert_eq!(reply_ref.comment_id, reply.target.comment_id);
     assert!(forge.set_discussion_resolved(&thread, true).await.unwrap());
     let edited = forge
         .update_comment(&reply.target, "contract edit")
@@ -658,6 +683,67 @@ pub async fn assert_discussion_write_contract(
         }
     }
     forge.delete_comment(&reply.target).await.unwrap();
+
+    let conv = forge
+        .create_conversation_comment(key, "contract conversation")
+        .await
+        .unwrap();
+    assert_eq!(conv.target.subject, *key);
+    let conv_node = match &conv.data {
+        Some(PostedCommentData::Conversation(c)) => c.node_id.as_str(),
+        _ => "",
+    };
+    let read = forge.fetch_discussion(key).await.unwrap();
+    let conv_ref = find_ref(
+        &read,
+        conv_node,
+        &conv.target.comment_id,
+        CommentKind::Conversation,
+    );
+    assert_eq!(conv_ref.comment_id, conv.target.comment_id);
+
+    let submitted = forge
+        .submit_review(
+            key,
+            ReviewSubmission {
+                verdict: ReviewVerdict::Comment,
+                body: Some("contract review".into()),
+                commit_sha: anchor.commit_sha.clone(),
+                comments: vec![InlineCommentDraft {
+                    anchor,
+                    body: "contract batch".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let read = forge.fetch_discussion(key).await.unwrap();
+    if let Some(target) = &submitted.target {
+        let rev_node = submitted.review.as_ref().map_or("", |r| r.node_id.as_str());
+        let fetched = find_ref(&read, rev_node, &target.comment_id, CommentKind::Review);
+        assert_eq!(fetched.comment_id, target.comment_id);
+    }
+    if let Some(summary) = &submitted.summary {
+        let sum_node = match &summary.data {
+            Some(PostedCommentData::Conversation(c)) => c.node_id.as_str(),
+            _ => "",
+        };
+        let fetched = find_ref(
+            &read,
+            sum_node,
+            &summary.target.comment_id,
+            CommentKind::Conversation,
+        );
+        assert_eq!(fetched.comment_id, summary.target.comment_id);
+    }
+    for comment in &submitted.comments {
+        let node = match &comment.data {
+            Some(PostedCommentData::Inline(c)) => c.node_id.as_str(),
+            _ => "",
+        };
+        let fetched = find_ref(&read, node, &comment.target.comment_id, comment.target.kind);
+        assert_eq!(fetched.comment_id, comment.target.comment_id);
+    }
 }
 
 /// Update the change request description and verify the saved body.

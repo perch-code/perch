@@ -136,6 +136,15 @@ impl Discussion {
             }
             _ => return None,
         };
+        let legacy_ref_id = |node: &str| -> Option<crate::RemoteId> {
+            if node.is_empty() {
+                None
+            } else if node.contains(':') {
+                Some(crate::RemoteId::new(node))
+            } else {
+                Some(crate::RemoteId::new(format!("gh:node:{node}")))
+            }
+        };
         let discussion = root.filter(|&id| id > 0).map(|root| {
             let thread = self
                 .review_threads
@@ -145,14 +154,17 @@ impl Discussion {
                 subject: subject.clone(),
                 discussion_id: thread
                     .filter(|s| !s.node_id.is_empty())
-                    .and_then(|s| crate::comments::legacy_comment_node(&s.node_id)),
+                    .and_then(|s| legacy_ref_id(&s.node_id)),
+                handle: thread
+                    .filter(|s| !s.node_id.is_empty())
+                    .map(|s| crate::RemoteHandle::new(&s.node_id)),
                 root_comment_id: Some(root),
             }
         });
         Some(CommentRef {
             subject: subject.clone(),
             discussion,
-            comment_id: crate::comments::legacy_comment_node(node_id)?,
+            comment_id: legacy_ref_id(node_id)?,
             native_id: native_id.filter(|&n| n > 0),
             kind,
         })

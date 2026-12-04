@@ -382,7 +382,12 @@ pub fn timeline<'a>(
     for thread in threads {
         for message in &thread.messages {
             if message.origin == perch_core::ThreadOrigin::Remote {
-                threaded_nodes.extend(message.node_id.as_deref().and_then(comment_node));
+                threaded_nodes.extend(
+                    message
+                        .handle
+                        .as_ref()
+                        .and_then(|h| comment_node(h.as_str())),
+                );
                 threaded_nodes.extend(
                     message
                         .remote_id
@@ -525,6 +530,7 @@ pub(crate) mod tests {
         Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 42,
             title: "Fence the manifest".into(),
@@ -633,8 +639,7 @@ pub(crate) mod tests {
             id: id.into(),
             worktree_id: "w".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: 41,
@@ -644,7 +649,6 @@ pub(crate) mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at(created),
             messages: vec![CommentMessage {
@@ -656,8 +660,7 @@ pub(crate) mod tests {
                 created_at: at(asked),
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -722,10 +725,15 @@ pub(crate) mod tests {
             "epoch",
         );
         t.origin = ThreadOrigin::Remote;
-        t.github_id = Some(31);
+        t.remote = Some(perch_core::RemoteThread {
+            id: perch_core::RemoteId::new("gh:rc:31"),
+            root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
+            reply_handle: perch_core::RemoteHandle::new("gh:rc:31"),
+            remote_state: None,
+        });
         t.messages[0].origin = ThreadOrigin::Remote;
         t.messages[0].author = Author::RemoteUser("rohan".into());
-        t.messages[0].github_id = Some(31);
+        t.messages[0].remote_id = Some(perch_core::RemoteId::new("gh:rc:31"));
         let cards = timeline(Some(&pull()), Some(&d), None, &[], &[t]);
         assert_eq!(
             kinds(&cards),
@@ -743,11 +751,10 @@ pub(crate) mod tests {
         thread.origin = ThreadOrigin::Remote;
         let root = &mut thread.messages[0];
         root.origin = ThreadOrigin::Remote;
-        root.node_id = Some("gl:note:31".into());
-        root.github_id = Some(31);
+        root.handle = Some(perch_core::RemoteHandle::new("gl:note:31"));
+        root.remote_id = Some(perch_core::RemoteId::new("gl:note:31"));
         let mut reply = root.clone();
-        reply.node_id = None;
-        reply.github_id = None;
+        reply.handle = None;
         reply.remote_id = Some(perch_core::RemoteId::new("gl:note:32"));
         reply.body = "reply".into();
         thread.messages.push(reply);
@@ -798,7 +805,7 @@ pub(crate) mod tests {
         let when = "2026-09-16T11:00:00Z";
         let mut t = thread("legacy", when, when, "conversation");
         t.messages[0].origin = ThreadOrigin::Remote;
-        t.messages[0].node_id = Some("IC_32".into());
+        t.messages[0].handle = Some(perch_core::RemoteHandle::new("IC_32"));
         let mut d = discussion(vec![], vec![]);
         let mut note = comment(32, when, "conversation");
         note.node_id = "gh:node:IC_32".into();
@@ -1220,19 +1227,24 @@ pub(crate) mod tests {
     fn github_thread(root: &str, reply: &str) -> CommentThread {
         let mut t = thread("gh-31", root, root, "epoch");
         t.origin = ThreadOrigin::Remote;
-        t.github_id = Some(31);
+        t.remote = Some(perch_core::RemoteThread {
+            id: perch_core::RemoteId::new("gh:rc:31"),
+            root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
+            reply_handle: perch_core::RemoteHandle::new("gh:rc:31"),
+            remote_state: None,
+        });
         let mut first = t.messages.remove(0);
         first.origin = ThreadOrigin::Remote;
         first.author = Author::RemoteUser("rohan".into());
-        first.github_id = Some(31);
+        first.remote_id = Some(perch_core::RemoteId::new("gh:rc:31"));
         let mut answer = first.clone();
         answer.id = "gh-32".into();
-        answer.github_id = Some(32);
+        answer.remote_id = Some(perch_core::RemoteId::new("gh:rc:32"));
         answer.created_at = at(reply);
         let mut asked = first.clone();
         asked.id = "local".into();
         asked.origin = ThreadOrigin::Local;
-        asked.github_id = None;
+        asked.remote_id = None;
         asked.created_at = at("2026-09-18T09:00:00Z");
         t.messages = vec![first, answer, asked];
         t

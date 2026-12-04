@@ -676,8 +676,7 @@ pub(crate) mod test_support {
             id: id.into(),
             worktree_id: "pr".into(),
             origin: perch_core::ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(perch_core::Anchor {
                 path: "src/a.rs".into(),
                 start_line: line,
@@ -687,7 +686,6 @@ pub(crate) mod test_support {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: when,
             messages: vec![perch_core::CommentMessage {
@@ -699,8 +697,7 @@ pub(crate) mod test_support {
                 created_at: when,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),

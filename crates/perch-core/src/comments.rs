@@ -98,28 +98,49 @@ impl Anchor {
     }
 }
 
+/// Forge-authoritative thread state and resolve handle.
+///
+/// Present only when a fetch included authoritative thread resolution state
+/// (e.g. GitHub GraphQL or GitLab discussion metadata); absent on REST-only
+/// refreshes so cached resolution state and `resolve_handle` are never clobbered.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThreadRemoteState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_handle: Option<crate::RemoteHandle>,
+    pub outdated: bool,
+    pub resolved: bool,
+    pub can_resolve: bool,
+}
+
+/// Remote identity and handles attached to a projected [`CommentThread`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteThread {
+    /// Thread's canonical `RemoteId`, equal to `root_comment_id`.
+    pub id: crate::RemoteId,
+    /// Canonical `RemoteId` of the thread's root comment.
+    pub root_comment_id: crate::RemoteId,
+    /// Opaque handle consumed by the owning forge when replying to this thread.
+    pub reply_handle: crate::RemoteHandle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_state: Option<ThreadRemoteState>,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommentThread {
     /// Durable Perch row ID, including pre-v44 IDs retained during upgrade.
     pub id: String,
     pub worktree_id: String,
     pub origin: ThreadOrigin,
-    /// The id of the root review comment on GitHub. `None` for Perch's own
-    /// and for a thread on its way to GitHub.
-    pub github_id: Option<u64>,
-    /// Opaque provider handle, scoped to the worktree’s subject.
+    /// Remote identity, reply handle, and optional authoritative thread state.
+    /// `None` for Perch's own threads and for a remote draft not yet posted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_id: Option<crate::RemoteId>,
+    pub remote: Option<RemoteThread>,
     /// `None` for a thread about the worktree as a whole.
     pub anchor: Option<Anchor>,
     /// The file changed after the anchor was made; the lines may have moved.
     pub outdated: bool,
     pub resolved: bool,
-    /// The thread's GraphQL id on GitHub, which resolving it goes by.
-    /// `None` for Perch's own, for one on its way, and for one whose
-    /// state GitHub did not say.
-    pub node_id: Option<String>,
-    /// Whether GitHub lets the reader resolve the thread and unresolve it.
+    /// Whether the forge lets the reader resolve the thread and unresolve it.
     pub can_resolve: bool,
     pub created_at: Timestamp,
     pub messages: Vec<CommentMessage>,
@@ -185,18 +206,23 @@ impl CommentThread {
             .any(|m| m.origin == ThreadOrigin::Remote)
     }
 
-    /// Whether the thread is on GitHub, so that resolving it is GitHub's.
+    /// Whether the thread is on the remote forge, so that resolving it is remote.
     /// One on its way there with a draft is not yet.
     pub fn on_github(&self) -> bool {
-        self.github_id.is_some() || self.remote_id.is_some()
+        self.remote.is_some()
     }
 
     /// Whether the reader can resolve the thread, or unresolve it. One on
-    /// GitHub resolves there, where GitHub said they may and named the
-    /// thread to ask it by; any other resolves in Perch.
+    /// the remote forge resolves there, where the forge said they may and
+    /// provided a resolve handle; any other resolves in Perch.
     pub fn resolvable(&self) -> bool {
         !self.on_github()
-            || (self.can_resolve && (self.node_id.is_some() || self.remote_id.is_some()))
+            || (self.can_resolve
+                && self.remote.as_ref().is_some_and(|r| {
+                    r.remote_state
+                        .as_ref()
+                        .is_some_and(|s| s.resolve_handle.is_some())
+                }))
     }
 }
 
@@ -215,7 +241,7 @@ pub enum Author {
 pub struct CommentMessage {
     pub id: String,
     pub thread_id: String,
-    /// Where the message went: to GitHub, or to an agent and so to no one
+    /// Where the message went: to the remote forge, or to an agent and so to no one
     /// else.
     pub origin: ThreadOrigin,
     pub author: Author,
@@ -226,40 +252,37 @@ pub struct CommentMessage {
     /// the thread has somewhere to show the steps before there is an
     /// answer.
     pub run: Option<RunRecord>,
-    /// The comment's id on GitHub; `None` until it is posted.
-    pub github_id: Option<u64>,
-    /// Opaque provider handle, scoped to the worktree’s subject.
+    /// Canonical forge-scoped ID of this comment; `None` until it is posted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_id: Option<crate::RemoteId>,
-    /// The comment's GraphQL node id, which reactions are left by.
-    pub node_id: Option<String>,
-    /// Where the comment is on github.com.
+    /// Forge-private opaque handle used for mutations and reactions on this comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::RemoteHandle>,
+    /// Where the comment is on the remote forge.
     pub html_url: Option<String>,
-    /// The hunk a review comment was left on, as GitHub shows it, for
+    /// The hunk a review comment was left on, as the forge shows it, for
     /// when the lines are not in the checkout.
     pub diff_hunk: Option<String>,
-    /// The reactions on a comment from GitHub. Empty on Perch's own.
+    /// The reactions on a comment from the remote forge. Empty on Perch's own.
     pub reactions: Reactions,
 }
 
 impl CommentMessage {
-    /// The reader's message to GitHub that has not been posted yet.
+    /// The reader's message to the remote forge that has not been posted yet.
     pub fn is_draft(&self) -> bool {
         self.origin == ThreadOrigin::Remote
             && self.author == Author::User
-            && self.github_id.is_none()
             && self.remote_id.is_none()
     }
 
-    /// A message no one on GitHub can see.
+    /// A message no one on the remote forge can see.
     pub fn is_private(&self) -> bool {
         self.origin == ThreadOrigin::Local
     }
 
-    /// A comment that is on GitHub.
+    /// A comment that is on the remote forge.
     pub fn from_github(&self) -> bool {
-        self.origin == ThreadOrigin::Remote
-            && (self.github_id.is_some() || self.remote_id.is_some())
+        self.origin == ThreadOrigin::Remote && self.remote_id.is_some()
     }
 }
 
@@ -275,6 +298,31 @@ impl CommentMessage {
 /// no commit is anchored at `fallback_head_sha`. What GitHub says of the
 /// thread's state wins; without it, a root with no head line is outdated
 /// and nothing is resolved.
+fn review_comment_ref<'a>(
+    discussion: &'a Discussion,
+    c: &ReviewComment,
+) -> Option<&'a crate::CommentRef> {
+    (!c.node_id.is_empty())
+        .then(|| discussion.comment_refs.get(&c.node_id))
+        .flatten()
+        .or_else(|| {
+            discussion.comment_refs.values().find(|r| {
+                r.native_id == Some(c.id)
+                    && matches!(
+                        r.kind,
+                        crate::CommentKind::Line | crate::CommentKind::FileComment
+                    )
+            })
+        })
+}
+
+fn comment_row_id(item_id: &str, remote_id: Option<&crate::RemoteId>, fallback_id: u64) -> String {
+    match remote_id {
+        Some(id) => remote_row_id(item_id, id),
+        None => format!("remote:{}:{item_id}:{fallback_id}", item_id.len()),
+    }
+}
+
 pub fn project_review_threads(
     discussion: &Discussion,
     item_id: &str,
@@ -299,10 +347,16 @@ pub fn project_review_threads(
     let roots = crate::discussion::review_comment_roots(comments.iter().copied());
     let root_of = |c: &ReviewComment| roots[&c.id];
 
+    let mut root_row_ids = std::collections::HashMap::new();
     let mut threads: Vec<CommentThread> = comments
         .iter()
         .filter(|c| root_of(c) == c.id)
         .map(|root| {
+            let root_ref = review_comment_ref(discussion, root);
+            let root_remote_id = root_ref.map(|r| r.comment_id.clone());
+            let thread_id = comment_row_id(item_id, root_remote_id.as_ref(), root.id);
+            root_row_ids.insert(root.id, (thread_id.clone(), root_remote_id.clone()));
+
             let state = discussion
                 .review_threads
                 .iter()
@@ -336,24 +390,47 @@ pub fn project_review_threads(
                     },
                 }
             });
-            let mut message = github_message(discussion, item_id, root, root.id);
+            let mut message = remote_message(discussion, item_id, &thread_id, root);
             if let Some((_, body)) = &on_file {
                 message.body = body.to_string();
             }
+            let reply_handle = root_ref
+                .and_then(|r| r.discussion.as_ref())
+                .and_then(|d| {
+                    d.handle.clone().or_else(|| {
+                        d.discussion_id
+                            .as_ref()
+                            .map(|id| crate::RemoteHandle::new(id.as_str()))
+                    })
+                })
+                .or_else(|| {
+                    root_remote_id
+                        .as_ref()
+                        .map(|id| crate::RemoteHandle::new(id.as_str()))
+                });
+            let remote = match (root_remote_id, reply_handle) {
+                (Some(id), Some(reply_handle)) => Some(RemoteThread {
+                    id: id.clone(),
+                    root_comment_id: id,
+                    reply_handle,
+                    remote_state: state.map(|s| ThreadRemoteState {
+                        resolve_handle: (!s.node_id.is_empty())
+                            .then(|| crate::RemoteHandle::new(&s.node_id)),
+                        outdated: s.outdated,
+                        resolved: s.resolved,
+                        can_resolve: s.can_resolve,
+                    }),
+                }),
+                _ => None,
+            };
             CommentThread {
-                id: remote_row_id(item_id, root.id),
+                id: thread_id,
                 worktree_id: item_id.to_string(),
                 origin: ThreadOrigin::Remote,
-                remote_id: discussion
-                    .comment_refs
-                    .get(&root.node_id)
-                    .and_then(|r| r.discussion.as_ref()?.discussion_id.clone())
-                    .or_else(|| state.and_then(|s| legacy_comment_node(&s.node_id))),
-                github_id: Some(root.id),
+                remote,
                 outdated: state.map_or(!at_head && on_file.is_none(), |s| s.outdated),
                 anchor: anchor.or(on_file.map(|(anchor, _)| anchor)),
                 resolved: state.is_some_and(|s| s.resolved),
-                node_id: state.map(|s| s.node_id.clone()).filter(|id| !id.is_empty()),
                 can_resolve: state.is_some_and(|s| s.can_resolve),
                 created_at: root.created_at,
                 messages: vec![message],
@@ -362,9 +439,11 @@ pub fn project_review_threads(
         .collect();
     for c in comments.iter().filter(|c| root_of(c) != c.id) {
         let root = root_of(c);
-        if let Some(t) = threads.iter_mut().find(|t| t.github_id == Some(root)) {
-            t.messages
-                .push(github_message(discussion, item_id, c, root));
+        if let Some((thread_id, _)) = root_row_ids.get(&root) {
+            if let Some(t) = threads.iter_mut().find(|t| &t.id == thread_id) {
+                t.messages
+                    .push(remote_message(discussion, item_id, thread_id, c));
+            }
         }
     }
     project_conversation_threads(discussion, item_id, &mut threads);
@@ -408,32 +487,48 @@ fn project_conversation_threads(
         let Some(notes) = conversations.remove(&state.root_comment_id) else {
             continue;
         };
-        let Some(&(root, _, handle)) = notes
+        let Some(&(root, root_target, handle)) = notes
             .iter()
             .find(|(note, _, _)| note.id == state.root_comment_id)
         else {
             continue;
         };
-        let Some(remote) = handle.discussion_id.as_ref() else {
+        let Some(remote_disc) = handle.discussion_id.as_ref() else {
             continue;
         };
-        if legacy_comment_node(&state.node_id)
+        let state_match = handle
+            .handle
             .as_ref()
-            .is_some_and(|id| id != remote)
-        {
+            .map(crate::RemoteHandle::as_str)
+            .unwrap_or_else(|| remote_disc.as_str());
+        if !state.node_id.is_empty() && state.node_id != state_match {
             continue;
         }
-        let thread_id = remote_row_id(item, root.id);
-        let thread = match threads.iter_mut().find(|t| t.github_id == Some(root.id)) {
+        let thread_id = remote_row_id(item, &root_target.comment_id);
+        let reply_handle = handle
+            .handle
+            .clone()
+            .unwrap_or_else(|| crate::RemoteHandle::new(remote_disc.as_str()));
+        let remote = RemoteThread {
+            id: root_target.comment_id.clone(),
+            root_comment_id: root_target.comment_id.clone(),
+            reply_handle,
+            remote_state: Some(ThreadRemoteState {
+                resolve_handle: (!state.node_id.is_empty())
+                    .then(|| crate::RemoteHandle::new(&state.node_id)),
+                outdated: false,
+                resolved: state.resolved,
+                can_resolve: state.can_resolve,
+            }),
+        };
+        let thread = match threads.iter_mut().find(|t| t.id == thread_id) {
             Some(t) => t,
             None => {
                 threads.push(CommentThread {
                     id: thread_id.clone(),
                     worktree_id: item.to_string(),
                     origin: ThreadOrigin::Remote,
-                    github_id: Some(root.id),
-                    remote_id: Some(remote.clone()),
-                    node_id: Some(state.node_id.clone()).filter(|s| !s.is_empty()),
+                    remote: Some(remote),
                     anchor: None,
                     outdated: false,
                     resolved: state.resolved,
@@ -445,21 +540,29 @@ fn project_conversation_threads(
             }
         };
         for (note, target, note_handle) in notes {
-            if note_handle != handle || thread.messages.iter().any(|m| m.github_id == Some(note.id))
+            if note_handle != handle
+                || thread
+                    .messages
+                    .iter()
+                    .any(|m| m.remote_id.as_ref() == Some(&target.comment_id))
             {
                 continue;
             }
+            let message_handle = if !note.node_id.is_empty() {
+                Some(crate::RemoteHandle::new(&note.node_id))
+            } else {
+                Some(crate::RemoteHandle::new(target.comment_id.as_str()))
+            };
             let message = CommentMessage {
-                id: remote_row_id(item, note.id),
+                id: remote_row_id(item, &target.comment_id),
                 thread_id: thread_id.clone(),
                 origin: ThreadOrigin::Remote,
                 author: Author::RemoteUser(note.user.clone()),
                 body: note.body.clone(),
                 created_at: note.created_at,
                 run: None,
-                github_id: Some(note.id),
                 remote_id: Some(target.comment_id.clone()),
-                node_id: Some(note.node_id.clone()),
+                handle: message_handle,
                 html_url: Some(note.html_url.clone()).filter(|url| !url.is_empty()),
                 diff_hunk: None,
                 reactions: note.reactions.clone(),
@@ -545,48 +648,50 @@ pub fn encoded_file_path(path: &str) -> String {
         .join("/")
 }
 
-/// Perch row for a newly observed numbered comment. A length prefix keeps
-/// arbitrary item IDs disjoint. Persisted and locally authored IDs stay stable.
-pub fn remote_row_id(item_id: &str, native_id: u64) -> String {
-    format!("remote:{}:{item_id}:{native_id}", item_id.len())
-}
-
-/// Historical discussions carried an unqualified GitHub node or a tagged
-/// provider handle. New discussions supply a typed comment reference.
-pub fn legacy_comment_node(node: &str) -> Option<crate::RemoteId> {
-    if node.is_empty() {
-        None
-    } else if node.contains(':') {
-        Some(crate::RemoteId::new(node))
+/// Perch row for a newly observed remote comment.
+///
+/// For numeric remote IDs (e.g. `forge:kind:123`), extracts the positive trailing
+/// integer so row IDs stay byte-identical across the `v45 -> v46` upgrade window.
+/// Non-numeric IDs fall back to embedding the full `RemoteId`.
+pub fn remote_row_id(item_id: &str, remote_id: &crate::RemoteId) -> String {
+    let raw = remote_id.as_str();
+    let suffix = raw.rsplit_once(':').map_or(raw, |(_, tail)| tail);
+    if !suffix.is_empty()
+        && !suffix.starts_with('0')
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && suffix.parse::<u64>().is_ok()
+    {
+        format!("remote:{}:{item_id}:{suffix}", item_id.len())
     } else {
-        Some(crate::RemoteId::new(format!("gh:node:{node}")))
+        format!("remote:{}:{item_id}:{raw}", item_id.len())
     }
 }
 
-fn github_message(
+fn remote_message(
     discussion: &Discussion,
     item_id: &str,
+    thread_id: &str,
     c: &ReviewComment,
-    root_id: u64,
 ) -> CommentMessage {
+    let comment_ref = review_comment_ref(discussion, c);
+    let remote_id = comment_ref.map(|r| r.comment_id.clone());
+    let handle = (!c.node_id.is_empty())
+        .then(|| crate::RemoteHandle::new(&c.node_id))
+        .or_else(|| {
+            remote_id
+                .as_ref()
+                .map(|id| crate::RemoteHandle::new(id.as_str()))
+        });
     CommentMessage {
-        id: remote_row_id(item_id, c.id),
-        thread_id: remote_row_id(item_id, root_id),
+        id: comment_row_id(item_id, remote_id.as_ref(), c.id),
+        thread_id: thread_id.to_string(),
         origin: ThreadOrigin::Remote,
         author: Author::RemoteUser(c.user.clone()),
         body: c.body.clone(),
         created_at: c.created_at,
         run: None,
-        remote_id: Some(
-            discussion
-                .comment_refs
-                .get(&c.node_id)
-                .map(|r| r.comment_id.clone())
-                .or_else(|| legacy_comment_node(&c.node_id))
-                .unwrap_or_else(|| crate::RemoteId::new(format!("gh:rest:{}", c.id))),
-        ),
-        github_id: Some(c.id),
-        node_id: Some(c.node_id.clone()).filter(|id| !id.is_empty()),
+        remote_id,
+        handle,
         html_url: Some(c.html_url.clone()).filter(|url| !url.is_empty()),
         diff_hunk: Some(c.diff_hunk.clone()).filter(|hunk| !hunk.is_empty()),
         reactions: c.reactions.clone(),
@@ -1315,8 +1420,7 @@ mod tests {
                 created_at: Timestamp::UNIX_EPOCH,
                 run: Some(r),
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Reactions::default(),
@@ -1326,12 +1430,10 @@ mod tests {
             id: "t".into(),
             worktree_id: "w".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: Timestamp::UNIX_EPOCH,
             messages,
@@ -1410,10 +1512,56 @@ mod tests {
     }
 
     fn discussion(comments: Vec<ReviewComment>) -> Discussion {
+        let subject = crate::SubjectKey::new(
+            crate::RepoKey::github("a/b").unwrap(),
+            crate::items::SubjectKind::PullRequest,
+            1,
+        );
+        let roots = crate::discussion::review_comment_roots(&comments);
+        let mut comment_refs = std::collections::BTreeMap::new();
+        for c in &comments {
+            let root = roots[&c.id];
+            comment_refs.insert(
+                c.node_id.clone(),
+                crate::CommentRef {
+                    subject: subject.clone(),
+                    kind: if c.line.or(c.original_line).is_some() {
+                        crate::CommentKind::Line
+                    } else {
+                        crate::CommentKind::FileComment
+                    },
+                    comment_id: crate::RemoteId::new(format!("test:rc:{}", c.id)),
+                    native_id: Some(c.id),
+                    discussion: Some(crate::DiscussionHandle {
+                        subject: subject.clone(),
+                        discussion_id: Some(crate::RemoteId::new(format!("test:rc:{root}"))),
+                        root_comment_id: Some(root),
+                        handle: Some(crate::RemoteHandle::new(format!("test:rc:{root}"))),
+                    }),
+                },
+            );
+        }
         Discussion {
             review_comments: comments,
+            comment_refs,
             ..Discussion::default()
         }
+    }
+
+    #[test]
+    fn remote_row_id_is_byte_identical_for_numeric_ids() {
+        assert_eq!(
+            remote_row_id("w", &crate::RemoteId::new("test:rc:42")),
+            "remote:1:w:42"
+        );
+        assert_eq!(
+            remote_row_id("item-1", &crate::RemoteId::new("forge:note:99")),
+            "remote:6:item-1:99"
+        );
+        assert_eq!(
+            remote_row_id("w", &crate::RemoteId::new("forge:opaque:abc-1")),
+            "remote:1:w:forge:opaque:abc-1"
+        );
     }
 
     #[test]
@@ -1432,7 +1580,14 @@ mod tests {
             "threads sort by their root's time"
         );
         let first = &threads[1];
-        assert_eq!(first.github_id, Some(1));
+        assert_eq!(
+            first.remote.as_ref().map(|r| r.id.as_str()),
+            Some("test:rc:1")
+        );
+        assert_eq!(
+            first.remote.as_ref().map(|r| r.root_comment_id.as_str()),
+            Some("test:rc:1")
+        );
         assert_eq!(first.origin, ThreadOrigin::Remote);
         assert_eq!(first.worktree_id, "w");
         assert_eq!(first.created_at, at("2026-09-16T11:38:00Z"));
@@ -1444,8 +1599,14 @@ mod tests {
         let root = &first.messages[0];
         assert_eq!(root.author, Author::RemoteUser("u1".into()));
         assert_eq!(root.thread_id, "remote:1:w:1");
-        assert_eq!(root.github_id, Some(1));
-        assert_eq!(root.node_id.as_deref(), Some("PRRC_1"));
+        assert_eq!(
+            root.remote_id.as_ref().map(crate::RemoteId::as_str),
+            Some("test:rc:1")
+        );
+        assert_eq!(
+            root.handle.as_ref().map(crate::RemoteHandle::as_str),
+            Some("PRRC_1")
+        );
         assert_eq!(
             root.html_url.as_deref(),
             Some("https://github.com/a/b/pull/1#discussion_r1")
@@ -1551,10 +1712,30 @@ mod tests {
             "GitHub's word wins over the missing line"
         );
         assert!((threads[1].resolved, threads[1].outdated) == (false, true));
-        // Resolving goes by the thread's own id, where GitHub allows it.
-        assert_eq!(threads[0].node_id.as_deref(), Some("PRRT_1"));
+        // Resolving goes by the thread's own resolve handle, where the forge allows it.
+        assert_eq!(
+            threads[0]
+                .remote
+                .as_ref()
+                .and_then(|r| r.remote_state.as_ref())
+                .and_then(|s| s.resolve_handle.as_ref())
+                .map(crate::RemoteHandle::as_str),
+            Some("PRRT_1")
+        );
+        assert_eq!(
+            threads[0].remote.as_ref().map(|r| r.id.as_str()),
+            Some("test:rc:1")
+        );
         assert!(threads[0].resolvable());
-        assert_eq!(threads[1].node_id.as_deref(), Some("PRRT_2"));
+        assert_eq!(
+            threads[1]
+                .remote
+                .as_ref()
+                .and_then(|r| r.remote_state.as_ref())
+                .and_then(|s| s.resolve_handle.as_ref())
+                .map(crate::RemoteHandle::as_str),
+            Some("PRRT_2")
+        );
         assert!(!threads[1].resolvable(), "GitHub does not let the reader");
     }
 
@@ -1565,7 +1746,13 @@ mod tests {
             "w",
             "",
         );
-        assert_eq!(threads[0].node_id, None);
+        assert_eq!(
+            threads[0]
+                .remote
+                .as_ref()
+                .and_then(|r| r.remote_state.as_ref()),
+            None
+        );
         assert!(!threads[0].can_resolve);
         assert!(!threads[0].resolvable());
     }
@@ -1577,7 +1764,12 @@ mod tests {
         assert!(t.resolvable(), "Perch's own");
         t.origin = ThreadOrigin::Remote;
         assert!(t.resolvable(), "on its way with a draft, and not there yet");
-        t.github_id = Some(3);
+        t.remote = Some(RemoteThread {
+            id: crate::RemoteId::new("test:rc:3"),
+            root_comment_id: crate::RemoteId::new("test:rc:3"),
+            reply_handle: crate::RemoteHandle::new("test:rc:3"),
+            remote_state: None,
+        });
         assert!(
             !t.resolvable(),
             "on GitHub, and GitHub has not said the reader may"

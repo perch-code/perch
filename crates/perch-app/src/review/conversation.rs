@@ -1064,8 +1064,7 @@ mod tests {
             created_at: at(when),
             run: Some(run()),
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -1074,8 +1073,7 @@ mod tests {
             id: "t1".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "src/manifest.rs".into(),
                 start_line: 41,
@@ -1085,7 +1083,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-16T13:00:00Z"),
             messages: vec![
@@ -3307,7 +3304,8 @@ mod tests {
             perch_core::comments::project_review_threads(&discussion, "wt", "h", |_, _| None);
         assert_eq!(github.len(), 1);
         let github = github.remove(0);
-        let row_id = perch_core::comments::remote_row_id("wt", 31);
+        let row_id =
+            perch_core::comments::remote_row_id("wt", &perch_core::RemoteId::new("gh:rc:31"));
         assert_eq!(github.id, row_id);
         state.set_comment_threads(Arc::new(vec![thread(), github]));
         harness.rebuild();
@@ -3457,7 +3455,7 @@ mod tests {
         click_on(&mut harness, delete);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::DeleteGithubComment { item_id, node_id, place: perch_core::CommentPlace::Conversation })
+            Ok(crate::backend::Command::DeleteRemoteComment { item_id, node_id, place: perch_core::CommentPlace::Conversation })
                 if item_id == "wt" && node_id == "IC_1"
         ));
         let root = harness.root_id();
@@ -3533,7 +3531,7 @@ mod tests {
         click_on(&mut harness, send);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::UpdateGithubComment { item_id, node_id, place: perch_core::CommentPlace::Conversation, body })
+            Ok(crate::backend::Command::UpdateRemoteComment { item_id, node_id, place: perch_core::CommentPlace::Conversation, body })
                 if item_id == "wt" && node_id == "IC_1" && body == "Thanks a lot"
         ));
         assert!(state.composer.get().is_none(), "the edit closed");
@@ -3620,7 +3618,7 @@ mod tests {
                 find(card, "composer-send").expect("Update comment"),
             );
             match commands.try_recv() {
-                Ok(crate::backend::Command::UpdateGithubComment {
+                Ok(crate::backend::Command::UpdateRemoteComment {
                     item_id,
                     node_id,
                     place: asked,
@@ -3702,7 +3700,7 @@ mod tests {
                 find(card, "composer-send").expect("Update comment"),
             );
             match commands.try_recv() {
-                Ok(crate::backend::Command::UpdateGithubComment {
+                Ok(crate::backend::Command::UpdateRemoteComment {
                     node_id,
                     place,
                     body,
@@ -3888,6 +3886,7 @@ mod tests {
                 state.issue.set(Some(Arc::new(perch_core::Issue {
                     viewer_can_update: false,
                     node_id: String::new(),
+                    handle: None,
                     reactions: Default::default(),
                     number: 43,
                     title: "Fence the manifest".into(),
@@ -4362,7 +4361,7 @@ mod tests {
         let message = &mut thread.messages[0];
         message.origin = ThreadOrigin::Remote;
         message.author = Author::RemoteUser("rohan".into());
-        message.github_id = Some(7);
+        message.remote_id = Some(perch_core::RemoteId::new("gh:rc:7"));
         message.run = None;
         message.body = "```suggestion\nlet c = 3;\n```".into();
         message.diff_hunk = Some("@@ -39,2 +39,2 @@\n a\n-b\n+let c = 2;".into());
@@ -5062,12 +5061,10 @@ mod tests {
             id: "t-idle".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: when,
             messages: vec![CommentMessage {
@@ -5079,8 +5076,7 @@ mod tests {
                 created_at: when,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -5090,12 +5086,10 @@ mod tests {
             id: "t-live".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-18T10:01:00Z"),
             messages: vec![CommentMessage {
@@ -5116,8 +5110,7 @@ mod tests {
                     ..RunRecord::default()
                 }),
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),

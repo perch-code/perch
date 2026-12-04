@@ -1,7 +1,7 @@
 use crate::support::rest::{self, Response};
 use perch_core::{
-    CommentKind, CommentRef, DiscussionHandle, ForgeId, ItemKind, RemoteId, RepoKey, Side,
-    SubjectKey,
+    CommentKind, CommentRef, DiscussionHandle, ForgeId, ItemKind, RemoteHandle, RemoteId, RepoKey,
+    Side, SubjectKey,
 };
 use perch_forge::{DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
 use perch_forge_github::{GitHub, GitHubForge};
@@ -76,16 +76,66 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
                         reply(24, 12),
                         reply(25, 24),
                         reply(40, 39),
-                        reply(41, 40)
+                        reply(41, 40),
+                        comment(51, "contract batch")
                     ]),
                 )
             }
-            (
-                "GET",
-                "/repos/octo/perch/issues/9/comments?per_page=100&page=1"
-                | "/repos/octo/perch/pulls/9/reviews?per_page=100&page=1"
-                | "/repos/octo/perch/issues/9/timeline?per_page=100&page=1",
-            ) => ("200 OK", json!([])),
+            ("GET", "/repos/octo/perch/pulls/comments/24") => {
+                let mut note = comment(24, "contract reply");
+                note["pull_request_url"] =
+                    json!("https://ghe.example/api/v3/repos/octo/perch/pulls/9");
+                ("200 OK", note)
+            }
+            ("POST", "/repos/octo/perch/issues/9/comments") => (
+                "201 Created",
+                json!({
+                    "id": 30,
+                    "node_id": "IC_30",
+                    "user": { "login": "alice", "avatar_url": "" },
+                    "body": "contract conversation",
+                    "created_at": "2026-10-01T10:00:00Z",
+                    "html_url": "https://ghe.example/octo/perch/pull/9#issuecomment-30"
+                }),
+            ),
+            ("GET", "/repos/octo/perch/issues/9/comments?per_page=100&page=1") => (
+                "200 OK",
+                json!([{
+                    "id": 30,
+                    "node_id": "IC_30",
+                    "user": { "login": "alice", "avatar_url": "" },
+                    "body": "contract conversation",
+                    "created_at": "2026-10-01T10:00:00Z",
+                    "html_url": "https://ghe.example/octo/perch/pull/9#issuecomment-30"
+                }]),
+            ),
+            ("POST", "/repos/octo/perch/pulls/9/reviews") => (
+                "200 OK",
+                json!({
+                    "id": 60,
+                    "node_id": "PRR_60",
+                    "user": { "login": "alice", "avatar_url": "" },
+                    "body": "contract review",
+                    "state": "COMMENTED",
+                    "submitted_at": "2026-10-01T10:00:00Z",
+                    "html_url": "https://ghe.example/octo/perch/pull/9#pullrequestreview-60"
+                }),
+            ),
+            ("GET", "/repos/octo/perch/pulls/9/reviews?per_page=100&page=1") => (
+                "200 OK",
+                json!([{
+                    "id": 60,
+                    "node_id": "PRR_60",
+                    "user": { "login": "alice", "avatar_url": "" },
+                    "body": "contract review",
+                    "state": "COMMENTED",
+                    "submitted_at": "2026-10-01T10:00:00Z",
+                    "html_url": "https://ghe.example/octo/perch/pull/9#pullrequestreview-60"
+                }]),
+            ),
+            ("GET", "/repos/octo/perch/issues/9/timeline?per_page=100&page=1") => {
+                ("200 OK", json!([]))
+            }
             ("POST", "/graphql") => {
                 let query = data["query"].as_str().unwrap();
                 let vars = &data["variables"];
@@ -110,11 +160,7 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
                     };
                     json!({field:{"subject":{"reactionGroups":[]}}})
                 } else {
-                    assert_eq!(
-                        vars["ids"],
-                        json!(["PR_9", "PRRC_12", "PRRC_24", "PRRC_25", "PRRC_40", "PRRC_41"])
-                    );
-                    json!({"nodes":vec![json!({});6]})
+                    json!({"nodes":[]})
                 };
                 ("200 OK", json!({"data":answer}))
             }
@@ -139,17 +185,26 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
             assert_eq!(handle.root_comment_id, Some(root));
             assert_eq!(
                 handle.discussion_id,
-                Some(RemoteId::new(format!("gh:node:{node}")))
+                Some(RemoteId::new(format!("gh:rc:{root}")))
             );
+            assert_eq!(handle.handle, Some(RemoteHandle::new(node)));
         }
     };
     check_parents(&read);
     let expected = read
         .comment_ref(&key(), "PRRC_12", CommentKind::Line)
         .unwrap();
+    assert_eq!(expected.comment_id.as_str(), "gh:rc:12");
     assert_eq!(
-        read.comment_ref(&key(), "gh:node:PRRC_12", CommentKind::Line),
+        read.comment_ref(&key(), "gh:rc:12", CommentKind::Line),
         Some(expected.clone())
+    );
+    assert_eq!(
+        read.comment_ref(&key(), "PR_9", CommentKind::PullRequestBody)
+            .unwrap()
+            .comment_id
+            .as_str(),
+        "gh:body"
     );
     let mut other = key();
     other.number += 1;
@@ -157,14 +212,13 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
         .comment_ref(&other, "PRRC_12", CommentKind::Line)
         .is_none());
     read.comment_refs.clear();
-    check_parents(&read);
     assert_eq!(
-        read.comment_ref(&key(), "PRRC_12", CommentKind::Line),
-        Some(expected.clone())
-    );
-    assert_eq!(
-        read.comment_ref(&key(), "gh:node:PRRC_12", CommentKind::Line),
-        Some(expected)
+        read.comment_ref(&key(), "PRRC_12", CommentKind::Line)
+            .unwrap()
+            .discussion
+            .unwrap()
+            .handle,
+        Some(RemoteHandle::new("PRRT_4"))
     );
     read.review_comments[0].line = None;
     read.review_comments[0].original_line = None;
@@ -267,10 +321,12 @@ async fn single_id_threads_resolve_the_missing_identity_in_the_same_pull() {
     let forge = forge(&base);
     let mut thread = DiscussionHandle {
         subject: key(),
-        discussion_id: Some(RemoteId::new("gh:rest:3")),
+        discussion_id: Some(RemoteId::new("gh:rc:3")),
         root_comment_id: None,
+        handle: Some(RemoteHandle::new("gh:rc:3")),
     };
     assert!(forge.set_discussion_resolved(&thread, true).await.unwrap());
+    thread.handle = Some(RemoteHandle::new("PRRT_9"));
     thread.discussion_id = Some(RemoteId::new("gh:node:PRRT_9"));
     let posted = forge.reply_to_discussion(&thread, "reply").await.unwrap();
     assert_eq!(
@@ -305,7 +361,7 @@ async fn partial_creation_responses_preserve_the_remote_receipts() {
         .create_conversation_comment(&key(), "draft")
         .await
         .unwrap();
-    assert_eq!(posted.target.comment_id.as_str(), "gh:rest:17");
+    assert_eq!(posted.target.comment_id.as_str(), "gh:ic:17");
     assert_eq!(posted.target.native_id, Some(17));
     assert_eq!(posted.body, "draft");
     assert!(posted.data.is_none());
@@ -319,7 +375,7 @@ async fn partial_creation_responses_preserve_the_remote_receipts() {
         )
         .await
         .unwrap();
-    assert_eq!(posted.target.comment_id.as_str(), "gh:node:PRRC_18");
+    assert_eq!(posted.target.comment_id.as_str(), "gh:rc:18");
     assert_eq!(posted.target.discussion.unwrap().root_comment_id, Some(18));
     assert_eq!(posted.body, "as stored");
     assert!(posted.data.is_none());

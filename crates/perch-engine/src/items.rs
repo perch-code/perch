@@ -1219,6 +1219,7 @@ mod tests {
         ItemSubject::Issue(Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number,
             title: title.into(),

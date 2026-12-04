@@ -771,7 +771,7 @@ pub(crate) fn delete_comment_confirmation(
                         .map(|(login, _)| login)
                         .unwrap_or_default();
                     if let Some(place) = state.take_out_github_comment(&node_id, &actor) {
-                        backend.delete_github_comment(&item_id, &node_id, place);
+                        backend.delete_remote_comment(&item_id, &node_id, place);
                     }
                 },
                 move || state.confirm_comment.set(None),

@@ -408,7 +408,13 @@ pub(crate) fn build_discussion(
         let root_position = root.and_then(|n| n.position.clone());
         let handle = (!disc.individual_note).then(|| DiscussionHandle {
             subject: key.clone(),
-            discussion_id: Some(RemoteId::new(format!("gl:disc:{}", disc.id))),
+            discussion_id: root_id
+                .map(|id| RemoteId::new(format!("gl:note:{id}")))
+                .or_else(|| Some(RemoteId::new(format!("gl:disc:{}", disc.id)))),
+            handle: Some(perch_core::RemoteHandle::new(format!(
+                "gl:disc:{}",
+                disc.id
+            ))),
             root_comment_id: root_id,
         });
         if let Some(root) = root.filter(|root| root.resolvable) {
@@ -871,6 +877,7 @@ impl GitLabIssue {
         Issue {
             number: self.iid,
             node_id: format!("gl:issue:{}", self.iid),
+            handle: None,
             title: self.title,
             body: self.description.unwrap_or_default(),
             author_login,

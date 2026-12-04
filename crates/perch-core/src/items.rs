@@ -31,6 +31,9 @@ pub struct Issue {
     /// by. Empty on a snapshot an older build kept.
     #[serde(default)]
     pub node_id: String,
+    /// Opaque forge-private handle used for issue-level mutations (e.g. subscribe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::RemoteHandle>,
     pub title: String,
     #[serde(default)]
     pub body: String,
@@ -469,6 +472,7 @@ mod tests {
             viewer_can_update: false,
             number: 42,
             node_id: String::new(),
+            handle: None,
             title: "Fence the manifest".into(),
             body: String::new(),
             reactions: Default::default(),
@@ -602,6 +606,7 @@ mod tests {
             viewer_can_update: false,
             number: 1,
             node_id: String::new(),
+            handle: None,
             title: "t".into(),
             body: String::new(),
             reactions: Default::default(),
@@ -643,6 +648,7 @@ mod tests {
             viewer_can_update: false,
             number: 7,
             node_id: String::new(),
+            handle: None,
             title: "t".into(),
             body: "b".into(),
             reactions: Default::default(),
