@@ -4938,12 +4938,7 @@ async fn run(
             }
         }
     }
-    if let Some(cache) = cache.as_ref().and_then(|c| c.lock().ok()) {
-        let routes = NotificationRoutes::new(&config);
-        if let Err(e) = routes.rekey_cache(&cache, &routes) {
-            tracing::warn!(%e, "could not upgrade cached notification account keys");
-        }
-    }
+    // Startup DB migration already unified notification rows under (forge_id, id).
     let Seeded {
         faces: initial_faces,
         notifications: initial_notifications,
@@ -7500,7 +7495,7 @@ struct Ctx {
     /// Multi-forge registry covering GitHub, GitLab, and Bitbucket providers.
     forges: Arc<std::sync::RwLock<ForgeState>>,
     /// Test-only override pointing ambient `github.com` at a local mock server
-    /// without mutating `Config` or `legacy_unscoped_public_github`.
+    /// without mutating `Config`.
     #[cfg(test)]
     test_public_github: Arc<std::sync::RwLock<Option<TestPublicGitHub>>>,
     preparer: Arc<Preparer>,
@@ -8970,11 +8965,10 @@ impl Ctx {
         etag: Option<&str>,
         refreshed: &std::collections::BTreeSet<perch_core::ForgeId>,
     ) -> Option<Vec<Thread>> {
-        let routes = NotificationRoutes::new(&connections.config);
         let cursors = refreshed
             .iter()
             .map(|id| {
-                let cursor = if Some(id) == routes.ambient.as_ref() {
+                let cursor = if id.as_str() == "github" {
                     etag.map(str::to_owned)
                 } else {
                     None
@@ -9017,22 +9011,15 @@ impl Ctx {
         Some(visible)
     }
 
-    fn reconcile_notification_routes(&self, previous: &Config, _next: &Config) {
+    fn reconcile_notification_routes(&self, _previous: &Config, _next: &Config) {
         let _publishing = self
             .inbox_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let previous = NotificationRoutes::new(previous);
         // Another reload can finish before this caller acquires the publication lock.
         let routes = NotificationRoutes::new(&self.config());
         let mut live = self.notifications.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(Err(e)) = self.with_cache(|cache| routes.rekey_cache(cache, &previous)) {
-            tracing::warn!(%e, "could not upgrade notification account keys");
-        }
-        live.retain_mut(|t| {
-            t.id = routes.storage_key(&previous, &t.id, None, Some(t)).0;
-            routes.origin(t).is_some()
-        });
+        live.retain(|t| routes.origin(t).is_some());
         if let Some(Ok(stored)) = self.with_cache(Cache::load_threads) {
             for row in stored.into_iter().filter(|t| routes.origin(t).is_some()) {
                 insert_by_activity(&mut live, row);
@@ -17395,6 +17382,9 @@ fn new_activity_notice(count: usize) -> String {
 /// single-thread endpoint never says.
 fn revised(mut now: Thread, held: &Thread) -> Thread {
     now.id.clone_from(&held.id);
+    if !held.forge.is_empty() {
+        now.forge.clone_from(&held.forge);
+    }
     now.last_read_at = now.last_read_at.or(held.last_read_at);
     now.restored_at = held.restored_at;
     now.subject_snapshot = held.subject_snapshot.clone();
@@ -17413,39 +17403,19 @@ struct NotificationPollSnapshot<'a> {
 struct NotificationRoutes {
     routes: perch_core::ForgeRoutes,
     providers: Vec<perch_core::ForgeConfig>,
-    ambient: Option<perch_core::ForgeId>,
 }
 
 impl NotificationRoutes {
     fn new(config: &Config) -> Self {
         let providers = config.resolved_forges();
-        let mut public = providers.iter().filter(|f| {
-            crate::forges::legacy_unscoped_public_github(
-                config,
-                f.connection.kind,
-                &f.connection.host,
-                &f.id,
-            )
-        });
-        let ambient = public
-            .next()
-            .map(|f| f.id.clone())
-            .filter(|_| public.next().is_none());
         Self {
             routes: perch_core::ForgeRoutes::new(&providers, config),
             providers,
-            ambient,
         }
     }
 
     fn single_provider(&self, host: &str) -> bool {
         self.routes.single_provider(host)
-    }
-
-    fn legacy_public(&self, source: &perch_core::ForgeId) -> bool {
-        source.as_str() == "github"
-            && self.ambient.as_ref() == Some(source)
-            && self.single_provider(perch_core::GITHUB_COM)
     }
 
     /// Only the account that owns the repository can contribute its row.
@@ -17454,26 +17424,35 @@ impl NotificationRoutes {
         if self.routes.for_repo(repo)? != source {
             return None;
         }
-        if !self.legacy_public(source) {
-            thread.id = format!("forge:{source}:{}", thread.id);
+        thread.forge = source.clone();
+        let prefix = format!("forge:{source}:");
+        if !thread.id.starts_with(&prefix) {
+            thread.id = format!("{prefix}{}", thread.id);
         }
         Some(thread)
     }
 
-    /// Validate both the stored origin and the current route before dispatch.
-    /// Older unscoped rows can be inferred only on an unambiguous host.
+    /// Validate both the owning forge and the current route before dispatch.
+    /// Legacy in-memory fixtures with an empty `forge` resolve only on an
+    /// unambiguous single-account host.
     fn origin<'a>(&self, thread: &'a Thread) -> Option<(&perch_core::ForgeId, &'a str)> {
         let repo = &thread.repository.key;
         let owner = self.routes.for_repo(repo)?;
-        let (native, scoped) = match thread.id.strip_prefix("forge:") {
-            Some(scoped) => {
-                let (id, native) = scoped.split_once(':')?;
-                if id != owner.as_str() {
-                    return None;
-                }
-                (native, true)
+        let scoped_prefix = format!("forge:{owner}:");
+        let native = if !thread.forge.is_empty() {
+            if thread.forge != *owner {
+                return None;
             }
-            None => (thread.id.as_str(), false),
+            thread
+                .id
+                .strip_prefix(&scoped_prefix)
+                .unwrap_or(thread.id.as_str())
+        } else if let Some(native) = thread.id.strip_prefix(&scoped_prefix) {
+            native
+        } else if self.single_provider(repo.host()) && !thread.id.starts_with("forge:") {
+            thread.id.as_str()
+        } else {
+            return None;
         };
         let kind = self
             .providers
@@ -17481,94 +17460,7 @@ impl NotificationRoutes {
             .find(|p| &p.id == owner)?
             .connection
             .kind;
-        let valid = match kind {
-            perch_core::ForgeKind::GitHub => {
-                !native.is_empty() && native.bytes().all(|b| b.is_ascii_digit())
-            }
-            perch_core::ForgeKind::GitLab => perch_forge_gitlab::valid_notification_id(native),
-            _ => false,
-        };
-        if !valid {
-            return None;
-        }
-        (scoped
-            || (self.single_provider(repo.host())
-                && (repo.host() != perch_core::GITHUB_COM || self.legacy_public(owner))))
-        .then_some((owner, native))
-    }
-
-    fn rekey_cache(&self, cache: &Cache, previous: &Self) -> Result<(), CacheError> {
-        cache.rekey_notifications(|id, saved_owner, thread| {
-            self.storage_key(previous, id, saved_owner, thread)
-        })
-    }
-
-    /// Old schema-42 writers left forge_id at its default even for Enterprise
-    /// and GitLab. Bind their native IDs using the prior unambiguous host,
-    /// before the new route can select another account for that repository.
-    fn storage_key(
-        &self,
-        previous: &Self,
-        id: &str,
-        saved_owner: Option<&str>,
-        thread: Option<&Thread>,
-    ) -> (String, String) {
-        let repo = thread.map(|row| &row.repository.key);
-        let known = id
-            .strip_prefix("forge:")
-            .and_then(|rest| rest.split_once(':'));
-        let (owner, native) = if let Some(pair) = known {
-            pair
-        } else {
-            let inferred = thread
-                .and_then(|row| previous.origin(row))
-                .map(|(id, _)| id.as_str());
-            let old_default_public = saved_owner.is_none()
-                && repo
-                    .as_ref()
-                    .is_some_and(|r| r.host() == perch_core::GITHUB_COM)
-                && id.bytes().all(|b| b.is_ascii_digit());
-            let tombstone_source = || {
-                if thread.is_some() {
-                    return None;
-                }
-                let mut candidates =
-                    previous
-                        .providers
-                        .iter()
-                        .filter(|p| match p.connection.kind {
-                            perch_core::ForgeKind::GitLab => id.starts_with("gl:todo:"),
-                            perch_core::ForgeKind::GitHub => {
-                                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
-                            }
-                            _ => false,
-                        });
-                let first = candidates.next()?;
-                candidates.next().is_none().then_some(first.id.as_str())
-            };
-            let owner = saved_owner
-                .or(inferred)
-                .or_else(|| old_default_public.then_some("github"))
-                .or_else(tombstone_source);
-            (owner.unwrap_or(""), id)
-        };
-        let active_legacy = owner == "github"
-            && self.ambient.as_ref().is_some_and(|a| self.legacy_public(a))
-            && repo.as_ref().is_none_or(|r| {
-                r.host() == perch_core::GITHUB_COM
-                    && self
-                        .routes
-                        .for_repo(r)
-                        .is_some_and(|id| id.as_str() == owner)
-            })
-            && !native.is_empty()
-            && native.bytes().all(|c| c.is_ascii_digit());
-        let id = if active_legacy {
-            native.to_owned()
-        } else {
-            format!("forge:{owner}:{native}")
-        };
-        (id, owner.to_owned())
+        crate::forges::is_valid_notification_id(kind, native).then_some((owner, native))
     }
 }
 
@@ -26274,6 +26166,7 @@ mod tests {
     pub(super) fn thread(id: &str, title: &str) -> Thread {
         Thread {
             id: id.into(),
+            forge: perch_core::ForgeId::default(),
             unread: true,
             local_unread: false,
             local_read: false,
@@ -26953,15 +26846,24 @@ mod tests {
     async fn notification_marks_follow_the_account_across_single_and_shared_polling() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
-        let done = thread("7", "done");
-        let snoozed = thread("8", "snoozed");
-        let mut read = thread("9", "read reminder");
+        let public = perch_core::ForgeId::new("github").unwrap();
+        let initial_routes = NotificationRoutes::new(&ctx.config());
+        let done = initial_routes.polled(thread("7", "done"), &public).unwrap();
+        let snoozed = initial_routes
+            .polled(thread("8", "snoozed"), &public)
+            .unwrap();
+        let mut read = initial_routes
+            .polled(thread("9", "read reminder"), &public)
+            .unwrap();
         read.local_read = true;
         read.unread = false;
         read.restored_at = Some(Timestamp::now());
-        ctx.replace_notifications(
+        let routes_init = ctx.forge_connections();
+        ctx.publish_notification_poll(
+            &routes_init,
             vec![done.clone(), snoozed.clone(), read.clone()],
             Some("before"),
+            &[public.clone()].into_iter().collect(),
         );
         ctx.dismiss_notification(&done.id);
         let until = Timestamp::now() + jiff::SignedDuration::from_hours(2);
@@ -27002,7 +26904,7 @@ mod tests {
         let public = perch_core::ForgeId::new("github").unwrap();
         let work = perch_core::ForgeId::new("work").unwrap();
         let routes = NotificationRoutes::new(&shared);
-        let mut different = done.clone();
+        let mut different = thread("7", "done");
         different.repository.key = "company/app".parse().unwrap();
         let work_row = routes.polled(different, &work).unwrap();
         let mut reported = read.clone();
@@ -27053,19 +26955,19 @@ mod tests {
             | Event::SnoozedNotifications(rows) => rows.iter().all(|t| t.id != work_row.id),
             _ => true,
         }));
-        assert_eq!(marked(&ctx).0[0].id, "7");
+        assert_eq!(marked(&ctx).0[0].id, "forge:github:7");
         assert!(ctx
             .notifications
             .lock()
             .unwrap()
             .iter()
-            .any(|t| t.id == "8"));
+            .any(|t| t.id == "forge:github:8"));
         assert!(ctx
             .notifications
             .lock()
             .unwrap()
             .iter()
-            .any(|t| t.id == "9" && t.local_read));
+            .any(|t| t.id == "forge:github:9" && t.local_read));
         ctx.replace_config(shared);
         ctx.restore_notification(&work_row.id);
         assert!(ctx
@@ -27121,7 +27023,7 @@ mod tests {
     }
 
     #[test]
-    fn old_single_account_marks_migrate_once_and_never_move_to_a_replacement_account() {
+    fn account_scoped_marks_never_move_to_a_replacement_account() {
         for (kind, id) in [("github", "33"), ("gitlab", "gl:todo:33")] {
             let config = |owner: &str| {
                 Config::parse(&format!(
@@ -27135,27 +27037,19 @@ mod tests {
                 ))
                 .unwrap()
             };
+            let first_id = perch_core::ForgeId::new("first").unwrap();
             let first = NotificationRoutes::new(&config("first"));
             let second = NotificationRoutes::new(&config("second"));
             let cache = Cache::open_in_memory().unwrap();
             let mut notice = thread(id, "kept");
             notice.repository.key = "enterprise/Team/App".parse().unwrap();
-            cache.dismiss_notification(&notice).unwrap();
-            first.rekey_cache(&cache, &first).unwrap();
+            let scoped = first.polled(notice, &first_id).unwrap();
+            cache.dismiss_notification(&scoped).unwrap();
             let held = cache.load_done_threads().unwrap();
             assert_eq!(held[0].id, format!("forge:first:{id}"));
-            second.rekey_cache(&cache, &first).unwrap();
-            let kept = cache.load_done_threads().unwrap();
-            assert!(second.origin(&kept[0]).is_none());
-            assert_eq!(held, kept);
-            first.rekey_cache(&cache, &second).unwrap();
-            assert_eq!(
-                first
-                    .origin(&cache.load_done_threads().unwrap()[0])
-                    .unwrap()
-                    .1,
-                id
-            );
+            assert_eq!(held[0].forge, first_id);
+            assert!(second.origin(&held[0]).is_none());
+            assert_eq!(first.origin(&held[0]).unwrap().1, id);
         }
     }
 
@@ -27532,6 +27426,7 @@ mod tests {
         assert_eq!(still_pending.len(), 2);
         assert!(still_pending.iter().all(|r| r.local_read && !r.unread));
         let mut legacy = work_row.clone();
+        legacy.forge = Default::default();
         legacy.id = "gl:todo:7".into();
         assert!(send_notification_read(&ctx, &legacy).await.is_err());
 
@@ -28292,6 +28187,7 @@ mod tests {
 
         done_notifications(&ctx, held, left).await;
         assert_eq!(asked(), ["GET /notifications/threads/7"], "and no Done");
+        newer.forge = perch_core::ForgeId::new("github").unwrap();
         newer.last_read_at = marked.last_read_at;
         newer.subject_snapshot = marked.subject_snapshot.clone();
         let inbox = vec![newer.clone(), eight.clone()];
@@ -37044,7 +36940,10 @@ read eof || true
             .values_mut()
             .for_each(|s| s.elapse(Duration::from_secs(3600)));
         refresh(&ctx, NotificationPollMode::Conditional).await;
-        assert_eq!(*ctx.notifications.lock().unwrap(), vec![incoming]);
+        let mut expected = incoming;
+        expected.id = "forge:github:8".into();
+        expected.forge = perch_core::ForgeId::new("github").unwrap();
+        assert_eq!(*ctx.notifications.lock().unwrap(), vec![expected]);
     }
 
     /// What a request sent as `If-None-Match`, if anything.
@@ -37155,7 +37054,9 @@ read eof || true
             .collect();
         assert_eq!(
             ids,
-            (1..=52).map(|id| id.to_string()).collect::<Vec<_>>(),
+            (1..=52)
+                .map(|id| format!("forge:github:{id}"))
+                .collect::<Vec<_>>(),
             "both pages, in GitHub's order"
         );
         assert_eq!(
@@ -37207,7 +37108,11 @@ read eof || true
             .iter()
             .map(|thread| thread.id.clone())
             .collect();
-        assert_eq!(ids, ["10", "8"], "7 is no longer in GitHub's list");
+        assert_eq!(
+            ids,
+            ["forge:github:10", "forge:github:8"],
+            "7 is no longer in GitHub's list"
+        );
         assert!(done(&ctx).is_empty(), "nor is 9");
         assert_eq!(
             ctx.notifications_last_modified().as_deref(),
@@ -38711,7 +38616,10 @@ read eof || true
             list_requests(&paths),
             [LIST_PAGE_ONE, LIST_PAGE_ONE, LIST_PAGE_ONE]
         );
-        assert_eq!(*ctx.notifications.lock().unwrap(), vec![incoming]);
+        let mut expected = incoming;
+        expected.id = "forge:github:8".into();
+        expected.forge = perch_core::ForgeId::new("github").unwrap();
+        assert_eq!(*ctx.notifications.lock().unwrap(), vec![expected]);
         assert_eq!(
             ctx.forge_for_repo(&"a/b".parse().unwrap())
                 .unwrap()

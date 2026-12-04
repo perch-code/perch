@@ -1758,17 +1758,31 @@ impl crate::GitHubForge {
     }
 }
 
+pub fn valid_notification_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl NotificationForge for GitHubForge {
+    fn is_valid_notification_id(&self, id: &str) -> bool {
+        valid_notification_id(id)
+    }
+
     fn poll_notifications<'a>(
         &'a self,
         cursor: Option<&'a str>,
     ) -> BoxFuture<'a, Result<NotificationPoll, ForgeError>> {
         Box::pin(async move {
-            let list = self
+            let mut list = self
                 .client
                 .list_threads_if_changed(cursor)
                 .await
                 .map_err(|e| self.map_err(e))?;
+            let forge = self.id().clone();
+            for thread in &mut list.threads {
+                if thread.forge.is_empty() {
+                    thread.forge = forge.clone();
+                }
+            }
             Ok(NotificationPoll {
                 legacy_ids: Default::default(),
                 poll_interval_secs: Some(list.poll_interval.as_secs()),
@@ -1810,11 +1824,14 @@ impl NotificationForge for GitHubForge {
         thread_id: &'a RemoteId,
     ) -> BoxFuture<'a, Result<Option<perch_core::Thread>, ForgeError>> {
         Box::pin(async move {
-            let thread = self
+            let mut thread = self
                 .client
                 .fetch_thread(self.strip_prefix(thread_id))
                 .await
                 .map_err(|e| self.map_err(e))?;
+            if thread.forge.is_empty() {
+                thread.forge = self.id().clone();
+            }
             Ok(Some(thread))
         })
     }

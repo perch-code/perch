@@ -5062,6 +5062,7 @@ pub(crate) mod tests {
         use perch_core::{Reason, Repository, Subject, SubjectKind, Thread};
         Thread {
             id: id.into(),
+            forge: perch_core::ForgeId::default(),
             unread: false,
             local_unread: false,
             local_read: false,

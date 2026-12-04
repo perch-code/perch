@@ -1,6 +1,6 @@
 //! Notification threads and their cached item and workflow snapshots.
 
-use crate::RepoKey;
+use crate::{ForgeId, RepoKey};
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -9,6 +9,10 @@ use crate::items::SubjectKind as ItemKind;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
+    /// Owning configured forge account. Empty only for legacy rows or
+    /// unpopulated in-memory fixtures before route binding.
+    #[serde(default, skip_serializing_if = "ForgeId::is_empty")]
+    pub forge: ForgeId,
     pub unread: bool,
     /// A Perch-only unread reminder. GitHub's public API can mark a thread
     /// read, but has no inverse operation. Cached threads retain this bit so
@@ -656,6 +660,7 @@ mod tests {
     fn thread_with_url(url: Option<&str>) -> Thread {
         Thread {
             id: "1".into(),
+            forge: ForgeId::default(),
             unread: true,
             local_unread: false,
             local_read: false,

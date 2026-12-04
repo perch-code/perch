@@ -95,6 +95,7 @@ impl GitLabForge {
             let target = todo.item_kind().zip(todo.target_iid());
             let mut thread = todo.into_thread(self.host())?;
             thread.id = id.clone();
+            thread.forge = self.id().clone();
             if let Some((kind, iid)) = target {
                 let key = SubjectKey::new(thread.repository.key.clone(), kind, iid);
                 thread.subject.url = Some(self.web_url(&WebUrlTarget::Subject(key)));
@@ -119,6 +120,10 @@ impl GitLabForge {
 }
 
 impl NotificationForge for GitLabForge {
+    fn is_valid_notification_id(&self, id: &str) -> bool {
+        valid_notification_id(id)
+    }
+
     fn poll_notifications<'a>(
         &'a self,
         previous: Option<&'a str>,

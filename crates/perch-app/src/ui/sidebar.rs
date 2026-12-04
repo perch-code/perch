@@ -1578,6 +1578,7 @@ mod tests {
     fn notification(id: &str, repo: &str, title: &str, kind: SubjectKind, unread: bool) -> Thread {
         Thread {
             id: id.into(),
+            forge: perch_core::ForgeId::default(),
             unread,
             local_unread: false,
             local_read: false,

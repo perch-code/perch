@@ -132,28 +132,13 @@ fn rebuild_registry_inner(
     (registry, summaries)
 }
 
-/// Exact pure-config predicate matching the historical unscoped public
-/// `github.com` notification/history cache key format until Plan 1.
-pub(crate) fn legacy_unscoped_public_github(
-    config: &Config,
-    kind: ForgeKind,
-    host: &str,
-    id: &perch_core::ForgeId,
-) -> bool {
-    kind == ForgeKind::GitHub
-        && host.eq_ignore_ascii_case(GITHUB_COM)
-        && config
-            .public_auth_provider()
-            .is_some_and(|ambient| id.as_str().eq_ignore_ascii_case(ambient))
-        && config.forge.providers.get(id.as_str()).is_none_or(|p| {
-            p.connection.auth == perch_core::ForgeAuthConfig::default()
-                && p.connection.api_url.is_none()
-                && p.connection.graphql_url.is_none()
-                && p.connection.tls.is_none()
-                && p.connection.access.is_none()
-                && p.connection.connect_timeout_secs.is_none()
-                && p.connection.request_timeout_secs.is_none()
-        })
+/// Validate a native notification ID against the driver rules for `kind`.
+pub(crate) fn is_valid_notification_id(kind: ForgeKind, id: &str) -> bool {
+    match kind {
+        ForgeKind::GitHub => perch_forge_github::valid_notification_id(id),
+        ForgeKind::GitLab => perch_forge_gitlab::valid_notification_id(id),
+        _ => false,
+    }
 }
 
 /// Build the Git transport for an explicitly selected forge account.
@@ -372,15 +357,6 @@ mod tests {
                 assert_eq!(owner.connection.ambient_discovery, expected);
                 assert_eq!(owner.connection.login_shell_fallback, expected);
                 assert_eq!(registry.for_repo(&key).is_some(), expected);
-                assert_eq!(
-                    legacy_unscoped_public_github(
-                        &cfg,
-                        owner.connection.kind,
-                        &owner.connection.host,
-                        &owner.id
-                    ),
-                    expected
-                );
                 assert!(summaries.iter().any(|s| {
                     s.id == owner.id && s.auth_status == ForgeAuthStatus::Unconfigured
                 }));
@@ -767,36 +743,6 @@ mod tests {
         assert!(summaries.iter().any(|s| {
             s.id.as_str() == "lab-broken" && matches!(s.auth_status, ForgeAuthStatus::Error { .. })
         }));
-    }
-
-    #[test]
-    fn legacy_unscoped_public_github_matches_historical_predicate_conditions() {
-        let id = perch_core::ForgeId::new("github").unwrap();
-        let plain = Config::default();
-        assert!(legacy_unscoped_public_github(
-            &plain,
-            ForgeKind::GitHub,
-            GITHUB_COM,
-            &id
-        ));
-
-        for setting in [
-            "api_url = \"https://custom.example\"",
-            "graphql_url = \"https://custom.example/graphql\"",
-            "connect_timeout_secs = 5",
-            "request_timeout_secs = 15",
-            "[forge.providers.github.tls]\nca_cert = \"/tmp/ca.pem\"",
-            "[forge.providers.github.access]\nheader_name = \"X-Access\"\nheader_command = [\"echo\", \"ok\"]",
-        ] {
-            let cfg = Config::parse(&format!(
-                "[forge.providers.github]\nkind = \"github\"\nhost = \"github.com\"\n{setting}\n"
-            ))
-            .unwrap();
-            assert!(
-                !legacy_unscoped_public_github(&cfg, ForgeKind::GitHub, GITHUB_COM, &id),
-                "expected false for {setting}"
-            );
-        }
     }
 
     #[tokio::test]

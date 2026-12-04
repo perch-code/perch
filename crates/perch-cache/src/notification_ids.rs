@@ -8,16 +8,52 @@ pub(super) fn parts(id: &str) -> (&str, &str) {
         .and_then(|r| r.split_once(':'))
         .unwrap_or(("github", id))
 }
-pub(super) fn wire(owner: &str, native: &str) -> String {
-    if owner == "github" {
-        native.to_string()
+
+pub(super) fn thread_owner_native(thread: &Thread) -> (&str, &str) {
+    if !thread.forge.is_empty() {
+        let owner = thread.forge.as_str();
+        let native = thread
+            .id
+            .strip_prefix("forge:")
+            .and_then(|rest| rest.strip_prefix(owner))
+            .and_then(|rest| rest.strip_prefix(':'))
+            .unwrap_or(thread.id.as_str());
+        (owner, native)
     } else {
-        format!("forge:{owner}:{native}")
+        parts(&thread.id)
     }
 }
-pub(super) fn normalized(id: &str) -> String {
-    let (owner, native) = parts(id);
-    wire(owner, native)
+
+fn subject_key(t: &Thread) -> Option<perch_core::SubjectKey> {
+    let kind = match t.subject.kind {
+        perch_core::model::SubjectKind::Issue => perch_core::ItemKind::Issue,
+        perch_core::model::SubjectKind::PullRequest => perch_core::ItemKind::PullRequest,
+        _ => return None,
+    };
+    Some(perch_core::SubjectKey::new(
+        t.repository.key.clone(),
+        kind,
+        t.number_hint()?,
+    ))
+}
+
+fn is_legacy_gitlab_todo(native: &str) -> bool {
+    native
+        .strip_prefix("gl:todo:")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_grouped_gitlab_todo_for(native: &str, thread: &Thread) -> Option<perch_core::SubjectKey> {
+    let (project, target) = native.strip_prefix("gl:todo:")?.split_once(':')?;
+    let key = subject_key(thread)?;
+    let kind = if key.kind == perch_core::ItemKind::Issue {
+        "issue"
+    } else {
+        "mr"
+    };
+    (project.parse::<u64>().ok().is_some_and(|n| n > 0)
+        && target == format!("{kind}:{}", key.number))
+    .then_some(key)
 }
 
 fn carry_local_state(old: &Thread, current: &mut Thread) {
@@ -41,50 +77,23 @@ fn carry_local_state(old: &Thread, current: &mut Thread) {
     }
 }
 
-/// Earlier GitLab versions stored one row per To-Do. A fresh snapshot groups
-/// all pending To-Dos for an MR or issue. Match by native membership or the
-/// old thread's repository, target kind and IID, inside this account only.
-pub(super) fn reconcile_gitlab_groups(
+/// One-time fallback when a user first receives grouped GitLab To-Dos after
+/// upgrading from a version whose dismissal or thread rows still held legacy
+/// single-todo IDs without a grouped row present yet during v45 -> v46.
+pub(super) fn adopt_legacy_gitlab_todos(
     tx: &rusqlite::Transaction<'_>,
     owner: &str,
     current: &mut [Thread],
     aliases: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), CacheError> {
-    use perch_core::{ItemKind, SubjectKey};
     use std::collections::HashMap;
-    let subject = |t: &Thread| {
-        let kind = match t.subject.kind {
-            perch_core::model::SubjectKind::Issue => ItemKind::Issue,
-            perch_core::model::SubjectKind::PullRequest => ItemKind::PullRequest,
-            _ => return None,
-        };
-        Some(SubjectKey::new(
-            t.repository.key.clone(),
-            kind,
-            t.number_hint()?,
-        ))
-    };
     let mut by_id = HashMap::new();
     let mut by_subject = HashMap::new();
     for (index, row) in current.iter().enumerate() {
-        let native = parts(&row.id).1;
-        let Some((project, target)) = native
-            .strip_prefix("gl:todo:")
-            .and_then(|s| s.split_once(':'))
-        else {
+        let native = thread_owner_native(row).1;
+        let Some(key) = is_grouped_gitlab_todo_for(native, row) else {
             continue;
         };
-        let Some(key) = subject(row) else { continue };
-        let kind = if key.kind == ItemKind::Issue {
-            "issue"
-        } else {
-            "mr"
-        };
-        if project.parse::<u64>().ok().is_none_or(|n| n == 0)
-            || target != format!("{kind}:{}", key.number)
-        {
-            continue;
-        }
         by_id.insert(native.to_owned(), index);
         // A reused repository name can refer to two distinct project IDs.
         by_subject
@@ -95,9 +104,22 @@ pub(super) fn reconcile_gitlab_groups(
     if by_id.is_empty() {
         return Ok(());
     }
-    let mut read=tx.prepare(
+    let has_legacy: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM threads WHERE forge_id=?1 AND id GLOB 'gl:todo:[0-9]*' AND instr(substr(id,9),':')=0
+         ) OR EXISTS(
+             SELECT 1 FROM notification_dismissals WHERE forge_id=?1 AND thread_id GLOB 'gl:todo:[0-9]*' AND instr(substr(thread_id,9),':')=0
+         )",
+        [owner],
+        |r| r.get(0),
+    )?;
+    if !has_legacy {
+        return Ok(());
+    }
+    let mut read = tx.prepare(
         "SELECT id,json,NULL FROM threads WHERE forge_id=?1 AND id GLOB 'gl:todo:[0-9]*' AND instr(substr(id,9),':')=0
-         UNION ALL SELECT thread_id,json,updated_at FROM notification_dismissals WHERE forge_id=?1 AND thread_id GLOB 'gl:todo:[0-9]*' AND instr(substr(thread_id,9),':')=0")?;
+         UNION ALL SELECT thread_id,json,updated_at FROM notification_dismissals WHERE forge_id=?1 AND thread_id GLOB 'gl:todo:[0-9]*' AND instr(substr(thread_id,9),':')=0",
+    )?;
     let old = read
         .query_map([owner], |r| {
             Ok((
@@ -111,7 +133,7 @@ pub(super) fn reconcile_gitlab_groups(
         let old: Option<Thread> = json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
-        let old_subject = old.as_ref().and_then(subject);
+        let old_subject = old.as_ref().and_then(subject_key);
         let member = aliases
             .get(&id)
             .and_then(|native| by_id.get(native))
@@ -120,27 +142,33 @@ pub(super) fn reconcile_gitlab_groups(
         let Some(row) = index.map(|i| &mut current[i]) else {
             continue;
         };
-        if old_subject.is_some() && old_subject != subject(row) {
+        if old_subject.is_some() && old_subject != subject_key(row) {
             continue;
         }
         if let Some(old) = old {
             carry_local_state(&old, row)
         }
         if let Some(stamp) = marked {
-            let native = parts(&row.id).1;
-            let existing:Option<String>=tx.query_row("SELECT updated_at FROM notification_dismissals WHERE forge_id=?1 AND thread_id=?2",params![owner,native],|r|r.get(0)).optional()?;
+            let native = thread_owner_native(row).1;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM notification_dismissals WHERE forge_id=?1 AND thread_id=?2",
+                    params![owner, native],
+                    |r| r.get(0),
+                )
+                .optional()?;
             let existing = existing
                 .as_deref()
                 .map(|s| parse_mark_time(native, "updated_at", s))
                 .transpose()?;
             let incoming = parse_mark_time(&id, "updated_at", &stamp)?;
             if existing.is_none_or(|prior| incoming > prior) {
-                // A complete snapshot below supplies the grouped row's JSON,
-                // including when the old mark had only its revision.
-                tx.execute("INSERT INTO notification_dismissals(forge_id,thread_id,updated_at,snoozed_until)
+                tx.execute(
+                    "INSERT INTO notification_dismissals(forge_id,thread_id,updated_at,snoozed_until)
                       SELECT forge_id,?3,updated_at,snoozed_until FROM notification_dismissals WHERE forge_id=?1 AND thread_id=?2
                       ON CONFLICT(forge_id,thread_id) DO UPDATE SET updated_at=excluded.updated_at,snoozed_until=excluded.snoozed_until",
-                    params![owner,id,native])?;
+                    params![owner, id, native],
+                )?;
             }
             tx.execute(
                 "DELETE FROM notification_dismissals WHERE forge_id=?1 AND thread_id=?2",
@@ -216,7 +244,9 @@ fn write_rows(
             let dest: &mut Row = &mut merged[index];
             let old_at = parse_mark_time(&dest.id, "updated_at", &dest.stamp)?;
             let new_at = parse_mark_time(&r.id, "updated_at", &r.stamp)?;
-            if new_at > old_at || (new_at == old_at && r.thread.is_some() && dest.thread.is_none())
+            if new_at > old_at
+                || (new_at == old_at && r.thread.is_some() && dest.thread.is_none())
+                || (marks && new_at == old_at && r.until.is_some() && dest.until.is_none())
             {
                 std::mem::swap(dest, &mut r);
             }
@@ -249,6 +279,14 @@ fn write_rows(
     Ok(())
 }
 
+fn legacy_wire(owner: &str, native: &str) -> String {
+    if owner == "github" {
+        native.to_string()
+    } else {
+        format!("forge:{owner}:{native}")
+    }
+}
+
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), CacheError> {
     for table in ["threads", "notification_dismissals"] {
         if !super::has_column(tx, table, "forge_id")? {
@@ -268,7 +306,7 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), CacheError> 
                 r.id = native.to_owned();
             }
             if r.owner != "github" {
-                let expected = wire(&r.owner, &r.id);
+                let expected = legacy_wire(&r.owner, &r.id);
                 if let Some(t) = r.thread.as_mut().filter(|t| t.id != expected) {
                     t.id = expected;
                     r.raw = None;
@@ -310,26 +348,46 @@ impl Cache {
         for marks in [false, true] {
             let mut entries = rows(&tx, marks)?;
             let mut changed = false;
+            if let Some(r) = entries.first() {
+                let _ = r;
+            }
             for r in &mut entries {
-                let fallback = wire(&r.owner, &r.id);
+                let (owner, native) = r
+                    .thread
+                    .as_ref()
+                    .map(|t| {
+                        let (o, n) = thread_owner_native(t);
+                        (o.to_owned(), n.to_owned())
+                    })
+                    .unwrap_or_else(|| (r.owner.clone(), r.id.clone()));
+                let fallback = legacy_wire(&owner, &native);
                 let previous = r
                     .thread
                     .as_ref()
                     .map_or(fallback.as_str(), |t| t.id.as_str());
-                let (next, owner) = key(
+                let (next, new_owner) = key(
                     previous,
                     (bound || r.owner != "github").then_some(r.owner.as_str()),
                     r.thread.as_ref(),
                 );
-                let native = parts(&next).1.to_owned();
-                changed |=
-                    (r.thread.is_some() && previous != next) || native != r.id || owner != r.owner;
-                if let Some(t) = r.thread.as_mut().filter(|t| t.id != next) {
-                    t.id = next;
-                    r.raw = None;
+                let new_native = parts(&next).1.to_owned();
+                changed |= (r.thread.is_some() && previous != next)
+                    || new_native != r.id
+                    || new_owner != r.owner;
+                if let Some(t) = r.thread.as_mut() {
+                    if t.id != next {
+                        t.id = next;
+                        r.raw = None;
+                    }
+                    if t.forge.as_str() != new_owner {
+                        if let Ok(fid) = perch_core::ForgeId::new(&new_owner) {
+                            t.forge = fid;
+                            r.raw = None;
+                        }
+                    }
                 }
-                r.id = native;
-                r.owner = owner;
+                r.id = new_native;
+                r.owner = new_owner;
             }
             if changed {
                 tx.execute(
@@ -350,4 +408,75 @@ impl Cache {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Schema 45 -> 46 notification upgrade:
+/// 1. Backfill `Thread.forge` from SQL `forge_id` and unify all accounts to
+///    explicitly scoped IDs (`forge:{forge_id}:{native}`), retiring unscoped
+///    public GitHub keys.
+/// 2. Coalesce any legacy single GitLab To-Do rows (`gl:todo:<id>`) into
+///    matching grouped To-Do rows (`gl:todo:<project>:<kind>:<iid>`) already
+///    present in `threads` or `notification_dismissals`.
+pub(super) fn migrate_45_to_46(tx: &rusqlite::Transaction<'_>) -> Result<(), CacheError> {
+    let mut threads = rows(tx, false)?;
+    let mut marks = rows(tx, true)?;
+    let mut grouped: std::collections::HashMap<(String, perch_core::SubjectKey), Option<String>> =
+        std::collections::HashMap::new();
+    for r in threads.iter().chain(marks.iter()) {
+        let Some(t) = r.thread.as_ref() else {
+            continue;
+        };
+        if let Some(key) = is_grouped_gitlab_todo_for(&r.id, t) {
+            let native = r.id.clone();
+            grouped
+                .entry((r.owner.clone(), key))
+                .and_modify(|existing| {
+                    if existing.as_deref() != Some(native.as_str()) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(native));
+        }
+    }
+    let normalize = |entries: &mut Vec<Row>| {
+        for r in entries {
+            if let Some((owner, native)) =
+                r.id.strip_prefix("forge:")
+                    .and_then(|rest| rest.split_once(':'))
+            {
+                r.owner = owner.to_owned();
+                r.id = native.to_owned();
+                r.raw = None;
+            }
+            if is_legacy_gitlab_todo(&r.id) {
+                if let Some(key) = r.thread.as_ref().and_then(subject_key) {
+                    if let Some(Some(target)) = grouped.get(&(r.owner.clone(), key)) {
+                        r.id = target.clone();
+                        r.raw = None;
+                    }
+                }
+            }
+            if !r.owner.is_empty() {
+                if let Some(t) = r.thread.as_mut() {
+                    let expected_id = format!("forge:{}:{}", r.owner, r.id);
+                    if t.id != expected_id {
+                        t.id = expected_id;
+                        r.raw = None;
+                    }
+                    if t.forge.as_str() != r.owner {
+                        if let Ok(fid) = perch_core::ForgeId::new(&r.owner) {
+                            t.forge = fid;
+                            r.raw = None;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    normalize(&mut threads);
+    normalize(&mut marks);
+    tx.execute_batch("DELETE FROM threads; DELETE FROM notification_dismissals;")?;
+    write_rows(tx, threads, false)?;
+    write_rows(tx, marks, true)?;
+    Ok(())
 }

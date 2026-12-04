@@ -645,6 +645,7 @@ impl GitLabTodo {
 
         Ok(Thread {
             id: format!("gl:todo:{}", self.id),
+            forge: perch_core::ForgeId::default(),
             unread: self.state.eq_ignore_ascii_case("pending"),
             local_unread: false,
             local_read: false,

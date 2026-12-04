@@ -462,6 +462,7 @@ mod tests {
     fn thread(id: &str, repo: &str, kind: SubjectKind, number: Option<u64>) -> Thread {
         Thread {
             id: id.into(),
+            forge: perch_core::ForgeId::default(),
             unread: true,
             local_unread: false,
             local_read: false,

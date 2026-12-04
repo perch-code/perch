@@ -796,6 +796,12 @@ pub trait NotificationForge: Send + Sync {
         cursor: Option<&'a str>,
     ) -> BoxFuture<'a, Result<NotificationPoll, ForgeError>>;
 
+    /// Whether `id` is a syntactically valid native notification identifier
+    /// for this forge.
+    fn is_valid_notification_id(&self, id: &str) -> bool {
+        !id.is_empty()
+    }
+
     /// Whether this notification needs its associated CI run looked up.
     fn wants_run(&self, _thread: &Thread) -> bool {
         false

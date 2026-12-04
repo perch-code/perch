@@ -7,7 +7,7 @@ mod adapter;
 pub mod browse;
 pub mod wire;
 
-pub use adapter::GitHubForge;
+pub use adapter::{valid_notification_id, GitHubForge};
 pub mod client;
 pub mod commits;
 pub mod link_preview;
