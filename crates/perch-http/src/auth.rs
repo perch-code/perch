@@ -1,12 +1,14 @@
 //! Non-interactive credentials for API requests and corporate access proxies.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use perch_core::{ForgeAccessConfig, ForgeAuthConfig, ForgeId};
@@ -167,6 +169,13 @@ impl<T> Cache<T> {
     }
 }
 
+#[cfg(unix)]
+type LoginShellCell = Arc<tokio::sync::OnceCell<Vec<(String, SecretString)>>>;
+
+#[cfg(unix)]
+static PROCESS_LOGIN_SHELL: LazyLock<std::sync::Mutex<HashMap<Vec<String>, LoginShellCell>>> =
+    LazyLock::new(Default::default);
+
 /// Resolves a token from environment variables, a command, a static fallback,
 /// or (when opted in) the user's interactive login shell.
 pub struct TokenProvider {
@@ -178,7 +187,7 @@ pub struct TokenProvider {
     cache: Mutex<Cache<Option<SecretString>>>,
     revision: AtomicU64,
     source: RwLock<Option<ResolvedTokenSource>>,
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     login_shell_cache: tokio::sync::OnceCell<Vec<(String, SecretString)>>,
     #[cfg(all(test, unix))]
     test_login_shell: Option<(PathBuf, Vec<(String, String)>)>,
@@ -199,7 +208,7 @@ impl TokenProvider {
             cache: Mutex::default(),
             revision: AtomicU64::default(),
             source: RwLock::new(None),
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             login_shell_cache: tokio::sync::OnceCell::new(),
             #[cfg(all(test, unix))]
             test_login_shell: None,
@@ -307,6 +316,7 @@ impl TokenProvider {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let mut config_error = None;
         if !self.config.token_command.is_empty() {
             match run_command(&self.config.token_command, self.timeout).await {
                 Ok(output) if !output.trim().is_empty() => {
@@ -320,12 +330,8 @@ impl TokenProvider {
                 {
                     return Err(HttpError::InvalidRequest(message));
                 }
-                Err(CommandError::Config(message))
-                    if self.ambient_discovery
-                        && fallback.is_none()
-                        && !self.login_shell_fallback =>
-                {
-                    return Err(HttpError::InvalidRequest(message));
+                Err(CommandError::Config(message)) if fallback.is_none() => {
+                    config_error = Some(message);
                 }
                 Err(CommandError::NotFound(message))
                     if !self.ambient_discovery && fallback.is_none() =>
@@ -352,6 +358,9 @@ impl TokenProvider {
                 return Ok(Some(found));
             }
         }
+        if let Some(message) = config_error {
+            return Err(HttpError::InvalidRequest(message));
+        }
         Ok(None)
     }
 
@@ -359,21 +368,42 @@ impl TokenProvider {
     async fn login_shell_token(&self) -> Option<(SecretString, ResolvedTokenSource)> {
         let wanted = self.config.token_env.clone();
         #[cfg(test)]
-        let test_shell = self.test_login_shell.clone();
-        let cached = self
-            .login_shell_cache
-            .get_or_init(|| async move {
-                tokio::task::spawn_blocking(move || {
-                    #[cfg(test)]
-                    if let Some((shell, env)) = test_shell {
-                        return read_login_shell_env_from(&shell, &env, &wanted);
-                    }
-                    read_login_shell_env(&wanted)
+        if let Some((shell, env)) = self.test_login_shell.clone() {
+            let cached = self
+                .login_shell_cache
+                .get_or_init(|| async move {
+                    tokio::task::spawn_blocking(move || {
+                        read_login_shell_env_from(&shell, &env, &wanted)
+                    })
+                    .await
+                    .unwrap_or_default()
                 })
-                .await
-                .unwrap_or_default()
+                .await;
+            return self.match_login_shell_token(cached);
+        }
+        // Cache production login-shell lookups process-wide so config reloads
+        // reconstructing TokenProvider do not re-spawn an interactive login shell.
+        let cell = PROCESS_LOGIN_SHELL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(wanted.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+            .clone();
+        let cached = cell
+            .get_or_init(|| async move {
+                tokio::task::spawn_blocking(move || read_login_shell_env(&wanted))
+                    .await
+                    .unwrap_or_default()
             })
             .await;
+        self.match_login_shell_token(cached)
+    }
+
+    #[cfg(unix)]
+    fn match_login_shell_token(
+        &self,
+        cached: &[(String, SecretString)],
+    ) -> Option<(SecretString, ResolvedTokenSource)> {
         for (_, secret) in cached {
             let _ = remember_secret(secret, true);
         }
@@ -590,6 +620,23 @@ fn extra_install_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_program_in(program: &str, path: Option<&OsStr>, extra: &[PathBuf]) -> PathBuf {
     let is_bare = !program.contains('/') && !program.contains('\\');
     if !is_bare || program.is_empty() {
@@ -604,7 +651,7 @@ fn resolve_program_in(program: &str, path: Option<&OsStr>, extra: &[PathBuf]) ->
         .chain(extra)
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable_file(candidate))
         .unwrap_or_else(|| PathBuf::from(program))
 }
 
@@ -614,6 +661,14 @@ fn augmented_path(path: Option<&OsStr>, extra: &[PathBuf]) -> Option<std::ffi::O
         .flat_map(std::env::split_paths)
         .filter(|dir| !dir.as_os_str().is_empty())
         .collect::<Vec<_>>();
+    #[cfg(unix)]
+    if path.is_none() {
+        for dir in ["/usr/bin", "/bin"].map(PathBuf::from) {
+            if !dirs.iter().any(|existing| existing == &dir) {
+                dirs.push(dir);
+            }
+        }
+    }
     for dir in extra {
         if !dirs.iter().any(|existing| existing == dir) {
             dirs.push(dir.clone());
@@ -893,7 +948,6 @@ fn tokens_in(said: &str, wanted: &[String]) -> Vec<(String, SecretString)> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn id() -> ForgeId {
         ForgeId::new("test").expect("valid forge ID")
@@ -913,7 +967,6 @@ mod tests {
         assert_eq!(format!("{:?}", SecretString::new("private")), "[REDACTED]");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn feedback_can_redact_resolved_tokens_and_individual_proxy_headers() {
         let id = ForgeId::new("redaction").unwrap();
@@ -1341,6 +1394,59 @@ mod tests {
         assert_eq!(
             said_within(std::process::Command::new("/nonexistent/sh"), SHELL_WAIT),
             ""
+        );
+    }
+
+    #[test]
+    fn resolve_program_in_skips_non_executable_path_entries() {
+        let non_exec_dir = tempfile::tempdir().unwrap();
+        let exec_dir = tempfile::tempdir().unwrap();
+
+        let decoy = non_exec_dir.path().join("fake-gh");
+        std::fs::write(&decoy, "#!/bin/sh\necho no\n").unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let real = exec_dir.path().join("fake-gh");
+        std::fs::write(&real, "#!/bin/sh\necho yes\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = std::env::join_paths([non_exec_dir.path(), exec_dir.path()]).unwrap();
+        assert_eq!(resolve_program_in("fake-gh", Some(&path_env), &[]), real);
+    }
+
+    #[test]
+    fn augmented_path_seeds_system_dirs_when_unset() {
+        let extra = PathBuf::from("/opt/custom/bin");
+        let joined = augmented_path(None, std::slice::from_ref(&extra)).unwrap();
+        let dirs: Vec<_> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin"), extra]
+        );
+    }
+
+    #[tokio::test]
+    async fn ambient_command_config_error_is_preserved_after_login_shell_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let unexecutable = dir.path().join("not-executable");
+        std::fs::write(&unexecutable, "#!/bin/sh\necho token\n").unwrap();
+        std::fs::set_permissions(&unexecutable, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let provider = TokenProvider::new(
+            id(),
+            ForgeAuthConfig {
+                token_env: vec!["PERCH_TEST_UNSET_ENV_VAR_FOR_CONFIG_ERR".into()],
+                token_command: vec![unexecutable.display().to_string()],
+                ..Default::default()
+            },
+        )
+        .with_ambient_discovery(true, true)
+        .with_test_login_shell("/nonexistent/sh", vec![]);
+
+        let err = provider.resolve().await.unwrap_err();
+        assert!(
+            matches!(err, HttpError::InvalidRequest(_)),
+            "expected InvalidRequest for invalid token_command after empty login shell, got {err:?}"
         );
     }
 }

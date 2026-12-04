@@ -74,9 +74,13 @@ pub fn needs_setup(checks: &[HostCheck]) -> bool {
     checks.iter().any(HostCheck::blocks)
 }
 
-/// How long one look at the host may take, each command it runs and the
-/// token's lookup alike. A check that runs out is taken as missing.
+/// How long one look at the host may take, each command it runs. A check
+/// that runs out is taken as missing.
 const LOOK: Duration = Duration::from_secs(10);
+
+/// Ambient token discovery may probe `gh` and fall back to an interactive
+/// login shell (`SHELL_WAIT`), so give it slightly longer than `LOOK`.
+const TOKEN_LOOK: Duration = Duration::from_secs(16);
 
 /// What a look at the host found, for [`checks`] to weigh.
 #[derive(Debug, Clone, Default)]
@@ -604,7 +608,10 @@ where
         if provider_handles_auth {
             return None;
         }
-        tokio::time::timeout(LOOK, token()).await.ok().flatten()
+        tokio::time::timeout(TOKEN_LOOK, token())
+            .await
+            .ok()
+            .flatten()
     };
     let logind = async {
         if linux && !user.is_empty() {

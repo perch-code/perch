@@ -75,7 +75,6 @@ fn rebuild_registry_inner(
             };
         let (capabilities, auth_status) = match registered {
             Ok(Some(forge)) => {
-                let capabilities = forge.capabilities();
                 let version = forge.credential_version();
                 let viewer = previous
                     .verified_login(&forge_cfg.id)
@@ -88,6 +87,17 @@ fn rebuild_registry_inner(
                 } else {
                     // Ambient accounts wait for a live viewer probe before claiming Connected.
                     ForgeAuthStatus::Unconfigured
+                };
+                let confirmed_unconfigured = reusable
+                    && previous.summaries().iter().any(|s| {
+                        s.id == forge_cfg.id
+                            && s.auth_status == ForgeAuthStatus::Unconfigured
+                            && s.capabilities.is_empty()
+                    });
+                let capabilities = if confirmed_unconfigured {
+                    perch_forge::ForgeCapabilities::empty()
+                } else {
+                    forge.capabilities()
                 };
                 registry.register_configured(&forge_cfg, forge);
                 registry.record_verification(&forge_cfg.id, &status, version);
@@ -256,7 +266,6 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
     if verified.is_some() {
         forge.probe_capabilities().await;
     }
-    let capabilities = forge.capabilities();
     let retry_after = match &result {
         Ok(_) if verified.is_none() => Some(Duration::from_secs(1)),
         Err(perch_forge::ForgeError::Network(_)) => Some(Duration::from_secs(1)),
@@ -289,6 +298,11 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
         Err(err) => ForgeAuthStatus::Error {
             message: err.to_string(),
         },
+    };
+    let capabilities = if matches!(status, ForgeAuthStatus::Unconfigured) {
+        perch_forge::ForgeCapabilities::empty()
+    } else {
+        forge.capabilities()
     };
     ViewerProbe {
         viewer,
@@ -805,21 +819,28 @@ mod tests {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        let (test_registry, test_summaries) =
-            rebuild_registry_with(&cfg, &ForgeRegistry::new(), false, |forge_cfg| {
-                if forge_cfg.id.as_str() == "github" {
-                    forge_cfg.connection.api_url = Some(format!("http://{addr}"));
-                    forge_cfg.connection.graphql_url = Some(format!("http://{addr}/graphql"));
-                    forge_cfg.connection.login_shell_fallback = false;
-                    forge_cfg.connection.auth = perch_core::ForgeAuthConfig::default();
-                }
-            });
+        let adjust = |forge_cfg: &mut perch_core::ForgeConfig| {
+            if forge_cfg.id.as_str() == "github" {
+                forge_cfg.connection.api_url = Some(format!("http://{addr}"));
+                forge_cfg.connection.graphql_url = Some(format!("http://{addr}/graphql"));
+                forge_cfg.connection.login_shell_fallback = false;
+                forge_cfg.connection.auth = perch_core::ForgeAuthConfig::default();
+            }
+        };
+        let (mut test_registry, mut test_summaries) =
+            rebuild_registry_with(&cfg, &ForgeRegistry::new(), false, adjust);
         assert_eq!(test_summaries[0].auth_status, ForgeAuthStatus::Unconfigured);
         let forge = test_registry.by_id(&github_summary.id).unwrap();
         let probe = probe_viewer(forge.as_ref()).await;
         assert_eq!(probe.status, ForgeAuthStatus::Unconfigured);
+        assert!(probe.capabilities.is_empty());
         assert!(probe.retry_after.is_none());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        test_summaries[0].capabilities = probe.capabilities;
+        test_registry.set_summaries(test_summaries);
+        let (_, reloaded_summaries) = rebuild_registry_with(&cfg, &test_registry, false, adjust);
+        assert!(reloaded_summaries[0].capabilities.is_empty());
         server.abort();
     }
 }

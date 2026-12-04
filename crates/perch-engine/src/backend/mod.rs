@@ -7427,9 +7427,9 @@ impl ForgeState {
         id: &perch_core::ForgeId,
         probe: &crate::forges::ViewerProbe,
         events: &EventSender<Event>,
-    ) {
+    ) -> bool {
         if generation != self.generation {
-            return;
+            return false;
         }
         let registry = Arc::make_mut(&mut self.registry);
         let replaced_credentials = registry.verified_login(id).is_none()
@@ -7440,8 +7440,14 @@ impl ForgeState {
         registry.record_verification(id, &probe.status, probe.version);
         let mut summaries = registry.summaries().to_vec();
         let Some(summary) = summaries.iter_mut().find(|s| &s.id == id) else {
-            return;
+            return false;
         };
+        let was_connected = matches!(
+            summary.auth_status,
+            perch_forge::ForgeAuthStatus::Connected { .. }
+        );
+        let is_connected = matches!(probe.status, perch_forge::ForgeAuthStatus::Connected { .. });
+        let newly_connected = !was_connected && is_connected;
         if replaced_credentials
             || summary.auth_status != probe.status
             || summary.viewer_identity != probe.viewer
@@ -7461,6 +7467,7 @@ impl ForgeState {
             }
             self.publish(events);
         }
+        newly_connected
     }
 }
 
@@ -8153,7 +8160,7 @@ impl Ctx {
                 let scheduled = retry
                     .filter(|delay| attempt < 2 && *delay <= Duration::from_secs(60))
                     .map(|delay| (delay, Arc::new(())));
-                let verified = {
+                let (verified, newly_connected) = {
                     let mut state = ctx.forges.write().unwrap_or_else(|p| p.into_inner());
                     if !state
                         .registry
@@ -8163,7 +8170,8 @@ impl Ctx {
                         return;
                     }
                     let generation = state.generation;
-                    state.finish_probe(generation, forge.id(), &result, &ctx.events);
+                    let newly_connected =
+                        state.finish_probe(generation, forge.id(), &result, &ctx.events);
                     if let Some(status) = notification_poll::probe_failure(&state.registry) {
                         if !state.inbox_authenticated() {
                             ctx.send_status(status);
@@ -8201,8 +8209,11 @@ impl Ctx {
                             },
                         );
                     }
-                    verified
+                    (verified, newly_connected)
                 };
+                if newly_connected {
+                    ctx.look_at_host();
+                }
                 if verified {
                     if let Some(url) = result
                         .viewer
@@ -8256,7 +8267,7 @@ impl Ctx {
         let generation = watch.begin();
         let config = self.config();
         let ambient_forge = {
-            let state = self.forges.read().unwrap();
+            let state = self.forges.read().unwrap_or_else(|p| p.into_inner());
             let resolved = config.resolved_forges();
             resolved.into_iter().find_map(|f| {
                 if f.connection.kind == perch_core::ForgeKind::GitHub
