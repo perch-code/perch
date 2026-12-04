@@ -10,8 +10,8 @@ pub(super) fn parts(id: &str) -> (&str, &str) {
 }
 
 pub(super) fn thread_owner_native(thread: &Thread) -> (&str, &str) {
-    if !thread.forge.is_empty() {
-        let owner = thread.forge.as_str();
+    if let Some(forge) = thread.forge.as_ref() {
+        let owner = forge.as_str();
         let native = thread
             .id
             .strip_prefix("forge:")
@@ -187,6 +187,7 @@ struct Row {
     thread: Option<Thread>,
     raw: Option<String>,
     until: Option<String>,
+    rewritten: bool,
 }
 
 const SCHEMA: &str = r#"
@@ -226,6 +227,7 @@ fn rows(tx: &rusqlite::Transaction<'_>, marks: bool) -> Result<Vec<Row>, CacheEr
             thread: json.as_deref().and_then(|s| serde_json::from_str(s).ok()),
             raw: json,
             until,
+            rewritten: false,
         });
     }
     Ok(result)
@@ -244,15 +246,34 @@ fn write_rows(
             let dest: &mut Row = &mut merged[index];
             let old_at = parse_mark_time(&dest.id, "updated_at", &dest.stamp)?;
             let new_at = parse_mark_time(&r.id, "updated_at", &r.stamp)?;
-            if new_at > old_at
-                || (new_at == old_at && r.thread.is_some() && dest.thread.is_none())
-                || (marks && new_at == old_at && r.until.is_some() && dest.until.is_none())
-            {
+            let replace = if new_at > old_at {
+                true
+            } else if new_at == old_at {
+                match (r.thread.is_some(), dest.thread.is_some()) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ if r.rewritten != dest.rewritten => !r.rewritten,
+                    _ => marks && r.until.is_some() && dest.until.is_none(),
+                }
+            } else {
+                false
+            };
+            if replace {
                 std::mem::swap(dest, &mut r);
             }
-            if let (Some(old), Some(current)) = (r.thread.as_ref(), dest.thread.as_mut()) {
-                carry_local_state(old, current);
-                dest.raw = None;
+            match (r.thread.as_ref(), dest.thread.as_mut()) {
+                (Some(old), Some(current)) => {
+                    carry_local_state(old, current);
+                    dest.raw = None;
+                }
+                (Some(_), None) => {
+                    dest.thread = r.thread.take();
+                    dest.raw = r.raw.take();
+                }
+                _ => {}
+            }
+            if new_at == old_at && dest.until.is_none() {
+                dest.until = r.until.take();
             }
         } else {
             by_id.insert(key, merged.len());
@@ -335,6 +356,7 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), CacheError> 
     Ok(())
 }
 impl Cache {
+    #[cfg(test)]
     pub fn rekey_notifications(
         &self,
         key: impl Fn(&str, Option<&str>, Option<&Thread>) -> (String, String),
@@ -348,9 +370,6 @@ impl Cache {
         for marks in [false, true] {
             let mut entries = rows(&tx, marks)?;
             let mut changed = false;
-            if let Some(r) = entries.first() {
-                let _ = r;
-            }
             for r in &mut entries {
                 let (owner, native) = r
                     .thread
@@ -374,14 +393,16 @@ impl Cache {
                 changed |= (r.thread.is_some() && previous != next)
                     || new_native != r.id
                     || new_owner != r.owner;
+                r.rewritten |= new_native != r.id;
                 if let Some(t) = r.thread.as_mut() {
                     if t.id != next {
                         t.id = next;
                         r.raw = None;
                     }
-                    if t.forge.as_str() != new_owner {
+                    if t.forge.as_ref().map(perch_core::ForgeId::as_str) != Some(new_owner.as_str())
+                    {
                         if let Ok(fid) = perch_core::ForgeId::new(&new_owner) {
-                            t.forge = fid;
+                            t.forge = Some(fid);
                             r.raw = None;
                         }
                     }
@@ -413,7 +434,8 @@ impl Cache {
 /// Schema 45 -> 46 notification upgrade:
 /// 1. Backfill `Thread.forge` from SQL `forge_id` and unify all accounts to
 ///    explicitly scoped IDs (`forge:{forge_id}:{native}`), retiring unscoped
-///    public GitHub keys.
+///    public GitHub keys. (Unreleased schema 42-44 caches run through `migrate`
+///    first before reaching this step.)
 /// 2. Coalesce any legacy single GitLab To-Do rows (`gl:todo:<id>`) into
 ///    matching grouped To-Do rows (`gl:todo:<project>:<kind>:<iid>`) already
 ///    present in `threads` or `notification_dismissals`.
@@ -447,12 +469,14 @@ pub(super) fn migrate_45_to_46(tx: &rusqlite::Transaction<'_>) -> Result<(), Cac
                 r.owner = owner.to_owned();
                 r.id = native.to_owned();
                 r.raw = None;
+                r.rewritten = true;
             }
             if is_legacy_gitlab_todo(&r.id) {
                 if let Some(key) = r.thread.as_ref().and_then(subject_key) {
                     if let Some(Some(target)) = grouped.get(&(r.owner.clone(), key)) {
                         r.id = target.clone();
                         r.raw = None;
+                        r.rewritten = true;
                     }
                 }
             }
@@ -463,10 +487,20 @@ pub(super) fn migrate_45_to_46(tx: &rusqlite::Transaction<'_>) -> Result<(), Cac
                         t.id = expected_id;
                         r.raw = None;
                     }
-                    if t.forge.as_str() != r.owner {
-                        if let Ok(fid) = perch_core::ForgeId::new(&r.owner) {
-                            t.forge = fid;
-                            r.raw = None;
+                    if t.forge.as_ref().map(perch_core::ForgeId::as_str) != Some(r.owner.as_str()) {
+                        match perch_core::ForgeId::new(&r.owner) {
+                            Ok(fid) => {
+                                t.forge = Some(fid);
+                                r.raw = None;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    owner = %r.owner,
+                                    id = %r.id,
+                                    error = %err,
+                                    "skipping Thread.forge backfill for invalid forge_id"
+                                );
+                            }
                         }
                     }
                 }

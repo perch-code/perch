@@ -1763,10 +1763,6 @@ pub fn valid_notification_id(id: &str) -> bool {
 }
 
 impl NotificationForge for GitHubForge {
-    fn is_valid_notification_id(&self, id: &str) -> bool {
-        valid_notification_id(id)
-    }
-
     fn poll_notifications<'a>(
         &'a self,
         cursor: Option<&'a str>,
@@ -1779,8 +1775,8 @@ impl NotificationForge for GitHubForge {
                 .map_err(|e| self.map_err(e))?;
             let forge = self.id().clone();
             for thread in &mut list.threads {
-                if thread.forge.is_empty() {
-                    thread.forge = forge.clone();
+                if thread.forge.is_none() {
+                    thread.forge = Some(forge.clone());
                 }
             }
             Ok(NotificationPoll {
@@ -1829,8 +1825,8 @@ impl NotificationForge for GitHubForge {
                 .fetch_thread(self.strip_prefix(thread_id))
                 .await
                 .map_err(|e| self.map_err(e))?;
-            if thread.forge.is_empty() {
-                thread.forge = self.id().clone();
+            if thread.forge.is_none() {
+                thread.forge = Some(self.id().clone());
             }
             Ok(Some(thread))
         })

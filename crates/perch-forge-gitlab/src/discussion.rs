@@ -116,10 +116,14 @@ pub(super) fn note_id(target: &CommentRef) -> Result<Option<u64>, ForgeError> {
         if handle.subject != target.subject {
             return Err(invalid("discussion subject"));
         }
-        thread_hash(handle)?;
+        if handle.handle.is_some() {
+            thread_hash(handle)?;
+        }
     }
-    let raw_id = target.comment_id.as_str();
-    let id = if let Some(v0) = perch_core::decode_legacy_v0(&perch_core::RemoteHandle::new(raw_id))
+    let id = if let Some(v0) = target
+        .handle
+        .as_ref()
+        .and_then(perch_core::decode_legacy_v0)
     {
         if let Some(github_id) = v0
             .github_id
@@ -133,7 +137,7 @@ pub(super) fn note_id(target: &CommentRef) -> Result<Option<u64>, ForgeError> {
             .or(v0.node_id)
             .ok_or_else(|| invalid("comment id or kind"))?
     } else {
-        raw_id.to_owned()
+        target.comment_id.as_str().to_owned()
     };
     let id = id.as_str();
     match (target.kind, target.subject.kind) {

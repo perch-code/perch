@@ -186,7 +186,7 @@ mod tests {
     fn thread(number: u64, unread: bool) -> Thread {
         Thread {
             id: format!("n{number}"),
-            forge: perch_core::ForgeId::default(),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,

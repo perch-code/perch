@@ -30,9 +30,8 @@ pub const GITHUB_COM: &str = "github.com";
 const SLUG_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.');
 
 /// Stable configuration identifier for a configured forge instance, such as
-/// `"github"`, `"work-gitlab"`, or `"bb-cloud"`. An empty `ForgeId` via
-/// [`Default`] is used only as a serde fallback for legacy pre-Plan-1c rows.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// `"github"`, `"work-gitlab"`, or `"bb-cloud"`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ForgeId(String);
 
@@ -55,10 +54,6 @@ impl ForgeId {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 

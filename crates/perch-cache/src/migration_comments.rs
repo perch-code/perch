@@ -127,30 +127,61 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
         }
     }
 
-    let has_github_id = has_column(tx, "comment_threads", "github_id")?
-        && has_column(tx, "comment_messages", "github_id")?;
-    let has_node_id = has_column(tx, "comment_threads", "node_id")?
-        && has_column(tx, "comment_messages", "node_id")?;
+    let threads_has_github_id = has_column(tx, "comment_threads", "github_id")?;
+    let messages_has_github_id = has_column(tx, "comment_messages", "github_id")?;
+    let threads_has_node_id = has_column(tx, "comment_threads", "node_id")?;
+    let messages_has_node_id = has_column(tx, "comment_messages", "node_id")?;
+    let has_github_id = threads_has_github_id && messages_has_github_id;
 
-    if has_github_id || has_node_id {
-        let gh_col = if has_github_id { "github_id" } else { "NULL" };
-        let node_col = if has_node_id { "node_id" } else { "NULL" };
-        if has_github_id {
+    if threads_has_github_id
+        || messages_has_github_id
+        || threads_has_node_id
+        || messages_has_node_id
+    {
+        let msg_gh_col = if messages_has_github_id {
+            "github_id"
+        } else {
+            "NULL"
+        };
+        let msg_node_col = if messages_has_node_id {
+            "node_id"
+        } else {
+            "NULL"
+        };
+        let thread_gh_col = if threads_has_github_id {
+            "github_id"
+        } else {
+            "NULL"
+        };
+        let thread_node_col = if threads_has_node_id {
+            "node_id"
+        } else {
+            "NULL"
+        };
+        if threads_has_github_id {
             tx.execute_batch(
-                "UPDATE comment_threads SET github_id=NULL WHERE trim(github_id) IN ('', '0');
-                 UPDATE comment_messages SET github_id=NULL WHERE trim(github_id) IN ('', '0');",
+                "UPDATE comment_threads SET github_id=NULL WHERE trim(github_id) IN ('', '0');",
             )?;
         }
-        if has_node_id {
+        if messages_has_github_id {
             tx.execute_batch(
-                "UPDATE comment_threads SET node_id=NULL WHERE trim(node_id) IN ('', '0', 'gh:rest:0');
-                 UPDATE comment_messages SET node_id=NULL WHERE trim(node_id) IN ('', '0', 'gh:rest:0');",
+                "UPDATE comment_messages SET github_id=NULL WHERE trim(github_id) IN ('', '0');",
+            )?;
+        }
+        if threads_has_node_id {
+            tx.execute_batch(
+                "UPDATE comment_threads SET node_id=NULL WHERE trim(node_id) IN ('', '0', 'gh:rest:0');",
+            )?;
+        }
+        if messages_has_node_id {
+            tx.execute_batch(
+                "UPDATE comment_messages SET node_id=NULL WHERE trim(node_id) IN ('', '0', 'gh:rest:0');",
             )?;
         }
 
         let messages = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT id, origin, {gh_col}, {node_col}, remote_id FROM comment_messages"
+                "SELECT id, origin, {msg_gh_col}, {msg_node_col}, remote_id FROM comment_messages"
             ))?;
             let rows = stmt
                 .query_map([], |r| {
@@ -179,7 +210,10 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
                 old_remote.clone()
             } else {
                 match old_remote.as_deref() {
-                    Some(r) if r.starts_with("gl:") || r.starts_with("bb:") => Some(r.to_owned()),
+                    Some(r) if r.starts_with("gh:rest:") => {
+                        let suffix = &r["gh:rest:".len()..];
+                        Some(format!("gh:rc:{suffix}"))
+                    }
                     Some(r)
                         if r.starts_with("gh:rc:")
                             || r.starts_with("gh:ic:")
@@ -188,10 +222,7 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
                     {
                         Some(r.to_owned())
                     }
-                    Some(r) if r.starts_with("gh:rest:") => {
-                        let suffix = &r["gh:rest:".len()..];
-                        Some(format!("gh:rc:{suffix}"))
-                    }
+                    Some(r) if r.contains(':') && !r.starts_with("gh:") => Some(r.to_owned()),
                     Some(_) | None => {
                         if let Some(g) = &gh {
                             Some(format!("gh:rc:{g}"))
@@ -230,7 +261,7 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
 
         let threads = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT id, origin, {gh_col}, {node_col}, remote_id FROM comment_threads"
+                "SELECT id, origin, {thread_gh_col}, {thread_node_col}, remote_id FROM comment_threads"
             ))?;
             let rows = stmt
                 .query_map([], |r| {
@@ -281,7 +312,7 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
                     Some(r) if r.starts_with("gh:rest:") => {
                         Some(format!("gh:rc:{}", &r["gh:rest:".len()..]))
                     }
-                    Some(r) if r.starts_with("gl:") || r.starts_with("bb:") => Some(r.to_owned()),
+                    Some(r) if r.contains(':') && !r.starts_with("gh:") => Some(r.to_owned()),
                     Some(_) | None => gh.as_deref().map(|g| format!("gh:rc:{g}")).or(old_remote),
                 }
             };

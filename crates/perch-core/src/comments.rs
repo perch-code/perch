@@ -433,11 +433,11 @@ fn project_conversation_threads(
     threads: &mut Vec<CommentThread>,
 ) {
     for state in &discussion.review_threads {
-        let Some(root) = discussion
-            .comments
-            .iter()
-            .find(|note| note.id == state.root_comment_id)
-        else {
+        let Some(root) = discussion.comments.iter().find(|note| {
+            note.id == state.root_comment_id
+                && (state.note_ids.contains(&note.id)
+                    || (note.remote_id.is_some() && state.remote_id == note.remote_id))
+        }) else {
             continue;
         };
         let Some(root_remote_id) = root.remote_id.clone().or_else(|| state.remote_id.clone())

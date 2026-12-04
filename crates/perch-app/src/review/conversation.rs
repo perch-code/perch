@@ -4882,7 +4882,7 @@ mod tests {
         use perch_core::{Reason, Repository, Subject, SubjectKind, Thread};
         Thread {
             id: "n57".into(),
-            forge: perch_core::ForgeId::default(),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,

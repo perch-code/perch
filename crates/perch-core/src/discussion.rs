@@ -139,7 +139,11 @@ impl Discussion {
                 Some(CommentRef {
                     subject: subject.clone(),
                     discussion: None,
-                    comment_id: self.remote_id.clone()?,
+                    comment_id: self.remote_id.clone().or_else(|| {
+                        self.handle
+                            .as_ref()
+                            .map(|h| crate::RemoteId::new(h.as_str()))
+                    })?,
                     handle: self.handle.clone(),
                     native_id: None,
                     kind: place,
@@ -173,7 +177,11 @@ impl Discussion {
                 Some(CommentRef {
                     subject: subject.clone(),
                     discussion,
-                    comment_id: c.remote_id.clone()?,
+                    comment_id: c
+                        .remote_id
+                        .clone()
+                        .or_else(|| (c.id > 0).then(|| crate::RemoteId::new(c.id.to_string())))
+                        .or_else(|| c.handle.as_ref().map(|h| crate::RemoteId::new(h.as_str())))?,
                     handle: c.handle.clone(),
                     native_id: (c.id > 0).then_some(c.id),
                     kind: CommentPlace::Conversation,
@@ -184,7 +192,11 @@ impl Discussion {
                 Some(CommentRef {
                     subject: subject.clone(),
                     discussion: None,
-                    comment_id: r.remote_id.clone()?,
+                    comment_id: r
+                        .remote_id
+                        .clone()
+                        .or_else(|| (r.id > 0).then(|| crate::RemoteId::new(r.id.to_string())))
+                        .or_else(|| r.handle.as_ref().map(|h| crate::RemoteId::new(h.as_str())))?,
                     handle: r.handle.clone(),
                     native_id: (r.id > 0).then_some(r.id),
                     kind: CommentPlace::Review,
@@ -211,11 +223,7 @@ impl Discussion {
                     let discussion_id = state
                         .and_then(|s| s.remote_id.clone())
                         .or_else(|| root_comment.and_then(|rc| rc.remote_id.clone()));
-                    let handle = state.and_then(|s| s.handle.clone()).or_else(|| {
-                        discussion_id
-                            .as_ref()
-                            .map(|id| crate::RemoteHandle::new(id.as_str()))
-                    });
+                    let handle = state.and_then(|s| s.handle.clone());
                     DiscussionHandle {
                         subject: subject.clone(),
                         discussion_id,
@@ -226,7 +234,11 @@ impl Discussion {
                 Some(CommentRef {
                     subject: subject.clone(),
                     discussion,
-                    comment_id: c.remote_id.clone()?,
+                    comment_id: c
+                        .remote_id
+                        .clone()
+                        .or_else(|| (c.id > 0).then(|| crate::RemoteId::new(c.id.to_string())))
+                        .or_else(|| c.handle.as_ref().map(|h| crate::RemoteId::new(h.as_str())))?,
                     handle: c.handle.clone(),
                     native_id: (c.id > 0).then_some(c.id),
                     kind,
@@ -667,5 +679,102 @@ impl ReviewComment {
             Some(line) => format!("{}:{line}", self.path),
             None => self.path.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_v45_discussion_json_resolves_comment_refs() {
+        let legacy_json = serde_json::json!({
+            "node_id": "PR_kwDO1",
+            "opened_at": "2026-09-16T10:00:00Z",
+            "body": "PR description",
+            "comments": [{
+                "id": 101,
+                "node_id": "IC_kwDO101",
+                "user": "alice",
+                "user_avatar_url": "",
+                "body": "Issue comment",
+                "created_at": "2026-09-16T11:00:00Z",
+                "updated_at": null,
+                "html_url": "https://github.com/acme/widgets/pull/7#issuecomment-101"
+            }],
+            "reviews": [{
+                "id": 201,
+                "node_id": "PRR_kwDO201",
+                "user": "bob",
+                "user_avatar_url": "",
+                "state": "COMMENTED",
+                "body": "Review summary",
+                "submitted_at": "2026-09-16T11:30:00Z",
+                "html_url": "https://github.com/acme/widgets/pull/7#pullrequestreview-201"
+            }],
+            "review_comments": [{
+                "id": 301,
+                "node_id": "PRRC_kwDO301",
+                "pull_request_review_id": 201,
+                "in_reply_to_id": null,
+                "user": "bob",
+                "user_avatar_url": "",
+                "body": "Inline comment",
+                "path": "src/lib.rs",
+                "line": 12,
+                "original_line": 12,
+                "start_line": null,
+                "original_start_line": null,
+                "diff_hunk": "@@ -10,3 +10,3 @@",
+                "side": "right",
+                "start_side": null,
+                "commit_id": "abc123",
+                "original_commit_id": "abc123",
+                "created_at": "2026-09-16T11:31:00Z",
+                "updated_at": null,
+                "html_url": "https://github.com/acme/widgets/pull/7#discussion_r301"
+            }],
+            "events": [],
+            "review_threads": [{
+                "node_id": "PRRT_kwDO301",
+                "root_comment_id": 301,
+                "resolved": false,
+                "outdated": false,
+                "can_resolve": true
+            }]
+        });
+        let discussion: Discussion = serde_json::from_value(legacy_json).unwrap();
+        let subject = crate::SubjectKey::new(
+            crate::RepoKey::github("acme/widgets").unwrap(),
+            crate::ItemKind::PullRequest,
+            7,
+        );
+
+        let body_ref = discussion
+            .comment_ref(&subject, "PR_kwDO1", CommentPlace::PullRequestBody)
+            .expect("body ref from legacy handle");
+        assert_eq!(body_ref.comment_id.as_str(), "PR_kwDO1");
+        assert_eq!(body_ref.handle.unwrap().as_str(), "PR_kwDO1");
+
+        let conv_ref = discussion
+            .comment_ref(&subject, "IC_kwDO101", CommentPlace::Conversation)
+            .expect("conversation comment ref from legacy id");
+        assert_eq!(conv_ref.comment_id.as_str(), "101");
+        assert_eq!(conv_ref.handle.unwrap().as_str(), "IC_kwDO101");
+
+        let rev_ref = discussion
+            .comment_ref(&subject, "PRR_kwDO201", CommentPlace::Review)
+            .expect("review summary ref from legacy id");
+        assert_eq!(rev_ref.comment_id.as_str(), "201");
+        assert_eq!(rev_ref.handle.unwrap().as_str(), "PRR_kwDO201");
+
+        let line_ref = discussion
+            .comment_ref(&subject, "PRRC_kwDO301", CommentPlace::Line)
+            .expect("line comment ref from legacy node_id");
+        assert_eq!(line_ref.comment_id.as_str(), "301");
+        assert_eq!(line_ref.handle.unwrap().as_str(), "PRRC_kwDO301");
+        let thread_handle = line_ref.discussion.expect("thread discussion handle");
+        assert_eq!(thread_handle.root_comment_id, Some(301));
+        assert_eq!(thread_handle.handle.unwrap().as_str(), "PRRT_kwDO301");
     }
 }

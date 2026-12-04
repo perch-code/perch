@@ -395,7 +395,7 @@ mod tests {
     ) -> Thread {
         Thread {
             id: id.into(),
-            forge: perch_core::ForgeId::default(),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,

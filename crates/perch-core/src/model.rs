@@ -5,14 +5,31 @@ use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::items::SubjectKind as ItemKind;
+fn deserialize_opt_forge_id<'de, D>(deserializer: D) -> Result<Option<ForgeId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    ForgeId::new(raw)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 /// A notification thread, as returned by `GET /notifications`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
-    /// Owning configured forge account. Empty only for legacy rows or
-    /// unpopulated in-memory fixtures before route binding.
-    #[serde(default, skip_serializing_if = "ForgeId::is_empty")]
-    pub forge: ForgeId,
+    /// Owning configured forge account. `None` only for legacy pre-Plan-1c rows
+    /// or unpopulated in-memory fixtures before route binding.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_forge_id"
+    )]
+    pub forge: Option<ForgeId>,
     pub unread: bool,
     /// A Perch-only unread reminder. GitHub's public API can mark a thread
     /// read, but has no inverse operation. Cached threads retain this bit so
@@ -660,7 +677,7 @@ mod tests {
     fn thread_with_url(url: Option<&str>) -> Thread {
         Thread {
             id: "1".into(),
-            forge: ForgeId::default(),
+            forge: None,
             unread: true,
             local_unread: false,
             local_read: false,
@@ -682,5 +699,28 @@ mod tests {
             run_snapshot: None,
             snoozed_until: None,
         }
+    }
+
+    #[test]
+    fn thread_forge_serializes_none_and_deserializes_legacy_empty_as_none() {
+        let bare = thread_with_url(None);
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(
+            !json.contains("\"forge\""),
+            "absent forge should omit JSON field: {json}"
+        );
+        let parsed: Thread = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.forge, None);
+
+        let with_empty = json.replacen('{', "{\"forge\":\"\",", 1);
+        let parsed_empty: Thread = serde_json::from_str(&with_empty).unwrap();
+        assert_eq!(parsed_empty.forge, None);
+
+        let mut owned = bare;
+        owned.forge = Some(ForgeId::new("github").unwrap());
+        let owned_json = serde_json::to_string(&owned).unwrap();
+        assert!(owned_json.contains("\"forge\":\"github\""));
+        let parsed_owned: Thread = serde_json::from_str(&owned_json).unwrap();
+        assert_eq!(parsed_owned.forge, Some(ForgeId::new("github").unwrap()));
     }
 }

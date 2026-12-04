@@ -925,36 +925,6 @@ fn migrate_16_to_17(tx: &Transaction<'_>) -> Result<(), CacheError> {
 /// Project file comments using a permalink under the same repository as the
 /// comment itself. The forge's web base can include a self-hosted subpath.
 fn cached_review_threads(discussion: &Discussion, item_id: &str, head: &str) -> Vec<CommentThread> {
-    #[cfg(test)]
-    let patched;
-    #[cfg(test)]
-    let discussion = {
-        let mut copy = discussion.clone();
-        for c in &mut copy.review_comments {
-            if c.remote_id.is_none() {
-                c.remote_id = Some(perch_core::RemoteId::new(format!("test:rc:{}", c.id)));
-            }
-            if c.handle.is_none() {
-                c.handle = Some(perch_core::RemoteHandle::new(format!("test:rc:{}", c.id)));
-            }
-        }
-        for s in &mut copy.review_threads {
-            if s.remote_id.is_none() {
-                s.remote_id = Some(perch_core::RemoteId::new(format!(
-                    "test:rc:{}",
-                    s.root_comment_id
-                )));
-            }
-            if s.handle.is_none() {
-                s.handle = Some(perch_core::RemoteHandle::new(format!(
-                    "test:rc:{}",
-                    s.root_comment_id
-                )));
-            }
-        }
-        patched = copy;
-        &patched
-    };
     comments::project_review_threads(discussion, item_id, head, |comment, head| {
         let (repo, browse) =
             if let Some((repo, _)) = comment.html_url.rsplit_once("/-/merge_requests/") {
@@ -1012,12 +982,36 @@ fn ingest_legacy_discussions(tx: &Transaction<'_>) -> Result<(), CacheError> {
         rows.collect::<Result<Vec<_>, _>>()?
     };
     for (item_id, json) in discussions {
-        let Ok(discussion) = serde_json::from_str::<Discussion>(&json) else {
+        let Ok(mut discussion) = serde_json::from_str::<Discussion>(&json) else {
             tracing::warn!(item_id, "skipping an unreadable cached discussion");
             continue;
         };
+        // Pre-v21 GitHub discussions hold positive numeric IDs without scoped `remote_id`s.
+        for c in &mut discussion.review_comments {
+            if c.remote_id.is_none() && c.id > 0 {
+                c.remote_id = Some(perch_core::RemoteId::new(format!("gh:rc:{}", c.id)));
+            }
+            if c.handle.is_none() && c.id > 0 {
+                c.handle = Some(perch_core::RemoteHandle::new(format!("gh:rc:{}", c.id)));
+            }
+        }
+        for s in &mut discussion.review_threads {
+            if s.remote_id.is_none() && s.root_comment_id > 0 {
+                s.remote_id = Some(perch_core::RemoteId::new(format!(
+                    "gh:rc:{}",
+                    s.root_comment_id
+                )));
+            }
+            if s.handle.is_none() && s.root_comment_id > 0 {
+                s.handle = Some(perch_core::RemoteHandle::new(format!(
+                    "gh:rc:{}",
+                    s.root_comment_id
+                )));
+            }
+        }
         let head_sha = item_head_sha_on(tx, &item_id)?;
-        let threads = cached_review_threads(&discussion, &item_id, &head_sha);
+        let mut threads = cached_review_threads(&discussion, &item_id, &head_sha);
+        threads.retain(|t| t.remote.is_some());
         ingest_review_threads(tx, &item_id, &threads)?;
     }
     Ok(())
@@ -1349,6 +1343,20 @@ fn ingest_review_threads_on(
                 if let Some(found) = conn
                     .query_row(
                         "SELECT id FROM comment_threads WHERE worktree_id=?1 AND legacy_alias=?2 LIMIT 1",
+                        params![item_id, alias],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    existing = Some(found);
+                    break;
+                }
+                if let Some(found) = conn
+                    .query_row(
+                        "SELECT t.id FROM comment_threads t
+                         JOIN comment_messages m ON t.id = m.thread_id
+                         WHERE t.worktree_id=?1 AND m.worktree_id=?1 AND m.legacy_alias=?2
+                         LIMIT 1",
                         params![item_id, alias],
                         |r| r.get::<_, String>(0),
                     )
@@ -2831,6 +2839,7 @@ fn remove_draft_on(conn: &Connection, message_id: &str) -> Result<(), CacheError
     Ok(())
 }
 
+#[cfg(test)]
 /// `mark_draft_posted` on `conn`; see there.
 fn mark_draft_posted_on(
     conn: &Connection,
@@ -2854,7 +2863,9 @@ fn mark_draft_posted_on(
         [&thread_id],
         |r| r.get(0),
     )?;
-    let comment_id = perch_core::RemoteId::new(format!("test:rc:{}", comment.id));
+    let comment_id = comment.remote_id.clone().ok_or_else(|| {
+        CacheError::Corrupt(format!("posted comment {} has no remote_id", comment.id))
+    })?;
     let handle = comment
         .handle
         .clone()
@@ -3054,35 +3065,57 @@ fn mark_receipt(
     }
     let reply_handle = discussion_handle.map(perch_core::RemoteHandle::as_str);
     if opens || disc_id.is_some() || reply_handle.is_some() {
-        let saved_remote: Option<String> = conn.query_row(
-            "SELECT remote_id FROM comment_threads WHERE worktree_id=?1 AND id=?2",
+        let (saved_remote, saved_alias): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT remote_id, legacy_alias FROM comment_threads WHERE worktree_id=?1 AND id=?2",
             params![item_id, thread],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let thread_remote = if opens {
             Some(comment_id.as_str())
         } else {
             disc_id.or(saved_remote.as_deref())
         };
+        let has_canonical_remote = saved_remote
+            .as_deref()
+            .is_some_and(|old| !old.starts_with("gh:node:"));
         if let Some(target_remote) = thread_remote {
-            if saved_remote
-                .as_deref()
-                .is_some_and(|old| old != target_remote)
+            if has_canonical_remote
+                && saved_remote
+                    .as_deref()
+                    .is_some_and(|old| old != target_remote)
             {
                 return Err(CacheError::Corrupt(
                     "posted reply belongs to a different thread".into(),
                 ));
             }
         }
+        if !opens
+            && !has_canonical_remote
+            && saved_alias
+                .as_deref()
+                .is_some_and(|alias| reply_handle.is_some_and(|rh| rh != alias))
+        {
+            return Err(CacheError::Corrupt(
+                "posted reply belongs to a different thread".into(),
+            ));
+        }
+        let clear_alias = thread_remote.is_some_and(|r| !r.starts_with("gh:node:"));
         let thread_reply = reply_handle.or(thread_remote);
         conn.execute(
             "UPDATE comment_threads SET origin='github',
              remote_id=coalesce(?3, remote_id),
              root_comment_id=coalesce(?4, root_comment_id),
              reply_handle=coalesce(?5, reply_handle),
-             legacy_alias=NULL
+             legacy_alias=CASE WHEN ?6 THEN NULL ELSE legacy_alias END
              WHERE worktree_id=?1 AND id=?2",
-            params![item_id, thread, thread_remote, thread_remote, thread_reply],
+            params![
+                item_id,
+                thread,
+                thread_remote,
+                thread_remote,
+                thread_reply,
+                clear_alias
+            ],
         )?;
     }
     Ok(())
@@ -3419,12 +3452,14 @@ impl Cache {
         let mut scoped = Vec::with_capacity(threads.len());
         for thread in threads {
             let mut thread = thread.clone();
-            if thread.forge.is_empty() {
-                thread.forge = owner.clone();
-            } else if thread.forge != *owner {
-                return Err(CacheError::Corrupt(
-                    "notification belongs to a different account".into(),
-                ));
+            match &thread.forge {
+                None => thread.forge = Some(owner.clone()),
+                Some(f) if f != owner => {
+                    return Err(CacheError::Corrupt(
+                        "notification belongs to a different account".into(),
+                    ));
+                }
+                Some(_) => {}
             }
             if thread.id.starts_with("forge:") {
                 if !thread.id.starts_with(&prefix) {
@@ -4387,6 +4422,7 @@ impl Cache {
         Ok(out)
     }
 
+    #[cfg(test)]
     /// A draft is on GitHub as `comment`: it keeps its id and its author,
     /// the reader, and gains the comment's ids and place. A draft that
     /// opened its thread makes the thread point at the comment as its
@@ -4465,6 +4501,7 @@ impl Cache {
         Ok(())
     }
 
+    #[cfg(test)]
     /// A reply posted under its thread on its own, as `comment`: `m` goes
     /// in as a draft and is marked posted in one transaction, so it is
     /// never a draft that would post again.
@@ -4584,10 +4621,15 @@ impl Cache {
                             },
                             true,
                         )?;
+                        reconciled.matched.push(draft.message_id);
                     } else {
-                        mark_draft_posted_on(&tx, &draft.message_id, comment, true)?;
+                        tracing::warn!(
+                            message_id = %draft.message_id,
+                            comment_id = comment.id,
+                            "matched review comment has no remote_id; keeping draft"
+                        );
+                        reconciled.unmatched.push(draft.message_id);
                     }
-                    reconciled.matched.push(draft.message_id);
                 }
                 None => reconciled.unmatched.push(draft.message_id),
             }
@@ -6299,7 +6341,7 @@ mod tests {
     fn notification_thread(id: &str, updated_at: &str) -> Thread {
         Thread {
             id: id.into(),
-            forge: perch_core::ForgeId::default(),
+            forge: None,
             unread: true,
             local_unread: false,
             local_read: false,
@@ -8253,7 +8295,7 @@ mod tests {
         );
         let mut expected_notification = notification.clone();
         expected_notification.id = "forge:github:15".into();
-        expected_notification.forge = perch_core::ForgeId::new("github").unwrap();
+        expected_notification.forge = Some(perch_core::ForgeId::new("github").unwrap());
         assert_eq!(cache.load_threads().unwrap(), vec![expected_notification]);
         let run = cache.load_run("run-1").unwrap().unwrap();
         assert_eq!(run.status, RunStatus::Completed);
@@ -9311,7 +9353,7 @@ mod tests {
         thumbs.toggle(perch_core::reactions::ReactionKind::ThumbsUp, true);
         perch_core::discussion::ReviewComment {
             id,
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new(format!("gh:rc:{id}"))),
             handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
@@ -9381,7 +9423,7 @@ mod tests {
             (
                 "remote:9:item-pr-7:3",
                 ThreadOrigin::Remote,
-                Some("test:rc:3")
+                Some("gh:rc:3")
             )
         );
         assert_eq!(
@@ -9396,7 +9438,7 @@ mod tests {
         assert_eq!(root.author, Author::RemoteUser("rohan".into()));
         assert_eq!(
             root.remote_id.as_ref().map(perch_core::RemoteId::as_str),
-            Some("test:rc:3")
+            Some("gh:rc:3")
         );
         assert_eq!(
             root.handle.as_ref().map(perch_core::RemoteHandle::as_str),
@@ -9835,7 +9877,7 @@ mod tests {
         c.delete_draft("d1").unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(t.origin, ThreadOrigin::Remote);
-        assert_eq!(t.remote.as_ref().map(|r| r.id.as_str()), Some("test:rc:3"));
+        assert_eq!(t.remote.as_ref().map(|r| r.id.as_str()), Some("gh:rc:3"));
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["remote:9:item-pr-7:3"]);
     }
@@ -9886,7 +9928,7 @@ mod tests {
             (
                 "remote:9:item-pr-7:3",
                 ThreadOrigin::Remote,
-                Some("test:rc:4")
+                Some("gh:rc:4")
             )
         );
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
@@ -9921,7 +9963,7 @@ mod tests {
         let t = &threads[0];
         assert_eq!(
             (t.id.as_str(), t.remote.as_ref().map(|r| r.id.as_str())),
-            ("remote:9:item-pr-7:3", Some("test:rc:5"))
+            ("remote:9:item-pr-7:3", Some("gh:rc:5"))
         );
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["q1", "d1"]);
@@ -9931,7 +9973,7 @@ mod tests {
                 .remote_id
                 .as_ref()
                 .map(perch_core::RemoteId::as_str),
-            Some("test:rc:5")
+            Some("gh:rc:5")
         );
     }
 
@@ -9978,7 +10020,7 @@ mod tests {
                 .remote_id
                 .as_ref()
                 .map(perch_core::RemoteId::as_str),
-            Some("test:rc:5")
+            Some("gh:rc:5")
         );
 
         // The same copy as a refresh from GitHub would take it, as the
@@ -10023,9 +10065,9 @@ mod tests {
         let mut t = comment_thread("t1", "w");
         t.origin = ThreadOrigin::Remote;
         t.remote = Some(perch_core::RemoteThread {
-            id: perch_core::RemoteId::new("test:rc:77"),
-            root_comment_id: perch_core::RemoteId::new("test:rc:77"),
-            reply_handle: perch_core::RemoteHandle::new("test:rc:77"),
+            id: perch_core::RemoteId::new("gh:rc:77"),
+            root_comment_id: perch_core::RemoteId::new("gh:rc:77"),
+            reply_handle: perch_core::RemoteHandle::new("gh:rc:77"),
             remote_state: None,
         });
         let mut hooray = Reactions::default();
@@ -10033,7 +10075,7 @@ mod tests {
         t.messages[0] = CommentMessage {
             origin: ThreadOrigin::Remote,
             author: Author::RemoteUser("rohan".into()),
-            remote_id: Some(perch_core::RemoteId::new("test:rc:77")),
+            remote_id: Some(perch_core::RemoteId::new("gh:rc:77")),
             handle: Some(perch_core::RemoteHandle::new("PRRC_77")),
             html_url: Some("https://github.com/acme/widgets/pull/7#discussion_r77".into()),
             diff_hunk: Some("@@ -1 +1 @@".into()),
@@ -10044,7 +10086,7 @@ mod tests {
         let loaded = c.load_comment_threads("w").unwrap().pop().unwrap();
         assert_eq!(
             loaded.remote.as_ref().map(|r| r.id.as_str()),
-            Some("test:rc:77")
+            Some("gh:rc:77")
         );
         assert_eq!(loaded.messages[0], t.messages[0]);
         assert_eq!(loaded.messages[1].remote_id, None);
@@ -10116,7 +10158,7 @@ mod tests {
         let t = &threads[0];
         assert_eq!(
             (t.id.as_str(), t.remote.as_ref().map(|r| r.id.as_str())),
-            ("t1", Some("test:rc:500"))
+            ("t1", Some("gh:rc:500"))
         );
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
@@ -10132,7 +10174,7 @@ mod tests {
         );
         assert_eq!(
             posted.remote_id.as_ref().map(perch_core::RemoteId::as_str),
-            Some("test:rc:500")
+            Some("gh:rc:500")
         );
         assert!(!posted.is_draft());
         assert_eq!(posted.reactions, comment.reactions);
@@ -10180,7 +10222,7 @@ mod tests {
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(
             t.remote.as_ref().map(|r| r.id.as_str()),
-            Some("test:rc:3"),
+            Some("gh:rc:3"),
             "the thread's root is still GitHub's"
         );
         assert_eq!(
@@ -10188,7 +10230,7 @@ mod tests {
                 .remote_id
                 .as_ref()
                 .map(perch_core::RemoteId::as_str),
-            Some("test:rc:88")
+            Some("gh:rc:88")
         );
         assert_eq!(
             t.messages[1]
@@ -10247,7 +10289,7 @@ mod tests {
                 .thread_remote_id
                 .as_ref()
                 .map(perch_core::RemoteId::as_str),
-            Some("test:rc:3")
+            Some("gh:rc:3")
         );
         assert_eq!(drafts[0].thread_id, "remote:9:item-pr-7:3");
         assert_eq!(drafts[1].thread_remote_id, None);
@@ -10326,7 +10368,7 @@ mod tests {
         let by_id = |id: &str| threads.iter().find(|t| t.id == id).unwrap().clone();
         assert_eq!(
             by_id("t1").remote.as_ref().map(|r| r.id.as_str()),
-            Some("test:rc:601"),
+            Some("gh:rc:601"),
             "matched by its text"
         );
         assert_eq!(
@@ -10334,15 +10376,15 @@ mod tests {
                 .remote_id
                 .as_ref()
                 .map(perch_core::RemoteId::as_str),
-            Some("test:rc:601")
+            Some("gh:rc:601")
         );
         assert_eq!(
             by_id("t1b").remote.as_ref().map(|r| r.id.as_str()),
-            Some("test:rc:600")
+            Some("gh:rc:600")
         );
         assert_eq!(
             by_id("t2").remote.as_ref().map(|r| r.id.as_str()),
-            Some("test:rc:602")
+            Some("gh:rc:602")
         );
         assert_eq!(by_id("t3").remote, None);
         assert!(by_id("t3").messages[0].is_draft(), "kept, never dropped");
@@ -10366,6 +10408,10 @@ mod tests {
         let item = pr_item(20);
         let local = comment_thread("local-20", &item.id);
         let mut kept = discussion();
+        for c in &mut kept.review_comments {
+            c.remote_id = None;
+            c.handle = None;
+        }
         kept.review_threads = vec![perch_core::discussion::ReviewThreadState {
             remote_id: None,
             handle: Some(perch_core::RemoteHandle::new("PRRT_3")),
@@ -10431,11 +10477,22 @@ mod tests {
         let ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["remote:10:item-pr-20:3", "local-20"]);
         assert_eq!(
+            threads[0].remote.as_ref().map(|r| r.id.as_str()),
+            Some("gh:rc:3")
+        );
+        assert_eq!(
+            threads[0].messages[0]
+                .remote_id
+                .as_ref()
+                .map(perch_core::RemoteId::as_str),
+            Some("gh:rc:3")
+        );
+        assert_eq!(
             threads[0].messages[0]
                 .handle
                 .as_ref()
                 .map(perch_core::RemoteHandle::as_str),
-            Some("PRRC_3")
+            Some("gh:rc:3")
         );
         assert!(threads[0].resolved);
         assert_eq!(
@@ -11388,9 +11445,9 @@ mod tests {
         );
         let mut expected_public = public.clone();
         expected_public.id = "forge:github:7".into();
-        expected_public.forge = perch_core::ForgeId::new("github").unwrap();
+        expected_public.forge = Some(perch_core::ForgeId::new("github").unwrap());
         let mut expected_lab = t.clone();
-        expected_lab.forge = perch_core::ForgeId::new("lab").unwrap();
+        expected_lab.forge = Some(perch_core::ForgeId::new("lab").unwrap());
         assert_eq!(c.load_threads().unwrap(), vec![expected_public]);
         assert_eq!(c.load_done_threads().unwrap(), vec![expected_lab]);
         let physical: String = c
@@ -11496,7 +11553,7 @@ mod tests {
             vec![newer, plain.clone()]
         );
         let mut expected_done = done.clone();
-        expected_done.forge = perch_core::ForgeId::default();
+        expected_done.forge = None;
         assert!(c
             .notification_dismissals()
             .unwrap()
@@ -11645,13 +11702,16 @@ mod tests {
             .iter()
             .find(|t| t.id == "forge:github:7")
             .expect("public GitHub migrated to scoped id");
-        assert_eq!(gh.forge.as_str(), "github");
+        assert_eq!(
+            gh.forge.as_ref().map(perch_core::ForgeId::as_str),
+            Some("github")
+        );
 
         // Legacy gl:todo:1 coalesced into grouped gl:todo:10:mr:7 and kept local_read/restored_at.
         let lab_threads = c.load_threads_for_forge(&lab).unwrap();
         assert_eq!(lab_threads.len(), 1);
         assert_eq!(lab_threads[0].id, "forge:lab:gl:todo:10:mr:7");
-        assert_eq!(lab_threads[0].forge, lab);
+        assert_eq!(lab_threads[0].forge.as_ref(), Some(&lab));
         assert!(lab_threads[0].local_read && !lab_threads[0].unread);
         assert!(lab_threads[0].restored_at.is_some());
 
@@ -11659,7 +11719,7 @@ mod tests {
         let snoozed = c.load_snoozed_threads().unwrap();
         assert_eq!(snoozed.len(), 1);
         assert_eq!(snoozed[0].id, "forge:lab:gl:todo:10:issue:7");
-        assert_eq!(snoozed[0].forge, lab);
+        assert_eq!(snoozed[0].forge.as_ref(), Some(&lab));
         assert_eq!(snoozed[0].snoozed_until, Some(Timestamp::MAX));
 
         // Legacy done gl:todo:3 had no grouped row yet, kept its forge & stays hidden via subject fallback on next poll!
@@ -11684,7 +11744,7 @@ mod tests {
         let done = c.load_done_threads().unwrap();
         assert!(done
             .iter()
-            .any(|t| t.id == "forge:lab:gl:todo:11:issue:8" && t.forge == lab));
+            .any(|t| t.id == "forge:lab:gl:todo:11:issue:8" && t.forge.as_ref() == Some(&lab)));
         assert!(!c
             .notification_dismissals()
             .unwrap()
@@ -11829,7 +11889,7 @@ mod tests {
         let ts: Timestamp = "2026-01-01T10:00:00Z".parse().unwrap();
         let comment = perch_core::discussion::ReviewComment {
             id: 42,
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new("gh:rc:42")),
             handle: Some(perch_core::RemoteHandle::new("PRRC_42")),
             pull_request_review_id: Some(7),
             in_reply_to_id: None,
@@ -11856,7 +11916,7 @@ mod tests {
         let with_threads = Discussion {
             review_comments: vec![comment.clone()],
             review_threads: vec![perch_core::discussion::ReviewThreadState {
-                remote_id: None,
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:42")),
                 handle: Some(perch_core::RemoteHandle::new("PRRT_42")),
                 root_comment_id: 42,
                 note_ids: Vec::new(),
@@ -11938,7 +11998,7 @@ mod tests {
             review_comments: vec![
                 perch_core::discussion::ReviewComment {
                     id: 101,
-                    remote_id: None,
+                    remote_id: Some(perch_core::RemoteId::new("gh:rc:101")),
                     handle: Some(perch_core::RemoteHandle::new("PRRC_101")),
                     pull_request_review_id: Some(9),
                     in_reply_to_id: None,
@@ -11964,7 +12024,7 @@ mod tests {
                 },
                 perch_core::discussion::ReviewComment {
                     id: 102,
-                    remote_id: None,
+                    remote_id: Some(perch_core::RemoteId::new("gh:rc:102")),
                     handle: Some(perch_core::RemoteHandle::new("PRRC_102")),
                     pull_request_review_id: Some(9),
                     in_reply_to_id: None,

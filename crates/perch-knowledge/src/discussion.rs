@@ -187,22 +187,50 @@ impl CheckOutcome {
     }
 }
 
-/// For positive integer remote IDs (whether bare `"1234"` or kind-qualified
-/// `"forge:kind:1234"`), returns the trailing integer so manifest keys and
-/// thread file paths stay byte-identical across the `RemoteId` migration for
-/// resumed agent sessions. Non-numeric `RemoteId`s are kept verbatim.
+const LEGACY_NUMERIC_PREFIXES: &[&str] = &[
+    "gh:rc:",
+    "gh:ic:",
+    "gh:rev:",
+    "gl:note:",
+    "bb:comment:",
+    "bb:pr:",
+];
+
+fn is_positive_integer(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('0')
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u64>().is_ok()
+}
+
+/// For positive integer remote IDs — either bare digits (`"1234"`) or known
+/// legacy single-kind numeric prefixes (`"gh:rc:1234"`, `"gh:ic:1234"`, etc.) —
+/// returns the trailing integer so manifest keys and thread paths stay
+/// byte-identical for resumed agent sessions. Unrecognized prefixes and opaque
+/// non-numeric `RemoteId`s are kept verbatim so distinct namespaces never alias.
 fn compact_id(id: &RemoteId) -> &str {
     let raw = id.as_str();
-    let tail = raw.rsplit_once(':').map_or(raw, |(_, suffix)| suffix);
-    if !tail.is_empty()
-        && (raw == tail || !tail.starts_with('0'))
-        && tail.bytes().all(|b| b.is_ascii_digit())
-        && tail.parse::<u64>().is_ok()
-    {
-        tail
-    } else {
-        raw
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u64>().is_ok() {
+        return raw;
     }
+    if let Some(suffix) = LEGACY_NUMERIC_PREFIXES
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix))
+    {
+        if is_positive_integer(suffix) {
+            return suffix;
+        }
+    }
+    raw
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 fn heading_id(id: &RemoteId) -> String {
@@ -237,9 +265,15 @@ impl EntryKey {
     }
 }
 
-/// `threads/r1234.md` (with path-unsafe characters sanitized for opaque IDs).
+/// `threads/r1234.md` for legacy positive integer IDs; for arbitrary opaque
+/// IDs, a bounded path-safe sanitized prefix plus a 64-bit hash of the raw ID
+/// so distinct IDs never collide or exceed filename limits.
 pub fn thread_file(root_id: &RemoteId) -> String {
-    let safe: String = strip_format_chars(compact_id(root_id))
+    let compact = compact_id(root_id);
+    if !compact.is_empty() && compact.len() <= 64 && compact.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("threads/r{compact}.md");
+    }
+    let sanitized: String = strip_format_chars(root_id.as_str())
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
@@ -248,9 +282,14 @@ pub fn thread_file(root_id: &RemoteId) -> String {
                 '_'
             }
         })
+        .take(48)
         .collect();
-    let safe = if safe.is_empty() { "unknown" } else { &safe };
-    format!("threads/r{safe}.md")
+    let hash = fnv1a_64(root_id.as_str().as_bytes());
+    if sanitized.is_empty() {
+        format!("threads/r_{hash:016x}.md")
+    } else {
+        format!("threads/r{sanitized}_{hash:016x}.md")
+    }
 }
 
 fn reply_key(id: &RemoteId) -> String {
@@ -1093,18 +1132,19 @@ mod tests {
         });
         let files = render(&custom);
         let expected_path = thread_file(&RemoteId::new("test:opaque/thread-1"));
-        assert_eq!(expected_path, "threads/rtest_opaque_thread-1.md");
+        assert!(expected_path.starts_with("threads/rtest_opaque_thread-1_"));
+        assert!(expected_path.ends_with(".md"));
         assert!(files.contains_key(&expected_path));
         assert!(files["INDEX.md"].contains(&expected_path));
 
         // Numeric and kind-qualified positive integers keep legacy paths & reply keys.
         assert_eq!(thread_file(&RemoteId::new("1234")), "threads/r1234.md");
         assert_eq!(
-            thread_file(&RemoteId::new("test:rc:1234")),
+            thread_file(&RemoteId::new("gh:rc:1234")),
             "threads/r1234.md"
         );
         assert_eq!(reply_key(&RemoteId::new("1240")), "reply:1240");
-        assert_eq!(reply_key(&RemoteId::new("test:rc:1240")), "reply:1240");
+        assert_eq!(reply_key(&RemoteId::new("gh:rc:1240")), "reply:1240");
         assert_eq!(
             reply_key(&RemoteId::new("test:opaque/reply-1")),
             "reply:test:opaque/reply-1"
@@ -1117,6 +1157,41 @@ mod tests {
         assert_eq!(
             before.reply_change(&edited.threads[2].messages[0]),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn thread_file_avoids_collisions_case_aliasing_empty_and_overlong_ids() {
+        assert_ne!(
+            thread_file(&RemoteId::new("x:a:5")),
+            thread_file(&RemoteId::new("x:b:5"))
+        );
+        let p1 = thread_file(&RemoteId::new("a:b/c"));
+        let p2 = thread_file(&RemoteId::new("a_b_c"));
+        let p3 = thread_file(&RemoteId::new("a:b:c"));
+        assert_ne!(p1, p2);
+        assert_ne!(p2, p3);
+        assert_ne!(p1, p3);
+
+        // Preserve collision resistance on case-insensitive filesystems.
+        assert_ne!(
+            thread_file(&RemoteId::new("AbC")),
+            thread_file(&RemoteId::new("abc"))
+        );
+
+        let empty = thread_file(&RemoteId::new(""));
+        assert!(empty.starts_with("threads/r_"));
+        assert!(empty.ends_with(".md"));
+
+        let long_id = "z".repeat(400);
+        let long_path = thread_file(&RemoteId::new(&long_id));
+        let basename = long_path.strip_prefix("threads/").unwrap();
+        assert!(long_path.starts_with("threads/r"));
+        assert!(long_path.ends_with(".md"));
+        assert!(
+            basename.len() <= 255,
+            "basename too long: {}",
+            basename.len()
         );
     }
 }

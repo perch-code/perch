@@ -4292,7 +4292,7 @@ mod tests {
             .unwrap();
         let comment = perch_core::discussion::ReviewComment {
             id: 500,
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new("gh:rc:500")),
             handle: Some(perch_core::RemoteHandle::new("PRRC_500")),
             pull_request_review_id: Some(9),
             in_reply_to_id: None,
@@ -4329,7 +4329,7 @@ mod tests {
                 .remote
                 .as_ref()
                 .map(|r| r.id.as_str()),
-            Some("test:rc:500")
+            Some("gh:rc:500")
         );
 
         // Deleted on github.com.

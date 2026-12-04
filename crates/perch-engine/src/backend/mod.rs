@@ -13429,13 +13429,13 @@ async fn submit_open_pull_request_review(
     true
 }
 
-/// A draft is on GitHub as `comment`; the cache says so. A cache that
-/// cannot is a warning: the comment is up, and the next refresh lists it
-/// beside the draft rather than losing either.
 fn handle_numeric_id(id: &perch_core::RemoteId) -> Option<u64> {
     id.as_str().rsplit(':').next()?.parse().ok()
 }
 
+/// A draft is on GitHub as `comment`; the cache says so. A cache that
+/// cannot is a warning: the comment is up, and the next refresh lists it
+/// beside the draft rather than losing either.
 fn draft_handle(
     subject: &perch_core::SubjectKey,
     draft: &DraftRow,
@@ -17383,7 +17383,7 @@ fn new_activity_notice(count: usize) -> String {
 /// single-thread endpoint never says.
 fn revised(mut now: Thread, held: &Thread) -> Thread {
     now.id.clone_from(&held.id);
-    if !held.forge.is_empty() {
+    if held.forge.is_some() {
         now.forge.clone_from(&held.forge);
     }
     now.last_read_at = now.last_read_at.or(held.last_read_at);
@@ -17425,7 +17425,7 @@ impl NotificationRoutes {
         if self.routes.for_repo(repo)? != source {
             return None;
         }
-        thread.forge = source.clone();
+        thread.forge = Some(source.clone());
         let prefix = format!("forge:{source}:");
         if !thread.id.starts_with(&prefix) {
             thread.id = format!("{prefix}{}", thread.id);
@@ -17434,14 +17434,14 @@ impl NotificationRoutes {
     }
 
     /// Validate both the owning forge and the current route before dispatch.
-    /// Legacy in-memory fixtures with an empty `forge` resolve only on an
+    /// Legacy in-memory fixtures with an absent `forge` resolve only on an
     /// unambiguous single-account host.
     fn origin<'a>(&self, thread: &'a Thread) -> Option<(&perch_core::ForgeId, &'a str)> {
         let repo = &thread.repository.key;
         let owner = self.routes.for_repo(repo)?;
         let scoped_prefix = format!("forge:{owner}:");
-        let native = if !thread.forge.is_empty() {
-            if thread.forge != *owner {
+        let native = if let Some(forge) = thread.forge.as_ref() {
+            if forge != owner {
                 return None;
             }
             thread
@@ -26160,7 +26160,7 @@ mod tests {
     pub(super) fn thread(id: &str, title: &str) -> Thread {
         Thread {
             id: id.into(),
-            forge: perch_core::ForgeId::default(),
+            forge: None,
             unread: true,
             local_unread: false,
             local_read: false,
@@ -27041,7 +27041,7 @@ mod tests {
             cache.dismiss_notification(&scoped).unwrap();
             let held = cache.load_done_threads().unwrap();
             assert_eq!(held[0].id, format!("forge:first:{id}"));
-            assert_eq!(held[0].forge, first_id);
+            assert_eq!(held[0].forge.as_ref(), Some(&first_id));
             assert!(second.origin(&held[0]).is_none());
             assert_eq!(first.origin(&held[0]).unwrap().1, id);
         }
@@ -27420,7 +27420,7 @@ mod tests {
         assert_eq!(still_pending.len(), 2);
         assert!(still_pending.iter().all(|r| r.local_read && !r.unread));
         let mut legacy = work_row.clone();
-        legacy.forge = Default::default();
+        legacy.forge = None;
         legacy.id = "gl:todo:7".into();
         assert!(send_notification_read(&ctx, &legacy).await.is_err());
 
@@ -28181,7 +28181,7 @@ mod tests {
 
         done_notifications(&ctx, held, left).await;
         assert_eq!(asked(), ["GET /notifications/threads/7"], "and no Done");
-        newer.forge = perch_core::ForgeId::new("github").unwrap();
+        newer.forge = Some(perch_core::ForgeId::new("github").unwrap());
         newer.last_read_at = marked.last_read_at;
         newer.subject_snapshot = marked.subject_snapshot.clone();
         let inbox = vec![newer.clone(), eight.clone()];
@@ -36936,7 +36936,7 @@ read eof || true
         refresh(&ctx, NotificationPollMode::Conditional).await;
         let mut expected = incoming;
         expected.id = "forge:github:8".into();
-        expected.forge = perch_core::ForgeId::new("github").unwrap();
+        expected.forge = Some(perch_core::ForgeId::new("github").unwrap());
         assert_eq!(*ctx.notifications.lock().unwrap(), vec![expected]);
     }
 
@@ -38612,7 +38612,7 @@ read eof || true
         );
         let mut expected = incoming;
         expected.id = "forge:github:8".into();
-        expected.forge = perch_core::ForgeId::new("github").unwrap();
+        expected.forge = Some(perch_core::ForgeId::new("github").unwrap());
         assert_eq!(*ctx.notifications.lock().unwrap(), vec![expected]);
         assert_eq!(
             ctx.forge_for_repo(&"a/b".parse().unwrap())

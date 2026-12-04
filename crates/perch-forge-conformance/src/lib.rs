@@ -613,17 +613,30 @@ pub async fn assert_discussion_write_contract(
     key: &SubjectKey,
     anchor: perch_forge::DiffAnchor,
 ) {
-    use perch_core::{CommentKind, Discussion, RemoteHandle, RemoteId};
+    use perch_core::{CommentRef, Discussion, RemoteHandle};
     use perch_forge::{InlineCommentDraft, PostedCommentData, ReviewSubmission, ReviewVerdict};
-    let find_ref =
-        |read: &Discussion, id: &RemoteId, handle: Option<&RemoteHandle>, kind: CommentKind| {
-            let key_str = handle
-                .map(RemoteHandle::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id.as_str());
-            read.comment_ref(key, key_str, kind)
-                .unwrap_or_else(|| panic!("missing fetched ref for {kind:?} {id} (key={key_str})"))
-        };
+    let find_ref = |read: &Discussion, receipt: &CommentRef| {
+        let match_key = receipt
+            .handle
+            .as_ref()
+            .map(RemoteHandle::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| receipt.native_id.map(|n| n.to_string()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "receipt for {:?} {:?} must carry native_id or handle",
+                    receipt.kind, receipt.comment_id
+                )
+            });
+        read.comment_ref(key, &match_key, receipt.kind)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing fetched ref for {:?} {} (lookup={match_key})",
+                    receipt.kind, receipt.comment_id
+                )
+            })
+    };
     let posted = forge
         .create_inline_comment(
             key,
@@ -641,15 +654,15 @@ pub async fn assert_discussion_write_contract(
     assert_eq!(posted.target.native_id, Some(root.id));
     assert_eq!(posted.target.subject, *key);
     let read = forge.fetch_discussion(key).await.unwrap();
-    let remote = find_ref(
-        &read,
-        root.remote_id.as_ref().unwrap_or(&posted.target.comment_id),
-        root.handle.as_ref(),
-        posted.target.kind,
-    );
+    let mut posted_lookup = posted.target.clone();
+    if posted_lookup.handle.is_none() {
+        posted_lookup.handle = root.handle.clone();
+    }
+    let remote = find_ref(&read, &posted_lookup);
     assert_eq!(remote.comment_id, posted.target.comment_id);
     let thread = remote.discussion.unwrap();
     assert_eq!(thread.subject, *key);
+    assert_eq!(thread.discussion_id, Some(posted.target.comment_id.clone()));
     let reply = forge
         .reply_to_discussion(&thread, "contract reply")
         .await
@@ -657,16 +670,15 @@ pub async fn assert_discussion_write_contract(
     assert_eq!(reply.target.subject, *key);
     assert_ne!(reply.target.native_id, posted.target.native_id);
     let reply_handle = match &reply.data {
-        Some(PostedCommentData::Inline(c)) => c.handle.as_ref(),
+        Some(PostedCommentData::Inline(c)) => c.handle.clone(),
         _ => None,
     };
     let read = forge.fetch_discussion(key).await.unwrap();
-    let reply_ref = find_ref(
-        &read,
-        &reply.target.comment_id,
-        reply_handle,
-        reply.target.kind,
-    );
+    let mut reply_lookup = reply.target.clone();
+    if reply_lookup.handle.is_none() {
+        reply_lookup.handle = reply_handle;
+    }
+    let reply_ref = find_ref(&read, &reply_lookup);
     assert_eq!(reply_ref.comment_id, reply.target.comment_id);
     assert!(forge.set_discussion_resolved(&thread, true).await.unwrap());
     let edited = forge
@@ -691,16 +703,15 @@ pub async fn assert_discussion_write_contract(
         .unwrap();
     assert_eq!(conv.target.subject, *key);
     let conv_handle = match &conv.data {
-        Some(PostedCommentData::Conversation(c)) => c.handle.as_ref(),
+        Some(PostedCommentData::Conversation(c)) => c.handle.clone(),
         _ => None,
     };
     let read = forge.fetch_discussion(key).await.unwrap();
-    let conv_ref = find_ref(
-        &read,
-        &conv.target.comment_id,
-        conv_handle,
-        CommentKind::Conversation,
-    );
+    let mut conv_lookup = conv.target.clone();
+    if conv_lookup.handle.is_none() {
+        conv_lookup.handle = conv_handle;
+    }
+    let conv_ref = find_ref(&read, &conv_lookup);
     assert_eq!(conv_ref.comment_id, conv.target.comment_id);
 
     let submitted = forge
@@ -718,36 +729,39 @@ pub async fn assert_discussion_write_contract(
         )
         .await
         .unwrap();
+    assert!(
+        submitted.target.is_some() || submitted.summary.is_some(),
+        "submitted review must return target or summary receipt"
+    );
     let read = forge.fetch_discussion(key).await.unwrap();
     if let Some(target) = &submitted.target {
-        let rev_handle = submitted.review.as_ref().and_then(|r| r.handle.as_ref());
-        let fetched = find_ref(&read, &target.comment_id, rev_handle, CommentKind::Review);
+        let mut target_lookup = target.clone();
+        if target_lookup.handle.is_none() {
+            target_lookup.handle = submitted.review.as_ref().and_then(|r| r.handle.clone());
+        }
+        let fetched = find_ref(&read, &target_lookup);
         assert_eq!(fetched.comment_id, target.comment_id);
     }
     if let Some(summary) = &submitted.summary {
-        let sum_handle = match &summary.data {
-            Some(PostedCommentData::Conversation(c)) => c.handle.as_ref(),
-            _ => None,
-        };
-        let fetched = find_ref(
-            &read,
-            &summary.target.comment_id,
-            sum_handle,
-            CommentKind::Conversation,
-        );
+        let mut sum_lookup = summary.target.clone();
+        if sum_lookup.handle.is_none() {
+            sum_lookup.handle = match &summary.data {
+                Some(PostedCommentData::Conversation(c)) => c.handle.clone(),
+                _ => None,
+            };
+        }
+        let fetched = find_ref(&read, &sum_lookup);
         assert_eq!(fetched.comment_id, summary.target.comment_id);
     }
     for comment in &submitted.comments {
-        let handle = match &comment.data {
-            Some(PostedCommentData::Inline(c)) => c.handle.as_ref(),
-            _ => None,
-        };
-        let fetched = find_ref(
-            &read,
-            &comment.target.comment_id,
-            handle,
-            comment.target.kind,
-        );
+        let mut comment_lookup = comment.target.clone();
+        if comment_lookup.handle.is_none() {
+            comment_lookup.handle = match &comment.data {
+                Some(PostedCommentData::Inline(c)) => c.handle.clone(),
+                _ => None,
+            };
+        }
+        let fetched = find_ref(&read, &comment_lookup);
         assert_eq!(fetched.comment_id, comment.target.comment_id);
     }
 }

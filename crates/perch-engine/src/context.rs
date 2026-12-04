@@ -82,10 +82,29 @@ pub fn archive(
             created_at: comment.created_at,
         })
         .collect();
+    let message_id_fallback = |row_id: &str, handle: Option<&perch_core::RemoteHandle>| {
+        row_id
+            .rsplit(':')
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .map(RemoteId::new)
+            .or_else(|| handle.map(|h| RemoteId::new(h.as_str())))
+    };
     let threads = review_threads_of(discussion, item_id, head_sha)
         .into_iter()
         .filter_map(|thread| {
-            let root_id = thread.remote.as_ref()?.root_comment_id.clone();
+            let root_id = thread
+                .remote
+                .as_ref()
+                .map(|r| r.root_comment_id.clone())
+                .or_else(|| {
+                    thread.messages.iter().find_map(|m| {
+                        m.remote_id
+                            .clone()
+                            .or_else(|| message_id_fallback(&m.id, m.handle.as_ref()))
+                    })
+                })
+                .or_else(|| message_id_fallback(&thread.id, None))?;
             let anchor = thread.anchor.as_ref()?;
             Some(ThreadEntry {
                 root_id,
@@ -108,7 +127,9 @@ pub fn archive(
                             return None;
                         };
                         Some(Post {
-                            id: message.remote_id.clone()?,
+                            id: message.remote_id.clone().or_else(|| {
+                                message_id_fallback(&message.id, message.handle.as_ref())
+                            })?,
                             author: login.clone(),
                             body: message.body.clone(),
                             created_at: message.created_at,

@@ -833,3 +833,173 @@ fn v45_to_v46_migrates_forges_preserves_rest_state_and_adopts_v43_node_only_rows
     assert_eq!(n.messages[1].id, "m-node-draft");
     assert_eq!(n.messages[1].run.as_ref().unwrap().id, "run-v43-node");
 }
+
+#[test]
+fn mark_receipt_adopts_migrated_v43_node_only_thread_before_any_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cache.db");
+    let gh;
+    {
+        let cache = Cache::open(&file, None).unwrap();
+        (gh, _) = same_numbers(&cache);
+        downgrade_comments_to_v43(&cache);
+        cache.conn.execute(
+            "INSERT INTO comment_threads(id,worktree_id,origin,github_id,remote_id,node_id,created_at)
+             VALUES ('t-node',?1,'github',NULL,NULL,'PRRT_43','2026-09-18T09:00:00Z')",
+            [&gh.id],
+        ).unwrap();
+        cache.conn.execute_batch(
+            "INSERT INTO comment_messages(id,thread_id,origin,github_id,remote_id,node_id,author_kind,body,created_at)
+             VALUES ('m-node','t-node','github',NULL,NULL,'PRRC_43','github_user','root','2026-09-18T09:00:00Z'),
+                    ('m-draft-1','t-node','github',NULL,NULL,NULL,'user','reply one','2026-09-18T09:05:00Z'),
+                    ('m-draft-2','t-node','github',NULL,NULL,NULL,'user','reply two','2026-09-18T09:06:00Z');"
+        ).unwrap();
+    }
+    let cache = Cache::open(&file, None).unwrap();
+
+    // First post carries only the thread node handle (no discussion root ID yet):
+    // must keep `legacy_alias` intact so refresh or a later receipt can still match.
+    let sub = subject(&gh);
+    let opaque_only_reply = CommentRef {
+        subject: sub.clone(),
+        comment_id: RemoteId::new("gh:rc:431"),
+        handle: Some(RemoteHandle::new("PRRC_431")),
+        native_id: Some(431),
+        kind: CommentKind::Line,
+        discussion: Some(DiscussionHandle {
+            subject: sub.clone(),
+            discussion_id: None,
+            root_comment_id: None,
+            handle: Some(RemoteHandle::new("PRRT_43")),
+        }),
+    };
+    cache
+        .mark_remote_draft_posted(&gh.id, "m-draft-1", &opaque_only_reply, None, None, false)
+        .unwrap();
+    let alias_after_opaque: Option<String> = cache
+        .conn
+        .query_row(
+            "SELECT legacy_alias FROM comment_threads WHERE id='t-node'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(alias_after_opaque.as_deref(), Some("PRRT_43"));
+
+    // Posting with a mismatched thread node handle while `remote_id` is still None must fail.
+    let wrong_thread_reply = CommentRef {
+        comment_id: RemoteId::new("gh:rc:999"),
+        handle: Some(RemoteHandle::new("PRRC_999")),
+        native_id: Some(999),
+        discussion: Some(DiscussionHandle {
+            subject: sub.clone(),
+            discussion_id: None,
+            root_comment_id: None,
+            handle: Some(RemoteHandle::new("PRRT_OTHER")),
+        }),
+        ..opaque_only_reply.clone()
+    };
+    assert!(matches!(
+        cache.mark_remote_draft_posted(&gh.id, "m-draft-2", &wrong_thread_reply, None, None, false),
+        Err(CacheError::Corrupt(_))
+    ));
+
+    // Posting with the thread root ID adopts the migrated v43 thread and clears `legacy_alias`.
+    let resolving_reply = CommentRef {
+        comment_id: RemoteId::new("gh:rc:432"),
+        handle: Some(RemoteHandle::new("PRRC_432")),
+        native_id: Some(432),
+        discussion: Some(DiscussionHandle {
+            subject: sub,
+            discussion_id: Some(RemoteId::new("gh:rc:430")),
+            root_comment_id: Some(430),
+            handle: Some(RemoteHandle::new("PRRT_43")),
+        }),
+        ..opaque_only_reply
+    };
+    cache
+        .mark_remote_draft_posted(&gh.id, "m-draft-2", &resolving_reply, None, None, false)
+        .unwrap();
+    let (adopted_remote, alias_after_adopt): (Option<String>, Option<String>) = cache
+        .conn
+        .query_row(
+            "SELECT remote_id, legacy_alias FROM comment_threads WHERE id='t-node'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(adopted_remote.as_deref(), Some("gh:rc:430"));
+    assert_eq!(alias_after_adopt, None);
+    let t = cache.load_comment_threads(&gh.id).unwrap().remove(0);
+    assert_eq!(t.id, "t-node");
+    assert_eq!(t.remote.as_ref().unwrap().id.as_str(), "gh:rc:430");
+}
+
+#[test]
+fn rest_only_first_refresh_adopts_migrated_v43_node_only_thread_and_keeps_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cache.db");
+    let gh;
+    {
+        let cache = Cache::open(&file, None).unwrap();
+        (gh, _) = same_numbers(&cache);
+        downgrade_comments_to_v43(&cache);
+        // Thread row lacks `node_id`; only the root message row carried `PRRC_43`.
+        cache.conn.execute(
+            "INSERT INTO comment_threads(id,worktree_id,origin,github_id,remote_id,node_id,created_at)
+             VALUES ('t-node',?1,'github',NULL,NULL,NULL,'2026-09-18T09:00:00Z')",
+            [&gh.id],
+        ).unwrap();
+        cache.conn.execute_batch(
+            "INSERT INTO comment_messages(id,thread_id,origin,github_id,remote_id,node_id,author_kind,body,created_at)
+             VALUES ('m-node','t-node','github',NULL,NULL,'PRRC_43','github_user','root','2026-09-18T09:00:00Z'),
+                    ('m-node-draft','t-node','github',NULL,NULL,NULL,'user','my draft','2026-09-18T09:05:00Z');"
+        ).unwrap();
+    }
+    let cache = Cache::open(&file, None).unwrap();
+
+    // REST-only refresh (`remote_state: None`) matches `comment_messages.legacy_alias = 'PRRC_43'`.
+    let rest_thread = CommentThread {
+        id: "remote:9:item-pr-7:430".into(),
+        worktree_id: gh.id.clone(),
+        origin: ThreadOrigin::Remote,
+        remote: Some(perch_core::RemoteThread {
+            id: RemoteId::new("gh:rc:430"),
+            root_comment_id: RemoteId::new("gh:rc:430"),
+            reply_handle: RemoteHandle::new("gh:rc:430"),
+            remote_state: None,
+        }),
+        anchor: None,
+        outdated: false,
+        resolved: false,
+        can_resolve: false,
+        created_at: stamp_of("2026-09-18T09:00:00Z"),
+        messages: vec![CommentMessage {
+            id: "remote:9:item-pr-7:430".into(),
+            thread_id: "remote:9:item-pr-7:430".into(),
+            origin: ThreadOrigin::Remote,
+            author: Author::RemoteUser("alice".into()),
+            body: "root updated".into(),
+            created_at: stamp_of("2026-09-18T09:00:00Z"),
+            run: None,
+            remote_id: Some(RemoteId::new("gh:rc:430")),
+            handle: Some(RemoteHandle::new("PRRC_43")),
+            html_url: None,
+            diff_hunk: None,
+            reactions: Reactions::default(),
+        }],
+    };
+    ingest_review_threads(&cache.conn, &gh.id, &[rest_thread]).unwrap();
+
+    let after = cache.load_comment_threads(&gh.id).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, "t-node");
+    assert_eq!(after[0].remote.as_ref().unwrap().id.as_str(), "gh:rc:430");
+    assert_eq!(after[0].messages[0].id, "m-node");
+    assert_eq!(after[0].messages[0].body, "root updated");
+    assert_eq!(after[0].messages[1].id, "m-node-draft");
+    assert!(after[0].messages[1].is_draft());
+    let drafts = cache.load_drafts(&gh.id).unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].message_id, "m-node-draft");
+}

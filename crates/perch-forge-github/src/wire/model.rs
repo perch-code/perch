@@ -38,7 +38,7 @@ impl NotificationPayload {
         let repository = thread.repository.into_repository(host)?;
         Ok(Thread {
             id: thread.id,
-            forge: perch_core::ForgeId::default(),
+            forge: None,
             unread: thread.unread,
             local_unread: false,
             local_read: false,
@@ -189,7 +189,7 @@ mod tests {
     fn thread_with_url(url: Option<&str>) -> Thread {
         Thread {
             id: "1".into(),
-            forge: perch_core::ForgeId::default(),
+            forge: None,
             unread: true,
             local_unread: false,
             local_read: false,
