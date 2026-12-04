@@ -273,3 +273,116 @@ async fn an_exact_page_costs_one_more_empty_request_and_nothing_else() {
     let d = gh.fetch_discussion("a/b", 1).await.unwrap();
     assert_eq!(d.comments.len(), 100);
 }
+
+#[tokio::test]
+async fn issue_discussion_revalidates_comments_and_preserves_usable_partial_reads() {
+    use perch_core::{ForgeId, ItemKind, RepoKey, SubjectKey};
+    use perch_forge::{Conditional, Forge, IssueForge};
+    use perch_forge_github::GitHubForge;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mode = Arc::new(AtomicUsize::new(0));
+    let reading = mode.clone();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let issue_gets = gets.clone();
+    let server = std::thread::spawn(move || {
+        // Every read gets the issue, comments, timeline, and node permissions.
+        for stream in listener.incoming().take(24) {
+            let mut stream = stream.unwrap();
+            let (path, body) = read_request(&mut stream).unwrap();
+            let mode = reading.load(Ordering::Acquire);
+            let result = if path == "/repos/acme/widget/issues/1" {
+                issue_gets.fetch_add(1, Ordering::Relaxed);
+                r#"{"number":1,"node_id":"I_1","updated_at":"2026-09-15T23:50:00Z"}"#.into()
+            } else if path.starts_with("/repos/acme/widget/issues/1/comments?") {
+                if mode < 2 {
+                    page(vec![comment(1)])
+                } else {
+                    page(vec![comment(1), comment(2)])
+                }
+            } else if path.starts_with("/repos/acme/widget/issues/1/timeline?") {
+                if mode == 4 {
+                    "{}".into()
+                } else {
+                    "[]".into()
+                }
+            } else if path == "/graphql" {
+                if mode == 0 || mode == 3 {
+                    r#"{"errors":[{"message":"node lookup unavailable"}]}"#.into()
+                } else if mode == 4 {
+                    r#"{"data":{"nodes":[{"viewerCanUpdate":true},{},{}]}}"#.into()
+                } else {
+                    reactions_for(&body)
+                }
+            } else {
+                panic!("unexpected request {path}")
+            };
+            respond(&mut stream, &result);
+        }
+    });
+    let key = SubjectKey::new(
+        RepoKey::new("ghe.example", "acme/widget").unwrap(),
+        ItemKind::Issue,
+        1,
+    );
+    let forge = GitHubForge::new(
+        ForgeId::new("work").unwrap(),
+        "ghe.example",
+        Arc::new(GitHub::with_base_uri("t", &base).unwrap()),
+    );
+    let Conditional::Changed {
+        value,
+        validator: None,
+    } = forge
+        .fetch_discussion_conditional(&key, None)
+        .await
+        .unwrap()
+    else {
+        panic!("partial discussion must be usable and retried")
+    };
+    assert_eq!(value.comments.len(), 1);
+    mode.store(1, Ordering::Release);
+    let Conditional::Changed {
+        validator: Some(tag),
+        ..
+    } = forge
+        .fetch_discussion_conditional(&key, None)
+        .await
+        .unwrap()
+    else {
+        panic!("complete discussion needs a validator")
+    };
+    assert!(matches!(
+        forge
+            .fetch_discussion_conditional(&key, Some(&tag))
+            .await
+            .unwrap(),
+        Conditional::Unchanged
+    ));
+    mode.store(2, Ordering::Release);
+    let Conditional::Changed {
+        value,
+        validator: Some(next),
+    } = forge
+        .fetch_discussion_conditional(&key, Some(&tag))
+        .await
+        .unwrap()
+    else {
+        panic!("new comment must update the discussion")
+    };
+    assert_eq!(value.comments.len(), 2);
+    assert_ne!(tag, next);
+    mode.store(3, Ordering::Release);
+    assert!(forge
+        .fetch_discussion_conditional(&key, Some(&next))
+        .await
+        .is_err());
+    mode.store(4, Ordering::Release);
+    let before = gets.load(Ordering::Relaxed);
+    let view = forge.fetch_issue_view(&key).await.unwrap();
+    assert!(view.body_rights_authoritative && view.issue.viewer_can_update);
+    assert_eq!(view.discussion.unwrap().comments.len(), 2);
+    assert_eq!(gets.load(Ordering::Relaxed) - before, 1);
+    server.join().unwrap();
+}

@@ -298,6 +298,11 @@ The same `.access` and `.tls` settings shown above apply to GitHub Enterprise.
 A CA file can contain several PEM certificates. Set both `client_cert` and
 `client_key` for mutual TLS.
 
+For GitLab served under a path such as `https://git.example.com/gitlab`,
+set `host = "git.example.com"` and `web_base_path = "/gitlab"`. Perch uses
+that prefix for web links, HTTPS clone URLs and the default REST endpoint.
+Set `ssh_port` if GitLab advertises a separate SSH port.
+
 The legacy `github_host` setting creates an Enterprise provider that runs
 `gh auth token --hostname <host>`. Public GitHub credentials stay with the
 `github.com` provider. To select another credential source, declare the

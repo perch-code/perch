@@ -145,13 +145,18 @@ async fn start_mock_gitlab(
                 } else if method == "GET" && path.contains("/merge_requests/42/pipelines") {
                     (
                         "200 OK",
-                        r#"[{"id":9001,"status":"success","web_url":"https://gitlab.internal.example/org/storage/r2/worker/-/pipelines/9001"}]"#,
+                        r#"[{"id":9001,"sha":"head111","status":"success","web_url":"https://gitlab.internal.example/org/storage/r2/worker/-/pipelines/9001"}]"#,
                     )
                 } else if method == "GET" && path.contains("/pipelines/9001/jobs") {
                     (
                         "200 OK",
                         r#"[{"name":"cargo-test","stage":"test","status":"success","web_url":"https://gitlab.internal.example/job/1"}]"#,
                     )
+                } else if method == "GET"
+                    && (path.contains("/pipelines/9001/bridges")
+                        || path.contains("/merge_requests/42/reviewers"))
+                {
+                    ("200 OK", "[]")
                 } else if method == "GET" && path.starts_with("/api/v4/todos") {
                     (
                         "200 OK",
@@ -336,4 +341,465 @@ async fn gitlab_submit_review_falls_back_to_direct_discussions_when_draft_notes_
     assert_eq!(bulk_publishes.load(Ordering::SeqCst), 0);
     assert_eq!(approvals.load(Ordering::SeqCst), 0);
     server.abort();
+}
+
+mod reads {
+    use super::*;
+    use perch_core::{CheckRunState, CheckState, ReviewDecision};
+    use perch_forge::{Conditional, ForgeError};
+
+    #[test]
+    fn adapter_scopes_media_credentials_to_its_api_and_web_mounts() {
+        let mut config = gitlab_config("https://gitlab.internal.example/tools/git/api/v4".into());
+        config.web_base_path = Some("/tools/git".into());
+        let forge = GitLabForge::from_config(&config).unwrap();
+        for (path, expected) in [
+            ("/tools/git/uploads/image", true),
+            ("/tools/gitlab/image", false),
+            ("/other/image", false),
+        ] {
+            assert_eq!(
+                forge.authenticates_media(&format!("https://gitlab.internal.example{path}")),
+                expected
+            );
+        }
+        for mount in ["//foreign.example", "/x/../sibling", "/x%2f.."] {
+            config.web_base_path = Some(mount.into());
+            assert!(GitLabForge::from_config(&config).is_err());
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        headers: &'static str,
+        body: String,
+    }
+
+    impl Reply {
+        fn json(body: impl Into<String>) -> Self {
+            Self {
+                status: 200,
+                headers: "",
+                body: body.into(),
+            }
+        }
+
+        fn with_headers(mut self, headers: &'static str) -> Self {
+            self.headers = headers;
+            self
+        }
+
+        fn status(code: u16) -> Self {
+            Self {
+                status: code,
+                ..Self::json("{}")
+            }
+        }
+    }
+
+    struct Server(tokio::task::JoinHandle<()>);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn mock(
+        respond: impl Fn(&str, &str) -> Reply + Send + Sync + 'static,
+    ) -> (GitLabForge, Server) {
+        mock_with(|_| (), respond).await
+    }
+
+    async fn mock_with(
+        configure: impl FnOnce(&mut ForgeConfig),
+        respond: impl Fn(&str, &str) -> Reply + Send + Sync + 'static,
+    ) -> (GitLabForge, Server) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let respond = Arc::new(respond);
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let respond = respond.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 4096];
+                    while !request.windows(4).any(|s| s == b"\r\n\r\n") {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend(&chunk[..n]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let path = request.split_ascii_whitespace().nth(1).unwrap();
+                    let reply = respond(path, &request.to_ascii_lowercase());
+                    let wire = format!(
+                        "HTTP/1.1 {} result\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.status,
+                        reply.headers,
+                        reply.body.len(),
+                        reply.body
+                    );
+                    let _ = socket.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+        let mut config = gitlab_config(format!("http://{addr}/api/v4"));
+        config.access = None;
+        configure(&mut config);
+        (GitLabForge::from_config(&config).unwrap(), Server(task))
+    }
+
+    fn key(kind: ItemKind, n: u64) -> SubjectKey {
+        SubjectKey::new(
+            RepoKey::new("gitlab.internal.example", "Team/Sub/Proj").unwrap(),
+            kind,
+            n,
+        )
+    }
+
+    fn changed<T>(read: Conditional<T>) -> (T, String) {
+        let Conditional::Changed {
+            value,
+            validator: Some(validator),
+        } = read
+        else {
+            panic!("expected a changed read with a validator")
+        };
+        (value, validator)
+    }
+
+    #[tokio::test]
+    async fn conditional_reads_include_the_issue_body_and_all_discussion_pages() {
+        let version = Arc::new(AtomicUsize::new(0));
+        let epoch = version.clone();
+        let (forge, _server) = mock(move |path, headers| {
+            let resource = path.strip_prefix("/api/v4/projects/Team%2FSub%2FProj/").unwrap();
+            match resource {
+                "merge_requests/42" if headers.contains("if-none-match: \"mr1\"") => Reply::status(304),
+                "merge_requests/42" => Reply::json(r#"{"iid":42,"title":"PR","description":"MR body"}"#).with_headers("ETag: \"mr1\"\r\n"),
+                "issues/42" if headers.contains("if-none-match: \"issue1\"") => Reply::status(304),
+                "issues/42" => Reply::json(r#"{"iid":42,"description":"Issue body","web_url":"https://gitlab.internal.example/Team/Sub/Proj/-/issues/42"}"#).with_headers("ETag: \"issue1\"\r\n"),
+                "issues/42/discussions?per_page=100&page=1" => Reply::json(r#"[{"id":"one","notes":[{"id":1,"body":"first"}]}]"#).with_headers("X-Next-Page: 2\r\nETag: \"constant-first-page\"\r\n"),
+                "issues/42/discussions?per_page=100&page=2" => Reply::json(format!(r#"[{{"id":"two","notes":[{{"id":2,"body":"edit {}"}}]}}]"#,epoch.load(Ordering::SeqCst))),
+                _ => Reply::status(404)
+            }
+        }).await;
+        let issue = key(ItemKind::Issue, 42);
+        let (discussion, validator) = changed(
+            forge
+                .fetch_discussion_conditional(&issue, None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(discussion.node_id, "gl:issue:42");
+        assert_eq!(discussion.body, "Issue body");
+        assert_eq!(discussion.comments.len(), 2);
+        assert!(discussion.comments[1]
+            .html_url
+            .ends_with("/issues/42#note_2"));
+        assert!(matches!(
+            forge
+                .fetch_discussion_conditional(&issue, Some(&validator))
+                .await
+                .unwrap(),
+            Conditional::Unchanged
+        ));
+        version.store(1, Ordering::SeqCst);
+        let (updated, _) = changed(
+            forge
+                .fetch_discussion_conditional(&issue, Some(&validator))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(updated.comments[1].body, "edit 1");
+        let mr = key(ItemKind::PullRequest, 42);
+        let (pull, etag) = changed(
+            forge
+                .fetch_change_request_conditional(&mr, None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(pull.title, "PR");
+        assert!(matches!(
+            forge
+                .fetch_change_request_conditional(&mr, Some(&etag))
+                .await
+                .unwrap(),
+            Conditional::Unchanged
+        ));
+    }
+
+    #[tokio::test]
+    async fn overview_distinguishes_approval_states_and_reports_unavailable_credentials() {
+        let (forge, _server) = mock(|path, _| {
+            let resource = path.split_once("/merge_requests/").unwrap().1;
+            let (number, field) = resource.split_once('/').unwrap_or((resource, ""));
+            match (number, field.split('?').next().unwrap()) {
+                ("1", "approvals") => Reply::json(r#"{"approved":false,"approvals_left":0}"#),
+                ("2", "approvals") => Reply::json(r#"{"approved":null,"approvals_left":null}"#),
+                ("3", "approvals") => Reply::json(r#"{"approved":true,"approvals_left":0}"#),
+                ("4", "approvals") => Reply::status(401),
+                ("5", "reviewers") => Reply::status(429).with_headers("Retry-After: 30\r\n"),
+                ("6", "approvals") => Reply::status(404),
+                ("7", "approvals") => Reply::json("<html><title>Login</title></html>")
+                    .with_headers("Content-Type: text/html\r\n"),
+                ("8", "approvals") => Reply::json(r#"{"approved":false,"approvals_left":1}"#),
+                ("2", "reviewers") => Reply::json(r#"[{"state":"requested_changes"}]"#),
+                ("3", "reviewers") => Reply::json(r#"[{"review_state":"changes_requested"}]"#),
+                (_, "reviewers") => Reply::json("[]"),
+                (_, "approvals") => Reply::json(r#"{"approved":true}"#),
+                (_, "") => Reply::json(format!(r#"{{"iid":{number}}}"#)),
+                _ => Reply::status(404),
+            }
+        })
+        .await;
+        for (n, expected) in [
+            (1, None),
+            (2, Some(ReviewDecision::ChangesRequested)),
+            (3, Some(ReviewDecision::ChangesRequested)),
+            (6, None),
+            (8, Some(ReviewDecision::ReviewRequested)),
+            (9, Some(ReviewDecision::Approved)),
+        ] {
+            assert_eq!(
+                forge
+                    .fetch_change_overview(&key(ItemKind::PullRequest, n))
+                    .await
+                    .unwrap()
+                    .review_decision,
+                expected,
+                "MR {n}"
+            );
+        }
+        assert!(matches!(
+            forge
+                .fetch_change_overview(&key(ItemKind::PullRequest, 4))
+                .await,
+            Err(ForgeError::Unauthorized { .. })
+        ));
+        assert!(matches!(
+            forge
+                .fetch_change_overview(&key(ItemKind::PullRequest, 5))
+                .await,
+            Err(ForgeError::RateLimited {
+                retry_after_secs: Some(30),
+                ..
+            })
+        ));
+        assert!(matches!(
+            forge
+                .fetch_change_overview(&key(ItemKind::PullRequest, 7))
+                .await,
+            Err(ForgeError::AccessExpired { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn checks_select_the_requested_head_and_page_jobs_and_downstream_bridges_in_its_project()
+    {
+        let version = Arc::new(AtomicUsize::new(0));
+        let epoch = version.clone();
+        let (forge,_server) = mock(move |path,_| {
+            let resource = path.strip_prefix("/api/v4/projects/").unwrap();
+            match resource {
+                "Team%2FSub%2FProj/merge_requests/42/pipelines?per_page=100&page=1" => Reply::json(r#"[{"id":2,"sha":"newer","project_id":18,"status":"failed"}]"#).with_headers("X-Next-Page: 2\r\n"),
+                "Team%2FSub%2FProj/merge_requests/42/pipelines?per_page=100&page=2" => Reply::json(r#"[{"id":1,"sha":"wanted","project_id":18,"status":"success"}]"#),
+                "18/pipelines/1/jobs?per_page=100&page=1" => Reply::json(r#"[{"name":"lint","status":"failed","allow_failure":true}]"#).with_headers("X-Next-Page: 2\r\n"),
+                "18/pipelines/1/jobs?per_page=100&page=2" => Reply::json(r#"[{"name":"test","status":"success"}]"#),
+                "18/pipelines/1/bridges?per_page=100&page=1" => Reply::json(r#"[{"name":"deploy","status":"manual","allow_failure":true}]"#).with_headers("X-Next-Page: 2\r\n"),
+                "18/pipelines/1/bridges?per_page=100&page=2" => {
+                    let status = if epoch.load(Ordering::SeqCst) == 0 { "running" } else { "success" };
+                    Reply::json(format!(r#"[{{"name":"child","status":"success","downstream_pipeline":{{"id":9,"status":"{status}","web_url":"https://gitlab.internal.example/child"}}}}]"#))
+                }
+                "18/pipelines/2/jobs?per_page=100&page=1" => Reply::status(403),
+                "18/pipelines/2/bridges?per_page=100&page=1" => Reply::json("[]"),
+                _ => Reply::status(404),
+            }
+        }).await;
+        let key = key(ItemKind::PullRequest, 42);
+        let ci = forge.ci().unwrap();
+        let checks = ci.fetch_checks(&key, "wanted").await.unwrap();
+        assert_eq!(checks.runs.len(), 4);
+        assert_eq!(checks.runs[0].state, CheckRunState::Neutral);
+        assert_eq!(checks.runs[2].state, CheckRunState::Neutral);
+        assert_eq!(checks.runs[3].state, CheckRunState::Pending);
+        assert_eq!(
+            checks.runs[3].url.as_deref(),
+            Some("https://gitlab.internal.example/child")
+        );
+        let (_, validator) = changed(ci.probe_checks(&key, "wanted", None).await.unwrap());
+        assert!(matches!(
+            ci.probe_checks(&key, "wanted", Some(&validator))
+                .await
+                .unwrap(),
+            Conditional::Unchanged
+        ));
+        version.store(1, Ordering::SeqCst);
+        let (updated, _) = changed(
+            ci.probe_checks(&key, "wanted", Some(&validator))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            matches!(updated,perch_forge::CheckProbe::Complete(c) if c.runs[3].state == CheckRunState::Success)
+        );
+        assert_eq!(
+            ci.fetch_checks(&key, "missing").await.unwrap().state,
+            CheckState::Unknown
+        );
+        assert!(matches!(
+            ci.fetch_checks(&key, "newer").await,
+            Err(ForgeError::Forbidden(_))
+        ));
+    }
+    #[tokio::test]
+    async fn credential_rotation_discards_every_page_and_the_previous_accounts_validators() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        std::fs::write(&path, "glpat-before").unwrap();
+        let rotate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rotate_now = rotate.clone();
+        let token_file = path.clone();
+        let malformed_was_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let malformed = malformed_was_sent.clone();
+        let (forge, _server) = mock_with(
+            |config| {
+                config.auth.token = None;
+                config.auth.token_command = vec!["cat".into(), path.to_str().unwrap().into()];
+            },
+            move |url, headers| {
+                let before = headers.contains("private-token: glpat-before");
+                if headers.contains("if-none-match: *") {
+                    malformed.store(true, Ordering::SeqCst);
+                }
+                if url.ends_with("/merge_requests/42") {
+                    if headers.contains("if-none-match: \"same\"") {
+                        return Reply::status(304);
+                    }
+                    return Reply::json(r#"{"iid":42,"title":"same"}"#)
+                        .with_headers("ETag: \"same\"\r\n");
+                }
+                if url.ends_with("/issues/42") {
+                    return Reply::json(r#"{"iid":42,"description":"body"}"#)
+                        .with_headers("ETag: \"same\"\r\n");
+                }
+                let page = if url.ends_with("page=1") { 1 } else { 2 };
+                if page == 2 && before && rotate_now.load(Ordering::SeqCst) {
+                    std::fs::write(&token_file, "glpat-after").unwrap();
+                    return Reply::status(401);
+                }
+                let who = if before { "before" } else { "after" };
+                let reply = Reply::json(format!(
+                    r#"[{{"id":"{page}","notes":[{{"id":{page},"body":"{who}"}}]}}]"#
+                ));
+                if page == 1 {
+                    reply.with_headers("X-Next-Page: 2\r\n")
+                } else {
+                    reply
+                }
+            },
+        )
+        .await;
+        let issue = key(ItemKind::Issue, 42);
+        let mr = key(ItemKind::PullRequest, 42);
+        let (_, mr_tag) = changed(
+            forge
+                .fetch_change_request_conditional(&mr, None)
+                .await
+                .unwrap(),
+        );
+        let (_, initial) = changed(
+            forge
+                .fetch_discussion_conditional(&issue, None)
+                .await
+                .unwrap(),
+        );
+        rotate.store(true, Ordering::SeqCst);
+        let (fresh, _) = changed(
+            forge
+                .fetch_discussion_conditional(&issue, Some(&initial))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            fresh
+                .comments
+                .iter()
+                .map(|n| n.body.as_str())
+                .collect::<Vec<_>>(),
+            ["after", "after"]
+        );
+        let (_, current) = changed(
+            forge
+                .fetch_change_request_conditional(&mr, Some(&mr_tag))
+                .await
+                .unwrap(),
+        );
+        let mut corrupt: serde_json::Value = serde_json::from_str(&current).unwrap();
+        corrupt["value"] = "gl:mr-etag:*".into();
+        let corrupt = corrupt.to_string();
+        changed(
+            forge
+                .fetch_change_request_conditional(&mr, Some(&corrupt))
+                .await
+                .unwrap(),
+        );
+        assert!(!malformed_was_sent.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn combined_issue_view_reads_one_metadata_document_and_rejects_foreign_keys() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (forge, _server) = mock(move |path, _| {
+            if path.ends_with("/issues/42") {
+                count.fetch_add(1, Ordering::SeqCst);
+                Reply::json(r#"{"iid":42,"title":"issue","description":"same body"}"#)
+            } else if path.ends_with("/discussions?per_page=100&page=1") {
+                Reply::json("[]").with_headers("X-Next-Page: 99999\r\n")
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let key = key(ItemKind::Issue, 42);
+        let view = forge
+            .issues()
+            .unwrap()
+            .fetch_issue_view(&key)
+            .await
+            .unwrap();
+        assert_eq!(view.issue.body, view.discussion.unwrap().body);
+        assert!(!view.body_rights_authoritative);
+        let wrong = SubjectKey::new(
+            RepoKey::new("github.com", "Team/Proj").unwrap(),
+            ItemKind::Issue,
+            42,
+        );
+        assert!(matches!(
+            forge.issues().unwrap().fetch_issue(&wrong).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_pagination_is_reported_and_empty_pages_end_the_chain() {
+        let (forge, _server) = mock(|path, _| {
+            if path.contains("/pipelines?") {
+                Reply::json(r#"[{"id":1,"sha":"abcdef","status":"success"}]"#)
+            } else if path.contains("/jobs?") {
+                Reply::json(r#"[{"name":"test","status":"success"}]"#)
+                    .with_headers("X-Next-Page:  101  \r\n")
+            } else {
+                Reply::json("[]")
+            }
+        })
+        .await;
+        let key = key(ItemKind::PullRequest, 42);
+        assert!(
+            matches!(forge.ci().unwrap().fetch_checks(&key,"ABCDEF").await,Err(ForgeError::Decode(message)) if message.contains("100-page"))
+        );
+    }
 }

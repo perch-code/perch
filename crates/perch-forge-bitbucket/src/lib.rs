@@ -922,9 +922,17 @@ impl CiForge for BitbucketForge {
         head_sha: &'a str,
     ) -> BoxFuture<'a, Result<Checks, ForgeError>> {
         Box::pin(async move {
+            if key.repo.host() != self.host {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "repository {} belongs to another host",
+                    key.repo
+                )));
+            }
+            ChangeRefSpec::sha_only(head_sha)
+                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
+            let (ws, slug) = self.repo_parts(&key.repo)?;
             let url = match self.dialect {
                 Dialect::Cloud => {
-                    let (ws, slug) = self.repo_parts(&key.repo)?;
                     format!(
                         "{}/repositories/{ws}/{slug}/commit/{head_sha}/statuses",
                         self.api_base
@@ -938,7 +946,7 @@ impl CiForge for BitbucketForge {
                     format!("{base}/rest/build-status/1.0/commits/{head_sha}")
                 }
             };
-            let page: BuildStatusPage = self.http.get_json(&url).await.unwrap_or_default();
+            let page: BuildStatusPage = self.http.get_json(&url).await?;
             let runs: Vec<Check> = page
                 .values
                 .into_iter()

@@ -418,10 +418,12 @@ async fn token_refresh_retries_once_and_uses_the_new_generation() {
         let request = request.to_lowercase();
         if i == 0 {
             assert!(request.contains("authorization: bearer old"));
+            assert!(request.contains("if-none-match: old-etag"));
             std::fs::write(&next, "new").unwrap();
             return "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".into();
         }
         assert!(request.contains("authorization: bearer new"));
+        assert!(!request.contains("if-none-match"));
         "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue".into()
     })
     .await;
@@ -431,7 +433,16 @@ async fn token_refresh_retries_once_and_uses_the_new_generation() {
         ..Default::default()
     };
     let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&base]).unwrap();
-    assert!(client.get_json::<bool>(&base).await.unwrap());
+    let response = client
+        .send(
+            http::Method::GET,
+            &base,
+            None,
+            &[("if-none-match", "old-etag")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.body.as_ref(), b"true");
     assert_eq!(seen.load(Ordering::SeqCst), 2);
     server.abort();
 }

@@ -3453,11 +3453,15 @@ name = "perch-forge"
 version = "0.13.0"
 dependencies = [
  "bitflags 2.13.2",
+ "futures-util",
  "jiff",
  "perch-core",
  "perch-http",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]
@@ -3524,6 +3528,7 @@ dependencies = [
  "perch-forge-conformance",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "url",
 ]
@@ -3564,6 +3569,7 @@ dependencies = [
  "http",
  "jiff",
  "libc",
+ "percent-encoding",
  "perch-core",
  "reqwest",
  "serde",

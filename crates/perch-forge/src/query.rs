@@ -55,10 +55,30 @@ pub struct BrowseQuery {
 /// Result of a conditional fetch (`If-None-Match` / `ETag` or cursor).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Conditional<T> {
-    /// Server reported 304 Not Modified; cached state still holds.
+    /// The previous validator still describes the current value.
     Unchanged,
     /// Fresh payload and optional validator/cursor to send next time.
     Changed { value: T, validator: Option<String> },
+}
+
+impl<T: Serialize> Conditional<T> {
+    /// Compare the entire assembled representation, including every page and
+    /// enrichment, when no single server ETag covers it.
+    pub fn from_snapshot(value: T, previous: Option<&str>) -> Result<Self, crate::ForgeError> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &value)
+            .map_err(|e| crate::ForgeError::Decode(e.to_string()))?;
+        let tag = format!("sha256:{:x}", digest.finalize());
+        Ok(if previous == Some(&tag) {
+            Self::Unchanged
+        } else {
+            Self::Changed {
+                value,
+                validator: Some(tag),
+            }
+        })
+    }
 }
 
 /// Paginated browse response.

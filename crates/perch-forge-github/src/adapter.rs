@@ -10,14 +10,14 @@ use perch_core::{
     ChangeRefSpec, Checks, CommentRef, Discussion, ForgeId, ForgeKind, GitProtocol, HistoryPage,
     HistoryStream, HistorySubject, Issue, IssueCloseReason, IssueRights, ItemKind, ItemSubject,
     MentionableUser, MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview,
-    PullReviewEvent, ReactionKind, Reactions, RemoteId, RepoKey, SubjectKey,
+    PullReviewEvent, ReactionKind, Reactions, RemoteId, RepoKey, SubjectKey, SubjectState,
 };
 use perch_forge::{
-    BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
+    BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CheckProbe, CiForge, Conditional,
     CreateChangeRequest, CreateIssueRequest, Forge, ForgeCapabilities, ForgeError, HistoryForge,
-    InlineCommentDraft, IssueForge, MergeOptions, NotificationForge, NotificationPoll,
+    InlineCommentDraft, IssueForge, IssueRead, MergeOptions, NotificationForge, NotificationPoll,
     ParsedForgeUrl, PostedComment, ReactionForge, RemoteFileForge, ReviewSubmission, ReviewVerdict,
-    StarForge, ViewerIdentity, WebUrlTarget,
+    StarForge, SubjectRead, ViewerIdentity, WebUrlTarget,
 };
 
 const PR_TEMPLATES: &[&str] = &[
@@ -33,6 +33,12 @@ pub struct GitHubForge {
     id: ForgeId,
     host: String,
     client: Arc<GitHub>,
+}
+
+struct IssueConversation {
+    value: Discussion,
+    complete: bool,
+    body_rights_authoritative: bool,
 }
 
 impl GitHubForge {
@@ -85,6 +91,85 @@ impl GitHubForge {
                 ForgeError::NotFound("history subject unavailable".into())
             }
         }
+    }
+
+    async fn read_discussion(
+        &self,
+        key: &SubjectKey,
+        revalidate: bool,
+    ) -> Result<(Discussion, bool), ForgeError> {
+        if key.kind == ItemKind::PullRequest {
+            return self
+                .client
+                .read_discussion(key.repo.as_str(), key.number, revalidate)
+                .await
+                .map_err(|e| self.map_err(e));
+        }
+        let (_, conversation) = self.read_issue(key, revalidate).await?;
+        let conversation = conversation?;
+        Ok((conversation.value, conversation.complete))
+    }
+
+    /// The issue itself can open even when a comments or timeline endpoint is unavailable.
+    async fn read_issue(
+        &self,
+        key: &SubjectKey,
+        revalidate: bool,
+    ) -> Result<(Issue, Result<IssueConversation, ForgeError>), ForgeError> {
+        let version = self.credential_version();
+        let repo = key.repo.as_str();
+        let (issue, comments, events) = tokio::join!(
+            self.client.fetch_issue(repo, key.number),
+            self.client.fetch_issue_comments(repo, key.number),
+            self.client.read_timeline(repo, key.number, &[], revalidate),
+        );
+        let issue = issue.map_err(|e| self.map_err(e))?;
+        let conversation = async {
+            let comments = comments.map_err(|e| self.map_err(e))?;
+            let (events, timeline_complete) = match events {
+                Ok(answer) => answer,
+                Err(e) if revalidate => return Err(self.map_err(e)),
+                Err(e) => {
+                    tracing::warn!(repo, number = key.number, %e, "could not read issue timeline");
+                    (Vec::new(), false)
+                }
+            };
+            let mut value = Discussion {
+                node_id: issue.node_id.clone(),
+                opened_at: issue.created_at,
+                body: issue.body.clone(),
+                comments,
+                events,
+                ..Default::default()
+            };
+            let (nodes_complete, body_rights_authoritative) = match self
+                .client
+                .fill_discussion_nodes(&mut value)
+                .await
+            {
+                Ok(false) if revalidate && !value.node_id.is_empty() => {
+                    return Err(ForgeError::Decode(
+                        "GitHub omitted the issue body node".into(),
+                    ));
+                }
+                Ok(body_read) => (body_read || value.node_id.is_empty(), body_read),
+                Err(e) if revalidate => return Err(self.map_err(e)),
+                Err(e) => {
+                    tracing::warn!(repo, number = key.number, %e, "could not read issue reactions");
+                    (false, false)
+                }
+            };
+            Ok(IssueConversation {
+                value,
+                complete: timeline_complete && nodes_complete,
+                body_rights_authoritative,
+            })
+        }
+        .await;
+        self.client
+            .check_read_credentials(version)
+            .map_err(|e| self.map_err(e))?;
+        Ok((issue, conversation))
     }
 
     fn strip_prefix<'a>(&self, id: &'a RemoteId) -> &'a str {
@@ -300,6 +385,69 @@ impl Forge for GitHubForge {
         })
     }
 
+    fn fetch_change_request_conditional<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<PullRequest>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .fetch_pull_request_conditional(key.repo.as_str(), key.number, validator)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
+    fn fetch_subject_states<'a>(
+        &'a self,
+        keys: &'a [SubjectKey],
+    ) -> BoxFuture<'a, Result<Vec<(SubjectKey, SubjectRead)>, ForgeError>> {
+        Box::pin(async move {
+            let mut seen = std::collections::HashSet::new();
+            let mut subjects = Vec::new();
+            for key in keys {
+                if key.repo.host() != self.host || key.repo.path().split('/').count() != 2 {
+                    return Err(ForgeError::InvalidRequest(format!(
+                        "unexpected GitHub repository {}",
+                        key.repo
+                    )));
+                }
+                let pair = (key.repo.clone(), key.number);
+                if seen.insert(pair.clone()) {
+                    subjects.push(pair);
+                }
+            }
+            let mut found = Vec::new();
+            let requested: std::collections::HashSet<_> = keys.iter().collect();
+            for batch in subjects.chunks(50) {
+                for ((repo, number), state) in self
+                    .client
+                    .look_at_states(batch)
+                    .await
+                    .map_err(|e| self.map_err(e))?
+                {
+                    let kind = match state {
+                        SubjectState::IssueOpen
+                        | SubjectState::IssueClosed
+                        | SubjectState::IssueNotPlanned => ItemKind::Issue,
+                        _ => ItemKind::PullRequest,
+                    };
+                    let key = SubjectKey::new(repo, kind, number);
+                    if requested.contains(&key) {
+                        found.push((
+                            key,
+                            SubjectRead {
+                                state,
+                                subject: None,
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(found)
+        })
+    }
+
     fn fetch_change_overview<'a>(
         &'a self,
         key: &'a SubjectKey,
@@ -436,35 +584,24 @@ impl Forge for GitHubForge {
         &'a self,
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<Discussion, ForgeError>> {
+        Box::pin(async move { Ok(self.read_discussion(key, false).await?.0) })
+    }
+
+    fn fetch_discussion_conditional<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<Discussion>, ForgeError>> {
         Box::pin(async move {
-            let repo = key.repo.as_str();
-            let discussion = match key.kind {
-                ItemKind::Issue => {
-                    let (issue, comments, events) = tokio::join!(
-                        self.client.fetch_issue(repo, key.number),
-                        self.client.fetch_issue_comments(repo, key.number),
-                        self.client.fetch_timeline(repo, key.number, &[]),
-                    );
-                    let issue = issue.map_err(|e| self.map_err(e))?;
-                    let mut discussion = Discussion {
-                        node_id: issue.node_id,
-                        opened_at: issue.created_at,
-                        body: issue.body,
-                        comments: comments.map_err(|e| self.map_err(e))?,
-                        events: events.unwrap_or_else(|err| {
-                            tracing::warn!(repo, number = key.number, %err, "could not read issue timeline");
-                            Vec::new()
-                        }),
-                        ..Default::default()
-                    };
-                    if let Err(error) = self.client.fill_reactions(&mut discussion).await {
-                        tracing::warn!(repo, number = key.number, %error, "could not read issue reactions");
-                    }
-                    Ok(discussion)
-                }
-                ItemKind::PullRequest => self.client.fetch_discussion(repo, key.number).await,
-            };
-            discussion.map_err(|e| self.map_err(e))
+            let (discussion, complete) = self.read_discussion(key, validator.is_some()).await?;
+            if complete {
+                Conditional::from_snapshot(discussion, validator)
+            } else {
+                Ok(Conditional::Changed {
+                    value: discussion,
+                    validator: None,
+                })
+            }
         })
     }
 
@@ -772,6 +909,35 @@ impl NotificationForge for GitHubForge {
 }
 
 impl IssueForge for GitHubForge {
+    fn fetch_issue_view<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<IssueRead, ForgeError>> {
+        Box::pin(async move {
+            let (mut issue, conversation) = self.read_issue(key, false).await?;
+            let mut body_rights_authoritative = false;
+            let discussion = match conversation {
+                Ok(read) => {
+                    body_rights_authoritative = read.body_rights_authoritative;
+                    if body_rights_authoritative {
+                        issue.reactions = read.value.reactions.clone();
+                        issue.viewer_can_update = read.value.viewer_can_update;
+                    }
+                    Some(read.value)
+                }
+                Err(e) => {
+                    tracing::warn!(repo = %key.repo, number = key.number, %e, "could not read issue conversation");
+                    None
+                }
+            };
+            Ok(IssueRead {
+                issue,
+                discussion,
+                body_rights_authoritative,
+            })
+        })
+    }
+
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {
         Box::pin(async move {
             self.client
@@ -841,15 +1007,63 @@ impl CiForge for GitHubForge {
     fn fetch_checks<'a>(
         &'a self,
         key: &'a SubjectKey,
-        _head_sha: &'a str,
+        head_sha: &'a str,
     ) -> BoxFuture<'a, Result<Checks, ForgeError>> {
         Box::pin(async move {
-            let overview = self
-                .client
-                .fetch_pull_request_overview(key.repo.as_str(), key.number)
+            self.client
+                .fetch_commit_checks(key.repo.as_str(), head_sha)
                 .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
+    fn probe_checks<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        head_sha: &'a str,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<CheckProbe>, ForgeError>> {
+        Box::pin(async move {
+            crate::client::validate_commit_oid(head_sha).map_err(|e| self.map_err(e))?;
+            let version = self.credential_version();
+            let full = || async {
+                let checks = self.fetch_checks(key, head_sha).await?;
+                CheckProbe::from_checks(checks, validator)
+            };
+            let result = if validator.is_some_and(|v| v.starts_with("sha256:")) {
+                full().await?
+            } else {
+                let previous =
+                    validator.and_then(|raw| serde_json::from_str::<crate::CheckTags>(raw).ok());
+                let empty = crate::CheckTags::default();
+                let probe = self
+                    .client
+                    .probe_checks(
+                        key.repo.as_str(),
+                        head_sha,
+                        previous.as_ref().unwrap_or(&empty),
+                    )
+                    .await
+                    .map_err(|e| self.map_err(e))?;
+                if probe.needs_full_rollup {
+                    full().await?
+                } else if previous.as_ref() == Some(&probe.tags) {
+                    Conditional::Unchanged
+                } else {
+                    let tags = serde_json::to_string(&probe.tags)
+                        .map_err(|e| ForgeError::Decode(e.to_string()))?;
+                    Conditional::Changed {
+                        value: probe
+                            .seen
+                            .map_or(CheckProbe::Incomplete, CheckProbe::States),
+                        validator: Some(tags),
+                    }
+                }
+            };
+            self.client
+                .check_read_credentials(version)
                 .map_err(|e| self.map_err(e))?;
-            Ok(overview.checks)
+            Ok(result)
         })
     }
 }

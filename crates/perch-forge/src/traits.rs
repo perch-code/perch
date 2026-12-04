@@ -1,14 +1,18 @@
 //! Core `Forge` trait and optional capability sub-traits.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 
+use futures_util::{stream, StreamExt};
+
 use jiff::Timestamp;
 use perch_core::{
-    ChangeRefSpec, Checks, CommentRef, CommitMessage, DiffRefs, Discussion, ForgeId, ForgeKind,
-    GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue, IssueCloseReason, IssueRights,
-    ItemKind, MentionableUser, MergeMethod, MergeResult, Profile, PullEvent, PullRequest,
-    PullRequestOverview, ReactionKind, Reactions, RemoteId, RepoKey, Side, SubjectKey, Thread,
+    ChangeRefSpec, CheckKind, CheckRunState, Checks, CommentRef, CommitMessage, DiffRefs,
+    Discussion, ForgeId, ForgeKind, GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue,
+    IssueCloseReason, IssueRights, ItemKind, ItemSubject, MentionableUser, MergeMethod,
+    MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind, Reactions,
+    RemoteId, RepoKey, Side, SubjectKey, SubjectState, Thread,
 };
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +146,53 @@ pub struct NotificationPoll {
     pub poll_interval_secs: Option<u64>,
 }
 
+/// A subject state and, when the provider needed a full read, that same snapshot.
+#[derive(Debug, Clone)]
+pub struct SubjectRead {
+    pub state: SubjectState,
+    pub subject: Option<ItemSubject>,
+}
+
+/// Evidence from polling one exact commit.
+#[derive(Debug, Clone)]
+pub enum CheckProbe {
+    Complete(Checks),
+    /// All observed check names, kinds and states, when a lightweight endpoint reports them.
+    States(HashSet<(CheckKind, String, CheckRunState)>),
+    /// A validator changed and the lightweight response cannot describe the whole rollup.
+    Incomplete,
+}
+
+impl CheckProbe {
+    pub fn from_checks(
+        checks: Checks,
+        validator: Option<&str>,
+    ) -> Result<Conditional<Self>, ForgeError> {
+        Ok(match Conditional::from_snapshot(checks, validator)? {
+            Conditional::Unchanged => Conditional::Unchanged,
+            Conditional::Changed { value, validator } => Conditional::Changed {
+                value: CheckProbe::Complete(value),
+                validator,
+            },
+        })
+    }
+
+    pub fn agrees_with(&self, checks: &Checks) -> bool {
+        match self {
+            Self::Complete(seen) => seen == checks,
+            Self::States(seen) => {
+                *seen
+                    == checks
+                        .runs
+                        .iter()
+                        .map(|c| (c.kind, c.name.clone(), c.state))
+                        .collect()
+            }
+            Self::Incomplete => false,
+        }
+    }
+}
+
 /// Core trait implemented by every source forge (GitHub, GitLab, Bitbucket).
 pub trait Forge: Send + Sync {
     fn id(&self) -> &ForgeId;
@@ -206,6 +257,86 @@ pub trait Forge: Send + Sync {
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<PullRequest, ForgeError>>;
 
+    /// The validator belongs to the same provider connection and subject.
+    fn fetch_change_request_conditional<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<PullRequest>, ForgeError>> {
+        Box::pin(async move {
+            Conditional::from_snapshot(self.fetch_change_request(key).await?, validator)
+        })
+    }
+
+    fn fetch_subject_states<'a>(
+        &'a self,
+        keys: &'a [SubjectKey],
+    ) -> BoxFuture<'a, Result<Vec<(SubjectKey, SubjectRead)>, ForgeError>> {
+        Box::pin(async move {
+            let mut seen = HashSet::new();
+            let mut unique = Vec::new();
+            for key in keys {
+                if key.repo.host() != self.host() {
+                    return Err(ForgeError::InvalidRequest(format!(
+                        "repository {} belongs to another host",
+                        key.repo
+                    )));
+                }
+                if seen.insert(key) {
+                    unique.push(key.clone());
+                }
+            }
+            let mut reads = stream::iter(unique)
+                .map(|key| async move {
+                    let result = match key.kind {
+                        ItemKind::PullRequest => self
+                            .fetch_change_request(&key)
+                            .await
+                            .map(ItemSubject::PullRequest),
+                        ItemKind::Issue => match self.issues() {
+                            Some(issues) => issues.fetch_issue(&key).await.map(ItemSubject::Issue),
+                            None => return Ok(None),
+                        },
+                    };
+                    let subject = match result {
+                        Ok(subject)
+                            if subject.repo() == &key.repo && subject.number() == key.number =>
+                        {
+                            subject
+                        }
+                        Ok(_) => {
+                            tracing::warn!(subject = ?key, "forge returned a different subject");
+                            return Ok(None);
+                        }
+                        Err(
+                            error @ (ForgeError::Forbidden(_)
+                            | ForgeError::NotFound(_)
+                            | ForgeError::Decode(_)),
+                        ) => {
+                            tracing::warn!(subject = ?key, %error, "could not read this subject");
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    Ok(Some((
+                        key,
+                        SubjectRead {
+                            state: subject.subject_state(),
+                            subject: Some(subject),
+                        },
+                    )))
+                })
+                .buffered(4);
+            let mut states = Vec::new();
+            while let Some(read) = reads.next().await {
+                if let Some(read) = read? {
+                    states.push(read);
+                }
+            }
+            Ok(states)
+        })
+    }
+
     fn fetch_change_overview<'a>(
         &'a self,
         key: &'a SubjectKey,
@@ -254,6 +385,16 @@ pub trait Forge: Send + Sync {
         &'a self,
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<Discussion, ForgeError>>;
+
+    fn fetch_discussion_conditional<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<Discussion>, ForgeError>> {
+        Box::pin(
+            async move { Conditional::from_snapshot(self.fetch_discussion(key).await?, validator) },
+        )
+    }
 
     fn fetch_timeline<'a>(
         &'a self,
@@ -365,9 +506,23 @@ pub trait NotificationForge: Send + Sync {
     fn ignore<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
 }
 
+/// A subject's issue and, when available, its conversation on the same account.
+#[derive(Debug)]
+pub struct IssueRead {
+    pub issue: Issue,
+    pub discussion: Option<Discussion>,
+    /// Whether this read established the reaction counts and edit permission on the body.
+    pub body_rights_authoritative: bool,
+}
+
 /// Optional native issue tracker capability.
 pub trait IssueForge: Send + Sync {
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>>;
+
+    fn fetch_issue_view<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+    ) -> BoxFuture<'a, Result<IssueRead, ForgeError>>;
 
     fn create_issue(&self, req: CreateIssueRequest) -> BoxFuture<'_, Result<Issue, ForgeError>>;
 
@@ -392,6 +547,18 @@ pub trait CiForge: Send + Sync {
         key: &'a SubjectKey,
         head_sha: &'a str,
     ) -> BoxFuture<'a, Result<Checks, ForgeError>>;
+
+    fn probe_checks<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        head_sha: &'a str,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<CheckProbe>, ForgeError>> {
+        Box::pin(async move {
+            let checks = self.fetch_checks(key, head_sha).await?;
+            CheckProbe::from_checks(checks, validator)
+        })
+    }
 }
 
 /// Optional emoji reactions / award emoji capability.

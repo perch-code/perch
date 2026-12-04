@@ -16,8 +16,9 @@ pub use perch_http::{
 pub use query::{BrowsePage, BrowseQuery, BrowseSort, Conditional, FilterState, Involvement};
 pub use registry::ForgeRegistry;
 pub use traits::{
-    BoxFuture, ChangeStateAction, CiForge, CreateChangeRequest, CreateIssueRequest, DiffAnchor,
-    Forge, HistoryForge, InlineCommentDraft, IssueForge, MergeOptions, NotificationForge,
-    NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge, RemoteFileForge,
-    ReviewSubmission, ReviewVerdict, StarForge, ViewerIdentity, WebUrlTarget,
+    BoxFuture, ChangeStateAction, CheckProbe, CiForge, CreateChangeRequest, CreateIssueRequest,
+    DiffAnchor, Forge, HistoryForge, InlineCommentDraft, IssueForge, IssueRead, MergeOptions,
+    NotificationForge, NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge,
+    RemoteFileForge, ReviewSubmission, ReviewVerdict, StarForge, SubjectRead, ViewerIdentity,
+    WebUrlTarget,
 };

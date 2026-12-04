@@ -40,6 +40,7 @@ struct Request {
     path: String,
     client_certificate: bool,
     bearer: bool,
+    access: bool,
 }
 
 /// The API requires a client certificate. The media host accepts anonymous
@@ -85,11 +86,15 @@ async fn server(
             }
             let path = line.split_whitespace().nth(1).unwrap().to_owned();
             let mut bearer = false;
+            let mut access = false;
             loop {
                 line.clear();
                 if socket.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
                     break;
                 }
+                access |= line
+                    .trim()
+                    .eq_ignore_ascii_case("x-perch-access: private-access");
                 bearer |= line
                     .trim()
                     .eq_ignore_ascii_case("authorization: Bearer private-token");
@@ -103,7 +108,15 @@ async fn server(
                 ("/picture", Some(target)) => {
                     ("302 Found", format!("Location: {target}/asset\r\n"), "")
                 }
-                ("/asset", None) => ("200 OK", String::new(), "pixels"),
+                ("/asset" | "/sibling/picture" | "/tools/git/final", None) => {
+                    ("200 OK", String::new(), "pixels")
+                }
+                ("/tools/git/start", None) => {
+                    ("302 Found", "Location: /sibling/hop\r\n".into(), "")
+                }
+                ("/sibling/hop", None) => {
+                    ("302 Found", "Location: /tools/git/final\r\n".into(), "")
+                }
                 _ => ("404 Not Found", String::new(), ""),
             };
             if tx
@@ -111,6 +124,7 @@ async fn server(
                     path,
                     client_certificate,
                     bearer,
+                    access,
                 })
                 .is_err()
             {
@@ -202,4 +216,70 @@ async fn enterprise_mtls_authenticates_the_viewer_and_keeps_its_identity_on_the_
         Err(perch_forge::ForgeError::InvalidRequest(_))
     ));
     assert!(api.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn sibling_apps_on_one_tls_origin_do_not_receive_the_mounts_identity() {
+    let ca = authority("internal-ca");
+    let (origin, mut requests) = server(&ca, None).await;
+    let identity = end_entity(&ca, ExtendedKeyUsagePurpose::ClientAuth);
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("ca.pem");
+    let cert = dir.path().join("client.pem");
+    let key = dir.path().join("client.key");
+    std::fs::write(&bundle, ca.cert.pem()).unwrap();
+    std::fs::write(&cert, identity.cert.pem()).unwrap();
+    std::fs::write(&key, identity.key_pair.serialize_pem()).unwrap();
+    let mut config = Config::default().resolved_forges().remove(0);
+    config.auth = perch_core::ForgeAuthConfig {
+        token: Some("private-token".into()),
+        ..Default::default()
+    };
+    config.access = Some(perch_core::ForgeAccessConfig {
+        header_name: Some("x-perch-access".into()),
+        header_command: vec!["printf".into(), "private-access".into()],
+        headers_json_command: vec![],
+        ttl_secs: 60,
+        remediation: None,
+    });
+    config.tls = Some(ForgeTlsConfig {
+        ca_cert: Some(bundle),
+        client_cert: Some(cert),
+        client_key: Some(key),
+    });
+    let mount = format!("{origin}/tools/git");
+    let http = perch_forge::HttpClient::new(&config, perch_forge::AuthScheme::Bearer, &[&mount])
+        .unwrap()
+        .restrict_to_base_paths();
+    for path in ["/sibling/picture", "/tools/git/start"] {
+        assert_eq!(
+            http.fetch_media(&format!("{origin}{path}"), 100)
+                .await
+                .unwrap(),
+            b"pixels"
+        );
+    }
+    for (path, trusted) in [
+        ("/sibling/picture", false),
+        ("/tools/git/start", true),
+        ("/sibling/hop", false),
+        ("/tools/git/final", false),
+    ] {
+        let r = requests.recv().await.unwrap();
+        assert_eq!(r.path, path);
+        assert_eq!(r.client_certificate, trusted, "{path}");
+        assert_eq!(r.bearer, trusted, "{path}");
+        assert_eq!(r.access, trusted, "{path}");
+    }
+    for path in [
+        "/tools/gitlab/project",
+        "/tools/git/%2e%2e%2fsibling/picture",
+        "/tools/git/%252e%252e%252fsibling/picture",
+    ] {
+        assert!(
+            !http.authenticates_media(&format!("{origin}{path}")),
+            "{path}"
+        );
+    }
+    assert!(http.authenticates_media(&format!("{mount}/api/v4/projects/Org%2FSub%2FApp")));
 }

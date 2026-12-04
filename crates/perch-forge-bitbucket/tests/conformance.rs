@@ -61,8 +61,13 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                     "{}"
                 };
 
+                let status = if !is_dc && path.ends_with("/pullrequests/8") {
+                    "403 Forbidden"
+                } else {
+                    "200 OK"
+                };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -132,6 +137,13 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         forge.fetch_change_request(&mismatch).await,
         Err(perch_forge::ForgeError::Decode(_))
     ));
+    let forbidden = SubjectKey::new(subject.repo.clone(), ItemKind::PullRequest, 8);
+    let states = forge
+        .fetch_subject_states(&[mismatch, forbidden, subject.clone(), subject.clone()])
+        .await
+        .unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].0, subject);
     assert_core_read_contract(&forge, &subject).await;
     server.abort();
 }

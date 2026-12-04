@@ -8,4 +8,4 @@ license.workspace = true
 [dependencies]
 perch-core = { path = "../perch-core" }
 perch-forge = { path = "../perch-forge" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }

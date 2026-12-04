@@ -1,11 +1,8 @@
 //! Following an open pull request's checks until they stop moving.
 //!
-//! GitHub has nothing a desktop app can listen on for checks: webhooks want
-//! a public endpoint, and a CI notification only comes for runs the reader
-//! started, and by default only failed ones. So the head commit is probed.
-//! Its check runs and statuses are asked for with the tags they were last
-//! read with, which costs two 304s and none of the rate limit while they
-//! stand still, and the rollup is fetched again only when one moved.
+//! Each watch follows the owning forge's CI at the exact head shown in the
+//! window. The forge can revalidate an earlier observation cheaply. When
+//! checks change, the overview is read again to update the merge panel.
 //!
 //! Checks turn up after others finish: a workflow started by another's
 //! `workflow_run`, a CI service that reports late. So nothing running is
@@ -18,7 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use perch_github::{CheckState, CheckTags, Checks, PullRequest};
+use perch_core::{CheckState, Checks, ItemKind, PullRequest, SubjectKey};
+use perch_forge::{Conditional, CredentialVersion};
 use tokio::time::Instant;
 
 use super::{publish_pull_request_overview, Ctx, Event};
@@ -36,7 +34,8 @@ const QUIET: Duration = Duration::from_secs(3 * 60);
 struct Watch {
     head: String,
     /// `None` until the first probe.
-    tags: Option<CheckTags>,
+    validator: Option<String>,
+    account: Option<(u64, Option<CredentialVersion>)>,
     /// The checks as last read from the cache.
     seen: Option<Checks>,
     /// When the checks were last seen to move. Starts at the open.
@@ -52,7 +51,8 @@ impl Watch {
     fn new(head: &str) -> Self {
         Self {
             head: head.to_string(),
-            tags: None,
+            validator: None,
+            account: None,
             seen: None,
             moved: Timestamp::now(),
             every: FASTEST,
@@ -106,7 +106,7 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
                     Some((c.item_id.clone(), c.navigation_id, c.pull_request.clone()?))
                 })
             })?;
-            ctx.legacy_github_for_repo(&pr.repo)?;
+            ctx.forge_for_repo(&pr.repo)?.0.ci()?;
             Some((ctx, item_id, nav, pr))
         })
         .collect();
@@ -120,6 +120,18 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
 
     for (ctx, item_id, _, pr) in open {
         let watch = watch_for(watches, &item_id, &pr.head_sha, &showing[&item_id]);
+        let connections = ctx.forge_connections();
+        let Some((forge, repo)) = connections.for_repo(&pr.repo) else {
+            continue;
+        };
+        let Some(ci) = forge.ci() else { continue };
+        let subject = SubjectKey::new(repo, ItemKind::PullRequest, pr.number);
+        let account = Some((connections.generation, forge.credential_version()));
+        if watch.account != account {
+            *watch = Watch::new(&pr.head_sha);
+            watch.navs = showing[&item_id].clone();
+            watch.account = account;
+        }
         if Instant::now() < watch.due {
             continue;
         }
@@ -141,27 +153,25 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
         if !may_move(&checks, watch.moved, Timestamp::now()) {
             continue;
         }
-        let Some(github) = ctx.legacy_github_for_repo(&pr.repo) else {
-            continue;
-        };
-        let asked = watch.tags.clone().unwrap_or_default();
-        match github
-            .probe_checks(pr.repo.as_str(), &pr.head_sha, &asked)
-            .await
+        let probe = ci
+            .probe_checks(&subject, &pr.head_sha, watch.validator.as_deref())
+            .await;
+        if ctx.with_current_forges(&connections, || ()).is_none()
+            || account != Some((connections.generation, forge.credential_version()))
         {
-            Ok(probe) if watch.tags.as_ref() == Some(&probe.tags) => {
+            continue;
+        }
+        match probe {
+            Ok(Conditional::Unchanged) if watch.validator.is_some() => {
                 watch.every = (watch.every * 2).min(SLOWEST);
             }
-            // The first probe counts as a change: the open's read may
-            // have been before something moved, and then no tag ever would.
-            // Unless the listings it read say what that read said, check
-            // for check, which is the usual answer a moment after an open.
-            // The tags are kept only once the rollup is read, so a read
-            // that fails is tried again at the next probe.
-            Ok(probe) => {
+            Ok(Conditional::Unchanged) => {
+                watch.every = SLOWEST;
+            }
+            Ok(Conditional::Changed { value, validator }) => {
                 watch.every = FASTEST;
-                if probe.agrees_with(&checks) || read_again(&ctx, &item_id, &pr).await {
-                    watch.tags = Some(probe.tags);
+                if value.agrees_with(&checks) || read_again(&ctx, &item_id, &pr).await {
+                    watch.validator = validator;
                 }
             }
             Err(e) => {
@@ -195,14 +205,18 @@ fn may_move(checks: &Checks, moved: Timestamp, now: Timestamp) -> bool {
 /// only logged. A head that has moved on is news the view offers to fetch.
 /// False when GitHub could not be asked.
 async fn read_again(ctx: &Ctx, item_id: &str, pr: &PullRequest) -> bool {
-    let Some(github) = ctx.legacy_github_for_repo(&pr.repo) else {
+    let connections = ctx.forge_connections();
+    let Some((forge, repo)) = connections.for_repo(&pr.repo) else {
         return false;
     };
+    let key = SubjectKey::new(repo, ItemKind::PullRequest, pr.number);
     let status_generation = ctx.status_requests.begin(item_id);
-    let result = github
-        .fetch_pull_request_overview(pr.repo.as_str(), pr.number)
-        .await;
-    if !ctx.status_requests.is_current(item_id, status_generation) || !ctx.is_open_anywhere(item_id)
+    let version = forge.credential_version();
+    let result = forge.fetch_change_overview(&key).await;
+    if version != forge.credential_version()
+        || ctx.with_current_forges(&connections, || ()).is_none()
+        || !ctx.status_requests.is_current(item_id, status_generation)
+        || !ctx.is_open_anywhere(item_id)
     {
         return false;
     }
@@ -364,6 +378,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gitlab_watch_publishes_the_head_pipeline_and_backs_off_on_unchanged_checks() {
+        use crate::backend::tests::{ctx, nowhere, open_in_slot, serve_by_method, store_pull};
+        let dir = tempfile::tempdir().unwrap();
+        let (base, requests) = serve_by_method(|method, path, headers| {
+            assert_eq!(method, "GET");
+            assert!(headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("private-token: glpat-watch-test")));
+            let path = path.split('?').next().unwrap();
+            let body = if path == "/user" {
+                r#"{"id":1,"username":"viewer"}"#
+            } else if path.ends_with("/merge_requests/51/pipelines") {
+                r#"[{"id":32,"project_id":17,"sha":"head51","status":"success"}]"#
+            } else if path.ends_with("/projects/17/pipelines/32/jobs") {
+                r#"[{"name":"build","status":"success"}]"#
+            } else if path.ends_with("/merge_requests/51") {
+                r#"{"iid":51,"sha":"head51","state":"opened"}"#
+            } else if path.ends_with("/approvals") {
+                r#"{"approved":false}"#
+            } else if path.ends_with("/reviewers") || path.ends_with("/bridges") {
+                "[]"
+            } else {
+                return ("404 Not Found", "{}".into());
+            };
+            ("200 OK", body.into())
+        });
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        ctx.replace_config(
+            perch_core::Config::parse(&format!(
+                r#"
+            [forge.providers.work]
+            kind = "gitlab"
+            host = "gitlab.example"
+            api_url = "{base}"
+            [forge.providers.work.auth]
+            token = "glpat-watch-test"
+        "#
+            ))
+            .unwrap(),
+        );
+        let mut item = store_pull(&ctx, 51);
+        item.repo = "gitlab.example/team/service".parse().unwrap();
+        let Some(perch_core::ItemSubject::PullRequest(pr)) = &mut item.subject else {
+            unreachable!()
+        };
+        pr.repo = item.repo.clone();
+        pr.head_sha = "head51".into();
+        ctx.with_cache(|cache| {
+            cache.update_item(&item)?;
+            cache.store_checks(&item.id, "head51", &checks(CheckState::Running, Vec::new()))
+        })
+        .unwrap()
+        .unwrap();
+        open_in_slot(&ctx, &item);
+        let mut watches = HashMap::new();
+        // The first authenticated read may initialize the client's credential revision.
+        for _ in 0..3 {
+            tick(&ctx, &mut watches).await;
+            let watch = watches
+                .get_mut(&item.id)
+                .expect("watch registered for GitLab");
+            if watch.validator.is_some() {
+                break;
+            }
+            watch.due = Instant::now();
+        }
+        assert!(events
+            .try_iter()
+            .any(|e| matches!(e, Event::ChecksReady { checks, .. }
+            if checks.state == CheckState::Passing && checks.runs[0].name == "build")));
+        let overview_reads = || {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.ends_with("/merge_requests/51"))
+                .count()
+        };
+        assert_eq!(overview_reads(), 1);
+        watches.get_mut(&item.id).unwrap().due = Instant::now();
+        tick(&ctx, &mut watches).await;
+        assert_eq!(overview_reads(), 1);
+        assert_eq!(watches[&item.id].every, FASTEST * 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a seeded GitLab CE project with a completed fixture pipeline"]
+    async fn live_ce_watch_replaces_stale_checks_and_reuses_the_pipeline_validator() {
+        use crate::backend::tests::{ctx, nowhere, open_in_slot};
+        use crate::backend::ForgeReader;
+        use std::env;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let url = env::var("GITLAB_TEST_URL").expect("set GITLAB_TEST_URL");
+        let address = url.split_once("://").unwrap().1;
+        let (host, subpath) = address.split_once('/').unwrap_or((address, ""));
+        let key =
+            perch_core::RepoKey::new(host, &env::var("GITLAB_TEST_PROJECT").unwrap()).unwrap();
+        let token_file = env::var("GITLAB_TEST_TOKEN_FILE").expect("set a private token file path");
+        ctx.replace_config(perch_core::Config::parse(&format!(
+            "[forge.providers.live]\nkind = 'gitlab'\nhost = {}\napi_url = {}\nweb_base_path = {}\n[forge.providers.live.auth]\ntoken_command = ['cat', {}]\n",
+            toml::Value::String(host.into()), toml::Value::String(format!("{}/api/v4", url.trim_end_matches('/'))),
+            toml::Value::String(format!("/{}", subpath.trim_matches('/'))), toml::Value::String(token_file)
+        )).unwrap());
+        let reader = ForgeReader::new(&ctx, &key, ItemKind::PullRequest, 1).unwrap();
+        let pull = reader.pull().await.unwrap();
+        assert_eq!(
+            reader.forge.parse_web_url(&pull.html_url).unwrap().subject,
+            reader.key,
+            "the watch's configured adapter must recognize CE's subpath-mounted MR URL"
+        );
+        let sha = pull.head_sha.clone();
+        let mut item = perch_core::Item::new(&key, Timestamp::now());
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pull));
+        ctx.with_cache(|cache| {
+            cache.insert_item(&item)?;
+            cache.store_checks(&item.id, &sha, &checks(CheckState::Running, Vec::new()))
+        })
+        .unwrap()
+        .unwrap();
+        open_in_slot(&ctx, &item);
+        let mut watches = HashMap::new();
+        tick(&ctx, &mut watches).await;
+        assert!(events
+            .try_iter()
+            .any(|e| matches!(e, Event::ChecksReady { checks, .. }
+            if checks.runs.iter().any(|run| run.name == "perch-bridge"))));
+        assert!(watches[&item.id].validator.is_some());
+        watches.get_mut(&item.id).unwrap().due = Instant::now();
+        tick(&ctx, &mut watches).await;
+        assert_eq!(watches[&item.id].every, FASTEST * 2);
+    }
+
+    #[tokio::test]
     async fn read_again_returns_false_when_closed_or_superseded() {
         use crate::backend::tests::{ctx, nowhere, open_in_slot, store_pull};
         let dir = tempfile::tempdir().unwrap();
@@ -371,7 +519,7 @@ mod tests {
         let item = store_pull(&ctx, 51);
         let pr = item.pull_request().unwrap().clone();
 
-        // Not open anywhere -> must return false so watch.tags is not advanced.
+        // Not open anywhere -> must return false so the watch validator is not advanced.
         assert!(!read_again(&ctx, &item.id, &pr).await);
 
         // Open, then superseded -> still returns false (network call fails or is superseded).

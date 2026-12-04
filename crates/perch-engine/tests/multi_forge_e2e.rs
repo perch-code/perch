@@ -1,6 +1,6 @@
 //! End-to-end mixed-forge integration test: runs mock public and Enterprise GitHub, self-hosted
 //! GitLab (nested subgroup + corporate Access header), and Bitbucket Cloud
-//! simultaneously through one `ForgeRegistry`, SQLite v42 `Cache`, and
+//! simultaneously through one `ForgeRegistry`, SQLite `Cache`, and
 //! host-namespaced `perch-git` `Store`.
 
 use std::sync::Arc;
@@ -286,4 +286,205 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     gh_srv.abort();
     gl_srv.abort();
     bb_srv.abort();
+}
+
+/// Run with the same GITLAB_TEST_* fixture as the adapter's live CE suite.
+/// The subprocess isolates the engine's home and credentials from other tests.
+#[test]
+#[ignore = "requires a live GitLab CE project with an MR, discussion and pipeline"]
+fn gitlab_ce_engine_opens_and_refreshes_a_merge_request() {
+    use perch_engine::backend::{Backend, Engine, Event, Lifetime};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let url = std::env::var("GITLAB_TEST_URL").expect("set GITLAB_TEST_URL");
+    let url = url.trim_end_matches('/');
+    let project = std::env::var("GITLAB_TEST_PROJECT").expect("set GITLAB_TEST_PROJECT");
+    let token_file = std::env::var("GITLAB_TEST_TOKEN_FILE").expect("set GITLAB_TEST_TOKEN_FILE");
+    let (_, address) = url.split_once("://").expect("GitLab HTTP(S) URL");
+    let (host, _) = address.split_once('/').unwrap_or((address, ""));
+    let key = RepoKey::new(host, &project).unwrap();
+    if std::env::var_os("PERCH_TEST_LIVE_ENGINE_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let mirror = home.path().join("fixture.git");
+        // The engine reads code from a local bare remote, including the real MR
+        // refs. API reads, discussions and checks go to the running CE instance.
+        let scope = format!("credential.{url}.helper=!f() {{ if test \"$1\" = get; then printf 'username=oauth2\\npassword='; cat \"$GITLAB_TEST_TOKEN_FILE\"; printf '\\n'; fi; }}; f");
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                &scope,
+                "clone",
+                "--quiet",
+                "--mirror"
+            ])
+            .arg(format!("{url}/{project}.git"))
+            .arg(&mirror)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .unwrap()
+            .success());
+        let bare = Store::new(home.path().to_owned()).bare_path(&key);
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        assert!(Command::new("git")
+            .args(["clone", "--quiet", "--bare"])
+            .arg(&mirror)
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success());
+        let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+        std::fs::write(home.path().join("config.toml"), format!(
+            "[forge.providers.live]\nkind = \"gitlab\"\nhost = {}\napi_url = {}\nweb_base_path = {}\n[forge.providers.live.auth]\ntoken_command = [\"cat\", {}]\n[[repo]]\nforge = \"live\"\npath = {}\n",
+            quote(host), quote(&format!("{url}/api/v4")), quote(address.strip_prefix(host).filter(|p| !p.is_empty()).unwrap_or("/")), quote(&token_file), quote(&project)
+        )).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gitlab_ce_engine_opens_and_refreshes_a_merge_request",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PERCH_HOME", home.path())
+            .env("GH_CONFIG_DIR", home.path().join("gh"))
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env("PERCH_TEST_LIVE_ENGINE_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let unstarted = Engine::build(Lifetime::Service).unwrap();
+    let (backend, events) = Backend::in_process(unstarted.engine());
+    let engine = unstarted.start(|_| {});
+    let window = backend.open_window();
+    let number = std::env::var("GITLAB_TEST_MR_IID")
+        .ok()
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1);
+    let nav = window.open_subject(&key, ItemKind::PullRequest, number);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut subject = None;
+    let mut opened_diff = false;
+    let mut discussion_at = None;
+    let mut checks_generation = None;
+    let mut refresh = None;
+    loop {
+        let (_, event) = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("timed out opening or refreshing the GitLab merge request");
+        match event {
+            Event::PullRequestReady {
+                item,
+                pull_request,
+                navigation_id,
+            } if navigation_id == nav => {
+                assert_eq!(pull_request.repo, key);
+                subject = Some((item.id.clone(), pull_request.head_sha.clone()));
+            }
+            Event::ReviewReady {
+                item,
+                pull_request: Some(pull),
+                navigation_id,
+                files,
+                offline,
+                ..
+            } if navigation_id == nav => {
+                assert_eq!(pull.repo, key);
+                assert!(!offline && files.iter().any(|file| file.path == "perch.txt"));
+                subject = Some((item.id.clone(), pull.head_sha.clone()));
+                opened_diff = true;
+            }
+            Event::DiscussionReady {
+                item_id,
+                discussion,
+                fetched_at: Some(at),
+            } if subject.as_ref().is_some_and(|(id, _)| *id == item_id) => {
+                assert!(discussion
+                    .comments
+                    .iter()
+                    .any(|comment| comment.body == "perch MR note 1"));
+                discussion_at = Some(at);
+            }
+            Event::ChecksReady {
+                item_id,
+                repo,
+                number: iid,
+                head_sha,
+                status_generation,
+                checks,
+            } if subject
+                .as_ref()
+                .is_some_and(|(id, sha)| id == &item_id && sha == &head_sha) =>
+            {
+                assert_eq!((repo, iid), (key.clone(), number));
+                assert_eq!(checks.state, perch_core::CheckState::Passing);
+                assert!(checks.runs.iter().any(|job| job.name == "perch-bridge"
+                    && job.state == perch_core::CheckRunState::Success));
+                assert!(checks
+                    .runs
+                    .iter()
+                    .any(|job| job.name == "perch-allowed-failure"
+                        && job.state == perch_core::CheckRunState::Neutral));
+                checks_generation = Some(status_generation);
+            }
+            Event::ReviewFailed {
+                message,
+                navigation_id,
+            } if navigation_id == nav => panic!("opening the MR failed: {message}"),
+            Event::PullRequestOverviewFailed {
+                repo,
+                number: iid,
+                message,
+                ..
+            } if repo == key && iid == number => panic!("the MR overview failed: {message}"),
+            Event::Notice(message) if refresh.is_some() => {
+                let message_lower = message.to_ascii_lowercase();
+                assert!(
+                    ![
+                        "discussion",
+                        "checks",
+                        "pipeline",
+                        "pull request",
+                        "merge request",
+                        "overview",
+                        "offline"
+                    ]
+                    .iter()
+                    .any(|part| message_lower.contains(part)),
+                    "refresh emitted a notice: {message}"
+                );
+            }
+            Event::OpenItemRefreshed { item_id }
+                if subject.as_ref().is_some_and(|(id, _)| *id == item_id) =>
+            {
+                if let Some((initial_discussion, initial_generation)) = refresh {
+                    assert!(
+                        discussion_at > Some(initial_discussion),
+                        "explicit refresh did not publish the discussion"
+                    );
+                    assert!(
+                        checks_generation > Some(initial_generation),
+                        "explicit refresh did not publish checks"
+                    );
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if opened_diff && refresh.is_none() {
+            if let (Some((id, _)), Some(at), Some(generation)) =
+                (&subject, discussion_at, checks_generation)
+            {
+                refresh = Some((at, generation));
+                window.refresh_open_item(id);
+            }
+        }
+    }
+    engine.shutdown();
+    engine.wait_stopped();
 }

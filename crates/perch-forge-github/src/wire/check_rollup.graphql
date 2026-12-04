@@ -1,0 +1,41 @@
+fragment Rollup on StatusCheckRollup {
+  state
+  contexts(first: 100, after: $contextsCursor) {
+    page_info: pageInfo {
+      has_next_page: hasNextPage
+      end_cursor: endCursor
+    }
+    nodes {
+      __typename
+      ... on CheckRun {
+        name
+        status
+        conclusion
+        details_url: detailsUrl
+        started_at: startedAt
+        completed_at: completedAt
+        check_suite: checkSuite {
+          database_id: databaseId
+          status
+          workflow_run: workflowRun {
+            event
+            run_number: runNumber
+            run_attempt: runAttempt
+            created_at: createdAt
+            updated_at: updatedAt
+            workflow {
+              id
+              name
+            }
+          }
+        }
+      }
+      ... on StatusContext {
+        context
+        state
+        description
+        target_url: targetUrl
+      }
+    }
+  }
+}

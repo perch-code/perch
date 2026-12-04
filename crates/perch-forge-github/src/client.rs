@@ -13,6 +13,7 @@ use http::header::{HeaderMap, HeaderValue, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LI
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use perch_core::{ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GITHUB_COM};
+use perch_forge::Conditional;
 use perch_http::{is_rate_limited, rate_headers, AuthScheme, HttpClient, HttpError, HttpResponse};
 
 use crate::commits::{
@@ -28,9 +29,9 @@ use crate::discussion::{
 use crate::items::{Issue, IssueCloseReason, IssuePayload, IssueRights};
 use crate::model::{SubjectSnapshot, SubjectState, Thread};
 use crate::pulls::{
-    check_sighting, rest_check_sighting, BranchRulePayload, CheckSighting, CommitMessage,
-    MergeMethod, MergeRequest, MergeResult, PullPayload, PullRequest, PullRequestOverview,
-    PullRequestOverviewAccumulator, PullRequestOverviewQuery, RulesetPayload,
+    check_sighting, rest_check_runs, rest_statuses, BranchRulePayload, CheckSighting,
+    CommitMessage, MergeMethod, MergeRequest, MergeResult, PullPayload, PullRequest,
+    PullRequestOverview, PullRequestOverviewAccumulator, PullRequestOverviewQuery, RulesetPayload,
     PULL_REQUEST_OVERVIEW_QUERY,
 };
 use crate::reactions::{
@@ -123,7 +124,7 @@ pub enum PullLookup {
 
 /// The tags a commit's check runs and statuses were last read with. A
 /// change in either means the rollup may have moved.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckTags {
     pub runs: Option<String>,
     pub statuses: Option<String>,
@@ -134,7 +135,8 @@ pub struct CheckTags {
 #[derive(Debug, Clone)]
 pub struct CheckProbe {
     pub tags: CheckTags,
-    seen: Option<CheckSighting>,
+    pub(crate) seen: Option<CheckSighting>,
+    pub(crate) needs_full_rollup: bool,
 }
 
 impl CheckProbe {
@@ -524,14 +526,37 @@ impl GitHub {
     /// `repo` is the repository it was asked for under, used only
     /// when the payload omits its own base repository.
     pub async fn fetch_pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, Error> {
-        let repo = self.repo_slug(repo)?;
-        let body = self
-            .get_text(&format!("/repos/{repo}/pulls/{number}"))
-            .await?;
-        let payload: PullPayload =
-            serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        match self
+            .fetch_pull_request_conditional(repo, number, None)
+            .await?
+        {
+            Conditional::Changed { value, .. } => Ok(value),
+            Conditional::Unchanged => Err(Error::Decode(
+                "unconditional pull request read returned 304".into(),
+            )),
+        }
+    }
 
-        self.pull_from_wire(payload, repo)
+    pub(crate) async fn fetch_pull_request_conditional(
+        &self,
+        repo: &str,
+        number: u64,
+        previous: Option<&str>,
+    ) -> Result<Conditional<PullRequest>, Error> {
+        let repo = self.repo_slug(repo)?;
+        let path = format!("/repos/{repo}/pulls/{number}");
+        match self.get_linked_conditional(&path, previous).await? {
+            Conditional::Unchanged => Ok(Conditional::Unchanged),
+            Conditional::Changed {
+                value: (body, _),
+                validator,
+            } => {
+                let payload: PullPayload =
+                    serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
+                let value = self.pull_from_wire(payload, repo)?;
+                Ok(Conditional::Changed { value, validator })
+            }
+        }
     }
 
     /// GitHub's computed merge state and complete check/status rollup for a
@@ -584,6 +609,11 @@ impl GitHub {
                     "GitHub repeated a check-context page cursor".into(),
                 ));
             }
+            if seen_cursors.len() >= LIST_MAX_PAGES {
+                return Err(Error::Decode(
+                    "GitHub check contexts exceed the pagination limit".into(),
+                ));
+            }
             cursor = Some(next);
         }
 
@@ -600,6 +630,51 @@ impl GitHub {
             }
         }
         Ok(overview)
+    }
+
+    /// Read the status rollup attached to this commit, even if the pull request moved.
+    pub(crate) async fn fetch_commit_checks(&self, repo: &str, sha: &str) -> Result<Checks, Error> {
+        use crate::wire::pulls::{
+            CommitCheckPages, CommitChecksData, GitObjectChecks, COMMIT_CHECKS_QUERY,
+        };
+        let credentials = self.credential_version();
+        let (owner, name) = self.repo_parts(repo)?;
+        validate_commit_oid(sha)?;
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut pages = CommitCheckPages::default();
+        loop {
+            let payload = serde_json::json!({"query": COMMIT_CHECKS_QUERY,
+                "variables": {"owner": owner, "name": name, "oid": sha, "contextsCursor": cursor}});
+            let data: CommitChecksData = self.graphql(&payload, "commit checks").await?;
+            self.check_read_credentials(credentials)?;
+            let Some(GitObjectChecks::Commit(commit)) = data.repository.and_then(|r| r.object)
+            else {
+                return Err(Error::Status {
+                    status: 404,
+                    body: format!("no commit {sha} in {repo}"),
+                });
+            };
+            if !sha.eq_ignore_ascii_case(&commit.oid) {
+                return Err(Error::Decode(
+                    "GitHub returned a check rollup for another commit".into(),
+                ));
+            }
+            let Some(next) = pages.push(commit).map_err(Error::Decode)? else {
+                return Ok(pages.into_checks());
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Error::Decode(
+                    "GitHub repeated a check-context page cursor".into(),
+                ));
+            }
+            if seen.len() >= LIST_MAX_PAGES {
+                return Err(Error::Decode(
+                    "GitHub check contexts exceed the pagination limit".into(),
+                ));
+            }
+            cursor = Some(next);
+        }
     }
 
     /// Whether the viewer may bypass every ruleset that has a rule on
@@ -1127,6 +1202,17 @@ impl GitHub {
     /// not at all, and a missing timeline leaves the opening and ending
     /// the pull request's own payload carries.
     pub async fn fetch_discussion(&self, repo: &str, number: u64) -> Result<Discussion, Error> {
+        self.read_discussion(repo, number, false)
+            .await
+            .map(|(discussion, _)| discussion)
+    }
+
+    pub(crate) async fn read_discussion(
+        &self,
+        repo: &str,
+        number: u64,
+        revalidate: bool,
+    ) -> Result<(Discussion, bool), Error> {
         let repo = self.repo_slug(repo)?;
         let base = format!("/repos/{repo}");
         let pull_path = format!("{base}/pulls/{number}");
@@ -1136,7 +1222,13 @@ impl GitHub {
         let (body, comments, reviews, review_comments) = tokio::try_join!(
             // An open or a refresh reads the pull request a moment before
             // it asks for the discussion; that read stands.
-            self.get_text_within(&pull_path, JUST_READ),
+            async {
+                if revalidate {
+                    self.get_text(&pull_path).await
+                } else {
+                    self.get_text_within(&pull_path, JUST_READ).await
+                }
+            },
             self.list_all::<IssueCommentPayload>(&comments_path),
             self.list_all::<ReviewPayload>(&reviews_path),
             self.list_all::<ReviewCommentPayload>(&review_comments_path),
@@ -1144,15 +1236,19 @@ impl GitHub {
         let pull: PullSummary =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
 
+        let mut complete = true;
         let mut discussion = pull.into_discussion(comments, reviews, review_comments);
         let thread_states = async {
             if discussion.review_comments.is_empty() {
                 return None;
             }
-            Some(self.fetch_review_thread_states(repo, number).await)
+            Some(
+                self.read_review_thread_states(repo, number, revalidate)
+                    .await,
+            )
         };
         let (timeline, thread_states) = tokio::join!(
-            self.fetch_timeline(repo, number, &discussion.reviews),
+            self.read_timeline(repo, number, &discussion.reviews, revalidate),
             thread_states,
         );
         match timeline {
@@ -1160,7 +1256,8 @@ impl GitHub {
             // It does carry the ending, so the payload's merge or close is
             // dropped where the timeline said the same thing, and kept
             // where it did not.
-            Ok(events) => {
+            Ok((events, timeline_complete)) => {
+                complete &= timeline_complete;
                 discussion.events.retain(|own| {
                     !events
                         .iter()
@@ -1177,27 +1274,40 @@ impl GitHub {
                         .await
                     {
                         Ok(commits) => fill_logins(&mut discussion.events, &commits),
+                        Err(e) if revalidate => return Err(e),
                         Err(e) => {
+                            complete = false;
                             tracing::warn!(repo = repo, number, error = %e, "could not read the commits' authors");
                         }
                     }
                 }
             }
+            Err(e) if revalidate => return Err(e),
             Err(e) => {
+                complete = false;
                 tracing::warn!(repo = repo, number, error = %e, "could not read the timeline");
             }
         }
         match thread_states {
-            Some(Ok(states)) => discussion.review_threads = states,
+            Some(Ok((states, states_complete))) => {
+                complete &= states_complete;
+                discussion.review_threads = states;
+            }
+            Some(Err(e)) if revalidate => return Err(e),
             Some(Err(e)) => {
+                complete = false;
                 tracing::warn!(repo = repo, number, error = %e, "could not read the review threads");
             }
             None => {}
         }
         if let Err(e) = self.fill_reactions(&mut discussion).await {
+            if revalidate {
+                return Err(e);
+            }
+            complete = false;
             tracing::warn!(repo = repo, number, error = %e, "could not read the reactions");
         }
-        Ok(discussion)
+        Ok((discussion, complete))
     }
 
     /// What was done to a pull request or an issue, in time order: the
@@ -1224,6 +1334,16 @@ impl GitHub {
         number: u64,
         reviews: &[Review],
     ) -> Result<Vec<PullEvent>, Error> {
+        Ok(self.read_timeline(repo, number, reviews, false).await?.0)
+    }
+
+    pub(crate) async fn read_timeline(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: &[Review],
+        revalidate: bool,
+    ) -> Result<(Vec<PullEvent>, bool), Error> {
         let repo = self.repo_slug(repo)?;
         let raw: Vec<serde_json::Value> = self
             .list_first_and_newest_pages(
@@ -1259,10 +1379,15 @@ impl GitHub {
             }
             events.push(event);
         }
-        if let Err(e) = self.fill_deleted_authors(&mut events, &deletions).await {
-            tracing::info!(repo = repo, number, error = %e, "could not read whose comments were deleted");
-        }
-        Ok(tidy(events))
+        let complete = match self.fill_deleted_authors(&mut events, &deletions).await {
+            Ok(()) => true,
+            Err(e) if revalidate => return Err(e),
+            Err(e) => {
+                tracing::info!(repo = repo, number, error = %e, "could not read whose comments were deleted");
+                false
+            }
+        };
+        Ok((tidy(events), complete))
     }
 
     /// Name the author of each deleted comment, which the REST timeline
@@ -1301,6 +1426,16 @@ impl GitHub {
         repo: &str,
         number: u64,
     ) -> Result<Vec<ReviewThreadState>, Error> {
+        Ok(self.read_review_thread_states(repo, number, false).await?.0)
+    }
+
+    async fn read_review_thread_states(
+        &self,
+        repo: &str,
+        number: u64,
+        revalidate: bool,
+    ) -> Result<(Vec<ReviewThreadState>, bool), Error> {
+        let mut complete = true;
         let (owner, name) = self.repo_parts(repo)?;
         let number = i32::try_from(number)
             .map_err(|_| Error::Decode(format!("pull request number is too large: {number}")))?;
@@ -1335,11 +1470,17 @@ impl GitHub {
                     Error::Graphql(problems.join("; "))
                 });
             };
+            if revalidate && !problems.is_empty() {
+                return Err(Error::Graphql(problems.join("; ")));
+            }
             for problem in problems {
+                complete = false;
                 tracing::debug!(problem, "part of the review threads could not be read");
             }
             states.extend(page);
-            let Some(next) = next else { return Ok(states) };
+            let Some(next) = next else {
+                return Ok((states, complete));
+            };
             if cursor.as_deref() == Some(next.as_str()) {
                 return Err(Error::Decode(
                     "GitHub repeated a review thread page cursor".into(),
@@ -1352,7 +1493,7 @@ impl GitHub {
             number,
             "more review threads than {REVIEW_THREADS_MAX_PAGES} pages hold; the rest go unread"
         );
-        Ok(states)
+        Ok((states, complete))
     }
 
     /// Resolve a review thread, or unresolve it, by the thread's GraphQL
@@ -1429,13 +1570,23 @@ impl GitHub {
     ///
     /// The same query asks which comments the reader may edit and delete.
     pub async fn fill_reactions(&self, discussion: &mut Discussion) -> Result<(), Error> {
+        self.fill_discussion_nodes(discussion).await.map(drop)
+    }
+
+    /// Reports whether GraphQL returned the body node's permissions and reactions.
+    pub(crate) async fn fill_discussion_nodes(
+        &self,
+        discussion: &mut Discussion,
+    ) -> Result<bool, Error> {
         let ids = discussion.reactable_ids();
-        for (id, node) in self.read_nodes(&ids).await? {
+        let nodes = self.read_nodes(&ids).await?;
+        let body_read = nodes.contains_key(&discussion.node_id);
+        for (id, node) in nodes {
             discussion.set_reactions(&id, &node.reactions);
             discussion.set_deletable(&id, node.viewer_can_delete);
             discussion.set_updatable(&id, node.viewer_can_update);
         }
-        Ok(())
+        Ok(body_read)
     }
 
     /// The reactions on each of the nodes named, by id, a hundred to a
@@ -2113,6 +2264,20 @@ impl GitHub {
         Ok(result)
     }
 
+    pub(crate) fn check_read_credentials(
+        &self,
+        expected: Option<perch_http::CredentialVersion>,
+    ) -> Result<(), Error> {
+        if self.credential_version() == expected {
+            Ok(())
+        } else {
+            Err(Error::Status {
+                status: 409,
+                body: "GitHub credentials changed during the read".into(),
+            })
+        }
+    }
+
     pub(crate) fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
         self.http.credential_version()
     }
@@ -2301,19 +2466,41 @@ impl GitHub {
         sha: &str,
         tags: &CheckTags,
     ) -> Result<CheckProbe, Error> {
+        let credentials = self.credential_version();
         let repo = self.repo_slug(repo)?;
         let runs = format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100");
         let statuses = format!("/repos/{repo}/commits/{sha}/status?per_page=100");
         let (runs_tag, runs_body) = self.probe(&runs, tags.runs.as_deref()).await?;
+        self.check_read_credentials(credentials)?;
         let (statuses_tag, statuses_body) = self.probe(&statuses, tags.statuses.as_deref()).await?;
+        self.check_read_credentials(credentials)?;
+        let runs = runs_body
+            .as_deref()
+            .map(rest_check_runs)
+            .transpose()
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        let statuses = statuses_body
+            .as_deref()
+            .map(rest_statuses)
+            .transpose()
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        // A missing body was confirmed with a 304. A truncated
+        // body cannot validate the entire listing on future polls.
+        let needs_full_rollup = matches!(runs, Some(None)) || matches!(statuses, Some(None));
+        let seen = runs
+            .flatten()
+            .zip(statuses.flatten())
+            .map(|(mut runs, statuses)| {
+                runs.extend(statuses);
+                runs
+            });
         Ok(CheckProbe {
             tags: CheckTags {
                 runs: runs_tag,
                 statuses: statuses_tag,
             },
-            seen: runs_body
-                .zip(statuses_body)
-                .and_then(|(runs, statuses)| rest_check_sighting(&runs, &statuses)),
+            seen,
+            needs_full_rollup,
         })
     }
 
@@ -2325,9 +2512,15 @@ impl GitHub {
         path: &str,
         tag: Option<&str>,
     ) -> Result<(Option<String>, Option<String>), Error> {
-        let fetched = self.get(path, conditional(tag)).await?;
+        let etag = tag.filter(|t| !t.starts_with("body:"));
+        let fetched = self.get(path, conditional(etag)).await?;
         if fetched.status == StatusCode::NOT_MODIFIED {
-            return Ok((tag.map(str::to_string), None));
+            return etag
+                .map(|tag| (Some(tag.to_owned()), None))
+                .ok_or_else(|| Error::Status {
+                    status: StatusCode::NOT_MODIFIED.as_u16(),
+                    body: "GitHub returned 304 without a conditional request".into(),
+                });
         }
         let tag = header_str(&fetched.headers, ETAG.as_str()).unwrap_or_else(|| {
             use std::hash::{Hash, Hasher};
@@ -2458,53 +2651,101 @@ impl GitHub {
     /// the caller alone: GitHub may have answered from before the change,
     /// and kept, the answer would count as current.
     async fn get_linked(&self, path: &str) -> Result<(String, Option<String>), Error> {
-        if self.history_request {
-            let fetched = self.get(path, None).await?;
-            let link = header_str(&fetched.headers, LINK.as_str());
-            return Ok((fetched.body, link));
-        }
-        let (known, forgets) = {
-            let mut responses = self.responses.lock().unwrap();
-            (responses.get(path), responses.forgets())
-        };
-        let fetched = self
-            .get(path, conditional(known.as_ref().map(|k| k.etag.as_str())))
-            .await?;
-        let link = header_str(&fetched.headers, LINK.as_str());
-        let mut responses = self.responses.lock().unwrap();
-        let keep = !responses.forgotten_since(path, forgets);
-        if fetched.status == StatusCode::NOT_MODIFIED {
-            if keep {
-                responses.confirm(path);
+        match self.get_linked_conditional(path, None).await? {
+            Conditional::Changed { value, .. } => Ok(value),
+            Conditional::Unchanged => {
+                Err(Error::Decode("unconditional page read returned 304".into()))
             }
-            return match known {
-                Some(known) => Ok((known.body.to_string(), link.or(known.link))),
-                None => Err(Error::Status {
-                    status: StatusCode::NOT_MODIFIED.as_u16(),
-                    body: String::new(),
-                }),
+        }
+    }
+
+    async fn get_linked_conditional(
+        &self,
+        path: &str,
+        previous: Option<&str>,
+    ) -> Result<Conditional<(String, Option<String>)>, Error> {
+        for attempt in 0..2 {
+            let credentials = self.credential_version();
+            let previous = previous.filter(|_| attempt == 0);
+            let (known, forgets) = {
+                let mut responses = self.responses.lock().unwrap();
+                let known = (!self.history_request)
+                    .then(|| responses.get(path))
+                    .flatten()
+                    .filter(|entry| entry.credentials == credentials);
+                (known, responses.forgets())
             };
-        }
-        if keep {
-            match header_str(&fetched.headers, ETAG.as_str()) {
-                Some(etag) => responses.put(
-                    path,
-                    Known {
-                        etag,
-                        body: fetched.body.as_str().into(),
-                        link: link.clone(),
-                    },
-                ),
-                None => responses.remove(path),
+            let tag = previous.or_else(|| known.as_ref().map(|k| k.etag.as_str()));
+            let fetched = self.get(path, conditional(tag)).await?;
+            if self.credential_version() != credentials {
+                // An SSO or token refresh may have changed the reader during the
+                // exchange. A 304 must never revive a body from the old account.
+                continue;
             }
+            let link = header_str(&fetched.headers, LINK.as_str());
+            let mut responses = self.responses.lock().unwrap();
+            let forgotten = responses.forgotten_since(path, forgets);
+            let keep = !self.history_request && !forgotten;
+            if fetched.status == StatusCode::NOT_MODIFIED {
+                if keep
+                    && responses.get(path).is_some_and(|entry| {
+                        entry.credentials == credentials && Some(entry.etag.as_str()) == tag
+                    })
+                {
+                    responses.confirm(path);
+                }
+                if previous.is_some() {
+                    if forgotten {
+                        continue;
+                    }
+                    return Ok(Conditional::Unchanged);
+                }
+                return match known {
+                    Some(known) => Ok(Conditional::Changed {
+                        value: (known.body.to_string(), link.or(known.link)),
+                        validator: (!forgotten).then_some(known.etag),
+                    }),
+                    None => Err(Error::Status {
+                        status: StatusCode::NOT_MODIFIED.as_u16(),
+                        body: String::new(),
+                    }),
+                };
+            }
+            let validator = header_str(&fetched.headers, ETAG.as_str()).filter(|_| !forgotten);
+            if keep {
+                match &validator {
+                    Some(etag) => responses.put(
+                        path,
+                        Known {
+                            credentials,
+                            etag: etag.clone(),
+                            body: fetched.body.as_str().into(),
+                            link: link.clone(),
+                        },
+                    ),
+                    None => responses.remove(path),
+                }
+            }
+            return Ok(Conditional::Changed {
+                value: (fetched.body, link),
+                validator,
+            });
         }
-        Ok((fetched.body, link))
+        Err(Error::Status {
+            status: 409,
+            body: "GitHub credentials or resource changed during the read".into(),
+        })
     }
 
     /// `get_text`, without asking when GitHub said the kept body was
     /// current no longer than `within` ago.
     async fn get_text_within(&self, path: &str, within: Duration) -> Result<String, Error> {
-        let fresh = self.responses.lock().unwrap().fresh(path, within);
+        let fresh = self
+            .responses
+            .lock()
+            .unwrap()
+            .fresh(path, within)
+            .filter(|known| known.credentials == self.credential_version());
         match fresh {
             Some(known) => Ok(known.body.to_string()),
             None => self.get_text(path).await,
@@ -3153,6 +3394,12 @@ fn repo_slug_for<'a>(host: &str, identity: &'a str, provider_paths: bool) -> Opt
 
 /// The request headers for a conditional GET: `If-None-Match` when there
 /// is a tag to ask with, nothing otherwise.
+pub(crate) fn validate_commit_oid(sha: &str) -> Result<(), Error> {
+    perch_core::ChangeRefSpec::sha_only(sha)
+        .map(drop)
+        .map_err(|e| Error::InvalidRequest(e.to_string()))
+}
+
 fn conditional(etag: Option<&str>) -> Option<HeaderMap> {
     let value = etag.and_then(|e| HeaderValue::from_str(e).ok())?;
     let mut headers = HeaderMap::new();

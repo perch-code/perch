@@ -299,3 +299,37 @@ async fn a_discussion_read_right_after_a_close_or_a_merge_asks_github_again() {
         assert_eq!(pull_reads(&requests), 2, "merge: {merge}");
     }
 }
+
+#[tokio::test]
+async fn a_conditional_pull_read_cannot_publish_a_validator_forgotten_during_an_edit() {
+    use perch_core::{ForgeId, ItemKind, RepoKey, SubjectKey};
+    use perch_forge::{Conditional, Forge};
+    use perch_forge_github::GitHubForge;
+
+    for tag in [None, Some(r#""before""#)] {
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let (answer, to_answer) = std::sync::mpsc::channel();
+        let (base, _) = serve_an_edit_holding(Some((asked, to_answer)));
+        let github = Arc::new(GitHub::with_base_uri("t", &base).unwrap());
+        let forge = GitHubForge::new(ForgeId::new("gh").unwrap(), "github.com", github.clone());
+        let key = SubjectKey::new(
+            RepoKey::github("octo/perch").unwrap(),
+            ItemKind::PullRequest,
+            7,
+        );
+        let early =
+            tokio::spawn(async move { forge.fetch_change_request_conditional(&key, tag).await });
+        tokio::task::spawn_blocking(move || was_asked.recv().unwrap())
+            .await
+            .unwrap();
+        github
+            .update_comment("PR_7", CommentPlace::PullRequestBody, "After.")
+            .await
+            .unwrap();
+        answer.send(()).unwrap();
+        let Conditional::Changed { validator, .. } = early.await.unwrap().unwrap() else {
+            panic!("mutation invalidated the old tag")
+        };
+        assert_eq!(validator.as_deref(), tag.map(|_| r#""after""#));
+    }
+}

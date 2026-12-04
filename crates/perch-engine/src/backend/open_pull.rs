@@ -375,6 +375,11 @@ pub(super) async fn push_to_pull_with_delays(
     // returns. Forget any pre-push cached response and poll briefly until
     // GitHub reports the pushed head, so the divergence clears instead of
     // sticking at `N unpushed`.
+    ctx.forget_subject_reads(&perch_core::SubjectKey::new(
+        pushed.repo.clone(),
+        perch_core::ItemKind::PullRequest,
+        pushed.number,
+    ));
     if let Some(github) = ctx.legacy_github_for_repo(&pushed.repo) {
         github.forget_pull_request(pushed.repo.as_str(), pushed.number);
     }
@@ -763,7 +768,7 @@ async fn rebase_onto(
         Ok(true) => {
             return Err(
                 "The worktree has uncommitted changes. Commit or stash them, then rebase.".into(),
-            )
+            );
         }
         Err(e) => return Err(format!("Couldn't read the worktree: {e}")),
     }

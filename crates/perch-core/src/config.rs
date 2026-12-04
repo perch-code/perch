@@ -247,6 +247,42 @@ impl ForgeConfig {
     }
 }
 
+/// Validate URL routing components at configuration and adapter construction boundaries.
+pub fn validate_forge_paths(
+    web_base_path: Option<&str>,
+    ssh_user: Option<&str>,
+    ssh_port: Option<u16>,
+) -> Result<(), String> {
+    if ssh_port == Some(0) {
+        return Err("ssh_port must be between 1 and 65535".into());
+    }
+    if let Some(user) = ssh_user {
+        if user.is_empty()
+            || user.starts_with('-')
+            || !user
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err("invalid ssh_user".into());
+        }
+    }
+    if let Some(path) = web_base_path {
+        let trimmed = path.trim_end_matches('/');
+        if !path.starts_with('/')
+            || path.contains("//")
+            || trimmed.split('/').skip(1).any(|segment| {
+                matches!(segment, "." | "..")
+                    || !segment
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
+            })
+        {
+            return Err("web_base_path must be an absolute URL path with clean segments".into());
+        }
+    }
+    Ok(())
+}
+
 impl ForgeProviderConfig {
     fn requests_public_auth(&self) -> bool {
         self.kind == ForgeKind::GitHub
@@ -259,36 +295,16 @@ impl ForgeProviderConfig {
         if (self.host == crate::id::LOCAL_HOST) != (self.kind == ForgeKind::Local) {
             return Err("the host local is reserved for local repositories".into());
         }
-        if self.ssh_port == Some(0) {
-            return Err("ssh_port must be between 1 and 65535".into());
-        }
-        if let Some(user) = &self.ssh_user {
-            if user.is_empty()
-                || user.starts_with('-')
-                || !user
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            {
-                return Err("invalid ssh_user".into());
-            }
-        }
-        if let Some(path) = &self.web_base_path {
-            let trimmed = path.trim_end_matches('/');
-            if !path.starts_with('/')
-                || path.contains("//")
-                || trimmed.split('/').skip(1).any(|segment| {
-                    matches!(segment, "." | "..")
-                        || !segment
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
-                })
-            {
-                return Err(
-                    "web_base_path must be an absolute URL path with clean segments".into(),
-                );
-            }
-            self.web_base_path = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
+        validate_forge_paths(
+            self.web_base_path.as_deref(),
+            self.ssh_user.as_deref(),
+            self.ssh_port,
+        )?;
+        self.web_base_path = self
+            .web_base_path
+            .take()
+            .map(|p| p.trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty());
         let mut owners = BTreeSet::new();
         for owner in &self.owners {
             if !valid_path_segment(owner) {

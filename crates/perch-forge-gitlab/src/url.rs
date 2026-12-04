@@ -15,111 +15,235 @@ pub fn encode_file_path(path: &str) -> String {
     utf8_percent_encode(path.trim_start_matches('/'), NON_ALPHANUMERIC).to_string()
 }
 
-pub fn parse_remote_url(expected_host: &str, url: &str) -> Option<RepoKey> {
-    let url = url.trim();
-    if url.is_empty() {
-        return None;
-    }
-    let (authority, path) = if let Some((_, rest)) = url.split_once("://") {
-        rest.split_once('/')?
-    } else if url.starts_with('/') || url.starts_with('.') {
-        return None;
-    } else {
-        url.split_once(':')?
-    };
+const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
-    let without_user = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = without_user
-        .split_once(':')
-        .map_or(without_user, |(h, _)| h);
-
-    if !host.eq_ignore_ascii_case(expected_host) {
-        return None;
-    }
-
-    RepoKey::new(expected_host, path).ok()
+fn encoded_path(path: &str) -> String {
+    path.split('/')
+        .map(|part| utf8_percent_encode(part, SEGMENT).to_string())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
-pub fn clone_url(host: &str, repo: &RepoKey, protocol: GitProtocol) -> String {
-    match protocol {
-        GitProtocol::Ssh => format!("git@{host}:{}.git", repo.path()),
-        GitProtocol::Https => format!("https://{host}/{}.git", repo.path()),
-    }
+fn decode_path(path: &str) -> Option<String> {
+    path.split('/')
+        .map(|part| {
+            let decoded = percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .ok()?;
+            (!decoded.contains('/')).then(|| decoded.into_owned())
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"))
 }
 
-pub fn web_url(host: &str, target: &WebUrlTarget) -> String {
-    match target {
-        WebUrlTarget::Repo(r) => format!("https://{host}/{}", r.path()),
-        WebUrlTarget::Subject(s) => match s.kind {
-            ItemKind::PullRequest => {
+pub(super) struct GitLabUrls {
+    pub host: String,
+    hostname: String,
+    web_port: Option<u16>,
+    web_path: String,
+    ssh_user: String,
+    ssh_port: Option<u16>,
+}
+
+impl GitLabUrls {
+    pub fn new(
+        host: &str,
+        web_path: Option<&str>,
+        ssh_user: Option<&str>,
+        ssh_port: Option<u16>,
+    ) -> Option<Self> {
+        perch_core::config::validate_forge_paths(web_path, ssh_user, ssh_port).ok()?;
+        let host = RepoKey::normalize_host(host).ok()?;
+        let authority = url::Url::parse(&format!("ssh://{host}")).ok()?;
+        Some(Self {
+            hostname: authority.host_str()?.to_owned(),
+            web_port: authority.port(),
+            host,
+            web_path: web_path
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned(),
+            ssh_user: ssh_user.unwrap_or("git").to_owned(),
+            ssh_port,
+        })
+    }
+
+    pub fn web_base(&self) -> String {
+        format!("https://{}{}", self.host, self.web_path)
+    }
+
+    fn web_path<'a>(&self, url: &'a url::Url) -> Option<&'a str> {
+        let default = match url.scheme() {
+            "https" => 443,
+            "http" => 80,
+            _ => return None,
+        };
+        if !self.hostname.eq_ignore_ascii_case(url.host_str()?)
+            || url.port_or_known_default()? != self.web_port.unwrap_or(default)
+        {
+            return None;
+        }
+        url.path().strip_prefix(&self.web_path)?.strip_prefix('/')
+    }
+
+    pub fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
+        let raw = raw.trim();
+        if raw.contains("://") {
+            let url = url::Url::parse(raw).ok()?;
+            if url.query().is_some() || url.fragment().is_some() {
+                return None;
+            }
+            let path = if url.scheme() == "ssh" {
+                if !self.hostname.eq_ignore_ascii_case(url.host_str()?)
+                    || url.port().unwrap_or(22) != self.ssh_port.unwrap_or(22)
+                {
+                    return None;
+                }
+                url.path().strip_prefix('/')?
+            } else {
+                self.web_path(&url)?
+            };
+            return RepoKey::new(&self.host, &decode_path(path)?).ok();
+        }
+        // In scp syntax the separator follows the closing bracket of an IPv6 host.
+        let address = match raw.split_once('@') {
+            Some((user, host_path)) if !user.contains([':', '/']) => host_path,
+            _ => raw,
+        };
+        let (host, path) = if address.starts_with('[') {
+            let (host, path) = address.split_once("]:")?;
+            (format!("{host}]"), path)
+        } else {
+            let (host, path) = address.split_once(':')?;
+            (host.to_owned(), path)
+        };
+        if RepoKey::normalize_host(&host).ok()?.as_str() != self.hostname {
+            return None;
+        }
+        if let Some((port, repo)) = path
+            .split_once(':')
+            .filter(|(p, _)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            // Older Perch clones put the web authority's port in their SCP URL.
+            return (self.web_port == Some(port.parse().ok()?))
+                .then(|| RepoKey::new(&self.host, repo).ok())
+                .flatten();
+        }
+        if self.ssh_port.is_some_and(|p| p != 22) {
+            return None;
+        }
+        RepoKey::new(&self.host, path).ok()
+    }
+
+    pub fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
+        match protocol {
+            GitProtocol::Ssh => match self.ssh_port {
+                Some(port) => format!(
+                    "ssh://{}@{}:{port}/{}.git",
+                    self.ssh_user,
+                    self.hostname,
+                    encoded_path(repo.path())
+                ),
+                None => format!("{}@{}:{}.git", self.ssh_user, self.hostname, repo.path()),
+            },
+            GitProtocol::Https => format!("{}/{}.git", self.web_base(), encoded_path(repo.path())),
+        }
+    }
+
+    pub fn web_url(&self, target: &WebUrlTarget) -> String {
+        let base = self.web_base();
+        match target {
+            WebUrlTarget::Repo(repo) => format!("{base}/{}", encoded_path(repo.path())),
+            WebUrlTarget::Subject(s) => {
+                let segment = match s.kind {
+                    ItemKind::PullRequest => "merge_requests",
+                    ItemKind::Issue => "issues",
+                };
                 format!(
-                    "https://{host}/{}/-/merge_requests/{}",
-                    s.repo.path(),
+                    "{base}/{}/-/{segment}/{}",
+                    encoded_path(s.repo.path()),
                     s.number
                 )
             }
-            ItemKind::Issue => {
-                format!("https://{host}/{}/-/issues/{}", s.repo.path(), s.number)
-            }
-        },
-        WebUrlTarget::Commit { repo, sha } => {
-            format!("https://{host}/{}/-/commit/{sha}", repo.path())
+            WebUrlTarget::Commit { repo, sha } => format!(
+                "{base}/{}/-/commit/{}",
+                encoded_path(repo.path()),
+                utf8_percent_encode(sha, SEGMENT)
+            ),
+            WebUrlTarget::User(login) => format!("{base}/{}", utf8_percent_encode(login, SEGMENT)),
+            WebUrlTarget::Pipeline { repo, id } => format!(
+                "{base}/{}/-/pipelines/{}",
+                encoded_path(repo.path()),
+                utf8_percent_encode(id, SEGMENT)
+            ),
         }
-        WebUrlTarget::User(login) => format!("https://{host}/{login}"),
-        WebUrlTarget::Pipeline { repo, id } => {
-            format!("https://{host}/{}/-/pipelines/{id}", repo.path())
+    }
+
+    pub fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
+        let url = url::Url::parse(raw.trim()).ok()?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return None;
         }
+        let path = self.web_path(&url)?;
+        fn subject(route: &str) -> Option<(ItemKind, u64)> {
+            let (kind, tail) = route.split_once('/')?;
+            let kind = match kind {
+                "merge_requests" => ItemKind::PullRequest,
+                "issues" => ItemKind::Issue,
+                _ => return None,
+            };
+            let number = tail
+                .split('/')
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)?;
+            Some((kind, number))
+        }
+        let (repo, (kind, number)) = if let Some((repo, route)) = path.split_once("/-/") {
+            (repo, subject(route)?)
+        } else {
+            // Old GitLab links omitted /-/. Take the last numbered subject
+            // route so a subgroup named "issues" remains part of the project.
+            path.rmatch_indices('/')
+                .find_map(|(index, _)| Some((&path[..index], subject(&path[index + 1..])?)))?
+        };
+        let repo = RepoKey::new(&self.host, &decode_path(repo)?).ok()?;
+        let comment_id = url
+            .fragment()
+            .and_then(|f| f.strip_prefix("note_"))
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|id| *id > 0)
+            .map(|id| RemoteId::new(format!("gl:note:{id}")));
+        Some(ParsedForgeUrl {
+            subject: SubjectKey::new(repo, kind, number),
+            comment_id,
+        })
     }
 }
 
-/// Parse a GitLab browser URL with arbitrary subgroup depth:
-/// - `https://<host>/org/sub/repo/-/merge_requests/42#note_99`
-/// - `https://<host>/org/sub/repo/-/issues/17`
-/// - legacy `https://<host>/org/repo/merge_requests/42`
-pub fn parse_web_url(expected_host: &str, raw: &str) -> Option<ParsedForgeUrl> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
-    let host = parsed.host_str()?;
-    if !host.eq_ignore_ascii_case(expected_host) {
-        return None;
-    }
-    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+pub fn parse_remote_url(host: &str, raw: &str) -> Option<RepoKey> {
+    GitLabUrls::new(host, None, None, None)?.parse_remote_url(raw)
+}
 
-    // Find `/-/` separator if present, otherwise locate `merge_requests` or `issues`.
-    let (repo_segments, kind_seg, num_seg) =
-        if let Some(dash_idx) = segments.iter().position(|s| *s == "-") {
-            let repo_segs = &segments[..dash_idx];
-            let kind = *segments.get(dash_idx + 1)?;
-            let num = *segments.get(dash_idx + 2)?;
-            (repo_segs, kind, num)
-        } else {
-            let kind_idx = segments
-                .iter()
-                .position(|s| matches!(*s, "merge_requests" | "issues"))?;
-            let repo_segs = &segments[..kind_idx];
-            let kind = segments[kind_idx];
-            let num = *segments.get(kind_idx + 1)?;
-            (repo_segs, kind, num)
-        };
+pub fn parse_web_url(host: &str, raw: &str) -> Option<ParsedForgeUrl> {
+    GitLabUrls::new(host, None, None, None)?.parse_web_url(raw)
+}
 
-    let kind = match kind_seg {
-        "merge_requests" => ItemKind::PullRequest,
-        "issues" => ItemKind::Issue,
-        _ => return None,
-    };
-    let number = num_seg.parse::<u64>().ok().filter(|n| *n > 0)?;
-    let repo_path = repo_segments.join("/");
-    let repo_key = RepoKey::new(expected_host, &repo_path).ok()?;
+pub fn web_url(host: &str, target: &WebUrlTarget) -> String {
+    GitLabUrls::new(host, None, None, None)
+        .map(|urls| urls.web_url(target))
+        .unwrap_or_default()
+}
 
-    let comment_id = parsed
-        .fragment()
-        .and_then(|f| f.strip_prefix("note_"))
-        .filter(|id| !id.is_empty())
-        .map(|id| RemoteId::new(format!("gl:note:{id}")));
-
-    Some(ParsedForgeUrl {
-        subject: SubjectKey::new(repo_key, kind, number),
-        comment_id,
-    })
+pub fn clone_url(host: &str, repo: &RepoKey, protocol: GitProtocol) -> String {
+    GitLabUrls::new(host, None, None, None)
+        .map(|urls| urls.clone_url(repo, protocol))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -154,5 +278,84 @@ mod tests {
         .unwrap();
         assert_eq!(issue.subject.kind, ItemKind::Issue);
         assert_eq!(issue.subject.number, 17);
+    }
+    #[test]
+    fn a_subpath_installation_distinguishes_its_web_and_ssh_ports() {
+        let urls =
+            GitLabUrls::new("[::1]:8443", Some("/tools/git"), Some("vcs"), Some(2200)).unwrap();
+        let repo = RepoKey::new("[::1]:8443", "Org/issues/merge_requests/App+").unwrap();
+        let subject = SubjectKey::new(repo.clone(), ItemKind::PullRequest, 17);
+        let web = urls.web_url(&WebUrlTarget::Subject(subject.clone()));
+        assert_eq!(
+            web,
+            "https://[::1]:8443/tools/git/Org/issues/merge_requests/App%2B/-/merge_requests/17"
+        );
+        for raw in [
+            web.clone(),
+            web.replace("/-/", "/"),
+            format!("{}/diffs", web.replace("/-/", "/")),
+        ] {
+            assert_eq!(urls.parse_web_url(&raw).unwrap().subject, subject);
+        }
+        for raw in [
+            web.replace(":8443", ":8444"),
+            web.replace("/tools/git", "/tools/github"),
+            web.replace("/tools/git", ""),
+        ] {
+            assert!(urls.parse_web_url(&raw).is_none(), "{raw}");
+        }
+        for (protocol, expected) in [
+            (
+                GitProtocol::Https,
+                "https://[::1]:8443/tools/git/Org/issues/merge_requests/App%2B.git",
+            ),
+            (
+                GitProtocol::Ssh,
+                "ssh://vcs@[::1]:2200/Org/issues/merge_requests/App%2B.git",
+            ),
+        ] {
+            assert_eq!(urls.clone_url(&repo, protocol), expected);
+            assert_eq!(urls.parse_remote_url(expected), Some(repo.clone()));
+        }
+        assert!(urls
+            .parse_remote_url("ssh://vcs@[::1]:8443/Org/App.git")
+            .is_none());
+        assert!(urls
+            .parse_remote_url("https://[::1]:8443/Org/App.git")
+            .is_none());
+        assert!(urls
+            .parse_remote_url("https://[::1]:8443/tools/git/Org%2fSub/App.git")
+            .is_none());
+        assert!(urls
+            .parse_remote_url("/work/tmp@gitlab.internal.example:Org/App.git")
+            .is_none());
+        let normal = GitLabUrls::new("[::1]:8443", Some("/tools/git"), None, None).unwrap();
+        assert_eq!(
+            normal
+                .parse_remote_url(&normal.clone_url(&repo, GitProtocol::Ssh))
+                .unwrap(),
+            repo
+        );
+    }
+    #[test]
+    fn direct_url_configuration_rejects_invalid_mounts_and_ssh_parameters() {
+        for path in [
+            "//elsewhere",
+            "/../proxy",
+            "/@host:123",
+            "/git%2f..",
+            "relative",
+        ] {
+            assert!(
+                GitLabUrls::new("gitlab.example", Some(path), None, None).is_none(),
+                "{path}"
+            );
+        }
+        assert!(GitLabUrls::new("gitlab.example", None, Some("bad@host"), None).is_none());
+        assert!(GitLabUrls::new("gitlab.example", None, None, Some(0)).is_none());
+        let urls = GitLabUrls::new("gitlab.example", None, None, None).unwrap();
+        assert!(urls
+            .parse_remote_url("ssh://git@gitlab.example:2222/org/project")
+            .is_none());
     }
 }

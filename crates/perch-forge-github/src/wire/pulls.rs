@@ -198,7 +198,8 @@ impl PullPayload {
 /// Each page supplies the rollup and every merge-panel decision that GitHub
 /// computes from branch protection and repository settings. The client
 /// rejects later pages from a different head before assembling one overview.
-pub const PULL_REQUEST_OVERVIEW_QUERY: &str = r#"
+pub const PULL_REQUEST_OVERVIEW_QUERY: &str = concat!(
+    r#"
 query PullRequestOverview($owner: String!, $name: String!, $number: Int!, $contextsCursor: String) {
   repository(owner: $owner, name: $name) {
     merge_commit_allowed: mergeCommitAllowed
@@ -218,51 +219,78 @@ query PullRequestOverview($owner: String!, $name: String!, $number: Int!, $conte
       squash_body: viewerMergeBodyText(mergeType: SQUASH)
       merge_title: viewerMergeHeadlineText(mergeType: MERGE)
       merge_body: viewerMergeBodyText(mergeType: MERGE)
-      status_check_rollup: statusCheckRollup {
-        state
-        contexts(first: 100, after: $contextsCursor) {
-          page_info: pageInfo {
-            has_next_page: hasNextPage
-            end_cursor: endCursor
-          }
-          nodes {
-            __typename
-            ... on CheckRun {
-              name
-              status
-              conclusion
-              details_url: detailsUrl
-              started_at: startedAt
-              completed_at: completedAt
-              check_suite: checkSuite {
-                database_id: databaseId
-                status
-                workflow_run: workflowRun {
-                  event
-                  run_number: runNumber
-                  run_attempt: runAttempt
-                  created_at: createdAt
-                  updated_at: updatedAt
-                  workflow {
-                    id
-                    name
-                  }
-                }
-              }
-            }
-            ... on StatusContext {
-              context
-              state
-              description
-              target_url: targetUrl
-            }
-          }
-        }
+      status_check_rollup: statusCheckRollup { ...Rollup }
+    }
+  }
+}
+"#,
+    include_str!("check_rollup.graphql")
+);
+
+pub(crate) const COMMIT_CHECKS_QUERY: &str = concat!(
+    r#"
+query CommitChecks($owner: String!, $name: String!, $oid: GitObjectID!, $contextsCursor: String) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) {
+      __typename
+      ... on Commit {
+        oid
+        status_check_rollup: statusCheckRollup { ...Rollup }
       }
     }
   }
 }
-"#;
+"#,
+    include_str!("check_rollup.graphql")
+);
+
+#[derive(Deserialize)]
+pub(crate) struct CommitChecksData {
+    pub repository: Option<CommitRepository>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CommitRepository {
+    pub object: Option<GitObjectChecks>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+pub(crate) enum GitObjectChecks {
+    Commit(CommitChecks),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CommitChecks {
+    pub oid: String,
+    status_check_rollup: Option<StatusCheckRollupPayload>,
+}
+
+#[derive(Default)]
+pub(crate) struct CommitCheckPages {
+    contexts: Vec<Option<CheckContextPayload>>,
+    state: Option<String>,
+}
+
+impl CommitCheckPages {
+    pub fn push(&mut self, page: CommitChecks) -> Result<Option<String>, String> {
+        let Some(rollup) = page.status_check_rollup else {
+            if self.state.is_some() {
+                return Err("GitHub removed the check rollup during pagination".into());
+            }
+            return Ok(None);
+        };
+        self.state = Some(rollup.state);
+        self.contexts.extend(rollup.contexts.nodes);
+        rollup.contexts.page_info.next_cursor()
+    }
+
+    pub fn into_checks(self) -> Checks {
+        checks_from_contexts(self.state, self.contexts)
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PullRequestOverviewQuery {
@@ -352,11 +380,16 @@ pub struct PullRequestOverviewPage {
 
 impl PullRequestOverviewPage {
     fn next_contexts_cursor(&self) -> Result<Option<String>, String> {
-        if !self.check_page_info.has_next_page {
+        self.check_page_info.next_cursor()
+    }
+}
+
+impl CheckContextPageInfoPayload {
+    fn next_cursor(&self) -> Result<Option<String>, String> {
+        if !self.has_next_page {
             return Ok(None);
         }
-        self.check_page_info
-            .end_cursor
+        self.end_cursor
             .as_deref()
             .filter(|cursor| !cursor.is_empty())
             .map(str::to_owned)
@@ -885,6 +918,12 @@ pub fn check_sighting(checks: &Checks) -> CheckSighting {
 /// sighted the way the rollup's are. None when either does not read, or
 /// holds more than the page it came in.
 pub fn rest_check_sighting(runs: &str, statuses: &str) -> Option<CheckSighting> {
+    let mut seen = rest_check_runs(runs).ok()??;
+    seen.extend(rest_statuses(statuses).ok()??);
+    Some(seen)
+}
+
+pub(crate) fn rest_check_runs(body: &str) -> Result<Option<CheckSighting>, serde_json::Error> {
     #[derive(Deserialize)]
     struct Runs {
         total_count: usize,
@@ -896,6 +935,24 @@ pub fn rest_check_sighting(runs: &str, statuses: &str) -> Option<CheckSighting> 
         status: String,
         conclusion: Option<String>,
     }
+    let runs: Runs = serde_json::from_str(body)?;
+    if runs.total_count > runs.check_runs.len() {
+        return Ok(None);
+    }
+    Ok(Some(
+        runs.check_runs
+            .into_iter()
+            .map(|run| {
+                let conclusion = run.conclusion.map(|c| c.to_ascii_uppercase());
+                let state =
+                    check_run_state(&run.status.to_ascii_uppercase(), conclusion.as_deref());
+                (CheckKind::CheckRun, run.name, state)
+            })
+            .collect(),
+    ))
+}
+
+pub(crate) fn rest_statuses(body: &str) -> Result<Option<CheckSighting>, serde_json::Error> {
     #[derive(Deserialize)]
     struct Statuses {
         total_count: usize,
@@ -906,22 +963,20 @@ pub fn rest_check_sighting(runs: &str, statuses: &str) -> Option<CheckSighting> 
         context: String,
         state: String,
     }
-    let runs: Runs = serde_json::from_str(runs).ok()?;
-    let statuses: Statuses = serde_json::from_str(statuses).ok()?;
-    if runs.total_count > runs.check_runs.len() || statuses.total_count > statuses.statuses.len() {
-        return None;
+    let statuses: Statuses = serde_json::from_str(body)?;
+    if statuses.total_count > statuses.statuses.len() {
+        return Ok(None);
     }
-    // REST spells GraphQL's enums in lower case.
-    let runs = runs.check_runs.into_iter().map(|run| {
-        let conclusion = run.conclusion.map(|c| c.to_ascii_uppercase());
-        let state = check_run_state(&run.status.to_ascii_uppercase(), conclusion.as_deref());
-        (CheckKind::CheckRun, run.name, state)
-    });
-    let statuses = statuses.statuses.into_iter().map(|status| {
-        let state = status_context_state(&status.state.to_ascii_uppercase());
-        (CheckKind::StatusContext, status.context, state)
-    });
-    Some(runs.chain(statuses).collect())
+    Ok(Some(
+        statuses
+            .statuses
+            .into_iter()
+            .map(|status| {
+                let state = status_context_state(&status.state.to_ascii_uppercase());
+                (CheckKind::StatusContext, status.context, state)
+            })
+            .collect(),
+    ))
 }
 
 fn check_run_state(status: &str, conclusion: Option<&str>) -> CheckRunState {

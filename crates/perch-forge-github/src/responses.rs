@@ -21,6 +21,7 @@ const FORGOTTEN_KEPT: usize = 256;
 /// A kept body and the tag GitHub sent with it.
 #[derive(Clone)]
 pub(crate) struct Known {
+    pub credentials: Option<perch_http::CredentialVersion>,
     pub etag: String,
     pub body: Arc<str>,
     /// The `Link` header that came with the body, which says where a
@@ -188,6 +189,7 @@ mod tests {
     /// A body of `n` bytes kept under `etag`, with no `Link`.
     fn known(etag: &str, n: usize) -> Known {
         Known {
+            credentials: None,
             etag: etag.into(),
             body: "x".repeat(n).into(),
             link: None,

@@ -118,3 +118,6 @@ pub async fn assert_core_read_contract(forge: &dyn Forge, subject: &SubjectKey) 
         "browse() should return at least one change request"
     );
 }
+
+mod transport;
+pub use transport::assert_transport_contract;

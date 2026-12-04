@@ -7,9 +7,9 @@ use perch_core::{
     ReactionGroup, ReactionKind, Reactions, Reason, RepoKey, Repository, ReviewComment,
     ReviewDecision, ReviewThreadState, Reviewer, SearchHit, Side, Subject, SubjectKind, Thread,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GitLabUser {
     pub id: Option<u64>,
     pub username: String,
@@ -197,14 +197,21 @@ impl GitLabMergeRequest {
 #[derive(Debug, Deserialize)]
 pub struct GitLabApprovals {
     #[serde(default)]
-    pub approved: bool,
+    pub approved: Option<bool>,
     #[serde(default)]
-    pub approvals_left: u32,
+    pub approvals_left: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabReviewer {
+    pub review_state: Option<String>,
+    pub state: Option<String>,
 }
 
 pub fn build_overview(
     mr: &GitLabMergeRequest,
     approvals: Option<&GitLabApprovals>,
+    reviewers: &[GitLabReviewer],
     checks: Checks,
 ) -> PullRequestOverview {
     let status = mr.detailed_merge_status.as_deref().unwrap_or("");
@@ -222,20 +229,46 @@ pub fn build_overview(
         "draft_status" => MergeState::Draft,
         "need_rebase" => MergeState::Behind,
         "ci_must_pass" | "ci_still_running" => MergeState::Unstable,
-        "not_approved" | "discussions_not_resolved" | "blocked_status" => MergeState::Blocked,
+        "requested_changes" | "not_approved" | "discussions_not_resolved" | "blocked_status" => {
+            MergeState::Blocked
+        }
         _ => MergeState::Unknown,
     };
 
-    let review_decision = approvals.map(|a| {
-        if a.approved || a.approvals_left == 0 {
-            ReviewDecision::Approved
-        } else {
-            ReviewDecision::ReviewRequested
-        }
-    });
+    fn state_of(reviewer: &GitLabReviewer) -> Option<&str> {
+        reviewer
+            .review_state
+            .as_deref()
+            .or(reviewer.state.as_deref())
+    }
+    let review_decision = if status == "requested_changes"
+        || reviewers
+            .iter()
+            .any(|r| matches!(state_of(r), Some("changes_requested" | "requested_changes")))
+    {
+        Some(ReviewDecision::ChangesRequested)
+    } else if approvals.and_then(|a| a.approved) == Some(true) {
+        Some(ReviewDecision::Approved)
+    } else if approvals.and_then(|a| a.approvals_left).unwrap_or(0) > 0
+        || reviewers.iter().any(|r| {
+            matches!(
+                state_of(r),
+                Some("unreviewed" | "review_requested" | "requested_review")
+            )
+        })
+        || (reviewers.is_empty() && !mr.reviewers.is_empty())
+    {
+        Some(ReviewDecision::ReviewRequested)
+    } else {
+        None
+    };
 
     PullRequestOverview {
-        head_sha: mr.sha.clone().unwrap_or_default(),
+        head_sha: mr
+            .sha
+            .clone()
+            .or_else(|| mr.diff_refs.as_ref().map(|r| r.head_sha.clone()))
+            .unwrap_or_default(),
         mergeable,
         merge_state,
         allowed_merge_methods: MergeMethods {
@@ -248,13 +281,13 @@ pub fn build_overview(
         viewer_permission: None,
         squash_message: perch_core::CommitMessage::default(),
         merge_message: perch_core::CommitMessage::default(),
-        cross_repository: false,
+        cross_repository: matches!((mr.source_project_id, mr.target_project_id), (Some(source), Some(target)) if source != target),
         maintainer_can_modify: true,
         checks,
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GitLabDiscussion {
     pub id: String,
     #[serde(default)]
@@ -263,7 +296,7 @@ pub struct GitLabDiscussion {
     pub notes: Vec<GitLabNote>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GitLabNote {
     pub id: u64,
     #[serde(default)]
@@ -284,7 +317,7 @@ pub struct GitLabNote {
     pub position: Option<GitLabPosition>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GitLabPosition {
     #[serde(default)]
     pub head_sha: Option<String>,
@@ -300,13 +333,13 @@ pub struct GitLabPosition {
     pub line_range: Option<GitLabLineRange>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GitLabLineRange {
     #[serde(default)]
     pub start: Option<GitLabLinePoint>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GitLabLinePoint {
     #[serde(default)]
     pub old_line: Option<u64>,
@@ -314,7 +347,20 @@ pub struct GitLabLinePoint {
     pub new_line: Option<u64>,
 }
 
-pub fn build_discussion(mr: &GitLabMergeRequest, discussions: Vec<GitLabDiscussion>) -> Discussion {
+#[derive(Debug, Deserialize)]
+pub struct GitLabDescription {
+    pub iid: u64,
+    pub description: Option<String>,
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub web_url: String,
+}
+
+pub fn build_discussion(
+    kind: ItemKind,
+    subject: GitLabDescription,
+    discussions: Vec<GitLabDiscussion>,
+) -> Discussion {
     let mut comments = Vec::new();
     let mut review_comments = Vec::new();
     let mut review_threads = Vec::new();
@@ -329,9 +375,9 @@ pub fn build_discussion(mr: &GitLabMergeRequest, discussions: Vec<GitLabDiscussi
                 .author
                 .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
                 .unwrap_or_default();
-            let created_at = parse_ts(note.created_at.as_deref()).unwrap_or_else(Timestamp::now);
-            let html_url = if !mr.web_url.is_empty() {
-                format!("{}#note_{}", mr.web_url, note.id)
+            let created_at = parse_ts(note.created_at.as_deref()).unwrap_or(Timestamp::UNIX_EPOCH);
+            let html_url = if !subject.web_url.is_empty() {
+                format!("{}#note_{}", subject.web_url, note.id)
             } else {
                 String::new()
             };
@@ -402,9 +448,16 @@ pub fn build_discussion(mr: &GitLabMergeRequest, discussions: Vec<GitLabDiscussi
     }
 
     Discussion {
-        node_id: format!("gl:mr:{}", mr.iid),
-        body: mr.description.clone().unwrap_or_default(),
-        opened_at: parse_ts(mr.created_at.as_deref()),
+        node_id: format!(
+            "gl:{}:{}",
+            match kind {
+                ItemKind::PullRequest => "mr",
+                ItemKind::Issue => "issue",
+            },
+            subject.iid
+        ),
+        body: subject.description.unwrap_or_default(),
+        opened_at: parse_ts(subject.created_at.as_deref()),
         reactions: Reactions::default(),
         viewer_can_update: false,
         comments,
@@ -514,6 +567,8 @@ impl GitLabTodo {
 #[derive(Debug, Deserialize)]
 pub struct GitLabPipeline {
     pub id: u64,
+    pub project_id: Option<u64>,
+    pub sha: Option<String>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -523,6 +578,9 @@ pub struct GitLabPipeline {
 #[derive(Debug, Deserialize)]
 pub struct GitLabJob {
     pub name: String,
+    #[serde(default)]
+    pub allow_failure: bool,
+    pub downstream_pipeline: Option<GitLabPipeline>,
     #[serde(default)]
     pub stage: Option<String>,
     #[serde(default)]
@@ -540,7 +598,14 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
     let runs: Vec<Check> = jobs
         .into_iter()
         .map(|j| {
-            let state = match j.status.as_str() {
+            let child = j.downstream_pipeline;
+            let status = child
+                .as_ref()
+                .map(|p| p.status.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&j.status);
+            let state = match status {
+                "failed" | "manual" | "canceled" if j.allow_failure => CheckRunState::Neutral,
                 "success" => CheckRunState::Success,
                 "failed" => CheckRunState::Failure,
                 "canceled" => CheckRunState::Cancelled,
@@ -557,8 +622,9 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
                 event: None,
                 state,
                 kind: CheckKind::CheckRun,
-                description: None,
-                url: j.web_url,
+                description: (j.allow_failure && state == CheckRunState::Neutral)
+                    .then(|| "Allowed to fail".to_owned()),
+                url: child.and_then(|p| p.web_url).or(j.web_url),
                 started_at: parse_ts(j.started_at.as_deref()),
                 completed_at: parse_ts(j.finished_at.as_deref()),
             }
@@ -570,7 +636,7 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
         Some("failed") => {
             let failed_name = runs
                 .iter()
-                .find(|r| r.state == CheckRunState::Failure)
+                .find(|r| r.state.is_failing())
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| "pipeline".into());
             CheckState::Failing {

@@ -10,7 +10,7 @@ use http::{Method, StatusCode};
 use perch_core::{ForgeConfig, ForgeTlsConfig};
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::OnceCell;
-use url::{Origin, Url};
+use url::Url;
 
 use crate::{tls, AccessHeaderProvider, HttpError, SecretString, TokenProvider};
 
@@ -150,7 +150,7 @@ struct Request<'a> {
 }
 
 /// A local revision of the token and access headers used by a single client.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CredentialVersion {
     token: u64,
     access: Option<u64>,
@@ -161,7 +161,8 @@ pub struct CredentialVersion {
 pub struct HttpClient {
     provider: String,
     host: String,
-    trusted: Vec<Origin>,
+    trusted: Vec<Url>,
+    restrict_paths: bool,
     connect_timeout: Duration,
     request_timeout: Duration,
     scheme: AuthScheme,
@@ -224,7 +225,7 @@ impl HttpClient {
         }
         let trusted = trusted_urls
             .iter()
-            .map(|raw| http_url(raw).map(|url| url.origin()))
+            .map(|raw| http_url(raw))
             .collect::<Result<Vec<_>, _>>()?;
         if trusted.is_empty() {
             return Err(HttpError::InvalidRequest(
@@ -235,6 +236,7 @@ impl HttpClient {
             provider: provider.into(),
             host: host.into(),
             trusted,
+            restrict_paths: false,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme,
@@ -388,9 +390,55 @@ impl HttpClient {
         self.send(Method::DELETE, url, None, &[]).await
     }
 
+    /// Restrict credentials and TLS identity to the configured URL mounts on
+    /// their trusted origins. Each redirect is checked against the same mounts.
+    pub fn restrict_to_base_paths(mut self) -> Self {
+        self.restrict_paths = true;
+        self
+    }
+
+    fn trusts(&self, url: &Url) -> bool {
+        self.trusted.iter().any(|base| {
+            if base.origin() != url.origin() {
+                return false;
+            }
+            let mount = base.path().trim_end_matches('/');
+            if !self.restrict_paths || mount.is_empty() {
+                return true;
+            }
+            let path = url.path();
+            if !(path == mount
+                || path
+                    .strip_prefix(mount)
+                    .is_some_and(|rest| rest.starts_with('/')))
+            {
+                return false;
+            }
+            // Reverse proxies differ on how often paths are decoded. Keep
+            // encoded slashes in GitLab project ids, but reject dot segments
+            // or backslashes exposed at any decoding level.
+            let mut path = std::borrow::Cow::Borrowed(path.as_bytes());
+            for _ in 0..8 {
+                if path.contains(&b'\\')
+                    || path.iter().any(u8::is_ascii_control)
+                    || path
+                        .split(|b| *b == b'/')
+                        .any(|segment| segment == b".." || segment == b".")
+                {
+                    return false;
+                }
+                match std::borrow::Cow::from(percent_encoding::percent_decode(&path)) {
+                    std::borrow::Cow::Borrowed(_) => return true,
+                    std::borrow::Cow::Owned(decoded) => path = std::borrow::Cow::Owned(decoded),
+                }
+            }
+            false
+        })
+    }
+
     /// Whether the first media request may carry this connection's credentials.
     pub fn authenticates_media(&self, url: &str) -> bool {
-        http_url(url).is_ok_and(|url| self.trusted.contains(&url.origin()))
+        http_url(url).is_ok_and(|url| self.trusts(&url))
     }
 
     /// Fetch media without any trusted origins, API credentials or TLS identity.
@@ -400,6 +448,7 @@ impl HttpClient {
             provider: "public-media".into(),
             host: String::new(),
             trusted: Vec::new(),
+            restrict_paths: false,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme: AuthScheme::Bearer,
@@ -489,7 +538,7 @@ impl HttpClient {
         retryable: bool,
     ) -> Result<HttpResponse, HttpError> {
         let mut url = http_url(raw)?;
-        let mut trusted = self.trusted.contains(&url.origin());
+        let mut trusted = self.trusts(&url);
         if !trusted && !req.media {
             return Err(HttpError::InvalidRequest(
                 "API origin is outside the configured endpoints".into(),
@@ -499,6 +548,7 @@ impl HttpClient {
         let mut retries = 0;
         let mut refreshed_access = false;
         let mut refreshed_token = false;
+        let validator_credentials = self.credential_version();
         loop {
             let client = if trusted {
                 &self.trusted_client
@@ -536,6 +586,15 @@ impl HttpClient {
                     }
                     sent_access = Some((generation, values));
                 }
+            }
+            // Conditional reads validate a representation from the original
+            // account. A GET replay or an expiring access command can switch
+            // identities before this request is sent.
+            if matches!(req.method, Method::GET | Method::HEAD)
+                && self.credential_version() != validator_credentials
+            {
+                headers.remove(http::header::IF_NONE_MATCH);
+                headers.remove(http::header::IF_MODIFIED_SINCE);
             }
             let mut builder = client
                 .request(req.method.clone(), url.clone())
@@ -584,7 +643,7 @@ impl HttpClient {
                         .join(raw)
                         .map_err(|e| HttpError::InvalidRequest(e.to_string()))?;
                     let next = http_url(next.as_str())?;
-                    let next_trusted = self.trusted.contains(&next.origin());
+                    let next_trusted = self.trusts(&next);
                     if (trusted && login_path(&next)) || (!req.media && !next_trusted) {
                         intercepted = true;
                     } else if next.scheme() == "http" && url.scheme() == "https" {
