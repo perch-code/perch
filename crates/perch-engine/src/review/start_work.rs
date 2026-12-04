@@ -37,6 +37,7 @@ fn issue_head(issue: &Issue, issue_url: Option<&str>) -> String {
     let reference = issue_url
         .map(str::to_owned)
         .or_else(|| issue.html_url.clone())
+        .or_else(|| perch_forge::web::fallback_public_issue_url(&issue.repo, issue.number))
         .unwrap_or_else(|| format!("{}#{}", issue.repo, issue.number));
     let mut prompt = format!(
         "Work on #{}: {}\n{reference}\n\n",
@@ -158,12 +159,22 @@ mod tests {
              Read the issue and its comments, make the change on this branch, and add tests where they fit."
         );
 
-        let mut bare = issue("");
-        bare.html_url = None;
+        let mut bare_public = issue("");
+        bare_public.html_url = None;
         assert_eq!(
-            work_prompt(&bare, None),
+            work_prompt(&bare_public, None),
             "Work on #7: Fence the manifest\n\
-             github.com/slatedb/slatedb#7\n\n\
+             https://github.com/slatedb/slatedb/issues/7\n\n\
+             Read the issue and its comments, make the change on this branch, and add tests where they fit."
+        );
+
+        let mut bare_private = issue("");
+        bare_private.html_url = None;
+        bare_private.repo = "ghe.example/acme/widgets".parse().unwrap();
+        assert_eq!(
+            work_prompt(&bare_private, None),
+            "Work on #7: Fence the manifest\n\
+             ghe.example/acme/widgets#7\n\n\
              Read the issue and its comments, make the change on this branch, and add tests where they fit."
         );
     }

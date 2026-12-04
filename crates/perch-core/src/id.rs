@@ -1567,5 +1567,12 @@ mod tests {
         ] {
             assert!(parse_user_repo_input(bad, &hosts).is_err(), "{bad:?}");
         }
+
+        let selectable: Vec<_> = ForgeKind::ALL
+            .iter()
+            .copied()
+            .filter(|k| k.is_selectable())
+            .collect();
+        assert_eq!(selectable, ForgeKind::SELECTABLE);
     }
 }

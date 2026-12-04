@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use perch_core::{
-    BuiltinForgeValidationRules, CheckRunState, ForgeConfig, ForgeDescriptor, ForgeKind,
-    ForgeValidationRules, RepoKey, Thread,
+    BuiltinForgeValidationRules, CheckRunState, ForgeConfig, ForgeKind, ForgeValidationRules,
+    RepoKey, Thread,
 };
 
 use crate::{Forge, ForgeError};
@@ -26,10 +26,6 @@ pub struct CheckThreadInfo {
 /// Provider driver registered at startup (by `perch-forges` or tests).
 pub trait ForgeDriver: Send + Sync {
     fn kind(&self) -> ForgeKind;
-
-    fn descriptor(&self) -> ForgeDescriptor {
-        self.kind().descriptor()
-    }
 
     /// Build a live forge client from configuration.
     ///
@@ -62,7 +58,7 @@ pub trait ForgeDriver: Send + Sync {
 
     /// Whether repositories on this forge permit more than two path segments.
     fn allows_nested_repo_paths(&self) -> bool {
-        false
+        crate::web::dialect(self.kind()).allows_nested_repo_paths()
     }
 
     /// Validate a resolved repository key for cloning/adding as a remote repo.
@@ -109,12 +105,6 @@ impl ForgeDriverRegistry {
             .iter()
             .find(|d| d.kind() == kind)
             .map(|d| d.as_ref())
-    }
-
-    pub fn descriptor(&self, kind: ForgeKind) -> ForgeDescriptor {
-        self.driver(kind)
-            .map(|d| d.descriptor())
-            .unwrap_or_else(|| kind.descriptor())
     }
 
     pub fn build(&self, config: &ForgeConfig) -> Result<Option<Arc<dyn Forge>>, ForgeError> {

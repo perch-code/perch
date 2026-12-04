@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use perch_core::{
-    BuiltinForgeValidationRules, ForgeConfig, ForgeKind, ForgeValidationRules, ItemKind, RepoKey,
-    SubjectKey, Thread, GITHUB_COM,
+    BuiltinForgeValidationRules, ForgeConfig, ForgeKind, ForgeValidationRules, RepoKey, Thread,
+    GITHUB_COM,
 };
 use perch_forge::{CheckThreadInfo, Forge, ForgeDriver, ForgeDriverRegistry, ForgeError};
 use perch_forge_bitbucket::BitbucketForge;
@@ -27,52 +27,6 @@ pub struct BitbucketCloudDriver;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BitbucketDataCenterDriver;
 
-struct GitHubRules;
-struct GitLabRules;
-struct BitbucketRules;
-
-impl ForgeValidationRules for GitHubRules {
-    fn validate_auth(
-        &self,
-        kind: ForgeKind,
-        auth: &perch_core::ForgeAuthConfig,
-    ) -> Result<(), String> {
-        BuiltinForgeValidationRules.validate_auth(kind, auth)
-    }
-
-    fn validate_repo_path(&self, kind: ForgeKind, path: &str) -> bool {
-        BuiltinForgeValidationRules.validate_repo_path(kind, path)
-    }
-}
-
-impl ForgeValidationRules for GitLabRules {
-    fn validate_auth(
-        &self,
-        kind: ForgeKind,
-        auth: &perch_core::ForgeAuthConfig,
-    ) -> Result<(), String> {
-        BuiltinForgeValidationRules.validate_auth(kind, auth)
-    }
-
-    fn validate_repo_path(&self, kind: ForgeKind, path: &str) -> bool {
-        BuiltinForgeValidationRules.validate_repo_path(kind, path)
-    }
-}
-
-impl ForgeValidationRules for BitbucketRules {
-    fn validate_auth(
-        &self,
-        kind: ForgeKind,
-        auth: &perch_core::ForgeAuthConfig,
-    ) -> Result<(), String> {
-        BuiltinForgeValidationRules.validate_auth(kind, auth)
-    }
-
-    fn validate_repo_path(&self, kind: ForgeKind, path: &str) -> bool {
-        BuiltinForgeValidationRules.validate_repo_path(kind, path)
-    }
-}
-
 impl ForgeDriver for GitHubDriver {
     fn kind(&self) -> ForgeKind {
         ForgeKind::GitHub
@@ -89,7 +43,7 @@ impl ForgeDriver for GitHubDriver {
     }
 
     fn validation_rules(&self) -> &dyn ForgeValidationRules {
-        &GitHubRules
+        &BuiltinForgeValidationRules
     }
 
     fn is_valid_notification_id(&self, id: &str) -> bool {
@@ -144,15 +98,11 @@ impl ForgeDriver for GitLabDriver {
     }
 
     fn validation_rules(&self) -> &dyn ForgeValidationRules {
-        &GitLabRules
+        &BuiltinForgeValidationRules
     }
 
     fn is_valid_notification_id(&self, id: &str) -> bool {
         perch_forge_gitlab::valid_notification_id(id)
-    }
-
-    fn allows_nested_repo_paths(&self) -> bool {
-        true
     }
 
     fn validate_repo_source(&self, key: &RepoKey) -> Result<(), String> {
@@ -173,7 +123,7 @@ impl ForgeDriver for BitbucketCloudDriver {
     }
 
     fn validation_rules(&self) -> &dyn ForgeValidationRules {
-        &BitbucketRules
+        &BuiltinForgeValidationRules
     }
 
     fn validate_repo_source(&self, key: &RepoKey) -> Result<(), String> {
@@ -197,7 +147,7 @@ impl ForgeDriver for BitbucketDataCenterDriver {
     }
 
     fn validation_rules(&self) -> &dyn ForgeValidationRules {
-        &BitbucketRules
+        &BuiltinForgeValidationRules
     }
 
     fn validate_repo_source(&self, key: &RepoKey) -> Result<(), String> {
@@ -220,15 +170,6 @@ pub fn default_drivers() -> Arc<ForgeDriverRegistry> {
         .register(Arc::new(BitbucketCloudDriver))
         .register(Arc::new(BitbucketDataCenterDriver));
     Arc::new(registry)
-}
-
-/// Convenience helper for issue URL fallback using a [`Forge`].
-pub fn fallback_issue_url(forge: &dyn Forge, repo: &RepoKey, number: u64) -> String {
-    forge.web_url(&perch_forge::WebUrlTarget::Subject(SubjectKey::new(
-        repo.clone(),
-        ItemKind::Issue,
-        number,
-    )))
 }
 
 #[cfg(test)]

@@ -304,7 +304,7 @@ pub trait Forge: Send + Sync {
     fn web_url(&self, target: &WebUrlTarget) -> String;
     fn parse_web_url(&self, url: &str) -> Option<ParsedForgeUrl>;
     /// Prefix of legacy per-account history filenames on disk, if any
-    /// (e.g. `"github.history."` for the legacy implicit `github.com` account).
+    /// (e.g. `"github.history"` for the legacy implicit `github.com` account).
     fn legacy_history_prefix(&self) -> Option<&'static str> {
         None
     }

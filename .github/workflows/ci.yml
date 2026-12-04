@@ -147,6 +147,9 @@ jobs:
               skip_item = False
               entered_brace = False
               brace_depth = 0
+              paren_depth = 0
+              bracket_depth = 0
+              angle_depth = 0
               for line in lines:
                   scan_from = 0
                   if not skip_item:
@@ -155,6 +158,9 @@ jobs:
                           skip_item = True
                           entered_brace = False
                           brace_depth = 0
+                          paren_depth = 0
+                          bracket_depth = 0
+                          angle_depth = 0
                           out.append("\n" if line.endswith("\n") else "")
                           scan_from = m.end()
                       else:
@@ -162,19 +168,67 @@ jobs:
                           continue
                   else:
                       out.append("\n" if line.endswith("\n") else "")
-                  for ch in line[scan_from:]:
+                  rest = line[scan_from:]
+                  idx = 0
+                  rlen = len(rest)
+                  while idx < rlen:
+                      if rest.startswith("->", idx) or rest.startswith("=>", idx) or rest.startswith("<=", idx) or rest.startswith(">=", idx) or rest.startswith("<<", idx):
+                          idx += 2
+                          continue
+                      ch = rest[idx]
                       if ch == "{":
                           brace_depth += 1
                           entered_brace = True
                       elif ch == "}":
+                          if not entered_brace and brace_depth == 0:
+                              skip_item = False
+                              out[-1] = rest[idx:]
+                              break
                           brace_depth -= 1
                           if entered_brace and brace_depth <= 0:
                               skip_item = False
                               break
-                      elif ch == ";" and not entered_brace:
+                      elif ch == "(":
+                          paren_depth += 1
+                      elif ch == ")":
+                          paren_depth = max(0, paren_depth - 1)
+                      elif ch == "[":
+                          bracket_depth += 1
+                      elif ch == "]":
+                          bracket_depth = max(0, bracket_depth - 1)
+                      elif ch == "<":
+                          angle_depth += 1
+                      elif ch == ">":
+                          angle_depth = max(0, angle_depth - 1)
+                      elif (
+                          not entered_brace
+                          and ch in (";", ",")
+                          and brace_depth == 0
+                          and paren_depth == 0
+                          and bracket_depth == 0
+                          and angle_depth == 0
+                      ):
                           skip_item = False
                           break
+                      idx += 1
               return "".join(out)
+
+          def is_test_source(root: pathlib.Path, path: pathlib.Path) -> bool:
+              rel = path.relative_to(root)
+              parts = rel.parts
+              if any(p == "tests" for p in parts[:-1]):
+                  return True
+              name = parts[-1]
+              return (
+                  name in ("tests.rs", "test_support.rs")
+                  or name.endswith("_tests.rs")
+                  or name.endswith("_test.rs")
+              )
+
+          MULTILINE_FORGE_IMPORT = re.compile(
+              r"\bForgeKind\s*::\s*\{[^}]*\b(GitHub|GitLab|BitbucketCloud|BitbucketDataCenter|Local)\b",
+              re.S,
+          )
 
           roots = [
               pathlib.Path("crates/perch-engine/src"),
@@ -183,14 +237,23 @@ jobs:
           ]
           violations = []
           for root in roots:
+              if not root.is_dir():
+                  print(f"::error::Missing boundary check root directory: {root}")
+                  sys.exit(1)
               for path in sorted(root.rglob("*.rs")):
-                  parts = path.relative_to(root).parts
-                  if any(p == "tests" or "test" in p for p in parts):
+                  if is_test_source(root, path):
                       continue
                   raw = path.read_text(encoding="utf-8")
                   cleaned = strip_cfg_test_items(strip_comments_and_strings(raw))
+                  matched_lines = set()
                   for lineno, line in enumerate(cleaned.splitlines(), 1):
                       if FORBIDDEN.search(line):
+                          orig = raw.splitlines()[lineno - 1].strip()
+                          violations.append(f"{path}:{lineno}: {orig}")
+                          matched_lines.add(lineno)
+                  for m in MULTILINE_FORGE_IMPORT.finditer(cleaned):
+                      lineno = cleaned[:m.start()].count("\n") + 1
+                      if lineno not in matched_lines:
                           orig = raw.splitlines()[lineno - 1].strip()
                           violations.append(f"{path}:{lineno}: {orig}")
 

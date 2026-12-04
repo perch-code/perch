@@ -1,5 +1,6 @@
-//! Anonymous GitHub Releases lookup and asset download for Perch's own
-//! updater, used when no token is held (e.g. a remote host or UI client).
+//! Anonymous GitHub Releases lookup and asset download specifically for
+//! Perch's own app-updater channel when no token is held (e.g. a remote host
+//! or UI client). Not a general-purpose forge adapter.
 
 pub use perch_core::{Release, ReleaseAsset};
 

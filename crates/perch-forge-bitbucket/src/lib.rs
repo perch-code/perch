@@ -75,7 +75,8 @@ impl BitbucketForge {
             config
                 .connection
                 .ssh_port
-                .or((dialect == Dialect::DataCenter).then_some(7999)),
+                .or((dialect == Dialect::DataCenter)
+                    .then_some(perch_forge::web::BITBUCKET_DC_SSH_PORT)),
         )
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid Bitbucket repository URL configuration".into())

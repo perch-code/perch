@@ -4979,10 +4979,16 @@ async fn run(
         &events,
     );
 
+    let shared_config = Arc::new(std::sync::RwLock::new(Arc::new(config.clone())));
+
     // Checkout retirement is local bookkeeping. Finish an archive that was
     // interrupted by a crash before entering the command loop.
     let data_root = perch_core::config::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    let knowledge = knowledge::Archive::new(data_root.clone(), data_root.join("perch.db"));
+    let knowledge = knowledge::Archive::new(
+        data_root.clone(),
+        data_root.join("perch.db"),
+        shared_config.clone(),
+    );
     if let Some(mut writer) = cache.as_ref().and_then(|cache| cache.lock().ok()) {
         knowledge.watch(&mut writer);
     }
@@ -5013,6 +5019,7 @@ async fn run(
     )));
     let review_snapshots = Arc::new(ReviewSnapshotStore::new(data_root.clone()));
     let config = Arc::new(config);
+    *shared_config.write().unwrap_or_else(|p| p.into_inner()) = config.clone();
     let run_manager = runs::RunManager::new(
         runs::BackendLimits::from_agent(&config.agent),
         cache.clone(),
@@ -5029,7 +5036,7 @@ async fn run(
         test_public_github: Default::default(),
         preparer: preparer.clone(),
         cache: cache.clone(),
-        config: Arc::new(std::sync::RwLock::new(config.clone())),
+        config: shared_config,
         settings,
         slot: checkout.clone(),
         kept_contexts: Default::default(),
@@ -8037,15 +8044,19 @@ impl Ctx {
         Some((forge, perch_core::SubjectKey::new(key, kind, number)))
     }
 
-    fn forge_kind_for_item(&self, item_id: &str) -> Option<perch_core::ForgeKind> {
-        let item = self.item(item_id)?;
-        self.forge_for_repo(&item.repo)
+    fn forge_kind_for_repo(&self, repo: &perch_core::RepoKey) -> Option<perch_core::ForgeKind> {
+        self.forge_for_repo(repo)
             .map(|(forge, _)| forge.kind())
             .or_else(|| {
                 self.config()
-                    .forge_for_repo(&item.repo)
+                    .forge_for_repo(repo)
                     .map(|provider| provider.connection.kind)
             })
+    }
+
+    fn forge_kind_for_item(&self, item_id: &str) -> Option<perch_core::ForgeKind> {
+        let item = self.item(item_id)?;
+        self.forge_kind_for_repo(&item.repo)
     }
 
     fn store_item_discussion(
@@ -16409,7 +16420,7 @@ async fn start_work_and_open(
         let issue_url = source.issue().and_then(|issue| {
             let (forge, repo) = ctx.forge_for_repo(&issue.repo)?;
             let key = perch_core::SubjectKey::new(repo, ItemKind::Issue, issue.number);
-            Some(forge.web_url(&perch_forge::WebUrlTarget::Subject(key)))
+            Some(forge.web_url(&perch_forge::WebUrlTarget::Subject(key))).filter(|u| !u.is_empty())
         });
         crate::review::start_work::draft(source, instructions.as_deref(), issue_url.as_deref())
     });
@@ -22575,7 +22586,7 @@ fn discussion_archive(
     let forge_kind = pull_request
         .map(|pr| &pr.repo)
         .or(issue.map(|i| &i.repo))
-        .and_then(|repo| ctx.forge_for_repo(repo).map(|(f, _)| f.kind()));
+        .and_then(|repo| ctx.forge_kind_for_repo(repo));
     let head = pull_request.map_or(head_sha, |pr| pr.head_sha.as_str());
     Some(crate::context::archive(
         &discussion,
@@ -26470,12 +26481,14 @@ mod tests {
     ) -> (Ctx, Receiver<Event>) {
         let (events, received) = std::sync::mpsc::channel();
         let mut cache = Cache::open(&dir.join("perch.db"), None).unwrap();
-        let knowledge = knowledge::Archive::new(dir.join("store"), dir.join("perch.db"));
-        knowledge.watch(&mut cache);
         let config = Config {
             repo: repos,
             ..Default::default()
         };
+        let config_lock = Arc::new(std::sync::RwLock::new(Arc::new(config.clone())));
+        let knowledge =
+            knowledge::Archive::new(dir.join("store"), dir.join("perch.db"), config_lock.clone());
+        knowledge.watch(&mut cache);
         let cache = Some(Arc::new(std::sync::Mutex::new(cache)));
         let events = EventSender::from(events);
         let runs = runs::RunManager::new(
@@ -26509,7 +26522,7 @@ mod tests {
             test_public_github: Arc::new(std::sync::RwLock::new(Some(test_override))),
             preparer: Arc::new(Preparer::new(Store::new(dir.join("store")), None)),
             cache,
-            config: Arc::new(std::sync::RwLock::new(Arc::new(config))),
+            config: config_lock,
             settings: Default::default(),
             slot: Arc::new(std::sync::Mutex::new(None)),
             kept_contexts: Default::default(),
@@ -46805,5 +46818,139 @@ while True:
         assert_eq!(retried.requested_effort, "ultra");
         let retry_args = std::fs::read_to_string(dir.path().join("args-2")).unwrap();
         assert!(retry_args.contains("ultracode"), "{retry_args}");
+    }
+
+    #[tokio::test]
+    async fn store_item_discussion_and_discussion_archive_preserve_anchors_across_forges() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse(
+            r#"
+            [forge.providers.lab]
+            kind = "gitlab"
+            host = "gitlab.example"
+            [forge.providers.lab.auth]
+            token = "glpat-fixture"
+
+            [[repo]]
+            repo = "gitlab.example/team/sub/app"
+            path = "gl-repo"
+            "#,
+        )
+        .unwrap();
+        let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
+        *ctx.config.write().unwrap() = Arc::new(config.clone());
+        ctx.forges.write().unwrap().registry =
+            Arc::new(crate::forges::build_registry(&config, &ctx.drivers).0);
+
+        let gl_repo: perch_core::RepoKey = "gitlab.example/team/sub/app".parse().unwrap();
+        let mut gl_pr = crate::test_support::pull_request(9);
+        gl_pr.repo = gl_repo.clone();
+        gl_pr.head_repo = Some(gl_repo.clone());
+        gl_pr.head_sha = "glhead".into();
+        gl_pr.html_url = "https://gitlab.example/team/sub/app/-/merge_requests/9".into();
+        let mut gl_item = perch_core::Item::new(&gl_repo, Timestamp::now());
+        gl_item.id = "gl-item-9".into();
+        gl_item.subject = Some(perch_core::ItemSubject::PullRequest(gl_pr));
+        ctx.with_cache(|c| c.insert_item(&gl_item).unwrap());
+        let gl_discussion = perch_core::Discussion {
+            review_comments: vec![perch_core::ReviewComment {
+                id: 81,
+                remote_id: Some(perch_core::RemoteId::new("gl:note:81")),
+                handle: Some(perch_core::RemoteHandle::new("gl:note:81")),
+                pull_request_review_id: Some(1),
+                in_reply_to_id: None,
+                user: "alice".into(),
+                user_avatar_url: String::new(),
+                body: "https://gitlab.example/team/sub/app/-/blob/glhead/src/lib.rs#L4-9\n\nGitLab file note".into(),
+                path: "src/lib.rs".into(),
+                line: None,
+                original_line: None,
+                start_line: None,
+                original_start_line: None,
+                diff_hunk: String::new(),
+                side: perch_core::Side::Right,
+                start_side: None,
+                commit_id: String::new(),
+                original_commit_id: String::new(),
+                created_at: "2026-09-17T10:00:00Z".parse().unwrap(),
+                updated_at: None,
+                html_url: "https://gitlab.example/team/sub/app/-/merge_requests/9#note_81".into(),
+                reactions: Default::default(),
+                viewer_can_delete: false,
+                viewer_can_update: false,
+            }],
+            ..Default::default()
+        };
+        ctx.store_item_discussion(&gl_item.id, &gl_discussion)
+            .unwrap()
+            .unwrap();
+        let cached = ctx
+            .with_cache(|c| c.load_comment_threads(&gl_item.id).unwrap())
+            .unwrap();
+        assert_eq!(cached.len(), 1);
+        let anchor = cached[0].anchor.as_ref().expect("persisted GitLab anchor");
+        assert_eq!((anchor.start_line, anchor.line), (4, 9));
+        assert_eq!(anchor.path, "src/lib.rs");
+
+        // Unregistered/tokenless account still resolves file-comment anchors in discussion_archive via config fallback.
+        let unreg_cfg = Config::parse(
+            r#"
+            [[repo]]
+            repo = "github.com/acme/widgets"
+            path = "gh-repo"
+            "#,
+        )
+        .unwrap();
+        *ctx.config.write().unwrap() = Arc::new(unreg_cfg.clone());
+        // Empty ForgeRegistry simulates tokenless/failed build (no registered Forge in registry).
+        ctx.forges.write().unwrap().registry = Arc::new(perch_forge::ForgeRegistry::default());
+        let gh_repo: perch_core::RepoKey = "github.com/acme/widgets".parse().unwrap();
+        let mut gh_pr = crate::test_support::pull_request(14);
+        gh_pr.repo = gh_repo.clone();
+        gh_pr.head_repo = Some(gh_repo.clone());
+        gh_pr.head_sha = "head14".into();
+        let mut gh_item = perch_core::Item::new(&gh_repo, Timestamp::now());
+        gh_item.id = "gh-item-14".into();
+        gh_item.subject = Some(perch_core::ItemSubject::PullRequest(gh_pr.clone()));
+        let gh_disc = perch_core::Discussion {
+            review_comments: vec![perch_core::ReviewComment {
+                id: 91,
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:91")),
+                handle: Some(perch_core::RemoteHandle::new("gh:rc:91")),
+                pull_request_review_id: Some(1),
+                in_reply_to_id: None,
+                user: "bob".into(),
+                user_avatar_url: String::new(),
+                body: "https://github.com/acme/widgets/blob/head14/src/main.rs#L10-L12\n\nFallback note".into(),
+                path: "src/main.rs".into(),
+                line: None,
+                original_line: None,
+                start_line: None,
+                original_start_line: None,
+                diff_hunk: String::new(),
+                side: perch_core::Side::Right,
+                start_side: None,
+                commit_id: String::new(),
+                original_commit_id: String::new(),
+                created_at: "2026-09-17T10:00:00Z".parse().unwrap(),
+                updated_at: None,
+                html_url: "https://github.com/acme/widgets/pull/14#discussion_r91".into(),
+                reactions: Default::default(),
+                viewer_can_delete: false,
+                viewer_can_update: false,
+            }],
+            ..Default::default()
+        };
+        ctx.with_cache(|c| {
+            c.insert_item(&gh_item).unwrap();
+            c.store_discussion(&gh_item.id, &gh_disc).unwrap();
+        });
+        let archive = discussion_archive(&ctx, &gh_item.id, Some(&gh_pr), None, "head14")
+            .expect("archive for unregistered github account");
+        assert_eq!(archive.threads.len(), 1);
+        assert_eq!(
+            (archive.threads[0].start_line, archive.threads[0].line),
+            (10, 12)
+        );
     }
 }

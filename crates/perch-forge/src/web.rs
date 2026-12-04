@@ -178,16 +178,24 @@ pub fn unconfigured_public_kind(host: &str) -> Option<ForgeKind> {
     is_unconfigured_public_host(host).then_some(ForgeKind::GitHub)
 }
 
+/// Default SSH port for Bitbucket Data Center instances.
+pub const BITBUCKET_DC_SSH_PORT: u16 = 7999;
+
 /// Display name for a well-known implicit public host before configuration loads.
 pub fn public_host_display_name(host: &str) -> Option<&'static str> {
-    (host == perch_core::GITHUB_COM).then(|| ForgeKind::GitHub.descriptor().display_name)
+    is_unconfigured_public_host(host).then(|| ForgeKind::GitHub.descriptor().display_name)
 }
 
-/// Parse a remote URL against the implicit public GitHub host when no live
-/// forge account owns that host yet.
-pub fn parse_unconfigured_public_remote(url: &str) -> Option<RepoKey> {
-    let endpoint = GitRemoteUrls::new(perch_core::GITHUB_COM, None, None, None)?;
-    dialect(ForgeKind::GitHub).parse_remote_url(&endpoint, url)
+/// Issue web URL fallback for an unconfigured implicit public host when an
+/// older cached issue row lacks `html_url`.
+pub fn fallback_public_issue_url(repo: &RepoKey, number: u64) -> Option<String> {
+    let kind = unconfigured_public_kind(repo.host())?;
+    let endpoint = GitRemoteUrls::new(repo.host(), None, None, None)?;
+    dialect(kind).try_web_url(
+        &endpoint,
+        false,
+        &WebUrlTarget::Subject(SubjectKey::new(repo.clone(), ItemKind::Issue, number)),
+    )
 }
 
 struct GitHubDialect;
@@ -620,11 +628,13 @@ impl WebDialect for GitLabDialect {
         }
         let parts: Vec<_> = web_path.split('/').filter(|p| !p.is_empty()).collect();
         if let [owner, name] = parts.as_slice() {
-            let path = decode_url_path(&format!("{owner}/{name}"))?;
-            if crate::preview::is_gitlab_project_path(&path) {
-                return RepoKey::new(endpoint.host(), &path)
-                    .ok()
-                    .map(|repo| Target::Repository { repo });
+            if !is_reserved_gitlab_namespace(owner) {
+                let path = decode_url_path(&format!("{owner}/{name}"))?;
+                if crate::preview::is_gitlab_project_path(&path) {
+                    return RepoKey::new(endpoint.host(), &path)
+                        .ok()
+                        .map(|repo| Target::Repository { repo });
+                }
             }
         }
         None
@@ -789,7 +799,7 @@ impl WebDialect for BitbucketCloudDialect {
             .split('/')
             .filter(|p| !p.is_empty())
             .collect();
-        if parts.len() < 2 {
+        if parts.len() < 2 || is_reserved_bitbucket_cloud_owner(parts[0]) {
             return None;
         }
         let repo_path = decode_url_path(&format!("{}/{}", parts[0], parts[1]))?;
@@ -852,7 +862,7 @@ impl WebDialect for BitbucketDataCenterDialect {
     }
 
     fn default_ssh_port(&self) -> Option<u16> {
-        Some(7999)
+        Some(BITBUCKET_DC_SSH_PORT)
     }
 
     fn https_clone_prefix(&self) -> &'static str {
@@ -1128,6 +1138,52 @@ fn parse_plain_line_range(fragment: &str) -> (Option<usize>, Option<usize>) {
         }
         None => (positive_usize(fragment), None),
     }
+}
+
+fn is_reserved_gitlab_namespace(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "-" | "admin"
+            | "api"
+            | "assets"
+            | "ci"
+            | "dashboard"
+            | "explore"
+            | "groups"
+            | "help"
+            | "import"
+            | "jobs"
+            | "oauth"
+            | "profile"
+            | "projects"
+            | "public"
+            | "root"
+            | "search"
+            | "snippets"
+            | "uploads"
+            | "users"
+    )
+}
+
+fn is_reserved_bitbucket_cloud_owner(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "account"
+            | "blog"
+            | "dashboard"
+            | "enterprise"
+            | "features"
+            | "plans"
+            | "pricing"
+            | "product"
+            | "repo"
+            | "site"
+            | "snippets"
+            | "socialauth"
+            | "support"
+            | "users"
+            | "workspaces"
+    )
 }
 
 /// A browser address, including a pasted authority without its scheme.
@@ -1435,5 +1491,129 @@ mod tests {
     fn local_dialect_declines_web_urls() {
         let local = dialect(ForgeKind::Local);
         assert!(local.endpoint("local", None, None, None).is_none());
+    }
+
+    #[test]
+    fn bitbucket_file_anchor_roundtrips_and_preview_respects_nested_and_reserved_paths() {
+        // Bitbucket Cloud file_blob_url <-> file_anchor round-trip
+        let bb = dialect(ForgeKind::BitbucketCloud);
+        let bb_ep = bb.endpoint("bitbucket.org", None, None, None).unwrap();
+        let bb_repo = RepoKey::new("bitbucket.org", "team/app").unwrap();
+        let bb_blob = bb
+            .file_blob_url(
+                &bb_ep,
+                false,
+                &bb_repo,
+                "deadbeef",
+                "src/lib.rs",
+                Some(4),
+                Some(9),
+            )
+            .unwrap();
+        assert_eq!(
+            bb_blob,
+            "https://bitbucket.org/team/app/src/deadbeef/src/lib.rs#lines-4-9"
+        );
+        let bb_pr = bb
+            .try_web_url(
+                &bb_ep,
+                false,
+                &WebUrlTarget::Subject(SubjectKey::new(bb_repo.clone(), ItemKind::PullRequest, 5)),
+            )
+            .unwrap();
+        let mut c = dummy_comment(&bb_pr);
+        c.body = format!("{bb_blob}\n\nsee file");
+        let (anchor, body) = bb.file_anchor(&c, "deadbeef").unwrap();
+        assert_eq!((anchor.start_line, anchor.line), (4, 9));
+        assert_eq!(anchor.commit_sha, "deadbeef");
+        assert_eq!(body, "see file");
+
+        // Bitbucket Data Center with web_base_path mount (`?at=` round-trip)
+        let bbdc = dialect(ForgeKind::BitbucketDataCenter);
+        let bbdc_ep = bbdc
+            .endpoint("bb.example", Some("/bitbucket"), None, None)
+            .unwrap();
+        let bbdc_repo = RepoKey::new("bb.example", "PROJ/svc").unwrap();
+        let bbdc_blob = bbdc
+            .file_blob_url(
+                &bbdc_ep,
+                false,
+                &bbdc_repo,
+                "cafe1234",
+                "src/main.rs",
+                Some(12),
+                Some(20),
+            )
+            .unwrap();
+        assert_eq!(
+            bbdc_blob,
+            "https://bb.example/bitbucket/projects/PROJ/repos/svc/browse/src/main.rs?at=cafe1234#12-20"
+        );
+        let bbdc_pr = bbdc
+            .try_web_url(
+                &bbdc_ep,
+                false,
+                &WebUrlTarget::Subject(SubjectKey::new(
+                    bbdc_repo.clone(),
+                    ItemKind::PullRequest,
+                    8,
+                )),
+            )
+            .unwrap();
+        let mut dc_comment = dummy_comment(&bbdc_pr);
+        dc_comment.path = "src/main.rs".into();
+        dc_comment.body = format!("{bbdc_blob}\n\ndc body");
+        let (dc_anchor, dc_body) = bbdc.file_anchor(&dc_comment, "cafe1234").unwrap();
+        assert_eq!((dc_anchor.start_line, dc_anchor.line), (12, 20));
+        assert_eq!(dc_anchor.commit_sha, "cafe1234");
+        assert_eq!(dc_anchor.path, "src/main.rs");
+        assert_eq!(dc_body, "dc body");
+
+        // GitLab rejects reserved top-level routes on repository previews while supporting nested groups on /-/ routes
+        let gl = dialect(ForgeKind::GitLab);
+        let gl_ep = gl.endpoint("gitlab.example", None, None, None).unwrap();
+        assert_eq!(
+            gl.parse_preview_target(
+                &gl_ep,
+                &Url::parse("https://gitlab.example/org/app").unwrap()
+            ),
+            Some(Target::Repository {
+                repo: RepoKey::new("gitlab.example", "org/app").unwrap()
+            })
+        );
+        assert_eq!(
+            gl.parse_preview_target(
+                &gl_ep,
+                &Url::parse("https://gitlab.example/org/sub/team/app/-/merge_requests/7").unwrap()
+            ),
+            Some(Target::ChangeRequest {
+                repo: RepoKey::new("gitlab.example", "org/sub/team/app").unwrap(),
+                number: 7
+            })
+        );
+        assert!(gl
+            .parse_preview_target(
+                &gl_ep,
+                &Url::parse("https://gitlab.example/users/sign_in").unwrap()
+            )
+            .is_none());
+        assert!(bb
+            .parse_preview_target(
+                &bb_ep,
+                &Url::parse("https://bitbucket.org/account/settings").unwrap()
+            )
+            .is_none());
+
+        // Public host helpers
+        assert_eq!(public_host_display_name("GitHub.COM"), Some("GitHub"));
+        assert_eq!(
+            fallback_public_issue_url(&RepoKey::github("acme/widgets").unwrap(), 7).as_deref(),
+            Some("https://github.com/acme/widgets/issues/7")
+        );
+        assert!(fallback_public_issue_url(
+            &RepoKey::new("ghe.example", "acme/widgets").unwrap(),
+            7
+        )
+        .is_none());
     }
 }

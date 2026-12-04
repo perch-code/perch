@@ -962,10 +962,8 @@ fn gather_with_kind(
 pub(crate) fn gather_archive(
     cache: &Cache,
     item: &Item,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> Result<Gathered, perch_cache::CacheError> {
-    let forge_kind = perch_core::Config::default()
-        .forge_for_repo(&item.repo)
-        .map(|p| p.connection.kind);
     gather_item(cache, item, true, forge_kind)
 }
 
@@ -974,10 +972,8 @@ pub(crate) fn gather_history(
     subject: Subject,
     discussion: &Discussion,
     subject_url: Option<String>,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> Gathered {
-    let forge_kind = perch_core::Config::default()
-        .forge_for_repo(subject.repo())
-        .map(|p| p.connection.kind);
     Gathered {
         discussion: Some(archive_of(id, &subject, discussion, None, forge_kind)),
         subject_url,
@@ -1384,6 +1380,9 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
                     .subject_url
                     .clone()
                     .or_else(|| issue.html_url.clone())
+                    .or_else(|| {
+                        perch_forge::web::fallback_public_issue_url(&issue.repo, issue.number)
+                    })
             } else {
                 None
             };
@@ -3017,7 +3016,9 @@ mod tests {
         let mut golden = String::new();
         for (kind, item) in [("pull", pull), ("issue", issue), ("worktree", worktree)] {
             let mut gathered = cache
-                .read_snapshot(|cache| gather_archive(cache, &item))
+                .read_snapshot(|cache| {
+                    gather_archive(cache, &item, Some(perch_core::ForgeKind::GitHub))
+                })
                 .unwrap()
                 .unwrap();
             gathered.freshness = Some(Freshness::Cached(stamp));
@@ -3080,7 +3081,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let files = render(&gather_archive(&cache, &item).unwrap(), Mode::Archive);
+        let files = render(
+            &gather_archive(&cache, &item, Some(perch_core::ForgeKind::GitHub)).unwrap(),
+            Mode::Archive,
+        );
         assert!(files["INDEX.md"].contains("checks.md"));
         assert!(files["checks.md"].contains("clippy"));
         assert!(!files.contains_key("conversation.md"));
@@ -3096,7 +3100,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let files = render(&gather_archive(&cache, &item).unwrap(), Mode::Archive);
+        let files = render(
+            &gather_archive(&cache, &item, Some(perch_core::ForgeKind::GitHub)).unwrap(),
+            Mode::Archive,
+        );
         assert!(files["checks.md"].contains("GitHub check rollup: running"));
     }
 
@@ -3213,5 +3220,117 @@ mod tests {
         assert_eq!(ago(at("2026-09-17T12:59:00Z"), now), "1 minute ago");
         assert_eq!(ago(at("2026-09-17T10:00:00Z"), now), "3 hours ago");
         assert_eq!(ago(at("2026-09-15T13:00:00Z"), now), "2 days ago");
+    }
+
+    #[test]
+    fn gather_archive_and_history_preserve_file_comment_anchors_on_ghe_and_gitlab() {
+        use perch_core::{
+            discussion::ReviewComment, RemoteHandle, RemoteId, Side, Subject, SubjectKind,
+        };
+
+        let make_file_discussion = |html_url: &str, body_link: &str, id: &str| {
+            let mut d = Discussion::default();
+            d.review_comments.push(ReviewComment {
+                id: 77,
+                remote_id: Some(RemoteId::new(id)),
+                handle: Some(RemoteHandle::new(id)),
+                pull_request_review_id: Some(1),
+                in_reply_to_id: None,
+                user: "alice".into(),
+                user_avatar_url: String::new(),
+                body: format!("{body_link}\n\nFile-level note"),
+                path: "src/lib.rs".into(),
+                line: None,
+                original_line: None,
+                start_line: None,
+                original_start_line: None,
+                diff_hunk: String::new(),
+                side: Side::Right,
+                start_side: None,
+                commit_id: String::new(),
+                original_commit_id: String::new(),
+                created_at: at("2026-09-17T10:00:00Z"),
+                updated_at: None,
+                html_url: html_url.into(),
+                reactions: Default::default(),
+                viewer_can_delete: false,
+                viewer_can_update: false,
+            });
+            d
+        };
+
+        // GHE file-level comment archive + history
+        let ghe_repo: RepoKey = "ghe.example/org/app".parse().unwrap();
+        let ghe_disc = make_file_discussion(
+            "https://ghe.example/org/app/pull/12#discussion_r77",
+            "https://ghe.example/org/app/blob/headsha/src/lib.rs#L10-L15",
+            "gh:rc:77",
+        );
+        let cache = Cache::open_in_memory().unwrap();
+        let mut ghe_item = item(Path::new("/worktrees/ghe"));
+        ghe_item.id = "ghe-12".into();
+        ghe_item.repo = ghe_repo.clone();
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = &mut ghe_item.subject {
+            pr.repo = ghe_repo.clone();
+            pr.head_repo = Some(ghe_repo.clone());
+            pr.head_sha = "headsha".into();
+            pr.html_url = "https://ghe.example/org/app/pull/12".into();
+            pr.number = 12;
+        }
+        cache.insert_item(&ghe_item).unwrap();
+        cache.store_discussion(&ghe_item.id, &ghe_disc).unwrap();
+        let ghe_files = render(
+            &gather_archive(&cache, &ghe_item, Some(perch_core::ForgeKind::GitHub)).unwrap(),
+            Mode::Archive,
+        );
+        assert!(ghe_files["INDEX.md"].contains("threads/r77.md"));
+        assert!(ghe_files["threads/r77.md"].contains("File-level note"));
+        let ghe_hist = render(
+            &gather_history(
+                "history:ghe",
+                ghe_item.subject.clone().unwrap(),
+                &ghe_disc,
+                None,
+                Some(perch_core::ForgeKind::GitHub),
+            ),
+            Mode::Archive,
+        );
+        assert!(ghe_hist["INDEX.md"].contains("threads/r77.md"));
+
+        // GitLab file-level comment archive + history
+        let gl_repo: RepoKey = "gitlab.example/team/sub/app".parse().unwrap();
+        let gl_disc = make_file_discussion(
+            "https://gitlab.example/team/sub/app/-/merge_requests/9#note_77",
+            "https://gitlab.example/team/sub/app/-/blob/headsha/src/lib.rs#L3-7",
+            "gl:note:77",
+        );
+        let mut gl_pr = crate::test_support::pull_request(9);
+        gl_pr.repo = gl_repo.clone();
+        gl_pr.head_repo = Some(gl_repo.clone());
+        gl_pr.head_sha = "headsha".into();
+        gl_pr.html_url = "https://gitlab.example/team/sub/app/-/merge_requests/9".into();
+        let mut gl_item = item(Path::new("/worktrees/gl"));
+        gl_item.id = "gl-9".into();
+        gl_item.repo = gl_repo;
+        gl_item.subject = Some(perch_core::ItemSubject::PullRequest(gl_pr.clone()));
+        cache.insert_item(&gl_item).unwrap();
+        cache.store_discussion(&gl_item.id, &gl_disc).unwrap();
+        let gl_files = render(
+            &gather_archive(&cache, &gl_item, Some(perch_core::ForgeKind::GitLab)).unwrap(),
+            Mode::Archive,
+        );
+        assert!(gl_files["INDEX.md"].contains("threads/r77.md"));
+        let gl_hist = render(
+            &gather_history(
+                "history:gl",
+                perch_core::ItemSubject::PullRequest(gl_pr),
+                &gl_disc,
+                None,
+                Some(perch_core::ForgeKind::GitLab),
+            ),
+            Mode::Archive,
+        );
+        assert!(gl_hist["INDEX.md"].contains("threads/r77.md"));
+        let _ = (SubjectKind::PullRequest, std::mem::size_of::<Subject>());
     }
 }

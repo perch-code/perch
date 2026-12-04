@@ -326,15 +326,6 @@ pub fn is_gitlab_project_path(path: &str) -> bool {
         && gitlab_subject_path(path).is_none()
 }
 
-/// Parse a modern or historical GitLab subject URL against the configured web mount.
-pub fn parse_gitlab_subject(
-    urls: &crate::GitRemoteUrls,
-    raw: &str,
-) -> Option<crate::ParsedForgeUrl> {
-    let url = crate::web::browser_url(raw)?;
-    gitlab_on_endpoint(urls, &url)
-}
-
 pub(crate) fn gitlab_on_endpoint(
     urls: &crate::GitRemoteUrls,
     url: &url::Url,
