@@ -413,18 +413,18 @@ impl GitHub {
 
     fn github_repo<'a>(&self, repo: &'a perch_core::RepoKey) -> Result<GitHubRepo<'a>, Error> {
         if repo.is_local() || !repo.host().eq_ignore_ascii_case(&self.identity_host) {
-            return Err(Error::Decode(format!(
+            return Err(Error::InvalidRequest(format!(
                 "repository {repo} does not belong to GitHub host {}",
                 self.identity_host
             )));
         }
         let Some((owner, name)) = repo.path().split_once('/') else {
-            return Err(Error::Decode(format!(
+            return Err(Error::InvalidRequest(format!(
                 "repository name is not owner/repo: {repo}"
             )));
         };
         if owner.is_empty() || name.is_empty() || name.contains('/') {
-            return Err(Error::Decode(format!(
+            return Err(Error::InvalidRequest(format!(
                 "repository name is not owner/repo: {repo}"
             )));
         }
@@ -3776,29 +3776,6 @@ fn graphql_cost(body: &str) -> Option<i64> {
     Some(probe.data?.perch_cost?.cost)
 }
 
-/// The native github.com client accepts an unqualified owner/repo or its
-/// explicit github.com form. Other host-qualified identities stay off this
-/// client even if their provider is unavailable.
-pub fn github_repo_slug(identity: &str) -> Option<&str> {
-    repo_slug_for(GITHUB_COM, identity, false)
-}
-
-fn repo_slug_for<'a>(host: &str, identity: &'a str, provider_paths: bool) -> Option<&'a str> {
-    let (first, tail) = identity.split_once('/')?;
-    let qualified = tail.contains('/');
-    let slug = if qualified {
-        first.eq_ignore_ascii_case(host).then_some(tail)?
-    } else {
-        if !provider_paths && first.eq_ignore_ascii_case(perch_core::LOCAL_OWNER) {
-            return None;
-        }
-        identity
-    };
-    let key = crate::wire::repo_key(host, slug).ok()?;
-    // RepoKey strips a trailing clone suffix without changing the case.
-    slug.get(..key.path().len())
-}
-
 /// The request headers for a conditional GET: `If-None-Match` when there
 /// is a tag to ask with, nothing otherwise.
 pub(crate) fn validate_commit_oid(sha: &str) -> Result<(), Error> {
@@ -4194,24 +4171,24 @@ mod tests {
         // Local repositories and host mismatches are rejected.
         assert!(matches!(
             public.github_repo(&local_key),
-            Err(Error::Decode(_))
+            Err(Error::InvalidRequest(_))
         ));
         assert!(matches!(
             enterprise.github_repo(&local_key),
-            Err(Error::Decode(_))
+            Err(Error::InvalidRequest(_))
         ));
         assert!(matches!(
             public.github_repo(&ghe_key),
-            Err(Error::Decode(_))
+            Err(Error::InvalidRequest(_))
         ));
         assert!(matches!(
             enterprise.github_repo(&gh_key),
-            Err(Error::Decode(_))
+            Err(Error::InvalidRequest(_))
         ));
         // Nested (>2 segment) paths are rejected on GitHub Enterprise.
         assert!(matches!(
             enterprise.github_repo(&ghe_nested),
-            Err(Error::Decode(_))
+            Err(Error::InvalidRequest(_))
         ));
     }
 }

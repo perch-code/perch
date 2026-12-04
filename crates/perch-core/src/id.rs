@@ -157,6 +157,8 @@ impl HostSpec {
 pub enum RepoInputError {
     #[error("repository input must be `<owner>/<repo>` or `<host>/<path>`: {0:?}")]
     MissingPath(String),
+    #[error("prefix a configured host before {0:?}")]
+    HostRequired(String),
     #[error("repository host {0:?} is not configured")]
     UnconfiguredHost(String),
     #[error("host {host:?} does not allow nested repository paths: {path:?}")]
@@ -167,9 +169,15 @@ pub enum RepoInputError {
 
 /// Canonical repository identity: a lowercase host paired with an
 /// arbitrary-depth forge path.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "RawRepoKey")]
 pub struct RepoKey(Ascii<String>, usize);
+
+impl std::fmt::Debug for RepoKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RepoKey").field(&self.as_str()).finish()
+    }
+}
 
 impl PartialEq for RepoKey {
     fn eq(&self, other: &Self) -> bool {
@@ -412,12 +420,14 @@ fn valid_dns_label(label: &str) -> bool {
 /// `local/<name>`) against the configured forge `hosts`.
 ///
 /// Unlike [`RepoKey::parse_identity`], this function is fail-closed:
-/// - An explicit host (either matching a configured `HostSpec` or appearing in
-///   a `>= 3`-segment input or a `head` containing `.`, `:`, or `[`) MUST match
-///   one of `hosts` (case-insensitive after host normalization). It never
-///   silently treats `"group/sub/repo"` as `host = "group"`.
+/// - An explicit host (appearing in a `>= 3`-segment input or a host-like
+///   head containing `.`, `:`, or `[`) MUST match one of `hosts`
+///   (case-insensitive after host normalization). It never silently treats
+///   `"group/sub/repo"` as `host = "group"`, and a single-label host in `hosts`
+///   never shadows a 2-segment `owner/repo` when `github.com` is configured.
 /// - When `allows_nested_paths` is `true`, `>= 2` path segments are allowed;
-///   when `false`, exactly 2 path segments are required.
+///   when `false`, `RepoKey::new`'s `< 2`-segment guard plus an explicit `> 2`
+///   check ensure exact 2-segment paths.
 /// - Bare 2-segment `owner/repo` resolves to `github.com` only if `github.com`
 ///   is configured in `hosts`.
 /// - `local/<name>` resolves to a local repository key.
@@ -443,32 +453,38 @@ pub fn parse_user_repo_input(raw: &str, hosts: &[HostSpec]) -> Result<RepoKey, R
         return Ok(RepoKey::local(rest)?);
     }
 
-    if let Ok(norm_first) = RepoKey::normalize_host(first) {
-        let mut matched = hosts.iter().filter(|spec| {
-            RepoKey::normalize_host(&spec.host).map_or_else(
-                |_| spec.host.eq_ignore_ascii_case(first),
-                |h| h == norm_first,
-            )
-        });
-        if let Some(first_spec) = matched.next() {
-            let allows_nested =
-                first_spec.allows_nested_paths || matched.any(|spec| spec.allows_nested_paths);
-            if !allows_nested {
-                let normalized = normalize_path(rest, "non-github.invalid")?;
-                if normalized.split('/').count() > 2 {
-                    return Err(RepoInputError::NestedPathNotAllowed {
-                        host: norm_first,
-                        path: normalized,
-                    });
-                }
-            }
-            let key = RepoKey::new(&norm_first, rest)?;
-            return Ok(key);
-        }
-    }
-
     if rest.contains('/') || first.contains(['.', ':', '[']) {
-        return Err(RepoInputError::UnconfiguredHost(first.to_owned()));
+        if let Ok(norm_first) = RepoKey::normalize_host(first) {
+            let mut matched = hosts.iter().filter(|spec| {
+                RepoKey::normalize_host(&spec.host).map_or_else(
+                    |_| spec.host.eq_ignore_ascii_case(first),
+                    |h| h == norm_first,
+                )
+            });
+            if let Some(first_spec) = matched.next() {
+                let allows_nested =
+                    first_spec.allows_nested_paths || matched.any(|spec| spec.allows_nested_paths);
+                if !allows_nested {
+                    // Validate path shape independently of the host so >2-segment
+                    // rejections report NestedPathNotAllowed accurately.
+                    let normalized = normalize_path(rest, "non-github.invalid")?;
+                    if normalized.split('/').count() > 2 {
+                        return Err(RepoInputError::NestedPathNotAllowed {
+                            host: norm_first,
+                            path: normalized,
+                        });
+                    }
+                }
+                let key = RepoKey::new(&norm_first, rest)?;
+                return Ok(key);
+            }
+        }
+
+        return Err(if first.contains(['.', ':', '[']) {
+            RepoInputError::UnconfiguredHost(first.to_owned())
+        } else {
+            RepoInputError::HostRequired(raw.to_owned())
+        });
     }
 
     let github_configured = hosts.iter().any(|spec| {
@@ -1215,6 +1231,11 @@ mod tests {
         let mixed = RepoKey::new("GitLab.Example.COM", "Org/SubGroup/MyRepo").unwrap();
         let lower = RepoKey::new("gitlab.example.com", "org/subgroup/myrepo").unwrap();
 
+        assert_eq!(
+            format!("{mixed:?}"),
+            r#"RepoKey("gitlab.example.com/Org/SubGroup/MyRepo")"#
+        );
+
         let json = serde_json::to_string(&mixed).unwrap();
         assert_eq!(json, r#""gitlab.example.com/Org/SubGroup/MyRepo""#);
 
@@ -1230,6 +1251,28 @@ mod tests {
         assert_eq!(decoded, mixed);
         assert_eq!(decoded, lower);
         assert_eq!(HashSet::from([mixed, decoded, lower]).len(), 1);
+
+        // Stored slash offset slicing on ported, IPv6, local, and Parts-deserialized keys.
+        let ported = RepoKey::parse_identity("Lab.Example:8443/Team/Sub/Widget").unwrap();
+        assert_eq!(ported.host(), "lab.example:8443");
+        assert_eq!(ported.path(), "Team/Sub/Widget");
+
+        let from_parts: RepoKey = serde_json::from_value(serde_json::json!({
+            "host": "Lab.Example:8443",
+            "path": "Team/Sub/Widget"
+        }))
+        .unwrap();
+        assert_eq!(from_parts, ported);
+        assert_eq!(from_parts.host(), "lab.example:8443");
+        assert_eq!(from_parts.path(), "Team/Sub/Widget");
+
+        let ipv6 = RepoKey::new("[::1]:8080", "Owner/App").unwrap();
+        assert_eq!(ipv6.host(), "[::1]:8080");
+        assert_eq!(ipv6.path(), "Owner/App");
+
+        let local = RepoKey::local("Notes").unwrap();
+        assert_eq!(local.host(), "local");
+        assert_eq!(local.path(), "Notes");
     }
 
     #[test]
@@ -1238,6 +1281,8 @@ mod tests {
             HostSpec::from_kind(GITHUB_COM, ForgeKind::GitHub),
             HostSpec::from_kind("ghe.example", ForgeKind::GitHub),
             HostSpec::from_kind("gitlab.example.com", ForgeKind::GitLab),
+            HostSpec::from_kind("gitlab", ForgeKind::GitLab),
+            HostSpec::from_kind("lab.example:8443", ForgeKind::GitLab),
             HostSpec::from_kind("bitbucket.org", ForgeKind::BitbucketCloud),
         ];
 
@@ -1246,15 +1291,25 @@ mod tests {
         assert_eq!(gh_short.as_str(), "github.com/Owner/Repo");
         assert_eq!(gh_short.display_name(), "Owner/Repo");
 
+        // Single-label configured host (`gitlab`) must not shadow bare `gitlab/app`.
+        let gh_named_gitlab = parse_user_repo_input("gitlab/App", &hosts).unwrap();
+        assert_eq!(gh_named_gitlab.as_str(), "github.com/gitlab/App");
+        let single_label_nested = parse_user_repo_input("gitlab/team/App", &hosts).unwrap();
+        assert_eq!(single_label_nested.as_str(), "gitlab/team/App");
+
         let gh_explicit = parse_user_repo_input("GitHub.Com/Owner/Repo", &hosts).unwrap();
         assert_eq!(gh_explicit, gh_short);
         assert_eq!(gh_explicit.as_str(), "github.com/Owner/Repo");
 
-        // GitLab nested subgroups and 2-segment project paths.
+        // GitLab nested subgroups, ported host, and 2-segment project paths.
         let gl_nested = parse_user_repo_input("GitLab.Example.Com/Group/Sub/Repo", &hosts).unwrap();
         assert_eq!(gl_nested.as_str(), "gitlab.example.com/Group/Sub/Repo");
         assert_eq!(gl_nested.host(), "gitlab.example.com");
         assert_eq!(gl_nested.path(), "Group/Sub/Repo");
+
+        let gl_ported = parse_user_repo_input("Lab.Example:8443/Team/Sub/Widget", &hosts).unwrap();
+        assert_eq!(gl_ported.host(), "lab.example:8443");
+        assert_eq!(gl_ported.path(), "Team/Sub/Widget");
 
         let gl_two = parse_user_repo_input("gitlab.example.com/Group/Repo", &hosts).unwrap();
         assert_eq!(gl_two.as_str(), "gitlab.example.com/Group/Repo");
@@ -1284,7 +1339,7 @@ mod tests {
         // Fail-closed: never treat an unconfigured 3-segment prefix as a host!
         assert_eq!(
             parse_user_repo_input("group/sub/repo", &hosts),
-            Err(RepoInputError::UnconfiguredHost("group".into()))
+            Err(RepoInputError::HostRequired("group/sub/repo".into()))
         );
         assert_eq!(
             parse_user_repo_input("unknown.example/owner/repo", &hosts),
@@ -1293,6 +1348,10 @@ mod tests {
         assert_eq!(
             parse_user_repo_input("unknown.example/repo", &hosts),
             Err(RepoInputError::UnconfiguredHost("unknown.example".into()))
+        );
+        assert_eq!(
+            parse_user_repo_input("[::1]:8080/owner/repo", &hosts),
+            Err(RepoInputError::UnconfiguredHost("[::1]:8080".into()))
         );
 
         // Bare owner/repo fails closed when github.com is not configured.

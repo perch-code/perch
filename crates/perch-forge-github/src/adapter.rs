@@ -569,17 +569,10 @@ impl Forge for GitHubForge {
 
     fn fork_root<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
         Box::pin(async move {
-            let root = self
-                .client
+            self.client
                 .fork_root(repo)
                 .await
-                .map_err(|e| self.map_err(e))?;
-            if root.host() != self.host {
-                return Err(ForgeError::Decode(
-                    "GitHub returned a foreign fork root".into(),
-                ));
-            }
-            Ok(root)
+                .map_err(|e| self.map_err(e))
         })
     }
     fn repository_size_kb<'a>(

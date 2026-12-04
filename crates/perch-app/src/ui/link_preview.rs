@@ -905,7 +905,7 @@ fn resolve_initial(
                 if let Some(commit) = local_commit_preview(**review, repo, sha) {
                     return Some((CardContent::GitHub(Rc::new(commit)), None, false));
                 }
-                let link = url
+                let Some(link) = url
                     .as_deref()
                     .and_then(|u| parse_forge_url(state, u))
                     .or_else(|| {
@@ -913,7 +913,10 @@ fn resolve_initial(
                             repo: perch_core::RepoKey::parse_identity(repo).ok()?,
                             sha: sha.to_ascii_lowercase(),
                         })
-                    })?;
+                    })
+                else {
+                    return Some((CardContent::Fallback(target_tip(target)), None, false));
+                };
                 Some(resolve_github(store, link, target, state))
             }
         },
