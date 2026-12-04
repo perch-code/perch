@@ -329,7 +329,7 @@ mod tests {
         seed().await.unwrap();
         let result = reader
             .read(cache, |_| {
-                ctx.set_session(None);
+                ctx.set_test_public_auth(crate::backend::TestPublicAuth::None);
                 std::future::ready(Ok(Conditional::Unchanged))
             })
             .await;
@@ -395,7 +395,7 @@ mod tests {
         open_in_slot(&ctx, &item);
         let pull = item.pull_request().unwrap();
         let generation = begin_pull_request_status(&ctx, &item.id, pull);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(crate::backend::TestPublicAuth::None);
         assert!(!fetch_checks(&ctx, &item.id, pull, generation).await);
         let events: Vec<_> = events.try_iter().collect();
         assert!(events.iter().any(|e| matches!(e, Event::PullRequestOverviewLoading { status_generation, .. } if *status_generation == generation)));

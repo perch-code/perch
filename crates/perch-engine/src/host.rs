@@ -83,7 +83,7 @@ const LOOK: Duration = Duration::from_secs(10);
 pub(crate) struct Found {
     /// Where the GitHub token came from, `gh auth token` say, or `None`
     /// with none. Never the token.
-    pub token: Option<&'static str>,
+    pub token: Option<String>,
     /// All accounts use their own provider credentials.
     pub provider_handles_auth: bool,
     /// The first line `git --version` printed, when git ran.
@@ -241,7 +241,7 @@ pub(crate) fn checks(found: &Found) -> Vec<HostCheck> {
     let mut checks = Vec::new();
 
     if !found.provider_handles_auth {
-        checks.push(match found.token {
+        checks.push(match &found.token {
         Some(source) => HostCheck {
             what: "GitHub token".into(),
             ok: true,
@@ -579,34 +579,32 @@ pub(crate) async fn ask_logind(loginctl: &OsStr, user: &str) -> Option<Logind> {
 /// needs of it. `token` says where the token came from, or that there is
 /// none, as the engine resolves it: it may run `gh`, so it runs off the
 /// runtime's threads.
-pub async fn look(
-    config: &Config,
-    token: impl FnOnce() -> Option<&'static str> + Send + 'static,
-) -> Vec<HostCheck> {
+pub async fn look<F, Fut>(config: &Config, token: F) -> Vec<HostCheck>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = Option<String>> + Send,
+{
     let linux = cfg!(target_os = "linux");
     let path = std::env::var_os("PATH");
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
-    let provider_handles_auth = !crate::forges::public_session_enabled(config)
-        || config.resolved_forges().iter().any(|p| {
-            p.connection.kind != perch_core::ForgeKind::Local
-                && !crate::forges::uses_public_session(
-                    config,
-                    p.connection.kind,
-                    &p.connection.host,
-                    &p.id,
-                )
-        });
+    let providers = config.resolved_forges();
+    let is_ambient_public = |p: &perch_core::ForgeConfig| {
+        p.connection.kind == perch_core::ForgeKind::GitHub
+            && p.connection.host == perch_core::GITHUB_COM
+            && p.connection.ambient_discovery
+    };
+    let has_ambient_public = providers.iter().any(is_ambient_public);
+    let has_other_remote = providers
+        .iter()
+        .any(|p| p.connection.kind != perch_core::ForgeKind::Local && !is_ambient_public(p));
+    let provider_handles_auth = !has_ambient_public || has_other_remote;
     let token = async {
         if provider_handles_auth {
             return None;
         }
-        tokio::time::timeout(LOOK, tokio::task::spawn_blocking(token))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
+        tokio::time::timeout(LOOK, token()).await.ok().flatten()
     };
     let logind = async {
         if linux && !user.is_empty() {
@@ -640,7 +638,7 @@ pub async fn look(
 /// and the package manager. Directory lookups only, run off the runtime.
 fn on_disk(config: &Config, path: Option<&OsStr>, linux: bool) -> Found {
     let dirs: Vec<PathBuf> = path.into_iter().flat_map(std::env::split_paths).collect();
-    let (registry, _) = crate::forges::build_registry(config, None);
+    let (registry, _) = crate::forges::build_registry(config);
     let repos = config
         .repo
         .iter()
@@ -787,7 +785,7 @@ mod tests {
 
     fn all_there() -> Found {
         Found {
-            token: Some("gh auth token"),
+            token: Some("gh auth token".into()),
             provider_handles_auth: false,
             git: Some("git version 2.43.0".into()),
             repos: vec![RepoRoot {
@@ -835,7 +833,7 @@ mod tests {
         let seen = invoked.clone();
         let checks = look(&config, move || {
             seen.store(true, Ordering::Relaxed);
-            None
+            async { None }
         })
         .await;
         assert!(!invoked.load(Ordering::Relaxed));

@@ -2,17 +2,25 @@
 //!
 //!     cargo run -p perch-forge-github --example dump
 
-use perch_forge_github::{resolve_token, Config, GitHub};
+use perch_forge::Forge;
+use perch_forge_github::{Config, GitHubForge, GITHUB_COM};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::load();
-    let token = resolve_token(&config)
-        .ok_or_else(|| anyhow::anyhow!("no token: set GITHUB_TOKEN or run `gh auth login`"))?;
-    eprintln!("token source: {}", token.source.describe());
+    let forge_cfg = config
+        .forge_for_host(GITHUB_COM)
+        .ok_or_else(|| anyhow::anyhow!("no github.com forge configured"))?;
+    let forge = GitHubForge::from_config(&forge_cfg)?;
+    let creds = forge.git_http_credentials().await?;
+    if creds.token.is_none() {
+        anyhow::bail!("no token: set GITHUB_TOKEN or run `gh auth login`");
+    }
+    if let Some(source) = forge.credential_source() {
+        eprintln!("token source: {source}");
+    }
 
-    let gh = GitHub::new(&token.value)?;
-    let result = gh.list_threads().await?;
+    let result = forge.client().list_threads().await?;
 
     eprintln!("threads: {}", result.threads.len());
     eprintln!("poll interval: {:?}", result.poll_interval);

@@ -8,7 +8,6 @@ pub mod browse;
 pub mod wire;
 
 pub use adapter::GitHubForge;
-pub mod auth;
 pub mod client;
 pub mod commits;
 pub mod link_preview;
@@ -24,7 +23,6 @@ pub use wire::{
     reviewers, search, subscription, timeline, users, workflow_runs,
 };
 
-pub use auth::{resolve_token, Token, TokenSource};
 pub use client::{
     CheckProbe, CheckTags, EditedComment, Error, GitHub, HistoryPage, HistoryStream,
     HistorySubject, ListResult, PullLookup,

@@ -65,7 +65,7 @@ your drafts not yet posted. INDEX.md lists every entry and its file.
 /// 2 for arguments it does not take.
 pub fn main(args: &[String]) -> u8 {
     let config = perch_core::Config::load();
-    let (registry, _) = crate::forges::build_registry(&config, None);
+    let (registry, _) = crate::forges::build_registry(&config);
     let args = match parse_args_with(args, &registry) {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
@@ -1085,30 +1085,15 @@ fn fetch(
     registry: &perch_forge::ForgeRegistry,
     target: &Target,
 ) -> Result<(Subject, Discussion, Option<Checks>), String> {
-    let forge = match registry.for_repo(&target.repo) {
-        Some(forge) => forge,
-        None => {
-            let provider = config
-                .forge_for_repo(&target.repo)
-                .ok_or_else(|| format!("No forge account for {}", target.repo))?;
-            if !crate::forges::uses_public_session(
-                config,
-                provider.connection.kind,
-                &provider.connection.host,
-                &provider.id,
-            ) {
-                return Err(format!(
-                    "Forge account {} is unavailable for {}",
-                    provider.id, target.repo
-                ));
-            }
-            let (client, _) = crate::forges::github_for_cli(config, &target.repo)?;
-            let (signed_in, _) = crate::forges::build_registry(config, Some(client));
-            signed_in
-                .for_repo(&target.repo)
-                .ok_or_else(|| format!("No forge account for {}", target.repo))?
+    let forge = registry.for_repo(&target.repo).ok_or_else(|| {
+        match config.forge_for_repo(&target.repo) {
+            Some(provider) => format!(
+                "Forge account {} is unavailable for {}",
+                provider.id, target.repo
+            ),
+            None => format!("No forge account for {}", target.repo),
         }
-    };
+    })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1859,7 +1844,7 @@ mod tests {
     #[test]
     fn mounted_gitlab_targets_and_tracking_refs_preserve_subgroup_and_subject_kind() {
         let config=perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='code.example:8443'\nweb_base_path='/tools/lab'").unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, None);
+        let (registry, _) = crate::forges::build_registry(&config);
         let repo = RepoKey::new("code.example:8443", "Team/Group/Project").unwrap();
         let base = "https://code.example:8443/tools/lab/Team/Group/Project";
         for (input, kind) in [

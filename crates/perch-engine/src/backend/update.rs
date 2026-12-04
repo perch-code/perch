@@ -322,7 +322,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         assert!(ctx.host.is_none());
-        *ctx.session.write().unwrap() = None;
+        ctx.set_test_public_auth(crate::backend::TestPublicAuth::None);
         ctx.forges.write().unwrap().registry = Arc::new(perch_forge::ForgeRegistry::new());
 
         // Only the token's way of asking needs one.

@@ -19,7 +19,7 @@ use perch_git::cmd::Git;
 /// entry in the sidebar and record a warning. Deduplicate entries after
 /// resolution so an explicit declaration and its checkout share one row.
 pub async fn resolve(config: &mut Config, warnings: &mut Vec<String>, git: &Git) {
-    let (registry, _) = crate::forges::build_registry(config, None);
+    let (registry, _) = crate::forges::build_registry(config);
     for entry in config.repo.iter_mut().filter(|r| !r.is_resolved()) {
         // `parse` keeps no entry with neither `github` nor root, so an
         // unresolved entry has a root; were one to get here anyway,
@@ -310,10 +310,14 @@ owners = ["acme"]
 "#,
         )
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, None);
+        let (registry, summaries) = crate::forges::build_registry(&config);
         let key = RepoKey::github("acme/widget").unwrap();
         assert!(registry.by_host("github.com").is_some());
-        assert!(registry.for_repo(&key).is_none());
+        let work = registry.for_repo(&key).unwrap();
+        assert!(registry.verified_login(work.id()).is_none());
+        assert!(summaries.iter().any(|s| {
+            s.id == *work.id() && s.auth_status == perch_forge::ForgeAuthStatus::Unconfigured
+        }));
         assert_eq!(
             remote_key(&registry, "https://github.com/acme/widget.git"),
             Some(key)
@@ -336,7 +340,7 @@ web_base_path = "/dev"
 "#,
         )
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, None);
+        let (registry, _) = crate::forges::build_registry(&config);
         let key = RepoKey::new("gitlab.local:9443", "team/sub/project").unwrap();
         for text in [
             "https://gitlab.local:9443/dev/team/sub/project.git",
@@ -399,7 +403,7 @@ web_base_path = "/dev"
         "#,
         )
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&cfg, None);
+        let (registry, _) = crate::forges::build_registry(&cfg);
         for (input, identity, account) in [
             (
                 "https://ENTERPRISE.test:443/ghe/Team/Repo/",

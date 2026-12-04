@@ -57,15 +57,18 @@ async fn ask(
     for problem in discover_with_scrub(&mut config.agent, &hard_scrub).await {
         eprintln!("note: {problem}");
     }
-    let (gh, git_token) = perch_engine::forges::github_for_cli(&config, &id)?;
+    let (forge, transport) = perch_engine::forges::cli_forge_for_repo(&config, &id).await?;
     let root = data_dir().ok_or("no data dir")?;
     let worktrees_dir = config.worktrees_dir_in(&root, &home_dir());
     let store = Store::new(root.clone()).with_worktrees_dir(worktrees_dir);
-    let preparer = Preparer::new(store, git_token);
+    let preparer = Preparer::new(store, None)
+        .with_transport(&id, transport)
+        .map_err(|e| e.to_string())?;
 
-    // A number is a pull request or an issue; GitHub says which. An issue
+    // A number is a pull request or an issue; the forge says which. An issue
     // is asked about from the repository's home checkout, with no anchor.
-    let (pr, issue, checkout) = match gh.fetch_pull_request(&id, number).await {
+    let pr_key = perch_core::SubjectKey::new(id.clone(), perch_core::ItemKind::PullRequest, number);
+    let (pr, issue, checkout) = match forge.fetch_change_request(&pr_key).await {
         Ok(pr) => {
             let checkout = preparer
                 .prepare(
@@ -81,14 +84,15 @@ async fn ask(
             (Some(pr), None, checkout)
         }
         Err(_) => {
-            let issue = gh
-                .fetch_issue(&id, number)
+            let issue_key =
+                perch_core::SubjectKey::new(id.clone(), perch_core::ItemKind::Issue, number);
+            let issues = forge
+                .issues()
+                .ok_or_else(|| format!("{} does not support issues", forge.id()))?;
+            let view = issues
+                .fetch_issue_view(&issue_key)
                 .await
                 .map_err(|e| e.to_string())?;
-            let comments = gh
-                .fetch_issue_comments(&id, number)
-                .await
-                .unwrap_or_default();
             let bare = preparer
                 .ensure_bare(&id, |_| {})
                 .await
@@ -119,18 +123,19 @@ async fn ask(
                 head_sha: head,
                 stale: None,
             };
-            (None, Some((issue, comments)), checkout)
+            (None, Some(view), checkout)
         }
     };
     // The discussion, as the app keeps it: a pull request's in full with
     // its checks, an issue's from its comments.
     let discussion = match (&pr, &issue) {
-        (Some(_), _) => gh.fetch_discussion(&id, number).await.ok(),
-        (None, Some((issue, comments))) => Some(perch_core::Discussion {
-            opened_at: issue.created_at,
-            body: issue.body.clone(),
-            comments: comments.clone(),
-            ..Default::default()
+        (Some(_), _) => forge.fetch_discussion(&pr_key).await.ok(),
+        (None, Some(view)) => view.discussion.clone().or_else(|| {
+            Some(perch_core::Discussion {
+                opened_at: view.issue.created_at,
+                body: view.issue.body.clone(),
+                ..Default::default()
+            })
         }),
         (None, None) => None,
     };
@@ -142,8 +147,8 @@ async fn ask(
         None => String::new(),
     };
     let checks = match &pr {
-        Some(_) => gh
-            .fetch_pull_request_overview(&id, number)
+        Some(_) => forge
+            .fetch_change_overview(&pr_key)
             .await
             .ok()
             .map(|overview| overview.checks),
@@ -188,7 +193,7 @@ async fn ask(
     let opener = pr
         .as_ref()
         .map(|pr| pr.author_login.clone())
-        .or(issue.as_ref().map(|(i, _)| i.author_login.clone()))
+        .or(issue.as_ref().map(|v| v.issue.author_login.clone()))
         .unwrap_or_default();
     let archive = discussion.as_ref().map(|d| {
         perch_engine::context::archive(d, target, &checkout.head_sha, &opener, checks.as_ref())
@@ -236,7 +241,12 @@ async fn ask(
     };
     let prompt = first_prompt(&PromptInput {
         pull_request: pr.as_ref(),
-        issue: issue.as_ref().map(|(i, c)| (i, c.as_slice())),
+        issue: issue.as_ref().map(|v| {
+            (
+                &v.issue,
+                discussion.as_ref().map_or(&[][..], |d| &d.comments),
+            )
+        }),
         body: Some(&body),
         anchor: anchor.as_ref(),
         file: file.as_ref(),

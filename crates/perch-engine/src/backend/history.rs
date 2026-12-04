@@ -204,7 +204,14 @@ async fn sync(ctx: &Ctx, key: &RepoKey) -> Result<Duration> {
             cache.clear_history_meta(&checkpoint_key)?;
             cache.clear_history_meta(&progress_key)?;
             // The former worker only ran for the ambient public GitHub session.
-            if saved.is_none() && connections.uses_public_session(forge.as_ref()) {
+            if saved.is_none()
+                && crate::forges::legacy_unscoped_public_github(
+                    &connections.config,
+                    forge.kind(),
+                    forge.host(),
+                    forge.id(),
+                )
+            {
                 for alias in [key.display_name().to_ascii_lowercase(), name.clone()] {
                     let old = format!("github.history.{alias}");
                     if let Some(checkpoint) = cache.meta(&old)? {

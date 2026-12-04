@@ -29,7 +29,7 @@ async fn scan(args: &[String]) {
     } else {
         (perch_core::Config::load(), Vec::new())
     };
-    let (registry, _) = perch_engine::forges::build_registry(&config, None);
+    let (registry, _) = perch_engine::forges::build_registry(&config);
     if !args.is_empty() {
         for root in args {
             print_root(&git, Path::new(root), None, &registry).await;

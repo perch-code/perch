@@ -72,16 +72,19 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
     let id = RepoKey::parse_identity(full_name).map_err(|e| e.to_string())?;
 
     let config = crate::repos::load_resolved_async().await;
-    let (gh, git_token) = perch_engine::forges::github_for_cli(&config, &id)?;
-    let pr = gh
-        .fetch_pull_request(&id, number)
+    let (forge, transport) = perch_engine::forges::cli_forge_for_repo(&config, &id).await?;
+    let key = perch_core::SubjectKey::new(id.clone(), ItemKind::PullRequest, number);
+    let pr = forge
+        .fetch_change_request(&key)
         .await
         .map_err(|e| e.to_string())?;
 
     let root = perch_core::config::data_dir().ok_or_else(|| "no data dir".to_string())?;
     let worktrees_dir = config.worktrees_dir_in(&root, &perch_core::config::home_dir());
     let store = Store::new(root).with_worktrees_dir(worktrees_dir);
-    let preparer = Preparer::new(store, git_token);
+    let preparer = Preparer::new(store, None)
+        .with_transport(&id, transport)
+        .map_err(|e| e.to_string())?;
     let checkout = preparer
         .prepare(
             &id,

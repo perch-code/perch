@@ -4,66 +4,65 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use perch_core::{Config, ForgeKind, RepoKey, GITHUB_COM};
+use perch_core::{Config, ForgeKind, GitProtocol, RepoKey, GITHUB_COM};
 use perch_forge::{Forge, ForgeAuthStatus, ForgeCapabilities, ForgeRegistry, ForgeSummary};
 use perch_forge_bitbucket::BitbucketForge;
-use perch_forge_github::GitHub;
 use perch_forge_github::GitHubForge;
 use perch_forge_gitlab::GitLabForge;
 
 /// Construct a `ForgeRegistry` and wire-safe `ForgeSummary` list from the
-/// active `Config` and optional authenticated GitHub client.
-pub fn build_registry(
-    config: &Config,
-    github: Option<Arc<GitHub>>,
-) -> (ForgeRegistry, Vec<ForgeSummary>) {
-    rebuild_registry(config, github, &ForgeRegistry::new(), None, false)
+/// active `Config`.
+pub fn build_registry(config: &Config) -> (ForgeRegistry, Vec<ForgeSummary>) {
+    rebuild_registry(config, &ForgeRegistry::new(), false)
 }
 
 pub(crate) fn rebuild_registry(
     config: &Config,
-    github: Option<Arc<GitHub>>,
     previous: &ForgeRegistry,
-    previous_public: Option<&perch_core::ForgeId>,
     reload_external_inputs: bool,
+) -> (ForgeRegistry, Vec<ForgeSummary>) {
+    rebuild_registry_inner(config, previous, reload_external_inputs, |_| {})
+}
+
+#[cfg(test)]
+pub(crate) fn rebuild_registry_with(
+    config: &Config,
+    previous: &ForgeRegistry,
+    reload_external_inputs: bool,
+    adjust: impl FnMut(&mut perch_core::ForgeConfig),
+) -> (ForgeRegistry, Vec<ForgeSummary>) {
+    rebuild_registry_inner(config, previous, reload_external_inputs, adjust)
+}
+
+fn rebuild_registry_inner(
+    config: &Config,
+    previous: &ForgeRegistry,
+    reload_external_inputs: bool,
+    mut adjust: impl FnMut(&mut perch_core::ForgeConfig),
 ) -> (ForgeRegistry, Vec<ForgeSummary>) {
     let providers = config.resolved_forges();
     let routes = perch_core::ForgeRoutes::new(&providers, config);
     let mut registry = ForgeRegistry::with_routes(routes);
     let mut summaries = Vec::new();
 
-    for forge_cfg in providers {
-        // Keep login-shell discovery for a public provider using the defaults.
-        let public = uses_public_session(
-            config,
-            forge_cfg.connection.kind,
-            &forge_cfg.connection.host,
-            &forge_cfg.id,
-        );
+    for mut forge_cfg in providers {
+        adjust(&mut forge_cfg);
         let has_external_inputs = forge_cfg.connection.tls.is_some()
             || forge_cfg.connection.access.is_some()
             || !forge_cfg.connection.auth.token_command.is_empty()
             || !forge_cfg.connection.auth.token_env.is_empty();
-        let reusable = if public {
-            github.is_some()
-                && previous_public == Some(&forge_cfg.id)
-                && previous.reusable(&forge_cfg).is_some()
-        } else {
-            previous_public != Some(&forge_cfg.id)
-                && !(reload_external_inputs && has_external_inputs)
-                && previous.reusable(&forge_cfg).is_some()
-        };
+        let reusable = !(reload_external_inputs && has_external_inputs)
+            && previous.reusable(&forge_cfg).is_some();
         let registered: Result<Option<Arc<dyn Forge>>, perch_forge::ForgeError> =
             match forge_cfg.connection.kind {
-                ForgeKind::GitHub if missing_public_auth(&forge_cfg) => Ok(None),
+                ForgeKind::GitHub
+                    if !forge_cfg.connection.ambient_discovery
+                        && forge_cfg.connection.host == GITHUB_COM
+                        && forge_cfg.connection.auth == Default::default() =>
+                {
+                    Ok(None)
+                }
                 _ if reusable => Ok(previous.by_id(&forge_cfg.id)),
-                ForgeKind::GitHub if public => github
-                    .as_ref()
-                    .map(|client| {
-                        GitHubForge::with_client(&forge_cfg, client.clone())
-                            .map(|forge| Arc::new(forge) as Arc<dyn Forge>)
-                    })
-                    .transpose(),
                 ForgeKind::GitHub => GitHubForge::from_config(&forge_cfg)
                     .map(|f| Some(Arc::new(f) as Arc<dyn Forge>)),
                 ForgeKind::GitLab => GitLabForge::from_config(&forge_cfg)
@@ -84,7 +83,12 @@ pub(crate) fn rebuild_registry(
                         reusable && version.is_some() && forge.credential_version() == version
                     })
                     .map(str::to_owned);
-                let status = ForgeAuthStatus::Connected { viewer };
+                let status = if viewer.is_some() || !forge_cfg.connection.ambient_discovery {
+                    ForgeAuthStatus::Connected { viewer }
+                } else {
+                    // Ambient accounts wait for a live viewer probe before claiming Connected.
+                    ForgeAuthStatus::Unconfigured
+                };
                 registry.register_configured(&forge_cfg, forge);
                 registry.record_verification(&forge_cfg.id, &status, version);
                 (capabilities, status)
@@ -118,8 +122,9 @@ pub(crate) fn rebuild_registry(
     (registry, summaries)
 }
 
-/// The legacy session also provides Finder/login-shell credential discovery.
-pub(crate) fn uses_public_session(
+/// Exact pure-config predicate matching the historical unscoped public
+/// `github.com` notification/history cache key format until Plan 1.
+pub(crate) fn legacy_unscoped_public_github(
     config: &Config,
     kind: ForgeKind,
     host: &str,
@@ -141,50 +146,61 @@ pub(crate) fn uses_public_session(
         })
 }
 
-fn missing_public_auth(provider: &perch_core::ForgeConfig) -> bool {
-    provider.connection.host == GITHUB_COM && provider.connection.auth == Default::default()
+/// Build the Git transport for an explicitly selected forge account.
+pub async fn remote_transport_for_forge(
+    forge: &dyn Forge,
+    cfg: &perch_core::ForgeConfig,
+    repo: &RepoKey,
+) -> Result<perch_git::RemoteTransport, String> {
+    let clone_url = forge.clone_url(repo, cfg.connection.git_protocol);
+    let username = forge.git_credential_username().map(|s| s.into_owned());
+    let mut transport = perch_git::RemoteTransport {
+        clone_url,
+        https_auth: None,
+        tls: None,
+        extra_headers: Vec::new(),
+    };
+    if cfg.connection.git_protocol == GitProtocol::Https {
+        let credentials = forge
+            .git_http_credentials()
+            .await
+            .map_err(|e| e.to_string())?;
+        transport.https_auth = credentials.token.map(|secret| {
+            let token = secret.expose().to_owned();
+            match username {
+                Some(username) => perch_git::HttpsCredentials::Basic { username, token },
+                None => perch_git::HttpsCredentials::Bearer { token },
+            }
+        });
+        transport.extra_headers = credentials
+            .access_headers
+            .into_iter()
+            .map(|(k, v)| (k, v.expose().to_owned()))
+            .collect();
+        transport.tls = cfg.connection.tls.as_ref().map(|t| perch_git::GitTlsPaths {
+            ca_bundle: t.ca_cert.clone(),
+            client_cert: t.client_cert.clone(),
+            client_key: t.client_key.clone(),
+        });
+    }
+    Ok(transport)
 }
 
-/// Select the GitHub client used by standalone commands for a repository.
-pub fn github_for_cli(
+/// Select the `Forge` and Git transport used by standalone CLI commands for a repository.
+pub async fn cli_forge_for_repo(
     config: &Config,
     repo: &RepoKey,
-) -> Result<(Arc<GitHub>, Option<String>), String> {
-    let provider = config
+) -> Result<(Arc<dyn Forge>, perch_git::RemoteTransport), String> {
+    let (registry, _) = build_registry(config);
+    let cfg = config
         .forge_for_repo(repo)
-        .filter(|p| p.connection.kind == ForgeKind::GitHub && !missing_public_auth(p))
-        .ok_or_else(|| format!("A GitHub account must be configured for {repo}"))?;
-    if uses_public_session(
-        config,
-        provider.connection.kind,
-        &provider.connection.host,
-        &provider.id,
-    ) {
-        let token = perch_forge_github::resolve_token(config).ok_or("No GitHub token available")?;
-        let github = GitHub::new(&token.value).map_err(|e| e.to_string())?;
-        let forge = GitHubForge::new(provider.id, provider.connection.host, Arc::new(github));
-        Ok((
-            forge.client().clone(),
-            single_public_account(config).then_some(token.value),
-        ))
-    } else {
-        let forge = GitHubForge::from_config(&provider).map_err(|e| e.to_string())?;
-        Ok((forge.client().clone(), None))
-    }
-}
-
-/// Whether the provider selected for github.com uses the legacy token resolver.
-pub(crate) fn public_session_enabled(config: &Config) -> bool {
-    config
-        .resolved_forges()
-        .iter()
-        .any(|f| uses_public_session(config, f.connection.kind, &f.connection.host, &f.id))
-}
-
-// The legacy Git helper is scoped only by host. Keep it off a host that
-// needs per-repository account selection until git requests have a transport.
-pub(crate) fn single_public_account(config: &Config) -> bool {
-    perch_core::ForgeRoutes::new(&config.resolved_forges(), config).single_provider(GITHUB_COM)
+        .ok_or_else(|| format!("No forge account configured for {repo}"))?;
+    let forge = registry
+        .by_id(&cfg.id)
+        .filter(|f| f.id() == &cfg.id)
+        .ok_or_else(|| format!("Forge account {} is unavailable for {repo}", cfg.id))?;
+    let transport = remote_transport_for_forge(forge.as_ref(), &cfg, repo).await?;
+    Ok((forge, transport))
 }
 
 /// Probe every registered forge's `viewer()` endpoint to produce live
@@ -265,6 +281,7 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
         Ok(viewer) => ForgeAuthStatus::Connected {
             viewer: (!viewer.login.is_empty()).then_some(viewer.login),
         },
+        Err(perch_forge::ForgeError::Unconfigured { .. }) => ForgeAuthStatus::Unconfigured,
         Err(perch_forge::ForgeError::Unauthorized { .. }) => ForgeAuthStatus::Unauthorized,
         Err(perch_forge::ForgeError::AccessExpired { remediation, .. }) => {
             ForgeAuthStatus::AccessExpired { remediation }
@@ -332,11 +349,8 @@ mod tests {
             let cfg = loaded.config;
             let chosen = choose_default.then_some("a");
             assert_eq!(cfg.public_auth_provider(), chosen);
-            assert_eq!(public_session_enabled(&cfg), choose_default);
-            assert!(!single_public_account(&cfg));
             assert!(!loaded.warnings.is_empty());
-            let public = Arc::new(GitHub::new("legacy").unwrap());
-            let (registry, summaries) = build_registry(&cfg, Some(public));
+            let (registry, summaries) = build_registry(&cfg);
             for id in ["a", "b"] {
                 let expected = chosen == Some(id);
                 let key = RepoKey::github(&format!("owned-{id}/project")).unwrap();
@@ -346,9 +360,11 @@ mod tests {
                     owner.connection.auth.token.as_deref(),
                     expected.then_some("legacy")
                 );
+                assert_eq!(owner.connection.ambient_discovery, expected);
+                assert_eq!(owner.connection.login_shell_fallback, expected);
                 assert_eq!(registry.for_repo(&key).is_some(), expected);
                 assert_eq!(
-                    uses_public_session(
+                    legacy_unscoped_public_github(
                         &cfg,
                         owner.connection.kind,
                         &owner.connection.host,
@@ -356,12 +372,9 @@ mod tests {
                     ),
                     expected
                 );
-                if !expected {
-                    assert!(github_for_cli(&cfg, &key).is_err());
-                    assert!(summaries.iter().any(
-                        |s| s.id == owner.id && s.auth_status == ForgeAuthStatus::Unconfigured
-                    ));
-                }
+                assert!(summaries.iter().any(|s| {
+                    s.id == owner.id && s.auth_status == ForgeAuthStatus::Unconfigured
+                }));
             }
         }
     }
@@ -384,9 +397,13 @@ mod tests {
             ))
             .unwrap();
             assert!(cfg.public_auth_provider().is_none());
-            assert!(!public_session_enabled(&cfg));
-            assert!(!single_public_account(&cfg));
-            assert!(github_for_cli(&cfg, &RepoKey::github("public/project").unwrap()).is_err());
+            let (registry, summaries) = build_registry(&cfg);
+            assert!(registry
+                .for_repo(&RepoKey::github("public/project").unwrap())
+                .is_none());
+            assert!(summaries.iter().any(|s| {
+                s.id.as_str() == "public" && s.auth_status == ForgeAuthStatus::Unconfigured
+            }));
         }
         let cfg = Config::parse(
             r#"
@@ -443,7 +460,7 @@ mod tests {
     #[test]
     fn shared_host_routes_repo_urls_and_legacy_slugs_to_the_same_account() {
         let config = two_accounts();
-        let (registry, summaries) = build_registry(&config, None);
+        let (registry, summaries) = build_registry(&config);
         assert_eq!(registry.hosts(), ["github.com"]);
         assert_eq!(registry.summaries(), summaries);
         for (slug, expected) in [
@@ -497,7 +514,7 @@ mod tests {
             .unwrap()
             .connection
             .api_url = Some("invalid-url".into());
-        let (registry, _) = build_registry(&config, None);
+        let (registry, _) = build_registry(&config);
         assert!(registry
             .summaries()
             .iter()
@@ -517,7 +534,7 @@ mod tests {
     #[test]
     fn reloading_routes_reuses_connections_until_credentials_or_transport_change() {
         let mut config = two_accounts();
-        let (first, _) = build_registry(&config, None);
+        let (first, _) = build_registry(&config);
         let work = config.forge_by_id("work").unwrap().id;
         let personal = config.forge_by_id("personal").unwrap().id;
         config
@@ -528,7 +545,7 @@ mod tests {
             .routing
             .owners
             .push("new-org".into());
-        let (second, _) = rebuild_registry(&config, None, &first, None, false);
+        let (second, _) = rebuild_registry(&config, &first, false);
         assert!(Arc::ptr_eq(
             &first.by_id(&work).unwrap(),
             &second
@@ -543,7 +560,7 @@ mod tests {
             .connection
             .auth
             .token = Some("rotated".into());
-        let (third, _) = rebuild_registry(&config, None, &second, None, false);
+        let (third, _) = rebuild_registry(&config, &second, false);
         assert!(!Arc::ptr_eq(
             &second.by_id(&work).unwrap(),
             &third.by_id(&work).unwrap()
@@ -559,7 +576,7 @@ mod tests {
             .unwrap()
             .routing
             .default = false;
-        let (no_default, _) = rebuild_registry(&config, None, &third, None, false);
+        let (no_default, _) = rebuild_registry(&config, &third, false);
         assert!(no_default
             .for_repo(&RepoKey::github("unknown/repo").unwrap())
             .is_none());
@@ -578,7 +595,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let (registry, _) = build_registry(&config, None);
+        let (registry, _) = build_registry(&config);
         assert!(
             forge_for_repo_identity(&registry, &config, "unknown.example/team/project").is_none()
         );
@@ -602,8 +619,8 @@ mod tests {
         "#,
         )
         .unwrap();
-        let (registry, summaries) = build_registry(&config, None);
-        assert!(registry.by_host(GITHUB_COM).is_none());
+        let (registry, summaries) = build_registry(&config);
+        assert!(registry.by_host(GITHUB_COM).is_some());
         assert!(summaries
             .iter()
             .any(|s| s.host == GITHUB_COM && s.auth_status == ForgeAuthStatus::Unconfigured));
@@ -641,8 +658,7 @@ mod tests {
         )
         .unwrap();
 
-        let gh = Arc::new(GitHub::with_base_uri("tok", "http://127.0.0.1:1").unwrap());
-        let (registry, summaries) = build_registry(&config, Some(gh));
+        let (registry, summaries) = build_registry(&config);
 
         assert_eq!(registry.len(), 3);
         assert_eq!(summaries.len(), 3);
@@ -725,7 +741,7 @@ mod tests {
             .filter(|p| p.connection.kind != ForgeKind::Local)
             .map(|p| p.id)
             .collect();
-        let (_registry, summaries) = build_registry(&config, None);
+        let (_registry, summaries) = build_registry(&config);
         let summary_ids: Vec<_> = summaries.iter().map(|s| s.id.clone()).collect();
         assert_eq!(summary_ids, expected_ids);
         assert!(summaries.iter().any(|s| {
@@ -734,5 +750,76 @@ mod tests {
         assert!(summaries.iter().any(|s| {
             s.id.as_str() == "lab-broken" && matches!(s.auth_status, ForgeAuthStatus::Error { .. })
         }));
+    }
+
+    #[test]
+    fn legacy_unscoped_public_github_matches_historical_predicate_conditions() {
+        let id = perch_core::ForgeId::new("github").unwrap();
+        let plain = Config::default();
+        assert!(legacy_unscoped_public_github(
+            &plain,
+            ForgeKind::GitHub,
+            GITHUB_COM,
+            &id
+        ));
+
+        for setting in [
+            "api_url = \"https://custom.example\"",
+            "graphql_url = \"https://custom.example/graphql\"",
+            "connect_timeout_secs = 5",
+            "request_timeout_secs = 15",
+            "[forge.providers.github.tls]\nca_cert = \"/tmp/ca.pem\"",
+            "[forge.providers.github.access]\nheader_name = \"X-Access\"\nheader_command = [\"echo\", \"ok\"]",
+        ] {
+            let cfg = Config::parse(&format!(
+                "[forge.providers.github]\nkind = \"github\"\nhost = \"github.com\"\n{setting}\n"
+            ))
+            .unwrap();
+            assert!(
+                !legacy_unscoped_public_github(&cfg, ForgeKind::GitHub, GITHUB_COM, &id),
+                "expected false for {setting}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenless_ambient_github_starts_unconfigured_and_probes_unconfigured_without_http() {
+        let cfg = Config::default();
+        let (_registry, summaries) = build_registry(&cfg);
+        let github_summary = summaries
+            .iter()
+            .find(|s| s.id.as_str() == "github")
+            .unwrap();
+        assert_eq!(github_summary.auth_status, ForgeAuthStatus::Unconfigured);
+        assert!(!matches!(
+            github_summary.auth_status,
+            ForgeAuthStatus::Connected { .. }
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let server = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let (test_registry, test_summaries) =
+            rebuild_registry_with(&cfg, &ForgeRegistry::new(), false, |forge_cfg| {
+                if forge_cfg.id.as_str() == "github" {
+                    forge_cfg.connection.api_url = Some(format!("http://{addr}"));
+                    forge_cfg.connection.graphql_url = Some(format!("http://{addr}/graphql"));
+                    forge_cfg.connection.login_shell_fallback = false;
+                    forge_cfg.connection.auth = perch_core::ForgeAuthConfig::default();
+                }
+            });
+        assert_eq!(test_summaries[0].auth_status, ForgeAuthStatus::Unconfigured);
+        let forge = test_registry.by_id(&github_summary.id).unwrap();
+        let probe = probe_viewer(forge.as_ref()).await;
+        assert_eq!(probe.status, ForgeAuthStatus::Unconfigured);
+        assert!(probe.retry_after.is_none());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
     }
 }

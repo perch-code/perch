@@ -100,16 +100,20 @@ pub(super) async fn file(
         });
         return;
     }
-    // The pattern pass can't know every token's shape; the one Perch holds
-    // never goes, whatever.
-    if let Some(session) = ctx.session().filter(|s| s.token.len() >= 20) {
-        if feedback::holds(title, &session.token) || feedback::holds(body, &session.token) {
-            failed(SendError {
-                message: "The text still holds your GitHub token.".into(),
-                forbidden: false,
-            });
-            return;
-        }
+    // The pattern pass can't know every token's shape; the ones Perch holds
+    // never go, whatever.
+    if perch_http::recent_auth_secrets()
+        .iter()
+        .filter(|secret| secret.expose().len() >= 20)
+        .any(|secret| {
+            feedback::holds(title, secret.expose()) || feedback::holds(body, secret.expose())
+        })
+    {
+        failed(SendError {
+            message: "The text still holds your GitHub token.".into(),
+            forbidden: false,
+        });
+        return;
     }
     let Some((forge, repo)) = ctx.forge_for_repo(&REPO_KEY) else {
         failed(offline());
@@ -224,7 +228,9 @@ fn send_error(e: &perch_forge::ForgeError, verb: &str) -> SendError {
             message: format!("Your token can't {verb} {REPO}."),
             forbidden: true,
         },
-        perch_forge::ForgeError::Network(_) => offline(),
+        perch_forge::ForgeError::Network(_) | perch_forge::ForgeError::Unconfigured { .. } => {
+            offline()
+        }
         perch_forge::ForgeError::Unauthorized { .. } => SendError {
             message: "GitHub didn't accept your token.".into(),
             forbidden: false,
@@ -386,9 +392,6 @@ fn secrets(ctx: &Ctx) -> Secrets {
             .iter()
             .map(|secret| secret.expose().to_owned()),
     );
-    if let Some(session) = ctx.session() {
-        exact.push(session.token);
-    }
     let home = home();
     let user = std::env::var("USER")
         .ok()
@@ -561,7 +564,7 @@ async fn collect(ctx: &Ctx, request: &PrepareRequest) -> FeedbackContext {
 
     let servers = language_servers(ctx, request).await;
 
-    let session = ctx.session();
+    let github_forge = ctx.forge_for_repo(&REPO_KEY).map(|(forge, _)| forge);
     let mut github = vec![format!(
         "Hosts: {}",
         std::iter::once("github.com".to_string())
@@ -571,9 +574,10 @@ async fn collect(ctx: &Ctx, request: &PrepareRequest) -> FeedbackContext {
     )];
     github.push(format!(
         "Token from: {}",
-        session
+        github_forge
             .as_ref()
-            .map(|s| s.source.as_str())
+            .and_then(|f| f.credential_source())
+            .as_deref()
             .unwrap_or("none found")
     ));
     if let Some(poll) = &request.facts.last_poll {
@@ -581,11 +585,8 @@ async fn collect(ctx: &Ctx, request: &PrepareRequest) -> FeedbackContext {
     }
     github.push(format!(
         "Rate limit: {}",
-        match session.as_ref().and_then(|s| s.github.rate_limited_until()) {
-            Some(until) => format!(
-                "in force until {}",
-                clock(Timestamp::from_second(until).ok())
-            ),
+        match github_forge.as_ref().and_then(|f| f.rate_limited_until()) {
+            Some(until) => format!("in force until {}", clock(Some(until))),
             None => "not in force".to_string(),
         }
     ));

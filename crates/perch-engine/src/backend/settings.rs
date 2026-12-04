@@ -474,10 +474,7 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Loade
     }
     held.refresh_usage(&running, ctx.preparer.store().root());
     let forges_changed = ctx.take_up_config(running.clone(), explicit_reload);
-    if explicit_reload || (forges_changed && Ctx::public_credentials_changed(&before, &running)) {
-        super::resolve_public_session(ctx, true).await;
-    }
-    if explicit_reload {
+    if explicit_reload && !forges_changed {
         // TLS and credential-command inputs can change in place.
         ctx.refresh_forges();
     }

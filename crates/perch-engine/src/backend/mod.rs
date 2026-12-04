@@ -22,7 +22,6 @@ use perch_core::{
     RunMode, RunOwner, RunPurpose, RunRecord, RunStatus, RunSummary, SubjectKind, TerminalReason,
     Thread, ThreadOrigin,
 };
-use perch_forge_github::{resolve_token, GitHub};
 use perch_git::{Preparer, ReviewSnapshotStore, Store};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
@@ -4973,46 +4972,6 @@ async fn run(
     // Nothing runs from Perch's servers yet: tidy them.
     tokio::task::spawn_blocking(|| perch_lsp::sweep(&servers_dir()));
 
-    // GitHub is optional. The cache, local checkouts and agent history stay
-    // useful without a token, so only polling and remote actions are gated
-    // on a client below. Finding the token may run `gh` and the login
-    // shell, so it is looked for off the runtime's threads.
-    let public_session = crate::forges::public_session_enabled(&config);
-    let token = if public_session {
-        let config = config.clone();
-        tokio::task::spawn_blocking(move || resolve_token(&config))
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    let mut startup_status = None;
-    let session = match token.as_ref() {
-        Some(token) => match GitHub::new(&token.value) {
-            Ok(github) => {
-                tracing::info!("github client ready");
-                Some(Session {
-                    github: Arc::new(github),
-                    token: token.value.clone(),
-                    source: token.source.describe().to_string(),
-                })
-            }
-            Err(e) => {
-                startup_status = Some(Status::Error {
-                    message: format!("could not build the GitHub client: {e}"),
-                });
-                None
-            }
-        },
-        // Per-account probes and the first inbox poll establish whether any
-        // configured account is authenticated, including non-GitHub providers.
-        None => None,
-    };
-    if let Some(status) = &startup_status {
-        let _ = events.send(Event::Status(status.clone()));
-    }
-
     let avatars = Arc::new(Semaphore::new(AVATAR_CONCURRENCY));
     // The review side of the app. Long operations run as their own tasks so a
     // clone never stalls the notification poll, and the active checkout is
@@ -5043,12 +5002,9 @@ async fn run(
         rewrites: Arc::new(std::sync::Mutex::new(
             description_rewrite::RewriteState::default(),
         )),
-        session: Arc::new(std::sync::RwLock::new(session)),
         forges: Default::default(),
-        credentials: Arc::new(Credentials {
-            resolve: Box::new(resolve_token),
-            build: Box::new(GitHub::new),
-        }),
+        #[cfg(test)]
+        test_public_github: Default::default(),
         preparer: preparer.clone(),
         cache: cache.clone(),
         config: Arc::new(std::sync::RwLock::new(config.clone())),
@@ -5098,7 +5054,7 @@ async fn run(
         window_key: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         window: NO_WINDOW,
         views: fencing.views.clone(),
-        status: Arc::new(std::sync::Mutex::new(startup_status)),
+        status: Arc::new(std::sync::Mutex::new(None)),
         host: (hub.lifetime() == Lifetime::Service).then(Default::default),
     };
     ctx.refresh_forges();
@@ -7414,10 +7370,7 @@ struct ForgeState {
     media_generation: Option<String>,
     private_avatars: PrivateAvatarCache,
     generation: u64,
-    /// Changes when a pending legacy token lookup can no longer be installed.
-    credentials_revision: u64,
     validator_pending: Arc<std::sync::atomic::AtomicBool>,
-    public_binding: Option<(perch_core::ForgeId, std::sync::Weak<GitHub>)>,
     inbox_schedule: std::collections::BTreeMap<perch_core::ForgeId, notification_poll::Schedule>,
     probes: std::collections::BTreeMap<perch_core::ForgeId, ViewerProbeState>,
     registry: Arc<perch_forge::ForgeRegistry>,
@@ -7519,7 +7472,6 @@ struct ForgeConnections {
     ignore_cached_validator: bool,
     registry: Arc<perch_forge::ForgeRegistry>,
     config: Arc<Config>,
-    source: Option<String>,
 }
 
 impl ForgeConnections {
@@ -7529,26 +7481,19 @@ impl ForgeConnections {
     ) -> Option<(Arc<dyn perch_forge::Forge>, perch_core::RepoKey)> {
         Some((self.registry.for_repo(key)?, key.clone()))
     }
-
-    fn uses_public_session(&self, forge: &dyn perch_forge::Forge) -> bool {
-        crate::forges::uses_public_session(&self.config, forge.kind(), forge.host(), forge.id())
-    }
 }
 
 /// Everything an item operation needs, so a spawned task takes one clone
 /// rather than six.
 #[derive(Clone)]
 struct Ctx {
-    /// Present when remote polling and GitHub mutations are available.
-    /// Local items, cached conversations and agent runs do not require it.
-    /// Behind a lock because a poll that finds the token rotated swaps in
-    /// a new client, and every task holding a `Ctx` should see it.
-    session: Arc<std::sync::RwLock<Option<Session>>>,
     rewrites: Arc<std::sync::Mutex<description_rewrite::RewriteState>>,
     /// Multi-forge registry covering GitHub, GitLab, and Bitbucket providers.
     forges: Arc<std::sync::RwLock<ForgeState>>,
-    /// How a token is looked for again and a client made from it.
-    credentials: Arc<Credentials>,
+    /// Test-only override pointing ambient `github.com` at a local mock server
+    /// without mutating `Config` or `legacy_unscoped_public_github`.
+    #[cfg(test)]
+    test_public_github: Arc<std::sync::RwLock<Option<TestPublicGitHub>>>,
     preparer: Arc<Preparer>,
     cache: SharedCache,
     /// Read through `config()`. Swapped whole whenever config.toml is
@@ -7704,26 +7649,58 @@ struct Ctx {
     host: Option<Arc<crate::host::Watch>>,
 }
 
-/// The GitHub client and the token it was built on.
+#[cfg(test)]
 #[derive(Clone)]
-struct Session {
-    github: Arc<GitHub>,
-    /// Kept to tell a rotated token from the same one resolved again.
-    token: String,
-    /// Where the token came from.
-    source: String,
+struct TestPublicGitHub {
+    base_url: String,
+    auth: TestPublicAuth,
 }
 
-/// Where a token comes from and how a client is made from one. The app
-/// resolves the way the launch did and talks to api.github.com; a test
-/// hands in its own token and its own server.
-struct Credentials {
-    resolve: Box<TokenResolver>,
-    build: Box<ClientBuilder>,
+#[cfg(test)]
+#[derive(Clone)]
+enum TestPublicAuth {
+    DefaultToken(String),
+    ConfigOnly,
+    Custom(perch_core::ForgeAuthConfig),
+    None,
 }
 
-type TokenResolver = dyn Fn(&Config) -> Option<perch_forge_github::Token> + Send + Sync;
-type ClientBuilder = dyn Fn(&str) -> Result<GitHub, perch_forge_github::Error> + Send + Sync;
+#[cfg(test)]
+fn apply_test_public_github(
+    config: &Config,
+    forge_cfg: &mut perch_core::ForgeConfig,
+    override_cfg: &TestPublicGitHub,
+) {
+    if forge_cfg.connection.ambient_discovery
+        && forge_cfg.connection.host == perch_core::GITHUB_COM
+        && forge_cfg.connection.api_url.is_none()
+    {
+        forge_cfg.connection.api_url = Some(override_cfg.base_url.clone());
+        forge_cfg.connection.graphql_url = Some(format!(
+            "{}/graphql",
+            override_cfg.base_url.trim_end_matches('/')
+        ));
+        forge_cfg.connection.login_shell_fallback = false;
+        forge_cfg.connection.auth = match &override_cfg.auth {
+            TestPublicAuth::DefaultToken(token) => perch_core::ForgeAuthConfig {
+                token: config.token.clone().or_else(|| Some(token.clone())),
+                ..Default::default()
+            },
+            TestPublicAuth::ConfigOnly => perch_core::ForgeAuthConfig {
+                token: config.token.clone(),
+                ..Default::default()
+            },
+            TestPublicAuth::Custom(auth) => {
+                let mut auth = auth.clone();
+                if auth.token.is_none() {
+                    auth.token = config.token.clone();
+                }
+                auth
+            }
+            TestPublicAuth::None => perch_core::ForgeAuthConfig::default(),
+        };
+    }
+}
 
 impl Ctx {
     /// Say `status` on every client's status line, and keep it for the
@@ -7805,10 +7782,8 @@ impl Ctx {
             || current.token != config.token;
         let previous = current.clone();
         let next = Arc::new(config);
-        if changed_forges && Self::public_credentials_changed(&current, &next) {
-            self.replace_public_session(&mut state, None);
-        } else if changed_forges {
-            // The same account can now own a different set of inbox rows.
+        if changed_forges {
+            // The same account can now own a different set of inbox rows or credentials.
             state.invalidate_validator();
         }
         let interrupted_rewrites = self
@@ -7818,7 +7793,7 @@ impl Ctx {
             .reload(&previous, &next, explicit_reload);
         *current = next.clone();
         if changed_forges {
-            self.rebuild_forges(&mut state, &next, false);
+            self.rebuild_forges(&mut state, &next, explicit_reload);
         }
         let validator = state.validator_pending.clone();
         drop(current);
@@ -7834,13 +7809,6 @@ impl Ctx {
     #[cfg(test)]
     fn replace_config(&self, config: Config) -> bool {
         self.take_up_config(config, false)
-    }
-
-    fn public_credentials_changed(previous: &Config, next: &Config) -> bool {
-        previous.token != next.token
-            || previous.public_auth_provider() != next.public_auth_provider()
-            || crate::forges::public_session_enabled(previous)
-                != crate::forges::public_session_enabled(next)
     }
 
     /// Put what discovery found about the agents in place, keeping
@@ -7879,7 +7847,6 @@ impl Ctx {
     fn forge_connections(&self) -> ForgeConnections {
         let state = self.forges.read().unwrap_or_else(|p| p.into_inner());
         let config = self.config();
-        let session = self.session.read().unwrap_or_else(|p| p.into_inner());
         ForgeConnections {
             private_avatars: state.private_avatars.clone(),
             generation: state.generation,
@@ -7888,7 +7855,6 @@ impl Ctx {
                 .load(std::sync::atomic::Ordering::Acquire),
             registry: state.registry.clone(),
             config,
-            source: session.as_ref().map(|s| s.source.clone()),
         }
     }
 
@@ -7901,23 +7867,6 @@ impl Ctx {
     ) -> Option<T> {
         let state = self.forges.read().unwrap_or_else(|p| p.into_inner());
         (state.generation == connections.generation).then(action)
-    }
-
-    fn session(&self) -> Option<Session> {
-        let config = self.config.read().unwrap_or_else(|p| p.into_inner());
-        if !crate::forges::public_session_enabled(&config) {
-            return None;
-        }
-        self.session.read().ok().and_then(|session| session.clone())
-    }
-
-    /// Called with the registry write lock held, including when revoking an
-    /// already absent session. A resolver may still be running in that case.
-    fn replace_public_session(&self, state: &mut ForgeState, session: Option<Session>) {
-        state.credentials_revision += 1;
-        *self.session.write().unwrap_or_else(|p| p.into_inner()) = session;
-        self.preparer.set_token(None);
-        state.invalidate_validator();
     }
 
     /// The new routing snapshot already ignores the previous validator. Serialize
@@ -7940,15 +7889,48 @@ impl Ctx {
     }
 
     #[cfg(test)]
-    fn set_session(&self, session: Option<Session>) {
-        let mut state = self.forges.write().unwrap_or_else(|p| p.into_inner());
-        let config = self.config();
-        let session = session.filter(|_| crate::forges::public_session_enabled(&config));
-        self.replace_public_session(&mut state, session);
-        self.rebuild_forges(&mut state, &config, false);
-        let validator = state.validator_pending.clone();
-        drop(state);
+    fn set_test_public_auth(&self, auth: TestPublicAuth) {
+        {
+            let mut override_cfg = self
+                .test_public_github
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = override_cfg.as_mut() {
+                entry.auth = auth;
+            }
+        }
+        let validator = {
+            let mut state = self.forges.write().unwrap_or_else(|p| p.into_inner());
+            self.preparer.set_token(None);
+            state.invalidate_validator();
+            self.rebuild_forges(&mut state, &self.config(), true);
+            state.validator_pending.clone()
+        };
         self.clear_poll_validator(&validator);
+    }
+
+    #[cfg(test)]
+    fn test_registry_for(
+        &self,
+        config: &Config,
+    ) -> (perch_forge::ForgeRegistry, Vec<perch_forge::ForgeSummary>) {
+        let override_cfg = self
+            .test_public_github
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        crate::forges::rebuild_registry_with(config, &Default::default(), false, |forge_cfg| {
+            if let Some(ov) = &override_cfg {
+                apply_test_public_github(config, forge_cfg, ov);
+            }
+        })
+    }
+
+    #[cfg(test)]
+    fn install_test_config(&self, config: Config) {
+        let (registry, _) = self.test_registry_for(&config);
+        *self.config.write().unwrap() = Arc::new(config);
+        self.forges.write().unwrap().registry = Arc::new(registry);
     }
 
     /// The active multi-forge registry covering every configured forge host.
@@ -7986,16 +7968,6 @@ impl Ctx {
         let state = self.forge_connections();
         let spec = if let Some(forge) = state.registry.for_repo(&upstream) {
             forge.change_ref_for_pull(&upstream, pull)
-        } else if state.config.forge_for_repo(&upstream).is_some_and(|f| {
-            crate::forges::uses_public_session(
-                &state.config,
-                f.connection.kind,
-                &f.connection.host,
-                &f.id,
-            )
-        }) {
-            // Public checkouts also work through Git without a GitHub API session.
-            perch_core::ChangeRefSpec::github(pull.number, &pull.head_sha)
         } else {
             return Err(perch_git::Error::Parse(format!(
                 "no forge connection for {upstream}"
@@ -8042,7 +8014,7 @@ impl Ctx {
         }
     }
 
-    /// Rebuild the multi-forge registry from the current `Config` and `Session`,
+    /// Rebuild the multi-forge registry from the current `Config`,
     /// and kick off a non-blocking live auth probe so Settings and toasts
     /// reflect real viewer logins, `Unauthorized`, and `AccessExpired` states.
     pub(crate) fn refresh_forges(&self) {
@@ -8068,37 +8040,30 @@ impl Ctx {
         config: &Config,
         reload_external_inputs: bool,
     ) {
-        let session = {
-            let mut current = self.session.write().unwrap_or_else(|p| p.into_inner());
-            if !crate::forges::public_session_enabled(config) {
-                *current = None;
-            }
-            current.clone()
-        };
         // The engine's shared preparer is for local Git commands. Only a
         // repository-scoped preparer receives network credentials.
         self.preparer.set_token(None);
-        let github = session.map(|s| s.github);
-        let reusable_public = state.public_binding.as_ref().and_then(|(id, old)| {
-            let previous = old.upgrade()?;
-            github
-                .as_ref()
-                .filter(|current| Arc::ptr_eq(current, &previous))
-                .map(|_| id)
-        });
-        let (registry, _) = crate::forges::rebuild_registry(
-            config,
-            github.clone(),
-            &state.registry,
-            reusable_public,
-            reload_external_inputs,
-        );
-        state.public_binding = github.and_then(|client| {
-            registry
-                .iter()
-                .find(|f| crate::forges::uses_public_session(config, f.kind(), f.host(), f.id()))
-                .map(|forge| (forge.id().clone(), Arc::downgrade(&client)))
-        });
+        #[cfg(not(test))]
+        let (registry, _) =
+            crate::forges::rebuild_registry(config, &state.registry, reload_external_inputs);
+        #[cfg(test)]
+        let (registry, _) = {
+            let override_cfg = self
+                .test_public_github
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            crate::forges::rebuild_registry_with(
+                config,
+                &state.registry,
+                reload_external_inputs,
+                |forge_cfg| {
+                    if let Some(ov) = &override_cfg {
+                        apply_test_public_github(config, forge_cfg, ov);
+                    }
+                },
+            )
+        };
         // A probe already running for exactly this client can still publish.
         // A replacement client starts with neither its verification nor its cooldown.
         state.probes.retain(|id, probe| {
@@ -8210,7 +8175,9 @@ impl Ctx {
                     {
                         ctx.send_status(Status::Idle {
                             at: Timestamp::now(),
-                            source: forge.id().to_string(),
+                            source: forge
+                                .credential_source()
+                                .unwrap_or_else(|| forge.id().to_string()),
                         });
                     }
                     let verified = state.registry.verified_login(forge.id()).is_some();
@@ -8288,12 +8255,30 @@ impl Ctx {
         };
         let generation = watch.begin();
         let config = self.config();
-        let credentials = self.credentials.clone();
+        let ambient_forge = {
+            let state = self.forges.read().unwrap();
+            let resolved = config.resolved_forges();
+            resolved.into_iter().find_map(|f| {
+                if f.connection.kind == perch_core::ForgeKind::GitHub
+                    && f.connection.host == perch_core::GITHUB_COM
+                    && f.connection.ambient_discovery
+                {
+                    state.registry.by_id(&f.id)
+                } else {
+                    None
+                }
+            })
+        };
         let events = self.events.clone();
         tokio::spawn(async move {
-            let token = {
-                let config = config.clone();
-                move || (credentials.resolve)(&config).map(|token| token.source.describe())
+            let token = move || {
+                let forge = ambient_forge.clone();
+                async move {
+                    let forge = forge?;
+                    let creds = forge.git_http_credentials().await.ok()?;
+                    creds.token?;
+                    forge.credential_source()
+                }
             };
             let checks = crate::host::look(&config, token).await;
             if let Some(checks) = watch.land(generation, checks) {
@@ -14764,10 +14749,14 @@ async fn post_conversation(
         .create_conversation_comment(&reader.key, body)
         .await
         .map_err(|error| {
-            format!(
-                "{} could not post the comment: {error}",
-                reader.forge.kind().display_name()
-            )
+            if matches!(error, perch_forge::ForgeError::Unconfigured { .. }) {
+                "The remote forge is unavailable while Perch is offline".into()
+            } else {
+                format!(
+                    "{} could not post the comment: {error}",
+                    reader.forge.kind().display_name()
+                )
+            }
         })?;
     let target = posted.target;
     let mut comment = match posted.data {
@@ -17422,70 +17411,6 @@ fn revised(mut now: Thread, held: &Thread) -> Thread {
     now
 }
 
-/// When the next poll comes after one at `last`, `secs` apart, but never
-/// before `floor`.
-/// Look for the token again and take it up if it is not the one in use:
-/// a new client for every task, and the token for git as well. `None`
-/// when there is none, or it is the one GitHub just refused.
-async fn adopt_new_token(ctx: &Ctx) -> Option<Session> {
-    resolve_public_session(ctx, false).await
-}
-
-/// A Settings reload is authoritative, including when an environment variable
-/// was removed or gh logged out. A poll only takes up a replacement it found.
-async fn resolve_public_session(ctx: &Ctx, settings_reload: bool) -> Option<Session> {
-    let (config, revision, previous) = {
-        let mut state = ctx.forges.write().unwrap_or_else(|p| p.into_inner());
-        let config = ctx.config();
-        if !crate::forges::public_session_enabled(&config) {
-            return None;
-        }
-        if settings_reload {
-            // Fence older resolvers even when both see the same configuration.
-            state.credentials_revision += 1;
-        }
-        (config, state.credentials_revision, ctx.session())
-    };
-    let credentials = ctx.credentials.clone();
-    // gh auth token is a subprocess, so resolve off the runtime threads.
-    let token = tokio::task::spawn_blocking(move || (credentials.resolve)(&config))
-        .await
-        .ok()
-        .flatten();
-    if previous.as_ref().map(|s| &s.token) == token.as_ref().map(|t| &t.value) {
-        return None;
-    }
-    let session = token.and_then(|token| match (ctx.credentials.build)(&token.value) {
-        Ok(github) => Some(Session {
-            github: Arc::new(github),
-            token: token.value,
-            source: token.source.describe().to_string(),
-        }),
-        Err(error) => {
-            tracing::warn!(%error, "could not build the GitHub client");
-            None
-        }
-    });
-    if session.is_none() && !settings_reload {
-        return None;
-    }
-    let validator = {
-        let mut state = ctx.forges.write().unwrap_or_else(|p| p.into_inner());
-        if state.credentials_revision != revision {
-            return None;
-        }
-        ctx.replace_public_session(&mut state, session.clone());
-        ctx.rebuild_forges(&mut state, &ctx.config(), false);
-        state.validator_pending.clone()
-    };
-    ctx.clear_poll_validator(&validator);
-    if let Some(session) = &session {
-        tracing::info!(source = %session.source, "github token taken up");
-    }
-    ctx.look_at_host();
-    session
-}
-
 /// Keep an account's native notification ids distinct in legacy caches and
 /// commands. Forge ids cannot contain a colon; native ids may contain any.
 struct NotificationPollSnapshot<'a> {
@@ -17504,7 +17429,12 @@ impl NotificationRoutes {
     fn new(config: &Config) -> Self {
         let providers = config.resolved_forges();
         let mut public = providers.iter().filter(|f| {
-            crate::forges::uses_public_session(config, f.connection.kind, &f.connection.host, &f.id)
+            crate::forges::legacy_unscoped_public_github(
+                config,
+                f.connection.kind,
+                &f.connection.host,
+                &f.id,
+            )
         });
         let ambient = public
             .next()
@@ -26097,6 +26027,9 @@ fn spawn_forge_avatar(
 
 fn describe_error(e: &perch_forge::ForgeError) -> Status {
     match e {
+        perch_forge::ForgeError::Unconfigured { .. } => Status::NoToken {
+            detail: NO_TOKEN.into(),
+        },
         perch_forge::ForgeError::Unauthorized { .. } => Status::NoToken {
             detail: "The forge rejected the credentials. Check the account in Settings.".into(),
         },
@@ -26524,25 +26457,27 @@ mod tests {
             cache.clone(),
             events.clone(),
         );
-        let test_github = Arc::new(GitHub::with_base_uri("token", base).unwrap());
-        let (test_registry, _) = crate::forges::build_registry(&config, Some(test_github.clone()));
+        let test_override = TestPublicGitHub {
+            base_url: base.to_owned(),
+            auth: TestPublicAuth::DefaultToken("token".into()),
+        };
+        let (test_registry, _) = crate::forges::rebuild_registry_with(
+            &config,
+            &Default::default(),
+            false,
+            |forge_cfg| {
+                apply_test_public_github(&config, forge_cfg, &test_override);
+            },
+        );
         let ctx = Ctx {
             rewrites: Arc::new(std::sync::Mutex::new(
                 description_rewrite::RewriteState::default(),
             )),
-            session: Arc::new(std::sync::RwLock::new(Some(Session {
-                github: test_github,
-                token: "token".into(),
-                source: "test".into(),
-            }))),
             forges: Arc::new(std::sync::RwLock::new(ForgeState {
                 registry: Arc::new(test_registry),
                 ..Default::default()
             })),
-            credentials: Arc::new(Credentials {
-                resolve: Box::new(|_| None),
-                build: Box::new(|_| Err(perch_forge_github::Error::Network("no builder".into()))),
-            }),
+            test_public_github: Arc::new(std::sync::RwLock::new(Some(test_override))),
             preparer: Arc::new(Preparer::new(Store::new(dir.join("store")), None)),
             cache,
             config: Arc::new(std::sync::RwLock::new(Arc::new(config))),
@@ -26917,9 +26852,7 @@ mod tests {
         ))
         .unwrap();
         // Install the registry without triggering unrelated background viewer probes.
-        let (registry, _) = crate::forges::build_registry(&config, ctx.session().map(|s| s.github));
-        *ctx.config.write().unwrap() = Arc::new(config);
-        ctx.forges.write().unwrap().registry = Arc::new(registry);
+        ctx.install_test_config(config);
         let mut pr = thread("7", "seven");
         pr.repository.key = "work.example/a/b".parse().unwrap();
         let mut issue = pr.clone();
@@ -27242,7 +27175,7 @@ mod tests {
     async fn a_rate_limited_inbox_waits_while_a_healthy_provider_polls_again() {
         let temp = tempfile::tempdir().unwrap();
         let (ctx, _) = ctx(temp.path(), &nowhere(), &[]);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
         let (slow, slow_requests) = serve("429 Too Many Requests\r\nRetry-After: 3600", "{}");
         let (ready, ready_requests) = serve("200 OK", "[]");
         let cfg = Config::parse(&format!(
@@ -27263,9 +27196,7 @@ mod tests {
         "#
         ))
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&cfg, None);
-        *ctx.config.write().unwrap() = Arc::new(cfg);
-        ctx.forges.write().unwrap().registry = Arc::new(registry);
+        ctx.install_test_config(cfg);
         let result = refresh(&ctx, NotificationPollMode::Reconcile).await;
         assert!(result.completed && result.wait < Duration::from_secs(60));
         let (slow_n, ready_n) = (
@@ -27312,9 +27243,7 @@ mod tests {
         assert!(matches!(ctx.status(), Some(Status::RateLimited { .. })));
         let (api, requests) = serve("200 OK", "[]");
         let cfg=Config::parse(&format!("[forge.providers.ready]\nkind='gitlab'\nhost='ready.example'\napi_url='{api}'\n[forge.providers.ready.auth]\ntoken='ready'")).unwrap();
-        let (registry, _) = crate::forges::build_registry(&cfg, ctx.session().map(|s| s.github));
-        *ctx.config.write().unwrap() = Arc::new(cfg);
-        ctx.forges.write().unwrap().registry = Arc::new(registry);
+        ctx.install_test_config(cfg);
         assert_eq!(notification_poll::current_delay(&ctx), Some(Duration::ZERO));
         assert!(
             notification_poll::poll(&ctx, NotificationPollMode::Conditional, false)
@@ -27340,7 +27269,7 @@ mod tests {
             _ => ("404 Not Found", String::new()),
         });
         let cfg=Config::parse(&format!("[forge.providers.ready]\nkind='github'\nhost='ghe.example'\napi_url='{api}'\n[forge.providers.ready.auth]\ntoken='ready'")).unwrap();
-        let (registry, _) = crate::forges::build_registry(&cfg, ctx.session().map(|s| s.github));
+        let (registry, _) = ctx.test_registry_for(&cfg);
         let limited_id = registry
             .for_repo(&"a/b".parse().unwrap())
             .unwrap()
@@ -27417,7 +27346,7 @@ mod tests {
         let access = temp.path().join("access");
         std::fs::write(&access, "first").unwrap();
         let (ctx, _) = ctx(temp.path(), &nowhere(), &[]);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = seen.clone();
         let (api, _) = serve_by_request(move |path, headers| {
@@ -27451,7 +27380,7 @@ mod tests {
         "#
         ))
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&cfg, None);
+        let (registry, _) = crate::forges::build_registry(&cfg);
         let account = perch_core::ForgeId::new("work").unwrap();
         let forge = registry.by_id(&account).unwrap();
         *ctx.config.write().unwrap() = Arc::new(cfg);
@@ -27490,7 +27419,7 @@ mod tests {
     async fn an_inboxless_account_reports_its_viewer_probe_authentication_result() {
         let temp = tempfile::tempdir().unwrap();
         let (ctx, _) = ctx(temp.path(), &nowhere(), &[]);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
         let cfg = Config::parse(
             r#"[forge.providers.bb]
         kind="bitbucket_cloud"
@@ -27499,7 +27428,7 @@ mod tests {
         token="example""#,
         )
         .unwrap();
-        let (mut registry, mut summaries) = crate::forges::build_registry(&cfg, None);
+        let (mut registry, mut summaries) = ctx.test_registry_for(&cfg);
         *ctx.config.write().unwrap() = Arc::new(cfg);
         let apply = |registry: &perch_forge::ForgeRegistry| {
             ctx.forges.write().unwrap().registry = Arc::new(registry.clone())
@@ -27536,7 +27465,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (public, public_requests) = serve("200 OK", "[]");
         let (ctx, _events) = ctx(dir.path(), &public, &[]);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
         let todo = |id, path| {
             serde_json::json!({
                 "id": id, "state": "pending", "target_type": "Issue", "project": {"path_with_namespace": path},
@@ -27574,10 +27503,7 @@ mod tests {
         );
         let install = |settings: &str| {
             let config = Config::parse(settings).unwrap();
-            let (registry, _) =
-                crate::forges::build_registry(&config, ctx.session().map(|s| s.github));
-            *ctx.config.write().unwrap() = Arc::new(config);
-            ctx.forges.write().unwrap().registry = Arc::new(registry);
+            ctx.install_test_config(config);
         };
         install(&settings);
         assert!(
@@ -27679,9 +27605,7 @@ mod tests {
         "#,
         ))
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, ctx.session().map(|s| s.github));
-        *ctx.config.write().unwrap() = Arc::new(config);
-        ctx.forges.write().unwrap().registry = Arc::new(registry);
+        ctx.install_test_config(config);
         refresh(&ctx, NotificationPollMode::Reconcile).await;
         let mine = ctx.notifications.lock().unwrap().clone();
         assert_eq!(mine.len(), 1);
@@ -27730,9 +27654,7 @@ mod tests {
         "#
         ))
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, ctx.session().map(|s| s.github));
-        *ctx.config.write().unwrap() = Arc::new(config);
-        ctx.forges.write().unwrap().registry = Arc::new(registry);
+        ctx.install_test_config(config);
 
         let mut previous = thread("7", "cached public row");
         previous.id = "forge:github:7".into();
@@ -27777,7 +27699,11 @@ mod tests {
             ))
             .unwrap(),
         );
-        assert!(ctx.session().is_none());
+        assert!(ctx
+            .forges()
+            .summaries()
+            .iter()
+            .all(|s| s.id.as_str() != "github"));
         assert!(
             refresh(&ctx, NotificationPollMode::Reconcile)
                 .await
@@ -36164,10 +36090,7 @@ read eof || true
         assert!(initial[0]
             .capabilities
             .contains(ForgeCapabilities::REACTIONS));
-        assert_eq!(
-            initial[0].auth_status,
-            ForgeAuthStatus::Connected { viewer: None }
-        );
+        assert_eq!(initial[0].auth_status, ForgeAuthStatus::Unconfigured);
 
         let Event::Forges(probed) = received.recv_timeout(Duration::from_secs(10)).unwrap() else {
             panic!("expected live viewer probe");
@@ -36266,7 +36189,7 @@ read eof || true
         let item = store_pull(&ctx, 7);
         open_in_slot(&ctx, &item);
 
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
         assert!(received
             .try_iter()
             .any(|event| matches!(event, Event::Forges(_))));
@@ -36690,7 +36613,7 @@ read eof || true
         .unwrap();
         let (ctx, _) = ctx(dir.path(), &api, &[]);
         let item = store_issue(&ctx, 8);
-        let (registry, _) = crate::forges::build_registry(&config, None);
+        let (registry, _) = crate::forges::build_registry(&config);
         *ctx.config.write().unwrap() = Arc::new(config);
         ctx.forges.write().unwrap().registry = Arc::new(registry);
         let (forge, _) = ctx.forge_for_repo(&item.repo).unwrap();
@@ -37792,9 +37715,15 @@ read eof || true
         assert!(ctx.closed_done_refused.lock().unwrap().is_empty());
 
         let ghe = "ghe.example/team/private";
-        let github = ctx.session().unwrap().github;
+        let (github, _) = ctx
+            .forge_for_repo(&"github.com/team/public".parse().unwrap())
+            .unwrap();
         assert!(github
-            .fetch_pull_request(&ghe.parse().unwrap(), 7)
+            .fetch_change_request(&perch_core::SubjectKey::new(
+                ghe.parse().unwrap(),
+                ItemKind::PullRequest,
+                7,
+            ))
             .await
             .is_err());
         assert!(browse(&ctx, &format!("repo:{ghe} is:pr"), None)
@@ -37802,7 +37731,11 @@ read eof || true
             .is_err());
         assert!(paths.lock().unwrap().is_empty());
         let _ = github
-            .fetch_pull_request(&"github.com/team/public".parse().unwrap(), 7)
+            .fetch_change_request(&perch_core::SubjectKey::new(
+                "github.com/team/public".parse().unwrap(),
+                ItemKind::PullRequest,
+                7,
+            ))
             .await;
         assert_eq!(*paths.lock().unwrap(), ["/repos/team/public/pulls/7"]);
     }
@@ -38443,19 +38376,32 @@ read eof || true
         assert_eq!(paths.lock().unwrap().as_slice(), ["/graphql", "/graphql"]);
     }
 
-    /// From now on the token resolves as `token`, as if from `gh`, and a
-    /// client built on it talks to `base`.
-    fn resolving(ctx: &mut Ctx, base: &str, token: &'static str) {
-        let base = base.to_string();
-        ctx.credentials = Arc::new(Credentials {
-            resolve: Box::new(move |_| {
-                Some(perch_forge_github::Token {
-                    value: token.into(),
-                    source: perch_forge_github::TokenSource::GhCli,
-                })
-            }),
-            build: Box::new(move |token| GitHub::with_base_uri(token, &base)),
-        });
+    /// Write a `gh` token-command shim reading from `token_file` (empty/missing
+    /// simulates logged-out `gh auth token`).
+    fn fake_gh_auth(dir: &Path, token_file: &Path) -> perch_core::ForgeAuthConfig {
+        let gh = dir.join("gh");
+        let script = format!(
+            "#!/bin/sh\nif [ -f {file:?} ]; then cat {file:?}; fi\n",
+            file = token_file.display().to_string()
+        );
+        std::fs::write(&gh, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&gh, perms).unwrap();
+        }
+        perch_core::ForgeAuthConfig {
+            token_command: vec![
+                gh.display().to_string(),
+                "auth".into(),
+                "token".into(),
+                "--hostname".into(),
+                "github.com".into(),
+            ],
+            ..Default::default()
+        }
     }
 
     fn statuses(received: &Receiver<Event>) -> Vec<Status> {
@@ -38479,16 +38425,8 @@ read eof || true
             }
             ("200 OK", "[]".into())
         });
-        let (mut ctx, _received) = ctx(dir.path(), &base, &[]);
-        ctx.credentials = Arc::new(Credentials {
-            resolve: Box::new(|config| {
-                Some(perch_forge_github::Token {
-                    value: config.token.clone()?,
-                    source: perch_forge_github::TokenSource::ConfigFile,
-                })
-            }),
-            build: Box::new(move |token| GitHub::with_base_uri(token, &base)),
-        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        ctx.set_test_public_auth(TestPublicAuth::ConfigOnly);
         ctx.preparer.set_token(Some("token".into()));
         let cached = thread("7", "cached");
         ctx.replace_notifications(vec![cached.clone()], Some("old-etag"));
@@ -38496,8 +38434,6 @@ read eof || true
         config.token = Some("replacement".into());
         ctx.replace_config(config.clone());
 
-        assert!(ctx.session().is_none());
-        assert!(ctx.forge_for_repo(&"a/b".parse().unwrap()).is_none());
         assert_eq!(ctx.notifications_last_modified(), None);
         assert_eq!(*ctx.notifications.lock().unwrap(), [cached]);
         let git_has_no_token = || {
@@ -38517,7 +38453,14 @@ read eof || true
                 .await
                 .completed
         );
-        assert_eq!(ctx.session().unwrap().token, "replacement");
+        assert_eq!(
+            ctx.forge_for_repo(&"a/b".parse().unwrap())
+                .unwrap()
+                .0
+                .credential_source()
+                .as_deref(),
+            Some("config.toml")
+        );
         let requests = inbox_headers.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
         assert!(requests[0]
@@ -38529,7 +38472,6 @@ read eof || true
 
         config.token = None;
         ctx.replace_config(config);
-        assert!(ctx.session().is_none());
         git_has_no_token().await.unwrap();
         assert!(
             !refresh(&ctx, NotificationPollMode::Conditional)
@@ -38537,49 +38479,86 @@ read eof || true
                 .completed
         );
         assert_eq!(inbox_headers.lock().unwrap().len(), 1);
+        assert!(statuses(&received)
+            .iter()
+            .any(|status| matches!(status, Status::NoToken { .. })));
     }
 
-    #[tokio::test]
-    async fn token_lookup_started_before_two_reloads_cannot_reinstall_the_old_session() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn public_auth_provider_switches_between_configured_public_providers() {
         let dir = tempfile::tempdir().unwrap();
-        let base = nowhere();
-        let (mut ctx, _received) = ctx(dir.path(), &base, &[]);
-        let mut config = (*ctx.config()).clone();
-        config.token = Some("first".into());
-        ctx.replace_config(config.clone());
-        let started = Arc::new(tokio::sync::Notify::new());
-        let resolving = started.clone();
-        let (resume, paused) = std::sync::mpsc::channel();
-        let paused = Mutex::new(paused);
-        ctx.credentials = Arc::new(Credentials {
-            resolve: Box::new(move |config| {
-                resolving.notify_one();
-                paused
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap();
-                Some(perch_forge_github::Token {
-                    value: config.token.clone()?,
-                    source: perch_forge_github::TokenSource::ConfigFile,
-                })
-            }),
-            build: Box::new(move |token| GitHub::with_base_uri(token, &base)),
-        });
-        let pending = tokio::spawn({
-            let ctx = ctx.clone();
-            async move { adopt_new_token(&ctx).await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), started.notified())
-            .await
-            .unwrap();
-        let mut changed = config.clone();
-        changed.token = Some("second".into());
-        ctx.replace_config(changed);
-        ctx.replace_config(config);
-        resume.send(()).unwrap();
-        assert!(pending.await.unwrap().is_none());
-        assert!(ctx.session().is_none());
+        let (first_api, first_paths) = serve("200 OK", r#"{"login":"alice"}"#);
+        let (second_api, second_paths) = serve("200 OK", r#"{"login":"bob"}"#);
+        let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
+        ctx.set_test_public_auth(TestPublicAuth::None);
+
+        let two = Config::parse(&format!(
+            r#"
+            token = "ambient-token"
+
+            [forge.providers.first]
+            kind = "github"
+            host = "github.com"
+            default = true
+            api_url = "{first_api}"
+
+            [forge.providers.second]
+            kind = "github"
+            host = "github.com"
+            owners = ["corp"]
+            api_url = "{second_api}"
+        "#
+        ))
+        .unwrap();
+        ctx.replace_config(two);
+        assert_eq!(ctx.config().public_auth_provider(), Some("first"));
+        ctx.refresh_forges();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctx
+                .forges()
+                .verified_login(&perch_core::ForgeId::new("first").unwrap())
+                != Some("alice")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!first_paths.lock().unwrap().is_empty());
+
+        let flipped = Config::parse(&format!(
+            r#"
+            token = "ambient-token"
+
+            [forge.providers.first]
+            kind = "github"
+            host = "github.com"
+            owners = ["personal"]
+            api_url = "{first_api}"
+
+            [forge.providers.second]
+            kind = "github"
+            host = "github.com"
+            default = true
+            api_url = "{second_api}"
+        "#
+        ))
+        .unwrap();
+        ctx.replace_config(flipped);
+        assert_eq!(ctx.config().public_auth_provider(), Some("second"));
+        ctx.refresh_forges();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctx
+                .forges()
+                .verified_login(&perch_core::ForgeId::new("second").unwrap())
+                != Some("bob")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!second_paths.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -38658,6 +38637,9 @@ read eof || true
     #[tokio::test]
     async fn a_refused_token_is_looked_for_again_and_the_new_one_tried_in_the_same_poll() {
         let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("gh-token");
+        std::fs::write(&token_file, "token").unwrap();
+        let rotated_file = token_file.clone();
         let incoming = thread("8", "current");
         let body = notification_list(std::slice::from_ref(&incoming));
         let conditional = Arc::new(Mutex::new(Vec::new()));
@@ -38675,20 +38657,37 @@ read eof || true
             {
                 ("200 OK", body.clone())
             } else {
+                if path == LIST_PAGE_ONE {
+                    let _ = std::fs::write(&rotated_file, "rotated");
+                }
                 ("401 Unauthorized", "{}".into())
             }
         });
-        let (mut ctx, received) = ctx(dir.path(), &base, &[]);
-        resolving(&mut ctx, &base, "rotated");
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        ctx.set_test_public_auth(TestPublicAuth::Custom(fake_gh_auth(
+            dir.path(),
+            &token_file,
+        )));
         ctx.replace_notifications(vec![], Some("previous"));
 
         refresh(&ctx, NotificationPollMode::Conditional).await;
 
-        // Only the refused token uses its cached validator.
-        assert_eq!(*conditional.lock().unwrap(), [true, false]);
-        assert_eq!(list_requests(&paths), [LIST_PAGE_ONE, LIST_PAGE_ONE]);
+        // First request fails with the old validator; retry drops the validator;
+        // notification poll re-polls without reusing the old validator.
+        assert_eq!(*conditional.lock().unwrap(), [true, false, false]);
+        assert_eq!(
+            list_requests(&paths),
+            [LIST_PAGE_ONE, LIST_PAGE_ONE, LIST_PAGE_ONE]
+        );
         assert_eq!(*ctx.notifications.lock().unwrap(), vec![incoming]);
-        assert_eq!(ctx.session().unwrap().token, "rotated");
+        assert_eq!(
+            ctx.forge_for_repo(&"a/b".parse().unwrap())
+                .unwrap()
+                .0
+                .credential_source()
+                .as_deref(),
+            Some("gh auth token")
+        );
         let statuses = statuses(&received);
         assert!(
             matches!(statuses.last(), Some(Status::Idle { source, .. }) if source == "gh auth token"),
@@ -38702,14 +38701,26 @@ read eof || true
     #[tokio::test]
     async fn a_refused_token_that_resolves_the_same_is_reported_and_not_retried() {
         let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("gh-token");
+        std::fs::write(&token_file, "token").unwrap();
         let (base, paths) = serve("401 Unauthorized", r#"{"message":"Bad credentials"}"#);
-        let (mut ctx, received) = ctx(dir.path(), &base, &[]);
-        resolving(&mut ctx, &base, "token");
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        ctx.set_test_public_auth(TestPublicAuth::Custom(fake_gh_auth(
+            dir.path(),
+            &token_file,
+        )));
 
         refresh(&ctx, NotificationPollMode::Reconcile).await;
 
-        assert_eq!(paths.lock().unwrap().len(), 1);
-        assert_eq!(ctx.session().unwrap().token, "token");
+        assert_eq!(list_requests(&paths), [LIST_PAGE_ONE]);
+        let creds = ctx
+            .forge_for_repo(&"a/b".parse().unwrap())
+            .unwrap()
+            .0
+            .git_http_credentials()
+            .await
+            .unwrap();
+        assert_eq!(creds.token.as_ref().map(|t| t.expose()), Some("token"));
         assert!(statuses(&received)
             .iter()
             .any(|status| matches!(status, Status::NoToken { .. })));
@@ -38718,18 +38729,62 @@ read eof || true
     #[tokio::test]
     async fn a_refresh_without_a_client_looks_for_the_token_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (base, paths) = serve("200 OK", "[]");
-        let (mut ctx, received) = ctx(dir.path(), &base, &[]);
-        ctx.set_session(None);
-        resolving(&mut ctx, &base, "late");
+        let token_file = dir.path().join("gh-token");
+        let (base, paths) = serve_by_request(|path, _| {
+            if path == "/user" {
+                ("200 OK", r#"{"login":"late-viewer"}"#.into())
+            } else {
+                ("200 OK", "[]".into())
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        ctx.set_test_public_auth(TestPublicAuth::Custom(fake_gh_auth(
+            dir.path(),
+            &token_file,
+        )));
 
+        // Ambient provider starts Unconfigured and resolves to NoToken before login.
+        refresh(&ctx, NotificationPollMode::Reconcile).await;
+        assert!(paths.lock().unwrap().is_empty());
+        assert!(statuses(&received)
+            .iter()
+            .any(|status| matches!(status, Status::NoToken { .. })));
+
+        // Post-launch `gh auth login` is picked up automatically on the next poll
+        // and transitions the forge summary to Connected.
+        let _ = received.try_iter().count();
+        std::fs::write(&token_file, "late").unwrap();
+        ctx.forges
+            .write()
+            .unwrap()
+            .inbox_schedule
+            .values_mut()
+            .for_each(|s| s.elapse(Duration::from_secs(60)));
         refresh(&ctx, NotificationPollMode::Reconcile).await;
 
-        assert_eq!(list_requests(&paths), [LIST_PAGE_ONE]);
-        assert_eq!(ctx.session().unwrap().token, "late");
+        assert!(list_requests(&paths).contains(&LIST_PAGE_ONE.to_string()));
+        assert_eq!(
+            ctx.forge_for_repo(&"a/b".parse().unwrap())
+                .unwrap()
+                .0
+                .credential_source()
+                .as_deref(),
+            Some("gh auth token")
+        );
         assert!(!statuses(&received)
             .iter()
             .any(|status| matches!(status, Status::NoToken { .. })));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctx
+                .forges()
+                .verified_login(&perch_core::ForgeId::new("github").unwrap())
+                != Some("late-viewer")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -38737,7 +38792,7 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (base, paths) = serve("200 OK", "[]");
         let (ctx, received) = ctx(dir.path(), &base, &["a/b"]);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
 
         refresh(&ctx, NotificationPollMode::Reconcile).await;
 
@@ -38751,7 +38806,7 @@ read eof || true
     async fn cached_agent_history_and_detail_do_not_need_github() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
         let run = RunRecord {
             id: "offline-run".into(),
             backend: "codex".into(),
@@ -41420,7 +41475,11 @@ esac
         ))
         .unwrap();
         ctx.replace_config(config);
-        assert!(ctx.session().is_none());
+        assert!(ctx
+            .forges()
+            .summaries()
+            .iter()
+            .all(|s| s.id.as_str() != "github"));
         let url = format!("{base}/picture");
         let avatar_url = format!("{base}/avatar");
         let next_media = || async {
@@ -43591,70 +43650,154 @@ esac
     async fn settings_resolves_a_changed_public_token_and_revokes_a_logged_out_session() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.toml");
+        let token_file = dir.path().join("gh-token");
         let (api, _) = serve("200 OK", r#"{"login":"viewer"}"#);
-        let (mut ctx, _) = ctx(dir.path(), &api, &[]);
-        let cli = Arc::new(Mutex::new(Some("cli".to_string())));
-        let resolved = cli.clone();
-        ctx.credentials = Arc::new(Credentials {
-            resolve: Box::new(move |config| {
-                Some(perch_forge_github::Token {
-                    value: config
-                        .token
-                        .clone()
-                        .or_else(|| resolved.lock().unwrap().clone())?,
-                    source: perch_forge_github::TokenSource::GhCli,
-                })
-            }),
-            build: Box::new(move |token| GitHub::with_base_uri(token, &api)),
-        });
+        let (ctx, _) = ctx(dir.path(), &api, &[]);
+        ctx.set_test_public_auth(TestPublicAuth::Custom(fake_gh_auth(
+            dir.path(),
+            &token_file,
+        )));
 
         std::fs::write(&file, "token = 'edited'").unwrap();
         settings::take_up_whole_config(&ctx, &file).await.unwrap();
-        assert_eq!(ctx.session().unwrap().token, "edited");
-        assert!(ctx.forge_for_repo(&"owner/repo".parse().unwrap()).is_some());
-        std::fs::write(&file, "").unwrap();
-        settings::take_up_whole_config(&ctx, &file).await.unwrap();
-        assert_eq!(ctx.session().unwrap().token, "cli");
-        *cli.lock().unwrap() = None;
-        settings::take_up_whole_config(&ctx, &file).await.unwrap();
-        assert!(ctx.session().is_none());
-        assert!(ctx.forge_for_repo(&"owner/repo".parse().unwrap()).is_none());
-        assert!(ctx.session().is_none());
-    }
-
-    #[tokio::test]
-    async fn settings_logout_fences_an_older_ambient_lookup_even_without_a_file_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let (api, _) = serve("200 OK", r#"{"login":"viewer"}"#);
-        let (mut ctx, _) = ctx(dir.path(), &api, &[]);
-        let (resume, paused) = std::sync::mpsc::channel();
-        let paused = Mutex::new(Some(paused));
-        let started = Arc::new(tokio::sync::Notify::new());
-        let resolving = started.clone();
-        ctx.credentials = Arc::new(Credentials {
-            resolve: Box::new(move |_| {
-                let pending = paused.lock().unwrap().take()?;
-                resolving.notify_one();
-                pending.recv_timeout(Duration::from_secs(5)).unwrap();
-                Some(perch_forge_github::Token {
-                    value: "old-cli".into(),
-                    source: perch_forge_github::TokenSource::GhCli,
-                })
-            }),
-            build: Box::new(move |token| GitHub::with_base_uri(token, &api)),
-        });
-        let earlier = tokio::spawn({
-            let ctx = ctx.clone();
-            async move { adopt_new_token(&ctx).await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), started.notified())
+        let wait_connected = || async {
+            let id = perch_core::ForgeId::new("github").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let forges = ctx.forges();
+                    let summaries = forges.summaries();
+                    if summaries.iter().any(|s| {
+                        s.id == id
+                            && matches!(
+                                s.auth_status,
+                                perch_forge::ForgeAuthStatus::Connected {
+                                    viewer: Some(ref v)
+                                } if v == "viewer"
+                            )
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
             .unwrap();
-        assert!(resolve_public_session(&ctx, true).await.is_none());
-        assert!(ctx.session().is_none());
-        resume.send(()).unwrap();
-        assert!(earlier.await.unwrap().is_none());
-        assert!(ctx.forge_for_repo(&"owner/repo".parse().unwrap()).is_none());
+        };
+        wait_connected().await;
+        assert_eq!(
+            ctx.forge_for_repo(&"owner/repo".parse().unwrap())
+                .unwrap()
+                .0
+                .credential_source()
+                .as_deref(),
+            Some("config.toml")
+        );
+
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(&token_file, "cli").unwrap();
+        settings::take_up_whole_config(&ctx, &file).await.unwrap();
+        wait_connected().await;
+        assert_eq!(
+            ctx.forge_for_repo(&"owner/repo".parse().unwrap())
+                .unwrap()
+                .0
+                .credential_source()
+                .as_deref(),
+            Some("gh auth token")
+        );
+
+        std::fs::remove_file(&token_file).unwrap();
+        settings::take_up_whole_config(&ctx, &file).await.unwrap();
+        let id = perch_core::ForgeId::new("github").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let forges = ctx.forges();
+                let summaries = forges.summaries();
+                if summaries.iter().any(|s| {
+                    s.id == id
+                        && matches!(s.auth_status, perch_forge::ForgeAuthStatus::Unconfigured)
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ctx.forges().verified_login(&id).is_none());
+        assert_eq!(
+            ctx.forge_for_repo(&"owner/repo".parse().unwrap())
+                .unwrap()
+                .0
+                .credential_source(),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_logout_fences_an_older_ambient_lookup_even_without_a_file_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let started = dir.path().join("started");
+        let resume = dir.path().join("resume");
+        let done = dir.path().join("done");
+        let gh = dir.path().join("gh");
+        let script = format!(
+            "#!/bin/sh\nif [ -f {resume:?} ]; then echo ''; touch {done:?}; exit 0; fi\ntouch {started:?}\nfor _ in $(seq 1 200); do if [ -f {resume:?} ]; then break; fi; sleep 0.01; done\necho 'old-cli'\ntouch {done:?}\n",
+            started = started.display().to_string(),
+            resume = resume.display().to_string(),
+            done = done.display().to_string(),
+        );
+        std::fs::write(&gh, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&gh, perms).unwrap();
+        }
+        let (api, _) = serve("200 OK", r#"{"login":"viewer"}"#);
+        let (ctx, _) = ctx(dir.path(), &api, &[]);
+        ctx.set_test_public_auth(TestPublicAuth::Custom(perch_core::ForgeAuthConfig {
+            token_command: vec![
+                gh.display().to_string(),
+                "auth".into(),
+                "token".into(),
+                "--hostname".into(),
+                "github.com".into(),
+            ],
+            ..Default::default()
+        }));
+
+        ctx.refresh_forges();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        std::fs::write(&resume, "").unwrap();
+        settings::take_up_whole_config(&ctx, &file).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = perch_core::ForgeId::new("github").unwrap();
+        assert!(ctx.forges().verified_login(&id).is_none());
+        assert!(matches!(
+            ctx.forges()
+                .summaries()
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.auth_status.clone()),
+            Some(perch_forge::ForgeAuthStatus::Unconfigured)
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -43675,7 +43818,7 @@ esac
         acquired.notified().await;
         let replacement = tokio::task::spawn_blocking({
             let ctx = ctx.clone();
-            move || ctx.set_session(None)
+            move || ctx.set_test_public_auth(TestPublicAuth::None)
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -43693,7 +43836,13 @@ esac
         .unwrap();
         let connections = ctx.forge_connections();
         assert!(connections.ignore_cached_validator);
-        assert!(ctx.session().is_none());
+        assert_eq!(
+            ctx.forge_for_repo(&"a/b".parse().unwrap())
+                .unwrap()
+                .0
+                .credential_source(),
+            None
+        );
         release.send(()).unwrap();
         cache_lock.await.unwrap();
         replacement.await.unwrap();
@@ -43976,18 +44125,8 @@ esac
                 _ => ("404 Not Found", "{}".into()),
             }
         });
-        let (mut ctx, received) = ctx(dir.path(), &ambient, &[]);
-        let ambient_session = ctx.session().unwrap();
-        ctx.preparer.set_token(Some(ambient_session.token.clone()));
-        let consulted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let resolver_called = consulted.clone();
-        ctx.credentials = Arc::new(Credentials {
-            resolve: Box::new(move |_| {
-                resolver_called.store(true, std::sync::atomic::Ordering::SeqCst);
-                None
-            }),
-            build: Box::new(GitHub::new),
-        });
+        let (ctx, received) = ctx(dir.path(), &ambient, &[]);
+        ctx.preparer.set_token(Some("token".into()));
         let config = Config::parse(&format!(
             r#"
             [forge.providers.work]
@@ -44001,9 +44140,11 @@ esac
         ))
         .unwrap();
         ctx.replace_config(config.clone());
-        assert!(ctx.session.read().unwrap().is_none());
-        assert!(adopt_new_token(&ctx).await.is_none());
-        assert!(!consulted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(ctx
+            .forges()
+            .summaries()
+            .iter()
+            .all(|s| s.id.as_str() != "github"));
         ctx.preparer
             .git()
             .run(
@@ -44035,9 +44176,14 @@ esac
             .connection
             .api_url = Some("invalid-url".into());
         ctx.replace_config(broken);
-        // A credential refresh begun before Settings changed may finish afterward.
-        ctx.set_session(Some(ambient_session));
-        assert!(ctx.session.read().unwrap().is_none());
+        // Even if ambient public auth is configured later, explicit public
+        // provider declarations keep the ambient account suppressed.
+        ctx.set_test_public_auth(TestPublicAuth::DefaultToken("ambient".into()));
+        assert!(ctx
+            .forges()
+            .summaries()
+            .iter()
+            .all(|s| s.id.as_str() != "github"));
         assert!(ctx.forge_for_repo(&"a/b".parse().unwrap()).is_none());
         let _ = received.try_iter().count();
         assert!(!refresh_open_item(&ctx, &item.id).await);
@@ -44084,7 +44230,6 @@ esac
             }
         });
         let (ctx, received) = ctx(dir.path(), &public, &[]);
-        let public_session = ctx.session();
         let config = Config::parse(&format!(
             r#"
             [forge.providers.corp]
@@ -44098,7 +44243,7 @@ esac
         ))
         .unwrap();
         *ctx.config.write().unwrap() = Arc::new(config);
-        ctx.set_session(None);
+        ctx.set_test_public_auth(TestPublicAuth::None);
         let repo = "work.example/a/b";
         let mut notice = thread("7", "work issue");
         notice.subject.kind = SubjectKind::Issue;
@@ -44159,7 +44304,7 @@ esac
         // Even with a working public session, a removed Enterprise provider
         // leaves this cached issue offline and its repository name private.
         *ctx.config.write().unwrap() = Arc::new(Config::default());
-        ctx.set_session(public_session);
+        ctx.set_test_public_auth(TestPublicAuth::DefaultToken("token".into()));
         open().await;
         assert!(received.try_iter().any(|e| matches!(e, Event::IssueReady { issue, offline: true, .. } if issue.title == "refreshed")));
         assert!(public_paths.lock().unwrap().iter().all(|p| p == "/user"));
@@ -44898,7 +45043,7 @@ esac
         assert!(!bare.exists());
 
         // Offline reopening also works from the root without a bare clone.
-        *ctx.session.write().unwrap() = None;
+        ctx.set_test_public_auth(TestPublicAuth::None);
         let nav = ctx.navigation_requests.begin_current();
         assert!(open_pull_request(&ctx, "a/b".parse().unwrap(), 12, nav).await);
         let offline = ctx.item(&id).unwrap().checkout.unwrap();

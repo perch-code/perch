@@ -63,7 +63,7 @@ impl GitHubForge {
         Self::with_client(config, Arc::new(client))
     }
 
-    pub fn with_client(
+    fn with_client(
         config: &perch_core::ForgeConfig,
         client: Arc<GitHub>,
     ) -> Result<Self, ForgeError> {

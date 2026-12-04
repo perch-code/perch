@@ -9,7 +9,6 @@ use perch_cache::Cache;
 use perch_core::{Config, ForgeKind, ItemKind, RepoKey, SubjectKey};
 use perch_engine::forges::{build_registry, forge_for_repo_identity};
 use perch_forge::ForgeCapabilities;
-use perch_forge_github::GitHub;
 use perch_git::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -98,6 +97,15 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
 
     let loaded = Config::parse_loaded(&format!(
         r#"
+        [forge.providers.github]
+        kind = "github"
+        host = "github.com"
+        api_url = "{gh_base}"
+        graphql_url = "{gh_base}/graphql"
+
+        [forge.providers.github.auth]
+        token = "gh-e2e"
+
         [forge.providers.work-gitlab]
         kind = "gitlab"
         host = "gitlab.internal.example"
@@ -150,8 +158,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     let config = loaded.config;
 
-    let gh_client = Arc::new(GitHub::with_base_uri("gh-e2e", &gh_base).unwrap());
-    let (registry, mut summaries) = build_registry(&config, Some(gh_client));
+    let (registry, mut summaries) = build_registry(&config);
     assert_eq!(registry.len(), 4);
     assert_eq!(summaries.len(), 4);
 
