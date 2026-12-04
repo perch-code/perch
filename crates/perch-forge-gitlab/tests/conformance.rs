@@ -89,8 +89,22 @@ async fn start_mock_gitlab(
                         "200 OK",
                         r#"{"id":1,"username":"tyson","name":"Tyson","avatar_url":""}"#,
                     )
-                } else if method == "GET" && path == "/api/v4/projects/111" {
-                    ("200 OK", r#"{"path_with_namespace":"Team/Fork/Worker"}"#)
+                } else if method == "POST"
+                    && path == "/api/graphql"
+                    && req.contains("PerchMergeSource")
+                {
+                    let variables = serde_json::from_str::<serde_json::Value>(
+                        req.split_once("\r\n\r\n").unwrap().1,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        variables["variables"],
+                        serde_json::json!({"path":"org/storage/r2/worker","iid":"42"})
+                    );
+                    (
+                        "200 OK",
+                        r#"{"data":{"project":{"mergeRequest":{"sourceProject":{"id":"gid://gitlab/Project/111","fullPath":"Team/Fork/Worker"}}}}}"#,
+                    )
                 } else if method == "GET" && path.ends_with("/merge_requests/42") {
                     (
                         "200 OK",
@@ -598,7 +612,12 @@ mod reads {
 
     #[tokio::test]
     async fn overview_distinguishes_approval_states_and_reports_unavailable_credentials() {
-        let (forge, _server) = mock(|path, _| {
+        let (forge, _server) = mock(|path, request| {
+            if path == "/api/graphql" {
+                let payload:serde_json::Value=serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                if payload["variables"]["iid"]=="9" {return Reply::json(r#"{"errors":[{"extensions":{"code":"undefinedField","typeName":"MergeRequestPermissions","fieldName":"updateMergeRequest"}}]}"#);}
+                return Reply::status(403);
+            }
             let resource = path.split_once("/merge_requests/").unwrap().1;
             let (number, field) = resource.split_once('/').unwrap_or((resource, ""));
             match (number, field.split('?').next().unwrap()) {
@@ -658,6 +677,58 @@ mod reads {
                 .fetch_change_overview(&key(ItemKind::PullRequest, 7))
                 .await,
             Err(ForgeError::AccessExpired { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn mergeability_rechecks_transient_heads_and_uses_target_branch_permission_only() {
+        let (forge, _server) = mock(|path, _| {
+            if path=="/api/graphql"{ return Reply::json(r#"{"data":{"project":{"mergeRequest":{"userPermissions":{"updateMergeRequest":true}}}}}"#);}
+            if path.contains("/reviewers?") || path.contains("/pipelines?") {
+                return Reply::json("[]");
+            }
+            if path.ends_with("/approvals") {
+                return Reply::json(r#"{"approved":true}"#);
+            }
+            let tail = path.rsplit('/').next().unwrap();
+            let (iid, query) = tail.split_once('?').unwrap_or((tail, ""));
+            let recheck = query == "with_merge_status_recheck=true";
+            let state = if recheck || iid == "2" {
+                "mergeable"
+            } else {
+                "checking"
+            };
+            let sha = if recheck && iid == "3" {
+                "moved"
+            } else {
+                "current"
+            };
+            let payload = serde_json::json!({
+                "iid": iid.parse::<u64>().unwrap(), "state": "opened", "sha": sha,
+                "detailed_merge_status": state, "user": {"can_merge": iid == "1"}
+            });
+            Reply::json(payload.to_string())
+        })
+        .await;
+        let allowed = forge
+            .fetch_change_overview(&key(ItemKind::PullRequest, 1))
+            .await
+            .unwrap();
+        assert!(allowed.may_merge());
+        assert_eq!(allowed.viewer_can_update_change, Some(true));
+        assert_eq!(allowed.mergeable, perch_core::MergeableState::Mergeable);
+        assert!(!allowed.viewer_can_push_head());
+        assert!(!allowed.viewer_can_merge_as_admin);
+        let denied = forge
+            .fetch_change_overview(&key(ItemKind::PullRequest, 2))
+            .await
+            .unwrap();
+        assert!(!denied.may_merge());
+        assert!(matches!(
+            forge
+                .fetch_change_overview(&key(ItemKind::PullRequest, 3))
+                .await,
+            Err(ForgeError::Conflict(_))
         ));
     }
 
@@ -1167,5 +1238,309 @@ mod reads {
         assert!(row.viewer_can_update && row.reactions.groups[0].viewer_reacted);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert_eq!(view.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn branch_lookup_skips_other_projects_and_closed_mrs_across_pages() {
+        let (forge,_server)=mock(|path,_|{
+            if path.ends_with("/projects/Fork%2FSub%2FProj"){return Reply::json(r#"{"id":2}"#);}
+            assert!(path.contains("/projects/Team%2FSub%2FProj/merge_requests?state=opened&source_branch=feature%2Fone&per_page=100&page="),"{path}");
+            if path.ends_with("page=1"){
+                Reply::json(r#"[{"iid":10,"state":"opened","source_project_id":1},{"iid":11,"state":"closed","source_project_id":2}]"#).with_headers("x-next-page: 2\r\n")
+            }else{
+                Reply::json(r#"[{"iid":12,"state":"opened","source_project_id":2,"source_branch":"feature/one","target_branch":"main"}]"#)
+            }
+        }).await;
+        let repo = key(ItemKind::PullRequest, 1).repo;
+        let fork = RepoKey::new(repo.host(), "Fork/Sub/Proj").unwrap();
+        let (found, tag) = changed(
+            forge
+                .find_change_for_branch(&repo, &fork, "feature/one", None)
+                .await
+                .unwrap(),
+        );
+        let found = found.unwrap();
+        assert_eq!(found.number, 12);
+        assert_eq!(found.head_repo.as_ref(), Some(&fork));
+        assert!(matches!(
+            forge
+                .find_change_for_branch(&repo, &fork, "feature/one", Some(&tag))
+                .await
+                .unwrap(),
+            Conditional::Unchanged
+        ));
+        let foreign = RepoKey::new("other.example", "Fork/Sub/Proj").unwrap();
+        assert!(matches!(
+            forge
+                .find_change_for_branch(&repo, &foreign, "feature/one", None)
+                .await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn merge_options_serialize_actual_squash_receipts_and_queued_merges() {
+        use perch_core::{CommitMessage, MergeMethod};
+        use perch_forge::MergeOptions;
+        let head = "a".repeat(40);
+        let (forge,_server)=mock(|path,req|{
+            assert!(path.ends_with("/merge_requests/12/merge") && req.starts_with("put "));
+            let body:serde_json::Value=serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["sha"],"a".repeat(40));assert_eq!(body["squash"],true);
+            assert_eq!(body["squash_commit_message"],"summary\n\nbody");
+            assert_eq!(body["should_remove_source_branch"],true);
+            assert!(body.get("merge_commit_message").is_none());
+            if body["auto_merge"]==true {
+                Reply::json(r#"{"state":"opened","merge_when_pipeline_succeeds":true,"squash_commit_sha":"stale"}"#)
+            }else{
+                Reply::json(serde_json::json!({"state":"merged","merge_commit_sha":"b".repeat(40),"squash_commit_sha":"c".repeat(40)}).to_string())
+            }
+        }).await;
+        let key = key(ItemKind::PullRequest, 12);
+        let opts = MergeOptions {
+            head_sha: head,
+            method: MergeMethod::Squash,
+            commit_message: Some(CommitMessage {
+                title: "summary".into(),
+                body: "body".into(),
+            }),
+            auto_merge: false,
+            admin_bypass: false,
+            delete_source_branch: true,
+        };
+        for denied in [
+            MergeOptions {
+                method: MergeMethod::Rebase,
+                ..opts.clone()
+            },
+            MergeOptions {
+                admin_bypass: true,
+                ..opts.clone()
+            },
+        ] {
+            assert!(matches!(
+                forge.merge_change_request(&key, denied).await,
+                Err(ForgeError::Unsupported(_))
+            ));
+        }
+        let queued = forge
+            .merge_change_request(
+                &key,
+                MergeOptions {
+                    auto_merge: true,
+                    ..opts.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!queued.merged);
+        assert!(queued.sha.is_none());
+        let merged = perch_forge_conformance::assert_merge_contract(&forge, &key, opts).await;
+        assert_eq!(merged.sha, Some("b".repeat(40)));
+    }
+
+    #[tokio::test]
+    async fn file_writes_check_the_branch_and_file_revision_and_return_the_created_sha() {
+        let (forge,_server)=mock(|path,req|{
+            if path.ends_with("/repository/branches/topic%2Fone"){
+                Reply::json(serde_json::json!({"commit":{"id":"a".repeat(40)}}).to_string())
+            }else if path.contains("/repository/files/new%20file?ref="){
+                Reply::status(404)
+            }else if path.contains("/repository/files/existing?ref="){
+                Reply::json(r#"{"last_commit_id":"earlier-file-revision","encoding":"base64","content":"aGVs\nbG8="}"#)
+            }else if path.ends_with("/repository/commits"){
+                assert!(req.starts_with("post "));
+                let payload:serde_json::Value=serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(payload["branch"],"topic/one");let action=&payload["actions"][0];
+                assert_eq!(action["content"],"hello");
+                if action["file_path"]=="existing"{
+                    assert_eq!(action["action"],"update");assert_eq!(action["last_commit_id"],"earlier-file-revision");
+                }else{
+                    assert_eq!(action["file_path"],"new file");assert_eq!(action["action"],"create");assert!(action.get("last_commit_id").is_none());
+                }
+                Reply::json(serde_json::json!({"id":"b".repeat(40)}).to_string())
+            }else{panic!("unexpected request {path}")}
+        }).await;
+        let files = forge.remote_files().unwrap();
+        let repo = key(ItemKind::PullRequest, 1).repo;
+        assert_eq!(
+            files
+                .read_file(&repo, "main", "existing")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("hello")
+        );
+        for path in ["new file", "existing"] {
+            assert_eq!(
+                files
+                    .commit_file(&repo, "topic/one", &"a".repeat(40), path, "hello", "edit")
+                    .await
+                    .unwrap(),
+                "b".repeat(40)
+            );
+        }
+        assert!(matches!(
+            files
+                .commit_file(
+                    &repo,
+                    "topic/one",
+                    &"d".repeat(40),
+                    "existing",
+                    "hello",
+                    "stale"
+                )
+                .await,
+            Err(ForgeError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_requires_confirmed_state_and_merge_receipts() {
+        use perch_core::MergeMethod;
+        use perch_forge::{ChangeStateAction, MergeOptions};
+        let (forge, _server) = mock(|path, _| {
+            let sha = "a".repeat(40);
+            let receipt = if path.ends_with("/1/merge") {
+                serde_json::json!({"state":"merged","sha":sha})
+            } else if path.ends_with("/2/merge") {
+                serde_json::json!({"state":"merged","sha":sha,"squash_commit_sha":"b".repeat(40)})
+            } else if path.ends_with("/3/merge") {
+                serde_json::json!({"state":"opened","auto_merge_enabled":false})
+            } else if path.ends_with("/merge_requests/4") {
+                serde_json::json!({"iid":4,"state":"merged"})
+            } else if path.ends_with("/issues/5") {
+                serde_json::json!({"iid":5,"state":"closed"})
+            } else {
+                serde_json::json!({"iid":100,"state":"closed"})
+            };
+            Reply::json(receipt.to_string())
+        })
+        .await;
+        let opts = MergeOptions {
+            head_sha: "a".repeat(40),
+            method: MergeMethod::Merge,
+            commit_message: None,
+            auto_merge: false,
+            delete_source_branch: false,
+            admin_bypass: false,
+        };
+        for (number, sha) in [(1, "a"), (2, "b")] {
+            let receipt = forge
+                .merge_change_request(&key(ItemKind::PullRequest, number), opts.clone())
+                .await
+                .unwrap();
+            assert!(receipt.merged);
+            assert_eq!(receipt.sha, Some(sha.repeat(40)));
+        }
+        assert!(matches!(
+            forge
+                .merge_change_request(
+                    &key(ItemKind::PullRequest, 3),
+                    MergeOptions {
+                        auto_merge: true,
+                        ..opts
+                    }
+                )
+                .await,
+            Err(ForgeError::Conflict(_))
+        ));
+        for number in [4, 6] {
+            assert!(matches!(
+                forge
+                    .set_change_state(
+                        &key(ItemKind::PullRequest, number),
+                        ChangeStateAction::Close
+                    )
+                    .await,
+                Err(ForgeError::Conflict(_))
+            ));
+        }
+        let issues = forge.issues().unwrap();
+        assert!(matches!(
+            issues.reopen_issue(&key(ItemKind::Issue, 5)).await,
+            Err(ForgeError::Conflict(_))
+        ));
+        assert!(matches!(
+            issues.close_issue(&key(ItemKind::Issue, 6), None).await,
+            Err(ForgeError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_prerequisite_reads_never_authorize_writes_by_a_new_account() {
+        let access = tempfile::NamedTempFile::new().unwrap();
+        let file = access.path().to_owned();
+        for step in ["reviewers", "file", "fork"] {
+            std::fs::write(&file, "first").unwrap();
+            let changing = file.clone();
+            let writes = Arc::new(AtomicUsize::new(0));
+            let attempts = writes.clone();
+            let (forge, _server) = mock_with(
+                |cfg| {
+                    cfg.access = Some(ForgeAccessConfig {
+                        header_name: Some("x-session".into()),
+                        header_command: vec!["cat".into(), file.to_string_lossy().into_owned()],
+                        ttl_secs: 0,
+                        headers_json_command: Vec::new(),
+                        remediation: None,
+                    })
+                },
+                move |path, request| {
+                    if !request.starts_with("get ") {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        return Reply::status(500);
+                    }
+                    if path.contains("/branches/") {
+                        return Reply::json(
+                            serde_json::json!({"commit":{"id":"a".repeat(40)}}).to_string(),
+                        );
+                    }
+                    std::fs::write(&changing, "second").unwrap();
+                    if path.contains("/users?") {
+                        Reply::json(r#"[{"id":1,"username":"reviewer"}]"#)
+                    } else if path.contains("/files/") {
+                        Reply::status(404)
+                    } else {
+                        Reply::json(r#"{"id":1}"#)
+                    }
+                },
+            )
+            .await;
+            let key = key(ItemKind::PullRequest, 1);
+            let error = match step {
+                "reviewers" => forge
+                    .set_requested_reviewers(&key, &["reviewer".into()])
+                    .await
+                    .unwrap_err(),
+                "file" => forge
+                    .remote_files()
+                    .unwrap()
+                    .commit_file(
+                        &key.repo,
+                        "main",
+                        &"a".repeat(40),
+                        "file.txt",
+                        "text",
+                        "add",
+                    )
+                    .await
+                    .unwrap_err(),
+                _ => forge
+                    .create_change_request(perch_forge::CreateChangeRequest {
+                        repo: key.repo.clone(),
+                        head_repo: Some(RepoKey::new(key.repo.host(), "Fork/Project").unwrap()),
+                        head_branch: "feature".into(),
+                        base_branch: "main".into(),
+                        title: "open".into(),
+                        body: "text".into(),
+                        draft: false,
+                    })
+                    .await
+                    .unwrap_err(),
+            };
+            assert!(matches!(error, ForgeError::Conflict(_)), "{step}: {error}");
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+        }
     }
 }

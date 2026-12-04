@@ -8,4 +8,5 @@ mod new_work;
 mod scan;
 mod scope;
 mod submodules;
+mod transport;
 mod worktree_branches;

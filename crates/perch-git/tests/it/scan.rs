@@ -19,6 +19,10 @@ use crate::support::git;
 
 const GITHUB: &[&str] = &["github.com"];
 
+fn github_key(url: &str) -> Option<RepoKey> {
+    perch_git::repo_key_from_remote(url, GITHUB)
+}
+
 fn commit(dir: &Path, name: &str) -> String {
     std::fs::write(dir.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
     git(dir, &["add", "."]);
@@ -152,7 +156,7 @@ impl LocalFixture {
 async fn a_root_lists_itself_and_its_worktrees_with_their_branches() {
     let f = RootFixture::new();
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB)
+    let scan = scan_root(&f.git, &f.root, None, github_key)
         .await
         .expect("scan");
 
@@ -189,8 +193,8 @@ async fn a_root_lists_itself_and_its_worktrees_with_their_branches() {
 async fn scanning_from_a_linked_worktree_finds_the_same_set() {
     let f = RootFixture::new();
 
-    let from_root = scan_root(&f.git, &f.root, None, GITHUB).await.unwrap();
-    let from_worktree = scan_root(&f.git, &f.one, None, GITHUB).await.unwrap();
+    let from_root = scan_root(&f.git, &f.root, None, github_key).await.unwrap();
+    let from_worktree = scan_root(&f.git, &f.one, None, github_key).await.unwrap();
 
     assert_eq!(
         from_root, from_worktree,
@@ -214,7 +218,7 @@ async fn a_detached_worktree_has_no_branch() {
         ],
     );
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB).await.unwrap();
+    let scan = scan_root(&f.git, &f.root, None, github_key).await.unwrap();
     let entry = scan
         .entries
         .iter()
@@ -230,13 +234,13 @@ async fn a_directory_that_is_not_a_checkout_is_an_error() {
     let plain = tmp.path().join("plain");
     std::fs::create_dir_all(&plain).unwrap();
 
-    let err = scan_root(&Git::new(None), &plain, None, GITHUB)
+    let err = scan_root(&Git::new(None), &plain, None, github_key)
         .await
         .unwrap_err();
     assert!(matches!(err, perch_git::Error::Git { .. }), "{err}");
 
     let missing = tmp.path().join("missing");
-    assert!(scan_root(&Git::new(None), &missing, None, GITHUB)
+    assert!(scan_root(&Git::new(None), &missing, None, github_key)
         .await
         .is_err());
 }
@@ -246,7 +250,7 @@ async fn a_root_without_an_origin_scans_as_local() {
     let f = RootFixture::new();
     git(&f.root, &["remote", "remove", "origin"]);
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB).await.unwrap();
+    let scan = scan_root(&f.git, &f.root, None, github_key).await.unwrap();
     assert_eq!(scan.repo, None);
     assert_eq!(scan.remote, None);
     assert_eq!(scan.base, "main", "the local branch, with origin/HEAD gone");
@@ -262,7 +266,7 @@ async fn a_repository_with_no_remote_scans_as_local_on_main() {
     // so nothing here can reach the network.
     let f = LocalFixture::new("main");
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB)
+    let scan = scan_root(&f.git, &f.root, None, github_key)
         .await
         .expect("scan");
 
@@ -282,7 +286,7 @@ async fn a_repository_with_no_remote_scans_as_local_on_main() {
 async fn a_repository_with_no_remote_on_master_has_master_as_its_base() {
     let f = LocalFixture::new("master");
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB)
+    let scan = scan_root(&f.git, &f.root, None, github_key)
         .await
         .expect("scan");
 
@@ -295,7 +299,7 @@ async fn a_repository_with_no_remote_on_master_has_master_as_its_base() {
 async fn a_base_from_config_names_a_branch_that_is_neither_main_nor_master() {
     let f = LocalFixture::new("trunk");
 
-    let scan = scan_root(&f.git, &f.root, Some("trunk"), GITHUB)
+    let scan = scan_root(&f.git, &f.root, Some("trunk"), github_key)
         .await
         .expect("scan");
 
@@ -307,7 +311,9 @@ async fn a_base_from_config_names_a_branch_that_is_neither_main_nor_master() {
 async fn a_repository_with_no_remote_head_no_base_and_no_main_or_master_is_an_error() {
     let f = LocalFixture::new("trunk");
 
-    let err = scan_root(&f.git, &f.root, None, GITHUB).await.unwrap_err();
+    let err = scan_root(&f.git, &f.root, None, github_key)
+        .await
+        .unwrap_err();
 
     assert!(matches!(err, perch_git::Error::NoBase { .. }), "{err}");
     let message = err.to_string();
@@ -343,7 +349,7 @@ async fn a_fork_is_named_by_upstream_and_its_base_falls_back_to_the_local_branch
         ],
     );
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB)
+    let scan = scan_root(&f.git, &f.root, None, github_key)
         .await
         .expect("scan");
 
@@ -370,7 +376,7 @@ async fn a_fork_is_named_by_upstream_and_its_base_falls_back_to_the_local_branch
         &["update-ref", "refs/remotes/upstream/main", &main],
     );
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB)
+    let scan = scan_root(&f.git, &f.root, None, github_key)
         .await
         .expect("scan");
 
@@ -395,7 +401,7 @@ async fn a_root_whose_origin_is_elsewhere_scans_as_local() {
         ],
     );
 
-    let scan = scan_root(&f.git, &f.root, None, GITHUB)
+    let scan = scan_root(&f.git, &f.root, None, github_key)
         .await
         .expect("scan");
 
@@ -414,7 +420,7 @@ async fn churn_runs_against_the_scan_s_base_ref_for_github_and_local_roots() {
     std::fs::write(f.one.join("b.txt"), "x\ny\n").unwrap();
     git(&f.one, &["add", "."]);
     git(&f.one, &["commit", "-q", "-m", "work"]);
-    let scan = scan_root(&f.git, &f.root, None, GITHUB).await.unwrap();
+    let scan = scan_root(&f.git, &f.root, None, github_key).await.unwrap();
     assert_eq!(scan.base_ref, "origin/main");
     assert_eq!(
         branch_churn(&f.git, &f.one, &scan.base_ref).await.unwrap(),
@@ -425,7 +431,7 @@ async fn churn_runs_against_the_scan_s_base_ref_for_github_and_local_roots() {
     std::fs::write(l.feature.join("c.txt"), "x\n").unwrap();
     git(&l.feature, &["add", "."]);
     git(&l.feature, &["commit", "-q", "-m", "work"]);
-    let scan = scan_root(&l.git, &l.root, None, GITHUB).await.unwrap();
+    let scan = scan_root(&l.git, &l.root, None, github_key).await.unwrap();
     assert_eq!(scan.base_ref, "main");
     assert_eq!(
         branch_churn(&l.git, &l.feature, &scan.base_ref)
@@ -823,4 +829,40 @@ async fn cutting_without_a_clone_is_an_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, perch_git::Error::Io(_)), "{err}");
+}
+
+#[tokio::test]
+async fn provider_parser_selects_the_registered_ipv6_upstream_and_its_tracking_base() {
+    let f = RootFixture::new();
+    let upstream = "ssh://ci@[::1]:2229/nested/group/project.git";
+    git(&f.root, &["remote", "add", "upstream", upstream]);
+    let head = git(&f.root, &["rev-parse", "main"]);
+    git(
+        &f.root,
+        &["update-ref", "refs/remotes/upstream/trunk", &head],
+    );
+    git(
+        &f.root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/upstream/trunk",
+        ],
+    );
+    let key = RepoKey::new("[::1]:8443", "nested/group/project").unwrap();
+    let scan = scan_root(&f.git, &f.root, Some("main"), |url| {
+        if url == upstream {
+            Some(key.clone())
+        } else {
+            github_key(url)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(scan.repo.as_ref(), Some(&key));
+    assert_eq!(scan.remote.as_deref(), Some("upstream"));
+    assert_eq!(
+        (scan.base.as_str(), scan.base_ref.as_str()),
+        ("trunk", "upstream/trunk")
+    );
 }

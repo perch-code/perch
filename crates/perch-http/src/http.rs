@@ -249,6 +249,20 @@ impl HttpClient {
         })
     }
 
+    /// Resolve the same cached credentials used for API requests so an explicitly
+    /// routed non-HTTP-client transport (such as Git) can authenticate as this account.
+    pub async fn resolve_credentials(&self) -> Result<crate::ResolvedCredentials, HttpError> {
+        let token = self.tokens.resolve().await?;
+        let access_headers = match &self.access {
+            Some(access) => access.headers().await?,
+            None => Vec::new(),
+        };
+        Ok(crate::ResolvedCredentials {
+            token,
+            access_headers,
+        })
+    }
+
     /// The committed identity of the token and access headers for this client.
     pub fn credential_version(&self) -> Option<CredentialVersion> {
         Some(CredentialVersion {
@@ -288,6 +302,20 @@ impl HttpClient {
         headers: &HeaderMap,
     ) -> Result<HttpResponse, HttpError> {
         self.api_request(method, url, body, headers, false, None)
+            .await
+    }
+
+    /// Send a mutation under the same account as its prerequisite read,
+    /// preserving the caller's API version headers and status handling.
+    pub async fn send_raw_for_credentials(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &HeaderMap,
+        expected: CredentialVersion,
+    ) -> Result<HttpResponse, HttpError> {
+        self.api_request(method, url, body, headers, false, Some(expected))
             .await
     }
 

@@ -156,7 +156,7 @@ impl GitLabForge {
         Ok(viewer)
     }
 
-    async fn graphql(
+    pub(super) async fn graphql(
         &self,
         query: &str,
         variables: Value,
@@ -178,6 +178,21 @@ impl GitLabForge {
                 })
             {
                 return Err(ForgeError::Unsupported(NOTE_AWARDS));
+            }
+            if operation == Some("updateMergeRequest")
+                && errors.iter().all(|e| {
+                    let ext = &e["extensions"];
+                    ext["code"] == "undefinedField"
+                        && matches!(
+                            (ext["typeName"].as_str(), ext["fieldName"].as_str()),
+                            (Some("MergeRequestPermissions"), Some("updateMergeRequest"))
+                                | (Some("MergeRequest"), Some("userPermissions"))
+                        )
+                })
+            {
+                return Err(ForgeError::Unsupported(
+                    "GitLab merge request update permission",
+                ));
             }
             let absent = |e: &Value| {
                 e["extensions"]["code"] == "undefinedField"

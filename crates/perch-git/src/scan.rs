@@ -237,6 +237,13 @@ pub fn repo_key_from_remote(url: &str, hosts: &[&str]) -> Option<RepoKey> {
 /// The preferred remote matching any configured forge host: `upstream`, then
 /// `origin`, then the first other matching remote.
 pub fn forge_remote(remotes: &[(String, String)], hosts: &[&str]) -> Option<(String, RepoKey)> {
+    forge_remote_with(remotes, |url| repo_key_from_remote(url, hosts))
+}
+
+pub fn forge_remote_with(
+    remotes: &[(String, String)],
+    parse: impl Fn(&str) -> Option<RepoKey>,
+) -> Option<(String, RepoKey)> {
     const PREFERRED: [&str; 2] = ["upstream", "origin"];
     let named = PREFERRED
         .iter()
@@ -246,7 +253,7 @@ pub fn forge_remote(remotes: &[(String, String)], hosts: &[&str]) -> Option<(Str
         .filter(|(name, _)| !PREFERRED.contains(&name.as_str()));
     named
         .chain(others)
-        .find_map(|(name, url)| repo_key_from_remote(url, hosts).map(|key| (name.clone(), key)))
+        .find_map(|(name, url)| parse(url).map(|key| (name.clone(), key)))
 }
 
 /// The two-segment GitHub path of a remote on a configured forge.
@@ -291,7 +298,7 @@ pub async fn scan_root(
     git: &Git,
     root: &Path,
     base: Option<&str>,
-    hosts: &[&str],
+    parse: impl Fn(&str) -> Option<RepoKey>,
 ) -> Result<RootScan, Error> {
     let listing = git
         .run(
@@ -302,7 +309,7 @@ pub async fn scan_root(
         .await?;
     let entries = parse_worktree_list(&listing);
 
-    let (remote, repo) = forge_remote(&remotes(git, root).await?, hosts).unzip();
+    let (remote, repo) = forge_remote_with(&remotes(git, root).await?, parse).unzip();
 
     // The remote's HEAD is a branch the remote has by construction; a base
     // from anywhere else is checked against the remote before the diff is

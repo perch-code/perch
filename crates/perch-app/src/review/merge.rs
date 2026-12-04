@@ -18,8 +18,7 @@ use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, Te
 use floem::AnyView;
 use perch_core::{
     Check, CheckRunState, CheckState, Checks, CommitMessage, Item, MergeMethod, MergeMethods,
-    MergeState, MergeableState, PullRequest, PullRequestOverview, RepositoryPermission,
-    ReviewDecision, SubjectState,
+    MergeState, MergeableState, PullRequest, PullRequestOverview, ReviewDecision, SubjectState,
 };
 
 use perch_engine::review::merge::CONFLICTS_REQUEST;
@@ -429,23 +428,11 @@ pub(crate) fn may_merge(state: ReviewState) -> bool {
         pull.as_ref()
             .is_some_and(|pull| pull.is_open() && !pull.merged)
     });
-    open && state
-        .pull_request_overview
-        .with(|overview| overview.as_deref().is_some_and(writes))
-}
-
-/// Whether the overview says the reader may merge: write access, or an
-/// admin's leave to merge past the rules.
-fn writes(overview: &PullRequestOverview) -> bool {
-    overview.viewer_can_merge_as_admin
-        || matches!(
-            overview.viewer_permission,
-            Some(
-                RepositoryPermission::Admin
-                    | RepositoryPermission::Maintain
-                    | RepositoryPermission::Write
-            )
-        )
+    open && state.pull_request_overview.with(|overview| {
+        overview
+            .as_deref()
+            .is_some_and(PullRequestOverview::may_merge)
+    })
 }
 
 /// The checks for the head: the live overview's when it has come, else
@@ -1408,7 +1395,7 @@ fn merge_facts(
         overview_loading,
         heads_match,
         only_ahead,
-        has_write_permission: overview.is_some_and(writes),
+        has_write_permission: overview.is_some_and(PullRequestOverview::may_merge),
         mergeable: overview.map(|overview| overview.mergeable),
         merge_state: overview.map(|overview| overview.merge_state),
         can_bypass: overview.is_some_and(|overview| overview.viewer_can_merge_as_admin),
@@ -1626,6 +1613,7 @@ mod tests {
     use super::*;
     use floem::headless::{HeadlessHarness, TestRoot};
     use floem::prelude::{KeyState, Modifiers};
+    use perch_core::RepositoryPermission;
 
     fn check(state: CheckRunState) -> Check {
         Check {
@@ -1725,6 +1713,8 @@ mod tests {
                 review_decision: (merge_state == MergeState::Blocked)
                     .then_some(ReviewDecision::ReviewRequested),
                 viewer_can_merge_as_admin: can_bypass,
+                viewer_can_merge: None,
+                viewer_can_update_change: None,
                 viewer_permission: Some(if can_bypass {
                     RepositoryPermission::Admin
                 } else {

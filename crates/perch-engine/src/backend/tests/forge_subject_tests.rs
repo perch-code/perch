@@ -176,6 +176,7 @@ async fn gitlab_fast_open_shows_the_cached_mr_before_io_then_reopens_offline_and
     });
     let config = gitlab_config(&lab);
     ctx.replace_config(config.clone());
+    serve_fixture_git(&ctx, &repo, &bare, &source);
     let mut snapshot = lab_mr(3);
     snapshot.head_sha = kept.clone();
     let item = store_pull_snapshot(&ctx, snapshot);

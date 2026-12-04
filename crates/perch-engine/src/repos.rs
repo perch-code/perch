@@ -1,9 +1,8 @@
 //! Giving each `[[repo]]` its identity.
 //!
-//! An entry with `github` knows what it is from the file. One with only
-//! a root is whatever its root turns out to be: a checkout with a
-//! GitHub remote is that repository, and one with none lives on this
-//! machine alone and is `local/<name>`. What decides is the root's
+//! An entry with `github` or `forge` and `path` has an explicit identity.
+//! For a root-only entry, a recognized forge remote supplies the repository
+//! identity. Other checkouts use `local/<name>`. What decides is the root's
 //! remotes, one git command over one directory, so it runs once, at
 //! startup before the sidebar is told its repositories, and again in every
 //! harness command that reads the file. Until it has run, a root-only
@@ -11,22 +10,16 @@
 //! of `[[repo]]` loads through here rather than through `Config::load`
 //! alone.
 
+use perch_core::{Config, ForgeId, ForgeKind, RepoKey};
+use perch_forge::ForgeRegistry;
 use perch_git::cmd::Git;
-use perch_github::Config;
 
-/// Give each `[[repo]]` with a root and no `github` its identity from its
-/// root's remotes: a GitHub remote makes it that repository, none
-/// makes it `local/<name>`. The remotes alone, not the whole scan: which
-/// repository a root is does not depend on whether a base branch can be
-/// found in it, and a root missing its base is the scan's notice, every
-/// time it runs, not a reason to call a GitHub checkout local. A root
-/// whose remotes cannot be read is a warning and the entry is local, so
-/// the entry is still there to be named in the sidebar and the reason is
-/// in the popup. Then repeated identities are dropped: a root-only
-/// entry may have turned out to be a repository declared above it.
+/// Resolve each root-only entry from its remotes, independently of the
+/// scan for a base branch. If its remotes cannot be read, keep the local
+/// entry in the sidebar and record a warning. Deduplicate entries after
+/// resolution so an explicit declaration and its checkout share one row.
 pub async fn resolve(config: &mut Config, git: &Git) {
-    let hosts = config.configured_hosts();
-    let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    let (registry, _) = crate::forges::build_registry(config, None);
     for entry in config.repo.iter_mut().filter(|r| !r.is_resolved()) {
         // `parse` keeps no entry with neither `github` nor root, so an
         // unresolved entry has a root; were one to get here anyway,
@@ -37,8 +30,9 @@ pub async fn resolve(config: &mut Config, git: &Git) {
         };
         match perch_git::remotes(git, &root).await {
             Ok(remotes) => {
-                let resolved = perch_git::forge_remote(&remotes, &hosts)
-                    .map(|(_, key)| key.legacy_full_name());
+                let resolved =
+                    perch_git::forge_remote_with(&remotes, |url| remote_key(&registry, url))
+                        .map(|(_, key)| key.legacy_full_name());
                 entry.resolve(resolved);
             }
             Err(e) => {
@@ -54,6 +48,18 @@ pub async fn resolve(config: &mut Config, git: &Git) {
     config.drop_repeated_identities();
 }
 
+/// Identify a checkout remote using the configured forge endpoints.
+pub fn remote_key(registry: &ForgeRegistry, url: &str) -> Option<RepoKey> {
+    registry
+        .parse_remote_url(url)
+        .map(|(_, key)| key)
+        .or_else(|| {
+            // Public GitHub checkouts remain recognizable before API sign-in.
+            let key = perch_git::repo_key_from_remote(url, &[perch_core::GITHUB_COM])?;
+            registry.for_repo(&key).is_none().then_some(key)
+        })
+}
+
 /// What a reader typed to add a repository where no folder can be
 /// picked, the engine being on a host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,41 +67,74 @@ pub enum RepoSource {
     /// A folder on the engine's machine, as typed: `/srv/widgets`,
     /// `~/code/widgets`.
     Path(String),
-    /// A repository on github.com, to clone there.
-    GitHub(perch_core::RepoKey),
+    /// The repository to clone and an optional explicit account selection.
+    Remote(RepoKey, Option<ForgeId>),
 }
 
-/// Read what was typed: a path when it starts with `/` or `~`, else a
-/// repository on github.com by `owner/name` or by a URL of it. A path has
-/// to start that way so `code/widgets`, meant as a folder, is never
-/// cloned as a repository of that name.
+/// Parse a path or public GitHub repository with the built-in configuration.
 pub fn repo_source(typed: &str) -> Result<RepoSource, String> {
+    repo_source_for(typed, &Config::default(), &ForgeRegistry::new())
+}
+
+pub fn repo_source_for(
+    typed: &str,
+    config: &Config,
+    registry: &ForgeRegistry,
+) -> Result<RepoSource, String> {
     let typed = typed.trim();
     if typed.starts_with('/') || typed == "~" || typed.starts_with("~/") {
         return Ok(RepoSource::Path(typed.to_string()));
     }
-    let slug = perch_git::repo_from_remote(typed, &["github.com"])
-        .or_else(|| {
-            typed
-                .strip_prefix("github.com/")
-                .map(|rest| rest.trim_matches('/'))
-                .map(|rest| rest.strip_suffix(".git").unwrap_or(rest).to_string())
-        })
-        .unwrap_or_else(|| typed.to_string());
-    let plain = |part: &str, more: &[u8]| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && !part.starts_with('-')
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || more.contains(&b))
+    let providers = config.resolved_forges();
+    // A port in a configured web authority looks like an scp path.
+    // Try canonical identities before interpreting remote URLs.
+    let qualified = RepoKey::parse_canonical(typed)
+        .ok()
+        .filter(|key| providers.iter().any(|provider| provider.host == key.host()));
+    let explicit = typed.split_once(':').and_then(|(id, path)| {
+        if qualified.is_some() || path.starts_with("//") {
+            return None;
+        }
+        let provider = providers
+            .iter()
+            .find(|p| p.id.as_str().eq_ignore_ascii_case(id))?;
+        Some((provider, path))
+    });
+    let (key, provider, id) = if let Some((provider, path)) = explicit {
+        (
+            RepoKey::new(&provider.host, path).map_err(|e| e.to_string())?,
+            provider.clone(),
+            Some(provider.id.clone()),
+        )
+    } else {
+        let key = qualified
+            .or_else(|| remote_key(registry, typed))
+            .or_else(|| RepoKey::parse_identity(typed).ok())
+            .ok_or_else(|| format!(
+                "Enter a configured repository URL, forge:path, owner/name, or a path starting with / or ~/ instead of {typed:?}"
+            ))?;
+        let provider = config
+            .forge_for_repo(&key)
+            .ok_or_else(|| format!("No forge configured for {key}"))?;
+        (key, provider, None)
     };
-    let key = perch_core::RepoKey::github(&slug).ok().filter(|key| {
-        key.namespace().is_some_and(|owner| plain(owner, b"")) && plain(key.leaf_name(), b"._")
-    }).ok_or_else(|| format!(
-        "\"{typed}\" is neither a repository on GitHub, as owner/name, nor a path starting with / or ~/."
-    ))?;
+    if provider.kind == ForgeKind::GitHub {
+        let valid_owner = key.namespace().is_some_and(|owner| {
+            !owner.starts_with('-')
+                && owner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        let leaf = key.leaf_name();
+        if !valid_owner
+            || leaf.starts_with('-')
+            || !leaf
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(format!("Invalid GitHub repository name in {typed:?}"));
+        }
+    }
     // Cloned to its name under clone_root, a dot-prefixed repository could
     // occupy a configuration directory such as .ssh or .cargo.
     if key.leaf_name().starts_with('.') {
@@ -104,7 +143,7 @@ pub fn repo_source(typed: &str) -> Result<RepoSource, String> {
             key.path()
         ));
     }
-    Ok(RepoSource::GitHub(key))
+    Ok(RepoSource::Remote(key, id))
 }
 
 /// `Config::load()` with every entry resolved, for a caller already on a
@@ -127,7 +166,7 @@ mod tests {
     #[test]
     fn what_is_typed_is_a_path_or_a_repository_on_github() {
         let named = |typed: &str| match repo_source(typed) {
-            Ok(RepoSource::GitHub(id)) => id.legacy_full_name(),
+            Ok(RepoSource::Remote(id, _)) => id.legacy_full_name(),
             other => panic!("{typed}: {other:?}"),
         };
         for typed in [
@@ -162,6 +201,75 @@ mod tests {
         ] {
             assert!(repo_source(typed).is_err(), "{typed}");
         }
+    }
+
+    #[test]
+    fn a_disconnected_owners_account_keeps_its_public_git_remote_identity() {
+        let config = Config::parse(
+            r#"
+[forge.providers.personal]
+kind = "github"
+host = "github.com"
+default = true
+[forge.providers.personal.auth]
+token_env = ["PERSONAL_TOKEN"]
+[forge.providers.work]
+kind = "github"
+host = "github.com"
+owners = ["acme"]
+"#,
+        )
+        .unwrap();
+        let (registry, _) = crate::forges::build_registry(&config, None);
+        let key = RepoKey::github("acme/widget").unwrap();
+        assert!(registry.by_host("github.com").is_some());
+        assert!(registry.for_repo(&key).is_none());
+        assert_eq!(
+            remote_key(&registry, "https://github.com/acme/widget.git"),
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn named_accounts_and_mounted_gitlab_urls_resolve_to_one_project() {
+        let config = Config::parse(
+            r#"
+[forge.providers.work]
+kind = "gitlab"
+host = "gitlab.local:9443"
+web_base_path = "/dev"
+default = true
+[forge.providers.personal]
+kind = "gitlab"
+host = "gitlab.local:9443"
+web_base_path = "/dev"
+"#,
+        )
+        .unwrap();
+        let (registry, _) = crate::forges::build_registry(&config, None);
+        let key = RepoKey::new("gitlab.local:9443", "team/sub/project").unwrap();
+        for text in [
+            "https://gitlab.local:9443/dev/team/sub/project.git",
+            "gitlab.local:9443/team/sub/project",
+        ] {
+            assert_eq!(
+                repo_source_for(text, &config, &registry),
+                Ok(RepoSource::Remote(key.clone(), None))
+            );
+        }
+        assert_eq!(
+            repo_source_for("personal:team/sub/project", &config, &registry),
+            Ok(RepoSource::Remote(
+                key,
+                Some(ForgeId::new("personal").unwrap())
+            ))
+        );
+        assert!(repo_source_for(
+            "https://gitlab.local:9443/other/team/sub/project",
+            &config,
+            &registry
+        )
+        .is_err());
     }
 
     fn git(dir: &Path, args: &[&str]) {

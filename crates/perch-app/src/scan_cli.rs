@@ -23,16 +23,19 @@ pub fn run(args: &[String]) {
 async fn scan(args: &[String]) {
     let git = Git::new(None);
 
+    let config = if args.is_empty() {
+        crate::repos::load_resolved_async().await
+    } else {
+        perch_core::Config::load()
+    };
+    let (registry, _) = perch_engine::forges::build_registry(&config, None);
     if !args.is_empty() {
-        let hosts = perch_core::Config::load().configured_hosts();
-        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
         for root in args {
-            print_root(&git, Path::new(root), None, &hosts).await;
+            print_root(&git, Path::new(root), None, &registry).await;
         }
         return;
     }
 
-    let config = crate::repos::load_resolved_async().await;
     for warning in &config.warnings {
         eprintln!("warning: {warning}");
     }
@@ -40,8 +43,6 @@ async fn scan(args: &[String]) {
         eprintln!("no [[repo]] entries in config.toml");
         return;
     }
-    let hosts = config.configured_hosts();
-    let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
 
     for repo in &config.repo {
         let root = repo.root_path();
@@ -51,7 +52,7 @@ async fn scan(args: &[String]) {
             repo.identity().unwrap_or("unresolved")
         );
         match root {
-            Some(root) => print_root(&git, &root, repo.base.as_deref(), &hosts).await,
+            Some(root) => print_root(&git, &root, repo.base.as_deref(), &registry).await,
             None => println!("  no root"),
         }
     }
@@ -59,9 +60,18 @@ async fn scan(args: &[String]) {
 
 /// One root, its worktrees indented under it. A root that cannot be
 /// scanned prints why and the next one is tried, as the app's scan will.
-async fn print_root(git: &Git, root: &Path, base: Option<&str>, hosts: &[&str]) {
+async fn print_root(
+    git: &Git,
+    root: &Path,
+    base: Option<&str>,
+    registry: &perch_forge::ForgeRegistry,
+) {
     println!("  root {}", root.display());
-    let scan = match scan_root(git, root, base, hosts).await {
+    let scan = match scan_root(git, root, base, |url| {
+        perch_engine::repos::remote_key(registry, url)
+    })
+    .await
+    {
         Ok(scan) => scan,
         Err(e) => {
             println!("    error: {e}");

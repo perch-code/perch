@@ -305,67 +305,117 @@ fn gitlab_ce_engine_posts_replies_reviews_and_reactions() {
     with_live_merge_request("gitlab_ce_engine_posts_replies_reviews_and_reactions", true);
 }
 
+const LIFECYCLE: &str = "gitlab_ce_engine_merges_a_disposable_request";
+
+#[test]
+#[ignore = "requires the writable live GitLab CE fixture"]
+fn gitlab_ce_engine_merges_a_disposable_request() {
+    with_live_merge_request(LIFECYCLE, false);
+}
+
 fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
     use perch_engine::backend::{Backend, Engine, Event, Lifetime};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    let url = std::env::var("GITLAB_TEST_URL").expect("set GITLAB_TEST_URL");
-    let url = url.trim_end_matches('/');
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
     let project = std::env::var("GITLAB_TEST_PROJECT").expect("set GITLAB_TEST_PROJECT");
-    let token_file = std::env::var("GITLAB_TEST_TOKEN_FILE").expect("set GITLAB_TEST_TOKEN_FILE");
-    let (_, address) = url.split_once("://").expect("GitLab HTTP(S) URL");
-    let (host, _) = address.split_once('/').unwrap_or((address, ""));
-    let key = RepoKey::new(host, &project).unwrap();
     if std::env::var_os("PERCH_TEST_LIVE_ENGINE_CHILD").is_none() {
         let home = tempfile::tempdir().unwrap();
-        let mirror = home.path().join("fixture.git");
-        // The engine reads code from a local bare remote, including the real MR
-        // refs. API reads, discussions and checks go to the running CE instance.
-        let scope = format!("credential.{url}.helper=!f() {{ if test \"$1\" = get; then printf 'username=oauth2\\npassword='; cat \"$GITLAB_TEST_TOKEN_FILE\"; printf '\\n'; fi; }}; f");
-        assert!(Command::new("git")
-            .args([
-                "-c",
-                "credential.helper=",
-                "-c",
-                &scope,
-                "clone",
-                "--quiet",
-                "--mirror"
-            ])
-            .arg(format!("{url}/{project}.git"))
-            .arg(&mirror)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .status()
-            .unwrap()
-            .success());
-        let bare = Store::new(home.path().to_owned()).bare_path(&key);
-        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
-        assert!(Command::new("git")
-            .args(["clone", "--quiet", "--bare"])
-            .arg(&mirror)
-            .arg(&bare)
-            .status()
-            .unwrap()
-            .success());
+        let mut proxy = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/live_ce/proxy.py"
+            ))
+            .arg(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(proxy.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let url = line.trim();
+        let address = url.strip_prefix("https://").expect("live mTLS gateway URL");
+        let (host, subpath) = address.split_once('/').unwrap_or((address, ""));
+        let token_file =
+            std::env::var("GITLAB_TEST_TOKEN_FILE").expect("set GITLAB_TEST_TOKEN_FILE");
         let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
-        std::fs::write(home.path().join("config.toml"), format!(
-            "[forge.providers.live]\nkind = \"gitlab\"\nhost = {}\napi_url = {}\nweb_base_path = {}\n[forge.providers.live.auth]\ntoken_command = [\"cat\", {}]\n[[repo]]\nforge = \"live\"\npath = {}\n",
-            quote(host), quote(&format!("{url}/api/v4")), quote(address.strip_prefix(host).filter(|p| !p.is_empty()).unwrap_or("/")), quote(&token_file), quote(&project)
-        )).unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
+        let tls_path = |file| quote(home.path().join(file).to_str().unwrap());
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                r#"
+[forge.providers.live]
+kind = "gitlab"
+host = {}
+api_url = {}
+web_base_path = {}
+git_protocol = "https"
+[forge.providers.live.auth]
+token_command = ["cat", {}]
+[forge.providers.live.tls]
+ca_cert = {}
+client_cert = {}
+client_key = {}
+[forge.providers.live.access]
+header_name = "X-Perch-Live"
+header_command = ["printf", "fixture-access"]
+[[repo]]
+forge = "live"
+path = {}
+"#,
+                quote(host),
+                quote(&format!("{url}/api/v4")),
+                quote(&format!("/{subpath}")),
+                quote(&token_file),
+                tls_path("ca.pem"),
+                tls_path("client.pem"),
+                tls_path("client.key"),
+                quote(&project)
+            ),
+        )
+        .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        if test_name == LIFECYCLE {
+            let setup = Command::new("python3")
+                .arg("-B")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../perch-forge-gitlab/tests/live_ce/lifecycle.py"
+                ))
+                .arg("prepare-engine")
+                .output()
+                .unwrap();
+            assert!(
+                setup.status.success(),
+                "fixture setup: {}",
+                String::from_utf8_lossy(&setup.stderr)
+            );
+            command.env(
+                "GITLAB_TEST_MR_IID",
+                std::str::from_utf8(&setup.stdout).unwrap().trim(),
+            );
+        }
+        let status = command
             .args(["--exact", test_name, "--ignored", "--nocapture"])
             .env("PERCH_HOME", home.path())
+            .env("PERCH_TEST_LIVE_HOST", host)
             .env("GH_CONFIG_DIR", home.path().join("gh"))
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env("PERCH_TEST_LIVE_ENGINE_CHILD", "1")
             .status()
             .unwrap();
+        drop(proxy.stdin.take());
+        assert!(proxy.wait().unwrap().success());
         assert!(status.success());
         return;
     }
-
+    let key = RepoKey::new(&std::env::var("PERCH_TEST_LIVE_HOST").unwrap(), &project).unwrap();
     let unstarted = Engine::build(Lifetime::Service).unwrap();
     let (backend, events) = Backend::in_process(unstarted.engine());
     let engine = unstarted.start(|_| {});
@@ -405,6 +455,10 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
                 assert_eq!(pull.repo, key);
                 assert!(!offline && files.iter().any(|file| file.path == "perch.txt"));
                 subject = Some((item.id.clone(), pull.head_sha.clone()));
+                if test_name == LIFECYCLE {
+                    live_lifecycle(&window, &events, &item.id, &key, number, &pull.head_sha);
+                    break;
+                }
                 opened_diff = true;
             }
             Event::DiscussionReady {
@@ -412,6 +466,9 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
                 discussion,
                 fetched_at: Some(at),
             } if subject.as_ref().is_some_and(|(id, _)| *id == item_id) => {
+                if test_name == LIFECYCLE {
+                    continue;
+                }
                 assert!(discussion
                     .comments
                     .iter()
@@ -429,6 +486,9 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
                 .as_ref()
                 .is_some_and(|(id, sha)| id == &item_id && sha == &head_sha) =>
             {
+                if test_name == LIFECYCLE {
+                    continue;
+                }
                 assert_eq!((repo, iid), (key.clone(), number));
                 assert_eq!(checks.state, perch_core::CheckState::Passing);
                 assert!(checks.runs.iter().any(|job| job.name == "perch-bridge"
@@ -499,6 +559,57 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
     }
     engine.shutdown();
     engine.wait_stopped();
+}
+
+fn live_lifecycle(
+    window: &perch_engine::backend::Backend,
+    events: &std::sync::mpsc::Receiver<(
+        perch_engine::backend::WindowId,
+        perch_engine::backend::Event,
+    )>,
+    id: &str,
+    repo: &RepoKey,
+    number: u64,
+    head: &str,
+) {
+    use perch_engine::backend::{Event, StateChange};
+    let wait = |description: &str, matches: fn(&perch_core::PullRequest) -> bool| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        loop {
+            match events
+                .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_else(|_| panic!("timed out waiting for {description}"))
+                .1
+            {
+                Event::PullRequestUpdated {
+                    item_id,
+                    pull_request,
+                    ..
+                } if item_id == id && matches(&pull_request) => return,
+                Event::PullRequestMergeFailed { message, .. } => panic!("{description}: {message}"),
+                Event::Notice(message) => eprintln!("{description}: {message}"),
+                _ => {}
+            }
+        }
+    };
+    window.set_draft(id, true);
+    wait("draft", |pr| pr.draft);
+    window.set_draft(id, false);
+    wait("ready for review", |pr| !pr.draft);
+    window.change_state(id, StateChange::ClosePullRequest);
+    wait("closed", |pr| !pr.is_open());
+    window.change_state(id, StateChange::Reopen);
+    wait("reopened", |pr| pr.is_open());
+    window.merge_pull_request(
+        id,
+        repo,
+        number,
+        head,
+        perch_core::MergeMethod::Merge,
+        false,
+        None,
+    );
+    wait("merged", |pr| pr.merged);
 }
 
 fn live_review_actions(

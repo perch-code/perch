@@ -176,3 +176,57 @@ pub async fn assert_discussion_write_contract(
     }
     forge.delete_comment(&reply.target).await.unwrap();
 }
+
+/// Exercise lifecycle transitions on a disposable, open change request.
+pub async fn assert_change_lifecycle(
+    forge: &dyn Forge,
+    key: &SubjectKey,
+    description: &str,
+    reviewer: &str,
+) {
+    use perch_forge::ChangeStateAction;
+    let changed = forge.update_change_request(key, description).await.unwrap();
+    assert_eq!(changed.body, description);
+    forge
+        .set_requested_reviewers(key, &[reviewer.to_owned()])
+        .await
+        .unwrap();
+    let pull = forge.fetch_change_request(key).await.unwrap();
+    assert_eq!(pull.requested_reviewers.len(), 1);
+    assert!(pull.requested_reviewers[0]
+        .login
+        .eq_ignore_ascii_case(reviewer));
+    forge.set_requested_reviewers(key, &[]).await.unwrap();
+    assert!(forge
+        .fetch_change_request(key)
+        .await
+        .unwrap()
+        .requested_reviewers
+        .is_empty());
+    for (action, open) in [
+        (ChangeStateAction::Close, false),
+        (ChangeStateAction::Reopen, true),
+    ] {
+        forge.set_change_state(key, action).await.unwrap();
+        assert_eq!(
+            forge.fetch_change_request(key).await.unwrap().is_open(),
+            open
+        );
+    }
+}
+
+/// Verify a confirmed immediate merge. A queued change cannot claim a merge SHA.
+pub async fn assert_merge_contract(
+    forge: &dyn Forge,
+    key: &SubjectKey,
+    opts: perch_forge::MergeOptions,
+) -> perch_core::MergeResult {
+    assert!(!opts.auto_merge);
+    let result = forge.merge_change_request(key, opts).await.unwrap();
+    assert!(result.merged);
+    assert!(result
+        .sha
+        .as_ref()
+        .is_some_and(|s| perch_core::ChangeRefSpec::sha_only(s).is_ok()));
+    result
+}

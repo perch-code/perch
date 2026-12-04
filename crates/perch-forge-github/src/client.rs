@@ -239,6 +239,7 @@ pub struct GitHub {
     // Forge adapters pass validated repository paths; legacy callers pass
     // identities, where an unqualified local/name is a local-only repository.
     provider_paths: bool,
+    write_credentials: Option<perch_http::CredentialVersion>,
     identity_host: String,
     http: Arc<HttpClient>,
     api_url: url::Url,
@@ -319,7 +320,16 @@ impl GitHub {
     }
 
     pub fn from_config(config: &ForgeConfig) -> Result<Self, Error> {
-        let web_url = format!("https://{}", config.host);
+        let web = perch_forge::GitRemoteUrls::new(
+            &config.host,
+            config.web_base_path.as_deref(),
+            config.ssh_user.as_deref(),
+            config.ssh_port,
+        )
+        .ok_or_else(|| {
+            Error::InvalidRequest("invalid GitHub repository URL configuration".into())
+        })?;
+        let web_url = web.web_base();
         let public = config.host.eq_ignore_ascii_case(GITHUB_COM);
         let rest = config.api_url.clone().unwrap_or_else(|| {
             if public {
@@ -337,10 +347,20 @@ impl GitHub {
         });
         let http = HttpClient::new(config, AuthScheme::Bearer, &[&web_url, &rest, &graphql_url])
             .map_err(map_http_error)?;
+        let http = if config
+            .web_base_path
+            .as_deref()
+            .is_some_and(|path| !path.trim_end_matches('/').is_empty())
+        {
+            http.restrict_to_base_paths()
+        } else {
+            http
+        };
         let api_url = url::Url::parse(rest.trim_end_matches('/'))
             .map_err(|e| Error::Decode(format!("invalid GitHub REST base: {e}")))?;
         Ok(Self {
             provider_paths: false,
+            write_credentials: None,
             identity_host: config.host.clone(),
             http: Arc::new(http),
             api_url,
@@ -788,6 +808,97 @@ impl GitHub {
         let body = self.finish_response(response, &[StatusCode::OK], &format!("PUT {path}"))?;
         self.forget_pull_request(repo, number);
         serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    pub(crate) async fn enable_auto_merge(
+        &self,
+        key: &perch_core::SubjectKey,
+        opts: &perch_forge::MergeOptions,
+    ) -> Result<MergeResult, Error> {
+        let version = self.credential_version();
+        let (owner, name) = self.repo_parts(key.repo.as_str())?;
+        let query = serde_json::json!({
+            "query":"query($owner: String!, $name: String!, $number: Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$number) { id } } }",
+            "variables":{"owner":owner,"name":name,"number":key.number}
+        });
+        let data: serde_json::Value = self.graphql(&query, "pull request id").await?;
+        let id = data
+            .pointer("/repository/pullRequest/id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Decode("GitHub returned no pull request ID".into()))?;
+        let writer = self.pin_writes(version)?;
+        let mut input = serde_json::json!({"pullRequestId":id,"expectedHeadOid":opts.head_sha,"mergeMethod":opts.method.as_str().to_ascii_uppercase()});
+        if let Some(msg) = &opts.commit_message {
+            input["commitHeadline"] = msg.title.clone().into();
+            input["commitBody"] = msg.body.clone().into();
+        }
+        let request = serde_json::json!({"query":"mutation($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input:$input) { pullRequest { id merged mergeCommit { oid } autoMergeRequest { enabledAt } } } }","variables":{"input":input}});
+        let data: serde_json::Value = writer.graphql(&request, "enable auto-merge").await?;
+        let pull = &data["enablePullRequestAutoMerge"]["pullRequest"];
+        if pull["id"].as_str() != Some(id) {
+            return Err(Error::Decode(
+                "GitHub did not confirm the expected pull request".into(),
+            ));
+        }
+        self.forget_pull_request(key.repo.as_str(), key.number);
+        if pull["merged"] == true {
+            return Ok(MergeResult {
+                merged: true,
+                sha: pull
+                    .pointer("/mergeCommit/oid")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                message: "Merged".into(),
+            });
+        }
+        if !pull["autoMergeRequest"].is_object() {
+            return Err(Error::Decode("GitHub did not confirm auto-merge".into()));
+        }
+        Ok(MergeResult {
+            merged: false,
+            sha: None,
+            message: "Auto-merge enabled".into(),
+        })
+    }
+
+    pub(crate) async fn update_subject_description(
+        &self,
+        key: &perch_core::SubjectKey,
+        body: &str,
+    ) -> Result<perch_forge::UpdatedDescription, Error> {
+        let repo = self.repo_slug(key.repo.as_str())?;
+        let resource = match key.kind {
+            perch_core::ItemKind::PullRequest => "pulls",
+            perch_core::ItemKind::Issue => "issues",
+        };
+        let path = format!("/repos/{repo}/{resource}/{}", key.number);
+        let _permit = self.api_permit().await;
+        self.check_rate_limit()?;
+        let response = self
+            .write(Write::Patch, &path, Some(&serde_json::json!({"body":body})))
+            .await?;
+        let response =
+            self.finish_response(response, &[StatusCode::OK], &format!("PATCH {path}"))?;
+        self.responses.lock().unwrap().remove_any_case(&path);
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            number: u64,
+            #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+            body: Option<String>,
+            updated_at: Option<Timestamp>,
+        }
+        let answer: Answer =
+            serde_json::from_str(&response).map_err(|e| Error::Decode(e.to_string()))?;
+        if answer.number != key.number {
+            return Err(Error::Decode(
+                "GitHub answered the edit with a different subject".into(),
+            ));
+        }
+        Ok(perch_forge::UpdatedDescription {
+            body: answer.body.unwrap_or_default(),
+            updated_at: answer.updated_at,
+        })
     }
 
     /// Close a pull request without merging it: `PATCH /pulls/{number}`
@@ -2340,6 +2451,7 @@ impl GitHub {
         )?;
         let payload: crate::reviewers::RequestedReviewersPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        self.forget_pull_request(repo, number);
         Ok(payload.into_requested())
     }
 
@@ -2423,6 +2535,17 @@ impl GitHub {
         Ok(result)
     }
 
+    pub(crate) fn pin_writes(
+        &self,
+        version: Option<perch_http::CredentialVersion>,
+    ) -> Result<Self, Error> {
+        self.check_read_credentials(version)?;
+        Ok(Self {
+            write_credentials: version,
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn check_read_credentials(
         &self,
         expected: Option<perch_http::CredentialVersion>,
@@ -2435,6 +2558,12 @@ impl GitHub {
                 body: "GitHub credentials changed during the read".into(),
             })
         }
+    }
+
+    pub(crate) async fn resolve_credentials(
+        &self,
+    ) -> Result<perch_http::ResolvedCredentials, perch_http::HttpError> {
+        self.http.resolve_credentials().await
     }
 
     pub(crate) fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
@@ -3113,6 +3242,10 @@ impl GitHub {
             if idempotent {
                 self.http
                     .send_raw_retryable(method, url, body, &headers)
+                    .await
+            } else if let Some(version) = self.write_credentials {
+                self.http
+                    .send_raw_for_credentials(method, url, body, &headers, version)
                     .await
             } else {
                 self.http.send_raw(method, url, body, &headers).await

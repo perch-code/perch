@@ -3455,6 +3455,7 @@ dependencies = [
  "bitflags 2.13.2",
  "futures-util",
  "jiff",
+ "percent-encoding",
  "perch-core",
  "perch-http",
  "serde",
@@ -3462,6 +3463,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.20",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3544,13 +3546,15 @@ dependencies = [
  "jiff",
  "percent-encoding",
  "perch-core",
- "perch-github",
+ "rcgen",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "url",
 ]
 
 [[package]]

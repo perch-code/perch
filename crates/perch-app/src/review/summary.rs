@@ -1662,81 +1662,93 @@ fn state_word(state: SubjectState) -> &'static str {
     }
 }
 
-/// Whether the reader may convert the pull request to a draft or mark it
-/// ready for review: GitHub lets its author, and anyone who may write to
-/// the repository. Not offline, and not from an old review's snapshot.
-pub(crate) fn may_set_draft(app: AppState, state: ReviewState) -> bool {
-    if state.offline.get() || state.historical_review.with(Option::is_some) {
-        return false;
-    }
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
-    let writes = state.pull_request_overview.with(|overview| {
-        overview.as_ref().is_some_and(|overview| {
-            matches!(
-                overview.viewer_permission,
-                Some(
-                    perch_core::RepositoryPermission::Admin
-                        | perch_core::RepositoryPermission::Maintain
-                        | perch_core::RepositoryPermission::Write
-                )
-            )
-        })
+/// The legacy viewer belongs to the ambient public GitHub session. A named
+/// account (including on github.com) must use its own verified identity.
+fn viewer_authored(app: AppState, repo: &perch_core::RepoKey, author: &str) -> bool {
+    let configured = app.settings_file.with(|settings| {
+        settings
+            .as_ref()
+            .and_then(|entry| entry.config.as_ref())
+            .map(|config| {
+                let provider = config.forge_for_repo(repo);
+                let ambient = provider.as_ref().is_some_and(|p| {
+                    repo.host() == perch_core::GITHUB_COM
+                        && config.public_auth_provider() == Some(p.id.as_str())
+                });
+                (provider, ambient)
+            })
     });
-    state.pull_request.with(|pull| {
-        pull.as_ref().is_some_and(|pull| {
-            let authored = viewer
-                .as_deref()
-                .is_some_and(|viewer| viewer.eq_ignore_ascii_case(&pull.author_login));
-            pull.is_open() && !pull.merged && (authored || writes)
+    if let Some((provider, ambient)) = configured {
+        let Some(provider) = provider else {
+            return false;
+        };
+        if provider.kind == perch_core::ForgeKind::GitLab {
+            return false;
+        }
+        if !ambient {
+            return app.forges.with(|forges| {
+                let status=forges.iter().find(|f|f.id==provider.id).map(|f|&f.auth_status);
+                matches!(status,Some(perch_forge::ForgeAuthStatus::Connected{viewer:Some(login)}) if login.eq_ignore_ascii_case(author))
+            });
+        }
+    }
+    repo.host() == perch_core::GITHUB_COM
+        && app.viewer.with(|viewer| {
+            viewer
+                .as_ref()
+                .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
         })
+}
+
+fn may_update_pull(
+    app: AppState,
+    state: ReviewState,
+    pull: &perch_core::PullRequest,
+    allow_triage: bool,
+) -> bool {
+    use perch_core::RepositoryPermission;
+    state.pull_request_overview.with(|overview| {
+        if let Some(granted) = overview.as_ref().and_then(|v| v.viewer_can_update_change) {
+            return granted;
+        }
+        let permission = overview.as_ref().and_then(|v| v.viewer_permission);
+        matches!(
+            permission,
+            Some(
+                RepositoryPermission::Write
+                    | RepositoryPermission::Maintain
+                    | RepositoryPermission::Admin
+            )
+        ) || (allow_triage && permission == Some(RepositoryPermission::Triage))
+            || viewer_authored(app, &pull.repo, &pull.author_login)
     })
 }
 
-/// Whether the reader may close the pull request or the issue, or reopen
-/// it: GitHub lets a pull request's author, and anyone with triage access
-/// to its repository. For an issue it says, and until it does only an
-/// open issue's author is offered the close. Not offline, and not from
-/// an old review's snapshot.
-pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
-    use perch_core::RepositoryPermission;
+pub(crate) fn may_set_draft(app: AppState, state: ReviewState) -> bool {
+    !state.offline.get()
+        && state.historical_review.with(Option::is_none)
+        && state.pull_request.with(|pull| {
+            pull.as_ref().is_some_and(|pull| {
+                pull.is_open() && !pull.merged && may_update_pull(app, state, pull, false)
+            })
+        })
+}
 
+pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
     if state.offline.get() || state.historical_review.with(Option::is_some) {
         return false;
     }
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
-    let authored = |login: &str| {
-        viewer
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case(login))
-    };
     if state.pull_request.with(Option::is_some) {
-        let triages = state.pull_request_overview.with(|overview| {
-            overview.as_ref().is_some_and(|overview| {
-                matches!(
-                    overview.viewer_permission,
-                    Some(
-                        RepositoryPermission::Admin
-                            | RepositoryPermission::Maintain
-                            | RepositoryPermission::Write
-                            | RepositoryPermission::Triage
-                    )
-                )
-            })
-        });
         return state.pull_request.with(|pull| {
             pull.as_ref()
-                .is_some_and(|pull| !pull.merged && (triages || authored(&pull.author_login)))
+                .is_some_and(|pull| !pull.merged && may_update_pull(app, state, pull, true))
         });
     }
     let (closable, reopenable) = (state.issue_closable.get(), state.issue_reopenable.get());
     state.issue.with(|issue| {
         issue.as_ref().is_some_and(|issue| {
             if issue.is_open() {
-                closable.unwrap_or_else(|| authored(&issue.author_login))
+                closable.unwrap_or_else(|| viewer_authored(app, &issue.repo, &issue.author_login))
             } else {
                 reopenable.unwrap_or(false)
             }
@@ -1888,7 +1900,9 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         let reading = state.pull_request_overview_loading.get()
             && state.pull_request_overview.with(Option::is_none);
         let kept = |pick: fn(&(bool, bool)) -> bool| {
-            prev.is_some_and(|(was, may)| pick(may) && reading && *was == pull)
+            pull.as_ref()
+                .is_some_and(|(repo, _)| repo.host() == perch_core::GITHUB_COM)
+                && prev.is_some_and(|(was, may)| pick(may) && reading && *was == pull)
         };
         let may_draft = kept(|may| may.0) || may_set_draft(app, state);
         let may_state = kept(|may| may.1) || may_change_state(app, state);
@@ -5584,6 +5598,8 @@ pub(crate) mod tests {
                         merge_state: perch_core::MergeState::Clean,
                         review_decision: None,
                         viewer_can_merge_as_admin: false,
+                        viewer_can_merge: None,
+                        viewer_can_update_change: None,
                         viewer_permission: Some(permission),
                         allowed_merge_methods: Default::default(),
                         checks: perch_core::Checks {
@@ -5621,6 +5637,38 @@ pub(crate) mod tests {
         with("u", &|_| {});
         state.offline.set(true);
         assert!(!may_set_draft(app, state));
+    }
+
+    #[test]
+    fn forge_permission_controls_draft_close_and_reopen_independently_of_the_public_viewer() {
+        let _root = floem::headless::TestRoot::new();
+        let app = AppState::new();
+        let state = ReviewState::new();
+        let mut pull = pull_request(7);
+        pull.repo = perch_core::RepoKey::new("gitlab.example", "team/one").unwrap();
+        app.viewer
+            .set(Some((pull.author_login.clone(), String::new())));
+        state.pull_request.set(Some(Arc::new(pull.clone())));
+        assert!(!may_set_draft(app, state));
+        let mut view = overview(perch_core::Checks {
+            state: CheckState::Passing,
+            url: None,
+            runs: vec![],
+        });
+        for permission in [true, false] {
+            view.viewer_can_update_change = Some(permission);
+            state
+                .pull_request_overview
+                .set(Some(Arc::new(view.clone())));
+            state.pull_request.set(Some(Arc::new(pull.clone())));
+            assert_eq!(may_set_draft(app, state), permission);
+            assert_eq!(may_change_state(app, state), permission);
+            let mut closed = pull.clone();
+            closed.state = "closed".into();
+            state.pull_request.set(Some(Arc::new(closed)));
+            assert_eq!(may_change_state(app, state), permission);
+            assert!(!may_set_draft(app, state));
+        }
     }
 
     #[test]
@@ -5926,6 +5974,8 @@ pub(crate) mod tests {
             merge_state: perch_core::MergeState::Clean,
             review_decision: Some(perch_core::ReviewDecision::Approved),
             viewer_can_merge_as_admin: false,
+            viewer_can_merge: None,
+            viewer_can_update_change: None,
             viewer_permission: Some(perch_core::RepositoryPermission::Write),
             allowed_merge_methods: perch_core::MergeMethods {
                 merge: true,

@@ -240,8 +240,8 @@ mod tests {
         fn template_paths(&self, _kind: ItemKind) -> &'static [&'static str] {
             &[]
         }
-        fn git_credential_username(&self) -> &'static str {
-            "oauth2"
+        fn git_credential_username(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some("oauth2".into())
         }
         fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
             Box::pin(async { Err(ForgeError::Unsupported("stub")) })
@@ -293,7 +293,7 @@ mod tests {
             &'a self,
             _key: &'a SubjectKey,
             _action: ChangeStateAction,
-        ) -> BoxFuture<'a, Result<(), ForgeError>> {
+        ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
             Box::pin(async { Err(ForgeError::Unsupported("stub")) })
         }
         fn set_change_draft<'a>(

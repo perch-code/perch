@@ -1532,6 +1532,14 @@ fn normalize(path: &Path) -> PathBuf {
 /// rewritten, so its comments and order stay as the reader left them. A
 /// root under the home directory is written with `~`.
 pub fn append_repo(config: &Path, root: &Path) -> std::io::Result<()> {
+    append_routed_repo(config, root, None)
+}
+
+pub fn append_routed_repo(
+    config: &Path,
+    root: &Path,
+    route: Option<(&ForgeId, &RepoKey)>,
+) -> std::io::Result<()> {
     let mut guard = crate::config_edit::config_write_guard(config)?;
     guard.ensure_locked(config)?;
 
@@ -1547,6 +1555,21 @@ pub fn append_repo(config: &Path, root: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    if let Some((id, key)) = route {
+        let parsed = Config::parse(&existing).map_err(std::io::Error::other)?;
+        if !parsed
+            .resolved_forges()
+            .iter()
+            .any(|p| p.id == *id && p.host == key.host())
+        {
+            return Err(std::io::Error::other(format!(
+                "The configured account {id} for {key} has changed"
+            )));
+        }
+        if parsed.entry(key.as_str()).is_some() {
+            return Err(std::io::Error::other(format!("{key} is already declared")));
+        }
+    }
     let mut updated = existing;
     if !updated.is_empty() {
         if !updated.ends_with('\n') {
@@ -1555,6 +1578,11 @@ pub fn append_repo(config: &Path, root: &Path) -> std::io::Result<()> {
         updated.push('\n');
     }
     updated.push_str(&format!("[[repo]]\nroot = {root}\n"));
+    if let Some((id, key)) = route {
+        let forge = toml::Value::String(id.to_string());
+        let path = toml::Value::String(key.path().to_owned());
+        updated.push_str(&format!("forge = {forge}\npath = {path}\n"));
+    }
     crate::config_edit::replace_file(config, &updated)
 }
 
@@ -2681,6 +2709,40 @@ pub fn avatar_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appending_a_routed_root_preserves_its_account_and_checks_the_current_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let root = dir.path().join("my repo");
+        std::fs::write(
+            &config,
+            r#"
+[forge.providers.personal]
+kind = "gitlab"
+host = "gl.internal"
+default = true
+[forge.providers.work]
+kind = "gitlab"
+host = "gl.internal"
+"#,
+        )
+        .unwrap();
+        let work = ForgeId::new("work").unwrap();
+        let key = RepoKey::new("gl.internal", "a/b/repo").unwrap();
+        append_routed_repo(&config, &root, Some((&work, &key))).unwrap();
+        let saved = std::fs::read_to_string(&config).unwrap();
+        let parsed = Config::parse(&saved).unwrap();
+        assert_eq!(parsed.forge_for_repo(&key).unwrap().id, work);
+        assert_eq!(
+            parsed.entry(key.as_str()).unwrap().root_path(),
+            Some(root.clone())
+        );
+        let other = RepoKey::new("another.host", key.path()).unwrap();
+        assert!(append_routed_repo(&config, &root, Some((&work, &other))).is_err());
+        assert!(append_routed_repo(&config, &root, Some((&work, &key))).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+    }
 
     #[test]
     fn knowledge_sources_are_opt_in_and_keep_their_repository_scope() {

@@ -5,7 +5,7 @@ pub mod error;
 mod http;
 mod tls;
 
-pub use auth::{AccessHeaderProvider, SecretString, TokenProvider};
+pub use auth::{AccessHeaderProvider, ResolvedCredentials, SecretString, TokenProvider};
 pub use error::HttpError;
 pub use http::{
     is_rate_limited, rate_headers, AuthScheme, CredentialVersion, HttpClient, HttpResponse,

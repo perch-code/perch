@@ -12,8 +12,8 @@ use jiff::Timestamp;
 use perch_core::{
     ChangeRefSpec, Check, CheckKind, CheckRunState, CheckState, Checks, CommentKind, CommentRef,
     Discussion, DiscussionHandle, ForgeConfig, ForgeId, ForgeKind, GitProtocol, IssueComment,
-    ItemKind, MentionableUser, MergeMethod, MergeMethods, MergeResult, MergeState, MergeableState,
-    Profile, PullEvent, PullRequest, PullRequestOverview, RemoteId, RepoKey, Review, ReviewComment,
+    ItemKind, MentionableUser, MergeMethods, MergeResult, MergeState, MergeableState, Profile,
+    PullEvent, PullRequest, PullRequestOverview, RemoteId, RepoKey, Review, ReviewComment,
     ReviewThreadState, SearchHit, Side, SubjectKey,
 };
 use perch_forge::{
@@ -38,6 +38,7 @@ pub struct BitbucketForge {
     dialect: Dialect,
     host: String,
     api_base: String,
+    urls: perch_forge::GitRemoteUrls,
     http: HttpClient,
 }
 
@@ -66,13 +67,32 @@ impl BitbucketForge {
             AuthScheme::Bearer,
             &[&format!("https://{host}"), &api_base],
         )?;
+        let urls = perch_forge::GitRemoteUrls::new(
+            &host,
+            config.web_base_path.as_deref(),
+            config.ssh_user.as_deref(),
+            config
+                .ssh_port
+                .or((dialect == Dialect::DataCenter).then_some(7999)),
+        )
+        .ok_or_else(|| {
+            ForgeError::InvalidRequest("invalid Bitbucket repository URL configuration".into())
+        })?;
         Ok(Self {
             id: config.id.clone(),
             dialect,
             host,
             api_base,
+            urls,
             http,
         })
+    }
+
+    fn https_clone_prefix(&self) -> &'static str {
+        match self.dialect {
+            Dialect::Cloud => "",
+            Dialect::DataCenter => "scm/",
+        }
     }
 
     fn repo_parts<'a>(&self, repo: &'a RepoKey) -> Result<(&'a str, &'a str), ForgeError> {
@@ -356,42 +376,14 @@ impl Forge for BitbucketForge {
     }
 
     fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
-        let raw = raw.trim();
-        let (authority, path) = if let Some((_, rest)) = raw.split_once("://") {
-            rest.split_once('/')?
-        } else if raw.starts_with('/') || raw.starts_with('.') {
-            return None;
-        } else {
-            raw.split_once(':')?
-        };
-        let without_user = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        let host = without_user
-            .split_once(':')
-            .map_or(without_user, |(h, _)| h);
-        if !host.eq_ignore_ascii_case(&self.host) {
-            return None;
-        }
-        // Data Center HTTPS/SSH URLs often carry a `/scm/` prefix before `PROJECT/repo`.
-        let cleaned = path
-            .trim_start_matches('/')
-            .strip_prefix("scm/")
-            .unwrap_or(path);
-        RepoKey::new(&self.host, cleaned).ok()
+        let key = self.urls.parse_remote_url(raw, self.https_clone_prefix())?;
+        self.repo_parts(&key).ok()?;
+        Some(key)
     }
 
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
-        match (self.dialect, protocol) {
-            (Dialect::Cloud, GitProtocol::Ssh) => format!("git@{}:{}.git", self.host, repo.path()),
-            (Dialect::Cloud, GitProtocol::Https) => {
-                format!("https://{}/{}.git", self.host, repo.path())
-            }
-            (Dialect::DataCenter, GitProtocol::Ssh) => {
-                format!("ssh://git@{}:7999/{}.git", self.host, repo.path())
-            }
-            (Dialect::DataCenter, GitProtocol::Https) => {
-                format!("https://{}/scm/{}.git", self.host, repo.path())
-            }
-        }
+        self.urls
+            .clone_url(repo, protocol, self.https_clone_prefix())
     }
 
     fn web_url(&self, target: &WebUrlTarget) -> String {
@@ -507,8 +499,14 @@ impl Forge for BitbucketForge {
         }
     }
 
-    fn git_credential_username(&self) -> &'static str {
-        "x-token-auth"
+    fn git_credential_username(&self) -> Option<std::borrow::Cow<'_, str>> {
+        (self.dialect == Dialect::Cloud).then(|| "x-token-auth".into())
+    }
+
+    fn git_http_credentials(
+        &self,
+    ) -> BoxFuture<'_, Result<perch_forge::ResolvedCredentials, ForgeError>> {
+        Box::pin(async { Ok(self.http.resolve_credentials().await?) })
     }
 
     fn credential_version(&self) -> Option<perch_forge::CredentialVersion> {
@@ -604,10 +602,12 @@ impl Forge for BitbucketForge {
                 merge_state: MergeState::Clean,
                 review_decision: None,
                 viewer_can_merge_as_admin: false,
+                viewer_can_merge: None,
+                viewer_can_update_change: None,
                 viewer_permission: None,
                 allowed_merge_methods: MergeMethods {
-                    merge: true,
-                    squash: true,
+                    merge: false,
+                    squash: false,
                     rebase: false,
                 },
                 checks,
@@ -679,27 +679,58 @@ impl Forge for BitbucketForge {
         })
     }
 
+    fn update_change_request<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<perch_forge::UpdatedDescription, ForgeError>> {
+        Box::pin(async move {
+            let base = self.pr_base_url(&key.repo)?;
+            if key.kind != ItemKind::PullRequest || key.number == 0 {
+                return Err(ForgeError::InvalidRequest(
+                    "invalid Bitbucket pull request".into(),
+                ));
+            }
+            if self.dialect == Dialect::DataCenter {
+                return Err(ForgeError::Unsupported(
+                    "versioned Bitbucket Data Center description edits",
+                ));
+            }
+            #[derive(Deserialize)]
+            struct Answer {
+                id: u64,
+                description: String,
+                updated_on: Option<Timestamp>,
+            }
+            let answer: Answer = self
+                .http
+                .put_json(
+                    &format!("{base}/{}", key.number),
+                    &serde_json::json!({"description": body}),
+                )
+                .await?;
+            if answer.id != key.number {
+                return Err(ForgeError::Decode(
+                    "Bitbucket answered with a different pull request".into(),
+                ));
+            }
+            Ok(perch_forge::UpdatedDescription {
+                body: answer.description,
+                updated_at: answer.updated_on,
+            })
+        })
+    }
+
     fn merge_change_request<'a>(
         &'a self,
         key: &'a SubjectKey,
-        opts: MergeOptions,
+        _opts: MergeOptions,
     ) -> BoxFuture<'a, Result<MergeResult, ForgeError>> {
         Box::pin(async move {
-            let url = format!("{}/{}/merge", self.pr_base_url(&key.repo)?, key.number);
-            let strategy = match opts.method {
-                MergeMethod::Squash => "squash",
-                MergeMethod::Merge | MergeMethod::Rebase => "merge_commit",
-            };
-            let payload = serde_json::json!({
-                "merge_strategy": strategy,
-                "close_source_branch": opts.delete_source_branch,
-            });
-            let _: serde_json::Value = self.http.post_json(&url, &payload).await?;
-            Ok(MergeResult {
-                merged: true,
-                sha: Some(opts.head_sha),
-                message: "Merged".into(),
-            })
+            self.repo_parts(&key.repo)?;
+            // Cloud takes no expected head. Data Center accepts a PR metadata
+            // version but does not promise that it guards the Git source ref.
+            Err(ForgeError::Unsupported("merging a verified Bitbucket head"))
         })
     }
 
@@ -707,15 +738,20 @@ impl Forge for BitbucketForge {
         &'a self,
         key: &'a SubjectKey,
         action: ChangeStateAction,
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
+    ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
         Box::pin(async move {
             let suffix = match action {
                 ChangeStateAction::Close => "decline",
+                ChangeStateAction::Reopen if self.dialect == Dialect::Cloud => {
+                    return Err(ForgeError::Unsupported(
+                        "reopening a Bitbucket Cloud pull request",
+                    ))
+                }
                 ChangeStateAction::Reopen => "reopen",
             };
             let url = format!("{}/{}/{suffix}", self.pr_base_url(&key.repo)?, key.number);
             self.http.send(Method::POST, &url, None, &[]).await?;
-            Ok(())
+            Ok(None)
         })
     }
 

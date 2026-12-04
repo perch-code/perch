@@ -444,3 +444,311 @@ async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() 
     owner.delete_comment(&reply.target).await.unwrap();
     reviewer.delete_comment(&new.target).await.unwrap();
 }
+
+fn lifecycle_setup(args: &[&str]) -> Vec<u8> {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_ce/lifecycle.py");
+    let output = std::process::Command::new("python3")
+        .arg(script)
+        .args(args)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "GitLab lifecycle fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated writable GitLab CE instance with fork creation enabled"]
+async fn lifecycle_creates_files_and_merges_a_disposable_fork_mr() {
+    use perch_core::{CommitMessage, MergeMethod};
+    use perch_forge::{ChangeStateAction, CreateChangeRequest, ForgeError, MergeOptions};
+    let (forge, fixture, _) = fixture();
+    let prepared: serde_json::Value =
+        serde_json::from_slice(&lifecycle_setup(&["prepare"])).unwrap();
+    let repo = fixture.repo;
+    let branch = prepared["head"].as_str().unwrap();
+    let base = prepared["base"].as_str().unwrap();
+    let fork = RepoKey::new(repo.host(), prepared["fork"].as_str().unwrap()).unwrap();
+    let sha = prepared["sha"].as_str().unwrap();
+    assert_eq!(forge.fork_root(&fork).await.unwrap(), repo);
+    forge.repository_size_kb(&repo).await.unwrap();
+    let files = forge.remote_files().unwrap();
+    let path = "src/space here.txt";
+    assert_eq!(files.read_file(&fork, sha, path).await.unwrap(), None);
+    let content = "long enough to wrap when base64 encoded: αβγ ".repeat(20);
+    let first = files
+        .commit_file(&fork, branch, sha, path, &content, "Add sample")
+        .await
+        .unwrap();
+    assert_eq!(
+        files
+            .read_file(&fork, &first, path)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(content.as_str())
+    );
+    let unrelated = files
+        .commit_file(
+            &fork,
+            branch,
+            &first,
+            "other.txt",
+            "other",
+            "Add other file",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        files
+            .commit_file(&fork, branch, &first, path, "stale", "Lost update")
+            .await,
+        Err(ForgeError::Conflict(_))
+    ));
+    let head = files
+        .commit_file(&fork, branch, &unrelated, path, "updated", "Update sample")
+        .await
+        .unwrap();
+    assert_ne!(head, unrelated);
+    assert_eq!(
+        files
+            .read_file(&fork, &head, path)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("updated")
+    );
+    assert!(matches!(
+        forge
+            .find_change_for_branch(&repo, &fork, branch, None)
+            .await
+            .unwrap(),
+        Conditional::Changed { value: None, .. }
+    ));
+    let pr = forge
+        .create_change_request(CreateChangeRequest {
+            repo: repo.clone(),
+            head_repo: Some(fork.clone()),
+            head_branch: branch.into(),
+            base_branch: base.into(),
+            title: "Perch fork lifecycle".into(),
+            body: "Initial description".into(),
+            draft: true,
+        })
+        .await
+        .unwrap();
+    let key = SubjectKey::new(repo.clone(), ItemKind::PullRequest, pr.number);
+    assert!(pr.draft);
+    assert_eq!(pr.head_repo.as_ref(), Some(&fork));
+    let selected = forge
+        .find_change_for_branch(&repo, &fork, branch, None)
+        .await
+        .unwrap();
+    let Conditional::Changed {
+        value: Some(found),
+        validator,
+    } = selected
+    else {
+        panic!("fork MR not found")
+    };
+    assert_eq!(found.number, key.number);
+    assert!(matches!(
+        forge
+            .find_change_for_branch(&repo, &fork, branch, validator.as_deref())
+            .await
+            .unwrap(),
+        Conditional::Unchanged
+    ));
+    let shadow = prepared["shadow"].as_u64().unwrap();
+    assert!(
+        matches!(forge.find_change_for_branch(&repo,&repo,branch,None).await.unwrap(),Conditional::Changed{value:Some(ref closed),..} if closed.number==shadow)
+    );
+    let issues = forge.issues().unwrap();
+    let issue = issues
+        .create_issue(perch_forge::CreateIssueRequest {
+            repo: repo.clone(),
+            title: format!("Perch lifecycle {branch}"),
+            body: "Initial issue body".into(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let issue_key = SubjectKey::new(repo.clone(), ItemKind::Issue, issue.number);
+    assert!(issues.viewer_issue_rights(&issue_key).await.unwrap().close);
+    let updated = issues
+        .update_issue(&issue_key, "New issue description")
+        .await
+        .unwrap();
+    assert_eq!(updated.body, "New issue description");
+    assert!(updated.updated_at.is_some());
+    assert_eq!(
+        issues.close_issue(&issue_key, None).await.unwrap().state,
+        "closed"
+    );
+    assert!(issues.viewer_issue_rights(&issue_key).await.unwrap().reopen);
+    assert_eq!(issues.reopen_issue(&issue_key).await.unwrap().state, "open");
+    issues.close_issue(&issue_key, None).await.unwrap();
+    let reviewer = env::var("GITLAB_TEST_REVIEWER").unwrap();
+    let candidates = forge
+        .requestable_reviewers(&key, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(candidates.iter().any(|user| user.login == reviewer));
+    assert!(forge
+        .set_requested_reviewers(
+            &key,
+            &[reviewer.clone(), "perch-nonexistent-user-918227".into()]
+        )
+        .await
+        .is_err());
+    perch_forge_conformance::assert_change_lifecycle(
+        &forge,
+        &key,
+        "Updated fork description",
+        &reviewer,
+    )
+    .await;
+    for draft in [false, true, false] {
+        forge.set_change_draft(&key, draft).await.unwrap();
+        let row = forge.fetch_change_request(&key).await.unwrap();
+        assert_eq!(row.draft, draft);
+        assert_eq!(
+            row.title.trim_start_matches("Draft: "),
+            "Perch fork lifecycle"
+        );
+    }
+    let opts = MergeOptions {
+        head_sha: head,
+        method: MergeMethod::Squash,
+        commit_message: Some(CommitMessage {
+            title: "Squashed fork change".into(),
+            body: "Custom body.".into(),
+        }),
+        auto_merge: false,
+        delete_source_branch: true,
+        admin_bypass: false,
+    };
+    assert!(matches!(
+        forge
+            .merge_change_request(
+                &key,
+                MergeOptions {
+                    method: MergeMethod::Rebase,
+                    ..opts.clone()
+                }
+            )
+            .await,
+        Err(ForgeError::Unsupported(_))
+    ));
+    assert!(matches!(
+        forge
+            .merge_change_request(
+                &key,
+                MergeOptions {
+                    admin_bypass: true,
+                    ..opts.clone()
+                }
+            )
+            .await,
+        Err(ForgeError::Unsupported(_))
+    ));
+    assert_eq!(
+        forge
+            .fetch_change_overview(&key)
+            .await
+            .unwrap()
+            .viewer_can_update_change,
+        Some(true)
+    );
+    let number = key.number.to_string();
+    lifecycle_setup(&["wait", &number]);
+    let result = perch_forge_conformance::assert_merge_contract(&forge, &key, opts).await;
+    lifecycle_setup(&[
+        "verify",
+        &number,
+        result.sha.as_deref().unwrap(),
+        "Squashed fork change\n\nCustom body.",
+    ]);
+    assert!(matches!(
+        forge
+            .find_change_for_branch(&repo, &fork, branch, None)
+            .await
+            .unwrap(),
+        Conditional::Changed { value: None, .. }
+    ));
+    forge
+        .set_change_state(
+            &SubjectKey::new(repo, ItemKind::PullRequest, shadow),
+            ChangeStateAction::Close,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the private CE lifecycle fixture and sibling project creation"]
+async fn fast_forward_and_squash_receipts_name_the_tip_reached_on_ce() {
+    let (forge, fixture, _) = fixture();
+    let prepared: serde_json::Value =
+        serde_json::from_slice(&lifecycle_setup(&["prepare-ff"])).unwrap();
+    let repo = RepoKey::new(fixture.repo.host(), prepared["repo"].as_str().unwrap()).unwrap();
+    let methods = [
+        perch_core::MergeMethod::Merge,
+        perch_core::MergeMethod::Squash,
+    ];
+    for (row, method) in prepared["requests"].as_array().unwrap().iter().zip(methods) {
+        let key = SubjectKey::new(
+            repo.clone(),
+            ItemKind::PullRequest,
+            row["iid"].as_u64().unwrap(),
+        );
+        let opts = perch_forge::MergeOptions {
+            method,
+            head_sha: row["head"].as_str().unwrap().into(),
+            commit_message: None,
+            delete_source_branch: false,
+            auto_merge: false,
+            admin_bypass: false,
+        };
+        let answer = perch_forge_conformance::assert_merge_contract(&forge, &key, opts).await;
+        lifecycle_setup(&[
+            "check-ff",
+            &key.number.to_string(),
+            answer.sha.as_deref().unwrap(),
+        ]);
+        assert!(matches!(
+            forge
+                .set_change_state(&key, perch_forge::ChangeStateAction::Close)
+                .await,
+            Err(perch_forge::ForgeError::Conflict(_)) | Err(perch_forge::ForgeError::Status { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the private CE lifecycle fixture and sibling project creation"]
+async fn auto_merge_confirms_the_request_while_a_pipeline_remains_pending() {
+    let (forge, fixture, _) = fixture();
+    let row: serde_json::Value =
+        serde_json::from_slice(&lifecycle_setup(&["prepare-queued"])).unwrap();
+    let repo = RepoKey::new(fixture.repo.host(), row["repo"].as_str().unwrap()).unwrap();
+    let key = SubjectKey::new(repo, ItemKind::PullRequest, row["iid"].as_u64().unwrap());
+    let opts = perch_forge::MergeOptions {
+        method: perch_core::MergeMethod::Merge,
+        head_sha: row["sha"].as_str().unwrap().into(),
+        commit_message: None,
+        delete_source_branch: false,
+        auto_merge: true,
+        admin_bypass: false,
+    };
+    let receipt = forge.merge_change_request(&key, opts).await;
+    lifecycle_setup(&["finish-queued", &key.number.to_string()]);
+    let receipt = receipt.unwrap();
+    assert!(!receipt.merged && receipt.sha.is_none());
+}

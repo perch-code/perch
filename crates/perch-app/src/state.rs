@@ -4779,6 +4779,8 @@ mod tests {
             merge_state: MergeState::Clean,
             review_decision: None,
             viewer_can_merge_as_admin: false,
+            viewer_can_merge: None,
+            viewer_can_update_change: None,
             viewer_permission: Some(RepositoryPermission::Write),
             squash_message: Default::default(),
             merge_message: Default::default(),

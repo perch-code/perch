@@ -1,6 +1,7 @@
 //! Turning a pull request into a checkout on disk.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cmd::{Git, Progress};
@@ -312,20 +313,26 @@ impl Drop for RemoveOnDrop<'_> {
     }
 }
 
+/// Missing object IDs obtained from a local promisor repository.
+pub struct MissingBlobs(Vec<u8>);
+
+#[derive(Clone)]
 pub struct Preparer {
+    target: Option<(RepoKey, Git)>,
+    sources: std::collections::BTreeMap<RepoKey, Git>,
     git: Git,
     store: Store,
     /// A repository's, held while its bare clone is made, so two callers
     /// that both find it missing do not clone into the same staging
     /// directory. Per repository: a large clone holds no other up.
-    cloning: KeyedMutex,
+    cloning: Arc<KeyedMutex>,
     /// A repository's, held while its home is fetched and moved, so a home
     /// brought up to date behind an open issue and one Start work needs do
     /// not race on its ref and its directory.
-    homes: KeyedMutex,
+    homes: Arc<KeyedMutex>,
     /// Repositories to clone without their history's file contents: see
     /// `clone_partially`.
-    partial: std::sync::Mutex<std::collections::HashSet<String>>,
+    partial: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Where the bare clone remembers its remote's default branch. A clone
@@ -348,6 +355,15 @@ fn remote_rejected_object(stderr: &str, oid: &str) -> bool {
     })
 }
 
+fn validate_branch(branch: &str) -> Result<(), Error> {
+    if branch.starts_with('-')
+        || perch_core::ChangeRefSpec::new(Some(format!("refs/heads/{branch}")), "").is_err()
+    {
+        return Err(Error::Parse("invalid Git branch name".into()));
+    }
+    Ok(())
+}
+
 fn validate_change_source(target: &RepoKey, spec: &perch_core::ChangeRefSpec) -> Result<(), Error> {
     if let Some(source) = spec.source_repo() {
         if source.host() != target.host() || source.is_local() {
@@ -363,12 +379,158 @@ fn validate_change_source(target: &RepoKey, spec: &perch_core::ChangeRefSpec) ->
 impl Preparer {
     pub fn new(store: Store, token: Option<String>) -> Self {
         Self {
+            target: None,
+            sources: Default::default(),
             git: Git::new(token),
             store,
-            cloning: KeyedMutex::new(),
-            homes: KeyedMutex::new(),
+            cloning: Arc::default(),
+            homes: Arc::default(),
             partial: Default::default(),
         }
+    }
+
+    /// Pin managed network operations to the repository and account chosen
+    /// for this action. Local git commands never inherit its credentials.
+    pub fn with_transport(
+        &self,
+        repo: &RepoKey,
+        transport: crate::RemoteTransport,
+    ) -> Result<Self, Error> {
+        let mut network = Git::new(None);
+        network.endpoint = Some(Arc::new(crate::transport::Endpoint::new(repo, transport)?));
+        Ok(Self {
+            target: Some((repo.clone(), network)),
+            sources: Default::default(),
+            git: Git::new(None),
+            ..self.clone()
+        })
+    }
+
+    pub fn with_source_transport(
+        &self,
+        repo: &RepoKey,
+        transport: crate::RemoteTransport,
+    ) -> Result<Self, Error> {
+        let Some((target, _)) = &self.target else {
+            return Err(Error::Parse(
+                "a fork transport requires a target repository".into(),
+            ));
+        };
+        if target.host() != repo.host() || target == repo {
+            return Err(Error::Parse("invalid change source repository".into()));
+        }
+        let mut network = Git::new(None);
+        network.endpoint = Some(Arc::new(crate::transport::Endpoint::new(repo, transport)?));
+        let mut bound = self.clone();
+        bound.sources.insert(repo.clone(), network);
+        Ok(bound)
+    }
+
+    fn network(&self, repo: &RepoKey) -> Result<&Git, Error> {
+        match &self.target {
+            Some((target, network)) if target == repo => Ok(network),
+            Some(_) => self
+                .sources
+                .get(repo)
+                .ok_or_else(|| Error::Parse(format!("no Git transport selected for {repo}"))),
+            None => Ok(&self.git),
+        }
+    }
+
+    pub fn clone_url(&self, repo: &RepoKey) -> Result<String, Error> {
+        match &self.network(repo)?.endpoint {
+            Some(endpoint) => Ok(endpoint.transport.clone_url.clone()),
+            None => default_clone_url(repo),
+        }
+    }
+
+    /// A persisted origin may use an old protocol or account. Network
+    /// operations use the exact URL selected by routing. Named alternatives
+    /// must resolve to it and local Git URL rewrite rules must agree.
+    async fn destination(
+        &self,
+        network: &Git,
+        cwd: Option<&Path>,
+        requested: &str,
+        push: bool,
+    ) -> Result<String, Error> {
+        if requested.is_empty()
+            || requested.starts_with('-')
+            || requested.contains(['\0', '\r', '\n'])
+        {
+            return Err(Error::Parse("invalid Git remote".into()));
+        }
+        let Some(endpoint) = &network.endpoint else {
+            return Ok(requested.to_string());
+        };
+        let expected = &endpoint.transport.clone_url;
+        let plain = Git::plain();
+        let equivalent_url = requested.contains("://")
+            && url::Url::parse(requested)
+                .is_ok_and(|u| u.as_str().trim_end_matches('/') == expected);
+        if requested != "origin" && requested != expected && !equivalent_url {
+            if !requested
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+            {
+                return Err(Error::Parse(
+                    "Git remote does not match the selected repository".into(),
+                ));
+            }
+            let mut args = vec!["remote", "get-url", "--all"];
+            if push {
+                args.push("--push")
+            }
+            args.extend(["--", requested]);
+            let actual = plain.run(cwd, args, QUERY_TIMEOUT).await?;
+            if actual.lines().collect::<Vec<_>>() != [expected.as_str()] {
+                return Err(Error::Parse(
+                    "Git remote does not match the selected repository".into(),
+                ));
+            }
+        }
+        let actual = if push {
+            // Git applies pushInsteadOf to explicit push URLs too.
+            let listing = plain
+                .run(
+                    cwd,
+                    [
+                        "-c",
+                        &format!("remote.perch-transport-check.url={expected}"),
+                        "remote",
+                        "-v",
+                    ],
+                    QUERY_TIMEOUT,
+                )
+                .await?;
+            let mut destinations = listing.lines().filter_map(|line| {
+                line.strip_prefix("perch-transport-check\t")?
+                    .strip_suffix(" (push)")
+            });
+            let first = destinations.next().unwrap_or("");
+            if destinations.next().is_some() {
+                return Err(Error::Parse("ambiguous Git push destination".into()));
+            }
+            first.to_string()
+        } else {
+            plain
+                .run(
+                    cwd,
+                    ["ls-remote", "--get-url", "--", expected],
+                    QUERY_TIMEOUT,
+                )
+                .await?
+        };
+        if actual.lines().collect::<Vec<_>>() != [expected.as_str()] {
+            return Err(Error::Parse(
+                "Git URL rewrite does not match the selected repository".into(),
+            ));
+        }
+        Ok(expected.clone())
+    }
+
+    fn selected_git(&self) -> &Git {
+        self.target.as_ref().map_or(&self.git, |(_, git)| git)
     }
 
     pub fn store(&self) -> &Store {
@@ -377,7 +539,9 @@ impl Preparer {
 
     /// Use this token for every git command from now on.
     pub fn set_token(&self, token: Option<String>) {
-        self.git.set_token(token);
+        if self.target.is_none() {
+            self.git.set_token(token);
+        }
     }
 
     /// Clone if needed, fetch the pull request, and put its head on
@@ -403,25 +567,23 @@ impl Preparer {
             .await
     }
 
-    /// Clone if needed and fetch a pull request's head and base, before
-    /// its head is known: the number and the base branch are all a fetch
-    /// needs. What it returns goes to `prepare_after`, which then fetches
-    /// again only if the head asked for is not the one fetched here.
+    /// Fetch the forge's change ref and base into the managed store. A named
+    /// change ref can be prefetched before its head OID is known.
     pub async fn prefetch(
         &self,
         id: &RepoKey,
         number: u64,
+        spec: &perch_core::ChangeRefSpec,
         base_ref: &str,
         mut on_step: impl FnMut(Step) + Send,
     ) -> Result<Prefetched, Error> {
+        validate_change_source(id, spec)?;
         let bare = self.ensure_bare(id, &mut on_step).await?;
         let previous = self
             .resolve(&bare, &format!("refs/perch/pull/{number}/head"))
             .await;
         on_step(Step::Fetching);
-        let spec = perch_core::ChangeRefSpec::github(number, "")
-            .map_err(|error| Error::Parse(error.to_string()))?;
-        self.fetch_change(id, &bare, "origin", number, &spec, base_ref)
+        self.fetch_change(id, &bare, "origin", number, spec, base_ref)
             .await?;
         Ok(Prefetched { previous })
     }
@@ -470,6 +632,8 @@ impl Preparer {
         mut on_step: impl FnMut(Step) + Send,
     ) -> Result<Checkout, Error> {
         validate_change_source(id, ref_spec)?;
+        validate_branch(branch)?;
+        validate_branch(base_ref)?;
         let head_sha = ref_spec.fallback_sha();
         let bare = self.ensure_bare(id, &mut on_step).await?;
         let previous = match prefetched {
@@ -521,10 +685,11 @@ impl Preparer {
                 // An archived worktree being restored: the branch is still
                 // here, so check it out as it is. The head check below
                 // brings it up to date.
+                self.fill_blobs(&bare, branch, &mut on_step).await?;
                 self.git
                     .run(
                         Some(&bare),
-                        ["worktree", "add", path.as_ref(), branch],
+                        ["worktree", "add", "--", path.as_ref(), branch],
                         WORKTREE_TIMEOUT,
                     )
                     .await?;
@@ -532,7 +697,15 @@ impl Preparer {
                 self.git
                     .run(
                         Some(&bare),
-                        ["worktree", "add", "-B", branch, path.as_ref(), head_sha],
+                        [
+                            "worktree",
+                            "add",
+                            "-B",
+                            branch,
+                            "--",
+                            path.as_ref(),
+                            head_sha,
+                        ],
                         WORKTREE_TIMEOUT,
                     )
                     .await?;
@@ -572,6 +745,7 @@ impl Preparer {
         if stale.is_some() {
             merge_base = self.merge_base(&bare, &base_local, &head_sha).await?;
         }
+        self.fill_blobs(&bare, &merge_base, &mut on_step).await?;
 
         Ok(Checkout {
             worktree,
@@ -611,41 +785,67 @@ impl Preparer {
         rev: &str,
         on_step: &mut (impl FnMut(Step) + Send),
     ) -> Result<(), Error> {
-        let promisor = self
-            .git
-            .run(
-                Some(repo),
-                ["config", "--get", "remote.origin.promisor"],
-                QUERY_TIMEOUT,
-            )
-            .await
-            .is_ok_and(|value| value.trim() == "true");
-        if !promisor {
-            return Ok(());
+        if let Some(missing) = self.missing_blobs(repo, &[rev]).await? {
+            self.fetch_missing_blobs(repo, missing, on_step).await?;
         }
-        // `--missing=print` lists what is not here rather than fetching it.
-        let listed = self
-            .git
-            .run(
-                Some(repo),
-                [
-                    "rev-list",
-                    "--objects",
-                    "--missing=print",
-                    &format!("{rev}^{{tree}}"),
-                ],
-                QUERY_TIMEOUT,
-            )
+        Ok(())
+    }
+
+    /// Look for missing contents locally before asking the engine for credentials.
+    /// Passing trees (not commit ranges) avoids traversing an entire history.
+    pub async fn missing_blobs(
+        &self,
+        repo: &Path,
+        revs: &[&str],
+    ) -> Result<Option<MissingBlobs>, Error> {
+        if revs.is_empty()
+            || !self
+                .git
+                .run(
+                    Some(repo),
+                    ["config", "--bool", "--get", "remote.origin.promisor"],
+                    QUERY_TIMEOUT,
+                )
+                .await
+                .is_ok_and(|value| value.trim() == "true")
+        {
+            return Ok(None);
+        }
+        let args = [
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "--end-of-options",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain(revs.iter().map(|rev| format!("{rev}^{{tree}}")))
+        .chain(std::iter::once("--".into()));
+        let listed = self.git.run(Some(repo), args, QUERY_TIMEOUT).await?;
+        let mut missing = Vec::new();
+        for oid in listed.lines().filter_map(|line| line.strip_prefix('?')) {
+            if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(Error::Parse("invalid missing Git object id".into()));
+            }
+            missing.extend_from_slice(oid.as_bytes());
+            missing.push(b'\n');
+        }
+        Ok((!missing.is_empty()).then_some(MissingBlobs(missing)))
+    }
+
+    /// Download promised blobs through the selected repository's transport.
+    /// File filters, diff drivers and checkout hooks run later, without it.
+    pub async fn fetch_missing_blobs(
+        &self,
+        repo: &Path,
+        missing: MissingBlobs,
+        mut on_step: impl FnMut(Step) + Send,
+    ) -> Result<(), Error> {
+        let network = self.selected_git();
+        let remote = self
+            .destination(network, Some(repo), "origin", false)
             .await?;
-        let missing: String = listed
-            .lines()
-            .filter_map(|line| line.strip_prefix('?'))
-            .map(|oid| format!("{oid}\n"))
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        self.git
+        network
             .run_with_progress_input(
                 Some(repo),
                 [
@@ -653,14 +853,15 @@ impl Preparer {
                     "fetch.negotiationAlgorithm=noop",
                     "fetch",
                     "--progress",
-                    "origin",
                     "--no-tags",
                     "--no-write-fetch-head",
                     "--recurse-submodules=no",
                     "--filter=blob:none",
                     "--stdin",
+                    "--",
+                    &remote,
                 ],
-                Some(missing.into_bytes()),
+                Some(missing.0),
                 CLONE_IDLE,
                 |p: Progress| {
                     on_step(Step::Downloading {
@@ -730,6 +931,8 @@ impl Preparer {
             return Err(Error::Io(format!("{} is in the way", staging.display())));
         }
         let _partial = RemoveOnDrop(&staging);
+        let network = self.selected_git();
+        let url = self.destination(network, None, url, false).await?;
         let args = [
             "clone".into(),
             "--no-checkout".into(),
@@ -738,7 +941,7 @@ impl Preparer {
             std::ffi::OsString::from(url),
             staging.clone().into_os_string(),
         ];
-        self.git
+        network
             .run_with_progress(None, args, CLONE_IDLE, |_: Progress| {})
             .await?;
         Git::plain()
@@ -758,6 +961,7 @@ impl Preparer {
         id: &RepoKey,
         mut on_step: impl FnMut(Step) + Send,
     ) -> Result<PathBuf, Error> {
+        let network = self.network(id)?;
         let bare = self.store.bare_path(id);
         if bare.join("HEAD").is_file() {
             return Ok(bare);
@@ -768,7 +972,9 @@ impl Preparer {
             return Ok(bare);
         }
 
-        let url = default_clone_url(id)?;
+        let url = self
+            .destination(network, None, &self.clone_url(id)?, false)
+            .await?;
         let parent = bare
             .parent()
             .expect("a bare path has a repository namespace");
@@ -788,9 +994,10 @@ impl Preparer {
         if self.clones_partially(id) {
             args.push("--filter=blob:none".to_string());
         }
+        args.push("--".into());
         args.push(url);
         args.push(staging.path().to_string_lossy().into_owned());
-        self.git
+        network
             .run_with_progress(None, args, CLONE_IDLE, |p: Progress| {
                 on_step(Step::Cloning {
                     phase: p.phase,
@@ -815,6 +1022,7 @@ impl Preparer {
     /// the fetch that follows would fail on it anyway and this says so
     /// sooner.
     pub async fn default_branch(&self, id: &RepoKey) -> Result<String, Error> {
+        let network = self.network(id)?;
         let bare = self.store.bare_path(id);
         let has_bare = self.store.has_bare_clone(id);
 
@@ -855,13 +1063,13 @@ impl Preparer {
         let (cwd, remote) = if has_bare {
             (Some(bare.as_path()), "origin".to_string())
         } else {
-            (None, default_clone_url(id)?)
+            (None, self.clone_url(id)?)
         };
-        let out = self
-            .git
+        let remote = self.destination(network, cwd, &remote, false).await?;
+        let out = network
             .run(
                 cwd,
-                ["ls-remote", "--symref", &remote, "HEAD"],
+                ["ls-remote", "--symref", "--", &remote, "HEAD"],
                 FETCH_TIMEOUT,
             )
             .await?;
@@ -898,24 +1106,12 @@ impl Preparer {
     /// left where it is with a log line; nothing here ever resets or removes
     /// a home.
     pub async fn ensure_home(&self, id: &RepoKey, default_branch: &str) -> Result<PathBuf, Error> {
+        validate_branch(default_branch)?;
         let bare = self.ensure_bare(id, |_| {}).await?;
         let _homes = self.homes.lock(id.canonical()).await;
         let fetched = home_ref(default_branch);
 
-        let fetch = self
-            .git
-            .run(
-                Some(&bare),
-                [
-                    "fetch".to_string(),
-                    "--no-tags".to_string(),
-                    "origin".to_string(),
-                    format!("+refs/heads/{default_branch}:{fetched}"),
-                ],
-                FETCH_TIMEOUT,
-            )
-            .await;
-        if let Err(e) = fetch {
+        if let Err(e) = self.fetch_home_ref(&bare, default_branch).await {
             // The branch may be gone, renamed on GitHub: the next open asks
             // the remote again rather than repeating what it remembered.
             let _ = self
@@ -951,7 +1147,15 @@ impl Preparer {
             self.git
                 .run(
                     Some(&bare),
-                    ["worktree", "add", "-B", default_branch, &path, &fetched],
+                    [
+                        "worktree",
+                        "add",
+                        "-B",
+                        default_branch,
+                        "--",
+                        &path,
+                        &fetched,
+                    ],
                     WORKTREE_TIMEOUT,
                 )
                 .await?;
@@ -1068,14 +1272,15 @@ impl Preparer {
     /// listing them does not clone.
     pub async fn remote_bases(&self, id: &RepoKey, base: &str) -> Result<Vec<BaseBranch>, Error> {
         let bare = self.store.bare_path(id);
+        let network = self.network(id)?;
         let (cwd, remote) = if self.store.has_bare_clone(id) {
             (Some(bare.as_path()), "origin".to_string())
         } else {
-            (None, default_clone_url(id)?)
+            (None, self.clone_url(id)?)
         };
-        let out = self
-            .git
-            .run(cwd, ["ls-remote", "--heads", &remote], FETCH_TIMEOUT)
+        let remote = self.destination(network, cwd, &remote, false).await?;
+        let out = network
+            .run(cwd, ["ls-remote", "--heads", "--", &remote], FETCH_TIMEOUT)
             .await?;
         let mut names: Vec<&str> = out
             .lines()
@@ -1099,18 +1304,19 @@ impl Preparer {
     /// whatever SSH the reader has set, so a key that wants a passphrase
     /// or a host not yet known fails the fetch instead of waiting.
     pub async fn fetch_branch(&self, repo: &Path, remote: &str, branch: &str) -> Result<(), Error> {
+        validate_branch(branch)?;
+        validate_branch(remote)?;
         let plain = Git::plain();
-        let ssh = batch_ssh(&plain, repo).await;
         plain
-            .run_env(
+            .run(
                 Some(repo),
                 [
                     "fetch".to_string(),
                     "--no-tags".to_string(),
+                    "--".to_string(),
                     remote.to_string(),
                     format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}"),
                 ],
-                &[("GIT_SSH_COMMAND", std::ffi::OsStr::new(&ssh))],
                 FETCH_TIMEOUT,
             )
             .await?;
@@ -1134,20 +1340,28 @@ impl Preparer {
         own_credentials: bool,
     ) -> Result<(), PushError> {
         let refspec = format!("HEAD:refs/heads/{branch}");
+        validate_branch(branch).map_err(PushError::from_git)?;
         let pushed = if own_credentials {
             let plain = Git::plain();
-            let ssh = batch_ssh(&plain, worktree).await;
             plain
-                .run_env(
+                .run(
                     Some(worktree),
-                    ["push", "--set-upstream", remote, &refspec],
-                    &[("GIT_SSH_COMMAND", std::ffi::OsStr::new(&ssh))],
+                    ["push", "--set-upstream", "--", remote, &refspec],
                     FETCH_TIMEOUT,
                 )
                 .await
         } else {
-            self.git
-                .run(Some(worktree), ["push", remote, &refspec], FETCH_TIMEOUT)
+            let network = self.selected_git();
+            let remote = self
+                .destination(network, Some(worktree), remote, true)
+                .await
+                .map_err(PushError::from_git)?;
+            network
+                .run(
+                    Some(worktree),
+                    ["push", "--", &remote, &refspec],
+                    FETCH_TIMEOUT,
+                )
                 .await
         };
         pushed.map(|_| ()).map_err(PushError::from_git)
@@ -1171,13 +1385,19 @@ impl Preparer {
     /// Fetch a branch of the store's clone's `origin` into
     /// `refs/perch/home/<branch>`, where a cut starts from.
     pub async fn fetch_home_ref(&self, bare: &Path, branch: &str) -> Result<(), Error> {
-        self.git
+        validate_branch(branch)?;
+        let network = self.selected_git();
+        let remote = self
+            .destination(network, Some(bare), "origin", false)
+            .await?;
+        network
             .run(
                 Some(bare),
                 [
                     "fetch".to_string(),
                     "--no-tags".to_string(),
-                    "origin".to_string(),
+                    "--".to_string(),
+                    remote,
                     format!("+refs/heads/{branch}:{}", home_ref(branch)),
                 ],
                 FETCH_TIMEOUT,
@@ -1488,6 +1708,7 @@ impl Preparer {
                     "rev-parse",
                     "--verify",
                     "--quiet",
+                    "--end-of-options",
                     &format!("{name}^{{commit}}"),
                 ],
                 QUERY_TIMEOUT,
@@ -1550,6 +1771,10 @@ impl Preparer {
         base_ref: &str,
     ) -> Result<(), Error> {
         validate_change_source(target, spec)?;
+        validate_branch(base_ref)?;
+        let network = self.network(target)?;
+        let remote = self.destination(network, Some(bare), from, false).await?;
+        let from = remote.as_str();
         let fetch = |head: &str| {
             [
                 "fetch".to_string(),
@@ -1564,8 +1789,7 @@ impl Preparer {
         };
         match spec.primary_ref() {
             Some(primary_ref) => {
-                let fetched = self
-                    .git
+                let fetched = network
                     .run(Some(bare), fetch(primary_ref), FETCH_TIMEOUT)
                     .await;
                 match fetched {
@@ -1574,7 +1798,7 @@ impl Preparer {
                             && stderr
                                 .contains(&format!("couldn't find remote ref {primary_ref}")) =>
                     {
-                        self.git
+                        network
                             .run(Some(bare), fetch(spec.fallback_sha()), FETCH_TIMEOUT)
                             .await?;
                     }
@@ -1584,8 +1808,7 @@ impl Preparer {
                 }
             }
             None => {
-                if let Err(error) = self
-                    .git
+                if let Err(error) = network
                     .run(Some(bare), fetch(spec.fallback_sha()), FETCH_TIMEOUT)
                     .await
                 {
@@ -1603,7 +1826,7 @@ impl Preparer {
                         return Err(error);
                     }
                     if source == target {
-                        self.git
+                        network
                             .run(
                                 Some(bare),
                                 fetch(&format!("refs/heads/{branch}")),
@@ -1612,7 +1835,7 @@ impl Preparer {
                             .await?;
                         return Ok(());
                     }
-                    self.git
+                    network
                         .run(
                             Some(bare),
                             [
@@ -1630,14 +1853,21 @@ impl Preparer {
                             FETCH_TIMEOUT,
                         )
                         .await?;
-                    self.git
+                    let (source_git, url) = if self.target.is_some() {
+                        let git = self.network(source)?;
+                        let url = self.destination(git, Some(bare), "origin", false).await?;
+                        (git, url)
+                    } else {
+                        (&self.git, default_clone_url(source)?)
+                    };
+                    source_git
                         .run(
                             Some(bare),
                             [
                                 "fetch",
                                 "--no-tags",
                                 "--",
-                                &default_clone_url(source)?,
+                                &url,
                                 &format!("+refs/heads/{branch}:refs/perch/pull/{number}/head"),
                             ],
                             FETCH_TIMEOUT,
@@ -1877,50 +2107,27 @@ impl Preparer {
     }
 }
 
-/// `GIT_SSH_COMMAND` for a command in one of the reader's clones: the SSH
-/// they have set, in batch mode, so a key that wants a passphrase or a host
-/// not yet known fails the command instead of waiting on a prompt nobody
-/// can see. It goes in the environment because there it outranks every
-/// other way of setting SSH, as a `-c core.sshCommand` would not.
-async fn batch_ssh(plain: &Git, repo: &Path) -> String {
-    let var = |name| std::env::var(name).ok().filter(|s| !s.is_empty());
-    let command = match var("GIT_SSH_COMMAND") {
-        Some(command) => Some(command),
-        None => plain
-            .run(
-                Some(repo),
-                ["config", "--get", "core.sshCommand"],
-                QUERY_TIMEOUT,
-            )
-            .await
-            .map(|s| s.trim().to_string())
-            .ok()
-            .filter(|s| !s.is_empty()),
-    };
-    batch_ssh_command(command, var("GIT_SSH"))
-}
-
 /// The SSH git would pick, in its own order: a command, from
 /// `GIT_SSH_COMMAND` or `core.sshCommand`, then a `GIT_SSH` program, then
 /// `ssh`, with batch mode added. A `GIT_SSH` program is run as it is, with
-/// no shell, so it is quoted as one word; one that is not OpenSSH's
-/// `ssh`, such as PuTTY's `plink` or a wrapper, may not take `-o`, and is
-/// left as it is: git's prompt is off and its stdin empty either way.
-fn batch_ssh_command(command: Option<String>, program: Option<String>) -> String {
-    if let Some(command) = command {
+/// no shell, so quote it as one word and use the batch flag for its dialect.
+pub(crate) fn batch_ssh_command(command: Option<String>, program: Option<String>) -> String {
+    if let Some(command) = command.filter(|arg| !arg.trim().is_empty()) {
         return format!("{command} -o BatchMode=yes");
     }
-    let Some(program) = program else {
+    let Some(program) = program.filter(|arg| !arg.trim().is_empty()) else {
         return "ssh -o BatchMode=yes".to_string();
     };
     let quoted = format!("'{}'", program.replace('\'', r"'\''"));
-    let name = Path::new(&program)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_ascii_lowercase());
-    if name.as_deref() == Some("ssh") {
-        format!("{quoted} -o BatchMode=yes")
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&program)
+        .to_ascii_lowercase();
+    if matches!(name.trim_end_matches(".exe"), "plink" | "tortoiseplink") {
+        format!("{quoted} -batch")
     } else {
-        quoted
+        format!("{quoted} -o BatchMode=yes")
     }
 }
 
@@ -2297,6 +2504,14 @@ mod tests {
         let some = |s: &str| Some(s.to_string());
         assert_eq!(batch_ssh_command(None, None), "ssh -o BatchMode=yes");
         assert_eq!(
+            batch_ssh_command(some("  "), some("\t")),
+            "ssh -o BatchMode=yes"
+        );
+        assert_eq!(
+            batch_ssh_command(some(" "), some("/opt/ssh")),
+            "'/opt/ssh' -o BatchMode=yes"
+        );
+        assert_eq!(
             batch_ssh_command(some("ssh -i ~/.ssh/work"), some("/usr/bin/other")),
             "ssh -i ~/.ssh/work -o BatchMode=yes"
         );
@@ -2307,7 +2522,7 @@ mod tests {
         );
         assert_eq!(
             batch_ssh_command(None, some(r"C:\PuTTY\plink.exe")),
-            r"'C:\PuTTY\plink.exe'"
+            r"'C:\PuTTY\plink.exe' -batch"
         );
     }
 
@@ -2315,7 +2530,10 @@ mod tests {
     /// outranks a `GIT_SSH_COMMAND` of the reader's own.
     #[tokio::test]
     async fn a_fetch_from_a_clone_runs_its_ssh_in_batch_mode() {
-        if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+        if ["GIT_SSH_COMMAND", "GIT_SSH"]
+            .iter()
+            .any(|key| std::env::var(key).is_ok_and(|s| !s.trim().is_empty()))
+        {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

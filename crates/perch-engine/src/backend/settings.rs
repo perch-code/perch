@@ -451,7 +451,8 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     // A root's identity is read off its remotes on the hosts, and its
     // branches with it; a root added, moved or given another base has
     // branches and worktrees no scan has listed yet.
-    let rescan = before.configured_hosts() != running.configured_hosts()
+    let rescan = before.github_host != running.github_host
+        || before.forge != running.forge
         || scanned(&before) != scanned(&running);
     {
         let ctx = ctx.clone();

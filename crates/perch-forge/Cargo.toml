@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 perch-core = { path = "../perch-core" }
 perch-http = { path = "../perch-http" }
+url = "2"
+percent-encoding = "2"
 futures-util = "0.3"
 tracing.workspace = true
 thiserror.workspace = true

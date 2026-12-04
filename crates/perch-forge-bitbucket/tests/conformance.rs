@@ -137,6 +137,28 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         forge.fetch_change_request(&mismatch).await,
         Err(perch_forge::ForgeError::Decode(_))
     ));
+    assert!(matches!(
+        forge
+            .set_change_state(&subject, perch_forge::ChangeStateAction::Reopen)
+            .await,
+        Err(perch_forge::ForgeError::Unsupported(_))
+    ));
+    assert!(matches!(
+        forge
+            .merge_change_request(
+                &subject,
+                perch_forge::MergeOptions {
+                    head_sha: pr.head_sha.clone(),
+                    method: perch_core::MergeMethod::Squash,
+                    commit_message: None,
+                    auto_merge: false,
+                    delete_source_branch: false,
+                    admin_bypass: false,
+                }
+            )
+            .await,
+        Err(perch_forge::ForgeError::Unsupported(_))
+    ));
     let forbidden = SubjectKey::new(subject.repo.clone(), ItemKind::PullRequest, 8);
     let states = forge
         .fetch_subject_states(&[mismatch, forbidden, subject.clone(), subject.clone()])
@@ -198,6 +220,21 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
             .as_str(),
         "bitbucket.internal.example/Fork/Worker"
     );
+    let mut corporate = cfg;
+    corporate.host = "bb.example:8443".into();
+    corporate.ssh_user = Some("vcs".into());
+    let forge = BitbucketForge::from_config(&corporate).unwrap();
+    let repo = RepoKey::new(&corporate.host, "PROJ/Repo").unwrap();
+    for (protocol, expected) in [
+        (
+            GitProtocol::Https,
+            "https://bb.example:8443/scm/PROJ/Repo.git",
+        ),
+        (GitProtocol::Ssh, "ssh://vcs@bb.example:7999/PROJ/Repo.git"),
+    ] {
+        assert_eq!(forge.clone_url(&repo, protocol), expected);
+        assert_eq!(forge.parse_remote_url(expected).as_ref(), Some(&repo));
+    }
     server.abort();
 }
 

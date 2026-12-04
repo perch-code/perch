@@ -10,10 +10,17 @@ use super::Ctx;
 
 #[derive(Default)]
 pub(super) struct Reads {
+    branches: Mutex<VecDeque<BranchValidator>>,
     pulls: Responses<PullRequest>,
     discussions: Responses<Discussion>,
 }
 
+struct BranchValidator {
+    key: (RepoKey, RepoKey, String),
+    owner: Weak<dyn Forge>,
+    version: CredentialVersion,
+    tag: String,
+}
 type Responses<T> = Mutex<Entries<T>>;
 
 struct Entries<T> {
@@ -49,6 +56,42 @@ impl<T> Entries<T> {
 }
 
 impl Reads {
+    pub(super) fn branch_tag(
+        &self,
+        key: &(RepoKey, RepoKey, String),
+        forge: &Arc<dyn Forge>,
+    ) -> Option<String> {
+        let version = forge.credential_version()?;
+        self.branches
+            .lock()
+            .ok()?
+            .iter()
+            .find(|b| {
+                &b.key == key && b.owner.ptr_eq(&Arc::downgrade(forge)) && b.version == version
+            })
+            .map(|b| b.tag.clone())
+    }
+    // Only an empty response can be reused without retaining its body. A
+    // confirmed PR may need attaching again after a local item is removed.
+    pub(super) fn remember_missing_branch(
+        &self,
+        key: &(RepoKey, RepoKey, String),
+        forge: &Arc<dyn Forge>,
+        version: CredentialVersion,
+        tag: String,
+    ) {
+        if let Ok(mut entries) = self.branches.lock() {
+            entries.retain(|b| &b.key != key && b.owner.strong_count() > 0);
+            entries.push_front(BranchValidator {
+                key: key.clone(),
+                owner: Arc::downgrade(forge),
+                version,
+                tag,
+            });
+            entries.truncate(512);
+        }
+    }
+
     pub(super) fn forget(&self, key: &SubjectKey) {
         self.pulls
             .lock()
@@ -113,7 +156,7 @@ impl<'a> Reader<'a> {
         .await
     }
 
-    fn current(&self) -> bool {
+    pub(super) fn current(&self) -> bool {
         self.ctx
             .forges
             .read()

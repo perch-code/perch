@@ -68,12 +68,20 @@ pub struct GitLabMergeRequest {
     pub reviewers: Vec<GitLabUser>,
     #[serde(default)]
     pub detailed_merge_status: Option<String>,
+    pub merge_status: Option<String>,
+    pub user: Option<GitLabMergePermissions>,
+    pub allow_collaboration: Option<bool>,
     #[serde(default)]
     pub has_conflicts: bool,
     #[serde(default)]
     pub user_notes_count: u32,
     #[serde(default)]
     pub references: Option<GitLabReferences>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabMergePermissions {
+    pub can_merge: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,11 +214,12 @@ pub fn build_overview(
     approvals: Option<&GitLabApprovals>,
     reviewers: &[GitLabReviewer],
     checks: Checks,
+    can_update: bool,
 ) -> PullRequestOverview {
     let status = mr.detailed_merge_status.as_deref().unwrap_or("");
     let mergeable = if mr.has_conflicts || status == "conflict" {
         MergeableState::Conflicting
-    } else if status == "mergeable" {
+    } else if status == "mergeable" || mr.merge_status.as_deref() == Some("can_be_merged") {
         MergeableState::Mergeable
     } else {
         MergeableState::Unknown
@@ -271,11 +280,13 @@ pub fn build_overview(
         },
         review_decision,
         viewer_can_merge_as_admin: false,
+        viewer_can_merge: Some(mr.user.as_ref().is_some_and(|user| user.can_merge)),
+        viewer_can_update_change: Some(can_update),
         viewer_permission: None,
         squash_message: perch_core::CommitMessage::default(),
         merge_message: perch_core::CommitMessage::default(),
         cross_repository: matches!((mr.source_project_id, mr.target_project_id), (Some(source), Some(target)) if source != target),
-        maintainer_can_modify: true,
+        maintainer_can_modify: mr.allow_collaboration.unwrap_or(false),
         checks,
     }
 }

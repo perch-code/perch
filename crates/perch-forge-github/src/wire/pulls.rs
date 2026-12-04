@@ -472,6 +472,8 @@ impl PullRequestOverviewAccumulator {
             merge_state: self.latest.merge_state,
             review_decision: self.latest.review_decision,
             viewer_can_merge_as_admin: self.latest.viewer_can_merge_as_admin,
+            viewer_can_merge: None,
+            viewer_can_update_change: None,
             viewer_permission: self.latest.viewer_permission,
             allowed_merge_methods: self.latest.allowed_merge_methods,
             checks: checks_from_contexts(self.latest.check_state, self.check_contexts),

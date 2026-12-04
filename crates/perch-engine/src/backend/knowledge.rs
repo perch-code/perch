@@ -242,12 +242,12 @@ impl Catalog {
         }
     }
 
-    fn write_index(&mut self, repo: &Path) -> io::Result<()> {
+    fn write_index(&mut self, root: &Path, repo: &Path) -> io::Result<()> {
         let entries = &self.repos[repo];
         if entries.is_empty() {
             // The exporter may not have reached this repository yet on
             // startup. Prune only if no item directory is there.
-            prune_repo(repo)?;
+            prune_repo(root, repo)?;
             self.repos.remove(repo);
         } else {
             let mut contents = String::from("# Perch items\n\n");
@@ -255,18 +255,18 @@ impl Catalog {
                 let _ = writeln!(contents, "{}", entry.line);
             }
             write_file(&repo.join("INDEX.md"), &contents)?;
-            prune_repo(repo)?;
+            prune_repo(root, repo)?;
         }
         self.changed_repos.remove(repo);
         Ok(())
     }
 
-    fn write_indexes(&mut self, missing_only: bool) {
+    fn write_indexes(&mut self, root: &Path, missing_only: bool) {
         for repo in self.changed_repos.clone() {
             if missing_only && repo.join("INDEX.md").is_file() {
                 continue;
             }
-            if let Err(error) = self.write_index(&repo) {
+            if let Err(error) = self.write_index(root, &repo) {
                 warn_path(&repo.join("INDEX.md"), error);
             }
         }
@@ -376,12 +376,13 @@ impl Archive {
                     || (rebuilding_history && history.is_empty()))
             {
                 let shared = self.shared.clone();
+                let root = self.root.clone();
                 tokio::task::spawn_blocking(move || {
                     shared
                         .catalog
                         .lock()
                         .expect("archive catalog")
-                        .write_indexes(false);
+                        .write_indexes(&root, false);
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -435,7 +436,7 @@ impl Archive {
             // History can arrive faster than each full repository index
             // can be rewritten. Put a new repository on disk promptly,
             // and let the outer loop batch updates to existing indexes.
-            catalog.write_indexes(kind == ExportBatch::History);
+            catalog.write_indexes(&archive.root, kind == ExportBatch::History);
             if kind == ExportBatch::Startup {
                 catalog.startup_complete = false;
                 match cache.read_snapshot(|cache| stored_places(&archive.root, cache)) {
@@ -619,7 +620,7 @@ impl Archive {
             }
             catalog.remove_item(&item.id, current);
             if catalog.startup_complete {
-                catalog.write_indexes(false);
+                catalog.write_indexes(&archive.root, false);
             }
         })
         .await
@@ -666,7 +667,7 @@ impl Ctx {
             }
             if let Err(error) = ensure_dir(&place.repo).and_then(|()| {
                 if !place.repo.join("INDEX.md").is_file() {
-                    catalog.write_index(&place.repo)?;
+                    catalog.write_index(&archive.root, &place.repo)?;
                 }
                 Ok(())
             }) {
@@ -873,7 +874,11 @@ fn existing_knowledge_dir(
     })
 }
 
-fn prune_repo(repo: &Path) -> io::Result<()> {
+fn prune_repo(root: &Path, repo: &Path) -> io::Result<()> {
+    let boundary = root.join("knowledge/perch/repos");
+    if repo == boundary || !repo.starts_with(&boundary) {
+        return Err(io::Error::other("repository outside knowledge archive"));
+    }
     for kind in ITEM_KINDS {
         remove_empty_dir(&repo.join(kind))?;
     }
@@ -885,9 +890,8 @@ fn prune_repo(repo: &Path) -> io::Result<()> {
         matches!(std::fs::symlink_metadata(repo.join(kind)), Err(error) if error.kind() == io::ErrorKind::NotFound)
     }) {
         perch_knowledge::remove_file(&index)?;
-        remove_empty_dir(repo)?;
-        if let Some(owner) = repo.parent() {
-            remove_empty_dir(owner)?;
+        for dir in repo.ancestors().take_while(|dir| *dir != boundary) {
+            remove_empty_dir(dir)?;
         }
     }
     Ok(())
@@ -1300,6 +1304,21 @@ dir = "missing"
                 None
             );
         }
+    }
+
+    #[test]
+    fn pruning_legacy_namespaces_stops_at_the_archive_and_keeps_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let repos = temp.path().join("knowledge/perch/repos");
+        let stale = repos.join("host/group/deep/subgroup/old");
+        let sibling = repos.join("host/group/other/INDEX.md");
+        std::fs::create_dir_all(stale.join("issues")).unwrap();
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::write(&sibling, "other repository").unwrap();
+        prune_repo(temp.path(), &stale).unwrap();
+        assert!(!repos.join("host/group/deep").exists());
+        assert!(sibling.is_file());
+        assert!(prune_repo(temp.path(), &repos).is_err());
     }
 
     #[tokio::test]

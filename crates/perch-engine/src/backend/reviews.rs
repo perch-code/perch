@@ -742,7 +742,7 @@ pub(super) async fn open_snapshot(ctx: &Ctx, group_id: &str, request_id: u64) {
                 stale: None,
             };
             let files = Arc::new(
-                super::scoped_files(&ctx.preparer, &checkout, &scope)
+                super::scoped_files(ctx, None, &checkout, &scope)
                     .await
                     .map_err(|error| error.to_string())?,
             );

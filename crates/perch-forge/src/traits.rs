@@ -1,5 +1,6 @@
 //! Core `Forge` trait and optional capability sub-traits.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -121,6 +122,16 @@ pub struct MergeOptions {
     pub commit_message: Option<CommitMessage>,
     pub auto_merge: bool,
     pub delete_source_branch: bool,
+    /// Explicit consent to use the viewer's authority to bypass branch rules.
+    #[serde(default)]
+    pub admin_bypass: bool,
+}
+
+/// The description and subject timestamp accepted by a forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedDescription {
+    pub body: String,
+    pub updated_at: Option<Timestamp>,
 }
 
 /// State transition for a pull/merge request or issue.
@@ -269,9 +280,34 @@ pub trait Forge: Send + Sync {
         spec.with_source(source.clone(), &pull.head_ref)
     }
     fn template_paths(&self, kind: ItemKind) -> &'static [&'static str];
-    fn git_credential_username(&self) -> &'static str;
+    fn git_credential_username(&self) -> Option<Cow<'_, str>>;
+    fn fork_root<'a>(&'a self, _repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("fork root")) })
+    }
+    /// Check the owning connection before following a fork to another project.
+    /// Single-project endpoints may return the root directly.
+    fn fork_root_within<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        _owns: &'a (dyn Fn(&RepoKey) -> bool + Sync),
+    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        self.fork_root(repo)
+    }
+    fn repository_size_kb<'a>(
+        &'a self,
+        _repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<u64, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("repository size")) })
+    }
 
     // --- Auth & Viewer ---
+
+    /// Credentials for the repository-scoped Git HTTPS transport.
+    fn git_http_credentials(
+        &self,
+    ) -> BoxFuture<'_, Result<perch_http::ResolvedCredentials, ForgeError>> {
+        Box::pin(async { Ok(Default::default()) })
+    }
 
     /// A revision is meaningful only for this forge client.
     fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
@@ -295,6 +331,9 @@ pub trait Forge: Send + Sync {
         &'a self,
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<PullRequest, ForgeError>>;
+
+    /// Invalidate the read cached before a successful push, including in-flight reads.
+    fn forget_change_request(&self, _key: &SubjectKey) {}
 
     /// The validator belongs to the same provider connection and subject.
     fn fetch_change_request_conditional<'a>(
@@ -394,6 +433,14 @@ pub trait Forge: Send + Sync {
         req: CreateChangeRequest,
     ) -> BoxFuture<'_, Result<PullRequest, ForgeError>>;
 
+    fn update_change_request<'a>(
+        &'a self,
+        _key: &'a SubjectKey,
+        _body: &'a str,
+    ) -> BoxFuture<'a, Result<UpdatedDescription, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("update change request")) })
+    }
+
     fn merge_change_request<'a>(
         &'a self,
         key: &'a SubjectKey,
@@ -404,7 +451,7 @@ pub trait Forge: Send + Sync {
         &'a self,
         key: &'a SubjectKey,
         action: ChangeStateAction,
-    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+    ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>>;
 
     fn set_change_draft<'a>(
         &'a self,
@@ -412,11 +459,78 @@ pub trait Forge: Send + Sync {
         draft: bool,
     ) -> BoxFuture<'a, Result<(), ForgeError>>;
 
+    /// Replace the complete set of individual reviewer requests. An empty set
+    /// clears them. Team requests remain untouched.
     fn set_requested_reviewers<'a>(
         &'a self,
         key: &'a SubjectKey,
         reviewers: &'a [String],
     ) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    /// Change one requested user without discarding other requests.
+    fn change_requested_reviewer<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        login: &'a str,
+        request: bool,
+    ) -> BoxFuture<'a, Result<perch_core::RequestedReviewers, ForgeError>> {
+        Box::pin(async move {
+            if login.trim().is_empty() {
+                return Err(ForgeError::InvalidRequest("empty reviewer login".into()));
+            }
+            let version = self.credential_version();
+            let pull = self.fetch_change_request(key).await?;
+            if self.credential_version() != version {
+                return Err(ForgeError::Conflict(
+                    "forge credentials changed during reviewer lookup".into(),
+                ));
+            }
+            let mut users = pull.requested_reviewers;
+            let had = users.iter().any(|u| u.login.eq_ignore_ascii_case(login));
+            if request != had {
+                if request {
+                    users.push(perch_core::Reviewer {
+                        login: login.to_string(),
+                        avatar_url: String::new(),
+                    });
+                } else {
+                    users.retain(|u| !u.login.eq_ignore_ascii_case(login));
+                }
+                let logins = users.iter().map(|u| u.login.clone()).collect::<Vec<_>>();
+                self.set_requested_reviewers(key, &logins).await?;
+                let fresh = self
+                    .fetch_change_request(key)
+                    .await
+                    .ok()
+                    .filter(|_| self.credential_version() == version);
+                if let Some(fresh) = fresh {
+                    return Ok(perch_core::RequestedReviewers {
+                        requested_reviewers: fresh.requested_reviewers,
+                        review_requested: fresh.review_requested,
+                        updated_at: fresh.updated_at,
+                    });
+                }
+            }
+            Ok(perch_core::RequestedReviewers {
+                review_requested: if had == request {
+                    pull.review_requested
+                } else {
+                    !users.is_empty()
+                },
+                requested_reviewers: users,
+                updated_at: pull.updated_at,
+            })
+        })
+    }
+
+    /// Users eligible for the picker, or None when the viewer cannot request them.
+    fn requestable_reviewers<'a>(
+        &'a self,
+        _key: &'a SubjectKey,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
+        Box::pin(async { Ok(None) })
+    }
 
     // --- Discussions & Comments ---
 
@@ -563,6 +677,14 @@ pub trait IssueForge: Send + Sync {
     ) -> BoxFuture<'a, Result<IssueRead, ForgeError>>;
 
     fn create_issue(&self, req: CreateIssueRequest) -> BoxFuture<'_, Result<Issue, ForgeError>>;
+
+    fn update_issue<'a>(
+        &'a self,
+        _key: &'a SubjectKey,
+        _body: &'a str,
+    ) -> BoxFuture<'a, Result<UpdatedDescription, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("update issue")) })
+    }
 
     fn close_issue<'a>(
         &'a self,

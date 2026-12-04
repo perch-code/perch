@@ -111,6 +111,12 @@ pub struct PullRequestOverview {
     /// `viewerCanMergeAsAdmin`, which covers classic branch protection
     /// only, or a bypass on every ruleset with a rule on the base branch.
     pub viewer_can_merge_as_admin: bool,
+    /// An explicit per-change merge permission, when the forge supplies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_can_merge: Option<bool>,
+    /// Authoritative permission for changing draft or open/closed state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_can_update_change: Option<bool>,
     pub viewer_permission: Option<RepositoryPermission>,
     pub allowed_merge_methods: MergeMethods,
     pub checks: Checks,
@@ -129,6 +135,22 @@ pub struct PullRequestOverview {
 }
 
 impl PullRequestOverview {
+    /// Some forges grant permission to merge a protected target branch
+    /// independently of the reader's general access to the repository.
+    pub fn may_merge(&self) -> bool {
+        self.viewer_can_merge.unwrap_or(
+            self.viewer_can_merge_as_admin
+                || matches!(
+                    self.viewer_permission,
+                    Some(
+                        RepositoryPermission::Admin
+                            | RepositoryPermission::Maintain
+                            | RepositoryPermission::Write
+                    )
+                ),
+        )
+    }
+
     /// Whether the viewer may push to the head branch, whoever opened it:
     /// write access to the repository and, for a branch on a fork, its
     /// author's leave for maintainers to edit it.

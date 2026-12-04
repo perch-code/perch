@@ -804,6 +804,8 @@ mod tests {
             merge_state: perch_core::MergeState::Clean,
             review_decision: None,
             viewer_can_merge_as_admin: false,
+            viewer_can_merge: None,
+            viewer_can_update_change: None,
             viewer_permission: Some(perch_core::RepositoryPermission::Admin),
             allowed_merge_methods: Default::default(),
             checks: perch_core::Checks {

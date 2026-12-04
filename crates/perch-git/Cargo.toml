@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 perch-core = { path = "../perch-core" }
 percent-encoding = "2"
+url = "2"
 tempfile = "3"
 thiserror.workspace = true
 serde.workspace = true
@@ -19,6 +20,7 @@ imara-diff = "0.1"
 ignore = "0.4"
 
 [dev-dependencies]
-perch-github = { path = "../perch-github" }
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 anyhow.workspace = true
 tokio = { version = "1", features = ["full"] }

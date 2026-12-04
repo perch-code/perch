@@ -1205,54 +1205,22 @@ fn closes_from_composer(state: ReviewState) -> bool {
 /// open and GitHub says the reader may close it, or, until it says, the
 /// reader wrote it. Tracked.
 fn issue_close_offered(app: AppState, state: ReviewState) -> bool {
-    if !closes_from_composer(state) {
-        return false;
-    }
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
-    let closable = state.issue_closable.get();
-    state.issue.with(|issue| {
-        issue.as_ref().is_some_and(|issue| {
-            issue.is_open()
-                && closable.unwrap_or(viewer.as_deref() == Some(issue.author_login.as_str()))
-        })
-    })
+    closes_from_composer(state)
+        && state
+            .issue
+            .with(|issue| issue.as_ref().is_some_and(|issue| issue.is_open()))
+        && super::summary::may_change_state(app, state)
 }
 
 /// Whether the open composer offers to close the pull request: it goes
 /// to the conversation, the pull request is open, and the reader wrote
 /// it or may write to its repository. Tracked.
 pub(crate) fn pull_request_close_offered(app: AppState, state: ReviewState) -> bool {
-    use perch_core::RepositoryPermission;
-
-    if !closes_from_composer(state) {
-        return false;
-    }
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
-    let (open, author) = state.pull_request.with(|pull| match pull {
-        Some(pull) => (
-            pull.is_open() && !pull.merged,
-            viewer.as_deref() == Some(pull.author_login.as_str()),
-        ),
-        None => (false, false),
-    });
-    let may_write = state.pull_request_overview.with(|overview| {
-        overview.as_ref().is_some_and(|overview| {
-            matches!(
-                overview.viewer_permission,
-                Some(
-                    RepositoryPermission::Admin
-                        | RepositoryPermission::Maintain
-                        | RepositoryPermission::Write
-                        | RepositoryPermission::Triage
-                )
-            )
-        })
-    });
-    open && (author || may_write)
+    closes_from_composer(state)
+        && state
+            .pull_request
+            .with(|pr| pr.as_ref().is_some_and(|pr| pr.is_open()))
+        && super::summary::may_change_state(app, state)
 }
 
 /// What the send does, on its button: `Send` to an agent, `Add to

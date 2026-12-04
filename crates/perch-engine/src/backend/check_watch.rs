@@ -382,10 +382,14 @@ mod tests {
         use crate::backend::tests::{ctx, nowhere, open_in_slot, serve_by_method, store_pull};
         let dir = tempfile::tempdir().unwrap();
         let (base, requests) = serve_by_method(|method, path, headers| {
-            assert_eq!(method, "GET");
             assert!(headers
                 .iter()
                 .any(|h| h.eq_ignore_ascii_case("private-token: glpat-watch-test")));
+            if path == "/api/graphql" {
+                assert_eq!(method, "POST");
+                return ("200 OK", r#"{"data":{"project":{"mergeRequest":{"userPermissions":{"updateMergeRequest":false}}}}}"#.into());
+            }
+            assert_eq!(method, "GET");
             let path = path.split('?').next().unwrap();
             let body = if path == "/user" {
                 r#"{"id":1,"username":"viewer"}"#
@@ -412,6 +416,7 @@ mod tests {
             kind = "gitlab"
             host = "gitlab.example"
             api_url = "{base}"
+            graphql_url = "{base}/api/graphql"
             [forge.providers.work.auth]
             token = "glpat-watch-test"
         "#

@@ -13,7 +13,9 @@ pub mod sandbox;
 pub mod scan;
 pub mod scope;
 pub mod store;
+mod transport;
 pub mod tree;
+pub use transport::{GitTlsPaths, HttpsCredentials, RemoteTransport};
 
 pub use diff::{
     file_diff, hunk_context, ChangeStatus, ChangedFile, DeletedRun, FileDiff, Hunk, LineStatus,
@@ -34,8 +36,8 @@ pub use sandbox::{
     StatusEntry,
 };
 pub use scan::{
-    branch_churn, branch_exists, branch_readiness, forge_remote, github_remote, head_commit_time,
-    parse_remotes, parse_worktree_list, remotes, renamed_from, repo_from_remote,
+    branch_churn, branch_exists, branch_readiness, forge_remote, forge_remote_with, github_remote,
+    head_commit_time, parse_remotes, parse_worktree_list, remotes, renamed_from, repo_from_remote,
     repo_key_from_remote, scan_root, BranchReadiness, RootScan, WorktreeEntry,
 };
 pub use scope::{alignment, changed_files, dirt, log, read_side, Commit, Dirt, Rev, Scope};

@@ -519,6 +519,8 @@ mod tests {
             merge_state: MergeState::Clean,
             review_decision: Some(ReviewDecision::Approved),
             viewer_can_merge_as_admin: false,
+            viewer_can_merge: None,
+            viewer_can_update_change: None,
             viewer_permission: Some(RepositoryPermission::Write),
             allowed_merge_methods: MergeMethods {
                 merge: true,

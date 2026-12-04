@@ -42,22 +42,23 @@ pub(crate) fn rebuild_registry(
         let reusable = if public {
             github.is_some()
                 && previous_public == Some(&forge_cfg.id)
-                && previous.by_id(&forge_cfg.id).is_some()
+                && previous.reusable(&forge_cfg).is_some()
         } else {
-            !(reload_external_inputs && has_external_inputs)
+            previous_public != Some(&forge_cfg.id)
+                && !(reload_external_inputs && has_external_inputs)
                 && previous.reusable(&forge_cfg).is_some()
         };
         let registered: Result<Option<Arc<dyn Forge>>, perch_forge::ForgeError> =
             match forge_cfg.kind {
                 ForgeKind::GitHub if missing_public_auth(&forge_cfg) => Ok(None),
                 _ if reusable => Ok(previous.by_id(&forge_cfg.id)),
-                ForgeKind::GitHub if public => Ok(github.as_ref().map(|client| {
-                    Arc::new(GitHubForge::new(
-                        forge_cfg.id.clone(),
-                        forge_cfg.host.clone(),
-                        client.clone(),
-                    )) as Arc<dyn Forge>
-                })),
+                ForgeKind::GitHub if public => github
+                    .as_ref()
+                    .map(|client| {
+                        GitHubForge::with_client(&forge_cfg, client.clone())
+                            .map(|forge| Arc::new(forge) as Arc<dyn Forge>)
+                    })
+                    .transpose(),
                 ForgeKind::GitHub => GitHubForge::from_config(&forge_cfg)
                     .map(|f| Some(Arc::new(f) as Arc<dyn Forge>)),
                 ForgeKind::GitLab => GitLabForge::from_config(&forge_cfg)
@@ -79,11 +80,7 @@ pub(crate) fn rebuild_registry(
                     })
                     .map(str::to_owned);
                 let status = ForgeAuthStatus::Connected { viewer };
-                if public {
-                    registry.register(forge);
-                } else {
-                    registry.register_configured(&forge_cfg, forge);
-                }
+                registry.register_configured(&forge_cfg, forge);
                 registry.record_verification(&forge_cfg.id, &status, version);
                 (capabilities, status)
             }

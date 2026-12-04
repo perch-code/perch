@@ -719,9 +719,8 @@ fn remove(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
     .keywords(&["remove", "delete", "forget"])
 }
 
-/// Add repository with the engine on `host`, where the folders are not
-/// this Mac's to pick from: a box for a repository on GitHub, which the
-/// engine clones there, or the path of a clone already there.
+/// The remote engine resolves repository URLs, forge names and checkout
+/// paths using its own configuration.
 fn add_on_host(page: &Page, host: String) -> Row {
     let title = format!("A repository on {host}");
     let said = host.clone();
@@ -736,24 +735,17 @@ fn add_on_host(page: &Page, host: String) -> Row {
                 state.settings.adding,
                 state.settings.adding_sent,
                 controls::EntryLabels {
-                    placeholder: "owner/name, or a path",
+                    placeholder: "Repository URL, forge:path, or folder",
                     button: "Add",
                 },
-                move |typed| match perch_engine::repos::repo_source(&typed) {
-                    Err(why) => {
-                        state.complain(why);
-                        false
-                    }
-                    Ok(source) => {
-                        if let perch_engine::repos::RepoSource::GitHub(id) = source {
-                            state.notify(
-                                format!("Adding {} on {host}…", id.legacy_full_name()),
-                                crate::state::Tone::Success,
-                            );
-                        }
-                        backend.add_repository_from(&typed);
-                        true
-                    }
+                move |typed| {
+                    // The host owns the routing configuration and clone paths.
+                    backend.add_repository_from(&typed);
+                    state.notify(
+                        format!("Adding repository on {host}…"),
+                        crate::state::Tone::Success,
+                    );
+                    true
                 },
                 "settings-add-repository",
             )
@@ -766,7 +758,7 @@ fn add_on_host(page: &Page, host: String) -> Row {
         title,
         move || {
             format!(
-                "Type owner/name to clone it from GitHub into {} on {said}, or the path of a clone already there. Perch adds it to the config.toml on {said}.",
+                "Enter a repository URL, forge:path, or GitHub owner/name to clone into {} on {said}. To add an existing checkout, enter its path on {said}.",
                 clone_root_of(&where_to)
             )
         },
@@ -864,7 +856,7 @@ mod tests {
         assert_eq!(added(&mut commands), ["acme/gadgets"]);
         assert_eq!(
             state.notice().as_deref(),
-            Some("Adding acme/gadgets on devbox…")
+            Some("Adding repository on devbox…")
         );
         // Enter again while that one is on its way sends nothing more.
         enter_in(&mut harness, "settings-add-repository", "");
@@ -894,14 +886,23 @@ mod tests {
             vec![Setting::CloneRoot(Some("~/Code".into()))]
         );
 
-        // Neither a name nor a path: said, and not sent.
+        // The engine validates non-public routes and reports errors on the host.
         state.apply(crate::backend::Event::RepositoryAdded("local/notes".into()));
         super::super::tests::settle(&mut harness);
+        for source in [
+            "work:team/group/service",
+            "https://gitlab.example/dev/team/tool.git",
+        ] {
+            enter_in(&mut harness, "settings-add-repository", source);
+            assert_eq!(added(&mut commands), [source]);
+            state.apply(crate::backend::Event::RepositoryAdded("team/tool".into()));
+            super::super::tests::settle(&mut harness);
+        }
         enter_in(&mut harness, "settings-add-repository", "notes");
-        assert!(added(&mut commands).is_empty());
-        assert!(state
-            .notice()
-            .is_some_and(|said| said.contains("neither a repository on GitHub")));
+        assert_eq!(added(&mut commands), ["notes"]);
+        state.apply(crate::backend::Event::Notice("Unknown repository".into()));
+        assert_eq!(state.notice().as_deref(), Some("Unknown repository"));
+        assert_eq!(state.settings.adding.get_untracked(), "notes");
         state.place.set(crate::remote::Place::ThisMac);
     }
 

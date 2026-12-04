@@ -1678,6 +1678,8 @@ mod tests {
                 merge_state: perch_github::MergeState::Dirty,
                 review_decision: None,
                 viewer_can_merge_as_admin: false,
+                viewer_can_merge: None,
+                viewer_can_update_change: None,
                 viewer_permission: Some(permission),
                 allowed_merge_methods: Default::default(),
                 checks: perch_github::Checks {

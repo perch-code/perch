@@ -6,6 +6,7 @@
 //! Access).
 
 mod discussion;
+mod lifecycle;
 mod position;
 pub mod types;
 pub mod url;
@@ -17,8 +18,8 @@ use http::Method;
 use perch_core::{
     ChangeRefSpec, Checks, CommentRef, Discussion, DiscussionHandle, ForgeConfig, ForgeId,
     ForgeKind, GitProtocol, Issue, IssueCloseReason, IssueRights, ItemKind, MentionableUser,
-    MergeMethod, MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind,
-    Reactions, RemoteId, RepoKey, Review, SubjectKey,
+    MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind, Reactions,
+    RemoteId, RepoKey, Review, SubjectKey,
 };
 use perch_forge::{
     AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
@@ -134,17 +135,47 @@ impl GitLabForge {
         let head_repo = match mr.source_project_id {
             Some(source) if Some(source) == mr.target_project_id => Some(repo.clone()),
             Some(source) => {
-                let url = format!("{}/projects/{source}", self.api_base);
-                match self
-                    .http
-                    .get_json::<types::GitLabProject>(&url)
-                    .await
-                    .map_err(ForgeError::from)
-                {
-                    Ok(project) => Some(
-                        RepoKey::new(repo.host(), &project.path_with_namespace)
-                            .map_err(|e| ForgeError::Decode(e.to_string()))?,
-                    ),
+                // Ask the target MR for the source identity. A direct GET of the
+                // numeric source project could use this account for another
+                // account's repository on the same GitLab instance.
+                let query = "query PerchMergeSource($path:ID!, $iid:String!) {
+                    project(fullPath:$path) { mergeRequest(iid:$iid) { sourceProject { id fullPath } } }
+                }";
+                let result = self
+                    .graphql(
+                        query,
+                        serde_json::json!({
+                            "path":repo.path(), "iid":mr.iid.to_string(),
+                        }),
+                        None,
+                    )
+                    .await;
+                match result {
+                    Ok(data) => {
+                        let project = &data["project"]["mergeRequest"]["sourceProject"];
+                        if project.is_null() {
+                            None
+                        } else {
+                            let id = project["id"]
+                                .as_str()
+                                .and_then(|id| id.strip_prefix("gid://gitlab/Project/"))
+                                .and_then(|id| id.parse::<u64>().ok());
+                            if id != Some(source) {
+                                return Err(ForgeError::Conflict(
+                                    "GitLab merge request source changed".into(),
+                                ));
+                            }
+                            let path = project["fullPath"].as_str().ok_or_else(|| {
+                                ForgeError::Decode(
+                                    "GitLab source project has no repository path".into(),
+                                )
+                            })?;
+                            Some(
+                                RepoKey::new(repo.host(), path)
+                                    .map_err(|e| ForgeError::Decode(e.to_string()))?,
+                            )
+                        }
+                    }
                     Err(ForgeError::NotFound(_) | ForgeError::Forbidden(_)) => None,
                     Err(error) => return Err(error),
                 }
@@ -354,7 +385,7 @@ impl Forge for GitLabForge {
     }
 
     fn host(&self) -> &str {
-        &self.urls.host
+        self.urls.host()
     }
 
     fn capabilities(&self) -> ForgeCapabilities {
@@ -400,8 +431,14 @@ impl Forge for GitLabForge {
         }
     }
 
-    fn git_credential_username(&self) -> &'static str {
-        "oauth2"
+    fn git_credential_username(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some("oauth2".into())
+    }
+
+    fn git_http_credentials(
+        &self,
+    ) -> BoxFuture<'_, Result<perch_forge::ResolvedCredentials, ForgeError>> {
+        Box::pin(async { Ok(self.http.resolve_credentials().await?) })
     }
 
     fn credential_version(&self) -> Option<perch_forge::CredentialVersion> {
@@ -526,9 +563,9 @@ impl Forge for GitLabForge {
             let url = self.project_url(&key.repo, &format!("/merge_requests/{}", key.number))?;
             let approvals_url = format!("{url}/approvals");
             let reviewers_url = format!("{url}/reviewers");
-            let (mr_checks, approvals, reviewers) = tokio::join!(
+            let (mr_checks, approvals, reviewers, can_update) = tokio::join!(
                 async {
-                    let mr = self.fetch_mr_raw(key).await?;
+                    let mr = self.merge_status_for_overview(key).await?;
                     let head = mr
                         .sha
                         .as_deref()
@@ -540,6 +577,7 @@ impl Forge for GitLabForge {
                 self.http
                     .get_json::<Option<GitLabApprovals>>(&approvals_url),
                 self.all_pages::<GitLabReviewer>(&reviewers_url),
+                self.can_update_change(key),
             );
             let (mr, checks) = mr_checks?;
             let approvals = match approvals.map_err(ForgeError::from) {
@@ -550,7 +588,13 @@ impl Forge for GitLabForge {
                 Err(ForgeError::NotFound(_)) => Vec::new(),
                 result => result?,
             };
-            Ok(build_overview(&mr, approvals.as_ref(), &reviewers, checks))
+            Ok(build_overview(
+                &mr,
+                approvals.as_ref(),
+                &reviewers,
+                checks,
+                can_update?,
+            ))
         }))
     }
 
@@ -559,51 +603,16 @@ impl Forge for GitLabForge {
         repo: &'a RepoKey,
         head_repo: &'a RepoKey,
         branch: &'a str,
-        _etag: Option<&'a str>,
+        validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Conditional<Option<PullRequest>>, ForgeError>> {
-        Box::pin(self.consistent_read(move |_| async move {
-            self.validate_repo(head_repo)?;
-            let encoded_branch =
-                percent_encoding::utf8_percent_encode(branch, percent_encoding::NON_ALPHANUMERIC);
-            let url = self.project_url(
-                repo,
-                &format!("/merge_requests?source_branch={encoded_branch}&state=all&per_page=5"),
-            )?;
-            let mrs: Vec<GitLabMergeRequest> = self.http.get_json(&url).await?;
-            let chosen = mrs
-                .into_iter()
-                .find(|m| m.state.eq_ignore_ascii_case("opened"));
-            let chosen = match chosen {
-                Some(mr) => Some(self.pull_from_mr(repo, mr).await?),
-                None => None,
-            };
-            Ok(Conditional::Changed {
-                value: chosen,
-                validator: None,
-            })
-        }))
+        Box::pin(self.find_open(repo, head_repo, branch, validator))
     }
 
     fn create_change_request(
         &self,
         req: CreateChangeRequest,
     ) -> BoxFuture<'_, Result<PullRequest, ForgeError>> {
-        Box::pin(async move {
-            let title = if req.draft && !req.title.starts_with("Draft: ") {
-                format!("Draft: {}", req.title)
-            } else {
-                req.title
-            };
-            let url = self.project_url(&req.repo, "/merge_requests")?;
-            let payload = serde_json::json!({
-                "source_branch": req.head_branch,
-                "target_branch": req.base_branch,
-                "title": title,
-                "description": req.body,
-            });
-            let mr: GitLabMergeRequest = self.http.post_json(&url, &payload).await?;
-            self.pull_from_mr(&req.repo, mr).await
-        })
+        Box::pin(self.create_mr(req))
     }
 
     fn merge_change_request<'a>(
@@ -611,71 +620,64 @@ impl Forge for GitLabForge {
         key: &'a SubjectKey,
         opts: MergeOptions,
     ) -> BoxFuture<'a, Result<MergeResult, ForgeError>> {
-        Box::pin(async move {
-            let url =
-                self.project_url(&key.repo, &format!("/merge_requests/{}/merge", key.number))?;
-            let mut payload = serde_json::json!({
-                "sha": opts.head_sha,
-                "squash": matches!(opts.method, MergeMethod::Squash),
-                "merge_when_pipeline_succeeds": opts.auto_merge,
-                "should_remove_source_branch": opts.delete_source_branch,
-            });
-            if let Some(msg) = &opts.commit_message {
-                if !msg.title.is_empty() {
-                    payload["merge_commit_message"] = serde_json::json!(if msg.body.is_empty() {
-                        msg.title.clone()
-                    } else {
-                        format!("{}\n\n{}", msg.title, msg.body)
-                    });
-                }
-            }
-            let bytes = serde_json::to_vec(&payload)
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            let resp = self
-                .http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
-                )
-                .await?;
-            let mr: GitLabMergeRequest = serde_json::from_slice(&resp.body)
-                .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(MergeResult {
-                merged: !opts.auto_merge,
-                sha: mr.sha,
-                message: if opts.auto_merge {
-                    "Auto-merge enabled".into()
-                } else {
-                    "Merged".into()
-                },
-            })
-        })
+        Box::pin(self.merge_mr(key, opts))
+    }
+
+    fn update_change_request<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<perch_forge::UpdatedDescription, ForgeError>> {
+        Box::pin(self.description(key, body, ItemKind::PullRequest))
+    }
+
+    fn fork_root<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        self.fork_root_within(repo, &|_| true)
+    }
+    fn fork_root_within<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        owns: &'a (dyn Fn(&RepoKey) -> bool + Sync),
+    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        Box::pin(self.consistent_read(move |_| self.root_project(repo, owns)))
+    }
+    fn repository_size_kb<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<u64, ForgeError>> {
+        Box::pin(self.repo_size(repo))
     }
 
     fn set_change_state<'a>(
         &'a self,
         key: &'a SubjectKey,
         action: ChangeStateAction,
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
+    ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
         Box::pin(async move {
-            let url = self.project_url(&key.repo, &format!("/merge_requests/{}", key.number))?;
-            let state_event = match action {
+            let event = match action {
                 ChangeStateAction::Close => "close",
                 ChangeStateAction::Reopen => "reopen",
             };
-            let bytes = serde_json::to_vec(&serde_json::json!({ "state_event": state_event }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
+            let value = self
+                .http
+                .put_json(
+                    &self.mr_url(key)?,
+                    &serde_json::json!({"state_event":event}),
                 )
                 .await?;
-            Ok(())
+            let mr: GitLabMergeRequest =
+                serde_json::from_value(value).map_err(|e| ForgeError::Decode(e.to_string()))?;
+            let state = if action == ChangeStateAction::Close {
+                "closed"
+            } else {
+                "opened"
+            };
+            if mr.iid != key.number || mr.state != state || mr.merged_at.is_some() {
+                return Err(ForgeError::Conflict(
+                    "GitLab did not confirm the requested merge request state".into(),
+                ));
+            }
+            self.pull_from_mr(&key.repo, mr).await.map(Some)
         })
     }
 
@@ -684,34 +686,15 @@ impl Forge for GitLabForge {
         key: &'a SubjectKey,
         draft: bool,
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
-        Box::pin(async move {
-            let mr = self.fetch_mr_raw(key).await?;
-            let stripped = mr
-                .title
-                .strip_prefix("Draft: ")
-                .or_else(|| mr.title.strip_prefix("WIP: "))
-                .unwrap_or(&mr.title);
-            let new_title = if draft {
-                format!("Draft: {stripped}")
-            } else {
-                stripped.to_string()
-            };
-            if new_title == mr.title {
-                return Ok(());
-            }
-            let url = self.project_url(&key.repo, &format!("/merge_requests/{}", key.number))?;
-            let bytes = serde_json::to_vec(&serde_json::json!({ "title": new_title }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
-                )
-                .await?;
-            Ok(())
-        })
+        Box::pin(self.draft(key, draft))
+    }
+
+    fn requestable_reviewers<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
+        Box::pin(self.consistent_read(move |_| self.eligible_reviewers(key, limit)))
     }
 
     fn set_requested_reviewers<'a>(
@@ -720,7 +703,8 @@ impl Forge for GitLabForge {
         reviewers: &'a [String],
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
-            self.validate_repo(&key.repo)?;
+            let account = self.account_version()?;
+            let url = self.mr_url(key)?;
             // Resolve usernames to numeric GitLab user IDs.
             let mut ids = Vec::new();
             for username in reviewers {
@@ -729,24 +713,43 @@ impl Forge for GitLabForge {
                     percent_encoding::NON_ALPHANUMERIC,
                 );
                 let users: Vec<GitLabUser> = self
-                    .http
-                    .get_json(&format!("{}/users?username={encoded}", self.api_base))
+                    .account_json(
+                        Method::GET,
+                        &format!("{}/users?username={encoded}", self.api_base),
+                        None,
+                        account,
+                    )
                     .await?;
-                if let Some(id) = users.into_iter().next().and_then(|u| u.id) {
+                let id = users
+                    .into_iter()
+                    .find(|u| u.username.eq_ignore_ascii_case(username))
+                    .and_then(|u| u.id)
+                    .ok_or_else(|| {
+                        ForgeError::InvalidRequest(format!("unknown GitLab reviewer {username:?}"))
+                    })?;
+                if !ids.contains(&id) {
                     ids.push(id);
                 }
             }
-            let url = self.project_url(&key.repo, &format!("/merge_requests/{}", key.number))?;
-            let bytes = serde_json::to_vec(&serde_json::json!({ "reviewer_ids": ids }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.http
-                .send(
+            let updated: GitLabMergeRequest = self
+                .account_json(
                     Method::PUT,
                     &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
+                    Some(&serde_json::json!({"reviewer_ids":ids})),
+                    account,
                 )
                 .await?;
+            if !updated
+                .reviewers
+                .iter()
+                .map(|u| u.id)
+                .all(|id| id.is_some_and(|id| ids.contains(&id)))
+                || ids.len() != updated.reviewers.len()
+            {
+                return Err(ForgeError::Conflict(
+                    "GitLab did not accept the requested reviewer set".into(),
+                ));
+            }
             Ok(())
         })
     }
@@ -1132,6 +1135,13 @@ impl NotificationForge for GitLabForge {
 }
 
 impl IssueForge for GitLabForge {
+    fn update_issue<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<perch_forge::UpdatedDescription, ForgeError>> {
+        Box::pin(self.description(key, body, ItemKind::Issue))
+    }
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {
         Box::pin(self.consistent_read(move |_| async move {
             if key.kind != ItemKind::Issue {
@@ -1204,43 +1214,11 @@ impl IssueForge for GitLabForge {
         key: &'a SubjectKey,
         _reason: Option<IssueCloseReason>,
     ) -> BoxFuture<'a, Result<Issue, ForgeError>> {
-        Box::pin(async move {
-            let url = self.project_url(&key.repo, &format!("/issues/{}", key.number))?;
-            let bytes = serde_json::to_vec(&serde_json::json!({ "state_event": "close" }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            let resp = self
-                .http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
-                )
-                .await?;
-            let issue: GitLabIssue = serde_json::from_slice(&resp.body)
-                .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(issue.into_issue(&key.repo))
-        })
+        Box::pin(async move { self.change_issue_state(key, "close").await })
     }
 
     fn reopen_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {
-        Box::pin(async move {
-            let url = self.project_url(&key.repo, &format!("/issues/{}", key.number))?;
-            let bytes = serde_json::to_vec(&serde_json::json!({ "state_event": "reopen" }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            let resp = self
-                .http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
-                )
-                .await?;
-            let issue: GitLabIssue = serde_json::from_slice(&resp.body)
-                .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(issue.into_issue(&key.repo))
-        })
+        Box::pin(async move { self.change_issue_state(key, "reopen").await })
     }
 
     fn viewer_issue_rights<'a>(
@@ -1248,10 +1226,20 @@ impl IssueForge for GitLabForge {
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<IssueRights, ForgeError>> {
         Box::pin(async move {
+            if key.kind != ItemKind::Issue {
+                return Err(ForgeError::InvalidRequest("expected a GitLab issue".into()));
+            }
             self.validate_repo(&key.repo)?;
+            let query = "query PerchIssueRights($path: ID!, $iid: String!) {
+                project(fullPath: $path) { issue(iid: $iid) { userPermissions { updateIssue reopenIssue } } }
+            }";
+            let variables =
+                serde_json::json!({"path":key.repo.path(),"iid":key.number.to_string()});
+            let result = self.graphql(query, variables, None).await?;
+            let permissions = &result["project"]["issue"]["userPermissions"];
             Ok(IssueRights {
-                close: true,
-                reopen: true,
+                close: permissions["updateIssue"].as_bool().unwrap_or(false),
+                reopen: permissions["reopenIssue"].as_bool().unwrap_or(false),
             })
         })
     }
@@ -1364,7 +1352,12 @@ impl RemoteFileForge for GitLabForge {
                 Ok(file) => {
                     if file.encoding.eq_ignore_ascii_case("base64") {
                         let bytes = base64::engine::general_purpose::STANDARD
-                            .decode(file.content.trim())
+                            .decode(
+                                file.content
+                                    .bytes()
+                                    .filter(|c| !c.is_ascii_whitespace())
+                                    .collect::<Vec<_>>(),
+                            )
                             .map_err(|e| ForgeError::Decode(e.to_string()))?;
                         let text = String::from_utf8(bytes)
                             .map_err(|e| ForgeError::Decode(e.to_string()))?;
@@ -1389,30 +1382,67 @@ impl RemoteFileForge for GitLabForge {
         message: &'a str,
     ) -> BoxFuture<'a, Result<String, ForgeError>> {
         Box::pin(async move {
-            let encoded_file = encode_file_path(path);
-            let url = self.project_url(repo, &format!("/repository/files/{encoded_file}"))?;
-            let bytes = serde_json::to_vec(&serde_json::json!({
-                "branch": branch,
-                "content": contents,
-                "commit_message": message,
-                "last_commit_id": expected_head_sha,
-            }))
-            .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            let resp = self
-                .http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
+            if expected_head_sha.is_empty() {
+                return Err(ForgeError::InvalidRequest(
+                    "a GitLab file commit requires the expected branch head".into(),
+                ));
+            }
+            let account = self.account_version()?;
+            let base = self.project_url(repo, "")?;
+            let branch_path = encode_file_path(branch);
+            let head: serde_json::Value = self
+                .account_json(
+                    Method::GET,
+                    &format!("{base}/repository/branches/{branch_path}"),
+                    None,
+                    account,
                 )
                 .await?;
-            let val: serde_json::Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(val["commit_id"]
+            if head["commit"]["id"].as_str() != Some(expected_head_sha) {
+                return Err(ForgeError::Conflict(
+                    "GitLab branch head changed since the file was read".into(),
+                ));
+            }
+            let file_url = format!(
+                "{base}/repository/files/{}?ref={}",
+                encode_file_path(path),
+                encode_file_path(expected_head_sha)
+            );
+            let mut action = serde_json::json!({"file_path":path,"content":contents});
+            match self
+                .account_json::<serde_json::Value>(Method::GET, &file_url, None, account)
+                .await
+            {
+                Ok(file) => {
+                    action["action"] = "update".into();
+                    action["last_commit_id"] = file["last_commit_id"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            ForgeError::Decode("GitLab omitted the file's last commit id".into())
+                        })?
+                        .into();
+                }
+                Err(ForgeError::NotFound(_)) => action["action"] = "create".into(),
+                Err(error) => return Err(error),
+            }
+            let payload = serde_json::json!({
+                "branch":branch, "commit_message":message, "actions":[action],
+            });
+            let result: serde_json::Value = self
+                .account_json(
+                    Method::POST,
+                    &format!("{base}/repository/commits"),
+                    Some(&payload),
+                    account,
+                )
+                .await?;
+            result["id"]
                 .as_str()
-                .unwrap_or(expected_head_sha)
-                .to_string())
+                .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ForgeError::Decode("GitLab did not return the created commit SHA".into())
+                })
         })
     }
 }

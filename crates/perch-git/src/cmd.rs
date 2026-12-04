@@ -21,40 +21,27 @@ use crate::Error;
 /// `ps`) and never written to a config file.
 const TOKEN_ENV: &str = "PERCH_GIT_TOKEN";
 
-/// A credential helper that answers with the token from the environment,
-/// for https://github.com and no other host.
-///
-/// The leading empty `credential.helper=` clears helpers inherited from the
-/// user's global config, scoped ones included, so the macOS keychain never
-/// gets a look in and cannot pop a dialog during a headless fetch. The
-/// empty scoped one clears github.com's again, such as `gh auth
-/// setup-git`'s, for good measure.
-///
-/// The token's helper is scoped because git hands `-c` config down to the
-/// programs it runs, git-lfs among them, and a pull request's `.lfsconfig`
-/// can point git-lfs at any host. git asks the helpers for that host's
-/// credentials, and an unscoped helper would answer with the token. The
-/// scope has to match scheme, host and port, so `http://github.com` and
-/// `https://github.com.evil.example` get nothing, and `Git::command` turns
-/// askpass off so the reader is not asked instead. Perch's own git only
-/// talks to github.com (`default_clone_url`); an enterprise remote is
-/// fetched with the reader's git.
-fn credential_args_for(host: &str, username: &str) -> [String; 6] {
-    [
+/// The legacy host-scoped helper. User and token are data supplied through the
+/// environment. Managed forge operations use the exact repository transport.
+fn credential_args_for(host: &str) -> Vec<String> {
+    let Ok(host) = perch_core::RepoKey::normalize_host(host) else {
+        return vec!["-c".into(), "credential.helper=".into()];
+    };
+    vec![
         "-c".into(),
         "credential.helper=".into(),
         "-c".into(),
         format!("credential.https://{host}.helper="),
         "-c".into(),
         format!(
-            "credential.https://{host}.helper=!f() {{ echo username={username}; echo password=${TOKEN_ENV}; }}; f"
+            "credential.https://{host}.helper=!f() {{ [ \"$1\" = get ] && [ -n \"$PERCH_GIT_TOKEN\" ] || return 0; printf 'username=%s\\npassword=%s\\n' \"$PERCH_GIT_USER\" \"${TOKEN_ENV}\"; }}; f"
         ),
     ]
 }
 
 #[cfg(test)]
-fn credential_args() -> [String; 6] {
-    credential_args_for("github.com", "x-access-token")
+fn credential_args() -> Vec<String> {
+    credential_args_for("github.com")
 }
 
 /// The arguments with `--ignore-submodules=dirty` after a `status` or
@@ -99,8 +86,9 @@ where
     args
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Git {
+    pub(crate) endpoint: Option<Arc<crate::transport::Endpoint>>,
     /// Shared by every clone, so a token taken up after launch reaches
     /// the git commands already in flight from the same `Preparer`.
     token: Arc<RwLock<Option<String>>>,
@@ -110,6 +98,14 @@ pub struct Git {
     /// The reader's own git, for a command in one of their clones: their
     /// credential helpers and none of Perch's token.
     plain: bool,
+}
+
+impl std::fmt::Debug for Git {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Git")
+            .field("plain", &self.plain)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Git {
@@ -126,6 +122,7 @@ impl Git {
         token: Option<String>,
     ) -> Self {
         Self {
+            endpoint: None,
             token: Arc::new(RwLock::new(token)),
             credential_host: host.into().to_ascii_lowercase(),
             credential_username: username.into(),
@@ -141,6 +138,7 @@ impl Git {
     /// add `BatchMode` to it, see `Preparer::fetch_branch`.
     pub fn plain() -> Self {
         Self {
+            endpoint: None,
             token: Arc::new(RwLock::new(None)),
             credential_host: "github.com".into(),
             credential_username: "x-access-token".into(),
@@ -187,7 +185,7 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = self.command(cwd, args);
+        let mut command = self.command_for_run(cwd, args).await;
         for (name, value) in env {
             command.env(name, value);
         }
@@ -207,7 +205,7 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        stdout(self.command(cwd, args), timeout).await
+        stdout(self.command_for_run(cwd, args).await, timeout).await
     }
 
     /// Run git with a bounded stdin payload. This is used by `pack-objects`
@@ -224,7 +222,7 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = self.command(cwd, args);
+        let mut command = self.command_for_run(cwd, args).await;
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -296,7 +294,7 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = self.command(cwd, args);
+        let mut command = self.command_for_run(cwd, args).await;
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         if input.is_some() {
             command.stdin(Stdio::piped());
@@ -356,6 +354,38 @@ impl Git {
         Ok(())
     }
 
+    async fn command_for_run<I, S>(&self, cwd: Option<&Path>, args: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.command(cwd, args);
+        // Respect per-clone and global SSH identities before forcing batch
+        // mode. The config query is local and carries no account credentials.
+        if !self.endpoint.as_ref().is_some_and(|e| e.is_http())
+            && std::env::var("GIT_SSH_COMMAND")
+                .ok()
+                .is_none_or(|cmd| cmd.trim().is_empty())
+            && command
+                .as_std()
+                .get_args()
+                .any(|arg| matches!(arg.to_str(), Some("push" | "fetch" | "clone" | "ls-remote")))
+        {
+            let lookup = Git::plain().command(cwd, ["config", "--get", "core.sshCommand"]);
+            if let Ok(bytes) = stdout(lookup, Duration::from_secs(5)).await {
+                let value = String::from_utf8_lossy(&bytes);
+                let value = value.trim();
+                if !value.is_empty() {
+                    command.env(
+                        "GIT_SSH_COMMAND",
+                        crate::prepare::batch_ssh_command(Some(value.to_owned()), None),
+                    );
+                }
+            }
+        }
+        command
+    }
+
     fn command<I, S>(&self, cwd: Option<&Path>, args: I) -> Command
     where
         I: IntoIterator<Item = S>,
@@ -365,11 +395,8 @@ impl Git {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        if !self.plain {
-            command.args(credential_args_for(
-                &self.credential_host,
-                &self.credential_username,
-            ));
+        if !self.plain && self.endpoint.is_none() {
+            command.args(credential_args_for(&self.credential_host));
         }
         command.args(guard_submodules(args));
         // Never let git block on an interactive prompt inside a GUI app.
@@ -390,9 +417,27 @@ impl Git {
         // Some of git's messages are read back as text; a translated git
         // would say them differently.
         command.env("LC_ALL", "C");
-        command.env_remove(TOKEN_ENV);
-        if let Some(token) = self.token().filter(|_| !self.plain) {
-            command.env(TOKEN_ENV, token);
+        command
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never");
+        let ssh = crate::prepare::batch_ssh_command(
+            std::env::var("GIT_SSH_COMMAND").ok(),
+            std::env::var("GIT_SSH").ok(),
+        );
+        command.env("GIT_SSH_COMMAND", ssh);
+        command.env_remove(TOKEN_ENV).env_remove("PERCH_GIT_USER");
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.apply(&mut command);
+        } else if let Some(token) = self.token().filter(|token| {
+            !self.plain
+                && !token.is_empty()
+                && !token.contains(['\r', '\n', '\0'])
+                && !self.credential_username.contains(['\r', '\n', '\0'])
+                && perch_core::RepoKey::normalize_host(&self.credential_host).is_ok()
+        }) {
+            command
+                .env(TOKEN_ENV, token)
+                .env("PERCH_GIT_USER", &self.credential_username);
         }
         command.kill_on_drop(true);
         command
@@ -531,6 +576,77 @@ mod tests {
         assert!(args[5].contains(TOKEN_ENV));
         // The token itself must never appear in a command line.
         assert!(!args[5].contains("ghp_"));
+    }
+
+    #[test]
+    fn no_token_or_invalid_host_drops_inherited_secrets_and_ssh_prompts() {
+        for git in [
+            Git::new(None),
+            Git::plain(),
+            Git::for_host("bad/host", "unused", Some("token".into())),
+        ] {
+            let command = git.command(None, ["version"]);
+            let values: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+            assert_eq!(values.get(OsStr::new(TOKEN_ENV)), Some(&None));
+            assert_eq!(
+                values.get(OsStr::new("SSH_ASKPASS")),
+                Some(&Some(OsStr::new("")))
+            );
+            assert_eq!(
+                values.get(OsStr::new("SSH_ASKPASS_REQUIRE")),
+                Some(&Some(OsStr::new("never")))
+            );
+            assert!(!command
+                .as_std()
+                .get_args()
+                .any(|a| a.to_string_lossy().contains("bad/host")));
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_credentials_require_the_exact_url_and_keep_header_values_out_of_argv() {
+        let repo = perch_core::RepoKey::new("ghe.example:8443", "t/r").unwrap();
+        let t = crate::RemoteTransport {
+            clone_url: "https://ghe.example:8443/service/t/r.git".into(),
+            https_auth: Some(crate::HttpsCredentials::Basic {
+                username: "work account".into(),
+                token: "private-token".into(),
+            }),
+            tls: None,
+            extra_headers: vec![("X-Auth".into(), "private-header".into())],
+        };
+        let mut git = Git::new(None);
+        git.endpoint = Some(Arc::new(crate::transport::Endpoint::new(&repo, t).unwrap()));
+        let command = git.command(None, ["version"]);
+        for arg in command.as_std().get_args() {
+            assert!(!["work account", "private-token", "private-header"]
+                .iter()
+                .any(|value| arg.to_string_lossy().contains(value)));
+        }
+        let query = |url: &str| format!("url={url}\n\n").into_bytes();
+        let fill = |url: &str| {
+            let input = query(url);
+            let git = &git;
+            async move {
+                git.run_with_input(None, ["credential", "fill"], &input, Duration::from_secs(5))
+                    .await
+            }
+        };
+        let good = fill("https://ghe.example:8443/service/t/r.git")
+            .await
+            .unwrap();
+        let good = String::from_utf8(good).unwrap();
+        assert!(
+            good.contains("username=work account\n") && good.contains("password=private-token\n")
+        );
+        for url in [
+            "https://ghe.example:8443/service/t/s.git",
+            "https://ghe.example:8443/service/t/r.git/lfs",
+            "http://ghe.example:8443/service/t/r.git",
+            "https://ghe.example/service/t/r.git",
+        ] {
+            assert!(fill(url).await.is_err(), "{url} received credentials");
+        }
     }
 
     const TOKEN: &str = "perch-test-token";

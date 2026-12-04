@@ -172,6 +172,12 @@ impl TokenProvider {
     }
 }
 
+#[derive(Default)]
+pub struct ResolvedCredentials {
+    pub token: Option<SecretString>,
+    pub access_headers: AccessHeaders,
+}
+
 pub type AccessHeaders = Vec<(String, SecretString)>;
 
 /// Providers return headers in case-insensitive name order.

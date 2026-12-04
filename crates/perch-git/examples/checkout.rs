@@ -7,7 +7,6 @@ use std::time::Duration;
 use perch_core::Config;
 use perch_core::RepoKey;
 use perch_git::{diff, Preparer, Step, Store};
-use perch_github::{resolve_token, GitHub};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -21,27 +20,51 @@ async fn main() -> anyhow::Result<()> {
     let id = RepoKey::parse_identity(full_name)?;
 
     let config = Config::load();
-    let token = resolve_token(&config).ok_or_else(|| anyhow::anyhow!("no GitHub token"))?;
-    let gh = GitHub::new(&token.value)?;
-
-    eprintln!("resolving {full_name}#{number} ...");
-    let pr = gh.fetch_pull_request(full_name, number).await?;
-    eprintln!(
-        "  {} by {}  {} <- {}  (+{} -{}, {} files)",
-        pr.title,
-        pr.author_login,
-        pr.base_ref,
-        pr.head_ref,
-        pr.additions,
-        pr.deletions,
-        pr.changed_files
+    // Ask the configured GitHub CLI for the PR's actual base, which can
+    // differ from the repository's default branch.
+    let repo = id.display_name();
+    let output = tokio::process::Command::new("gh")
+        .args([
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            repo,
+            "--json",
+            "baseRefName,headRefOid,title",
+        ])
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "gh pr view failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
     );
-
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Pull {
+        base_ref_name: String,
+        head_ref_oid: String,
+        title: String,
+    }
+    let pr: Pull = serde_json::from_slice(&output.stdout)?;
+    eprintln!("{}#{} {}", repo, number, pr.title);
+    let token = std::env::var("GH_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("gh")
+                .args(["auth", "token", "--hostname", id.host()])
+                .output()
+                .ok()
+                .filter(|r| r.status.success())
+                .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned())
+        });
     let root =
         perch_core::config::data_dir().ok_or_else(|| anyhow::anyhow!("no data directory"))?;
     let worktrees_dir = config.worktrees_dir_in(&root, &perch_core::config::home_dir());
     let store = Store::new(root).with_worktrees_dir(worktrees_dir);
-    let preparer = Preparer::new(store, Some(token.value.clone()));
+    let preparer = Preparer::new(store, token);
 
     let started = std::time::Instant::now();
     let branch = format!("perch/pr-{number}");
@@ -49,8 +72,8 @@ async fn main() -> anyhow::Result<()> {
         .prepare(
             &id,
             number,
-            &pr.head_sha,
-            &pr.base_ref,
+            &pr.head_ref_oid,
+            &pr.base_ref_name,
             &branch,
             |step| match step {
                 Step::Cloning { phase, percent } => match percent {

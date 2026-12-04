@@ -8,7 +8,7 @@ use perch_forge_github::{
 
 use crate::support::rest::{spawn, Response};
 
-const OVERVIEW: &str = r#"{
+pub(super) const OVERVIEW: &str = r#"{
   "data": {
     "repository": {
       "merge_commit_allowed": true,
