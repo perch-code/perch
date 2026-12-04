@@ -611,7 +611,7 @@ pub fn run_spec(
         model: model.to_string(),
         effort: agent
             .has_efforts_for(backend.name(), model)
-            .then_some(effort),
+            .then(|| effort.nearest_for(agent, backend, model)),
         cwd,
         prompt: prompt.user.clone(),
         system: prompt.system.clone(),
@@ -2287,6 +2287,22 @@ EOF"#,
         );
         assert_eq!(neon.effort, Some(perch_agent::Effort::High));
         assert!(neon.args().windows(2).any(|w| w == ["--effort", "high"]));
+
+        agent.codex.efforts.insert(
+            "gpt-6-astra (Fast)".into(),
+            ["high", "xhigh", "max", "ultra"].map(String::from).to_vec(),
+        );
+        let fast_astra = run_spec(
+            &agent,
+            perch_agent::Backend::Codex,
+            "gpt-6-astra (Fast)",
+            perch_agent::Effort::Medium,
+            "/tmp".into(),
+            &prompt,
+            None,
+            perch_agent::Mode::Ask,
+        );
+        assert_eq!(fast_astra.effort, Some(perch_agent::Effort::High));
     }
 
     #[test]

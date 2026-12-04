@@ -1215,7 +1215,11 @@ async fn execute_attempt(
         );
         return;
     };
-    let effort = if ctx.config().agent.has_efforts(&attempt.model) {
+    let effort = if ctx
+        .config()
+        .agent
+        .has_efforts_for(backend.name(), &attempt.model)
+    {
         let Some(effort) = perch_agent::ReviewEffort::parse(&attempt.effort) else {
             finish_failed_attempt(
                 ctx,
@@ -1831,7 +1835,10 @@ fn validate_launch(ctx: &Ctx, request: &ReviewLaunchRequest) -> Result<(), Strin
                 reviewer.backend.name()
             ));
         }
-        if config.agent.has_efforts(&reviewer.model) {
+        if config
+            .agent
+            .has_efforts_for(reviewer.backend.name(), &reviewer.model)
+        {
             let Some(effort) = reviewer.effort else {
                 return Err(format!("{} requires an effort", reviewer.model));
             };
@@ -1842,10 +1849,11 @@ fn validate_launch(ctx: &Ctx, request: &ReviewLaunchRequest) -> Result<(), Strin
                     effort
                 ));
             }
-            if !config
-                .agent
-                .effort_supported(&reviewer.model, effort.name())
-            {
+            if !config.agent.effort_supported_for(
+                reviewer.backend.name(),
+                &reviewer.model,
+                effort.name(),
+            ) {
                 return Err(format!(
                     "{} does not support {} effort",
                     reviewer.model, effort
@@ -2222,7 +2230,11 @@ async fn run_verification(
             usage: None,
         };
     };
-    let effort = if ctx.config().agent.has_efforts(&attempt.model) {
+    let effort = if ctx
+        .config()
+        .agent
+        .has_efforts_for(backend.name(), &attempt.model)
+    {
         let Some(effort) = perch_agent::ReviewEffort::parse(&attempt.effort) else {
             diagnostics.push("saved effort is unavailable for verification".into());
             return VerificationStage::Completed {
@@ -4700,5 +4712,64 @@ mod tests {
             finding_message(&finding),
             "**High · Missing rpath**\n\nPass -Wl,-install_name,@rpath/libfoo.dylib."
         );
+    }
+
+    #[tokio::test]
+    async fn validate_launch_scopes_effort_rules_by_reviewer_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _rx) = super::super::tests::ctx(dir.path(), &super::super::tests::nowhere(), &[]);
+        let mut config = (*ctx.config()).clone();
+        config.agent.models = vec!["shared".into()];
+        config.agent.codex.models = vec!["shared".into()];
+        config
+            .agent
+            .codex
+            .efforts
+            .insert("shared".into(), vec!["low".into()]);
+        ctx.replace_config(config);
+        ctx.set_review_capabilities(vec![
+            perch_agent::ReviewCapability {
+                backend: AgentBackend::ClaudeCode,
+                version: Some(perch_agent::CliVersion::new(2, 1, 223)),
+                available: true,
+                efforts: perch_agent::ReviewEffort::ALL.to_vec(),
+                reason: None,
+                adapter_version: perch_agent::REVIEW_ADAPTER_VERSION,
+            },
+            perch_agent::ReviewCapability {
+                backend: AgentBackend::Codex,
+                version: Some(perch_agent::CliVersion::new(0, 155, 1)),
+                available: true,
+                efforts: perch_agent::ReviewEffort::ALL.to_vec(),
+                reason: None,
+                adapter_version: perch_agent::REVIEW_ADAPTER_VERSION,
+            },
+        ]);
+        let item = super::super::tests::store_pull(&ctx, 89);
+
+        let claude_ok = ReviewLaunchRequest {
+            item_id: item.id.clone(),
+            base_ref: "main".into(),
+            reviewers: vec![ReviewLaunchChoice {
+                backend: AgentBackend::ClaudeCode,
+                model: "shared".into(),
+                effort: Some(perch_agent::ReviewEffort::High),
+            }],
+            instructions: None,
+            include_uncommitted: false,
+        };
+        assert_eq!(validate_launch(&ctx, &claude_ok), Ok(()));
+
+        let codex_bad = ReviewLaunchRequest {
+            reviewers: vec![ReviewLaunchChoice {
+                backend: AgentBackend::Codex,
+                model: "shared".into(),
+                effort: Some(perch_agent::ReviewEffort::High),
+            }],
+            ..claude_ok
+        };
+        assert!(validate_launch(&ctx, &codex_bad)
+            .unwrap_err()
+            .contains("does not support high effort"));
     }
 }

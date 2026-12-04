@@ -1518,4 +1518,82 @@ mod tests {
         harness.rebuild();
         assert!(!harness.paint_requested());
     }
+
+    #[test]
+    fn the_draft_writer_validates_and_clamps_stale_choices_against_live_agent_config() {
+        use perch_agent::{Backend as Cli, Effort};
+        let root = TestRoot::new();
+        let app = AppState::new();
+        app.agent.update(|agent| {
+            agent.codex.models = vec!["gpt-6.1-sol".into()];
+            agent.codex.efforts.insert(
+                "gpt-6.1-sol".into(),
+                ["low", "medium", "high"].map(String::from).to_vec(),
+            );
+        });
+        let state = state_on(branch());
+        state
+            .agent_last
+            .set(Some((Cli::ClaudeCode, "sonnet".into(), Effort::Low)));
+        update_draft(app, "item-7", |draft| {
+            draft.writer = Some((Cli::Codex, "gpt-6.1-sol".into(), Effort::High));
+            draft.unfolded = true;
+        });
+        let (backend, mut commands) = Backend::recording();
+        let mut ui = HeadlessHarness::new_with_size(
+            root,
+            surface(app, state, Rc::new(backend)),
+            1100.,
+            800.,
+        );
+        state.pull_readiness.set(Some(Ok(readiness(1))));
+        settle(&mut ui);
+        let picker =
+            |ui: &HeadlessHarness| named(ui.root_id(), "open-pull-request-write-model").unwrap();
+        assert!(find(picker(&ui), "Label: \"Sol 6.1\"").is_some());
+        assert!(find(picker(&ui), "Label: \"High\"").is_some());
+
+        // Narrowing efforts clamps the displayed and dispatched effort immediately.
+        app.agent.update(|agent| {
+            agent
+                .codex
+                .efforts
+                .insert("gpt-6.1-sol".into(), vec!["low".into(), "medium".into()]);
+        });
+        settle(&mut ui);
+        assert!(find(picker(&ui), "Label: \"Medium\"").is_some());
+        click(&mut ui, "open-pull-request-write");
+        assert!(commands_of(&mut commands).iter().any(|c| matches!(
+            c,
+            Command::WritePullRequestDescription {
+                backend: Cli::Codex,
+                model,
+                effort: Effort::Medium,
+                ..
+            } if model == "gpt-6.1-sol"
+        )));
+        state.describing.set(false);
+        settle(&mut ui);
+
+        // Removing the saved writer's model falls back to agent_last, then defaults.
+        app.agent.update(|agent| agent.codex.models.clear());
+        settle(&mut ui);
+        assert!(find(picker(&ui), "Label: \"Sonnet\"").is_some());
+        assert!(find(picker(&ui), "Label: \"Low\"").is_some());
+
+        state
+            .agent_last
+            .set(Some((Cli::Codex, "missing-model".into(), Effort::Ultra)));
+        settle(&mut ui);
+        assert!(find(picker(&ui), "Label: \"Opus\"").is_some());
+        click(&mut ui, "open-pull-request-write");
+        assert!(commands_of(&mut commands).iter().any(|c| matches!(
+            c,
+            Command::WritePullRequestDescription {
+                backend: Cli::ClaudeCode,
+                model,
+                ..
+            } if model == "opus"
+        )));
+    }
 }

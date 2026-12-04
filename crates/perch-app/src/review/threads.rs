@@ -1581,14 +1581,15 @@ fn composer_original(
 pub(crate) fn model_groups(
     agent: &perch_core::AgentConfig,
 ) -> Vec<Vec<(perch_agent::Backend, String)>> {
-    let entry = |m: &String| (crate::ask::backend_for(agent, m), m.clone());
+    let mut seen = std::collections::HashSet::new();
     perch_agent::Backend::ALL
         .into_iter()
         .map(|backend| {
             agent
                 .models_for(backend.name())
                 .iter()
-                .map(entry)
+                .filter(|m| seen.insert(m.as_str()))
+                .map(|m| (crate::ask::backend_for(agent, m), m.clone()))
                 .collect::<Vec<_>>()
         })
         .filter(|group| !group.is_empty())
@@ -1797,7 +1798,7 @@ pub(crate) fn agent_menu(
                             .action(move || pick(backend, model.clone(), level))
                     });
                 }
-                sub.detail(effort.label())
+                sub.detail(effort.label()).enabled(models_enabled)
             });
         }
     }
@@ -1814,14 +1815,7 @@ pub(crate) fn nearest_effort(
     model: &str,
     wanted: perch_agent::Effort,
 ) -> perch_agent::Effort {
-    if agent.effort_supported_for(backend.name(), model, wanted.name()) {
-        return wanted;
-    }
-    perch_agent::Effort::ALL
-        .into_iter()
-        .rev()
-        .find(|e| agent.effort_supported_for(backend.name(), model, e.name()))
-        .unwrap_or(wanted)
+    wanted.nearest_for(agent, backend, model)
 }
 
 /// What the run may do, after the effort, on an item that takes Work and
@@ -1983,13 +1977,24 @@ pub(super) fn quiet_menu_button(
     face: impl IntoView + 'static,
     menu: impl Fn() -> crate::ui::menu::Menu + 'static,
 ) -> impl IntoView {
+    quiet_menu_button_when(face, menu, || true)
+}
+
+/// Like [`quiet_menu_button`], disabling hover affordances and pointer input
+/// whenever `enabled()` returns `false`.
+pub(super) fn quiet_menu_button_when(
+    face: impl IntoView + 'static,
+    menu: impl Fn() -> crate::ui::menu::Menu + 'static,
+    enabled: impl Fn() -> bool + 'static,
+) -> impl IntoView {
     Stack::horizontal((
         face,
         sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle)
             .style(|s| s.size(11.0, 11.0).pointer_events_none()),
     ))
     .dropdown(menu)
-    .style(|s| {
+    .style(move |s| {
+        let available = enabled();
         s.items_center()
             .flex_shrink(0.0_f32)
             .gap(6.0)
@@ -2001,9 +2006,15 @@ pub(super) fn quiet_menu_button(
             .border_color(theme::border())
             .border_radius(9.0)
             .selectable(false)
-            .hover(|s| {
-                s.background(theme::canvas_hover())
-                    .cursor(CursorStyle::Pointer)
+            .set_disabled(!available)
+            .apply_if(!available, |s| {
+                s.opacity(0.5_f32).cursor(CursorStyle::Default)
+            })
+            .apply_if(available, |s| {
+                s.hover(|s| {
+                    s.background(theme::canvas_hover())
+                        .cursor(CursorStyle::Pointer)
+                })
             })
     })
 }
@@ -6239,9 +6250,9 @@ mod tests {
             ..perch_core::AgentConfig::default()
         };
         assert_eq!(
-            model_groups(&shared)[1],
-            vec![(Backend::ClaudeCode, "shared".to_string())],
-            "name-only settings use implicit routing"
+            model_groups(&shared),
+            vec![vec![(Backend::ClaudeCode, "shared".to_string())]],
+            "name-only settings use implicit routing and deduplicate shared model names"
         );
     }
 
@@ -6541,9 +6552,20 @@ mod tests {
         );
 
         // For GitHub there is no effort; a draft being edited greys every
-        // maker.
+        // maker, and also greys Speed and Effort when a model is selected.
         let github = agent_menu(&agent, None, Effort::High, false, pick.clone());
         assert_eq!(github.outline(), ["(Claude ▸)", "(Codex ▸)"]);
+        let locked = agent_menu(
+            &agent,
+            Some((Backend::Codex, "gpt-6-luna")),
+            Effort::High,
+            false,
+            pick.clone(),
+        );
+        assert_eq!(
+            locked.outline(),
+            ["(Claude ▸)", "(Codex ▸)", "—", "(Speed ▸)", "(Effort ▸)"]
+        );
 
         // A model with no configurable efforts (e.g. Pro Orchestrator) omits Effort.
         agent.gemini.models = vec![

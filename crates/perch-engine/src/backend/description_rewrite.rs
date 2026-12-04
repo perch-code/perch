@@ -123,6 +123,22 @@ pub fn resolve_summary_model(
     summary_choice(agent).ok().flatten()
 }
 
+fn cli_usable_for_explicit_model(agent: &AgentConfig, backend: perch_agent::Backend) -> bool {
+    let cli = std::path::Path::new(agent.binary_for(backend.name()));
+    if !(cli.is_absolute() && cli.is_file()) {
+        return false;
+    }
+    if backend == perch_agent::Backend::OpenCode {
+        return agent
+            .opencode
+            .binary_version
+            .as_deref()
+            .and_then(perch_agent::CliVersion::parse)
+            .is_some_and(|v| v >= perch_agent::MIN_OPENCODE_VERSION);
+    }
+    true
+}
+
 fn summary_choice(
     agent: &AgentConfig,
 ) -> Result<Option<(perch_agent::Backend, String, perch_agent::Effort)>, String> {
@@ -140,23 +156,27 @@ fn summary_choice(
             Backend::OpenCode => false,
         })
     };
-    let effort = summary_effort(agent);
-    if let Some(provider) = &agent.summary_provider {
+    let chosen = if let Some(provider) = &agent.summary_provider {
         let backend = Backend::parse(provider)
             .ok_or_else(|| format!("Unknown summary CLI provider {provider}"))?;
         let models = agent.models_for(backend.name());
-        let default = models
-            .iter()
-            .find(|m| *m == &agent.model)
-            .or_else(|| models.first())
-            .ok_or_else(|| format!("Summary provider {} is unavailable", backend.name()))?;
-        return Ok(Some((
-            backend,
-            configured.unwrap_or(default).to_owned(),
-            effort,
-        )));
-    }
-    if let Some(model) = configured {
+        let model = if let Some(model) = configured {
+            if models.is_empty() && !cli_usable_for_explicit_model(agent, backend) {
+                return Err(format!(
+                    "Summary provider {} is unavailable",
+                    backend.name()
+                ));
+            }
+            model.to_owned()
+        } else {
+            preferred(backend)
+                .or_else(|| models.iter().find(|m| *m == &agent.model))
+                .or_else(|| models.first())
+                .ok_or_else(|| format!("Summary provider {} is unavailable", backend.name()))?
+                .clone()
+        };
+        Some((backend, model))
+    } else if let Some(model) = configured {
         let backend = Backend::parse(agent.backend_of(model)).expect("built-in agent backend");
         if agent.models_for(backend.name()).is_empty() {
             return Err(format!(
@@ -164,11 +184,17 @@ fn summary_choice(
                 backend.name()
             ));
         }
-        return Ok(Some((backend, model.to_owned(), effort)));
-    }
-    Ok([Backend::Gemini, Backend::ClaudeCode, Backend::Codex]
-        .into_iter()
-        .find_map(|backend| preferred(backend).map(|model| (backend, model.clone(), effort))))
+        Some((backend, model.to_owned()))
+    } else {
+        [Backend::Gemini, Backend::ClaudeCode, Backend::Codex]
+            .into_iter()
+            .find_map(|backend| preferred(backend).map(|model| (backend, model.clone())))
+    };
+    let requested = summary_effort(agent);
+    Ok(chosen.map(|(backend, model)| {
+        let effort = requested.nearest_for(agent, backend, &model);
+        (backend, model, effort)
+    }))
 }
 
 fn runnable_summary(
@@ -1347,7 +1373,7 @@ print(json.dumps(output), flush=True)
         agent.opencode.models = vec!["private/model".into()];
         for (name, backend, default) in [
             ("ClAuDe-CoDe", Backend::ClaudeCode, "opus"),
-            ("codex", Backend::Codex, "shared"),
+            ("codex", Backend::Codex, "gpt-6.2-astra"),
             ("gemini", Backend::Gemini, "gemini-4-neon"),
             ("opencode", Backend::OpenCode, "private/model"),
         ] {
@@ -1360,8 +1386,11 @@ print(json.dumps(output), flush=True)
         }
         agent.summary_provider = Some("codex".into());
         agent.summary_model = None;
-        agent.model = "gpt-6.2-astra".into();
-        assert_eq!(summary_choice(&agent).unwrap().unwrap().1, "gpt-6.2-astra");
+        agent.codex.models = vec!["shared".into(), "gpt-6.1-sol".into()];
+        agent.model = "gpt-6.1-sol".into();
+        assert_eq!(summary_choice(&agent).unwrap().unwrap().1, "gpt-6.1-sol");
+        agent.model = "opus".into();
+        assert_eq!(summary_choice(&agent).unwrap().unwrap().1, "shared");
         agent.summary_provider = Some("opencode".into());
         agent.opencode.models.clear();
         assert!(summary_choice(&agent).unwrap_err().contains("opencode"));
@@ -1371,6 +1400,131 @@ print(json.dumps(output), flush=True)
             .contains("legacy-account"));
         agent.summary_model = Some("off".into());
         assert_eq!(summary_choice(&agent), Ok(None));
+    }
+
+    #[test]
+    fn summary_effort_is_clamped_to_supported_model_levels() {
+        use perch_agent::{Backend, Effort};
+        let mut agent = AgentConfig::default();
+        agent.codex.models = vec!["gpt-6-astra (Fast)".into()];
+        agent.codex.efforts.insert(
+            "gpt-6-astra (Fast)".into(),
+            ["high", "xhigh", "max", "ultra"].map(String::from).to_vec(),
+        );
+        agent.gemini.models = vec!["gemini-4-carbon".into()];
+        agent.gemini.efforts.insert(
+            "gemini-4-carbon".into(),
+            ["low", "medium", "high"].map(String::from).to_vec(),
+        );
+
+        agent.summary_provider = Some("codex".into());
+        agent.summary_model = Some("gpt-6-astra (Fast)".into());
+        agent.summary_effort = None;
+        assert_eq!(
+            summary_choice(&agent),
+            Ok(Some((
+                Backend::Codex,
+                "gpt-6-astra (Fast)".into(),
+                Effort::High
+            )))
+        );
+
+        agent.summary_provider = Some("gemini".into());
+        agent.summary_model = Some("gemini-4-carbon".into());
+        agent.summary_effort = Some("ultra".into());
+        assert_eq!(
+            summary_choice(&agent),
+            Ok(Some((
+                Backend::Gemini,
+                "gemini-4-carbon".into(),
+                Effort::High
+            )))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_summary_clamps_unsupported_effort_end_to_end() {
+        use super::super::tests::{ctx, nowhere, open_in_slot, store_issue};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let mut config = cli_config(dir.path());
+        config.agent.summary_provider = Some("gemini".into());
+        config.agent.summary_model = Some("gemini-4-neon".into());
+        config.agent.summary_effort = Some("ultra".into());
+        config.agent.gemini.efforts.insert(
+            "gemini-4-neon".into(),
+            ["low", "medium", "high"].map(String::from).to_vec(),
+        );
+        ctx.replace_config(config);
+        let item = store_issue(&ctx, 41);
+        open_in_slot(&ctx, &item);
+        let mut issue = item.issue().unwrap().clone();
+        issue.body = "Issue body".into();
+        ctx.slot.lock().unwrap().as_mut().unwrap().issue = Some(Arc::new((issue, Vec::new())));
+
+        maybe_start(&ctx, &item.id);
+        assert!(matches!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Running { ref effort, .. } if effort == "high"
+        ));
+        assert_eq!(
+            rewrite_event(&events, &item.id),
+            DescriptionRewrite::Ready {
+                model: "gemini-4-neon".into(),
+                effort: "high".into(),
+                body: "The rewritten description.".into(),
+                fresh: true,
+            }
+        );
+        let calls = requests(dir.path());
+        assert_eq!(calls.len(), 1);
+        let args = calls[0]["args"].as_array().unwrap();
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+    }
+
+    #[test]
+    fn explicit_summary_model_accepts_empty_catalog_when_cli_is_usable() {
+        use perch_agent::Backend;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agent-cli");
+        std::fs::write(&binary, "").unwrap();
+
+        let mut agent = AgentConfig::default();
+        agent.opencode.binary = binary.to_string_lossy().into_owned();
+        agent.opencode.binary_version = Some("2.3.0".into());
+        agent.opencode.models.clear();
+        agent.summary_provider = Some("opencode".into());
+        agent.summary_model = Some("company/review-model".into());
+
+        let expected = Ok(Some((
+            Backend::OpenCode,
+            "company/review-model".into(),
+            perch_agent::Effort::Medium,
+        )));
+        assert_eq!(summary_choice(&agent), expected);
+        assert_eq!(runnable_summary(&agent), expected);
+
+        agent.opencode.binary_version = Some("2.2.0".into());
+        assert!(summary_choice(&agent).unwrap_err().contains("opencode"));
+        agent.opencode.binary_version = None;
+        assert!(summary_choice(&agent).unwrap_err().contains("opencode"));
+
+        agent.opencode.binary_version = Some("2.3.0".into());
+        agent.summary_model = None;
+        assert!(summary_choice(&agent).unwrap_err().contains("opencode"));
+
+        agent.summary_provider = Some("codex".into());
+        agent.codex.binary = binary.to_string_lossy().into_owned();
+        agent.codex.models.clear();
+        agent.summary_model = Some("custom-model".into());
+        let codex_expected = Ok(Some((
+            Backend::Codex,
+            "custom-model".into(),
+            perch_agent::Effort::Medium,
+        )));
+        assert_eq!(summary_choice(&agent), codex_expected);
+        assert_eq!(runnable_summary(&agent), codex_expected);
     }
 
     #[test]

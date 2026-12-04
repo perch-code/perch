@@ -158,12 +158,9 @@ pub(crate) fn row(page: &Page, row: &Row) -> AnyView {
 /// The arrow beside a title that takes the key out of the file, so the
 /// setting is back at its default. There while the file sets the key.
 fn reset_button(page: Page, reset: super::Reset, name: &str) -> impl IntoView {
-    let page = if reset.setting.is_client_s() {
-        page.here()
-    } else {
-        page
-    };
+    let page = if reset.client { page.here() } else { page };
     let key = reset.key.clone();
+    let run = reset.run.clone();
     let shown = {
         let page = page.clone();
         move || page.writable() && page.present(&key)
@@ -172,7 +169,7 @@ fn reset_button(page: Page, reset: super::Reset, name: &str) -> impl IntoView {
         sidebar_glyph(SidebarIcon::Undo, theme::fg_subtle)
             .style(|s| s.size(13.0, 13.0).pointer_events_none()),
     )
-    .on_event_stop(el::Click, move |_, _| page.write(reset.setting.clone()))
+    .on_event_stop(el::Click, move |_, _| run(&page))
     .debug_name(format!("settings-reset:{name}"))
     .style(move |s| {
         clickable(s)

@@ -399,7 +399,8 @@ pub(crate) struct Row {
 #[derive(Clone)]
 pub(crate) struct Reset {
     pub key: String,
-    pub setting: Setting,
+    pub client: bool,
+    pub run: Rc<dyn Fn(&Page)>,
 }
 
 impl Row {
@@ -428,9 +429,24 @@ impl Row {
     }
 
     pub(crate) fn reset(mut self, key: impl Into<String>, setting: Setting) -> Self {
+        let client = setting.is_client_s();
         self.reset = Some(Reset {
             key: key.into(),
-            setting,
+            client,
+            run: Rc::new(move |page| page.write(setting.clone())),
+        });
+        self
+    }
+
+    pub(crate) fn reset_with(
+        mut self,
+        key: impl Into<String>,
+        run: impl Fn(&Page) + 'static,
+    ) -> Self {
+        self.reset = Some(Reset {
+            key: key.into(),
+            client: false,
+            run: Rc::new(run),
         });
         self
     }

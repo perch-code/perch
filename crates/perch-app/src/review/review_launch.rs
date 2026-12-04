@@ -467,7 +467,10 @@ fn reviewer_row(
         let has_effort = Memo::new(move |_| {
             choice_for(state, reviewer)
                 .and_then(|choice| choice.model)
-                .is_none_or(|model| app.agent.with(|agent| agent.has_efforts(&model)))
+                .is_none_or(|model| {
+                    app.agent
+                        .with(|agent| agent.has_efforts_for(reviewer.name(), &model))
+                })
         });
         let effort_backend = backend.clone();
         Stack::horizontal((
@@ -1086,7 +1089,7 @@ fn supported_efforts(
     capability
         .efforts
         .into_iter()
-        .filter(|effort| agent.effort_supported(model, effort.name()))
+        .filter(|effort| agent.effort_supported_for(backend.name(), model, effort.name()))
         .collect()
 }
 
@@ -1115,7 +1118,7 @@ fn effective_choice(app: AppState, choice: &ReviewPreferenceChoice) -> Option<Re
     if !models_for(&agent, choice.backend).contains(&model) {
         return None;
     }
-    if !agent.has_efforts(&model) {
+    if !agent.has_efforts_for(choice.backend.name(), &model) {
         return Some(ReviewLaunchChoice {
             backend: choice.backend,
             model,
@@ -1162,7 +1165,9 @@ fn effective_unavailable_reason(
             ));
         }
         if choice.enabled
-            && app.agent.with(|agent| agent.has_efforts(model))
+            && app
+                .agent
+                .with(|agent| agent.has_efforts_for(backend.name(), model))
             && choice.effort.is_none_or(|effort| {
                 !supported_efforts(app, backend, Some(model)).contains(&effort)
             })
@@ -2085,5 +2090,26 @@ mod tests {
             .unwrap();
         assert_eq!(gemini.model, "gemini-4-neon");
         assert_eq!(gemini.effort, Some(perch_agent::ReviewEffort::High));
+    }
+
+    #[test]
+    fn shared_model_effort_support_is_scoped_by_reviewer_backend() {
+        let (app, _state) = item_state();
+        app.agent.update(|agent| {
+            agent.models = vec!["shared".into()];
+            agent.codex.models = vec!["shared".into()];
+            agent
+                .codex
+                .efforts
+                .insert("shared".into(), vec!["low".into()]);
+        });
+        assert_eq!(
+            supported_efforts(app, perch_agent::Backend::ClaudeCode, Some("shared")),
+            perch_agent::ReviewEffort::ALL.to_vec()
+        );
+        assert_eq!(
+            supported_efforts(app, perch_agent::Backend::Codex, Some("shared")),
+            vec![perch_agent::ReviewEffort::Low]
+        );
     }
 }

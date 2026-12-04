@@ -193,6 +193,10 @@ fn model_menu(page: &Page) -> Menu {
     menu
 }
 
+fn is_summary_off(model: &str) -> bool {
+    model.is_empty() || model.eq_ignore_ascii_case("off") || model.eq_ignore_ascii_case("none")
+}
+
 fn summary_provider(page: &Page) -> Row {
     let page = page.clone();
     Row::new(
@@ -212,10 +216,19 @@ fn summary_provider(page: &Page) -> Row {
             .into_any()
         },
     )
-    .reset(
+    .keywords(&[
+        "summary",
+        "rewrite",
+        "description",
+        "provider",
+        "cli",
+        "claude",
+        "codex",
+        "gemini",
+        "opencode",
         "agent.summary_provider",
-        Setting::AgentSummaryProvider(None),
-    )
+    ])
+    .reset_with("agent.summary_provider", select_automatic_summary_provider)
 }
 
 fn summary_provider_label(page: &Page) -> String {
@@ -238,6 +251,38 @@ fn summary_provider_label(page: &Page) -> String {
     })
 }
 
+fn select_automatic_summary_provider(page: &Page) {
+    let (previous_raw, model) = page.with_config(|cfg| {
+        (
+            cfg.agent.summary_provider.clone(),
+            cfg.agent.summary_model.clone(),
+        )
+    });
+    let mut settings = vec![Setting::AgentSummaryProvider(None)];
+    if let Some(previous_raw) = previous_raw {
+        if let Some(model) = model.as_deref().map(str::trim) {
+            if !is_summary_off(model) {
+                let previous = AgentBackend::parse(&previous_raw);
+                let keeps_meaning = page.state.agent.with(|agent| {
+                    let routed = AgentBackend::parse(agent.backend_of(model));
+                    previous.is_some()
+                        && routed == previous
+                        && routed.is_some_and(|backend| {
+                            agent
+                                .models_for(backend.name())
+                                .iter()
+                                .any(|offered| offered == model)
+                        })
+                });
+                if !keeps_meaning {
+                    settings.push(Setting::AgentSummaryModel(None));
+                }
+            }
+        }
+    }
+    page.write_settings(settings);
+}
+
 fn select_summary_provider(page: &Page, backend: AgentBackend) {
     let (selected, model) = page.with_config(|cfg| {
         (
@@ -253,10 +298,7 @@ fn select_summary_provider(page: &Page, backend: AgentBackend) {
     ))];
     if selected != Some(backend) {
         if let Some(model) = model.as_deref().map(str::trim) {
-            let off = model.is_empty()
-                || model.eq_ignore_ascii_case("off")
-                || model.eq_ignore_ascii_case("none");
-            if !off
+            if !is_summary_off(model)
                 && !page.state.agent.with(|agent| {
                     agent
                         .models_for(backend.name())
@@ -277,7 +319,7 @@ fn summary_provider_menu(page: &Page) -> Menu {
     let write = page.clone();
     let mut menu = Menu::new().item("Automatic", move |item| {
         item.checked(automatic)
-            .action(move || write.write(Setting::AgentSummaryProvider(None)))
+            .action(move || select_automatic_summary_provider(&write))
     });
     for backend in AgentBackend::ALL {
         let name = backend.name();
@@ -325,13 +367,7 @@ fn summary_model(page: &Page) -> Row {
                                 None => "Auto".to_string(),
                             }
                         }),
-                        Some(m)
-                            if m.is_empty()
-                                || m.eq_ignore_ascii_case("off")
-                                || m.eq_ignore_ascii_case("none") =>
-                        {
-                            "Off".to_string()
-                        }
+                        Some(m) if is_summary_off(m) => "Off".to_string(),
                         Some(m) => model_label(m),
                     }
                 },
@@ -370,9 +406,7 @@ fn summary_model_menu(page: &Page) -> Menu {
     });
     let current_trimmed = current.as_deref().map(str::trim);
     let is_auto = current_trimmed.is_none();
-    let is_off = current_trimmed.is_some_and(|m| {
-        m.is_empty() || m.eq_ignore_ascii_case("off") || m.eq_ignore_ascii_case("none")
-    });
+    let is_off = current_trimmed.is_some_and(is_summary_off);
     let offered = page.state.agent.with(|agent| match &provider {
         None => model_groups(agent),
         Some(id) => perch_agent::Backend::parse(id)
@@ -901,6 +935,71 @@ mod tests {
             summary_provider_label(&page),
             "Gemini (Antigravity) (unavailable)"
         );
+    }
+
+    #[test]
+    fn switching_summary_cli_to_automatic_or_resetting_clears_ambiguous_or_unlisted_models() {
+        use super::super::tests::{click, file, sent};
+        use crate::backend::Command;
+        let (mut ui, state, mut commands) = window(1200., 2300., "");
+        let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
+        let mut agent = discovered();
+        agent.codex.models.push("shared".into());
+        agent.models = vec!["claude-only".into(), "shared".into()];
+        state.agent.set(agent);
+        open_on(&mut ui, state, Section::Agents);
+
+        for (provider, model, clears_model) in [
+            ("codex", "shared", true),
+            ("opencode", "company/review-model", true),
+            ("legacy-account", "custom", true),
+            ("codex", "gpt-6.1-sol", false),
+            ("codex", "off", false),
+        ] {
+            let text =
+                format!("[agent]\nsummary_provider = '{provider}'\nsummary_model = '{model}'\n");
+            state.settings_file.set(Some(file(&text)));
+            settle(&mut ui);
+
+            let mut expected = vec![Setting::AgentSummaryProvider(None)];
+            if clears_model {
+                expected.push(Setting::AgentSummaryModel(None));
+            }
+
+            pick(&mut ui, "settings-agent-summary-provider", "Automatic");
+            let writes: Vec<_> = sent(&mut commands)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    Command::WriteSettings(changes) => Some(changes),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(writes, [expected.clone()], "{provider} / {model}");
+
+            click(&mut ui, "settings-reset:agent-summary-provider");
+            let reset_writes: Vec<_> = sent(&mut commands)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    Command::WriteSettings(changes) => Some(changes),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reset_writes, [expected], "reset {provider} / {model}");
+        }
+
+        state.settings_file.set(Some(file("")));
+        settle(&mut ui);
+        let menu = summary_model_menu(&page).outline();
+        let shared_rows: Vec<_> = menu.iter().filter(|row| row.contains("Shared")).collect();
+        assert_eq!(shared_rows.len(), 1, "{menu:?}");
+
+        let matched: Vec<_> =
+            super::super::found(&page, &super::super::words("agent.summary_provider"))
+                .into_iter()
+                .flat_map(|(_, groups)| groups.into_iter().flat_map(|g| g.rows))
+                .map(|row| row.name)
+                .collect();
+        assert_eq!(matched, ["agent-summary-provider"]);
     }
 
     #[test]

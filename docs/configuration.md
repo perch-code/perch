@@ -360,7 +360,8 @@ token_command = ["gh", "auth", "token", "--hostname", "git.example.com"]
 Choose a CLI under **Settings → Agents → Summary provider** to generate the
 automatic description shown when you open a pull request or issue. The model
 and effort settings apply to that CLI. If you select a CLI and leave the
-model on **Auto**, Perch uses your default agent model when the CLI offers
+model on **Auto**, Perch prefers that CLI’s default summary model (Gemini Neon,
+Claude Opus, or Codex Astra), then your default agent model when the CLI offers
 it, or the first model in that CLI’s list. With both settings on automatic,
 Perch looks for Gemini Neon, Claude Opus, then Codex Astra, in that order.
 If you select a specific CLI and it is unavailable, Perch reports that it

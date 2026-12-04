@@ -4,17 +4,39 @@ use floem::reactive::{Memo, SignalGet, SignalWith};
 use floem::views::Decorators;
 
 use super::model::{AgentChoice, ReviewState};
-use super::threads::{agent_face, agent_menu, defaults, model_label, quiet_menu_button};
+use super::threads::{agent_face, agent_menu, defaults, model_label, quiet_menu_button_when};
 use crate::state::AppState;
+
+fn offered_choice(
+    agent: &perch_core::AgentConfig,
+    (backend, model, effort): AgentChoice,
+) -> Option<AgentChoice> {
+    agent
+        .models_for(backend.name())
+        .iter()
+        .any(|candidate| candidate == &model)
+        .then(|| {
+            let effort = effort.nearest_for(agent, backend, &model);
+            (backend, model, effort)
+        })
+}
 
 pub(super) fn choice(
     app: AppState,
     state: ReviewState,
     explicit: Option<AgentChoice>,
 ) -> AgentChoice {
-    explicit
-        .or_else(|| state.agent_last.get())
-        .unwrap_or_else(|| defaults(app))
+    if let Some(choice) = explicit.and_then(|c| app.agent.with(|agent| offered_choice(agent, c))) {
+        return choice;
+    }
+    if let Some(choice) = state
+        .agent_last
+        .get()
+        .and_then(|c| app.agent.with(|agent| offered_choice(agent, c)))
+    {
+        return choice;
+    }
+    defaults(app)
 }
 
 pub(super) fn picker(
@@ -40,27 +62,26 @@ pub(super) fn picker(
         },
     );
     let current = enabled.clone();
-    quiet_menu_button(face, move || {
-        let (backend, model, effort) = selected.get_untracked();
-        let choose = choose.clone();
-        let current = current.clone();
-        agent_menu(
-            &app.agent.get_untracked(),
-            Some((backend, model.as_str())),
-            effort,
-            current(),
-            move |backend, model, effort| {
-                if current() {
-                    choose((backend, model, effort));
-                }
-            },
-        )
-    })
-    .style(move |s| {
-        let disabled = !enabled();
-        s.keyboard_navigable()
-            .set_disabled(disabled)
-            .apply_if(disabled, |s| s.opacity(0.5_f32))
-    })
+    quiet_menu_button_when(
+        face,
+        move || {
+            let (backend, model, effort) = selected.get_untracked();
+            let choose = choose.clone();
+            let current = current.clone();
+            agent_menu(
+                &app.agent.get_untracked(),
+                Some((backend, model.as_str())),
+                effort,
+                current(),
+                move |backend, model, effort| {
+                    if current() {
+                        choose((backend, model, effort));
+                    }
+                },
+            )
+        },
+        enabled,
+    )
+    .style(|s| s.keyboard_navigable())
     .debug_name(debug)
 }

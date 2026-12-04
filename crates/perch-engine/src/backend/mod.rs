@@ -21539,7 +21539,7 @@ async fn ask_as(
         None => (thread.anchor.as_ref(), thread.outdated, None),
     };
 
-    let recorded_effort = if ctx.config().agent.has_efforts(&model) {
+    let recorded_effort = if ctx.config().agent.has_efforts_for(backend.name(), &model) {
         effort.name().to_string()
     } else {
         String::new()
@@ -23383,7 +23383,11 @@ fn follow_up_run(ctx: &Ctx, run: &RunRecord, text: String) {
         ctx.notice("The agent finished before reading that, and it cannot be asked again");
         return;
     };
-    let effort = if ctx.config().agent.has_efforts(&run.requested_model) {
+    let effort = if ctx
+        .config()
+        .agent
+        .has_efforts_for(backend.name(), &run.requested_model)
+    {
         let Some(effort) = perch_agent::Effort::parse(&run.requested_effort) else {
             ctx.notice("The agent finished before reading that, and it cannot be asked again");
             return;
@@ -23559,7 +23563,7 @@ async fn retry_run(ctx: &Ctx, old_run_id: &str) {
         ));
         return;
     }
-    let has_efforts = ctx.config().agent.has_efforts(&model);
+    let has_efforts = ctx.config().agent.has_efforts_for(backend.name(), &model);
     let effort = if has_efforts {
         let Some(effort) = perch_agent::Effort::parse(&old.requested_effort) else {
             ctx.notice(format!(
@@ -23568,7 +23572,11 @@ async fn retry_run(ctx: &Ctx, old_run_id: &str) {
             ));
             return;
         };
-        if !ctx.config().agent.effort_supported(&model, effort.name()) {
+        if !ctx
+            .config()
+            .agent
+            .effort_supported_for(backend.name(), &model, effort.name())
+        {
             ctx.notice(format!(
                 "{model} does not support {} effort",
                 effort.label()
@@ -46104,5 +46112,149 @@ while True:
         .expect("follow-up run completed");
         let follow_args = std::fs::read_to_string(dir.path().join("agy-args-2")).unwrap();
         assert!(!follow_args.contains("--effort"), "{follow_args}");
+    }
+
+    #[tokio::test]
+    async fn ask_and_retry_scope_efforts_per_backend_for_shared_model_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _events) = ctx(dir.path(), &nowhere(), &[]);
+        let claude = recording_claude(dir.path());
+        let mut config = Config::default();
+        config.agent.binary = claude.clone();
+        config.agent.models = vec!["shared".into()];
+        config.agent.codex.models = vec!["shared".into()];
+        config
+            .agent
+            .codex
+            .efforts
+            .insert("shared".into(), Vec::new());
+        config.agent.sandbox = false;
+        ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
+
+        let worktree = dir.path().join("wt-shared");
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        let item = work_branch(&ctx, &worktree);
+
+        ask(
+            &ctx,
+            item.id.clone(),
+            None,
+            None,
+            "Explain shared model".into(),
+            perch_agent::Backend::ClaudeCode,
+            "shared".into(),
+            perch_agent::Effort::Ultra,
+            RunMode::Ask,
+        )
+        .await;
+
+        let runs = ctx
+            .with_cache(|c| c.runs_for_item(&item.id).unwrap())
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, RunStatus::Completed);
+        assert_eq!(runs[0].requested_effort, "ultra");
+        let ask_args = std::fs::read_to_string(dir.path().join("args-1")).unwrap();
+        assert!(ask_args.contains("ultracode"), "{ask_args}");
+
+        let mut updated = (*ctx.config()).clone();
+        updated
+            .agent
+            .codex
+            .efforts
+            .insert("shared".into(), vec!["low".into(), "high".into()]);
+        ctx.replace_config(updated);
+
+        let thread = CommentThread {
+            id: "t-shared-retry".into(),
+            worktree_id: item.id.clone(),
+            origin: ThreadOrigin::Local,
+            remote_id: None,
+            github_id: None,
+            anchor: None,
+            outdated: false,
+            resolved: false,
+            node_id: None,
+            can_resolve: false,
+            created_at: Timestamp::now(),
+            messages: vec![CommentMessage {
+                id: "q-shared-retry".into(),
+                thread_id: "t-shared-retry".into(),
+                origin: ThreadOrigin::Local,
+                author: Author::User,
+                body: "retry please".into(),
+                created_at: Timestamp::now(),
+                run: None,
+                remote_id: None,
+                github_id: None,
+                node_id: None,
+                html_url: None,
+                diff_hunk: None,
+                reactions: Default::default(),
+            }],
+        };
+        let failed = RunRecord {
+            id: "run-failed-shared".into(),
+            owner: RunOwner::Discussion {
+                item_id: item.id.clone(),
+                thread_id: thread.id.clone(),
+                request_id: "q-shared-retry".into(),
+            },
+            purpose: RunPurpose::Question,
+            backend: "claude-code".into(),
+            executable: Some(claude),
+            executable_version: None,
+            requested_model: "shared".into(),
+            model: "shared".into(),
+            requested_effort: "ultra".into(),
+            effort: "ultra".into(),
+            session_id: None,
+            original_request: "retry please".into(),
+            prompt_snapshot: Some("retry please".into()),
+            working_directory: Some(worktree.to_string_lossy().into_owned()),
+            revision: RevisionContext::LiveCheckout {
+                head_sha: None,
+                base_ref: Some("main".into()),
+                dirty: None,
+            },
+            labels: run_labels(&item),
+            status: RunStatus::Failed,
+            terminal_reason: Some(TerminalReason::Other),
+            cost_usd: None,
+            duration_ms: None,
+            usage: None,
+            retry_of: None,
+            steps: Vec::new(),
+            error: Some("transient".into()),
+            queued_at: Timestamp::now(),
+            started_at: None,
+            ended_at: Some(Timestamp::now()),
+            final_result: None,
+            final_result_truncated: false,
+            latest_activity: None,
+            last_event_sequence: 0,
+            mode: RunMode::Ask,
+            work_before: None,
+            work_after: None,
+            approvals: None,
+        };
+        ctx.with_cache(|c| {
+            c.insert_comment_thread(&thread)?;
+            c.insert_run(&failed)
+        })
+        .unwrap()
+        .unwrap();
+
+        retry_run(&ctx, "run-failed-shared").await;
+        let retried = ctx
+            .with_cache(|c| c.runs_for_discussion("t-shared-retry").unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id != "run-failed-shared")
+            .expect("retry run inserted");
+        assert_eq!(retried.status, RunStatus::Completed);
+        assert_eq!(retried.requested_effort, "ultra");
+        let retry_args = std::fs::read_to_string(dir.path().join("args-2")).unwrap();
+        assert!(retry_args.contains("ultracode"), "{retry_args}");
     }
 }

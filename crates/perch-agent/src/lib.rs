@@ -164,6 +164,30 @@ impl Effort {
             .into_iter()
             .find(|e| e.name().eq_ignore_ascii_case(s.trim()))
     }
+
+    /// The closest effort level supported by `backend` for `model`.
+    /// Keeps `self` when supported; otherwise picks the supported level in
+    /// `Effort::ALL` with the smallest distance from `self` (breaking ties
+    /// toward the lower level). Returns `self` unchanged if the model has no
+    /// configurable efforts.
+    pub fn nearest_for(
+        self,
+        agent: &perch_core::AgentConfig,
+        backend: Backend,
+        model: &str,
+    ) -> Self {
+        if agent.effort_supported_for(backend.name(), model, self.name()) {
+            return self;
+        }
+        let target = Self::ALL.iter().position(|e| *e == self).unwrap_or(0);
+        Self::ALL
+            .into_iter()
+            .enumerate()
+            .filter(|(_, e)| agent.effort_supported_for(backend.name(), model, e.name()))
+            .min_by_key(|(idx, _)| (idx.abs_diff(target), *idx))
+            .map(|(_, e)| e)
+            .unwrap_or(self)
+    }
 }
 
 impl std::fmt::Display for Effort {
@@ -4975,5 +4999,58 @@ command = 'gateway-tool'",
                 }
             }
         }
+    }
+
+    #[test]
+    fn nearest_effort_clamps_to_closest_supported_level_per_backend() {
+        let mut agent = perch_core::AgentConfig::default();
+        agent.codex.efforts.insert(
+            "gpt-5.5".into(),
+            ["low", "medium", "high", "xhigh"]
+                .map(String::from)
+                .to_vec(),
+        );
+        agent.codex.efforts.insert(
+            "gpt-6-astra (Fast)".into(),
+            ["high", "xhigh", "max", "ultra"].map(String::from).to_vec(),
+        );
+        agent
+            .codex
+            .efforts
+            .insert("tie".into(), vec!["low".into(), "high".into()]);
+        agent.codex.efforts.insert("none".into(), Vec::new());
+        agent
+            .codex
+            .efforts
+            .insert("shared".into(), vec!["low".into()]);
+
+        assert_eq!(
+            Effort::High.nearest_for(&agent, Backend::Codex, "gpt-5.5"),
+            Effort::High
+        );
+        assert_eq!(
+            Effort::Ultra.nearest_for(&agent, Backend::Codex, "gpt-5.5"),
+            Effort::XHigh
+        );
+        assert_eq!(
+            Effort::Medium.nearest_for(&agent, Backend::Codex, "gpt-6-astra (Fast)"),
+            Effort::High
+        );
+        assert_eq!(
+            Effort::Medium.nearest_for(&agent, Backend::Codex, "tie"),
+            Effort::Low
+        );
+        assert_eq!(
+            Effort::Medium.nearest_for(&agent, Backend::Codex, "none"),
+            Effort::Medium
+        );
+        assert_eq!(
+            Effort::Ultra.nearest_for(&agent, Backend::ClaudeCode, "shared"),
+            Effort::Ultra
+        );
+        assert_eq!(
+            Effort::Ultra.nearest_for(&agent, Backend::Codex, "shared"),
+            Effort::Low
+        );
     }
 }
