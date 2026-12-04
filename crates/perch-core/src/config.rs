@@ -386,18 +386,25 @@ impl KnowledgeSource {
         {
             return Err(format!("{} is reserved by Perch", first.to_string_lossy()));
         }
-        if let Some(repo) = self.repos.iter().flatten().find(|repo| !is_repo_path(repo)) {
+        if let Some(repo) = self
+            .repos
+            .iter()
+            .flatten()
+            .find(|repo| RepoKey::parse_identity(repo).is_err())
+        {
             return Err(format!(
-                "Use owner/repo or group/path for repository {repo:?}"
+                "Use owner/repo for GitHub, host/group/path for another forge, or local/name for a local repository: {repo:?}"
             ));
         }
         Ok(())
     }
 
-    pub fn applies_to(&self, repo: &str) -> bool {
-        self.repos
-            .as_ref()
-            .is_none_or(|repos| repos.iter().any(|name| same_repo_identity(name, repo)))
+    pub fn applies_to(&self, repo: impl AsRef<str>) -> bool {
+        self.repos.as_ref().is_none_or(|repos| {
+            repos
+                .iter()
+                .any(|name| same_repo_identity(name, repo.as_ref()))
+        })
     }
 }
 
@@ -1413,15 +1420,13 @@ pub struct ApprovalsTable {
 
 impl ApprovalsTable {
     /// `Config::approvals_for`, from the table.
-    pub fn for_repo(&self, identity: &str) -> Approvals {
-        let key = RepoKey::parse_identity(identity).ok();
+    pub fn for_repo(&self, identity: impl AsRef<str>) -> Approvals {
+        let Ok(key) = RepoKey::parse_identity(identity.as_ref()) else {
+            return self.default;
+        };
         self.repos
-            .get(&identity.to_ascii_lowercase())
-            .or_else(|| self.repos.get(&key.as_ref()?.canonical()))
-            .or_else(|| {
-                self.repos
-                    .get(&key?.legacy_full_name().to_ascii_lowercase())
-            })
+            .get(&key.canonical())
+            .or_else(|| self.repos.get(&key.display_name().to_ascii_lowercase()))
             .copied()
             .unwrap_or(self.default)
     }
@@ -1642,11 +1647,9 @@ fn repo_table(text: &str, entry: &RepoConfig, config: &Config) -> Option<std::op
     None
 }
 
-/// A repository the reader follows. Its identity is `owner/repo` on
-/// GitHub, or `local/<name>` for one that lives only on this machine;
-/// either way it is compared without regard to case, and everything
-/// downstream splits it on its one slash. `name` is what the sidebar
-/// shows and nothing more.
+/// A repository the reader follows. Remote entries resolve to a host and
+/// forge path. A root without a remote uses `local/<name>`, with the sidebar
+/// name or directory basename retained as a single component.
 #[derive(Debug, Clone, Default, serde::Serialize, Deserialize, PartialEq)]
 pub struct RepoConfig {
     /// `owner/repo` on GitHub. Absent for a repository that lives only on
@@ -1722,9 +1725,8 @@ impl RepoConfig {
         self.identity().is_some()
     }
 
-    /// What the sidebar shows: `name`, else the leaf segment of `path` or
-    /// `github`, else the root's basename. Empty only for an entry `parse`
-    /// would not have kept.
+    /// The configured name, repository leaf, or root basename. A root with
+    /// no usable basename can still acquire a name from its remote.
     pub fn display_name(&self) -> String {
         if let Some(name) = &self.name {
             return name.clone();
@@ -1740,11 +1742,18 @@ impl RepoConfig {
         if let Some((_, repo)) = self.github.as_deref().and_then(|g| g.rsplit_once('/')) {
             return repo.to_string();
         }
-        self.root_path()
-            .as_deref()
-            .and_then(Path::file_name)
-            .map(|base| base.to_string_lossy().into_owned())
+        self.local_key()
+            .or_else(|| RepoKey::parse_identity(self.identity.as_deref()?).ok())
+            .map(|key| key.leaf_name().to_owned())
             .unwrap_or_default()
+    }
+
+    fn local_key(&self) -> Option<RepoKey> {
+        if let Some(name) = &self.name {
+            return RepoKey::local(name).ok();
+        }
+        let root = self.root_path()?;
+        RepoKey::local(&root.file_name()?.to_string_lossy()).ok()
     }
 
     /// Canonical `RepoKey` for this repository when configured or resolved.
@@ -1759,13 +1768,14 @@ impl RepoConfig {
         RepoKey::parse_identity(self.identity.as_deref()?).ok()
     }
 
-    /// Give a root-only entry its identity: `Some(slug)` from a GitHub
-    /// remote makes it that repository, `None` makes it `local/<name>`.
-    pub fn resolve(&mut self, github: Option<String>) {
-        self.identity = Some(match github {
-            Some(slug) => slug,
-            None => format!("{LOCAL_OWNER}/{}", self.display_name()),
-        });
+    /// Use the discovered remote identity, or the local name of a root without one.
+    pub fn resolve(&mut self, remote: Option<String>) {
+        self.identity = match remote {
+            Some(identity) => RepoKey::parse_identity(&identity)
+                .ok()
+                .map(|key| key.legacy_full_name()),
+            None => self.local_key().map(|key| key.to_string()),
+        };
     }
 
     /// How a warning names the entry: by its `github`, else its root,
@@ -1983,20 +1993,20 @@ impl Config {
     /// Whether an identity is one of the `[[repo]]` entries, `owner/repo`
     /// or `local/<name>`. Declaring one is what makes the sidebar a section
     /// for it. An item in a repository nobody declared is still an item.
-    pub fn is_declared(&self, identity: &str) -> bool {
+    pub fn is_declared(&self, identity: impl AsRef<str>) -> bool {
         self.entry(identity).is_some()
     }
 
     /// Who decides a Work run's requests in the repository with an
     /// identity: its `[repo.work] approvals`, else `[work] approvals`.
-    pub fn approvals_for(&self, identity: &str) -> Approvals {
+    pub fn approvals_for(&self, identity: impl AsRef<str>) -> Approvals {
         self.entry(identity)
             .and_then(|r| r.work.approvals)
             .unwrap_or(self.work.approvals)
     }
 
     /// Whether `[repo.lsp] trust` is set for the repository with an identity.
-    pub fn lsp_trusted(&self, identity: &str) -> bool {
+    pub fn lsp_trusted(&self, identity: impl AsRef<str>) -> bool {
         self.entry(identity).is_some_and(|r| r.lsp.trust)
     }
 
@@ -2004,8 +2014,8 @@ impl Config {
     pub fn approvals_table(&self) -> ApprovalsTable {
         let mut repos = std::collections::HashMap::new();
         for r in &self.repo {
-            if let (Some(id), Some(approvals)) = (r.identity(), r.work.approvals) {
-                repos.entry(id.to_ascii_lowercase()).or_insert(approvals);
+            if let (Some(key), Some(approvals)) = (r.repo_key(self), r.work.approvals) {
+                repos.entry(key.canonical()).or_insert(approvals);
             }
         }
         ApprovalsTable {
@@ -2016,7 +2026,7 @@ impl Config {
 
     /// The declared root of the repository with an identity, `~` expanded.
     /// None when nothing declares it, or the entry has none.
-    pub fn root_for(&self, identity: &str) -> Option<PathBuf> {
+    pub fn root_for(&self, identity: impl AsRef<str>) -> Option<PathBuf> {
         self.entry(identity).and_then(RepoConfig::root_path)
     }
 
@@ -2086,21 +2096,20 @@ impl Config {
         self.repo = kept;
     }
 
-    pub fn entry(&self, identity: &str) -> Option<&RepoConfig> {
-        self.repo.iter().find(|r| {
-            r.identity()
-                .is_some_and(|id| same_repo_identity(id, identity))
-        })
+    pub fn entry(&self, identity: impl AsRef<str>) -> Option<&RepoConfig> {
+        let key = RepoKey::parse_identity(identity.as_ref()).ok()?;
+        self.repo
+            .iter()
+            .find(|r| r.repo_key(self).as_ref() == Some(&key))
     }
 }
 
 /// Compare legacy public GitHub slugs and host-qualified repository identities.
 pub fn same_repo_identity(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
-        || RepoKey::parse_identity(a)
-            .ok()
-            .zip(RepoKey::parse_identity(b).ok())
-            .is_some_and(|(a, b)| a == b)
+    RepoKey::parse_identity(a)
+        .ok()
+        .zip(RepoKey::parse_identity(b).ok())
+        .is_some_and(|(a, b)| a == b)
 }
 
 /// Whether a name is `owner/repo`: one slash, something on each side.
@@ -2477,7 +2486,7 @@ impl Config {
                     };
                     let valid_shape = match forge.kind {
                         ForgeKind::GitHub => is_full_name(path),
-                        ForgeKind::Local => valid_path_segment(path),
+                        ForgeKind::Local => RepoKey::local(path).is_ok(),
                         _ => is_repo_path(path),
                     };
                     if !valid_shape {
@@ -2515,6 +2524,26 @@ impl Config {
                 ));
                 continue;
             }
+            if r.github.is_none()
+                && r.forge.is_none()
+                && r.root.is_some()
+                && r.local_key().is_none()
+            {
+                let rejected = r.name.take();
+                let fallback = r.display_name();
+                let reason = match rejected {
+                    Some(name) => format!("has an invalid local name {name:?}"),
+                    None => "has no usable directory basename".to_string(),
+                };
+                let action = if fallback.is_empty() {
+                    "set name to identify this checkout when it has no recognized remote"
+                        .to_string()
+                } else {
+                    format!("using its directory basename {fallback:?}")
+                };
+                self.warnings
+                    .push(format!("config.toml: {} {reason}; {action}", r.label()));
+            }
             if let Some(first) = kept.iter().find(|k| {
                 k.identity()
                     .zip(r.identity())
@@ -2530,7 +2559,7 @@ impl Config {
             let name = r.display_name();
             if let Some(first) = kept
                 .iter()
-                .find(|k| k.display_name().eq_ignore_ascii_case(&name))
+                .find(|k| !name.is_empty() && k.display_name().eq_ignore_ascii_case(&name))
             {
                 self.warnings.push(format!(
                     "config.toml: {} and {} would both show as {name:?}; give one of them a name. The later entry was skipped",
@@ -2679,6 +2708,8 @@ repos = ["*"]
         };
         assert_eq!(discord.dir, Path::new("discord/slatedb"));
         assert!(discord.applies_to("slatedb/slatedb"));
+        assert!(discord.applies_to("github.com/SLATEDB/slatedb"));
+        assert!(!discord.applies_to("git.example/SlateDB/SlateDB"));
         assert!(discord.applies_to("local/widgets"));
         assert!(!discord.applies_to("perch-code/perch"));
         assert!(notes.applies_to("perch-code/perch"));
@@ -4064,6 +4095,76 @@ identity = "someone/else"
             repos: [("github.com/a/b".into(), Approvals::Ask)].into(),
         };
         assert_eq!(old.for_repo("A/B"), Approvals::Ask);
+    }
+
+    #[test]
+    fn root_only_local_names_keep_their_identity_and_repository_settings() {
+        let mut config = Config::parse(
+            r#"
+            [[repo]]
+            root = "/work/My Repo.git"
+            [repo.lsp]
+            trust = true
+            [[repo]]
+            root = "/work/My Repo"
+            [[repo]]
+            name = "Équipe #1"
+            root = "/work/other"
+        "#,
+        )
+        .unwrap();
+        for r in &mut config.repo {
+            r.resolve(None);
+        }
+        config.drop_repeated_identities();
+        assert_eq!(
+            config.declared(),
+            ["local/My Repo.git", "local/My Repo", "local/Équipe #1"]
+        );
+        assert_eq!(
+            config.root_for("LOCAL/my repo.GIT"),
+            Some("/work/My Repo.git".into())
+        );
+        assert!(config.lsp_trusted("local/my repo.git"));
+        assert!(!config.lsp_trusted("local/my repo"));
+        assert_eq!(config.display_name("local/Équipe #1"), "Équipe #1");
+        assert_ne!(
+            config.repo[0].repo_key(&config),
+            config.repo[1].repo_key(&config)
+        );
+    }
+
+    #[test]
+    fn invalid_local_names_warn_and_only_advertise_valid_resolved_repositories() {
+        for bad in ["", ".", "..", "bad\\name", "bad\nname"] {
+            let mut config = Config::parse(&format!(
+                "[[repo]]\nroot='/work/Notes'\nname={}",
+                toml::Value::String(bad.into())
+            ))
+            .unwrap();
+            assert!(
+                config
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("using its directory basename")),
+                "{bad:?}"
+            );
+            config.repo[0].resolve(None);
+            assert_eq!(config.declared(), ["local/Notes"]);
+        }
+
+        let mut config = Config::parse("[[repo]]\nroot='/'").unwrap();
+        assert!(config.warnings.iter().any(|w| w.contains("set name")));
+        config.repo[0].resolve(None);
+        assert!(config.declared().is_empty());
+        config.repo[0].resolve(Some("ghe.example/Team/Project".into()));
+        assert_eq!(config.declared(), ["ghe.example/Team/Project"]);
+        assert_eq!(config.repo[0].display_name(), "Project");
+
+        let mut named = Config::parse("[[repo]]\nroot='/'\nname='Filesystem root'").unwrap();
+        named.repo[0].resolve(None);
+        assert!(named.warnings.is_empty());
+        assert_eq!(named.declared(), ["local/Filesystem root"]);
     }
 
     #[test]

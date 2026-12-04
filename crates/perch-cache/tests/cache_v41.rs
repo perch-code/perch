@@ -8,12 +8,11 @@ use perch_core::ItemKind;
 use rusqlite::{params, Connection};
 
 #[test]
-fn schema_v42_initializes_all_core_tables_and_records_version() {
+fn fresh_schema_initializes_all_core_tables_and_records_version() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("cache.db");
 
     let cache = Cache::open(&db_path, None).unwrap();
-    assert_eq!(SCHEMA_VERSION, 42);
     drop(cache);
 
     let conn = Connection::open(&db_path).unwrap();
@@ -24,7 +23,7 @@ fn schema_v42_initializes_all_core_tables_and_records_version() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "42");
+    assert_eq!(version, SCHEMA_VERSION.to_string());
 
     // Verify kind-separated history IDs never collide on GitLab/Bitbucket.
     assert_ne!(
@@ -34,7 +33,7 @@ fn schema_v42_initializes_all_core_tables_and_records_version() {
 }
 
 #[test]
-fn schema_v41_migrates_in_place_to_v42_preserving_data_and_backfilling_forge_columns() {
+fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("v41.db");
 
@@ -83,7 +82,13 @@ fn schema_v41_migrates_in_place_to_v42_preserving_data_and_backfilling_forge_col
     }
 
     let (cache, outcome) = Cache::open_with_outcome(&db_path, None).unwrap();
-    assert_eq!(outcome, CacheOpen::Migrated { from: 41, to: 42 });
+    assert_eq!(
+        outcome,
+        CacheOpen::Migrated {
+            from: 41,
+            to: SCHEMA_VERSION
+        }
+    );
     drop(cache);
 
     let conn = Connection::open(&db_path).unwrap();

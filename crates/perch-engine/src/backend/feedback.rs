@@ -111,7 +111,7 @@ pub(super) async fn file(
             return;
         }
     }
-    let Some(github) = ctx.legacy_github_for_repo(REPO) else {
+    let Some(github) = ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY) else {
         failed(offline());
         return;
     };
@@ -137,7 +137,7 @@ pub(super) async fn file(
 /// the reader ignores it. A refused 👍 stops there; a refused subscribe
 /// keeps the 👍 and says so.
 pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool) {
-    let Some(github) = ctx.legacy_github_for_repo(REPO) else {
+    let Some(github) = ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY) else {
         let _ = ctx.events.send(Event::FeedbackFailed(offline()));
         return;
     };
@@ -216,7 +216,7 @@ fn send_error(e: &perch_github::Error, verb: &str) -> SendError {
 /// failure.
 async fn similar_issues(ctx: &Ctx, title: &str) -> Vec<SimilarIssue> {
     let (Some(github), Some(query)) = (
-        ctx.legacy_github_for_repo(REPO),
+        ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY),
         feedback::search_query(title),
     ) else {
         return Vec::new();
@@ -367,27 +367,25 @@ fn secrets(ctx: &Ctx) -> Secrets {
                 .and_then(|h| h.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
         });
-    let mut repos: Vec<String> = config
-        .repo
-        .iter()
-        .filter_map(|r| r.github.clone())
-        .collect();
-    let mut repo_paths: Vec<String> = config
-        .repo
-        .iter()
-        .filter(|r| {
-            !r.github
-                .as_deref()
-                .is_some_and(|g| g.eq_ignore_ascii_case(REPO))
-        })
-        .filter_map(|r| r.root.as_deref().map(|root| expand(root, home.as_deref())))
-        .collect();
-    if let Some(items) = ctx.with_cache(|cache| cache.load_items().unwrap_or_default()) {
-        for item in items {
-            if item.repo_full_name.eq_ignore_ascii_case(REPO) {
+    let mut repos = Vec::new();
+    let mut repo_paths = Vec::new();
+    for entry in &config.repo {
+        if let Some(key) = entry.repo_key(&config) {
+            if key == *feedback::REPO_KEY {
                 continue;
             }
-            repos.push(item.repo_full_name.clone());
+            add_repo_spellings(&mut repos, &key);
+        }
+        if let Some(root) = &entry.root {
+            repo_paths.push(expand(root, home.as_deref()));
+        }
+    }
+    if let Some(items) = ctx.with_cache(|cache| cache.load_items().unwrap_or_default()) {
+        for item in items {
+            if item.repo == *crate::feedback::REPO_KEY {
+                continue;
+            }
+            add_repo_spellings(&mut repos, &item.repo);
             if let Some(checkout) = item.checkout {
                 repo_paths.push(checkout.path.display().to_string());
             }
@@ -403,6 +401,13 @@ fn secrets(ctx: &Ctx) -> Secrets {
         user,
         repos,
         repo_paths,
+    }
+}
+
+fn add_repo_spellings(repos: &mut Vec<String>, key: &perch_core::RepoKey) {
+    repos.push(key.as_str().to_owned());
+    if !key.is_local() {
+        repos.push(key.path().to_owned());
     }
 }
 
@@ -1030,6 +1035,24 @@ mod tests {
         );
         assert_eq!(session(Some("tty"), false, true, Some("KDE")), "X11, KDE");
         assert_eq!(session(None, false, false, None), "unknown");
+    }
+
+    #[test]
+    fn feedback_redacts_qualified_and_bare_private_repo_paths() {
+        let mut secrets = Secrets::default();
+        for key in [
+            "github.com/Acme/Private",
+            "gitlab.example/team/subgroup/service",
+            "github.com/example/secret-",
+        ] {
+            add_repo_spellings(&mut secrets.repos, &key.parse().unwrap());
+        }
+        let (text, count) = feedback::redact(
+            "github.com/acme/private /repos/Acme/Private/issues gitlab.example/team/subgroup/service team/subgroup/service example/secret-.",
+            &secrets,
+        );
+        assert_eq!(text, "‹repo› /repos/‹repo›/issues ‹repo› ‹repo› ‹repo›.");
+        assert_eq!(count, 5);
     }
 
     #[test]

@@ -1441,7 +1441,7 @@ mod tests {
         let app = AppState::new();
         let state = ReviewState::new();
         let mut item = perch_core::Item::new(
-            "local/perch",
+            &"local/perch".parse().unwrap(),
             "2026-09-19T12:00:00Z".parse::<Timestamp>().unwrap(),
         );
         item.id = "worktree".into();
@@ -1909,7 +1909,7 @@ mod tests {
             };
 
         let mut item = perch_core::Item::new(
-            "local/perch",
+            &"local/perch".parse().unwrap(),
             "2026-09-19T12:00:00Z".parse::<Timestamp>().unwrap(),
         );
         item.id = "pr-2287".into();

@@ -1,6 +1,7 @@
 //! Pull requests, merge decisions and check summaries.
 
 use crate::Checks;
+use crate::RepoKey;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -28,11 +29,12 @@ pub struct PullRequest {
     pub deletions: u32,
     pub changed_files: u32,
     /// `owner/repo` of the repository the pull request lives in.
-    pub repo_full_name: String,
+    #[serde(alias = "repo_full_name")]
+    pub repo: RepoKey,
     /// `owner/repo` of the repository the head branch is on: the same, or
     /// a fork.
-    #[serde(default)]
-    pub head_repo_full_name: Option<String>,
+    #[serde(default, alias = "head_repo_full_name")]
+    pub head_repo: Option<RepoKey>,
     /// When GitHub last saw activity on it.
     #[serde(default)]
     pub updated_at: Option<jiff::Timestamp>,

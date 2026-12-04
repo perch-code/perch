@@ -60,11 +60,11 @@ pub fn follow(review: ReviewState, thread: &Thread) {
 /// A pull request or an issue was opened from a row that shows its
 /// notification's unread dot, in Worktrees or Browse: as from the
 /// notification's own row.
-pub fn follow_subject(app: AppState, repo_full_name: &str, kind: ItemKind, number: u64) {
+pub fn follow_subject(app: AppState, repo: &perch_core::RepoKey, kind: ItemKind, number: u64) {
     let Some(review) = app.review.get_untracked() else {
         return;
     };
-    if let Some(thread) = app.unread_thread(repo_full_name, kind, number) {
+    if let Some(thread) = app.unread_thread(repo, kind, number) {
         follow(review, &thread);
     }
 }
@@ -100,11 +100,9 @@ pub(crate) fn settle(review: ReviewState, cards: &[Card], waited: bool) {
     }
     let about = review.item.with_untracked(|item| {
         item.as_ref().map(|item| {
-            item.subject.as_ref().is_some_and(|s| {
-                notified
-                    .thread
-                    .is_about(s.repo_full_name(), s.kind(), s.number())
-            })
+            item.subject
+                .as_ref()
+                .is_some_and(|s| notified.thread.is_about(s.repo(), s.kind(), s.number()))
         })
     });
     match about {
@@ -204,7 +202,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "criccomini/perch".into(),
+                key: "criccomini/perch".parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -223,13 +221,33 @@ mod tests {
         app.notifications
             .set(vec![thread(57, true), thread(58, false)]);
 
-        super::follow_subject(app, "criccomini/perch", ItemKind::PullRequest, 58);
+        super::follow_subject(
+            app,
+            &"criccomini/perch".parse().unwrap(),
+            ItemKind::PullRequest,
+            58,
+        );
         assert!(review.notified.get().is_none(), "read");
-        super::follow_subject(app, "criccomini/perch", ItemKind::PullRequest, 59);
+        super::follow_subject(
+            app,
+            &"criccomini/perch".parse().unwrap(),
+            ItemKind::PullRequest,
+            59,
+        );
         assert!(review.notified.get().is_none(), "no notification");
-        super::follow_subject(app, "criccomini/perch", ItemKind::Issue, 57);
+        super::follow_subject(
+            app,
+            &"criccomini/perch".parse().unwrap(),
+            ItemKind::Issue,
+            57,
+        );
         assert!(review.notified.get().is_none(), "another kind");
-        super::follow_subject(app, "Criccomini/Perch", ItemKind::PullRequest, 57);
+        super::follow_subject(
+            app,
+            &"Criccomini/Perch".parse().unwrap(),
+            ItemKind::PullRequest,
+            57,
+        );
         assert_eq!(
             review.notified.get().map(|n| n.thread.id),
             Some("n57".to_string())

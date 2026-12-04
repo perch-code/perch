@@ -106,7 +106,7 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
                     Some((c.item_id.clone(), c.navigation_id, c.pull_request.clone()?))
                 })
             })?;
-            ctx.legacy_github_for_repo(&pr.repo_full_name)?;
+            ctx.legacy_github_for_repo(&pr.repo)?;
             Some((ctx, item_id, nav, pr))
         })
         .collect();
@@ -141,12 +141,12 @@ async fn tick(base: &Ctx, watches: &mut HashMap<String, Watch>) {
         if !may_move(&checks, watch.moved, Timestamp::now()) {
             continue;
         }
-        let Some(github) = ctx.legacy_github_for_repo(&pr.repo_full_name) else {
+        let Some(github) = ctx.legacy_github_for_repo(&pr.repo) else {
             continue;
         };
         let asked = watch.tags.clone().unwrap_or_default();
         match github
-            .probe_checks(&pr.repo_full_name, &pr.head_sha, &asked)
+            .probe_checks(pr.repo.as_str(), &pr.head_sha, &asked)
             .await
         {
             Ok(probe) if watch.tags.as_ref() == Some(&probe.tags) => {
@@ -195,12 +195,12 @@ fn may_move(checks: &Checks, moved: Timestamp, now: Timestamp) -> bool {
 /// only logged. A head that has moved on is news the view offers to fetch.
 /// False when GitHub could not be asked.
 async fn read_again(ctx: &Ctx, item_id: &str, pr: &PullRequest) -> bool {
-    let Some(github) = ctx.legacy_github_for_repo(&pr.repo_full_name) else {
+    let Some(github) = ctx.legacy_github_for_repo(&pr.repo) else {
         return false;
     };
     let status_generation = ctx.status_requests.begin(item_id);
     let result = github
-        .fetch_pull_request_overview(&pr.repo_full_name, pr.number)
+        .fetch_pull_request_overview(pr.repo.as_str(), pr.number)
         .await;
     if !ctx.status_requests.is_current(item_id, status_generation) || !ctx.is_open_anywhere(item_id)
     {
@@ -356,7 +356,7 @@ mod tests {
         let Some(perch_core::ItemSubject::PullRequest(pr)) = &mut item.subject else {
             unreachable!()
         };
-        pr.repo_full_name = "gitlab.example/acme/service".into();
+        pr.repo = "gitlab.example/acme/service".parse().unwrap();
         open_in_slot(&ctx, &item);
         let mut watches = HashMap::new();
         tick(&ctx, &mut watches).await;

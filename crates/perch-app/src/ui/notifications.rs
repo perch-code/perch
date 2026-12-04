@@ -456,7 +456,7 @@ fn inbox_row_of(state: AppState, item: &Item) -> Option<InboxRow> {
 fn row_about(rows: Vec<InboxRow>, item: &Item) -> Option<InboxRow> {
     let about = |row: &InboxRow| match row {
         InboxRow::Thread(thread) => item.subject.as_ref().is_some_and(|subject| {
-            thread.is_about(subject.repo_full_name(), subject.kind(), subject.number())
+            thread.is_about(subject.repo(), subject.kind(), subject.number())
         }),
         InboxRow::Local { item: local, .. } => local.id == item.id,
     };
@@ -498,9 +498,7 @@ pub(crate) fn standing(state: AppState, item: &Item) -> Option<InboxStanding> {
         });
     }
     let subject = item.subject.as_ref()?;
-    let about = |thread: &Thread| {
-        thread.is_about(subject.repo_full_name(), subject.kind(), subject.number())
-    };
+    let about = |thread: &Thread| thread.is_about(subject.repo(), subject.kind(), subject.number());
     if state
         .done_notifications
         .with(|threads| threads.iter().any(about))
@@ -578,7 +576,7 @@ pub(crate) fn move_to_inbox(state: AppState, backend: &Backend, item: &Item) -> 
     let Some(subject) = item.subject.as_ref() else {
         return false;
     };
-    match state.put_away_thread(subject.repo_full_name(), subject.kind(), subject.number()) {
+    match state.put_away_thread(subject.repo(), subject.kind(), subject.number()) {
         Some(id) => {
             backend.restore_notification(&id);
             true
@@ -627,7 +625,9 @@ pub(crate) fn mark_unread_by_key(state: AppState, backend: &Backend) -> bool {
 pub(crate) fn github_url_by_key(state: AppState) -> Option<String> {
     match key_target(state)? {
         KeyTarget::Thread(thread, _) => github_url(&thread),
-        KeyTarget::Local(item, _) | KeyTarget::Item(item) => crate::ui::items::github_url(&item),
+        KeyTarget::Local(item, _) | KeyTarget::Item(item) => {
+            crate::ui::items::github_url(state, &item)
+        }
     }
 }
 
@@ -689,7 +689,8 @@ fn byline(state: AppState, thread: &Thread) -> impl IntoView {
             thread.repository.owner_avatar_url.clone(),
             thread
                 .repository
-                .full_name
+                .key
+                .path()
                 .split('/')
                 .next()
                 .unwrap_or_default(),
@@ -702,7 +703,7 @@ fn byline(state: AppState, thread: &Thread) -> impl IntoView {
     nav_row::byline(
         state,
         move || faces.clone(),
-        thread.repository.full_name.clone(),
+        thread.repository.key.display_name().to_owned(),
         None,
         nav_row::reference(number(thread)),
         nav_row::chips(None, review),
@@ -953,20 +954,20 @@ pub(crate) fn github_url(thread: &Thread) -> Option<String> {
             return Some(url.to_string());
         }
     }
-    let repo = &thread.repository.full_name;
-    let repository = format!("https://github.com/{repo}");
+    let repo = &thread.repository.key;
+    let repository = format!("https://{repo}");
     match &thread.subject.kind {
         SubjectKind::PullRequest => thread
             .number_hint()
-            .map(|number| format!("https://github.com/{repo}/pull/{number}"))
+            .map(|number| format!("https://{repo}/pull/{number}"))
             .or(Some(repository)),
         SubjectKind::Issue => thread
             .number_hint()
-            .map(|number| format!("https://github.com/{repo}/issues/{number}"))
+            .map(|number| format!("https://{repo}/issues/{number}"))
             .or(Some(repository)),
         SubjectKind::Discussion => thread
             .number_hint()
-            .map(|number| format!("https://github.com/{repo}/discussions/{number}"))
+            .map(|number| format!("https://{repo}/discussions/{number}"))
             .or(Some(repository)),
         SubjectKind::Commit => {
             let sha = thread
@@ -975,7 +976,7 @@ pub(crate) fn github_url(thread: &Thread) -> Option<String> {
                 .as_deref()
                 .and_then(|url| url.rsplit('/').next());
             sha.filter(|sha| !sha.is_empty())
-                .map(|sha| format!("https://github.com/{repo}/commit/{sha}"))
+                .map(|sha| format!("https://{repo}/commit/{sha}"))
                 .or(Some(repository))
         }
         SubjectKind::Release => Some(format!("{repository}/releases")),
@@ -1005,12 +1006,18 @@ mod tests {
         use crate::backend::Command;
         let _root = floem::headless::TestRoot::new();
         let state = AppState::new();
-        let mut item = Item::new("a/b", "2026-09-19T12:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-19T12:00:00Z".parse().unwrap(),
+        );
         item.id = "issue".into();
         let mut issue = perch_engine::test_support::issue("");
-        issue.repo_full_name = "a/b".into();
+        issue.repo = "a/b".parse().unwrap();
         item.subject = Some(perch_core::ItemSubject::Issue(issue));
-        let mut branch = Item::new("a/b", "2026-09-19T12:00:00Z".parse().unwrap());
+        let mut branch = Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-19T12:00:00Z".parse().unwrap(),
+        );
         branch.id = "branch".into();
         let at: Timestamp = "2026-09-20T12:00:00Z".parse().unwrap();
         state.items.set(vec![item.clone(), branch.clone()]);
@@ -1108,7 +1115,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: repo.into(),
+                key: repo.parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -1153,7 +1160,7 @@ mod tests {
             Reason::Mention,
             true,
         );
-        let mut item = Item::new("org/repo", shown.updated_at);
+        let mut item = Item::new(&"org/repo".parse().unwrap(), shown.updated_at);
         item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
@@ -1167,7 +1174,7 @@ mod tests {
             author_avatar_url: String::new(),
             labels: vec![],
             assignees: vec![],
-            repo_full_name: "org/repo".into(),
+            repo: "org/repo".parse().unwrap(),
             comments: 0,
             created_at: Some(shown.updated_at),
             updated_at: shown.updated_at,

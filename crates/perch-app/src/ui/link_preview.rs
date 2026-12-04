@@ -591,12 +591,12 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
     app.items.with_untracked(|items| {
         items.iter().find_map(|item| {
             let subject = item.subject.as_ref()?;
-            if subject.number() != *number || !subject.repo_full_name().eq_ignore_ascii_case(repo) {
+            if subject.number() != *number || subject.repo() != &repo.parse().ok()? {
                 return None;
             }
             match subject {
                 ItemSubject::Issue(issue) => Some(GitHubPreview::Issue {
-                    repo: issue.repo_full_name.clone(),
+                    repo: issue.repo.display_name().to_owned(),
                     number: issue.number,
                     title: issue.title.clone(),
                     state: issue.subject_state(),
@@ -612,7 +612,7 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
                     comments: issue.comments,
                 }),
                 ItemSubject::PullRequest(pr) => Some(GitHubPreview::PullRequest {
-                    repo: pr.repo_full_name.clone(),
+                    repo: pr.repo.display_name().to_owned(),
                     number: pr.number,
                     title: pr.title.clone(),
                     state: subject.subject_state(),

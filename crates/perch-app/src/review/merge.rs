@@ -39,7 +39,7 @@ use crate::ui::widgets::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MergeConfirmation {
     item_id: String,
-    repo_full_name: String,
+    repo: perch_core::RepoKey,
     number: u64,
     head_sha: String,
     method: MergeMethod,
@@ -907,7 +907,7 @@ fn merge_controls(
             let bypass = bypass_needed && snapshot.bypass_requirements;
             let valid_confirmation = snapshot.confirmation.as_ref().filter(|candidate| {
                 candidate.item_id == item.id
-                    && candidate.repo_full_name == pull.repo_full_name
+                    && candidate.repo == pull.repo
                     && candidate.number == pull.number
                     && candidate.head_sha == overview.head_sha
                     && candidate.method == method
@@ -928,7 +928,7 @@ fn merge_controls(
 
             let request = MergeConfirmation {
                 item_id: item.id.clone(),
-                repo_full_name: pull.repo_full_name.clone(),
+                repo: pull.repo.clone(),
                 number: pull.number,
                 head_sha: overview.head_sha.clone(),
                 method,
@@ -1062,7 +1062,7 @@ fn confirmation_controls(
             confirmation.set(None);
             backend.merge_pull_request(
                 &submit_request.item_id,
-                &submit_request.repo_full_name,
+                &submit_request.repo,
                 submit_request.number,
                 &submit_request.head_sha,
                 submit_request.method,
@@ -1505,7 +1505,7 @@ fn request_is_current(state: ReviewState, request: &MergeConfirmation) -> bool {
         return false;
     };
     request.item_id == item.id
-        && request.repo_full_name == pull.repo_full_name
+        && request.repo == pull.repo
         && request.number == pull.number
         && request.head_sha == overview.head_sha
         && overview.allowed_merge_methods.allows(request.method)
@@ -1678,8 +1678,8 @@ mod tests {
             additions: 1,
             deletions: 0,
             changed_files: 1,
-            repo_full_name: "acme/repo".into(),
-            head_repo_full_name: Some("acme/repo".into()),
+            repo: "acme/repo".parse().unwrap(),
+            head_repo: Some("acme/repo".parse().unwrap()),
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -1696,7 +1696,10 @@ mod tests {
 
     fn review_state(merge_state: MergeState, can_bypass: bool) -> ReviewState {
         let state = ReviewState::new();
-        let mut item = Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"acme/repo".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
         item.id = "item-42".into();
         item.checkout = Some(perch_core::ItemCheckout {
             branch: "feature".into(),

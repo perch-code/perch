@@ -913,7 +913,8 @@ fn user_message(input: &PromptInput<'_>, with_context: bool) -> String {
         if let Some(pr) = input.pull_request {
             out.push_str(&format!(
                 "Pull request: {}#{}\n",
-                pr.repo_full_name, pr.number
+                pr.repo.display_name(),
+                pr.number
             ));
             out.push_str(&untrusted_block(
                 "pull request title",
@@ -929,7 +930,8 @@ fn user_message(input: &PromptInput<'_>, with_context: bool) -> String {
         } else if let Some((issue, comments)) = input.issue {
             out.push_str(&format!(
                 "Issue: {}#{}\n",
-                issue.repo_full_name, issue.number
+                issue.repo.display_name(),
+                issue.number
             ));
             out.push_str(&untrusted_block(
                 "issue title",
@@ -1323,8 +1325,8 @@ This replaces what you were told about commits when the session began."
             additions: 0,
             deletions: 0,
             changed_files: 0,
-            repo_full_name: "slatedb/slatedb".into(),
-            head_repo_full_name: None,
+            repo: "slatedb/slatedb".parse().unwrap(),
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -2264,7 +2266,7 @@ EOF"#,
             comments: 1,
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
         };
         let comments = vec![perch_github::IssueComment {
             node_id: String::new(),
@@ -2342,7 +2344,7 @@ EOF"#,
             comments: 1,
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
         };
         let comments = vec![perch_github::IssueComment {
             node_id: String::new(),

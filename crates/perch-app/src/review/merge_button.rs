@@ -903,7 +903,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewReady {
                 item_id: "pr".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 812,
                 status_generation: 0,
                 overview: Arc::new(overview()),
@@ -919,7 +919,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewLoading {
                 item_id: "pr".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 812,
                 head_sha: "h".into(),
                 status_generation: 1,

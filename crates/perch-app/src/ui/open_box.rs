@@ -89,26 +89,26 @@ pub fn close(state: AppState, restore_focus: bool) {
 /// The repository a bare `#57` is in: the open item's, else the one
 /// Browse is narrowed to, else the only GitHub repository
 /// configured.
-pub fn default_repo(state: AppState) -> Option<String> {
+pub fn default_repo(state: AppState) -> Option<perch_core::RepoKey> {
     let open = state.review.get_untracked().and_then(|review| {
         review
             .item
-            .with_untracked(|item| item.as_ref().map(|item| item.repo_full_name.clone()))
+            .with_untracked(|item| item.as_ref().map(|item| item.subject_repo().clone()))
     });
-    if let Some(repo) = open.filter(|repo| !perch_core::is_local(repo)) {
+    if let Some(repo) = open.filter(|repo| !repo.is_local()) {
         return Some(repo);
     }
     if let Some(repo) = state
         .item_filters
-        .with_untracked(|f| f.browse_repository().map(str::to_string))
+        .with_untracked(|f| f.browse_repository().and_then(|r| r.parse().ok()))
     {
         return Some(repo);
     }
-    let github: Vec<String> = state.repos.with_untracked(|repos| {
+    let github: Vec<perch_core::RepoKey> = state.repos.with_untracked(|repos| {
         repos
             .iter()
-            .filter(|repo| !perch_core::is_local(&repo.identity))
-            .map(|repo| repo.identity.clone())
+            .filter_map(|repo| repo.identity.parse::<perch_core::RepoKey>().ok())
+            .filter(|repo| !repo.is_local())
             .collect()
     });
     match github.as_slice() {
@@ -118,7 +118,7 @@ pub fn default_repo(state: AppState) -> Option<String> {
 }
 
 /// What the text names, with its repository filled in, or why not.
-pub fn target(state: AppState, text: &str) -> Result<(String, Reference), String> {
+pub fn target(state: AppState, text: &str) -> Result<(perch_core::RepoKey, Reference), String> {
     let hosts = state.configured_forge_hosts();
     let Some(reference) = reference::parse(text, &hosts) else {
         return Err("Paste a pull/merge request or issue URL, or type owner/repo#57".into());
@@ -150,7 +150,7 @@ pub fn open_from_search(state: AppState, backend: &Backend, text: &str) {
     let navigation_id = backend.open_reference(&repo, reference.number, reference.kind);
     let message = match reference.kind {
         Some(kind) => reading(kind).to_string(),
-        None => format!("Reading {repo}#{}", reference.number),
+        None => format!("Reading {}#{}", repo.display_name(), reference.number),
     };
     state.begin_open(&message, navigation_id);
 }
@@ -186,7 +186,7 @@ pub fn opens_here(state: AppState, url: &str) -> bool {
 
 /// The repository, number and kind of a pull request's or an issue's
 /// link on one of the GitHub hosts.
-fn item_link(state: AppState, url: &str) -> Option<(String, u64, ItemKind)> {
+fn item_link(state: AppState, url: &str) -> Option<(perch_core::RepoKey, u64, ItemKind)> {
     let hosts = state.github_hosts.get_untracked();
     let reference = reference::parse(url, &hosts)?;
     Some((reference.repo?, reference.number, reference.kind?))
@@ -417,7 +417,7 @@ mod tests {
         state.repos.set(declared(&["a/one", "local/notes"]));
         let (repo, reference) = target(state, "#5").unwrap();
         assert_eq!(
-            (repo.as_str(), reference.number),
+            (repo.display_name(), reference.number),
             ("a/one", 5),
             "the only GitHub repository"
         );
@@ -427,22 +427,26 @@ mod tests {
             f.repository = Some("c/picked".into());
         });
         assert_eq!(
-            target(state, "#5").unwrap().0,
+            target(state, "#5").unwrap().0.display_name(),
             "c/picked",
             "the one Browse is showing"
         );
 
         let review = crate::review::model::ReviewState::new();
         review.item.set(Some(std::sync::Arc::new(Item::new(
-            "b/open",
+            &"b/open".parse().unwrap(),
             "2026-09-20T12:00:00Z".parse().unwrap(),
         ))));
         state.review.set(Some(review));
 
-        assert_eq!(target(state, "57").unwrap().0, "b/open", "the open item's");
+        assert_eq!(
+            target(state, "57").unwrap().0.display_name(),
+            "b/open",
+            "the open item's"
+        );
 
         assert_eq!(
-            target(state, "x/y#3").unwrap().0,
+            target(state, "x/y#3").unwrap().0.display_name(),
             "x/y",
             "one that names its own"
         );
@@ -468,7 +472,7 @@ mod tests {
             .set("https://github.com/a/b/pull/7".into());
         submit(state, &backend);
         let Ok(Command::OpenReference {
-            repo_full_name,
+            repo,
             number,
             kind,
             navigation_id,
@@ -477,7 +481,7 @@ mod tests {
             panic!("no OpenReference");
         };
         assert_eq!(
-            (repo_full_name.as_str(), number, kind),
+            (repo.display_name(), number, kind),
             ("a/b", 7, Some(ItemKind::PullRequest))
         );
         assert_eq!(state.open_box.waiting.get(), Some(navigation_id));
@@ -607,7 +611,7 @@ mod tests {
         let mut asked = |url: &str| {
             assert!(open_link(state, &backend, url));
             let Ok(Command::OpenReference {
-                repo_full_name,
+                repo,
                 number,
                 kind,
                 navigation_id,
@@ -615,11 +619,11 @@ mod tests {
             else {
                 panic!("no OpenReference for {url}");
             };
-            (repo_full_name, number, kind, navigation_id)
+            (repo, number, kind, navigation_id)
         };
         let (repo, number, kind, pull_nav) = asked("https://github.com/a/b/pull/7/files");
         assert_eq!(
-            (repo.as_str(), number, kind),
+            (repo.display_name(), number, kind),
             ("a/b", 7, Some(ItemKind::PullRequest))
         );
         assert!(
@@ -635,8 +639,8 @@ mod tests {
         );
         let (repo, number, kind, _) = asked("https://ghe.example.com/c/d/issues/9#issuecomment-1");
         assert_eq!(
-            (repo.as_str(), number, kind),
-            ("c/d", 9, None),
+            (repo.display_name(), number, kind),
+            ("ghe.example.com/c/d", 9, None),
             "GitHub says which"
         );
         assert!(!state.open_box.open.get(), "no box goes up");

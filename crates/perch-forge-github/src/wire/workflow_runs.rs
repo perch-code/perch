@@ -24,7 +24,7 @@ pub fn wants_run(thread: &Thread) -> bool {
 /// What a `CheckSuite` notification says about the run it announces.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkflowRunQuery {
-    pub repo_full_name: String,
+    pub repo: perch_core::RepoKey,
     /// The workflow's display name: `name:` in its YAML.
     pub workflow: String,
     pub branch: String,
@@ -42,7 +42,7 @@ impl WorkflowRunQuery {
     pub fn from_thread(thread: &Thread) -> Option<Self> {
         let (workflow, _, branch) = parse_title(&thread.subject.title)?;
         Some(Self {
-            repo_full_name: thread.repository.full_name.clone(),
+            repo: thread.repository.key.clone(),
             workflow,
             branch,
             at: thread.updated_at,
@@ -260,7 +260,7 @@ mod tests {
 
     fn query(workflow: &str, branch: &str, at: &str) -> WorkflowRunQuery {
         WorkflowRunQuery {
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
             workflow: workflow.into(),
             branch: branch.into(),
             at: at.parse().unwrap(),

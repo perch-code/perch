@@ -19,6 +19,8 @@ pub enum Tone {
 
 /// Where every report goes.
 pub const REPO: &str = "perch-code/perch";
+pub(crate) static REPO_KEY: std::sync::LazyLock<perch_core::RepoKey> =
+    std::sync::LazyLock::new(|| perch_core::RepoKey::github(REPO).expect("valid Perch repository"));
 /// Perch's page on GitHub.
 pub const REPO_URL: &str = "https://github.com/perch-code/perch";
 
@@ -427,7 +429,7 @@ pub struct Secrets {
     pub home: Option<String>,
     /// The login name, wherever a path still has it.
     pub user: Option<String>,
-    /// Every repository Perch knows other than [`REPO`], as `owner/repo`.
+    /// Qualified and bare spellings of repositories to scrub.
     pub repos: Vec<String>,
     /// Their checkouts' directories, as absolute paths.
     pub repo_paths: Vec<String>,
@@ -544,8 +546,11 @@ pub fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
         .collect();
     repos.sort_by_key(|r| std::cmp::Reverse(r.len()));
     for repo in repos {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let start = if repo.starts_with(is_word) { r"\b" } else { "" };
+        let end = if repo.ends_with(is_word) { r"\b" } else { "" };
         let pattern =
-            Regex::new(&format!(r"(?i)\b{}\b", regex::escape(repo))).expect("repo pattern");
+            Regex::new(&format!("(?i){start}{}{end}", regex::escape(repo))).expect("repo pattern");
         let found = pattern.find_iter(&out).count();
         if found > 0 {
             out = pattern.replace_all(&out, "‹repo›").into_owned();

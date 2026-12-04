@@ -589,7 +589,7 @@ fn pr_prompt(
              {commits_section}\
              Changed files (`git diff --stat {merge_base} HEAD`):\n\n{stat}\n\n\
              Diff:\n\n```diff\n{diff}\n```",
-            repo = pull.repo_full_name,
+            repo = pull.repo.display_name(),
             number = pull.number,
             title = pull.title,
             author = pull.author_login,
@@ -616,7 +616,7 @@ fn issue_prompt(system_prompt: String, issue: &Issue) -> crate::ask::Prompt {
         system: Some(system_prompt),
         user: format!(
             "Issue {repo}#{number}: \"{title}\" by {author}.{labels}\n\n{description}",
-            repo = issue.repo_full_name,
+            repo = issue.repo.display_name(),
             number = issue.number,
             title = issue.title,
             author = issue.author_login,

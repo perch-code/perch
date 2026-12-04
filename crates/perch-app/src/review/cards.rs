@@ -817,11 +817,11 @@ pub(crate) fn reactions_under(
 ) -> floem::AnyView {
     let supports_reactions = state
         .pull_request
-        .with_untracked(|pr| pr.as_ref().map(|p| p.repo_full_name.clone()))
+        .with_untracked(|pr| pr.as_ref().map(|p| p.repo.clone()))
         .or_else(|| {
             state
                 .issue
-                .with_untracked(|i| i.as_ref().map(|issue| issue.repo_full_name.clone()))
+                .with_untracked(|i| i.as_ref().map(|issue| issue.repo.clone()))
         })
         .is_none_or(|repo| {
             app.forge_capabilities_for(&repo)
@@ -2946,11 +2946,11 @@ fn event_target(
                 Some(link) if !has_commit(state, &sha) => link.clone(),
                 _ => sha.clone(),
             };
-            let repo = state
-                .item
-                .with_untracked(|i| i.as_ref().map(|i| i.repo_full_name.clone()))
-                .unwrap_or_default();
-            let preview = (!repo.is_empty()).then(|| Preview::Commit {
+            let repo = state.item.with_untracked(|i| {
+                i.as_ref()
+                    .map(|i| i.subject_repo().display_name().to_owned())
+            });
+            let preview = repo.map(|repo| Preview::Commit {
                 state: Rc::new(state),
                 repo,
                 sha: sha.clone(),

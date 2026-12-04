@@ -63,6 +63,8 @@ async fn start_mock_gitlab(
                         "200 OK",
                         r#"{"id":1,"username":"tyson","name":"Tyson","avatar_url":""}"#,
                     )
+                } else if method == "GET" && path == "/api/v4/projects/111" {
+                    ("200 OK", r#"{"path_with_namespace":"Team/Fork/Worker"}"#)
                 } else if method == "GET" && path.ends_with("/merge_requests/42") {
                     (
                         "200 OK",
@@ -75,6 +77,8 @@ async fn start_mock_gitlab(
                             "web_url": "https://gitlab.internal.example/org/storage/r2/worker/-/merge_requests/42",
                             "sha": "head111",
                             "source_branch": "feat/gitlab",
+                            "source_project_id": 111,
+                            "target_project_id": 222,
                             "target_branch": "main",
                             "diff_refs": {"base_sha":"base000","start_sha":"start000","head_sha":"head111"},
                             "author": {"id":1,"username":"tyson","avatar_url":""},
@@ -219,6 +223,16 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 42);
     assert_core_read_contract(&forge, &subject).await;
+    assert_eq!(
+        forge
+            .fetch_change_request(&subject)
+            .await
+            .unwrap()
+            .head_repo
+            .unwrap()
+            .as_str(),
+        "gitlab.internal.example/Team/Fork/Worker"
+    );
 
     // Submit review with batched draft note + summary + approve.
     forge

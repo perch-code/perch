@@ -3,13 +3,13 @@ pub use perch_core::references::*;
 use perch_core::SubjectState;
 use serde::Deserialize;
 
-/// The search for `query` in `repo_full_name`: the most recently updated
+/// The search for `query` in `repo`: the most recently updated
 /// with nothing typed, and the titles that have the words otherwise.
-pub fn search_terms(repo_full_name: &str, query: &str) -> String {
+pub fn search_terms(repo: &str, query: &str) -> String {
     if query.is_empty() {
-        format!("repo:{repo_full_name} sort:updated-desc")
+        format!("repo:{repo} sort:updated-desc")
     } else {
-        format!("repo:{repo_full_name} in:title {query}")
+        format!("repo:{repo} in:title {query}")
     }
 }
 

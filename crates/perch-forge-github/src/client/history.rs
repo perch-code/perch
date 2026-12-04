@@ -100,7 +100,10 @@ impl GitHub {
     pub async fn history_repo_name(&self, repo: &str) -> Result<String, Error> {
         let repo = self.repo_slug(repo)?;
         let _read = self.history_read.lock().await;
-        self.for_history().read_history_repo_name(repo).await
+        self.for_history()
+            .read_history_repo_name(repo)
+            .await
+            .map(|key| key.legacy_full_name())
     }
 
     /// Read the description and submitted conversation for an archive entry.
@@ -113,6 +116,7 @@ impl GitHub {
         subject: HistorySubject,
     ) -> Result<Option<(Subject, Discussion)>, Error> {
         let slug = self.repo_slug(repo)?;
+        let canonical = self.key_from_slug(self.repo_slug(canonical_repo)?)?;
         let _read = self.history_read.lock().await;
         let github = self.for_history();
         let number = subject.number;
@@ -126,16 +130,15 @@ impl GitHub {
                 return Ok(None);
             }
             if let Some(url) = &payload.repository_url {
-                let origin = repository_name_from_url(self.api_url.path(), url)?;
-                if !origin.eq_ignore_ascii_case(canonical_repo)
-                    && !origin.eq_ignore_ascii_case(&github.read_history_repo_name(slug).await?)
-                {
+                let origin =
+                    repository_name_from_url(&self.identity_host, self.api_url.path(), url)?;
+                if origin != canonical && origin != github.read_history_repo_name(slug).await? {
                     return Ok(None);
                 }
             }
             // The listing or a deferred checkpoint can have an older kind.
             if !payload.is_pull_request() {
-                let issue = self.issue_from_wire(payload, repo);
+                let issue = self.issue_from_wire(payload, slug)?;
                 let comments = github
                     .history_list::<IssueCommentPayload>(&format!(
                         "{base}/issues/{number}/comments"
@@ -155,14 +158,13 @@ impl GitHub {
         let Some(body) = github.history_item_body(slug, "pulls", number).await? else {
             return Ok(None);
         };
-        let mut pull = self.pull_from_wire(decode::<PullPayload>(&body)?, repo);
+        let mut pull = self.pull_from_wire(decode::<PullPayload>(&body)?, slug)?;
         if pull.number != number {
             return Ok(None);
         }
         // GitHub returns the base repository's current name after a rename.
         // Keep the configured identity for both kinds of archive entry.
-        pull.repo_full_name = repo.to_string();
-        self.qualify_reserved_owner(&mut pull.repo_full_name);
+        pull.repo = self.key_from_slug(slug)?;
         let summary: PullSummary = decode(&body)?;
         let comments = github
             .history_list(&format!("{base}/issues/{number}/comments"))
@@ -202,10 +204,10 @@ impl GitHub {
         Ok(Some((Subject::PullRequest(pull), discussion)))
     }
 
-    async fn read_history_repo_name(&self, repo: &str) -> Result<String, Error> {
+    async fn read_history_repo_name(&self, repo: &str) -> Result<perch_core::RepoKey, Error> {
         let body = self.get_text(&format!("/repos/{repo}")).await?;
         let identity: RepoIdentity = decode(&body)?;
-        wire_repo_name(&identity.full_name)
+        self.key_from_slug(&identity.full_name)
     }
 
     async fn history_item_body(
@@ -318,13 +320,11 @@ fn next_history_path(link: Option<&str>) -> Result<Option<String>, Error> {
     Ok(None)
 }
 
-fn wire_repo_name(repo: &str) -> Result<String, Error> {
-    perch_core::RepoKey::github(repo)
-        .map(|key| key.path().to_owned())
-        .map_err(|e| Error::Decode(e.to_string()))
-}
-
-fn repository_name_from_url(api_path: &str, url: &str) -> Result<String, Error> {
+fn repository_name_from_url(
+    host: &str,
+    api_path: &str,
+    url: &str,
+) -> Result<perch_core::RepoKey, Error> {
     let url = url::Url::parse(url)
         .map_err(|error| Error::Decode(format!("invalid issue repository URL: {error}")))?;
     let repo = url
@@ -332,7 +332,7 @@ fn repository_name_from_url(api_path: &str, url: &str) -> Result<String, Error> 
         .strip_prefix(api_path.trim_end_matches('/'))
         .and_then(|path| path.strip_prefix("/repos/"))
         .ok_or_else(|| Error::Decode("issue repository URL has no repository name".into()))?;
-    wire_repo_name(repo)
+    crate::wire::repo_key(host, repo).map_err(|e| Error::Decode(e.to_string()))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Error> {
@@ -392,11 +392,17 @@ mod repository_url_tests {
     #[test]
     fn enterprise_history_accepts_the_configured_api_prefix() {
         assert_eq!(
-            repository_name_from_url("/api/v3/", "https://ghe.example/api/v3/repos/repos/widgets")
-                .unwrap(),
-            "repos/widgets"
+            repository_name_from_url(
+                "ghe.example",
+                "/api/v3/",
+                "https://ghe.example/api/v3/repos/repos/widgets"
+            )
+            .unwrap()
+            .as_str(),
+            "ghe.example/repos/widgets"
         );
         assert!(repository_name_from_url(
+            "ghe.example",
             "/api/v3",
             "https://ghe.example/another/repos/acme/widgets"
         )

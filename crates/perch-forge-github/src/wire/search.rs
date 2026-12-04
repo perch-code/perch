@@ -47,14 +47,14 @@ struct PullRef {
 impl SearchPayload {
     /// The page, and whether one after it, `page` of `per_page`, would
     /// have anything.
-    pub fn into_page(self, page: u32, per_page: u32) -> SearchPage {
+    pub fn into_page(self, host: &str, page: u32, per_page: u32) -> SearchPage {
         let shown = u64::from(page) * u64::from(per_page);
         let more = shown < self.total_count.min(SEARCH_RESULT_CAP);
         let hits = self
             .items
             .into_iter()
             .filter_map(|item| {
-                let repo_full_name = repo_of(&item.repository_url)?;
+                let repo = repo_of(host, &item.repository_url)?;
                 let (login, avatar) = item
                     .user
                     .map(|u| (u.login, u.avatar_url))
@@ -69,7 +69,7 @@ impl SearchPayload {
                         .pull_request
                         .as_ref()
                         .is_some_and(|pr| pr.merged_at.is_some()),
-                    repo_full_name,
+                    repo,
                     number: item.number,
                     title: item.title,
                     state: item.state,
@@ -88,12 +88,18 @@ impl SearchPayload {
 
 /// `owner/repo` from `https://api.github.com/repos/owner/repo`, or an
 /// enterprise host's `…/api/v3/repos/owner/repo`.
-fn repo_of(url: &str) -> Option<String> {
-    let rest = &url[url.rfind("/repos/")? + "/repos/".len()..];
-    let mut parts = rest.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    (!owner.is_empty() && !repo.is_empty() && parts.next().is_none())
-        .then(|| format!("{owner}/{repo}"))
+fn repo_of(host: &str, repository_url: &str) -> Option<perch_core::RepoKey> {
+    let url = url::Url::parse(repository_url).ok()?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    let mut segments = url.path_segments()?.rev();
+    let name = segments.next()?;
+    let owner = segments.next()?;
+    if segments.next()? != "repos" {
+        return None;
+    }
+    crate::wire::repo_key(host, &format!("{owner}/{name}")).ok()
 }
 
 #[cfg(test)]
@@ -111,7 +117,7 @@ mod tests {
              "pull_request": {"merged_at": null}},
             {"number": 8, "title": "Merged", "state": "closed",
              "updated_at": "2026-09-19T10:00:00Z",
-             "repository_url": "https://git.corp/api/v3/repos/team/app",
+             "repository_url": "https://git.corp/api/v3/repos/repos/App",
              "pull_request": {"merged_at": "2026-09-19T10:00:00Z"}},
             {"number": 9, "title": "Wontfix", "state": "closed", "state_reason": "not_planned",
              "draft": null, "updated_at": "2026-09-18T10:00:00Z",
@@ -121,7 +127,7 @@ mod tests {
              "repository_url": "https://api.github.com/repos/a/b"}
         ]}"#;
         let payload: SearchPayload = serde_json::from_str(body).unwrap();
-        let page = payload.into_page(1, 50);
+        let page = payload.into_page(perch_core::GITHUB_COM, 1, 50);
         assert!(page.more, "51 results, 50 a page");
         let states: Vec<SubjectState> = page.hits.iter().map(SearchHit::subject_state).collect();
         assert_eq!(
@@ -133,22 +139,23 @@ mod tests {
                 SubjectState::IssueNotPlanned
             ]
         );
-        assert_eq!(page.hits[0].repo_full_name, "a/b");
+        assert_eq!(page.hits[0].repo.path(), "a/b");
         assert_eq!(page.hits[0].author_login, "rohan");
         assert_eq!(
-            page.hits[1].repo_full_name, "team/app",
+            page.hits[1].repo.path(),
+            "repos/App",
             "an enterprise host's"
         );
         assert_eq!(page.hits[2].kind, SubjectKind::Issue);
 
         let payload: SearchPayload = serde_json::from_str(body).unwrap();
-        assert!(!payload.into_page(2, 50).more);
+        assert!(!payload.into_page(perch_core::GITHUB_COM, 2, 50).more);
     }
 
     #[test]
     fn github_serves_no_more_than_a_thousand() {
         let payload: SearchPayload =
             serde_json::from_str(r#"{"total_count": 5000, "items": []}"#).unwrap();
-        assert!(!payload.into_page(20, 50).more);
+        assert!(!payload.into_page(perch_core::GITHUB_COM, 20, 50).more);
     }
 }

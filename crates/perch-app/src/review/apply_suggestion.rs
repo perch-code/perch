@@ -551,8 +551,8 @@ mod tests {
             additions: 1,
             deletions: 0,
             changed_files: 1,
-            repo_full_name: "acme/repo".into(),
-            head_repo_full_name: Some("drive-by/repo".into()),
+            repo: "acme/repo".parse().unwrap(),
+            head_repo: Some("drive-by/repo".parse().unwrap()),
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -570,7 +570,10 @@ mod tests {
     /// A pull request with one thread from GitHub whose comment suggests
     /// `body` on line 40, which its hunk has as `let c = 2;`.
     fn state_with_suggestion(body: &str) -> ReviewState {
-        let mut item = Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"acme/repo".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
         item.id = "item-7".into();
         item.subject = Some(ItemSubject::PullRequest(pull()));
         let state = ReviewState::new();

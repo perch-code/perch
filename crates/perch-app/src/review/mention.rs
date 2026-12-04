@@ -481,13 +481,11 @@ pub(crate) fn duplicate_candidates(
 pub(crate) fn ask_references(state: ReviewState, backend: Rc<Backend>, query: &str) {
     let repo = state
         .item
-        .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.repo_full_name.clone())));
+        .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.subject_repo().clone())));
     let Some((item_id, repo)) = repo else {
         return;
     };
-    if perch_core::is_local(&repo)
-        || !names_a_reference(query)
-        || state.mentions.is_asked(Trigger::Hash, query)
+    if repo.is_local() || !names_a_reference(query) || state.mentions.is_asked(Trigger::Hash, query)
     {
         return;
     }
@@ -551,7 +549,7 @@ pub struct Mentions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub item_id: String,
-    pub repo: String,
+    pub repo: perch_core::RepoKey,
     pub trigger: Trigger,
     pub query: String,
 }
@@ -815,7 +813,7 @@ pub fn attach(
         // asks for the name, not for every letter of it.
         let repo = state
             .item
-            .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.repo_full_name.clone())));
+            .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.subject_repo().clone())));
         // After a `#`, nothing typed asks for the recent ones.
         let askable = match trigger {
             Trigger::At => !query.is_empty() && names_someone(query),
@@ -823,7 +821,7 @@ pub fn attach(
             Trigger::Colon => false,
         };
         let ask = repo.filter(|(_, repo)| {
-            askable && !perch_core::is_local(repo) && !state.mentions.is_asked(trigger, query)
+            askable && !repo.is_local() && !state.mentions.is_asked(trigger, query)
         });
         match ask {
             Some((item_id, repo)) => {
@@ -1401,7 +1399,7 @@ mod tests {
     fn ask_if_waiting_after_scope_disposal_does_nothing() {
         let ask = Ask {
             item_id: "item".into(),
-            repo: "owner/repo".into(),
+            repo: "owner/repo".parse().unwrap(),
             trigger: Trigger::At,
             query: "chris".into(),
         };

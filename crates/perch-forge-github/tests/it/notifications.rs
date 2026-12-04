@@ -40,7 +40,10 @@ fn list_json(ids: impl IntoIterator<Item = u32>) -> String {
 fn threads(ids: impl IntoIterator<Item = u32>) -> Vec<perch_forge_github::Thread> {
     let payloads: Vec<perch_forge_github::wire::model::NotificationPayload> =
         serde_json::from_str(&list_json(ids)).unwrap();
-    payloads.into_iter().map(Into::into).collect()
+    payloads
+        .into_iter()
+        .map(|p| p.into_thread(perch_core::GITHUB_COM).unwrap())
+        .collect()
 }
 
 #[derive(Debug)]
@@ -623,9 +626,9 @@ async fn enterprise_reads_use_configured_origins_and_qualify_repository_names() 
     let repo = RepoKey::new("ghe.example", "team/service").unwrap();
     let key = SubjectKey::new(repo.clone(), ItemKind::PullRequest, 7);
     let fetched = forge.fetch_change_request(&key).await.unwrap();
-    assert_eq!(fetched.repo_full_name, "ghe.example/team/service");
+    assert_eq!(fetched.repo.as_str(), "ghe.example/team/service");
     assert_eq!(
-        fetched.head_repo_full_name.as_deref(),
+        fetched.head_repo.as_ref().map(RepoKey::as_str),
         Some("ghe.example/reader/fork")
     );
     assert!(forge.stars().unwrap().is_starred(&repo).await.unwrap());
@@ -677,8 +680,11 @@ async fn a_hosted_github_owner_named_local_is_distinct_from_a_local_only_reposit
             .fetch_change_request(&SubjectKey::new(repo.clone(), ItemKind::PullRequest, 7))
             .await
             .unwrap();
-        assert_eq!(RepoKey::parse_identity(&pull.repo_full_name).unwrap(), repo);
-        assert_eq!(pull.head_repo_full_name, Some(format!("{host}/Local/Fork")));
+        assert_eq!(pull.repo, repo);
+        assert_eq!(
+            pull.head_repo,
+            Some(RepoKey::new(host, "Local/Fork").unwrap())
+        );
         assert_eq!(
             requests.lock().unwrap()[0].path,
             "/repos/Local/Notes/pulls/7"
@@ -692,9 +698,75 @@ async fn a_hosted_github_owner_named_local_is_distinct_from_a_local_only_reposit
         .fetch_issue("github.com/local/Notes", 7)
         .await
         .unwrap();
-    assert_eq!(issue.repo_full_name, "github.com/local/Notes");
+    assert_eq!(issue.repo.as_str(), "github.com/local/Notes");
     assert_eq!(
         requests.lock().unwrap()[0].path,
         "/repos/local/Notes/issues/7"
     );
+}
+
+#[tokio::test]
+async fn enterprise_notifications_search_timeline_and_history_keep_the_configured_host() {
+    use perch_core::{Config, HistorySubject, ItemKind, PullEventKind};
+    use perch_forge_github::GitHubForge;
+
+    let (rest, requests) = spawn(vec![
+        Response::new("200 OK", list_json([7]).replace("a/b", "Local/Widget")),
+        Response::new(
+            "200 OK",
+            r#"{"total_count":1,"items":[{"number":7,"title":"Fix","updated_at":"2026-09-17T18:00:00Z","repository_url":"https://internal-proxy/api/v3/repos/Local/Widget"}]}"#,
+        ),
+        Response::new(
+            "200 OK",
+            r#"[{"event":"cross-referenced","created_at":"2026-09-17T18:00:00Z","source":{"issue":{"number":5,"title":"Upstream","repository":{"full_name":"Team/Widget"}}}}]"#,
+        ),
+        Response::new(
+            "200 OK",
+            r#"{"number":7,"title":"Fix","state":"open","updated_at":"2026-09-17T18:00:00Z","repository_url":"https://internal-proxy/api/v3/repos/Renamed/Widget"}"#,
+        ),
+        Response::new("200 OK", "[]"),
+    ]);
+    let cfg = Config::parse(&format!(
+        r#"
+        [forge.providers.work]
+        kind = "github"
+        host = "ghe.example"
+        api_url = "{rest}/api/v3"
+        [forge.providers.work.auth]
+        token = "work-token"
+    "#
+    ))
+    .unwrap();
+    let forge = GitHubForge::from_config(&cfg.forge_by_id("work").unwrap()).unwrap();
+    let api = forge.client();
+    let thread = api.list_threads().await.unwrap().threads.remove(0);
+    assert_eq!(thread.repository.key.as_str(), "ghe.example/Local/Widget");
+    let search = api.search_issues("test", 1, 5).await.unwrap();
+    assert_eq!(search.hits[0].repo, thread.repository.key);
+    let timeline = api
+        .fetch_timeline(thread.repository.key.as_str(), 7, &[])
+        .await
+        .unwrap();
+    let PullEventKind::CrossReferenced { reference } = &timeline[0].kind else {
+        panic!("expected reference")
+    };
+    assert_eq!(reference.repo.as_str(), "ghe.example/Team/Widget");
+    let (archived, _) = api
+        .fetch_history_subject(
+            thread.repository.key.as_str(),
+            "ghe.example/Renamed/Widget",
+            HistorySubject {
+                kind: ItemKind::Issue,
+                number: 7,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived.repo(), &thread.repository.key);
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.path.starts_with("/api/v3/")));
 }

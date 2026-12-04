@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
+use perch_core::RepoKey;
 use perch_github::{ActivityEvent, ActivityOutcome, Item, ItemActivity, Reason, RunMode, Thread};
 
 use crate::items::{BrowseView, Direction, InboxFilters};
@@ -97,15 +98,20 @@ pub fn filter_rows(
     repository: Option<&str>,
     query: &str,
 ) -> Vec<InboxRow> {
+    let Ok(repository) = repository.map(RepoKey::parse_identity).transpose() else {
+        return Vec::new();
+    };
     let search = Search::parse(query, viewer);
     let mut out: Vec<InboxRow> = rows
         .iter()
         .filter(|row| match row {
-            InboxRow::Thread(thread) => admits_thread(thread, filters, viewer, repository, &search),
+            InboxRow::Thread(thread) => {
+                admits_thread(thread, filters, viewer, repository.as_ref(), &search)
+            }
             InboxRow::Local { activity, item } => {
                 (!filters.unread_only || activity.is_unread())
                     && matches!(filters.whose, BrowseView::Yours | BrowseView::All)
-                    && repository.is_none_or(|repo| item.repo_full_name.eq_ignore_ascii_case(repo))
+                    && repository.as_ref().is_none_or(|key| *key == item.repo)
                     && filters
                         .kind
                         .is_none_or(|kind| item.subject.as_ref().is_some_and(|s| s.kind() == kind))
@@ -165,7 +171,7 @@ fn admits_thread(
     thread: &Thread,
     filters: &InboxFilters,
     viewer: Option<&str>,
-    repository: Option<&str>,
+    repository: Option<&RepoKey>,
     search: &Search,
 ) -> bool {
     let author = thread
@@ -176,7 +182,7 @@ fn admits_thread(
     let query = search.text.as_str();
     (!filters.unread_only || thread.unread)
         && involves(filters.whose, thread, viewer)
-        && repository.is_none_or(|repo| thread.repository.full_name.eq_ignore_ascii_case(repo))
+        && repository.is_none_or(|key| *key == thread.repository.key)
         && filters.kind.is_none_or(|kind| {
             matches!(
                 (kind, &thread.subject.kind),
@@ -193,7 +199,12 @@ fn admits_thread(
         && search.admits_author(author)
         && (query.is_empty()
             || thread.subject.title.to_lowercase().contains(query)
-            || thread.repository.full_name.to_lowercase().contains(query)
+            || thread
+                .repository
+                .key
+                .as_str()
+                .to_lowercase()
+                .contains(query)
             || thread.reason.label().to_lowercase().contains(query)
             || thread.subject.kind.wire().to_lowercase().contains(query)
             || author.to_lowercase().contains(query)
@@ -315,8 +326,8 @@ pub fn row_repository_options(rows: &[InboxRow]) -> Vec<String> {
     let mut repos: Vec<String> = rows
         .iter()
         .map(|row| match row {
-            InboxRow::Thread(thread) => thread.repository.full_name.clone(),
-            InboxRow::Local { item, .. } => item.repo_full_name.clone(),
+            InboxRow::Thread(thread) => thread.repository.key.display_name().to_owned(),
+            InboxRow::Local { item, .. } => item.repo.display_name().to_owned(),
         })
         .collect();
     repos.sort_by_key(|repo| repo.to_lowercase());
@@ -368,7 +379,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: repo.into(),
+                key: repo.parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -427,6 +438,39 @@ mod tests {
                 .map(|thread| thread.id.as_str())
                 .collect::<Vec<_>>(),
             ["2", "1"]
+        );
+    }
+
+    #[test]
+    fn canonical_repo_qualifiers_filter_without_mixing_lookalike_hosts() {
+        let make = |id, repo| {
+            thread(
+                id,
+                repo,
+                "read this",
+                SubjectKind::Issue,
+                Reason::Mention,
+                true,
+            )
+        };
+        let threads = [make("a", "Owner/Repo"), make("b", "ghe.example/Owner/Repo")];
+        let filters = InboxFilters::default();
+        for (qualifier, id) in [
+            ("github.com/owner/repo", "a"),
+            ("OWNER/REPO", "a"),
+            ("GHE.EXAMPLE/owner/repo", "b"),
+        ] {
+            let rows = filter(&threads, &filters, None, Some(qualifier), "");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, id);
+        }
+        assert_eq!(
+            filter(&threads, &filters, None, None, "github.com/owner/repo")[0].id,
+            "a"
+        );
+        assert_eq!(
+            repository_options(&threads),
+            ["ghe.example/Owner/Repo", "Owner/Repo"]
         );
     }
 
@@ -740,7 +784,10 @@ mod tests {
     }
 
     fn branch(id: &str) -> Item {
-        let mut item = Item::new("org/one", "2026-09-19T12:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"org/one".parse().unwrap(),
+            "2026-09-19T12:00:00Z".parse().unwrap(),
+        );
         item.id = id.into();
         item.checkout = Some(perch_github::ItemCheckout {
             branch: format!("fix-{id}"),
@@ -857,10 +904,13 @@ mod tests {
 
     #[test]
     fn items_with_a_github_subject_do_not_produce_local_rows() {
-        let mut issue_item = Item::new("org/one", "2026-09-19T12:00:00Z".parse().unwrap());
+        let mut issue_item = Item::new(
+            &"org/one".parse().unwrap(),
+            "2026-09-19T12:00:00Z".parse().unwrap(),
+        );
         issue_item.id = "issue".into();
         let mut issue = crate::test_support::issue("");
-        issue.repo_full_name = "org/one".into();
+        issue.repo = "org/one".parse().unwrap();
         issue_item.subject = Some(perch_github::ItemSubject::Issue(issue));
 
         let mut pr_item = branch("pr");

@@ -12,6 +12,7 @@ use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
+use perch_core::RepoKey;
 use perch_git::BaseBranch;
 
 use crate::backend::{Backend, FirstRun, NewWork};
@@ -30,14 +31,14 @@ use crate::ui::widgets::{editor_box, icon_button, prose_editor, sidebar_glyph};
 pub enum BaseList {
     Unasked,
     Loading {
-        repo: String,
+        repo: RepoKey,
     },
     Ready {
-        repo: String,
+        repo: RepoKey,
         bases: Vec<BaseBranch>,
     },
     Failed {
-        repo: String,
+        repo: RepoKey,
         message: String,
     },
 }
@@ -48,7 +49,7 @@ pub struct NewWorkState {
     /// Whether the main pane shows the view.
     pub open: RwSignal<bool>,
     /// The `[[repo]]` identity work starts in.
-    pub repo: RwSignal<Option<String>>,
+    pub repo: RwSignal<Option<RepoKey>>,
     pub bases: RwSignal<BaseList>,
     pub base: RwSignal<Option<BaseBranch>>,
     /// What the work is.
@@ -80,7 +81,10 @@ impl NewWorkState {
     /// repository no longer chosen is dropped; the base picks the first,
     /// which is the repository's base branch, unless one is chosen.
     pub fn take_bases(&self, repo: String, bases: Result<Vec<BaseBranch>, String>) {
-        if self.repo.get_untracked().as_deref() != Some(repo.as_str()) {
+        let Ok(repo) = RepoKey::parse_identity(&repo) else {
+            return;
+        };
+        if self.repo.get_untracked().as_ref() != Some(&repo) {
             return;
         }
         match bases {
@@ -115,31 +119,34 @@ pub fn open(state: AppState, backend: &Backend) {
     let open_repo = state.review.get_untracked().and_then(|review| {
         review
             .item
-            .with_untracked(|item| item.as_ref().map(|item| item.repo_full_name.clone()))
+            .with_untracked(|item| item.as_ref().map(|item| item.repo.clone()))
     });
     let declared = state.repos.with_untracked(|repos| {
         repos
             .iter()
-            .map(|repo| repo.identity.clone())
+            .filter_map(|r| RepoKey::parse_identity(&r.identity).ok())
             .collect::<Vec<_>>()
     });
-    let known = |identity: &String| declared.iter().any(|d| d.eq_ignore_ascii_case(identity));
     let repo = open_repo
-        .filter(known)
-        .or_else(|| nw.repo.get_untracked().filter(known))
+        .filter(|repo| declared.contains(repo))
+        .or_else(|| {
+            nw.repo
+                .get_untracked()
+                .filter(|repo| declared.contains(repo))
+        })
         .or_else(|| declared.first().cloned());
     if let Some(repo) = repo {
-        choose_repo(state, backend, &repo);
+        choose_repo(state, backend, repo);
     }
     nw.open.set(true);
 }
 
 /// Pick a repository and ask for its branches, unless they are in hand.
-pub fn choose_repo(state: AppState, backend: &Backend, repo: &str) {
+pub fn choose_repo(state: AppState, backend: &Backend, repo: RepoKey) {
     let nw = state.new_work;
-    let same = nw.repo.get_untracked().as_deref() == Some(repo);
+    let same = nw.repo.get_untracked().as_ref() == Some(&repo);
     let listed = nw.bases.with_untracked(|bases| {
-        matches!(bases, BaseList::Ready { repo: r, .. } | BaseList::Loading { repo: r } if r == repo)
+        matches!(bases, BaseList::Ready { repo: r, .. } | BaseList::Loading { repo: r } if r == &repo)
     });
     if same && listed {
         return;
@@ -147,34 +154,32 @@ pub fn choose_repo(state: AppState, backend: &Backend, repo: &str) {
     if !same {
         nw.base.set(None);
     }
-    nw.repo.set(Some(repo.to_string()));
-    nw.bases.set(BaseList::Loading {
-        repo: repo.to_string(),
-    });
-    backend.list_bases(repo);
+    nw.repo.set(Some(repo.clone()));
+    nw.bases.set(BaseList::Loading { repo: repo.clone() });
+    backend.list_bases(repo.as_str());
 }
 
 /// Take a repository out of the config. The list loses it now rather
 /// than when the backend says, so taking out several in a row chooses
 /// from what is left; when it was the one chosen, the first left is.
 pub(crate) fn remove_repo(state: AppState, backend: &Backend, identity: &str) {
+    let Ok(key) = RepoKey::parse_identity(identity) else {
+        return;
+    };
     backend.remove_repository(identity);
-    state
-        .repos
-        .update(|repos| repos.retain(|r| !r.identity.eq_ignore_ascii_case(identity)));
+    state.repos.update(|repos| {
+        repos.retain(|r| RepoKey::parse_identity(&r.identity).as_ref() != Ok(&key))
+    });
     let nw = state.new_work;
-    if !nw
-        .repo
-        .get_untracked()
-        .is_some_and(|r| r.eq_ignore_ascii_case(identity))
-    {
+    if !nw.repo.get_untracked().is_some_and(|r| r == key) {
         return;
     }
-    match state
-        .repos
-        .with_untracked(|repos| repos.first().map(|r| r.identity.clone()))
-    {
-        Some(next) => choose_repo(state, backend, &next),
+    match state.repos.with_untracked(|repos| {
+        repos
+            .iter()
+            .find_map(|r| RepoKey::parse_identity(&r.identity).ok())
+    }) {
+        Some(next) => choose_repo(state, backend, next),
         None => {
             nw.repo.set(None);
             nw.base.set(None);
@@ -285,7 +290,7 @@ fn request(state: AppState) -> Result<NewWork, String> {
         }
     });
     Ok(NewWork {
-        repo,
+        repo: repo.canonical(),
         base,
         branch,
         run,
@@ -536,7 +541,7 @@ fn repo_chip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     .and_then(|identity| {
                         repos
                             .iter()
-                            .find(|r| r.identity.eq_ignore_ascii_case(identity))
+                            .find(|r| RepoKey::parse_identity(&r.identity).as_ref() == Ok(identity))
                             .map(|r| r.name.clone())
                     })
                     .unwrap_or_else(|| "Choose a repository".to_string())
@@ -547,22 +552,22 @@ fn repo_chip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             let mut menu = Menu::new();
             let repos = state.repos.get_untracked();
             for repo in repos {
-                let label = if perch_core::is_local(&repo.identity) {
+                let Ok(identity) = RepoKey::parse_identity(&repo.identity) else {
+                    continue;
+                };
+                let label = if identity.is_local() {
                     format!("{}  (local)", repo.name)
                 } else {
-                    format!("{}  ({})", repo.name, repo.identity)
+                    format!("{}  ({})", repo.name, identity.display_name())
                 };
-                let checked = chosen
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(&repo.identity));
+                let checked = chosen.as_ref() == Some(&identity);
                 let backend = backend.clone();
-                let identity = repo.identity.clone();
                 menu = menu.item(label, move |item| {
                     let (pick, remove) = (backend.clone(), backend.clone());
                     let (picked, removed) = (identity.clone(), identity.clone());
                     item.checked(checked)
-                        .action(move || choose_repo(state, &pick, &picked))
-                        .removable(move || remove_repo(state, &remove, &removed))
+                        .action(move || choose_repo(state, &pick, picked.clone()))
+                        .removable(move || remove_repo(state, &remove, removed.as_str()))
                 });
             }
             menu = menu.separator();
@@ -683,7 +688,11 @@ mod tests {
         open(app, &backend);
         assert!(app.new_work.open.get_untracked());
         assert_eq!(
-            app.new_work.repo.get_untracked().as_deref(),
+            app.new_work
+                .repo
+                .get_untracked()
+                .as_ref()
+                .map(RepoKey::as_str),
             Some("local/notes")
         );
         assert_eq!(
@@ -715,10 +724,39 @@ mod tests {
     }
 
     #[test]
+    fn choosing_starting_and_removing_work_match_aliases_and_distinguish_hosts() {
+        let app = app();
+        let (backend, mut commands) = Backend::recording();
+        let public = RepoKey::github("Acme/Widgets").unwrap();
+        choose_repo(app, &backend, public.clone());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(crate::backend::Command::ListBases { .. })
+        ));
+        app.new_work.take_bases(
+            "ghe.example/acme/widgets".into(),
+            Ok(vec![BaseBranch::local("foreign")]),
+        );
+        assert!(app.new_work.base.get_untracked().is_none());
+        app.new_work
+            .take_bases("ACME/WIDGETS".into(), Ok(vec![BaseBranch::local("main")]));
+        choose_repo(app, &backend, "github.com/acme/widgets".parse().unwrap());
+        assert!(commands.try_recv().is_err());
+        assert_eq!(request(app).unwrap().repo, "github.com/acme/widgets");
+
+        remove_repo(app, &backend, "GITHUB.COM/ACME/widgets");
+        assert_eq!(app.repos.get_untracked().len(), 1);
+        assert_eq!(
+            app.new_work.repo.get_untracked(),
+            Some(RepoKey::local("notes").unwrap())
+        );
+    }
+
+    #[test]
     fn the_view_lays_out_its_box_and_chips_in_one_column() {
         let app = app();
         app.new_work.prefix.set("chris/".into());
-        app.new_work.repo.set(Some("local/notes".into()));
+        app.new_work.repo.set(Some("local/notes".parse().unwrap()));
         app.new_work
             .take_bases("local/notes".into(), Ok(vec![BaseBranch::local("main")]));
         let root = TestRoot::new();

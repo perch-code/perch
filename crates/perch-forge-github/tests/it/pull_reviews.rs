@@ -396,7 +396,7 @@ async fn an_issue_opens_with_its_title_and_body_and_decodes_the_issue() {
         .unwrap();
     assert_eq!(issue.number, 58);
     assert_eq!(issue.title, "The manifest races");
-    assert_eq!(issue.repo_full_name, "a/b");
+    assert_eq!(issue.repo.path(), "a/b");
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);

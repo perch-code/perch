@@ -62,6 +62,10 @@ impl Store {
                 sanitize(owner),
                 format!("{}.git", sanitize(repo)),
             ]
+        } else if key.is_local() {
+            // The legacy layout folded punctuation to hyphens. Keep names
+            // that would collide there in a separate, encoded local directory.
+            vec![key.host().to_owned(), format!("{}.git", key.fs_slug())]
         } else {
             let mut parts = vec![bare_component(key.host())];
             if let Some(namespace) = key.namespace() {
@@ -189,7 +193,7 @@ impl Store {
 
 fn legacy_parts(key: &RepoKey) -> Option<(&str, &str)> {
     if key.is_local() {
-        return Some(("local", key.path()));
+        return (sanitize(key.path()) == key.path()).then(|| ("local", key.path()));
     }
     if key.host() == GITHUB_COM {
         return key
@@ -209,7 +213,7 @@ fn checkout_slug(key: &RepoKey) -> String {
 
 /// V1 forge slugs percent-encoded both sides of the double underscore.
 fn old_forge_slug_matches(name: &str, key: &RepoKey) -> bool {
-    if legacy_parts(key).is_some() {
+    if key.is_local() || legacy_parts(key).is_some() {
         return false;
     }
     let Some((host, path)) = name.split_once("__") else {
@@ -410,6 +414,47 @@ mod tests {
             store.bare_path(&RepoKey::github("acme/app").unwrap()),
             mixed
         );
+    }
+
+    #[test]
+    fn local_names_with_punctuation_keep_distinct_clones_homes_and_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let names = [
+            "My-Repo",
+            "My Repo",
+            "My#Repo",
+            "My%Repo",
+            "My%20Repo",
+            "My✓Repo",
+            ".My-Repo",
+            "My Repo.git",
+            "My-Repo.git",
+        ];
+        let mut used = std::collections::HashSet::new();
+        for name in names {
+            let key = RepoKey::local(name).unwrap();
+            let folded = RepoKey::local(&name.to_ascii_lowercase()).unwrap();
+            for (path, marker) in [
+                (store.bare_path(&key), "HEAD"),
+                (store.home_path(&key), ".git"),
+                (store.worktree_path(&key, "main"), ".git"),
+            ] {
+                assert!(
+                    used.insert(path.clone()),
+                    "{name} reused {}",
+                    path.display()
+                );
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join(marker), "test").unwrap();
+            }
+            assert_eq!(store.bare_path(&folded), store.bare_path(&key));
+            assert_eq!(store.home_path(&folded), store.home_path(&key));
+            assert_eq!(
+                store.worktree_path(&folded, "main"),
+                store.worktree_path(&key, "main")
+            );
+        }
     }
 
     #[test]

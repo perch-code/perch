@@ -22,8 +22,8 @@ pub fn pull_request(number: u64) -> PullRequest {
         additions: 0,
         deletions: 0,
         changed_files: 0,
-        repo_full_name: "slatedb/slatedb".into(),
-        head_repo_full_name: Some("slatedb/slatedb".into()),
+        repo: "slatedb/slatedb".parse().unwrap(),
+        head_repo: Some("slatedb/slatedb".parse().unwrap()),
         updated_at: None,
         review_requested: false,
         checks: None,
@@ -46,7 +46,7 @@ pub fn issue(body: &str) -> Issue {
         "body": body,
         "state": "open",
         "updated_at": "2026-09-18T09:59:00Z",
-        "repo_full_name": "slatedb/slatedb",
+        "repo": "slatedb/slatedb",
     }))
     .unwrap()
 }

@@ -203,10 +203,10 @@ fn trailing(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Int
 
 /// The open item's page on github.com, as the details open and copy it.
 /// None for a worktree of the reader's own.
-pub(crate) fn page(state: ReviewState) -> Option<String> {
+pub(crate) fn page(app: AppState, state: ReviewState) -> Option<String> {
     state
         .item
-        .with_untracked(|item| item.as_deref().and_then(github_url))
+        .with_untracked(|item| item.as_deref().and_then(|i| github_url(app, i)))
 }
 
 /// The name Copy Branch Name copies: the pull request's head, or the
@@ -411,7 +411,7 @@ pub(crate) mod tests {
     ) -> (HeadlessHarness, ReviewState) {
         let state = ReviewState::new();
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "pr".into();
         item.subject = Some(ItemSubject::PullRequest(pull.clone()));
         item.checkout = Some(checkout());
@@ -457,9 +457,9 @@ pub(crate) mod tests {
             comments: 0,
             created_at: None,
             updated_at: now,
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
         };
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "issue".into();
         item.subject = Some(ItemSubject::Issue(issue.clone()));
         state.item.set(Some(Arc::new(item)));

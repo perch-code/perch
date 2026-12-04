@@ -78,7 +78,7 @@ pub(crate) fn open_item(
     if let Some(subject) = &item.subject {
         crate::review::notified::follow_subject(
             state,
-            subject.repo_full_name(),
+            subject.repo(),
             subject.kind(),
             subject.number(),
         );
@@ -258,7 +258,9 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         floem::reactive::Effect::new(move |_| {
             if let Some(identity) = state.added_repo.get() {
                 state.added_repo.set(None);
-                new_work::choose_repo(state, &backend, &identity);
+                if let Ok(repo) = perch_core::RepoKey::parse_identity(&identity) {
+                    new_work::choose_repo(state, &backend, repo);
+                }
             }
         });
     }
@@ -912,7 +914,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         return EventPropagation::Stop;
                     }
                     if pressed(Action::CopyLink) {
-                        if let Some(url) = crate::review::header::page(review) {
+                        if let Some(url) = crate::review::header::page(state, review) {
                             widgets::copy_to_clipboard(url);
                             return EventPropagation::Stop;
                         }
@@ -1841,8 +1843,10 @@ mod tests {
         let state = AppState::new();
         let review = ReviewState::new();
         let item = |id: &str| {
-            let mut item =
-                perch_core::Item::new("slatedb/slatedb", "2026-09-18T10:00:00Z".parse().unwrap());
+            let mut item = perch_core::Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T10:00:00Z".parse().unwrap(),
+            );
             item.id = id.into();
             item
         };
@@ -1936,7 +1940,10 @@ mod tests {
         let root = TestRoot::new();
         let state = AppState::new();
         let review = ReviewState::new();
-        let mut item = Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         review.item.set(Some(Arc::new(item)));
         review.files_pending.set(Some(Preparing::Working {
@@ -1992,7 +1999,7 @@ mod tests {
         let state = AppState::new();
         let review = ReviewState::new();
         let now = "2026-09-18T09:59:00Z".parse().unwrap();
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "wt".into();
         item.checkout = Some(ItemCheckout {
             branch: "perch/pr-812".into(),
@@ -2930,7 +2937,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "org/repo".into(),
+                key: "org/repo".parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -2942,7 +2949,7 @@ mod tests {
     /// Issue `number` of org/repo as an item.
     fn issue_item(number: u64) -> perch_core::Item {
         let at = "2026-09-19T12:00:00Z".parse().unwrap();
-        let mut item = perch_core::Item::new("org/repo", at);
+        let mut item = perch_core::Item::new(&"org/repo".parse().unwrap(), at);
         item.id = format!("org/repo#{number}");
         item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
@@ -2957,7 +2964,7 @@ mod tests {
             author_avatar_url: String::new(),
             labels: vec![],
             assignees: vec![],
-            repo_full_name: "org/repo".into(),
+            repo: "org/repo".parse().unwrap(),
             comments: 0,
             created_at: Some(at),
             updated_at: at,
@@ -3069,7 +3076,7 @@ mod tests {
         let review = ReviewState::new();
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_core::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new(&"slatedb/slatedb".parse().unwrap(), at);
             item.id = id.into();
             item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),
@@ -3124,7 +3131,7 @@ mod tests {
         let review = ReviewState::new();
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_core::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new(&"slatedb/slatedb".parse().unwrap(), at);
             item.id = id.into();
             item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),
@@ -3208,7 +3215,7 @@ mod tests {
         let (mut harness, state, review) = window_with_a_file_open_on(Rc::new(backend));
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_core::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new(&"slatedb/slatedb".parse().unwrap(), at);
             item.id = id.into();
             item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),
@@ -3285,7 +3292,7 @@ mod tests {
         let (mut harness, state, _review) = window_with_a_file_open_on(Rc::new(backend));
         let item = |id: &str, minute: u32| {
             let at = format!("2026-09-18T10:{minute:02}:00Z").parse().unwrap();
-            let mut item = perch_core::Item::new("slatedb/slatedb", at);
+            let mut item = perch_core::Item::new(&"slatedb/slatedb".parse().unwrap(), at);
             item.id = id.into();
             item.checkout = Some(perch_core::ItemCheckout {
                 branch: id.into(),

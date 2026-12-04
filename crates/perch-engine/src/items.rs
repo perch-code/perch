@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
+use perch_core::RepoKey;
 use perch_github::{DeclaredRepo, Item, ItemKind, ItemSubject, SearchHit};
 
 /// What an item's shape makes it. Not stored anywhere: derived from which
@@ -225,8 +226,13 @@ impl BrowseView {
             BrowseView::All => {}
         }
         match repository {
-            Some(repo) if perch_github::is_local(repo) => return None,
-            Some(repo) => parts.push(format!("repo:{repo}")),
+            Some(repo) => {
+                let key = RepoKey::parse_identity(repo).ok()?;
+                if key.is_local() {
+                    return None;
+                }
+                parts.push(format!("repo:{}", key.display_name()));
+            }
             None if self == BrowseView::All => {
                 if github_repositories.is_empty() {
                     return None;
@@ -633,7 +639,11 @@ impl ItemFilters {
                 if value.is_empty() {
                     Ok(None)
                 } else {
-                    decode_meta_value(value).map(Some).ok_or_else(bad)
+                    let raw = decode_meta_value(value).ok_or_else(bad)?;
+                    let name = RepoKey::parse_identity(&raw)
+                        .map(|key| key.display_name().to_owned())
+                        .unwrap_or(raw);
+                    Ok(Some(name))
                 }
             };
             let flag = || parse_flag(value).ok_or_else(bad);
@@ -813,7 +823,7 @@ pub(crate) fn matches_query(item: &Item, query: &str) -> bool {
         item.given_title(),
         number.as_str(),
         item.branch().unwrap_or(""),
-        item.repo_full_name.as_str(),
+        item.repo.as_str(),
     ]
     .iter()
     .any(|hay| !hay.is_empty() && hay.to_lowercase().contains(&needle))
@@ -862,12 +872,14 @@ pub fn in_worktrees(item: &Item) -> bool {
 /// Whether the item passes Worktrees' narrowing: the repository, State,
 /// Unread Only and the search. `unread` says whether the inbox has an
 /// unread notification about it, as its row's dot does.
-fn narrowed_to(item: &Item, filters: &ItemFilters, unread: &dyn Fn(&Item) -> bool) -> bool {
+fn narrowed_to(
+    item: &Item,
+    repo: Option<&RepoKey>,
+    filters: &ItemFilters,
+    unread: &dyn Fn(&Item) -> bool,
+) -> bool {
     let w = &filters.worktrees;
-    filters
-        .repository
-        .as_ref()
-        .is_none_or(|repo| repo.eq_ignore_ascii_case(&item.repo_full_name))
+    repo.is_none_or(|repo| *repo == item.repo)
         && w.state.admits(item.is_closed())
         && (!w.unread_only || unread(item))
         && matches_query(item, &filters.query)
@@ -880,9 +892,17 @@ pub fn worktree_items(
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
 ) -> Vec<Item> {
+    let Ok(repo) = filters
+        .repository
+        .as_deref()
+        .map(RepoKey::parse_identity)
+        .transpose()
+    else {
+        return Vec::new();
+    };
     let rows: Vec<&Item> = items
         .iter()
-        .filter(|item| in_worktrees(item) && narrowed_to(item, filters, unread))
+        .filter(|item| in_worktrees(item) && narrowed_to(item, repo.as_ref(), filters, unread))
         .collect();
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) =
         rows.into_iter().partition(|item| item.is_pinned());
@@ -912,6 +932,14 @@ pub fn recent_items(
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
 ) -> Vec<Item> {
+    let Ok(repo) = filters
+        .repository
+        .as_deref()
+        .map(RepoKey::parse_identity)
+        .transpose()
+    else {
+        return Vec::new();
+    };
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) = items
         .iter()
         .filter(|item| opened(item))
@@ -927,7 +955,7 @@ pub fn recent_items(
     pinned
         .into_iter()
         .chain(rest)
-        .filter(|item| narrowed_to(item, filters, unread))
+        .filter(|item| narrowed_to(item, repo.as_ref(), filters, unread))
         .cloned()
         .collect()
 }
@@ -955,7 +983,7 @@ pub fn search_hits(hits: &[SearchHit], query: &str) -> Vec<SearchHit> {
             needle.is_empty()
                 || hit.title.to_lowercase().contains(&needle)
                 || format!("#{}", hit.number).contains(&needle)
-                || hit.repo_full_name.to_lowercase().contains(&needle)
+                || hit.repo.as_str().to_lowercase().contains(&needle)
         })
         .cloned()
         .collect()
@@ -1021,13 +1049,13 @@ pub fn code_trusted(
     granted: Option<bool>,
     server_trusted: bool,
 ) -> bool {
-    if server_trusted || config.lsp_trusted(&item.repo_full_name) {
+    if server_trusted || config.lsp_trusted(&item.repo) {
         return true;
     }
     if let Some(granted) = granted {
         return granted;
     }
-    config.is_declared(&item.repo_full_name) && readers_own_code(item, viewer)
+    config.is_declared(&item.repo) && readers_own_code(item, viewer)
 }
 
 /// Whether a branch cut from `source` starts out untrusted: it holds the
@@ -1053,20 +1081,16 @@ fn readers_own_code(item: &Item, viewer: Option<&str>) -> bool {
             let Some(login) = viewer.filter(|login| !login.is_empty()) else {
                 return false;
             };
-            let base = perch_core::RepoKey::parse_identity(&pr.repo_full_name).ok();
-            let head_is_theirs = pr
-                .head_repo_full_name
-                .as_deref()
-                .and_then(|name| perch_core::RepoKey::parse_identity(name).ok())
-                .zip(base)
-                .is_some_and(|(head, base)| {
-                    head == base
-                        || (head.host() == base.host()
-                            && head
-                                .namespace()
-                                .is_some_and(|owner| owner.eq_ignore_ascii_case(login)))
-                });
-            pr.author_login.eq_ignore_ascii_case(login) && head_is_theirs
+            let head_is_theirs = pr.head_repo.as_ref().is_some_and(|head| {
+                *head == pr.repo
+                    || (head.host() == pr.repo.host()
+                        && head
+                            .namespace()
+                            .is_some_and(|owner| owner.eq_ignore_ascii_case(login)))
+            });
+            item.repo.host() == pr.repo.host()
+                && pr.author_login.eq_ignore_ascii_case(login)
+                && head_is_theirs
         }
         Some(ItemSubject::Issue(_)) | None => true,
     }
@@ -1078,10 +1102,10 @@ pub fn repository_options(declared: &[DeclaredRepo], items: &[Item]) -> Vec<Stri
     let mut seen = HashSet::new();
     let mut repositories: Vec<String> = declared
         .iter()
-        .map(|repo| &repo.identity)
-        .chain(items.iter().map(|item| &item.repo_full_name))
-        .filter(|identity| seen.insert(identity.to_lowercase()))
-        .cloned()
+        .filter_map(|repo| RepoKey::parse_identity(&repo.identity).ok())
+        .chain(items.iter().map(|item| item.repo.clone()))
+        .filter(|repo| seen.insert(repo.clone()))
+        .map(|repo| repo.display_name().to_owned())
         .collect();
     repositories.sort_by_key(|identity| identity.to_lowercase());
     repositories
@@ -1099,12 +1123,16 @@ pub fn browse_repository_options(
     let mut seen = HashSet::new();
     let mut repositories: Vec<String> = declared
         .iter()
-        .map(|repo| &repo.identity)
-        .chain(items.iter().map(|item| &item.repo_full_name))
-        .chain(inbox)
-        .filter(|identity| !perch_github::is_local(identity))
-        .filter(|identity| seen.insert(identity.to_lowercase()))
-        .cloned()
+        .filter_map(|repo| RepoKey::parse_identity(&repo.identity).ok())
+        .chain(items.iter().map(|item| item.repo.clone()))
+        .chain(
+            inbox
+                .iter()
+                .filter_map(|raw| RepoKey::parse_identity(raw).ok()),
+        )
+        .filter(|repo| !repo.is_local())
+        .filter(|repo| seen.insert(repo.clone()))
+        .map(|repo| repo.display_name().to_owned())
         .collect();
     repositories.sort_by_key(|identity| identity.to_lowercase());
     repositories
@@ -1113,10 +1141,12 @@ pub fn browse_repository_options(
 /// The declared repositories on GitHub, in the file's order: what All
 /// searches with none picked. Only these, since a search holds few.
 pub fn github_repositories(declared: &[DeclaredRepo]) -> Vec<String> {
+    let mut seen = HashSet::new();
     declared
         .iter()
-        .filter(|repo| !perch_github::is_local(&repo.identity))
-        .map(|repo| repo.identity.clone())
+        .filter_map(|repo| RepoKey::parse_identity(&repo.identity).ok())
+        .filter(|key| !key.is_local() && seen.insert(key.clone()))
+        .map(|key| key.display_name().to_owned())
         .collect()
 }
 
@@ -1146,7 +1176,7 @@ fn sort_items(items: &mut [&Item], order: Order) {
 /// `owner/repo #42`, or `owner/repo · branch`. A checkout
 /// of a fork uses the fork's identity, as repository filtering does.
 pub fn full_reference(item: &Item) -> String {
-    let place = &item.repo_full_name;
+    let place = item.repo.display_name();
     match &item.subject {
         Some(ItemSubject::PullRequest(pr)) => {
             let branch = item.branch().unwrap_or(pr.head_ref.as_str());
@@ -1194,8 +1224,8 @@ mod tests {
             additions: 0,
             deletions: 0,
             changed_files: 0,
-            repo_full_name: "criccomini/perch".into(),
-            head_repo_full_name: None,
+            repo: "criccomini/perch".parse().unwrap(),
+            head_repo: None,
             updated_at: Some(at(updated)),
             review_requested: false,
             checks: None,
@@ -1227,7 +1257,7 @@ mod tests {
             comments: 0,
             created_at: None,
             updated_at: at(updated),
-            repo_full_name: "criccomini/perch".into(),
+            repo: "criccomini/perch".parse().unwrap(),
         })
     }
 
@@ -1247,7 +1277,7 @@ mod tests {
     }
 
     fn item(id: &str, repo: &str, created: &str) -> Item {
-        let mut i = Item::new(repo, at(created));
+        let mut i = Item::new(&repo.parse().unwrap(), at(created));
         i.id = id.into();
         i
     }
@@ -1322,7 +1352,7 @@ mod tests {
             "2026-09-14T10:00:00Z",
         ));
         if let Some(ItemSubject::PullRequest(p)) = &mut other.subject {
-            p.repo_full_name = "slatedb/slatedb".into();
+            p.repo = "slatedb/slatedb".parse().unwrap();
         }
 
         (
@@ -1435,7 +1465,7 @@ mod tests {
             "the pin leads"
         );
 
-        items[0].repo_full_name = "chris/perch".into();
+        items[0].repo = "chris/perch".parse().unwrap();
         let filters = ItemFilters {
             repository: Some("CHRIS/Perch".into()),
             ..Default::default()
@@ -1715,7 +1745,7 @@ mod tests {
         let with_head = |item: &Item, head: Option<&str>| {
             let mut item = item.clone();
             if let Some(ItemSubject::PullRequest(pr)) = &mut item.subject {
-                pr.head_repo_full_name = head.map(str::to_string);
+                pr.head_repo = head.map(|r| r.parse().unwrap());
             }
             item
         };
@@ -1742,6 +1772,14 @@ mod tests {
             trusted(&with_head(&wanted, Some("A/perch")), Some("a"), None),
             "the reader's fork"
         );
+        assert!(!trusted(
+            &with_head(&wanted, Some("ghe.example/A/perch")),
+            Some("a"),
+            None
+        ));
+        let mut enterprise_checkout = wanted.clone();
+        enterprise_checkout.repo = "ghe.example/criccomini/perch".parse().unwrap();
+        assert!(!readers_own_code(&enterprise_checkout, Some("a")));
         assert!(!trusted(&wanted, Some("someone-else"), None));
         assert!(
             trusted(&wanted, Some("someone-else"), Some(true)),
@@ -1754,9 +1792,9 @@ mod tests {
             "a branch cut from someone else's code stays asked"
         );
         let mut elsewhere = with_head(&wanted, Some("x/elsewhere"));
-        elsewhere.repo_full_name = "x/elsewhere".into();
+        elsewhere.repo = "x/elsewhere".parse().unwrap();
         if let Some(ItemSubject::PullRequest(pr)) = &mut elsewhere.subject {
-            pr.repo_full_name = "x/elsewhere".into();
+            pr.repo = "x/elsewhere".parse().unwrap();
         }
         assert!(!trusted(&elsewhere, Some("a"), None), "not in the config");
 
@@ -1781,18 +1819,18 @@ mod tests {
         assert!(trusted(&branch, None, None));
         assert!(!trusted(&branch, None, Some(false)));
         let mut stray = branch.clone();
-        stray.repo_full_name = "x/elsewhere".into();
+        stray.repo = "x/elsewhere".parse().unwrap();
         assert!(!trusted(&stray, None, None), "not in the config");
 
         let issue = find("issue");
         assert!(trusted(&issue, None, None));
         let mut issue_elsewhere = issue.clone();
-        issue_elsewhere.repo_full_name = "x/elsewhere".into();
+        issue_elsewhere.repo = "x/elsewhere".parse().unwrap();
         assert!(!trusted(&issue_elsewhere, None, None));
         assert!(trusted(&issue_elsewhere, None, Some(true)));
 
         let mut note = branch.clone();
-        note.repo_full_name = "local/notes".into();
+        note.repo = "local/notes".parse().unwrap();
         assert!(trusted(&note, None, None));
         assert!(!code_trusted(
             &note,
@@ -1813,7 +1851,7 @@ mod tests {
         let find = |id: &str| items.iter().find(|i| i.id == id).cloned().unwrap();
         let mut wanted = find("pr-wanted");
         if let Some(ItemSubject::PullRequest(pr)) = &mut wanted.subject {
-            pr.head_repo_full_name = Some("criccomini/perch".into());
+            pr.head_repo = Some("criccomini/perch".parse().unwrap());
         }
         assert!(cut_inherits_distrust(&wanted, Some("someone-else"), None));
         assert!(
@@ -1835,7 +1873,7 @@ mod tests {
 
         // Whatever the config says of the repository.
         let mut elsewhere = wanted.clone();
-        elsewhere.repo_full_name = "x/elsewhere".into();
+        elsewhere.repo = "x/elsewhere".parse().unwrap();
         assert!(cut_inherits_distrust(
             &elsewhere,
             Some("someone-else"),
@@ -1848,7 +1886,7 @@ mod tests {
         ));
 
         let mut stray = find("branch");
-        stray.repo_full_name = "x/elsewhere".into();
+        stray.repo = "x/elsewhere".parse().unwrap();
         assert!(
             !cut_inherits_distrust(&stray, None, None),
             "a branch is the reader's"
@@ -1909,6 +1947,51 @@ mod tests {
             browse_repository_options(&[], &[], &inbox),
             ["apache/datafusion", "criccomini/perch"],
             "nothing declared"
+        );
+    }
+
+    #[test]
+    fn repository_filters_and_browse_options_unify_public_aliases_and_distinguish_enterprise() {
+        let declared = [
+            "Github.Com/Owner/Repo",
+            "owner/REPO",
+            "ghe.example/Owner/Repo",
+        ]
+        .map(|identity| DeclaredRepo {
+            identity: identity.into(),
+            name: identity.into(),
+        });
+        let mut first = item("one", "owner/repo", "2026-09-13T10:00:00Z");
+        first.checkout = Some(checkout("feature"));
+        let mut second = first.clone();
+        second.id = "two".into();
+        second.repo = "ghe.example/owner/repo".parse().unwrap();
+        let items = [first, second];
+        let opts = ["Owner/Repo", "ghe.example/Owner/Repo"];
+        assert_eq!(github_repositories(&declared), opts);
+        assert_eq!(
+            browse_repository_options(&declared, &items, &[]),
+            [opts[1], opts[0]]
+        );
+        assert!(full_reference(&items[1]).starts_with("ghe.example/owner/repo"));
+        for (selection, id) in [
+            ("github.com/OWNER/Repo", "one"),
+            ("owner/repo", "one"),
+            ("ghe.example/owner/repo", "two"),
+        ] {
+            let filters = ItemFilters::parse(&format!("repository={selection}")).unwrap();
+            let ids: Vec<String> = worktree_items(&items, &filters, &|_| false)
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            assert_eq!(ids, [id], "{selection}");
+        }
+        assert_eq!(
+            ItemFilters::parse("repository=github.com/Owner/Repo")
+                .unwrap()
+                .repository
+                .as_deref(),
+            Some("Owner/Repo")
         );
     }
 

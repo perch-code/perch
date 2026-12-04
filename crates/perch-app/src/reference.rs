@@ -4,14 +4,14 @@
 //! Pure, so the box, the search row and the launch hooks read a reference
 //! the same way.
 
-use perch_core::ItemKind;
+use perch_core::{ItemKind, RepoKey};
 
 /// A pull request or an issue, as named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
     /// `owner/repo`, or `None` for a bare number, which takes its
     /// repository from where the reader is.
-    pub repo: Option<String>,
+    pub repo: Option<RepoKey>,
     pub number: u64,
     /// Known from a URL. A reference doesn't say, and GitHub is asked.
     pub kind: Option<ItemKind>,
@@ -31,14 +31,11 @@ pub fn parse(text: &str, hosts: &[String]) -> Option<Reference> {
     if let Some((repo, number)) = text.split_once('!') {
         let repo = repo.trim();
         let number = positive(number)?;
-        if is_repo(repo) {
-            return Some(Reference {
-                repo: Some(repo.to_string()),
-                number,
-                kind: Some(ItemKind::PullRequest),
-            });
-        }
-        return None;
+        return Some(Reference {
+            repo: Some(repo.parse().ok()?),
+            number,
+            kind: Some(ItemKind::PullRequest),
+        });
     }
     if let Some((repo, number)) = text.split_once('#') {
         let number = positive(number)?;
@@ -50,8 +47,8 @@ pub fn parse(text: &str, hosts: &[String]) -> Option<Reference> {
                 kind: None,
             });
         }
-        return is_repo(repo).then(|| Reference {
-            repo: Some(repo.to_string()),
+        return Some(Reference {
+            repo: Some(repo.parse().ok()?),
             number,
             kind: None,
         });
@@ -93,7 +90,7 @@ fn url(text: &str, hosts: &[String]) -> Option<Reference> {
             };
             let repo_path = parts[..dash_idx].join("/");
             return Some(Reference {
-                repo: Some(format!("{host}/{repo_path}")),
+                repo: Some(RepoKey::new(host, &repo_path).ok()?),
                 number,
                 kind: Some(kind),
             });
@@ -103,7 +100,7 @@ fn url(text: &str, hosts: &[String]) -> Option<Reference> {
     // Bitbucket Data Center: /projects/<PROJ>/repos/<slug>/pull-requests/<n>
     if let ["projects", proj, "repos", slug, "pull-requests", number, ..] = parts.as_slice() {
         return Some(Reference {
-            repo: Some(format!("{host}/{proj}/{slug}")),
+            repo: Some(RepoKey::new(host, &format!("{proj}/{slug}")).ok()?),
             number: positive(number)?,
             kind: Some(ItemKind::PullRequest),
         });
@@ -112,7 +109,7 @@ fn url(text: &str, hosts: &[String]) -> Option<Reference> {
     // Bitbucket Cloud: /<workspace>/<slug>/pull-requests/<n>
     if let [ws, slug, "pull-requests", number, ..] = parts.as_slice() {
         return Some(Reference {
-            repo: Some(format!("{host}/{ws}/{slug}")),
+            repo: Some(RepoKey::new(host, &format!("{ws}/{slug}")).ok()?),
             number: positive(number)?,
             kind: Some(ItemKind::PullRequest),
         });
@@ -128,14 +125,14 @@ fn url(text: &str, hosts: &[String]) -> Option<Reference> {
         _ => return None,
     };
     Some(Reference {
-        repo: Some(format!("{owner}/{repo}")),
+        repo: Some(RepoKey::new(host, &format!("{owner}/{repo}")).ok()?),
         number: positive(number)?,
         kind: Some(kind),
     })
 }
 
 /// A launch hook's `owner/repo#N`, or a URL to one on github.com.
-pub fn launch_hook(spec: &str) -> Option<(String, u64)> {
+pub fn launch_hook(spec: &str) -> Option<(RepoKey, u64)> {
     let reference = parse(spec, &[])?;
     Some((reference.repo?, reference.number))
 }
@@ -148,22 +145,13 @@ fn positive(digits: &str) -> Option<u64> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
-/// `owner/repo` or nested `group/subgroup/repo`: at least two non-empty parts, no spaces.
-fn is_repo(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('/').collect();
-    parts.len() >= 2
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && !part.contains(char::is_whitespace))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn named(repo: &str, number: u64, kind: Option<ItemKind>) -> Option<Reference> {
         Some(Reference {
-            repo: Some(repo.into()),
+            repo: Some(repo.parse().unwrap()),
             number,
             kind,
         })
@@ -213,7 +201,7 @@ mod tests {
         let hosts = vec!["github.com".to_string(), "git.corp.example".to_string()];
         assert_eq!(
             parse("https://git.corp.example/team/app/pull/12", &hosts),
-            named("team/app", 12, Some(ItemKind::PullRequest))
+            named("git.corp.example/team/app", 12, Some(ItemKind::PullRequest))
         );
         assert_eq!(parse("https://gitlab.com/team/app/pull/12", &hosts), None);
     }

@@ -46,7 +46,9 @@ impl Releases {
     /// With the token `ctx` has when it looks.
     fn of(ctx: &Ctx) -> Releases {
         let ctx = ctx.clone();
-        Releases::Token(Arc::new(move || ctx.legacy_github_for_repo(REPO)))
+        Releases::Token(Arc::new(move || {
+            ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY)
+        }))
     }
 
     /// Perch's own repository, with no token.

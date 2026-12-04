@@ -6,6 +6,7 @@
 //! or "an issue item": a worktree of your own becomes a pull request when
 //! GitHub opens one on it, and it is the same row before and after.
 
+use crate::RepoKey;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -60,7 +61,8 @@ pub struct Issue {
     #[serde(default)]
     pub created_at: Option<Timestamp>,
     pub updated_at: Timestamp,
-    pub repo_full_name: String,
+    #[serde(alias = "repo_full_name")]
+    pub repo: RepoKey,
 }
 
 impl Issue {
@@ -168,10 +170,10 @@ impl Subject {
     /// The repository the subject lives in on GitHub. For a pull request
     /// opened from a fork this is the upstream, whichever repository the
     /// item's checkout is of.
-    pub fn repo_full_name(&self) -> &str {
+    pub fn repo(&self) -> &RepoKey {
         match self {
-            Subject::PullRequest(pr) => &pr.repo_full_name,
-            Subject::Issue(i) => &i.repo_full_name,
+            Subject::PullRequest(pr) => &pr.repo,
+            Subject::Issue(i) => &i.repo,
         }
     }
 
@@ -280,7 +282,8 @@ pub struct Item {
     /// identity, the repository its GitHub remote names with `upstream`
     /// before `origin`, so a branch in a fork of a repository is that
     /// repository's, and its pull request there attaches to it.
-    pub repo_full_name: String,
+    #[serde(alias = "repo_full_name")]
+    pub repo: RepoKey,
     pub subject: Option<Subject>,
     pub checkout: Option<Checkout>,
     /// The issue or item this was cut from.
@@ -299,10 +302,10 @@ pub struct Item {
 
 impl Item {
     /// A fresh item with nothing set but what is given.
-    pub fn new(repo_full_name: &str, now: Timestamp) -> Self {
+    pub fn new(repo: &RepoKey, now: Timestamp) -> Self {
         Self {
             id: crate::comments::new_id(),
-            repo_full_name: repo_full_name.to_string(),
+            repo: repo.clone(),
             subject: None,
             checkout: None,
             from_item_id: None,
@@ -318,10 +321,8 @@ impl Item {
 
     /// The repository serving the subject and its attached media. A checkout
     /// without a remote subject uses its own repository.
-    pub fn subject_repo(&self) -> &str {
-        self.subject
-            .as_ref()
-            .map_or(&self.repo_full_name, Subject::repo_full_name)
+    pub fn subject_repo(&self) -> &RepoKey {
+        self.subject.as_ref().map_or(&self.repo, Subject::repo)
     }
 
     /// The name, else the subject's title, else the branch.
@@ -433,7 +434,10 @@ mod tests {
     }
 
     fn item() -> Item {
-        Item::new("criccomini/perch", at("2026-09-18T10:00:00Z"))
+        Item::new(
+            &RepoKey::github("criccomini/perch").unwrap(),
+            at("2026-09-18T10:00:00Z"),
+        )
     }
 
     #[test]
@@ -477,7 +481,7 @@ mod tests {
             comments: 0,
             created_at: None,
             updated_at: at("2026-09-18T10:00:00Z"),
-            repo_full_name: "criccomini/perch".into(),
+            repo: RepoKey::parse_identity("criccomini/perch").unwrap(),
         }));
         assert_eq!(i.title(), "Fence the manifest");
         i.name = Some("the fence one".into());
@@ -511,6 +515,39 @@ mod tests {
         .unwrap();
         i.subject = Some(Subject::PullRequest(pr));
         i
+    }
+
+    #[test]
+    fn cached_pull_requests_keep_distinct_checkout_base_and_fork_identities() {
+        let mut item = pr_with_checkout("h", "h");
+        item.repo = RepoKey::new("ghe.example", "Fork/Project").unwrap();
+        let mut old = serde_json::to_value(&item).unwrap();
+        let row = old.as_object_mut().unwrap();
+        let name = row.remove("repo").unwrap();
+        row.insert("repo_full_name".into(), name);
+        let pr = row.get_mut("subject").unwrap().as_object_mut().unwrap();
+        pr.remove("repo");
+        pr.remove("head_repo");
+        pr.insert(
+            "repo_full_name".into(),
+            serde_json::json!("ghe.example/Upstream/Project"),
+        );
+        pr.insert(
+            "head_repo_full_name".into(),
+            serde_json::json!({"host":"GHE.Example", "path":"Fork/Project"}),
+        );
+        let restored: Item = serde_json::from_value(old).unwrap();
+        let pull = restored.pull_request().unwrap();
+        assert_eq!(restored.repo, *pull.head_repo.as_ref().unwrap());
+        assert_eq!(
+            restored.subject_repo().display_name(),
+            "ghe.example/Upstream/Project"
+        );
+        assert_ne!(restored.repo, pull.repo);
+        let encoded = serde_json::to_value(&restored).unwrap();
+        assert_eq!(encoded["repo"], "ghe.example/fork/project");
+        assert_eq!(encoded["subject"]["repo"], "ghe.example/upstream/project");
+        assert_eq!(encoded["subject"]["head_repo"], "ghe.example/fork/project");
     }
 
     #[test]
@@ -577,7 +614,7 @@ mod tests {
             comments: 0,
             created_at: None,
             updated_at: at("2026-09-18T10:00:00Z"),
-            repo_full_name: "r".into(),
+            repo: RepoKey::parse_identity("org/r").unwrap(),
         }));
         assert!(i.is_closed());
         assert!(!i.is_active());
@@ -621,7 +658,7 @@ mod tests {
             comments: 2,
             created_at: None,
             updated_at: at("2026-09-18T10:00:00Z"),
-            repo_full_name: "r".into(),
+            repo: RepoKey::parse_identity("org/r").unwrap(),
         });
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"kind\":\"issue\""));

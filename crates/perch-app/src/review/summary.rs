@@ -615,14 +615,14 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         state.item.with(|item| {
             item.as_ref()
                 .filter(|item| crate::items::work_allowed(item, viewer.as_deref()))
-                .map(|item| item.repo_full_name.clone())
+                .map(|item| item.repo.clone())
         })
     });
     {
         let backend = backend.clone();
         floem::reactive::Effect::new(move |_| {
             if let Some(repo) = work_repo.get() {
-                backend.list_grants(&repo);
+                backend.list_grants(repo.as_str());
             }
         });
     }
@@ -632,7 +632,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
             .map(|repo| {
                 state
                     .grants
-                    .with(|all| all.get(&repo.to_lowercase()).cloned().unwrap_or_default())
+                    .with(|all| all.get(&repo).cloned().unwrap_or_default())
             })
             .unwrap_or_default()
     });
@@ -643,7 +643,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         state.item.with(|item| {
             item.as_ref().and_then(|item| {
                 let number = item.subject.as_ref()?.number();
-                Some((item.repo_full_name.clone(), number))
+                Some((item.subject_repo().clone(), number))
             })
         })
     });
@@ -656,19 +656,16 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         });
     }
     let assignable = Memo::new(move |_| {
-        assign_item.get().and_then(|(repo, number)| {
-            state.assignable.with(|all| {
-                all.get(&crate::review::model::assignable_key(&repo, number))
-                    .cloned()
-                    .flatten()
-            })
+        assign_item.get().and_then(|key| {
+            state
+                .assignable
+                .with(|all| all.get(&key).cloned().flatten())
         })
     });
     // Who an open pull request can request a review from, when the reader
     // may request reviewers: asked as an open pull request opens.
     let open_pull = |pr: &perch_core::PullRequest| {
-        (pr.state.eq_ignore_ascii_case("open") && !pr.merged)
-            .then(|| (pr.repo_full_name.clone(), pr.number))
+        (pr.state.eq_ignore_ascii_case("open") && !pr.merged).then(|| (pr.repo.clone(), pr.number))
     };
     let request_item = Memo::new(move |_| {
         if let Some(result) = state
@@ -693,12 +690,10 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         });
     }
     let requestable_reviewers = Memo::new(move |_| {
-        request_item.get().and_then(|(repo, number)| {
-            state.requestable_reviewers.with(|all| {
-                all.get(&crate::review::model::assignable_key(&repo, number))
-                    .cloned()
-                    .flatten()
-            })
+        request_item.get().and_then(|key| {
+            state
+                .requestable_reviewers
+                .with(|all| all.get(&key).cloned().flatten())
         })
     });
     Asked {
@@ -735,7 +730,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             || assignable.with(Option::is_some)
             || requestable_reviewers.with(Option::is_some)
     });
-    let shown = Memo::new(move |_| rows_shown.get() || url_of(state).is_some());
+    let shown = Memo::new(move |_| rows_shown.get() || url_of(app, state).is_some());
     let inbox_backend = backend.clone();
     let request_backend = backend.clone();
     let grants_backend = backend.clone();
@@ -864,13 +859,15 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             |c| !c.is_empty(),
             move |closes| {
                 let backend = closes_backend.clone();
-                let repo = state
+                let Some(repo) = state
                     .item
-                    .with(|i| i.as_ref().map(|i| i.repo_full_name.clone()))
-                    .unwrap_or_default();
+                    .with(|i| i.as_ref().map(|i| i.subject_repo().clone()))
+                else {
+                    return Empty::new().into_any();
+                };
                 chips(closes, move |n| {
                     let (backend, repo) = (backend.clone(), repo.clone());
-                    let preview_url = format!("https://github.com/{repo}/issues/{n}");
+                    let preview_url = format!("https://{repo}/issues/{n}");
                     let open = move || {
                         crate::ui::agents::dropdown::close(state, false);
                         // By number rather than by row: the issue may
@@ -888,6 +885,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                         crate::review::linked_text::Target::Url(preview_url),
                     )
                 })
+                .into_any()
             },
         ),
         dyn_row(
@@ -917,7 +915,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
             .padding_vert(6.0)
             .apply_if(!rows_shown.get(), |s| s.hide())
     });
-    Stack::vertical((head(state, move || rows_shown.get()), rows))
+    Stack::vertical((head(app, state, move || rows_shown.get()), rows))
         .debug_name("item details")
         .style(move |s| {
             s.flex_col()
@@ -963,8 +961,8 @@ fn glyph_button(
 /// the details away, as choosing from a menu does. A worktree of the
 /// reader's own is nowhere on GitHub, and has no such line. A rule parts
 /// it from the rows while there are `rows` under it.
-fn head(state: ReviewState, rows: impl Fn() -> bool + 'static) -> impl IntoView {
-    let page = move || crate::review::header::page(state);
+fn head(app: AppState, state: ReviewState, rows: impl Fn() -> bool + 'static) -> impl IntoView {
+    let page = move || crate::review::header::page(app, state);
     Stack::horizontal((
         Label::derived(move || repo_of(state))
             .debug_name("details name")
@@ -1025,7 +1023,7 @@ fn head(state: ReviewState, rows: impl Fn() -> bool + 'static) -> impl IntoView 
             .col_gap(2.0)
             .border_color(theme::border_muted())
             .apply_if(rows(), |s| s.border_bottom(1.0))
-            .apply_if(url_of(state).is_none(), |s| s.hide())
+            .apply_if(url_of(app, state).is_none(), |s| s.hide())
     })
 }
 
@@ -1327,7 +1325,7 @@ fn line(
         !repo_of(state).is_empty() || churn_of(state).is_some() || author.with(Option::is_some)
     };
     Stack::horizontal((
-        repo_label(state),
+        repo_label(app, state),
         dyn_container(
             move || author.get(),
             move |author| match author {
@@ -1358,16 +1356,16 @@ fn line(
 
 /// The repository and number, which open the item on GitHub when it has
 /// a page there.
-fn repo_label(state: ReviewState) -> impl IntoView {
+fn repo_label(app: AppState, state: ReviewState) -> impl IntoView {
     Label::derived(move || repo_of(state))
         .debug_name("repository line")
         .on_event_stop(el::Click, move |_, _| {
-            if let Some(url) = url_of(state) {
+            if let Some(url) = url_of(app, state) {
                 open_in_browser(&url);
             }
         })
         .style(move |s| {
-            let opens = url_of(state).is_some();
+            let opens = url_of(app, state).is_some();
             s.font_size(theme::TEXT_META)
                 .color(theme::fg_muted())
                 .selectable(false)
@@ -1401,7 +1399,7 @@ fn card_byline(
         )
         .style(move |s| s.min_width(0.0).apply_if(!has_author.get(), |s| s.hide())),
         byline_dot(move || has_author.get() && has_repo.get()),
-        repo_label(state),
+        repo_label(app, state),
         byline_dot(move || (has_author.get() || has_repo.get()) && has_fetched.get()),
         as_of_view(app, state, backend, has_fetched),
     ))
@@ -1612,10 +1610,12 @@ fn churn_meter(state: ReviewState) -> impl IntoView {
 /// which repository it is.
 fn repo_line(item: &Item) -> String {
     match &item.subject {
-        Some(ItemSubject::PullRequest(pr)) => format!("{} #{}", pr.repo_full_name, pr.number),
-        Some(ItemSubject::Issue(issue)) => format!("{} #{}", issue.repo_full_name, issue.number),
-        None if perch_core::is_local(&item.repo_full_name) => String::new(),
-        None => item.repo_full_name.clone(),
+        Some(ItemSubject::PullRequest(pr)) => format!("{} #{}", pr.repo.display_name(), pr.number),
+        Some(ItemSubject::Issue(issue)) => {
+            format!("{} #{}", issue.repo.display_name(), issue.number)
+        }
+        None if item.repo.is_local() => String::new(),
+        None => item.repo.display_name().to_owned(),
     }
 }
 
@@ -1627,10 +1627,11 @@ fn repo_of(state: ReviewState) -> String {
 
 /// The pull request's or the issue's page, which the repository line
 /// opens. A branch has none.
-fn url_of(state: ReviewState) -> Option<String> {
-    state
-        .item
-        .with(|i| i.as_deref().and_then(crate::ui::items::github_url))
+fn url_of(app: AppState, state: ReviewState) -> Option<String> {
+    state.item.with(|i| {
+        i.as_deref()
+            .and_then(|i| crate::ui::items::github_url(app, i))
+    })
 }
 
 /// A commit as a base reads as its short hash; a branch as its name.
@@ -1879,11 +1880,11 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
     // The overview, and the write access it says the reader has, is read
     // again on each refresh. What it said is kept meanwhile, so the menu
     // does not go for the moment of each one.
-    type Changeable = (Option<(String, u64)>, (bool, bool));
+    type Changeable = (Option<(perch_core::RepoKey, u64)>, (bool, bool));
     let changeable = Memo::new(move |prev: Option<&Changeable>| {
         let pull = state
             .pull_request
-            .with(|p| p.as_ref().map(|p| (p.repo_full_name.clone(), p.number)));
+            .with(|p| p.as_ref().map(|p| (p.repo.clone(), p.number)));
         let reading = state.pull_request_overview_loading.get()
             && state.pull_request_overview.with(Option::is_none);
         let kept = |pick: fn(&(bool, bool)) -> bool| {
@@ -2570,23 +2571,25 @@ pub(crate) fn kept_while_reading<T: Clone + PartialEq + 'static>(
     state: ReviewState,
     read: impl Fn() -> T + 'static,
 ) -> Memo<T> {
-    let kept = Memo::new(move |prev: Option<&(Option<(String, u64)>, T)>| {
-        let pull = state
-            .pull_request
-            .with(|p| p.as_ref().map(|p| (p.repo_full_name.clone(), p.number)));
-        // Only while it is open: one merged or closed meanwhile has
-        // nothing left to keep.
-        let open = state
-            .pull_request
-            .with(|p| p.as_ref().is_some_and(|p| p.is_open() && !p.merged));
-        let reading = state.pull_request_overview_loading.get()
-            && state.pull_request_overview.with(Option::is_none);
-        let value = read();
-        match prev {
-            Some((was, kept)) if reading && open && *was == pull => (pull, kept.clone()),
-            _ => (pull, value),
-        }
-    });
+    let kept = Memo::new(
+        move |prev: Option<&(Option<(perch_core::RepoKey, u64)>, T)>| {
+            let pull = state
+                .pull_request
+                .with(|p| p.as_ref().map(|p| (p.repo.clone(), p.number)));
+            // Only while it is open: one merged or closed meanwhile has
+            // nothing left to keep.
+            let open = state
+                .pull_request
+                .with(|p| p.as_ref().is_some_and(|p| p.is_open() && !p.merged));
+            let reading = state.pull_request_overview_loading.get()
+                && state.pull_request_overview.with(Option::is_none);
+            let value = read();
+            match prev {
+                Some((was, kept)) if reading && open && *was == pull => (pull, kept.clone()),
+                _ => (pull, value),
+            }
+        },
+    );
     Memo::new(move |_| kept.with(|(_, value)| value.clone()))
 }
 
@@ -2680,7 +2683,7 @@ fn trust_rows(
             start as Rc<dyn Fn()>,
         ));
     }
-    let repo = &item.repo_full_name;
+    let repo = &item.repo;
     for kind in perch_lsp::ServerKind::ALL {
         let trusted = app.trusts_everywhere(repo, kind);
         if !trusted && !held.contains(&kind) {
@@ -2688,16 +2691,16 @@ fn trust_rows(
         }
         let (label, icon) = match trusted {
             true => (
-                format!("Stop Trusting {} in {repo}", kind.name()),
+                format!("Stop Trusting {} in {}", kind.name(), repo.display_name()),
                 SidebarIcon::Stop,
             ),
             false => (
-                format!("Always Trust {} in {repo}", kind.name()),
+                format!("Always Trust {} in {}", kind.name(), repo.display_name()),
                 SidebarIcon::Repository,
             ),
         };
         let (backend, repo) = (backend.clone(), repo.clone());
-        let flip = Rc::new(move || backend.trust_server_in_repo(&repo, kind, !trusted));
+        let flip = Rc::new(move || backend.trust_server_in_repo(repo.as_str(), kind, !trusted));
         rows.push((label, icon, flip as Rc<dyn Fn()>));
     }
     rows
@@ -4061,7 +4064,10 @@ pub(crate) mod tests {
     use crate::review::model::ItemTab;
 
     fn branch_item(repo: &str) -> Item {
-        let mut item = Item::new(repo, "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &repo.parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.checkout = Some(perch_core::ItemCheckout {
             branch: "fence".into(),
             base_ref: "main".into(),
@@ -4558,7 +4564,7 @@ pub(crate) mod tests {
         );
         // Read access: still no row.
         state.assignable.update(|all| {
-            all.insert("slatedb/slatedb#400".into(), None);
+            all.insert(("slatedb/slatedb".parse().unwrap(), 400), None);
         });
         harness.rebuild();
         harness.paint();
@@ -4566,7 +4572,7 @@ pub(crate) mod tests {
 
         state.assignable.update(|all| {
             all.insert(
-                "slatedb/slatedb#400".into(),
+                ("slatedb/slatedb".parse().unwrap(), 400),
                 Some(Arc::new(vec![user("criccomini", None)])),
             );
         });
@@ -4606,7 +4612,10 @@ pub(crate) mod tests {
         let mut rohan = user("rohan", None);
         rohan.avatar_url = "https://avatars/rohan".into();
         state.assignable.update(|all| {
-            all.insert("slatedb/slatedb#812".into(), Some(Arc::new(vec![rohan])));
+            all.insert(
+                ("slatedb/slatedb".parse().unwrap(), 812),
+                Some(Arc::new(vec![rohan])),
+            );
         });
         open_details(&mut harness, state);
         let row = named(harness.root_id(), "summary row Assignees").unwrap();
@@ -4621,7 +4630,7 @@ pub(crate) mod tests {
         let app = AppState::new();
         let state = ReviewState::new();
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
@@ -4638,7 +4647,7 @@ pub(crate) mod tests {
             comments: 0,
             created_at: None,
             updated_at: now,
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
         }));
         state.item.set(Some(Arc::new(item)));
         state.ready.set(true);
@@ -4655,8 +4664,8 @@ pub(crate) mod tests {
         while let Ok(command) = commands.try_recv() {
             asked |= matches!(
                 command,
-                crate::backend::Command::AssignableUsers { ref repo_full_name, number }
-                    if repo_full_name == "slatedb/slatedb" && number == 2144
+                crate::backend::Command::AssignableUsers { ref repo, number }
+                    if repo.display_name() == "slatedb/slatedb" && number == 2144
             );
         }
         assert!(asked, "who may be assigned is asked as the issue opens");
@@ -4718,7 +4727,7 @@ pub(crate) mod tests {
         );
         // No permission: still no row.
         state.requestable_reviewers.update(|all| {
-            all.insert("slatedb/slatedb#812".into(), None);
+            all.insert(("slatedb/slatedb".parse().unwrap(), 812), None);
         });
         harness.rebuild();
         harness.paint();
@@ -4726,7 +4735,7 @@ pub(crate) mod tests {
 
         state.requestable_reviewers.update(|all| {
             all.insert(
-                "slatedb/slatedb#812".into(),
+                ("slatedb/slatedb".parse().unwrap(), 812),
                 Some(Arc::new(vec![user("agavra", Some("Almog"))])),
             );
         });
@@ -4763,7 +4772,7 @@ pub(crate) mod tests {
         let app = AppState::new();
         let state = ReviewState::new();
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.subject = Some(ItemSubject::PullRequest(pull_request(2294)));
         state.item.set(Some(Arc::new(item)));
         state.ready.set(true);
@@ -4780,8 +4789,8 @@ pub(crate) mod tests {
         while let Ok(command) = commands.try_recv() {
             asked |= matches!(
                 command,
-                crate::backend::Command::RequestableReviewers { ref repo_full_name, number }
-                    if repo_full_name == "slatedb/slatedb" && number == 2294
+                crate::backend::Command::RequestableReviewers { ref repo, number }
+                    if repo.display_name() == "slatedb/slatedb" && number == 2294
             );
         }
         assert!(
@@ -4841,7 +4850,7 @@ pub(crate) mod tests {
         open_details(&mut harness, state);
         assert!(!rows_shown(&harness).contains(&"In Perch".to_string()));
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut child = Item::new("slatedb/slatedb", now);
+        let mut child = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         child.id = "child".into();
         child.name = Some("Child branch".into());
         child.from_item_id = Some("pr".into());
@@ -5029,7 +5038,7 @@ pub(crate) mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "slatedb/slatedb".into(),
+                key: "slatedb/slatedb".parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -5215,7 +5224,7 @@ pub(crate) mod tests {
         state.composer_autofocus.set(false);
         let set_grants = |grants: Vec<WorkGrantRecord>| {
             state.grants.update(|all| {
-                all.insert("slatedb/slatedb".into(), grants);
+                all.insert("slatedb/slatedb".parse().unwrap(), grants);
             });
         };
         set_grants(vec![
@@ -5238,7 +5247,7 @@ pub(crate) mod tests {
         assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Work may"]);
         let mut asked = false;
         while let Ok(command) = commands.try_recv() {
-            asked |= matches!(command, crate::backend::Command::ListGrants { ref repo } if repo == "slatedb/slatedb");
+            asked |= matches!(command, crate::backend::Command::ListGrants { ref repo } if repo == "github.com/slatedb/slatedb");
         }
         assert!(asked, "the grants are asked for as the item opens");
 
@@ -5359,7 +5368,10 @@ pub(crate) mod tests {
             ]
         );
         held.choose("Always Trust rust-analyzer in slatedb/slatedb");
-        assert_eq!(sent(), [("slatedb/slatedb".to_string(), rust, true)]);
+        assert_eq!(
+            sent(),
+            [("github.com/slatedb/slatedb".to_string(), rust, true)]
+        );
 
         app.apply(crate::backend::Event::TrustedServers(vec![(
             "SlateDB/SlateDB".into(),
@@ -5371,7 +5383,10 @@ pub(crate) mod tests {
             "Stop Trusting rust-analyzer in slatedb/slatedb"
         );
         trusted.choose("Stop Trusting rust-analyzer in slatedb/slatedb");
-        assert_eq!(sent(), [("slatedb/slatedb".to_string(), rust, false)]);
+        assert_eq!(
+            sent(),
+            [("github.com/slatedb/slatedb".to_string(), rust, false)]
+        );
     }
 
     #[test]
@@ -5614,7 +5629,10 @@ pub(crate) mod tests {
 
         let _root = floem::headless::TestRoot::new();
         let state = ReviewState::new();
-        let mut item = Item::new("slatedb/slatedb", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         state.item.set(Some(Arc::new(item)));
         let (backend, mut commands) = Backend::recording();
@@ -5655,7 +5673,10 @@ pub(crate) mod tests {
 
         let _root = floem::headless::TestRoot::new();
         let state = ReviewState::new();
-        let mut item = Item::new("slatedb/slatedb", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
         item.id = "it".into();
         state.item.set(Some(Arc::new(item)));
         let (backend, mut commands) = Backend::recording();
@@ -5740,7 +5761,10 @@ pub(crate) mod tests {
         let _root = floem::headless::TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
-        let mut item = Item::new("slatedb/slatedb", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         state.item.set(Some(Arc::new(item)));
         let mut closed = pull_request(7);
@@ -5815,7 +5839,10 @@ pub(crate) mod tests {
         app.viewer.set(Some(("u".into(), String::new())));
         let state = ReviewState::new();
         let with = |ahead: u32, behind: u32, author: &str| {
-            let mut item = Item::new("slatedb/slatedb", "2026-09-20T09:00:00Z".parse().unwrap());
+            let mut item = Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-20T09:00:00Z".parse().unwrap(),
+            );
             let mut pr = pull_request(7);
             pr.author_login = author.into();
             item.subject = Some(ItemSubject::PullRequest(pr));

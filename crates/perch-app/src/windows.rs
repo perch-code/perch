@@ -1791,9 +1791,10 @@ mod tests {
             Some("local-item")
         );
         assert!(waiting.state.open_item.get_untracked().is_none());
-        let navigation = opening
-            .backend
-            .open_subject("a/b", perch_core::ItemKind::Issue, 7);
+        let navigation =
+            opening
+                .backend
+                .open_subject(&"a/b".parse().unwrap(), perch_core::ItemKind::Issue, 7);
         opening.state.begin_open("Reading the issue", navigation);
         crate::ui::new_work::open(composing.state, &composing.backend);
         composing.state.new_work.open.set(false);
@@ -1952,7 +1953,10 @@ mod tests {
         reopen_item(state, review, &backend, "halo");
         assert!(commands.try_recv().is_err());
 
-        let mut item = perch_core::Item::new("a/b", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         review.item.set(Some(std::sync::Arc::new(item)));
         // What the reader was typing into it stays.

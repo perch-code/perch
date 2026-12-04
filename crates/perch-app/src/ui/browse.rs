@@ -38,7 +38,7 @@ fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         let hosts = state.github_hosts.get();
         crate::reference::parse(&text, &hosts)?;
         Some(match crate::ui::open_box::target(state, &text) {
-            Ok((repo, reference)) => format!("Open {repo}#{}", reference.number),
+            Ok((repo, reference)) => format!("Open {}#{}", repo.display_name(), reference.number),
             Err(_) => format!("Open {}", text.trim()),
         })
     };
@@ -156,7 +156,8 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             visible,
             |hit: &SearchHit| {
                 (
-                    hit.repo_full_name.clone(),
+                    hit.repo.clone(),
+                    hit.kind,
                     hit.number,
                     hit.updated_at,
                     hit.state.clone(),
@@ -196,7 +197,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 /// One result, in the shape every row of the drawer has.
 fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl IntoView {
     let subject_state = hit.subject_state();
-    let (repo, kind, number) = (hit.repo_full_name.clone(), hit.kind, hit.number);
+    let (repo, kind, number) = (hit.repo.clone(), hit.kind, hit.number);
     let unread = {
         let repo = repo.clone();
         move || state.subject_unread(&repo, kind, number)
@@ -241,7 +242,7 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
                             .unwrap_or_else(|| vec![author.clone()])
                     }
                 },
-                repo.clone(),
+                repo.display_name().to_owned(),
                 None,
                 nav_row::reference(Some(number)),
                 nav_row::note(note.map(str::to_string), theme::nav_muted),
@@ -258,7 +259,7 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
     let open_repo = repo.clone();
     let menu_backend = backend.clone();
     let row = Container::new(content)
-        .debug_name(format!("browse row:{repo}#{number}"))
+        .debug_name(format!("browse row:{}#{number}", repo.display_name()))
         .on_event_stop(el::Click, move |_, _| {
             open_hit(state, &backend, &open_repo, kind, number)
         })
@@ -273,7 +274,7 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
 pub(crate) fn open_hit(
     state: AppState,
     backend: &Backend,
-    repo: &str,
+    repo: &perch_core::RepoKey,
     kind: ItemKind,
     number: u64,
 ) {
@@ -306,7 +307,7 @@ pub(crate) fn visible_hits(state: AppState) -> Vec<SearchHit> {
 fn search_menu(
     state: AppState,
     backend: Rc<Backend>,
-    repo: &str,
+    repo: &perch_core::RepoKey,
     kind: ItemKind,
     number: u64,
     url: &str,
@@ -370,7 +371,7 @@ mod tests {
     fn hit(number: u64, title: &str) -> SearchHit {
         SearchHit {
             kind: ItemKind::PullRequest,
-            repo_full_name: "a/b".into(),
+            repo: "a/b".parse().unwrap(),
             number,
             title: title.into(),
             state: "open".into(),
@@ -511,7 +512,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "a/b".into(),
+                key: "a/b".parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -528,7 +529,7 @@ mod tests {
             search_menu(
                 state,
                 backend.clone(),
-                "a/b",
+                &"a/b".parse().unwrap(),
                 ItemKind::PullRequest,
                 number,
                 "",

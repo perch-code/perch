@@ -131,7 +131,7 @@ async fn history_keeps_submitted_reviews_and_inline_threads() {
         .unwrap();
 
     assert!(
-        matches!(subject, ItemSubject::PullRequest(pull) if pull.merged && pull.repo_full_name == "a/b")
+        matches!(subject, ItemSubject::PullRequest(pull) if pull.merged && pull.repo == perch_core::RepoKey::github("a/b").unwrap())
     );
     assert_eq!(discussion.body, "Description");
     assert_eq!(discussion.comments[0].body, "Conversation");
@@ -234,6 +234,6 @@ async fn a_transferred_issue_cannot_replace_history_in_its_old_repository() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(renamed.repo_full_name(), "github.com/a/b");
+    assert_eq!(renamed.repo().as_str(), "github.com/a/b");
     assert_eq!(requests.lock().unwrap().len(), 4);
 }

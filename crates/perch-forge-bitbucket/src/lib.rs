@@ -113,13 +113,7 @@ impl BitbucketForge {
                     "invalid Bitbucket source commit hash".into(),
                 ));
             }
-            let key = pull
-                .head_repo_full_name
-                .as_deref()
-                .map(RepoKey::parse_canonical)
-                .transpose()
-                .map_err(|error| ForgeError::Decode(error.to_string()))?;
-            let (ws, slug) = self.repo_parts(key.as_ref().unwrap_or(repo))?;
+            let (ws, slug) = self.repo_parts(pull.head_repo.as_ref().unwrap_or(repo))?;
             let commit: CloudCommit = self
                 .http
                 .get_json(&format!(
@@ -374,7 +368,7 @@ impl Forge for BitbucketForge {
                 }
                 Dialect::DataCenter => {
                     let pr: DcPr = self.http.get_json(&url).await?;
-                    Ok(pr.into_pull_request(&key.repo.to_string(), web))
+                    pr.into_pull_request(&key.repo, web)
                 }
             }
         })
@@ -469,7 +463,7 @@ impl Forge for BitbucketForge {
                         ItemKind::PullRequest,
                         pr.id,
                     )));
-                    Ok(pr.into_pull_request(&req.repo.to_string(), web))
+                    pr.into_pull_request(&req.repo, web)
                 }
             }
         })
@@ -885,7 +879,7 @@ impl Forge for BitbucketForge {
                                 ItemKind::PullRequest,
                                 pr.id,
                             )));
-                            pr.into_search_hit(&repo.to_string(), web)
+                            pr.into_search_hit(repo, web)
                         })
                         .collect()
                 }
@@ -899,7 +893,7 @@ impl Forge for BitbucketForge {
                                 ItemKind::PullRequest,
                                 pr.id,
                             )));
-                            pr.into_search_hit(&repo.to_string(), web)
+                            pr.into_search_hit(repo, web)
                         })
                         .collect()
                 }
@@ -1090,8 +1084,8 @@ impl CloudPr {
             draft: self.draft,
             merged,
             state,
-            repo_full_name: repo.to_string(),
-            head_repo_full_name: Some(head_repo.as_ref().unwrap_or(repo).to_string()),
+            repo: repo.clone(),
+            head_repo,
             additions: 0,
             deletions: 0,
             changed_files: 0,
@@ -1109,9 +1103,9 @@ impl CloudPr {
         })
     }
 
-    fn into_search_hit(self, repo: &str, html_url: String) -> SearchHit {
+    fn into_search_hit(self, repo: &RepoKey, html_url: String) -> SearchHit {
         SearchHit {
-            repo_full_name: repo.to_string(),
+            repo: repo.clone(),
             kind: ItemKind::PullRequest,
             number: self.id,
             title: self.title,
@@ -1170,7 +1164,19 @@ struct CloudInline {
 }
 
 #[derive(Debug, Deserialize)]
+struct DcProject {
+    key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DcRepository {
+    slug: String,
+    project: DcProject,
+}
+
+#[derive(Debug, Deserialize)]
 struct DcRef {
+    repository: Option<DcRepository>,
     #[serde(rename = "displayId", default)]
     display_id: String,
     #[serde(rename = "latestCommit", default)]
@@ -1201,14 +1207,30 @@ struct DcPr {
 }
 
 impl DcPr {
-    fn into_pull_request(self, repo: &str, html_url: String) -> PullRequest {
+    fn into_pull_request(
+        self,
+        repo: &RepoKey,
+        html_url: String,
+    ) -> Result<PullRequest, ForgeError> {
         let merged = self.state.eq_ignore_ascii_case("MERGED");
         let state = if self.state.eq_ignore_ascii_case("OPEN") {
             "open".into()
         } else {
             "closed".into()
         };
-        PullRequest {
+        let head_repo = self
+            .from_ref
+            .as_ref()
+            .and_then(|r| r.repository.as_ref())
+            .map(|source| {
+                RepoKey::new(
+                    repo.host(),
+                    &format!("{}/{}", source.project.key, source.slug),
+                )
+            })
+            .transpose()
+            .map_err(|e| ForgeError::Decode(e.to_string()))?;
+        Ok(PullRequest {
             number: self.id,
             title: self.title,
             html_url,
@@ -1232,8 +1254,8 @@ impl DcPr {
             draft: self.draft,
             merged,
             state,
-            repo_full_name: repo.to_string(),
-            head_repo_full_name: Some(repo.to_string()),
+            repo: repo.clone(),
+            head_repo,
             additions: 0,
             deletions: 0,
             changed_files: 0,
@@ -1248,12 +1270,12 @@ impl DcPr {
             milestone: None,
             labels: Vec::new(),
             assignees: Vec::new(),
-        }
+        })
     }
 
-    fn into_search_hit(self, repo: &str, html_url: String) -> SearchHit {
+    fn into_search_hit(self, repo: &RepoKey, html_url: String) -> SearchHit {
         SearchHit {
-            repo_full_name: repo.to_string(),
+            repo: repo.clone(),
             kind: ItemKind::PullRequest,
             number: self.id,
             title: self.title,

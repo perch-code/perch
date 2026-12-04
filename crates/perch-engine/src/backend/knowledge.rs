@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use perch_cache::{Cache, CacheError, HISTORY_SUBJECT_ID_PREFIX};
+use perch_core::RepoKey;
 use perch_github::{Config, Item, ItemKind, ItemSubject, SubjectState};
 use perch_knowledge::sanitize::{clean, one_line};
 use perch_knowledge::{
@@ -39,6 +40,7 @@ enum ExportBatch {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Place {
+    key: RepoKey,
     repo: PathBuf,
     item: PathBuf,
 }
@@ -49,21 +51,25 @@ impl Place {
     }
 }
 
-fn repo_place(root: &Path, name: &str) -> Option<PathBuf> {
-    let parts: Vec<&str> = name.split('/').collect();
-    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
-        return None;
+fn repo_place(root: &Path, key: &RepoKey) -> PathBuf {
+    let repos = root.join("knowledge/perch/repos");
+    if key.is_local() || key.as_str() != key.display_name() {
+        // Preserve the conventional owner/repo and local/name directories.
+        let (owner, name) = key.display_name().split_once('/').expect("validated repo");
+        return repos
+            .join(encode_component(&owner.to_ascii_lowercase()))
+            .join(encode_component(&name.to_ascii_lowercase()));
     }
-    let mut path = root.join("knowledge/perch/repos");
-    for part in parts {
-        path = path.join(encode_component(&part.to_lowercase()));
-    }
-    Some(path)
+    // A whole repository archive is a read grant. Keeping the complete forge
+    // path in one component makes parent and subgroup repositories siblings,
+    // including groups called "pulls", "github" or "worktrees".
+    repos
+        .join(encode_component(key.host()))
+        .join(encode_component(&key.path().to_ascii_lowercase()))
 }
 
-fn place(root: &Path, item: &Item) -> Option<Place> {
-    let repo = repo_place(root, &item.repo_full_name)?;
-    let item = if let Some(pr) = item.pull_request() {
+fn item_path(item: &Item) -> Option<PathBuf> {
+    Some(if let Some(pr) = item.pull_request() {
         Path::new("pulls").join(pr.number.to_string())
     } else if let Some(issue) = item.issue() {
         Path::new("issues").join(issue.number.to_string())
@@ -74,34 +80,58 @@ fn place(root: &Path, item: &Item) -> Option<Place> {
             "{branch}--{:02x}{:02x}{:02x}{:02x}",
             hash[0], hash[1], hash[2], hash[3]
         ))
-    };
-    Some(Place { repo, item })
+    })
 }
 
-fn history_place(root: &Path, repo: &str, kind: ItemKind, number: u64) -> Option<Place> {
-    let repo = repo_place(root, repo)?;
+fn place(root: &Path, item: &Item) -> Option<Place> {
+    Some(Place {
+        key: item.repo.clone(),
+        repo: repo_place(root, &item.repo),
+        item: item_path(item)?,
+    })
+}
+
+fn history_place(key: &RepoKey, repo: PathBuf, kind: ItemKind, number: u64) -> Place {
     let kind = match kind {
         ItemKind::PullRequest => "pulls",
         ItemKind::Issue => "issues",
     };
     let item = Path::new("github").join(kind).join(number.to_string());
-    Some(Place { repo, item })
+    Place {
+        key: key.clone(),
+        repo,
+        item,
+    }
 }
 
 fn stored_places(root: &Path, cache: &Cache) -> Result<Vec<Place>, CacheError> {
-    Ok(cache
-        .load_items()?
-        .iter()
-        .filter_map(|item| place(root, item))
-        .chain(
-            cache
-                .load_history_locations()?
-                .iter()
-                .filter_map(|(repo, subject)| {
-                    history_place(root, repo, subject.kind, subject.number)
-                }),
-        )
-        .collect())
+    let mut dirs = HashMap::<RepoKey, PathBuf>::new();
+    let mut dir_for = |key: &RepoKey| {
+        dirs.entry(key.clone())
+            .or_insert_with(|| repo_place(root, key))
+            .clone()
+    };
+    let mut places = Vec::new();
+    for item in cache.load_items()? {
+        if let Some(path) = item_path(&item) {
+            places.push(Place {
+                key: item.repo.clone(),
+                repo: dir_for(&item.repo),
+                item: path,
+            });
+        }
+    }
+    for (raw, subject) in cache.load_history_locations()? {
+        if let Ok(key) = RepoKey::parse_identity(&raw) {
+            places.push(history_place(
+                &key,
+                dir_for(&key),
+                subject.kind,
+                subject.number,
+            ));
+        }
+    }
+    Ok(places)
 }
 
 #[derive(Clone)]
@@ -407,9 +437,12 @@ impl Archive {
             // and let the outer loop batch updates to existing indexes.
             catalog.write_indexes(kind == ExportBatch::History);
             if kind == ExportBatch::Startup {
-                catalog.startup_complete = true;
+                catalog.startup_complete = false;
                 match cache.read_snapshot(|cache| stored_places(&archive.root, cache)) {
-                    Ok(Ok(places)) => archive.sweep(&catalog, places),
+                    Ok(Ok(places)) => match archive.sweep(&catalog, places) {
+                        Ok(()) => catalog.startup_complete = true,
+                        Err(error) => warn_path(&archive.root.join("knowledge/perch/repos"), error),
+                    },
                     Ok(Err(error)) | Err(error) => {
                         tracing::warn!(%error, "could not list items to sweep the archive")
                     }
@@ -445,7 +478,7 @@ impl Archive {
             return Ok(false);
         };
         let place = place(&self.root, &item)
-            .ok_or_else(|| format!("invalid repository or branch for {}", item.repo_full_name))?;
+            .ok_or_else(|| format!("invalid repository or branch for {}", item.repo))?;
         let entry = Entry::new(
             &place,
             item.id.clone(),
@@ -474,12 +507,11 @@ impl Archive {
             return Ok(false);
         };
         let place = history_place(
-            &self.root,
-            subject.repo_full_name(),
+            subject.repo(),
+            repo_place(&self.root, subject.repo()),
             subject.kind(),
             subject.number(),
-        )
-        .ok_or_else(|| format!("invalid repository for {id}"))?;
+        );
         let entry = Entry::new(
             &place,
             id.into(),
@@ -497,38 +529,62 @@ impl Archive {
         Ok(true)
     }
 
-    fn sweep(&self, catalog: &Catalog, places: Vec<Place>) {
-        let keep: HashSet<_> = places
-            .into_iter()
-            .chain(catalog.places.values().cloned())
-            .map(|place| place.path())
-            .collect();
+    fn sweep(&self, catalog: &Catalog, places: Vec<Place>) -> io::Result<()> {
         let repos = self.root.join("knowledge/perch/repos");
-        for owner in dirs(&repos) {
-            for repo in dirs(&owner) {
-                if let Err(error) = prune_temporary_files(&repo) {
-                    warn_path(&repo, error);
+        let mut repositories: HashMap<&Path, HashSet<&Path>> = HashMap::new();
+        let mut unrebuilt = HashSet::new();
+        let written: HashSet<_> = catalog.places.values().map(Place::path).collect();
+        let mut items = HashSet::new();
+        let mut parents = HashSet::new();
+        for place in places.iter().chain(catalog.places.values()) {
+            repositories
+                .entry(&place.repo)
+                .or_default()
+                .insert(&place.item);
+            let item = place.path();
+            if !written.contains(&item) && item.exists() {
+                unrebuilt.insert(place.repo.as_path());
+            }
+            parents.extend(
+                item.ancestors()
+                    .skip(1)
+                    .take_while(|parent| parent.starts_with(&repos))
+                    .map(Path::to_owned),
+            );
+            items.insert(item);
+        }
+        // This subtree is the generated export. Follow the complete set of
+        // live paths, instead of inferring repository boundaries from depth or
+        // reserved words. A legacy namespace can itself be called "pulls".
+        let mut pending = vec![repos.clone()];
+        while let Some(dir) = pending.pop() {
+            for child in child_dirs(&dir)? {
+                if items.contains(&child) {
+                    continue;
                 }
-                for kind in ITEM_KINDS {
-                    for item in dirs(&repo.join(kind)) {
-                        if !keep.contains(&item) {
-                            if let Err(error) = remove_dir(&item) {
-                                warn_path(&item, error);
-                            }
-                        }
-                    }
-                }
-                if let Err(error) = prune_repo(&repo) {
-                    warn_path(&repo, error);
+                if parents.contains(&child) {
+                    pending.push(child);
+                } else {
+                    remove_dir(&child)?;
                 }
             }
-            if let Err(error) = remove_empty_dir(&owner) {
-                warn_path(&owner, error);
+            prune_temporary_files(&dir)?;
+            if !repositories.contains_key(dir.as_path()) {
+                // A legacy repository can now be only a namespace.
+                perch_knowledge::remove_file(&dir.join("INDEX.md"))?;
             }
         }
-        if let Err(error) = remove_empty_dir(&repos) {
-            warn_path(&repos, error);
+        // History items are exported in the next batch. Until then their
+        // retained directories may still be from a layout with nested repos.
+        for repo in unrebuilt {
+            if !perch_knowledge::contains_only_archive_items(repo, &repositories[repo]) {
+                return Err(io::Error::other(format!(
+                    "repository archive still contains unexpected entries at {}",
+                    repo.display()
+                )));
+            }
         }
+        remove_empty_dir(&repos)
     }
 
     /// The caller holds the item's lifecycle lock through this call.
@@ -575,16 +631,23 @@ impl Archive {
 
 impl Ctx {
     pub(super) async fn knowledge_dir(&self, item: &Item) -> Option<PathBuf> {
-        let place = place(&self.knowledge.root, item)?;
+        let path = item_path(item)?;
+        let key = item.repo.clone();
         let archive = self.knowledge.clone();
         let id = item.id.clone();
         tokio::task::spawn_blocking(move || {
+            let place = Place {
+                key: key.clone(),
+                repo: repo_place(&archive.root, &key),
+                item: path,
+            };
             let mut catalog = archive.shared.catalog.lock().expect("archive catalog");
             if !catalog.startup_complete {
                 drop(catalog);
                 let cache = Cache::open_read_only(&archive.db).ok()?;
                 return existing_knowledge_dir(
-                    &place.repo,
+                    &archive.root,
+                    &key,
                     Some(&place),
                     cache
                         .read_snapshot(|cache| stored_places(&archive.root, cache))
@@ -622,27 +685,25 @@ impl Ctx {
 /// engine or creating files. GitHub may have an item Perch has never opened.
 pub fn cached_knowledge_dir(
     root: &Path,
-    repo: &str,
+    repo: impl AsRef<str>,
     kind: ItemKind,
     number: u64,
 ) -> Option<PathBuf> {
+    let key = RepoKey::parse_identity(repo.as_ref()).ok()?;
     let root = canonical_home(root);
     let cache = Cache::open_read_only(&root.join("perch.db")).ok()?;
     let (target, places) = cache
         .read_snapshot(|cache| {
             Ok::<_, CacheError>((
-                cache.find_item_by_subject(repo, kind, number)?,
+                cache.find_item_by_subject(&key, kind, number)?,
                 stored_places(&root, cache)?,
             ))
         })
         .ok()?
         .ok()?;
+    let key = target.as_ref().map_or(&key, |item| &item.repo);
     let own = target.as_ref().and_then(|item| place(&root, item));
-    let repo_path = match &own {
-        Some(place) => place.repo.clone(),
-        None => repo_place(&root, repo)?,
-    };
-    existing_knowledge_dir(&repo_path, own.as_ref(), places)
+    existing_knowledge_dir(&root, key, own.as_ref(), places)
 }
 
 /// How many files and directories a configured source may hold. The check
@@ -722,7 +783,7 @@ pub(super) async fn refresh_knowledge_status(ctx: Ctx) {
 pub fn external_knowledge_dirs(
     root: &Path,
     config: &Config,
-    repo: &str,
+    repo: impl AsRef<str>,
     backend: perch_agent::Backend,
     cwd: &Path,
     read_dirs: &[PathBuf],
@@ -734,7 +795,7 @@ pub fn external_knowledge_dirs(
     let root = canonical_home(root).join("knowledge");
     let mut added = read_dirs.to_vec();
     for source in &config.knowledge {
-        if !source.applies_to(repo) || source.validate().is_err() {
+        if !source.applies_to(repo.as_ref()) || source.validate().is_err() {
             continue;
         }
         let dir = root.join(&source.dir);
@@ -753,34 +814,63 @@ pub fn external_knowledge_dirs(
     added.split_off(read_dirs.len())
 }
 
-fn existing_knowledge_dir(repo: &Path, own: Option<&Place>, places: Vec<Place>) -> Option<PathBuf> {
-    child_dirs(repo).ok()?;
-    let has_index = |dir: &Path| {
-        std::fs::symlink_metadata(dir.join("INDEX.md")).is_ok_and(|meta| meta.is_file())
-    };
-    if !has_index(repo) {
-        return None;
-    }
-    places
-        .into_iter()
-        .any(|place| {
-            place.repo == repo
-                && Some(&place) != own
-                && child_dirs(&place.path()).is_ok()
-                && has_index(&place.path())
-        })
-        .then(|| repo.to_owned())
+fn legacy_repo_dir(root: &Path, raw: &str) -> PathBuf {
+    let parts: PathBuf = raw
+        .split('/')
+        .map(|part| encode_component(&part.to_lowercase()))
+        .collect();
+    root.join("knowledge/perch/repos").join(parts)
 }
 
-fn dirs(path: &Path) -> Vec<PathBuf> {
-    match child_dirs(path) {
-        Ok(dirs) => dirs,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            warn_path(path, error);
-            Vec::new()
+fn existing_knowledge_dir(
+    root: &Path,
+    key: &RepoKey,
+    own: Option<&Place>,
+    places: Vec<Place>,
+) -> Option<PathBuf> {
+    let other_keys: HashSet<_> = places
+        .iter()
+        .map(|p| &p.key)
+        .filter(|k| *k != key)
+        .collect();
+    let expected: HashSet<&Path> = places
+        .iter()
+        .filter(|place| &place.key == key)
+        .map(|p| p.item.as_path())
+        .collect();
+    let has_index =
+        |dir: &Path| std::fs::symlink_metadata(dir.join("INDEX.md")).is_ok_and(|m| m.is_file());
+    // Before the exporter rebuilds, legacy clients may still have only
+    // the nested archive layout on disk. Never grant a parent and all of
+    // its subgroup repositories as a single read directory.
+    let mut candidates = Vec::new();
+    for dir in [
+        repo_place(root, key),
+        legacy_repo_dir(root, key.display_name()),
+        legacy_repo_dir(root, key.as_str()),
+    ] {
+        if !candidates.contains(&dir) {
+            candidates.push(dir);
         }
     }
+    candidates.into_iter().find(|repo| {
+        perch_knowledge::has_repository_index(repo)
+            && expected
+                .iter()
+                .any(|p| own.is_none_or(|o| o.item != **p) && has_index(&repo.join(p)))
+            && perch_knowledge::contains_only_archive_items(repo, &expected)
+            && !other_keys.iter().any(|key| {
+                [
+                    repo_place(root, key),
+                    legacy_repo_dir(root, key.display_name()),
+                    legacy_repo_dir(root, key.as_str()),
+                ]
+                .iter()
+                .any(|foreign| {
+                    foreign.starts_with(repo) && perch_knowledge::has_repository_index(foreign)
+                })
+            })
+    })
 }
 
 fn prune_repo(repo: &Path) -> io::Result<()> {
@@ -880,6 +970,14 @@ dir = "missing"
             grants("SlateDB/SlateDB-Go"),
             [knowledge.join("discord/slatedb"), knowledge.join("notes")]
         );
+        assert_eq!(
+            grants("github.com/SLATEDB/slatedb-go"),
+            grants("slatedb/slatedb-go")
+        );
+        assert_eq!(
+            grants("ghe.corp/slatedb/slatedb-go"),
+            [knowledge.join("notes")]
+        );
         assert_eq!(grants("perch-code/perch"), [knowledge.join("notes")]);
         assert!(!knowledge.join("missing").exists());
 
@@ -919,7 +1017,7 @@ dir = "missing"
     }
 
     fn worktree(repo: &str, branch: &str) -> Item {
-        let mut item = Item::new(repo, Timestamp::now());
+        let mut item = Item::new(&repo.parse().unwrap(), Timestamp::now());
         item.checkout = Some(ItemCheckout {
             branch: branch.into(),
             base_ref: "main".into(),
@@ -1019,7 +1117,7 @@ dir = "missing"
                 snapshot: ReviewSnapshot {
                     id: format!("{id}-snapshot"),
                     item_id: item.id.clone(),
-                    repository: item.repo_full_name.clone(),
+                    repository: item.repo.to_string(),
                     branch_label: item.branch().map(str::to_string),
                     requested_base_ref: "main".into(),
                     base_tip_sha: "base".into(),
@@ -1175,6 +1273,104 @@ dir = "missing"
         assert!(!path.exists());
     }
 
+    #[test]
+    fn standalone_knowledge_lookup_accepts_both_public_names_and_existing_archive_layouts() {
+        for prefix in ["", "github.com/"] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().canonicalize().unwrap();
+            let cache = Cache::open(&root.join("perch.db"), None).unwrap();
+            let item = worktree("github.com/Acme/Widgets", "feature");
+            cache.insert_item(&item).unwrap();
+            let archive = root.join(format!("knowledge/perch/repos/{prefix}acme/widgets"));
+            std::fs::create_dir_all(&archive).unwrap();
+            std::fs::write(archive.join("INDEX.md"), "# Perch items\n\n- `entry/`").unwrap();
+            let entry = archive.join(item_path(&item).unwrap());
+            std::fs::create_dir_all(&entry).unwrap();
+            std::fs::write(entry.join("INDEX.md"), "item").unwrap();
+            for repo in ["Acme/Widgets", "github.com/Acme/Widgets"] {
+                assert_eq!(
+                    cached_knowledge_dir(&root, repo, ItemKind::Issue, 1),
+                    Some(archive.clone())
+                );
+            }
+            assert_eq!(
+                cached_knowledge_dir(&root, "ghe.example/acme/widgets", ItemKind::Issue, 1),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_repository_archives_have_disjoint_read_grants_and_sweep_reserved_names_safely()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (ctx, _) = ctx(&home, &nowhere(), &[]);
+        let archive = &ctx.knowledge;
+        let repos = [
+            "gitlab.example/g/team",
+            "gitlab.example/g/team/pulls/17",
+            "gitlab.example/g/team/issues",
+            "gitlab.example/g/team/worktrees",
+            "gitlab.example/g/team/github/issues/27",
+        ];
+        let mut items = Vec::new();
+        for repo in repos {
+            for name in ["one", "two"] {
+                let item = worktree(repo, name);
+                ctx.with_cache(|cache| cache.insert_item(&item).unwrap());
+                items.push(item);
+            }
+        }
+        let mut old = HashSet::new();
+        for item in &items {
+            let legacy = legacy_repo_dir(&archive.root, item.repo.as_str());
+            let entry = legacy.join(item_path(item).unwrap());
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(legacy.join("INDEX.md"), "# Perch items\n\n- `entry/`").unwrap();
+            fs::write(entry.join("INDEX.md"), item.repo.as_str()).unwrap();
+            old.insert(legacy);
+        }
+        assert!(
+            ctx.knowledge_dir(&items[0]).await.is_none(),
+            "a legacy directory containing another repository is never shared"
+        );
+        let isolated_legacy = legacy_repo_dir(&archive.root, items[2].repo.as_str());
+        assert_eq!(
+            ctx.knowledge_dir(&items[2]).await,
+            Some(isolated_legacy),
+            "an isolated leaf in the legacy layout remains readable"
+        );
+        let fresh = items
+            .iter()
+            .step_by(2)
+            .map(|item| place(&archive.root, item).unwrap().repo)
+            .collect::<Vec<_>>();
+        flush(&ctx, true).await;
+        assert!(old.iter().all(|dir| !dir.exists()));
+        for (i, path) in fresh.iter().enumerate() {
+            assert_eq!(ctx.knowledge_dir(&items[i * 2]).await.as_ref(), Some(path));
+            for other in fresh.iter().filter(|other| *other != path) {
+                assert!(!other.starts_with(path));
+            }
+            assert!(path
+                .join(item_path(&items[i * 2]).unwrap())
+                .join("INDEX.md")
+                .is_file());
+        }
+        // A second sweep and removal of the parent's last items preserve its former descendants.
+        flush(&ctx, true).await;
+        for item in &items[..2] {
+            delete_item(&ctx, &item.id, true).await.unwrap();
+        }
+        flush(&ctx, false).await;
+        assert!(!fresh[0].exists());
+        assert!(fresh
+            .iter()
+            .skip(1)
+            .all(|path| path.join("INDEX.md").is_file()));
+    }
+
     #[tokio::test]
     async fn startup_uses_the_existing_index_through_a_symlinked_home() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1193,7 +1389,7 @@ dir = "missing"
             }
         });
         flush(&ctx, true).await;
-        let repo = repo_place(&actual, "a/b").unwrap();
+        let repo = repo_place(&actual, &"a/b".parse().unwrap());
         let index = repo.join("INDEX.md");
         let contents = fs::read_to_string(&index).unwrap();
         let mtime = fs::metadata(&index).unwrap().modified().unwrap();
@@ -1218,7 +1414,7 @@ dir = "missing"
         let (ctx, _) = ctx(&dir.path().canonicalize().unwrap(), &nowhere(), &[]);
         let archive = &ctx.knowledge;
         let mut branch = worktree("a/b", "branch");
-        let mut pull = Item::new("a/b", Timestamp::now());
+        let mut pull = Item::new(&"a/b".parse().unwrap(), Timestamp::now());
         pull.subject = Some(ItemSubject::PullRequest(pull_request(7)));
         let pull_id = pull.id.clone();
         let branch_path = place(&archive.root, &branch).unwrap().path();

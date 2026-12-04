@@ -128,7 +128,11 @@ impl TimelineEventPayload {
     /// does not know. An event GitHub sent without the parts its own kind
     /// needs is dropped the same way. `reviewer` answers who wrote the
     /// review with a given id, which is all a dismissal names.
-    pub fn into_event(self, reviewer: &dyn Fn(u64) -> Option<String>) -> Option<PullEvent> {
+    pub fn into_event(
+        self,
+        host: &str,
+        reviewer: &dyn Fn(u64) -> Option<String>,
+    ) -> Option<PullEvent> {
         let actor = self.actor.map(|u| u.login).unwrap_or_default();
         if self.event == "committed" {
             let author = self.author?;
@@ -208,7 +212,7 @@ impl TimelineEventPayload {
                 sha: named(self.commit_id.clone().unwrap_or_default())?,
             },
             "cross-referenced" => PullEventKind::CrossReferenced {
-                reference: reference(self.source?)?,
+                reference: reference(host, self.source?)?,
             },
             "pinned" => PullEventKind::Pinned,
             "unpinned" => PullEventKind::Unpinned,
@@ -328,14 +332,14 @@ fn noreply_login(email: &str) -> Option<String> {
 
 /// The other end of a cross-reference. One whose repository GitHub did
 /// not name is dropped: a reference no one can follow is not a line.
-fn reference(source: SourceRef) -> Option<Reference> {
+fn reference(host: &str, source: SourceRef) -> Option<Reference> {
     let issue = source.issue?;
-    let repo_full_name = issue.repository?.full_name;
-    if repo_full_name.is_empty() || issue.number == 0 {
+    let repo = crate::wire::repo_key(host, &issue.repository?.full_name).ok()?;
+    if issue.number == 0 {
         return None;
     }
     Some(Reference {
-        repo_full_name,
+        repo,
         number: issue.number,
         title: issue.title,
         pull: issue.pull_request.is_some(),
@@ -359,7 +363,7 @@ mod tests {
     fn read(json: &str, reviewer: &dyn Fn(u64) -> Option<String>) -> Option<PullEvent> {
         serde_json::from_str::<TimelineEventPayload>(json)
             .unwrap()
-            .into_event(reviewer)
+            .into_event(perch_core::GITHUB_COM, reviewer)
     }
 
     #[test]

@@ -4,13 +4,14 @@
 //! clone of it, or a worktree of one. Asking it `git worktree
 //! list` gives every worktree of that repository, the root itself included,
 //! and each one on a branch other than the base is a worktree of the
-//! reader's own. Its remotes say which repository it is: a GitHub remote,
-//! `upstream` before `origin` before any other, names it `owner/repo`, and a
-//! root with none is local to this machine. Nothing here writes or fetches:
-//! the scan reads, and the caller decides what the items are.
+//! reader's own. A remote on a configured forge identifies the repository by
+//! host and path. The scan prefers `upstream`, then `origin`, then other remotes.
+//! All refs and remotes are read from disk.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use perch_core::RepoKey;
 
 use crate::cmd::Git;
 use crate::Error;
@@ -34,18 +35,18 @@ pub struct WorktreeEntry {
 /// What a root has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootScan {
-    /// `owner/repo` from a GitHub remote, when the root has one.
-    pub github: Option<String>,
+    /// The repository identified by the selected remote on a configured forge.
+    pub repo: Option<RepoKey>,
     /// The remote that named it: `upstream` over `origin` over any other.
-    /// None when `github` is.
+    /// None when `repo` is.
     pub remote: Option<String>,
     /// The base branch: the remote's HEAD, else the `base` the caller gave,
     /// else `main` or `master`, whichever exists.
     pub base: String,
-    /// What a branch is diffed against: `<remote>/<base>` for a GitHub
+    /// What a branch is diffed against: `<remote>/<base>` for a forge-backed
     /// root whose remote has the base, since the branch left the base as
     /// the remote had it; `<base>` itself for a local root, and for a
-    /// GitHub root whose remote was added but never fetched, which has no
+    /// forge-backed root whose remote was added but never fetched, which has no
     /// copy of the base yet.
     pub base_ref: String,
     pub entries: Vec<WorktreeEntry>,
@@ -168,30 +169,68 @@ pub async fn remotes(git: &Git, root: &Path) -> Result<Vec<(String, String)>, Er
     Ok(parse_remotes(&listing))
 }
 
-use perch_core::RepoKey;
-
 /// Canonical `RepoKey` from a remote URL on one of `hosts`, supporting
 /// arbitrary subgroup nesting (`https://gitlab.example/a/b/c.git`,
 /// `git@gitlab.example:a/b/c.git`, `ssh://git@gitlab.example:2222/a/b/c`).
 pub fn repo_key_from_remote(url: &str, hosts: &[&str]) -> Option<RepoKey> {
     let url = url.trim();
-    if url.is_empty() {
-        return None;
-    }
-
-    let (authority, path) = if let Some((_, rest)) = url.split_once("://") {
-        rest.split_once('/')?
-    } else if url.starts_with('/') || url.starts_with('.') {
-        return None;
+    let (scheme, authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        (Some(scheme.to_ascii_lowercase()), authority, path)
     } else {
-        url.split_once(':')?
+        // A colon inside a bracketed IPv6 literal belongs to the host. An
+        // '@' inside the remote path is part of the repository name.
+        let address = url
+            .split_once('@')
+            .filter(|(user, _)| !user.contains([':', '/']))
+            .map_or(url, |(_, address)| address);
+        let (host, path) = if address.starts_with('[') {
+            let end = address.find(']')? + 1;
+            (&address[..end], address[end..].strip_prefix(':')?)
+        } else {
+            address.split_once(':')?
+        };
+        (None, host, path)
     };
-
-    let host = host_of(authority);
-    if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-        return None;
+    let (default_port, ssh) = match scheme.as_deref() {
+        Some("http") => (80, false),
+        Some("https") => (443, false),
+        Some("git") => (9418, false),
+        None | Some("ssh" | "ssh+git" | "git+ssh") => (22, true),
+        _ => return None,
+    };
+    let authority = RepoKey::normalize_host(authority).ok()?;
+    let configured = |wanted: &str| {
+        hosts
+            .iter()
+            .copied()
+            .find(|host| RepoKey::normalize_host(host).is_ok_and(|configured| configured == wanted))
+    };
+    if scheme.is_none() {
+        // Older Perch versions stored a ported forge as git@host:port:owner/repo.
+        if let Some((port, path)) = path
+            .split_once(':')
+            .filter(|(port, _)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let host = configured(&format!("{authority}:{}", port.parse::<u16>().ok()?))?;
+            return RepoKey::new(host, path).ok();
+        }
     }
-
+    let host = configured(&authority).or_else(|| {
+        // An SSH transport can use a distinct port for an unported web
+        // host. An explicit nondefault HTTP(S) port identifies its own forge.
+        let explicit = authority
+            .rsplit_once(':')
+            .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)));
+        match explicit {
+            Some((host, port)) if ssh || port == default_port => configured(host),
+            None if !ssh => configured(&format!("{authority}:{default_port}")),
+            _ => None,
+        }
+    })?;
     RepoKey::new(host, path).ok()
 }
 
@@ -210,47 +249,10 @@ pub fn forge_remote(remotes: &[(String, String)], hosts: &[&str]) -> Option<(Str
         .find_map(|(name, url)| repo_key_from_remote(url, hosts).map(|key| (name.clone(), key)))
 }
 
-/// `owner/repo` from a remote URL on one of `hosts`, in any of the shapes
-/// GitHub hands out: `https://github.com/o/r.git`, `git@github.com:o/r.git`,
-/// `ssh://git@github.com/o/r`. The host is compared without regard to case,
-/// and a `user@` before it or a `:port` after it does not count. A remote on
-/// any other host, or a local path, is not a GitHub repository.
+/// The two-segment GitHub path of a remote on a configured forge.
 pub fn repo_from_remote(url: &str, hosts: &[&str]) -> Option<String> {
-    let url = url.trim();
-    if url.is_empty() {
-        return None;
-    }
-
-    let (authority, path) = if let Some((_, rest)) = url.split_once("://") {
-        rest.split_once('/')?
-    } else if url.starts_with('/') || url.starts_with('.') {
-        return None;
-    } else {
-        // scp-like: `git@github.com:o/r.git`
-        url.split_once(':')?
-    };
-
-    let host = host_of(authority);
-    if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-        return None;
-    }
-
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, repo) = path.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
-}
-
-/// The host in a URL's authority, without the `user@` before it or the
-/// `:port` after it.
-fn host_of(authority: &str) -> &str {
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    host.split_once(':').map_or(host, |(host, _)| host)
+    let key = repo_key_from_remote(url, hosts)?;
+    (key.path().split('/').count() == 2).then(|| key.path().to_owned())
 }
 
 /// The remote that decides which repository a root is: `upstream` if it is
@@ -273,10 +275,9 @@ pub fn github_remote(remotes: &[(String, String)], hosts: &[&str]) -> Option<(St
 /// Ask a root what it has checked out, and which repository it is.
 ///
 /// A root that is not inside a git checkout is an error from the first
-/// command. Its remotes name the repository: the GitHub one among them,
-/// `upstream` before `origin` before any other, fills `github` and `remote`,
-/// and a root with no GitHub remote scans with both unset, the caller saying
-/// whether that is a problem. The base branch is the remote's HEAD when a
+/// command. The preferred remote on a configured host supplies both
+/// `repo` and `remote`. A root without a recognized remote leaves both unset.
+/// The base branch is the remote's HEAD when a
 /// clone or fetch recorded one, else the `base` given, else `main` or
 /// `master`, whichever the root has; a root with none of those is an error,
 /// since there would be nothing to diff a branch against. A branch is
@@ -301,10 +302,7 @@ pub async fn scan_root(
         .await?;
     let entries = parse_worktree_list(&listing);
 
-    let (remote, github) = match github_remote(&remotes(git, root).await?, hosts) {
-        Some((remote, github)) => (Some(remote), Some(github)),
-        None => (None, None),
-    };
+    let (remote, repo) = forge_remote(&remotes(git, root).await?, hosts).unzip();
 
     // The remote's HEAD is a branch the remote has by construction; a base
     // from anywhere else is checked against the remote before the diff is
@@ -338,7 +336,7 @@ pub async fn scan_root(
     };
 
     Ok(RootScan {
-        github,
+        repo,
         remote,
         base,
         base_ref,
@@ -762,7 +760,7 @@ partial\thttps://github.com/acme/partial.git (push)
     }
 
     #[test]
-    fn a_user_and_a_port_do_not_count_when_matching_the_host() {
+    fn a_user_and_default_port_match_the_configured_host() {
         for url in [
             "https://me@github.com/acme/widgets.git",
             "https://me:s3cret@github.com:443/acme/widgets.git",

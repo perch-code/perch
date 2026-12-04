@@ -90,6 +90,7 @@ pub async fn assert_core_read_contract(forge: &dyn Forge, subject: &SubjectKey) 
         .await
         .expect("fetch_change_request() should succeed");
     assert_eq!(cr.number, subject.number);
+    assert_eq!(cr.repo, subject.repo);
     assert!(!cr.title.is_empty());
 
     let disc = forge
@@ -111,6 +112,7 @@ pub async fn assert_core_read_contract(forge: &dyn Forge, subject: &SubjectKey) 
         )
         .await
         .expect("browse() should succeed");
+    assert!(page.hits.iter().all(|hit| hit.repo == subject.repo));
     assert!(
         !page.hits.is_empty(),
         "browse() should return at least one change request"

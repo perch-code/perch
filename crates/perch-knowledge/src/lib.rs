@@ -17,8 +17,9 @@ mod files;
 pub mod sanitize;
 
 pub use files::{
-    check_source, child_dirs, encode_component, ensure_dir, prune_temporary_files, remove_dir,
-    remove_empty_dir, remove_file, safe_component, sync, write_file,
+    check_source, child_dirs, contains_only_archive_items, encode_component, ensure_dir,
+    has_repository_index, prune_temporary_files, remove_dir, remove_empty_dir, remove_file,
+    safe_component, sync, write_file,
 };
 
 use std::collections::BTreeMap;

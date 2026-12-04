@@ -329,9 +329,9 @@ mod tests {
             additions: 12,
             deletions: 3,
             changed_files: 1,
-            repo_full_name: "criccomini/perch".into(),
+            repo: "criccomini/perch".parse().unwrap(),
             html_url: "https://github.com/criccomini/perch/pull/57".into(),
-            head_repo_full_name: None,
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -400,7 +400,10 @@ mod tests {
         let app = AppState::new();
         let state = ReviewState::new();
         let pr = pull();
-        let mut item = Item::new("criccomini/perch", at("2026-09-18T09:59:00Z"));
+        let mut item = Item::new(
+            &"criccomini/perch".parse().unwrap(),
+            at("2026-09-18T09:59:00Z"),
+        );
         item.id = "wt".into();
         item.subject = Some(ItemSubject::PullRequest(pr.clone()));
         state.item.set(Some(Arc::new(item)));

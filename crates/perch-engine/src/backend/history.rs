@@ -62,8 +62,8 @@ pub(super) fn start(ctx: Ctx) -> JoinHandle<()> {
             let enabled: HashSet<_> = ctx
                 .config()
                 .history_sync_repos()
+                .filter_map(|repo| perch_core::RepoKey::parse_identity(repo).ok())
                 .filter(|repo| ctx.legacy_github_for_repo(repo).is_some())
-                .map(str::to_ascii_lowercase)
                 .collect();
             running.retain(|repo, task: &mut tokio::task::AbortHandle| {
                 if !enabled.contains(repo) {
@@ -82,7 +82,7 @@ pub(super) fn start(ctx: Ctx) -> JoinHandle<()> {
     })
 }
 
-async fn run_repo(ctx: &Ctx, repo: &str) {
+async fn run_repo(ctx: &Ctx, repo: &perch_core::RepoKey) {
     let mut retry = RETRY_INTERVAL;
     loop {
         let Some(github) = ctx.legacy_github_for_repo(repo) else {
@@ -95,7 +95,7 @@ async fn run_repo(ctx: &Ctx, repo: &str) {
                 delay
             }
             Err(error) => {
-                tracing::warn!(repo, %error, "could not sync GitHub history");
+                tracing::warn!(%repo, %error, "could not sync GitHub history");
                 let now = Timestamp::now().as_second();
                 let quota_wait = github
                     .history_rate_limited_until()
@@ -119,17 +119,29 @@ fn until_next_sync(started_at: Timestamp, now: Timestamp) -> Duration {
     SYNC_INTERVAL.saturating_sub(Duration::from_secs(elapsed.max(0) as u64))
 }
 
-async fn sync(ctx: &Ctx, github: &GitHub, repo: &str) -> Result<Duration> {
+async fn sync(ctx: &Ctx, github: &GitHub, key: &perch_core::RepoKey) -> Result<Duration> {
+    let repo = key.as_str();
     let canonical_repo = github.history_repo_name(repo).await?;
-    let checkpoint_key = format!("github.history.{repo}");
-    let progress_key = format!("github.history.progress.{repo}");
-    let (checkpoint, progress): (Option<Checkpoint>, Option<Progress>) =
-        with_cache(ctx, |cache| {
-            Ok((
-                read_meta(cache, &checkpoint_key)?,
-                read_meta(cache, &progress_key)?,
-            ))
-        })?;
+    // V42 history workers checkpointed the lowercase public slug.
+    let name = key.display_name().to_ascii_lowercase();
+    let (checkpoint_key, progress_key, checkpoint, progress) = with_cache(ctx, |cache| {
+        let mut checkpoint_key = format!("github.history.{name}");
+        let mut progress_key = format!("github.history.progress.{name}");
+        let mut checkpoint: Option<Checkpoint> = read_meta(cache, &checkpoint_key)?;
+        // Explicitly configured GitHub repositories could have used the
+        // qualified name. Resume their original checkpoint and progress pair.
+        if checkpoint.is_none() && name != key.canonical() {
+            let qualified = key.canonical();
+            let alternate = format!("github.history.{qualified}");
+            if let Some(saved) = read_meta(cache, &alternate)? {
+                checkpoint_key = alternate;
+                progress_key = format!("github.history.progress.{qualified}");
+                checkpoint = Some(saved);
+            }
+        }
+        let progress: Option<Progress> = read_meta(cache, &progress_key)?;
+        Ok((checkpoint_key, progress_key, checkpoint, progress))
+    })?;
     let resumed = matches!(checkpoint, Some(Checkpoint::Pending(_)));
     let batch = match checkpoint {
         Some(Checkpoint::Pending(batch)) => batch,
@@ -185,7 +197,7 @@ async fn sync(ctx: &Ctx, github: &GitHub, repo: &str) -> Result<Duration> {
                     cache.store_history_subject(&subject, &discussion)?
                 }
                 Ok(None) => cache.delete_history_subject(&perch_cache::history_subject_id(
-                    repo,
+                    key.as_str(),
                     subject.number,
                 ))?,
                 Err(error) if defer_subject(&error) => {
@@ -342,7 +354,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let (engine, _) = ctx(dir.path(), &base, &["a/b"]);
-            sync(&engine, &engine.github().unwrap(), "a/b")
+            sync(&engine, &engine.github().unwrap(), &"a/b".parse().unwrap())
                 .await
                 .unwrap();
             engine.with_cache(|cache| {
@@ -352,7 +364,7 @@ mod tests {
         first.store(0, Ordering::Relaxed);
         requests.lock().unwrap().clear();
         let (engine, _) = ctx(dir.path(), &base, &["a/b"]);
-        sync(&engine, &engine.github().unwrap(), "a/b")
+        sync(&engine, &engine.github().unwrap(), &"a/b".parse().unwrap())
             .await
             .unwrap();
         assert!(requests
@@ -404,9 +416,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let (engine, _) = ctx(dir.path(), &base, &[REPO]);
-            assert!(sync(&engine, &engine.github().unwrap(), REPO)
-                .await
-                .is_err());
+            assert!(
+                sync(&engine, &engine.github().unwrap(), &REPO.parse().unwrap())
+                    .await
+                    .is_err()
+            );
             engine.with_cache(|cache| {
                 assert_eq!(cache.load_history_ids().unwrap().len(), 1);
                 assert!(cache.load_items().unwrap().is_empty());
@@ -417,7 +431,12 @@ mod tests {
         requests.lock().unwrap().clear();
         let (engine, _) = ctx(dir.path(), &base, &[REPO]);
         let github = engine.github().unwrap();
-        assert_eq!(sync(&engine, &github, REPO).await.unwrap(), Duration::ZERO);
+        assert_eq!(
+            sync(&engine, &github, &REPO.parse().unwrap())
+                .await
+                .unwrap(),
+            Duration::ZERO
+        );
         let resumed_requests = std::mem::take(&mut *requests.lock().unwrap());
         assert_eq!(resumed_requests.len(), 3);
         assert_eq!(resumed_requests[0], "/repos/a/b");
@@ -426,7 +445,9 @@ mod tests {
             .all(|path| path.starts_with("/repos/a/b/issues/2")));
 
         mode.store(2, Ordering::Relaxed);
-        let delay = sync(&engine, &github, REPO).await.unwrap();
+        let delay = sync(&engine, &github, &REPO.parse().unwrap())
+            .await
+            .unwrap();
         assert!(delay > SYNC_INTERVAL - Duration::from_secs(30));
         assert_eq!(
             requests
@@ -467,7 +488,7 @@ mod tests {
         assert!(std::fs::read_to_string(archived.join("conversation.md"))
             .unwrap()
             .contains("A design decision"));
-        let mut item = perch_github::Item::new(REPO, Timestamp::now());
+        let mut item = perch_github::Item::new(&REPO.parse().unwrap(), Timestamp::now());
         item.subject = Some(subject);
         assert_eq!(engine.knowledge_dir(&item).await, Some(repo_dir));
         export.abort();

@@ -332,32 +332,18 @@ impl GitHub {
             .ok_or_else(|| Error::Decode(format!("repository name is not owner/repo: {identity}")))
     }
 
-    fn qualify_reserved_owner(&self, name: &mut String) {
-        if is_local_owner_path(name) {
-            name.insert(0, '/');
-            name.insert_str(0, &self.identity_host);
-        }
+    fn key_from_slug(&self, slug: &str) -> Result<perch_core::RepoKey, Error> {
+        crate::wire::repo_key(&self.identity_host, slug).map_err(|e| Error::Decode(e.to_string()))
     }
 
-    fn pull_from_wire(&self, payload: PullPayload, base: &str) -> PullRequest {
-        let mut pull = payload.into_pull_request(base);
-        self.qualify_reserved_owner(&mut pull.repo_full_name);
-        if let Some(head) = &mut pull.head_repo_full_name {
-            self.qualify_reserved_owner(head);
-        }
-        pull
+    fn pull_from_wire(&self, payload: PullPayload, base_slug: &str) -> Result<PullRequest, Error> {
+        payload
+            .into_pull_request(&self.key_from_slug(base_slug)?)
+            .map_err(|e| Error::Decode(e.to_string()))
     }
 
-    fn issue_from_wire(&self, payload: IssuePayload, repo: &str) -> Issue {
-        let mut issue = payload.into_issue(repo);
-        self.qualify_reserved_owner(&mut issue.repo_full_name);
-        issue
-    }
-
-    fn thread_from_wire(&self, payload: crate::wire::model::NotificationPayload) -> Thread {
-        let mut thread = Thread::from(payload);
-        self.qualify_reserved_owner(&mut thread.repository.full_name);
-        thread
+    fn issue_from_wire(&self, payload: IssuePayload, slug: &str) -> Result<Issue, Error> {
+        Ok(payload.into_issue(&self.key_from_slug(slug)?))
     }
 
     /// Fetch the complete notifications result unconditionally.
@@ -409,11 +395,13 @@ impl GitHub {
             let page_threads: Vec<crate::wire::model::NotificationPayload> =
                 serde_json::from_str(&response.body).map_err(|e| Error::Decode(e.to_string()))?;
             let is_last_page = page_threads.len() < PER_PAGE;
-            threads.extend(
-                page_threads
-                    .into_iter()
-                    .map(|payload| self.thread_from_wire(payload)),
-            );
+            for payload in page_threads {
+                threads.push(
+                    payload
+                        .into_thread(&self.identity_host)
+                        .map_err(|e| Error::Decode(e.to_string()))?,
+                );
+            }
             if is_last_page {
                 break;
             }
@@ -471,7 +459,8 @@ impl GitHub {
         let path = notification_thread_path(thread_id, "")?;
         let fetched = self.get(&path, None).await?;
         serde_json::from_str::<crate::wire::model::NotificationPayload>(&fetched.body)
-            .map(|payload| self.thread_from_wire(payload))
+            .map_err(|e| Error::Decode(e.to_string()))?
+            .into_thread(&self.identity_host)
             .map_err(|e| Error::Decode(e.to_string()))
     }
 
@@ -517,14 +506,14 @@ impl GitHub {
 
     /// How big a repository is, in kilobytes, as GitHub counts it: about
     /// what a full clone downloads.
-    pub async fn repository_size_kb(&self, repo_full_name: &str) -> Result<u64, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+    pub async fn repository_size_kb(&self, repo: &str) -> Result<u64, Error> {
+        let repo = self.repo_slug(repo)?;
         #[derive(serde::Deserialize)]
         struct Repository {
             #[serde(default)]
             size: u64,
         }
-        let body = self.get_text(&format!("/repos/{repo_full_name}")).await?;
+        let body = self.get_text(&format!("/repos/{repo}")).await?;
         let repository: Repository =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
         Ok(repository.size)
@@ -532,21 +521,17 @@ impl GitHub {
 
     /// Fetch a pull request by number.
     ///
-    /// `repo_full_name` is the repository it was asked for under, used only
+    /// `repo` is the repository it was asked for under, used only
     /// when the payload omits its own base repository.
-    pub async fn fetch_pull_request(
-        &self,
-        repo_full_name: &str,
-        number: u64,
-    ) -> Result<PullRequest, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+    pub async fn fetch_pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, Error> {
+        let repo = self.repo_slug(repo)?;
         let body = self
-            .get_text(&format!("/repos/{repo_full_name}/pulls/{number}"))
+            .get_text(&format!("/repos/{repo}/pulls/{number}"))
             .await?;
         let payload: PullPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
 
-        Ok(self.pull_from_wire(payload, repo_full_name))
+        self.pull_from_wire(payload, repo)
     }
 
     /// GitHub's computed merge state and complete check/status rollup for a
@@ -554,10 +539,10 @@ impl GitHub {
     /// drained, with every page fenced to the first page's head SHA.
     pub async fn fetch_pull_request_overview(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
     ) -> Result<PullRequestOverview, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let number = i32::try_from(number)
             .map_err(|_| Error::Decode(format!("pull request number is too large: {number}")))?;
         let mut cursor = None::<String>;
@@ -578,7 +563,7 @@ impl GitHub {
                 self.graphql(&payload, "pull request overview").await?;
             let page = data.into_page().ok_or_else(|| {
                 Error::Decode(format!(
-                    "GitHub returned no pull request for {repo_full_name}#{number}"
+                    "GitHub returned no pull request for {repo}#{number}"
                 ))
             })?;
             match overview.as_mut() {
@@ -607,10 +592,10 @@ impl GitHub {
         let base = overview.ruleset_bypass_base().map(str::to_owned);
         let mut overview = overview.into_overview();
         if let Some(base) = base {
-            match self.viewer_can_bypass_rulesets(repo_full_name, &base).await {
+            match self.viewer_can_bypass_rulesets(repo, &base).await {
                 Ok(can_bypass) => overview.viewer_can_merge_as_admin = can_bypass,
                 Err(e) => {
-                    tracing::warn!(repo = repo_full_name, number, error = %e, "could not read the base branch's rulesets");
+                    tracing::warn!(repo = repo, number, error = %e, "could not read the base branch's rulesets");
                 }
             }
         }
@@ -620,17 +605,13 @@ impl GitHub {
     /// Whether the viewer may bypass every ruleset that has a rule on
     /// `branch`. False when no ruleset applies: whatever blocks the merge
     /// then is not something a ruleset bypass gets past.
-    async fn viewer_can_bypass_rulesets(
-        &self,
-        repo_full_name: &str,
-        branch: &str,
-    ) -> Result<bool, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+    async fn viewer_can_bypass_rulesets(&self, repo: &str, branch: &str) -> Result<bool, Error> {
+        let repo = self.repo_slug(repo)?;
         let encoded =
             percent_encoding::utf8_percent_encode(branch, percent_encoding::NON_ALPHANUMERIC);
         let body = self
             .get_text(&format!(
-                "/repos/{repo_full_name}/rules/branches/{encoded}?per_page=100"
+                "/repos/{repo}/rules/branches/{encoded}?per_page=100"
             ))
             .await?;
         let rules: Vec<BranchRulePayload> =
@@ -644,7 +625,7 @@ impl GitHub {
         // organization too, and is the only one that reports the bypass.
         for id in rulesets {
             let body = self
-                .get_text(&format!("/repos/{repo_full_name}/rulesets/{id}"))
+                .get_text(&format!("/repos/{repo}/rulesets/{id}"))
                 .await?;
             let ruleset: RulesetPayload =
                 serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -660,13 +641,13 @@ impl GitHub {
     /// A merge forgets the kept read of the pull request, as a close does.
     pub async fn merge_pull_request(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         expected_head_sha: &str,
         method: MergeMethod,
         message: Option<&CommitMessage>,
     ) -> Result<MergeResult, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         if expected_head_sha.is_empty() || expected_head_sha.trim() != expected_head_sha {
             return Err(Error::Decode(
                 "expected pull request head SHA is empty or invalid".into(),
@@ -683,7 +664,7 @@ impl GitHub {
         self.check_rate_limit()?;
         let response = self.write(Write::Put, &path, Some(&body)).await?;
         let body = self.finish_response(response, &[StatusCode::OK], &format!("PUT {path}"))?;
-        self.forget_pull_request(repo_full_name, number);
+        self.forget_pull_request(repo, number);
         serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))
     }
 
@@ -692,33 +673,23 @@ impl GitHub {
     /// now stands. The kept read of it is forgotten, so the discussion
     /// read after the close asks GitHub rather than taking a read from
     /// moments before it as current.
-    pub async fn close_pull_request(
-        &self,
-        repo_full_name: &str,
-        number: u64,
-    ) -> Result<PullRequest, Error> {
-        self.set_pull_request_state(repo_full_name, number, "closed")
-            .await
+    pub async fn close_pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, Error> {
+        self.set_pull_request_state(repo, number, "closed").await
     }
 
     /// Reopen a closed pull request, as `close_pull_request` closes one.
     /// GitHub refuses one whose head branch is gone.
-    pub async fn reopen_pull_request(
-        &self,
-        repo_full_name: &str,
-        number: u64,
-    ) -> Result<PullRequest, Error> {
-        self.set_pull_request_state(repo_full_name, number, "open")
-            .await
+    pub async fn reopen_pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, Error> {
+        self.set_pull_request_state(repo, number, "open").await
     }
 
     async fn set_pull_request_state(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         state: &'static str,
     ) -> Result<PullRequest, Error> {
-        let slug = self.repo_slug(repo_full_name)?;
+        let slug = self.repo_slug(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request {
@@ -732,10 +703,10 @@ impl GitHub {
             .write(Write::Patch, &path, Some(&Request { state }))
             .await?;
         let body = self.finish_response(response, &[StatusCode::OK], &format!("PATCH {path}"))?;
-        self.forget_pull_request(repo_full_name, number);
+        self.forget_pull_request(repo, number);
         let payload: PullPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(self.pull_from_wire(payload, repo_full_name))
+        self.pull_from_wire(payload, slug)
     }
 
     /// Convert a pull request to a draft, or mark it ready for review, and
@@ -745,11 +716,11 @@ impl GitHub {
     /// pull request is forgotten, as a close does.
     pub async fn set_pull_request_draft(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         draft: bool,
     ) -> Result<bool, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
 
         #[derive(serde::Deserialize)]
         struct Data {
@@ -798,11 +769,7 @@ impl GitHub {
         let pull = data
             .repository
             .and_then(|repository| repository.pull_request)
-            .ok_or_else(|| {
-                Error::Decode(format!(
-                    "GitHub has no pull request {repo_full_name}#{number}"
-                ))
-            })?;
+            .ok_or_else(|| Error::Decode(format!("GitHub has no pull request {repo}#{number}")))?;
         if pull.is_draft == draft {
             return Ok(draft);
         }
@@ -818,7 +785,7 @@ impl GitHub {
             "variables": { "pull": pull.id },
         });
         let changed: Changed = self.graphql(&payload, "set draft").await?;
-        self.forget_pull_request(repo_full_name, number);
+        self.forget_pull_request(repo, number);
         changed
             .payload
             .and_then(|payload| payload.pull_request)
@@ -829,14 +796,14 @@ impl GitHub {
     /// Forget the kept read of a pull request that just changed, under any
     /// casing of its repository's name, and keep no answer to a read of it
     /// asked before.
-    pub fn forget_pull_request(&self, repo_full_name: &str, number: u64) {
-        let Ok(repo_full_name) = self.repo_slug(repo_full_name) else {
+    pub fn forget_pull_request(&self, repo: &str, number: u64) {
+        let Ok(repo) = self.repo_slug(repo) else {
             return;
         };
         self.responses
             .lock()
             .unwrap()
-            .remove_any_case(&format!("/repos/{repo_full_name}/pulls/{number}"));
+            .remove_any_case(&format!("/repos/{repo}/pulls/{number}"));
     }
 
     /// Submit a final review of exactly the pull-request head the reader saw,
@@ -852,14 +819,14 @@ impl GitHub {
     /// changes without a summary is.
     pub async fn submit_pull_request_review(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         commit_id: &str,
         body: &str,
         event: PullReviewEvent,
         comments: &[ReviewCommentDraft],
     ) -> Result<Review, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         if commit_id.is_empty() || commit_id.trim() != commit_id {
             return Err(Error::Decode(
                 "pull request review commit SHA is empty or invalid".into(),
@@ -903,7 +870,7 @@ impl GitHub {
     /// diff.
     pub async fn create_review_comment(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         commit_id: &str,
         comment: &ReviewCommentDraft,
@@ -921,7 +888,7 @@ impl GitHub {
             comment: &'a ReviewCommentDraft,
         }
 
-        self.post_review_comment(repo_full_name, number, &Request { commit_id, comment })
+        self.post_review_comment(repo, number, &Request { commit_id, comment })
             .await
     }
 
@@ -931,7 +898,7 @@ impl GitHub {
     /// (`comments::file_comment_body`).
     pub async fn create_file_comment(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         commit_id: &str,
         path: &str,
@@ -952,7 +919,7 @@ impl GitHub {
         }
 
         self.post_review_comment(
-            repo_full_name,
+            repo,
             number,
             &Request {
                 commit_id,
@@ -968,7 +935,7 @@ impl GitHub {
     /// as `in_reply_to`, and the reply is not part of any review.
     pub async fn reply_to_review_comment(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         comment_id: u64,
         body: &str,
@@ -984,7 +951,7 @@ impl GitHub {
         }
 
         self.post_review_comment(
-            repo_full_name,
+            repo,
             number,
             &Request {
                 body,
@@ -998,11 +965,11 @@ impl GitHub {
     /// the comment it made.
     async fn post_review_comment<R: serde::Serialize>(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         request: &R,
     ) -> Result<ReviewComment, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let path = format!("/repos/{owner}/{name}/pulls/{number}/comments");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
@@ -1025,14 +992,14 @@ impl GitHub {
     /// there, so a reply is a new comment like any other.
     pub async fn create_issue_comment(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         body: &str,
     ) -> Result<IssueComment, Error> {
         if body.trim().is_empty() {
             return Err(Error::Decode("a comment requires a body".into()));
         }
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -1057,23 +1024,17 @@ impl GitHub {
         })
     }
 
-    /// Open an issue on `repo_full_name`, `POST /issues`, which answers
+    /// Open an issue on `repo`, `POST /issues`, which answers
     /// `201 Created` with the issue it made.
-    pub async fn create_issue(
-        &self,
-        repo_full_name: &str,
-        title: &str,
-        body: &str,
-    ) -> Result<Issue, Error> {
-        self.create_issue_labeled(repo_full_name, title, body, &[])
-            .await
+    pub async fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue, Error> {
+        self.create_issue_labeled(repo, title, body, &[]).await
     }
 
     /// [`Self::create_issue`] asking for `labels` too. GitHub drops them,
     /// and still makes the issue, for someone without push access.
     pub async fn create_issue_labeled(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         title: &str,
         body: &str,
         labels: &[&str],
@@ -1081,7 +1042,7 @@ impl GitHub {
         if title.trim().is_empty() {
             return Err(Error::Decode("an issue requires a title".into()));
         }
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -1091,7 +1052,7 @@ impl GitHub {
             labels: &'a [&'a str],
         }
 
-        let path = format!("/repos/{repo_full_name}/issues");
+        let path = format!("/repos/{repo}/issues");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
         let response = self
@@ -1109,7 +1070,7 @@ impl GitHub {
             self.finish_response(response, &[StatusCode::CREATED], &format!("POST {path}"))?;
         let payload: IssuePayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(self.issue_from_wire(payload, repo_full_name))
+        self.issue_from_wire(payload, repo)
     }
 
     /// The repository's newest hundred workflow runs, on any branch.
@@ -1121,13 +1082,11 @@ impl GitHub {
     /// ran a hundred more since.
     pub async fn list_recent_workflow_runs(
         &self,
-        repo_full_name: &str,
+        repo: &str,
     ) -> Result<Vec<WorkflowRunPayload>, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         let body = self
-            .get_text(&format!(
-                "/repos/{repo_full_name}/actions/runs?per_page=100"
-            ))
+            .get_text(&format!("/repos/{repo}/actions/runs?per_page=100"))
             .await?;
         let payload: WorkflowRunsPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -1142,16 +1101,16 @@ impl GitHub {
     /// is waiting on.
     pub async fn list_workflow_runs_for_branch(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         branch: &str,
         created: &str,
     ) -> Result<Vec<WorkflowRunPayload>, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         let branch =
             percent_encoding::utf8_percent_encode(branch, percent_encoding::NON_ALPHANUMERIC);
         let body = self
             .get_text(&format!(
-                "/repos/{repo_full_name}/actions/runs?branch={branch}&created={created}&per_page=100"
+                "/repos/{repo}/actions/runs?branch={branch}&created={created}&per_page=100"
             ))
             .await?;
         let payload: WorkflowRunsPayload =
@@ -1167,13 +1126,9 @@ impl GitHub {
     /// a discussion whose lists came is returned without them rather than
     /// not at all, and a missing timeline leaves the opening and ending
     /// the pull request's own payload carries.
-    pub async fn fetch_discussion(
-        &self,
-        repo_full_name: &str,
-        number: u64,
-    ) -> Result<Discussion, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
-        let base = format!("/repos/{repo_full_name}");
+    pub async fn fetch_discussion(&self, repo: &str, number: u64) -> Result<Discussion, Error> {
+        let repo = self.repo_slug(repo)?;
+        let base = format!("/repos/{repo}");
         let pull_path = format!("{base}/pulls/{number}");
         let comments_path = format!("{base}/issues/{number}/comments");
         let reviews_path = format!("{base}/pulls/{number}/reviews");
@@ -1194,13 +1149,10 @@ impl GitHub {
             if discussion.review_comments.is_empty() {
                 return None;
             }
-            Some(
-                self.fetch_review_thread_states(repo_full_name, number)
-                    .await,
-            )
+            Some(self.fetch_review_thread_states(repo, number).await)
         };
         let (timeline, thread_states) = tokio::join!(
-            self.fetch_timeline(repo_full_name, number, &discussion.reviews),
+            self.fetch_timeline(repo, number, &discussion.reviews),
             thread_states,
         );
         match timeline {
@@ -1226,24 +1178,24 @@ impl GitHub {
                     {
                         Ok(commits) => fill_logins(&mut discussion.events, &commits),
                         Err(e) => {
-                            tracing::warn!(repo = repo_full_name, number, error = %e, "could not read the commits' authors");
+                            tracing::warn!(repo = repo, number, error = %e, "could not read the commits' authors");
                         }
                     }
                 }
             }
             Err(e) => {
-                tracing::warn!(repo = repo_full_name, number, error = %e, "could not read the timeline");
+                tracing::warn!(repo = repo, number, error = %e, "could not read the timeline");
             }
         }
         match thread_states {
             Some(Ok(states)) => discussion.review_threads = states,
             Some(Err(e)) => {
-                tracing::warn!(repo = repo_full_name, number, error = %e, "could not read the review threads");
+                tracing::warn!(repo = repo, number, error = %e, "could not read the review threads");
             }
             None => {}
         }
         if let Err(e) = self.fill_reactions(&mut discussion).await {
-            tracing::warn!(repo = repo_full_name, number, error = %e, "could not read the reactions");
+            tracing::warn!(repo = repo, number, error = %e, "could not read the reactions");
         }
         Ok(discussion)
     }
@@ -1268,14 +1220,14 @@ impl GitHub {
     /// there, and the pages between are what goes unread.
     pub async fn fetch_timeline(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         reviews: &[Review],
     ) -> Result<Vec<PullEvent>, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         let raw: Vec<serde_json::Value> = self
             .list_first_and_newest_pages(
-                &format!("/repos/{repo_full_name}/issues/{number}/timeline"),
+                &format!("/repos/{repo}/issues/{number}/timeline"),
                 TIMELINE_MAX_PAGES,
             )
             .await?;
@@ -1294,12 +1246,12 @@ impl GitHub {
             let payload = match serde_json::from_value::<TimelineEventPayload>(value) {
                 Ok(payload) => payload,
                 Err(e) => {
-                    tracing::debug!(repo = repo_full_name, number, error = %e, "skipping a timeline event that did not read");
+                    tracing::debug!(repo = repo, number, error = %e, "skipping a timeline event that did not read");
                     continue;
                 }
             };
             let node_id = payload.node_id.clone();
-            let Some(event) = payload.into_event(&reviewer) else {
+            let Some(event) = payload.into_event(&self.identity_host, &reviewer) else {
                 continue;
             };
             if matches!(event.kind, PullEventKind::CommentDeleted { .. }) && !node_id.is_empty() {
@@ -1308,7 +1260,7 @@ impl GitHub {
             events.push(event);
         }
         if let Err(e) = self.fill_deleted_authors(&mut events, &deletions).await {
-            tracing::info!(repo = repo_full_name, number, error = %e, "could not read whose comments were deleted");
+            tracing::info!(repo = repo, number, error = %e, "could not read whose comments were deleted");
         }
         Ok(tidy(events))
     }
@@ -1346,10 +1298,10 @@ impl GitHub {
     /// at most.
     pub async fn fetch_review_thread_states(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
     ) -> Result<Vec<ReviewThreadState>, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let number = i32::try_from(number)
             .map_err(|_| Error::Decode(format!("pull request number is too large: {number}")))?;
         let mut cursor = None::<String>;
@@ -1377,7 +1329,7 @@ impl GitHub {
             let Some((page, next)) = data.into_page() else {
                 return Err(if problems.is_empty() {
                     Error::Decode(format!(
-                        "GitHub returned no pull request for {repo_full_name}#{number}"
+                        "GitHub returned no pull request for {repo}#{number}"
                     ))
                 } else {
                     Error::Graphql(problems.join("; "))
@@ -1396,7 +1348,7 @@ impl GitHub {
             cursor = Some(next);
         }
         tracing::warn!(
-            repo = repo_full_name,
+            repo = repo,
             number,
             "more review threads than {REVIEW_THREADS_MAX_PAGES} pages hold; the rest go unread"
         );
@@ -1423,15 +1375,15 @@ impl GitHub {
             .ok_or_else(|| Error::Decode("GitHub answered without the thread".into()))
     }
 
-    /// The text of `path` at commit `sha` of `repo_full_name`, or why it
+    /// The text of `path` at commit `sha` of `repo`, or why it
     /// has none: not there, binary, or too big for GitHub to send whole.
     pub async fn file_text(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         sha: &str,
         path: &str,
     ) -> Result<Result<String, Unreadable>, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let payload = serde_json::json!({
             "query": FILE_TEXT_QUERY,
             "variables": { "owner": owner, "name": name, "expression": format!("{sha}:{path}") },
@@ -1441,13 +1393,13 @@ impl GitHub {
     }
 
     /// Commit `contents` as the whole of `path` on `branch` of
-    /// `repo_full_name`, the head repository of a pull request, as
+    /// `repo`, the head repository of a pull request, as
     /// github.com commits an applied suggestion. GitHub refuses it when
     /// the branch is no longer at `expected_head`. The new commit's sha.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_file(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         branch: &str,
         expected_head: &str,
         path: &str,
@@ -1455,14 +1407,14 @@ impl GitHub {
         headline: &str,
         body: &str,
     ) -> Result<String, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         if headline.trim().is_empty() {
             return Err(Error::Decode("a commit needs a message".into()));
         }
         let payload = serde_json::json!({
             "query": COMMIT_ON_BRANCH_MUTATION,
             "variables": commit_variables(
-                repo_full_name, branch, expected_head, path, contents, headline, body,
+                repo, branch, expected_head, path, contents, headline, body,
             ),
         });
         let data: CommitOnBranchData = self.graphql(&payload, "commit on branch").await?;
@@ -1657,13 +1609,13 @@ impl GitHub {
     /// can't find is left out.
     pub async fn issue_viewer_states(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         numbers: &[u64],
     ) -> Result<Vec<crate::subscription::IssueViewerState>, Error> {
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let payload = serde_json::json!({
             "query": crate::subscription::issues_query(numbers),
             "variables": { "owner": owner, "name": name },
@@ -1693,8 +1645,8 @@ impl GitHub {
     }
 
     /// A repository's node id, and whether the reader has starred it.
-    pub async fn fetch_star(&self, repo_full_name: &str) -> Result<(String, bool), Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+    pub async fn fetch_star(&self, repo: &str) -> Result<(String, bool), Error> {
+        let (owner, name) = self.repo_parts(repo)?;
         let payload = serde_json::json!({
             "query": "query($owner: String!, $name: String!) { \
                       repository(owner: $owner, name: $name) { id viewerHasStarred } }",
@@ -1708,7 +1660,7 @@ impl GitHub {
         ) {
             (Some(id), Some(starred)) => Ok((id.to_string(), starred)),
             _ => Err(Error::Decode(format!(
-                "GitHub answered without {repo_full_name}'s star"
+                "GitHub answered without {repo}'s star"
             ))),
         }
     }
@@ -1739,11 +1691,11 @@ impl GitHub {
     /// its own comment box suggests.
     pub async fn fetch_mentionable_users(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         query: &str,
         first: usize,
     ) -> Result<Vec<crate::MentionableUser>, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let payload = serde_json::json!({
             "query": crate::mentions::mentionable_users_query(),
             "variables": {
@@ -1764,11 +1716,11 @@ impl GitHub {
     /// suggests.
     pub async fn fetch_issue_references(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         query: &str,
         first: usize,
     ) -> Result<Vec<crate::IssueReference>, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let number = query.parse::<i32>().ok().filter(|n| *n > 0);
         let payload = serde_json::json!({
             "query": crate::references::issue_references_query(),
@@ -1799,19 +1751,17 @@ impl GitHub {
     /// The issues endpoint answers for pull requests too, because GitHub
     /// numbers the two together. One is refused here, so nothing that calls
     /// this can store a pull request as an issue.
-    pub async fn fetch_issue(&self, repo_full_name: &str, number: u64) -> Result<Issue, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+    pub async fn fetch_issue(&self, repo: &str, number: u64) -> Result<Issue, Error> {
+        let repo = self.repo_slug(repo)?;
         let body = self
-            .get_text(&format!("/repos/{repo_full_name}/issues/{number}"))
+            .get_text(&format!("/repos/{repo}/issues/{number}"))
             .await?;
         let payload: IssuePayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
         if payload.is_pull_request() {
-            return Err(Error::Decode(format!(
-                "{repo_full_name}#{number} is a pull request"
-            )));
+            return Err(Error::Decode(format!("{repo}#{number} is a pull request")));
         }
-        Ok(self.issue_from_wire(payload, repo_full_name))
+        self.issue_from_wire(payload, repo)
     }
 
     /// Close an issue: `PATCH /issues/{number}` with `state: closed` and
@@ -1820,18 +1770,18 @@ impl GitHub {
     /// its number.
     pub async fn close_issue(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         reason: IssueCloseReason,
     ) -> Result<Issue, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         let duplicate_issue_id = match reason {
             IssueCloseReason::Duplicate(original) if original == number => {
                 return Err(Error::Decode("an issue cannot duplicate itself".into()));
             }
             IssueCloseReason::Duplicate(original) => {
                 let body = self
-                    .get_text(&format!("/repos/{repo_full_name}/issues/{original}"))
+                    .get_text(&format!("/repos/{repo}/issues/{original}"))
                     .await?;
                 let payload: IssuePayload =
                     serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -1851,7 +1801,7 @@ impl GitHub {
             duplicate_issue_id: Option<u64>,
         }
 
-        let path = format!("/repos/{repo_full_name}/issues/{number}");
+        let path = format!("/repos/{repo}/issues/{number}");
         let request = Request {
             state: "closed",
             state_reason: reason.as_str(),
@@ -1863,20 +1813,20 @@ impl GitHub {
         let body = self.finish_response(response, &[StatusCode::OK], &format!("PATCH {path}"))?;
         let payload: IssuePayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(self.issue_from_wire(payload, repo_full_name))
+        self.issue_from_wire(payload, repo)
     }
 
     /// Reopen a closed issue: `PATCH /issues/{number}` with `state:
     /// open`, which answers with the issue as it now stands.
-    pub async fn reopen_issue(&self, repo_full_name: &str, number: u64) -> Result<Issue, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+    pub async fn reopen_issue(&self, repo: &str, number: u64) -> Result<Issue, Error> {
+        let repo = self.repo_slug(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request {
             state: &'static str,
         }
 
-        let path = format!("/repos/{repo_full_name}/issues/{number}");
+        let path = format!("/repos/{repo}/issues/{number}");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
         let response = self
@@ -1885,7 +1835,7 @@ impl GitHub {
         let body = self.finish_response(response, &[StatusCode::OK], &format!("PATCH {path}"))?;
         let payload: IssuePayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(self.issue_from_wire(payload, repo_full_name))
+        self.issue_from_wire(payload, repo)
     }
 
     /// Whether the reader may close an issue, and whether they may reopen
@@ -1895,10 +1845,10 @@ impl GitHub {
     /// issue is already that way.
     pub async fn viewer_can_close_issue(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
     ) -> Result<IssueRights, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
 
         #[derive(serde::Deserialize)]
         struct Data {
@@ -1933,7 +1883,7 @@ impl GitHub {
                 close: issue.viewer_can_close,
                 reopen: issue.viewer_can_reopen,
             })
-            .ok_or_else(|| Error::Decode(format!("GitHub has no issue {repo_full_name}#{number}")))
+            .ok_or_else(|| Error::Decode(format!("GitHub has no issue {repo}#{number}")))
     }
 
     /// Who issue or pull request `number` can be assigned to: whoever
@@ -1943,11 +1893,11 @@ impl GitHub {
     /// the issue.
     pub async fn assignable_users(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         first: usize,
     ) -> Result<Option<Vec<crate::MentionableUser>>, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let payload = serde_json::json!({
             "query": crate::assignees::assignable_query(),
             "variables": {
@@ -1969,12 +1919,12 @@ impl GitHub {
     /// the answer is the one to believe.
     pub async fn set_assignees(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         logins: &[String],
         assign: bool,
     ) -> Result<crate::Assigned, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -2014,11 +1964,11 @@ impl GitHub {
     /// more, or the pull request's author, request reviewers.
     pub async fn requestable_reviewers(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         first: usize,
     ) -> Result<Option<Vec<crate::MentionableUser>>, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
         let payload = serde_json::json!({
             "query": crate::reviewers::requestable_query(),
             "variables": {
@@ -2049,12 +1999,12 @@ impl GitHub {
     /// reviewers as they were and answer with the pull request.
     pub async fn set_requested_reviewers(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
         logins: &[String],
         request: bool,
     ) -> Result<crate::RequestedReviewers, Error> {
-        let (owner, name) = self.repo_parts(repo_full_name)?;
+        let (owner, name) = self.repo_parts(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -2088,12 +2038,12 @@ impl GitHub {
     /// for both, with a `pull_request` key on a pull request.
     pub async fn subject_kind(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
     ) -> Result<crate::items::SubjectKind, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         let body = self
-            .get_text(&format!("/repos/{repo_full_name}/issues/{number}"))
+            .get_text(&format!("/repos/{repo}/issues/{number}"))
             .await?;
         let payload: IssuePayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -2159,10 +2109,7 @@ impl GitHub {
         }
         let payload: crate::search::SearchPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        let mut result = payload.into_page(page, per_page);
-        for hit in &mut result.hits {
-            self.qualify_reserved_owner(&mut hit.repo_full_name);
-        }
+        let result = payload.into_page(&self.identity_host, page, per_page);
         Ok(result)
     }
 
@@ -2180,12 +2127,12 @@ impl GitHub {
     /// The conversation on an issue, read to the end.
     pub async fn fetch_issue_comments(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         number: u64,
     ) -> Result<Vec<IssueComment>, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         let comments: Vec<IssueCommentPayload> = self
-            .list_all(&format!("/repos/{repo_full_name}/issues/{number}/comments"))
+            .list_all(&format!("/repos/{repo}/issues/{number}/comments"))
             .await?;
         Ok(comments.into_iter().map(IssueComment::from).collect())
     }
@@ -2203,7 +2150,7 @@ impl GitHub {
         &self,
         threads: &[Thread],
     ) -> Result<Vec<(String, SubjectSnapshot)>, Error> {
-        let Some(look) = SubjectLook::new(threads) else {
+        let Some(look) = SubjectLook::new(&self.identity_host, threads) else {
             return Ok(Vec::new());
         };
         let payload = serde_json::json!({ "query": look.query() });
@@ -2228,13 +2175,9 @@ impl GitHub {
     /// or so a request. A subject GitHub cannot resolve is passed over.
     pub async fn look_at_participants(
         &self,
-        subjects: &[(String, u64)],
-    ) -> Result<Vec<((String, u64), Vec<crate::model::Participant>)>, Error> {
-        let Some(look) = SubjectLook::of_subjects(
-            subjects
-                .iter()
-                .map(|(repo, number)| (repo.as_str(), *number)),
-        ) else {
+        subjects: &[(perch_core::RepoKey, u64)],
+    ) -> Result<Vec<((perch_core::RepoKey, u64), Vec<crate::model::Participant>)>, Error> {
+        let Some(look) = SubjectLook::of_subjects(&self.identity_host, subjects) else {
             return Ok(Vec::new());
         };
         let payload = serde_json::json!({ "query": look.query() });
@@ -2259,13 +2202,9 @@ impl GitHub {
     /// as one point. A subject GitHub cannot resolve is passed over.
     pub async fn look_at_states(
         &self,
-        subjects: &[(String, u64)],
-    ) -> Result<Vec<((String, u64), SubjectState)>, Error> {
-        let Some(look) = SubjectLook::of_subjects(
-            subjects
-                .iter()
-                .map(|(repo, number)| (repo.as_str(), *number)),
-        ) else {
+        subjects: &[(perch_core::RepoKey, u64)],
+    ) -> Result<Vec<((perch_core::RepoKey, u64), SubjectState)>, Error> {
+        let Some(look) = SubjectLook::of_subjects(&self.identity_host, subjects) else {
             return Ok(Vec::new());
         };
         let payload = serde_json::json!({ "query": look.state_query() });
@@ -2285,21 +2224,21 @@ impl GitHub {
         Ok(look.states(data))
     }
 
-    /// The pull request whose head is `owner:branch` on `repo_full_name`,
+    /// The pull request whose head is `owner:branch` on `repo`,
     /// open or closed, with a conditional request: an unchanged answer
     /// costs a 304 and returns `Unchanged`.
     pub async fn find_pull_for_branch(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         head_owner: &str,
         branch: &str,
         etag: Option<&str>,
     ) -> Result<PullLookup, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
         let head_raw = format!("{head_owner}:{branch}");
         let head =
             percent_encoding::utf8_percent_encode(&head_raw, percent_encoding::NON_ALPHANUMERIC);
-        let path = format!("/repos/{repo_full_name}/pulls?head={head}&state=all&per_page=5");
+        let path = format!("/repos/{repo}/pulls?head={head}&state=all&per_page=5");
 
         let fetched = self.get(&path, conditional(etag)).await?;
         if fetched.status == StatusCode::NOT_MODIFIED {
@@ -2314,22 +2253,24 @@ impl GitHub {
             .iter()
             .position(|p| p.state.eq_ignore_ascii_case("open"))
             .or(if payloads.is_empty() { None } else { Some(0) });
-        let pull = pick.map(|i| {
-            let mut all = payloads;
-            Box::new(self.pull_from_wire(all.swap_remove(i), repo_full_name))
-        });
+        let pull = pick
+            .map(|i| {
+                let mut all = payloads;
+                self.pull_from_wire(all.swap_remove(i), repo).map(Box::new)
+            })
+            .transpose()?;
         Ok(PullLookup::Answer {
             pull,
             etag: new_etag,
         })
     }
 
-    /// The repository at the top of `repo_full_name`'s forks: the one it
+    /// The repository at the top of `repo`'s forks: the one it
     /// was forked from, all the way up, or itself when it is not a fork.
     /// A pull request only goes between two repositories with the same
     /// top.
-    pub async fn fork_root(&self, repo_full_name: &str) -> Result<String, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+    pub async fn fork_root(&self, repo: &str) -> Result<String, Error> {
+        let repo = self.repo_slug(repo)?;
         #[derive(serde::Deserialize)]
         struct Repository {
             full_name: String,
@@ -2340,10 +2281,11 @@ impl GitHub {
             full_name: String,
         }
 
-        let body = self.get_text(&format!("/repos/{repo_full_name}")).await?;
+        let body = self.get_text(&format!("/repos/{repo}")).await?;
         let repo: Repository =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(repo.source.map_or(repo.full_name, |s| s.full_name))
+        self.key_from_slug(&repo.source.map_or(repo.full_name, |s| s.full_name))
+            .map(|key| key.legacy_full_name())
     }
 
     /// Whether a commit's check runs or commit statuses may have changed
@@ -2355,13 +2297,13 @@ impl GitHub {
     /// until something on the first page moves.
     pub async fn probe_checks(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         sha: &str,
         tags: &CheckTags,
     ) -> Result<CheckProbe, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
-        let runs = format!("/repos/{repo_full_name}/commits/{sha}/check-runs?per_page=100");
-        let statuses = format!("/repos/{repo_full_name}/commits/{sha}/status?per_page=100");
+        let repo = self.repo_slug(repo)?;
+        let runs = format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100");
+        let statuses = format!("/repos/{repo}/commits/{sha}/status?per_page=100");
         let (runs_tag, runs_body) = self.probe(&runs, tags.runs.as_deref()).await?;
         let (statuses_tag, statuses_body) = self.probe(&statuses, tags.statuses.as_deref()).await?;
         Ok(CheckProbe {
@@ -2396,18 +2338,18 @@ impl GitHub {
         Ok((Some(tag), Some(fetched.body)))
     }
 
-    /// Open a pull request on `repo_full_name` from `head`, which is
+    /// Open a pull request on `repo` from `head`, which is
     /// `owner:branch`, into `base`. The branch must be pushed already.
     pub async fn create_pull_request(
         &self,
-        repo_full_name: &str,
+        repo: &str,
         head: &str,
         base: &str,
         title: &str,
         body: &str,
         draft: bool,
     ) -> Result<PullRequest, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+        let repo = self.repo_slug(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -2418,7 +2360,7 @@ impl GitHub {
             draft: bool,
         }
 
-        let path = format!("/repos/{repo_full_name}/pulls");
+        let path = format!("/repos/{repo}/pulls");
         let request = Request {
             title,
             body,
@@ -2433,7 +2375,7 @@ impl GitHub {
             self.finish_response(response, &[StatusCode::CREATED], &format!("POST {path}"))?;
         let payload: PullPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(self.pull_from_wire(payload, repo_full_name))
+        self.pull_from_wire(payload, repo)
     }
 
     /// Every page of a list endpoint, concatenated.
@@ -2915,10 +2857,10 @@ impl GitHub {
     /// The repository's latest release: its newest that is neither a
     /// draft nor a prerelease. `None` when it has none, or when the token
     /// can't see the repository, since GitHub answers both with a 404.
-    pub async fn latest_release(&self, repo_full_name: &str) -> Result<Option<Release>, Error> {
-        let repo_full_name = self.repo_slug(repo_full_name)?;
+    pub async fn latest_release(&self, repo: &str) -> Result<Option<Release>, Error> {
+        let repo = self.repo_slug(repo)?;
         let body = match self
-            .get_text(&format!("/repos/{repo_full_name}/releases/latest"))
+            .get_text(&format!("/repos/{repo}/releases/latest"))
             .await
         {
             Ok(body) => body,
@@ -2956,6 +2898,7 @@ impl GitHub {
             REPOSITORY_QUERY, SUBJECT_QUERY,
         };
         let repo = target.repo();
+        let key = self.key_from_slug(self.repo_slug(repo)?)?;
         let (owner, name) = self.repo_parts(repo)?;
         match target {
             GitHubLink::Subject { number, .. } => {
@@ -2969,7 +2912,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<SubjectData>(&payload, "link_preview:subject")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(repo)))
+                Ok(data.and_then(|d| d.into_preview(&key)))
             }
             GitHubLink::Commit { sha, .. } => {
                 let payload = serde_json::json!({
@@ -2979,7 +2922,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<CommitData>(&payload, "link_preview:commit")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(repo)))
+                Ok(data.and_then(|d| d.into_preview(&key)))
             }
             GitHubLink::Discussion { number, .. } => {
                 let Ok(num) = i64::try_from(*number) else {
@@ -2992,7 +2935,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<DiscussionData>(&payload, "link_preview:discussion")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(repo)))
+                Ok(data.and_then(|d| d.into_preview(&key)))
             }
             GitHubLink::Release { tag, .. } => {
                 let payload = serde_json::json!({
@@ -3002,7 +2945,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<ReleaseData>(&payload, "link_preview:release")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(repo)))
+                Ok(data.and_then(|d| d.into_preview(&key)))
             }
             GitHubLink::Repository { .. } => {
                 let payload = serde_json::json!({
@@ -3012,7 +2955,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<RepositoryData>(&payload, "link_preview:repo")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(repo)))
+                Ok(data.and_then(|d| d.into_preview(&key)))
             }
             GitHubLink::Blob {
                 rev,
@@ -3185,14 +3128,6 @@ fn graphql_cost(body: &str) -> Option<i64> {
     Some(probe.data?.perch_cost?.cost)
 }
 
-fn is_local_owner_path(identity: &str) -> bool {
-    identity.split_once('/').is_some_and(|(owner, name)| {
-        owner.eq_ignore_ascii_case(perch_core::LOCAL_OWNER)
-            && !name.is_empty()
-            && !name.contains('/')
-    })
-}
-
 /// The native github.com client accepts an unqualified owner/repo or its
 /// explicit github.com form. Other host-qualified identities stay off this
 /// client even if their provider is unavailable.
@@ -3201,22 +3136,19 @@ pub fn github_repo_slug(identity: &str) -> Option<&str> {
 }
 
 fn repo_slug_for<'a>(host: &str, identity: &'a str, provider_paths: bool) -> Option<&'a str> {
-    if identity.contains(['?', '#']) {
-        return None;
-    }
     let (first, tail) = identity.split_once('/')?;
     let qualified = tail.contains('/');
     let slug = if qualified {
         first.eq_ignore_ascii_case(host).then_some(tail)?
     } else {
+        if !provider_paths && first.eq_ignore_ascii_case(perch_core::LOCAL_OWNER) {
+            return None;
+        }
         identity
     };
-    let (owner, name) = slug.split_once('/')?;
-    (!owner.is_empty()
-        && (qualified || provider_paths || !owner.eq_ignore_ascii_case(perch_core::LOCAL_OWNER))
-        && !name.is_empty()
-        && !name.contains('/'))
-    .then_some(slug)
+    let key = crate::wire::repo_key(host, slug).ok()?;
+    // RepoKey strips a trailing clone suffix without changing the case.
+    slug.get(..key.path().len())
 }
 
 /// The request headers for a conditional GET: `If-None-Match` when there

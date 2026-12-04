@@ -76,6 +76,35 @@ impl GitLabForge {
         self
     }
 
+    /// A fork's numeric project id cannot be used as its clone or account path.
+    async fn pull_from_mr(
+        &self,
+        repo: &RepoKey,
+        mr: GitLabMergeRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        let head_repo = match mr.source_project_id {
+            Some(source) if Some(source) == mr.target_project_id => Some(repo.clone()),
+            Some(source) => {
+                let url = format!("{}/projects/{source}", self.api_base);
+                match self
+                    .http
+                    .get_json::<types::GitLabProject>(&url)
+                    .await
+                    .map_err(ForgeError::from)
+                {
+                    Ok(project) => Some(
+                        RepoKey::new(repo.host(), &project.path_with_namespace)
+                            .map_err(|e| ForgeError::Decode(e.to_string()))?,
+                    ),
+                    Err(ForgeError::NotFound(_) | ForgeError::Forbidden(_)) => None,
+                    Err(error) => return Err(error),
+                }
+            }
+            None => None,
+        };
+        Ok(mr.into_pull_request(repo, head_repo))
+    }
+
     fn project_url(&self, repo: &RepoKey, suffix: &str) -> String {
         let encoded = encode_project_path(repo.path());
         format!("{}/projects/{encoded}{suffix}", self.api_base)
@@ -287,7 +316,7 @@ impl Forge for GitLabForge {
     ) -> BoxFuture<'a, Result<PullRequest, ForgeError>> {
         Box::pin(async move {
             let mr = self.fetch_mr_raw(key).await?;
-            Ok(mr.into_pull_request(&key.repo.to_string()))
+            self.pull_from_mr(&key.repo, mr).await
         })
     }
 
@@ -331,8 +360,11 @@ impl Forge for GitLabForge {
             let mrs: Vec<GitLabMergeRequest> = self.http.get_json(&url).await?;
             let chosen = mrs
                 .into_iter()
-                .find(|m| m.state.eq_ignore_ascii_case("opened"))
-                .map(|m| m.into_pull_request(&repo.to_string()));
+                .find(|m| m.state.eq_ignore_ascii_case("opened"));
+            let chosen = match chosen {
+                Some(mr) => Some(self.pull_from_mr(repo, mr).await?),
+                None => None,
+            };
             Ok(Conditional::Changed {
                 value: chosen,
                 validator: None,
@@ -358,7 +390,7 @@ impl Forge for GitLabForge {
                 "description": req.body,
             });
             let mr: GitLabMergeRequest = self.http.post_json(&url, &payload).await?;
-            Ok(mr.into_pull_request(&req.repo.to_string()))
+            self.pull_from_mr(&req.repo, mr).await
         })
     }
 
@@ -840,21 +872,18 @@ impl Forge for GitLabForge {
                 let repo = &query.repos[0];
                 (
                     self.project_url(repo, &format!("/merge_requests?{qs}")),
-                    repo.to_string(),
+                    Some(repo),
                 )
             } else {
-                (
-                    format!("{}/merge_requests?{qs}", self.api_base),
-                    String::new(),
-                )
+                (format!("{}/merge_requests?{qs}", self.api_base), None)
             };
             let mrs: Vec<GitLabMergeRequest> = self.http.get_json(&url).await?;
             let count = mrs.len() as u64;
             let host = self.host.as_str();
             let hits = mrs
                 .into_iter()
-                .map(|m| m.into_search_hit(host, &default_repo))
-                .collect();
+                .map(|m| m.into_search_hit(host, default_repo))
+                .collect::<Result<_, _>>()?;
             Ok(BrowsePage {
                 hits,
                 more: count >= u64::from(per_page),
@@ -919,12 +948,14 @@ impl NotificationForge for GitLabForge {
             let host = self.host.as_str();
             let threads = todos
                 .into_iter()
+                // Group-only to-dos do not identify a repository subject.
+                .filter(|t| t.project.is_some())
                 .filter(|t| {
                     t.target_url.is_empty()
                         || seen.insert((t.target_type.clone(), t.target_url.clone()))
                 })
                 .map(|t| t.into_thread(host))
-                .collect();
+                .collect::<Result<_, _>>()?;
             Ok(Conditional::Changed {
                 value: NotificationPoll {
                     threads,
@@ -965,7 +996,7 @@ impl IssueForge for GitLabForge {
         Box::pin(async move {
             let url = self.project_url(&key.repo, &format!("/issues/{}", key.number));
             let issue: GitLabIssue = self.http.get_json(&url).await?;
-            Ok(issue.into_issue(&key.repo.to_string()))
+            Ok(issue.into_issue(&key.repo))
         })
     }
 
@@ -978,7 +1009,7 @@ impl IssueForge for GitLabForge {
                 "labels": req.labels.join(","),
             });
             let issue: GitLabIssue = self.http.post_json(&url, &payload).await?;
-            Ok(issue.into_issue(&req.repo.to_string()))
+            Ok(issue.into_issue(&req.repo))
         })
     }
 
@@ -1002,7 +1033,7 @@ impl IssueForge for GitLabForge {
                 .await?;
             let issue: GitLabIssue = serde_json::from_slice(&resp.body)
                 .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(issue.into_issue(&key.repo.to_string()))
+            Ok(issue.into_issue(&key.repo))
         })
     }
 
@@ -1022,7 +1053,7 @@ impl IssueForge for GitLabForge {
                 .await?;
             let issue: GitLabIssue = serde_json::from_slice(&resp.body)
                 .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            Ok(issue.into_issue(&key.repo.to_string()))
+            Ok(issue.into_issue(&key.repo))
         })
     }
 

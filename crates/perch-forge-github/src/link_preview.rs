@@ -334,8 +334,12 @@ pub fn parse(url: &str, hosts: &[String]) -> Option<GitHubLink> {
         .find_map(|scheme| lower.starts_with(scheme).then(|| &text[scheme.len()..]))
         .unwrap_or(text);
     let (host, path_and_more) = rest.split_once('/')?;
-    let host = host.to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = perch_core::RepoKey::normalize_host(host).ok()?;
+    let host = if host == "www.github.com" {
+        "github.com"
+    } else {
+        host.as_str()
+    };
     let known = host == "github.com" || hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
     if !known {
         return None;
@@ -355,7 +359,9 @@ pub fn parse(url: &str, hosts: &[String]) -> Option<GitHubLink> {
     if owner.contains(char::is_whitespace) || name.contains(char::is_whitespace) {
         return None;
     }
-    let repo = format!("{owner}/{name}");
+    let repo = crate::wire::repo_key(host, &format!("{owner}/{name}"))
+        .ok()?
+        .legacy_full_name();
 
     match parts.as_slice() {
         [_, _] if !is_reserved_owner(owner) => Some(GitHubLink::Repository { repo }),
@@ -726,14 +732,22 @@ enum SubjectItem {
     },
 }
 
+fn preview_repo(requested: &perch_core::RepoKey, returned_path: &str) -> Option<String> {
+    if returned_path.is_empty() {
+        Some(requested.legacy_full_name())
+    } else {
+        Some(
+            crate::wire::repo_key(requested.host(), returned_path)
+                .ok()?
+                .legacy_full_name(),
+        )
+    }
+}
+
 impl SubjectData {
-    pub(crate) fn into_preview(self, fallback_repo: &str) -> Option<GitHubPreview> {
+    pub(crate) fn into_preview(self, fallback_repo: &perch_core::RepoKey) -> Option<GitHubPreview> {
         let repo_node = self.repository?;
-        let repo = if repo_node.name_with_owner.is_empty() {
-            fallback_repo.to_string()
-        } else {
-            repo_node.name_with_owner
-        };
+        let repo = preview_repo(fallback_repo, &repo_node.name_with_owner)?;
         match repo_node.item? {
             SubjectItem::Issue {
                 number,
@@ -874,13 +888,9 @@ struct CommitAuthor {
 }
 
 impl CommitData {
-    pub(crate) fn into_preview(self, fallback_repo: &str) -> Option<GitHubPreview> {
+    pub(crate) fn into_preview(self, fallback_repo: &perch_core::RepoKey) -> Option<GitHubPreview> {
         let repo_node = self.repository?;
-        let repo = if repo_node.name_with_owner.is_empty() {
-            fallback_repo.to_string()
-        } else {
-            repo_node.name_with_owner
-        };
+        let repo = preview_repo(fallback_repo, &repo_node.name_with_owner)?;
         let obj = repo_node.object?;
         if obj.oid.is_empty() {
             return None;
@@ -952,13 +962,9 @@ struct CategoryNode {
 }
 
 impl DiscussionData {
-    pub(crate) fn into_preview(self, fallback_repo: &str) -> Option<GitHubPreview> {
+    pub(crate) fn into_preview(self, fallback_repo: &perch_core::RepoKey) -> Option<GitHubPreview> {
         let repo_node = self.repository?;
-        let repo = if repo_node.name_with_owner.is_empty() {
-            fallback_repo.to_string()
-        } else {
-            repo_node.name_with_owner
-        };
+        let repo = preview_repo(fallback_repo, &repo_node.name_with_owner)?;
         let d = repo_node.discussion?;
         let (author_login, author_avatar_url) = d
             .author
@@ -1010,13 +1016,9 @@ struct ReleaseNode {
 }
 
 impl ReleaseData {
-    pub(crate) fn into_preview(self, fallback_repo: &str) -> Option<GitHubPreview> {
+    pub(crate) fn into_preview(self, fallback_repo: &perch_core::RepoKey) -> Option<GitHubPreview> {
         let repo_node = self.repository?;
-        let repo = if repo_node.name_with_owner.is_empty() {
-            fallback_repo.to_string()
-        } else {
-            repo_node.name_with_owner
-        };
+        let repo = preview_repo(fallback_repo, &repo_node.name_with_owner)?;
         let r = repo_node.release?;
         let (author_login, author_avatar_url) = r
             .author
@@ -1069,13 +1071,9 @@ struct LanguageNode {
 }
 
 impl RepositoryData {
-    pub(crate) fn into_preview(self, fallback_repo: &str) -> Option<GitHubPreview> {
+    pub(crate) fn into_preview(self, fallback_repo: &perch_core::RepoKey) -> Option<GitHubPreview> {
         let r = self.repository?;
-        let repo = if r.name_with_owner.is_empty() {
-            fallback_repo.to_string()
-        } else {
-            r.name_with_owner
-        };
+        let repo = preview_repo(fallback_repo, &r.name_with_owner)?;
         Some(GitHubPreview::Repository {
             repo,
             description: excerpt(r.description.as_deref().unwrap_or_default(), EXCERPT_CHARS),
@@ -1176,7 +1174,7 @@ mod tests {
         assert_eq!(
             parse("https://git.corp.example/team/app/pull/12", &hosts),
             Some(GitHubLink::Subject {
-                repo: "team/app".into(),
+                repo: "git.corp.example/team/app".into(),
                 number: 12
             })
         );
@@ -1241,7 +1239,9 @@ mod tests {
             }
         }"#;
         let data: SubjectData = serde_json::from_str(pr_json).unwrap();
-        let preview = data.into_preview("slatedb/slatedb").unwrap();
+        let preview = data
+            .into_preview(&perch_core::RepoKey::github("slatedb/slatedb").unwrap())
+            .unwrap();
         match preview {
             GitHubPreview::PullRequest {
                 number,

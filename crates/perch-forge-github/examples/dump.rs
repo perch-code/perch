@@ -21,7 +21,7 @@ async fn main() -> anyhow::Result<()> {
         eprintln!(
             "  {} {:<24} {:>7} {:<18} {}",
             if t.unread { "●" } else { " " },
-            t.repository.full_name,
+            t.repository.key,
             t.number_hint().map(|n| format!("#{n}")).unwrap_or_default(),
             t.reason.label(),
             t.subject.title

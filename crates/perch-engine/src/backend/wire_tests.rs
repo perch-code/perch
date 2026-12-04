@@ -36,6 +36,24 @@ fn image_requests_and_replies_from_older_peers_have_no_account_context() {
 }
 
 #[test]
+fn open_subject_sends_a_host_qualified_repository() {
+    let command = Command::OpenSubject {
+        repo: "ghe.example/Team/Tools".parse().unwrap(),
+        kind: ItemKind::Issue,
+        number: 12,
+        navigation_id: 1,
+    };
+    let mut wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["OpenSubject"]["repo"], "ghe.example/team/tools");
+    let Command::OpenSubject { repo, .. } = round_trip(&command) else {
+        panic!("expected OpenSubject");
+    };
+    assert_eq!(repo.host(), "ghe.example");
+    wire["OpenSubject"]["repo"] = serde_json::json!("invalid");
+    assert!(serde_json::from_value::<Command>(wire).is_err());
+}
+
+#[test]
 fn commands_cross_the_wire_whole() {
     for command in [
         Command::WindowOpened,
@@ -92,7 +110,7 @@ fn commands_cross_the_wire_whole() {
 }
 
 fn pr_item() -> Item {
-    let mut item = Item::new("a/b", Timestamp::now());
+    let mut item = Item::new(&"a/b".parse().unwrap(), Timestamp::now());
     item.subject = Some(ItemSubject::PullRequest(pull_request(7)));
     item
 }
@@ -188,7 +206,7 @@ fn events_cross_the_wire_whole() {
     let Event::GitHubPreview { key, answer } = round_trip(&Event::GitHubPreview {
         key: "subject:a/b#7".into(),
         answer: LinkPreviewAnswer::Found(Box::new(perch_github::GitHubPreview::Issue {
-            repo: "a/b".into(),
+            repo: "a/b".parse().unwrap(),
             number: 7,
             title: "Fix bug".into(),
             state: perch_github::SubjectState::IssueOpen,
@@ -504,7 +522,7 @@ fn attempts_are_the_engine_s_own_and_follow_every_one_heard_of() {
         NO_WINDOW,
         Event::PullRequestMergeStarted {
             item_id: "i".into(),
-            repo_full_name: "a/b".into(),
+            repo: "a/b".parse().unwrap(),
             number: 7,
             expected_head_sha: "sha".into(),
             attempt_id: latest,
@@ -982,7 +1000,7 @@ async fn a_resync_gives_a_late_client_what_one_there_all_along_has() {
     let (engine, _) = engine_with(dir.path(), |ctx| {
         // A look at who acted last happened before the client came.
         ctx.participants.lock().unwrap().insert(
-            ("a/b".into(), 7),
+            ("a/b".parse().unwrap(), 7),
             vec![perch_github::Participant {
                 login: "octocat".into(),
                 avatar_url: String::new(),
@@ -1007,7 +1025,7 @@ async fn a_resync_gives_a_late_client_what_one_there_all_along_has() {
         }
         None
     });
-    assert_eq!(participants[0].0, ("a/b".to_string(), 7));
+    assert_eq!(participants[0].0, ("a/b".parse().unwrap(), 7));
     // The runs replace what the client has, and every kept setting is
     // said, one never kept as none, so a reconnecting client's goes back.
     assert_eq!(whole_runs, Some(true));
@@ -1207,7 +1225,7 @@ async fn a_hung_notification_poll_does_not_block_open_reference() {
     conn.send(
         1,
         Command::OpenReference {
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
             number: 2293,
             kind: Some(perch_github::ItemKind::PullRequest),
             navigation_id: 77,

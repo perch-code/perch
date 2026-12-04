@@ -39,6 +39,10 @@ use crate::ui::widgets::{
     action_button, checkbox, clickable, editor_box, icon_in, prose_editor, sidebar_glyph,
 };
 
+fn feedback_repo() -> perch_core::RepoKey {
+    perch_core::RepoKey::github(REPO).expect("Perch feedback repository is a valid GitHub slug")
+}
+
 /// The dropdown's three pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -224,7 +228,7 @@ pub fn apply(app: AppState, review: ReviewState, event: Event) {
                 text,
                 tone,
                 Some(ToastOpen::Subject {
-                    repo_full_name: REPO.to_string(),
+                    repo: feedback_repo(),
                     kind: perch_core::ItemKind::Issue,
                     number,
                 }),
@@ -1287,7 +1291,8 @@ fn similar_row(
     .on_event_stop(el::Click, move |_, _| {
         // The draft stays; the feedback icon brings it back.
         close(review, false);
-        let navigation_id = open_backend.open_subject(REPO, perch_core::ItemKind::Issue, number);
+        let navigation_id =
+            open_backend.open_subject(&feedback_repo(), perch_core::ItemKind::Issue, number);
         app.begin_open("Reading the issue", navigation_id);
     })
     .style(|s| {

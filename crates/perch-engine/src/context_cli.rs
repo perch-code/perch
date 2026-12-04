@@ -28,6 +28,7 @@ use std::process::Command;
 
 use jiff::Timestamp;
 use perch_cache::{Cache, DraftRow};
+use perch_core::RepoKey;
 use perch_github::comments::{Author, CommentMessage};
 use perch_github::{
     Anchor, Checks, Discussion, Item, ItemKind as SubjectKind, ItemSubject as Subject, ThreadOrigin,
@@ -110,7 +111,7 @@ enum Parsed {
 /// A pull request or issue named on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
-    repo: String,
+    repo: RepoKey,
     number: u64,
     /// A pull request when its link said so; `None` for `owner/repo#N`
     /// and an issue's link, which GitHub gives pull requests too.
@@ -119,7 +120,7 @@ struct Target {
 
 impl Target {
     fn label(&self) -> String {
-        format!("{}#{}", self.repo, self.number)
+        format!("{}#{}", self.repo.display_name(), self.number)
     }
 }
 
@@ -189,12 +190,14 @@ fn set<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), String> {
 
 /// `owner/repo#N`, or a pull request's or issue's page on GitHub.
 fn parse_target(arg: &str) -> Option<Target> {
-    if let Some(rest) = arg
-        .strip_prefix("https://")
-        .or_else(|| arg.strip_prefix("http://"))
-    {
-        let parts: Vec<&str> = rest.split(['/', '#', '?']).collect();
-        let [_host, owner, repo, kind, number, ..] = parts.as_slice() else {
+    let arg = arg.trim();
+    if let Some((scheme, rest)) = arg.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let path = rest.split(['#', '?']).next()?;
+        let parts: Vec<&str> = path.split('/').collect();
+        let [host, owner, repo, kind, number, ..] = parts.as_slice() else {
             return None;
         };
         // GitHub shows a pull request at its issue's address too, so an
@@ -204,8 +207,13 @@ fn parse_target(arg: &str) -> Option<Target> {
             "issues" => None,
             _ => return None,
         };
+        let host = if host.eq_ignore_ascii_case("www.github.com") {
+            "github.com"
+        } else {
+            host
+        };
         return Some(Target {
-            repo: format!("{owner}/{repo}"),
+            repo: RepoKey::new(host, &format!("{owner}/{repo}")).ok()?,
             number: number.parse().ok().filter(|n| *n > 0)?,
             kind,
         });
@@ -216,17 +224,8 @@ fn parse_target(arg: &str) -> Option<Target> {
         let (r, n) = arg.split_once('#')?;
         (r, n, None)
     };
-    let segments: Vec<&str> = repo.split('/').collect();
-    let name_ok = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    if segments.len() < 2 || !segments.iter().all(|s| name_ok(s)) {
-        return None;
-    }
     Some(Target {
-        repo: repo.to_string(),
+        repo: RepoKey::parse_identity(repo).ok()?,
         number: number.parse().ok().filter(|n| *n > 0)?,
         kind,
     })
@@ -360,19 +359,19 @@ struct Live {
     head: Option<String>,
     dirty: bool,
     /// The repository its GitHub remote names: `upstream` before `origin`.
-    github: Option<String>,
+    repo: Option<RepoKey>,
     /// Every GitHub repository its remotes name.
-    remotes: Vec<String>,
+    remotes: Vec<RepoKey>,
     /// The GitHub repository `branch.<b>.remote` names: a remote's, or a
     /// URL as `gh pr checkout` leaves for a fork.
-    tracked_repo: Option<String>,
+    tracked_repo: Option<RepoKey>,
     /// The branch it tracks there, from `branch.<b>.merge`'s
     /// `refs/heads/<x>`: a pull request's head branch for `gh pr checkout`,
     /// whatever the local branch is called.
     tracked_branch: Option<String>,
     /// Where the branch pushes, as git chooses: `branch.<b>.pushRemote`,
     /// else `remote.pushDefault`.
-    push_repo: Option<String>,
+    push_repo: Option<RepoKey>,
     /// The pull request the branch was checked out from, when it tracks
     /// `refs/pull/<n>/head`.
     pull: Option<u64>,
@@ -386,14 +385,13 @@ impl Live {
         let top = std::fs::canonicalize(&top).unwrap_or(top);
         let remotes =
             perch_git::scan::parse_remotes(&git(&top, &["remote", "-v"]).unwrap_or_default());
-        let github =
-            perch_git::scan::forge_remote(&remotes, hosts).map(|(_, key)| key.legacy_full_name());
-        let slug_of = |remote: &str| -> Option<String> {
+        let repo = perch_git::scan::forge_remote(&remotes, hosts).map(|(_, key)| key);
+        let repo_of = |remote: &str| -> Option<RepoKey> {
             let url = remotes
                 .iter()
                 .find(|(name, _)| name == remote)
                 .map_or(remote, |(_, url)| url.as_str());
-            perch_git::scan::repo_key_from_remote(url, hosts).map(|key| key.legacy_full_name())
+            perch_git::scan::repo_key_from_remote(url, hosts)
         };
         // The full ref, not `--short`'s, which says `heads/<b>` when a tag
         // has the branch's name; the root scan keeps it the same way.
@@ -406,10 +404,10 @@ impl Live {
                 &["config", "--get", &format!("branch.{branch}.{key}")],
             )
         };
-        let tracked_repo = config("remote").and_then(|remote| slug_of(&remote));
+        let tracked_repo = config("remote").and_then(|remote| repo_of(&remote));
         let push_repo = config("pushRemote")
             .or_else(|| git(&top, &["config", "--get", "remote.pushDefault"]))
-            .and_then(|remote| slug_of(&remote));
+            .and_then(|remote| repo_of(&remote));
         let merge = config("merge");
         let tracked_branch = merge
             .as_deref()
@@ -422,19 +420,19 @@ impl Live {
                 .parse()
                 .ok()
         });
-        let mut slugs: Vec<String> = remotes
+        let mut keys: Vec<RepoKey> = remotes
             .iter()
-            .filter_map(|(_, url)| perch_git::scan::repo_from_remote(url, hosts))
+            .filter_map(|(_, url)| perch_git::scan::repo_key_from_remote(url, hosts))
             .collect();
-        slugs.sort();
-        slugs.dedup();
+        keys.sort();
+        keys.dedup();
         Some(Live {
             head: git(&top, &["rev-parse", "-q", "--verify", "HEAD"]),
             dirty: git(&top, &["status", "--porcelain", "--untracked-files=no"])
                 .is_some_and(|s| !s.is_empty()),
             branch,
-            github,
-            remotes: slugs,
+            repo,
+            remotes: keys,
             tracked_repo,
             tracked_branch,
             push_repo,
@@ -457,39 +455,38 @@ impl Live {
         let Some(branch) = self.branch.as_deref() else {
             return false;
         };
-        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-        let named = |repo: &str| self.remotes.iter().any(|r| same(r, repo));
+        let named = |repo: &RepoKey| self.remotes.contains(repo);
         // A branch checked out from a pull request's ref is that pull
         // request's and no other's, whatever its name.
         if let Some(number) = self.pull {
             return number == pr.number
                 && match &self.tracked_repo {
-                    Some(tracked) => same(tracked, &pr.repo_full_name),
-                    None => named(&pr.repo_full_name),
+                    Some(tracked) => tracked == &pr.repo,
+                    None => named(&pr.repo),
                 };
         }
-        let Some(head) = pr.head_repo_full_name.as_deref() else {
+        let Some(head) = pr
+            .head_repo
+            .as_ref()
+            .filter(|head| head.host() == pr.repo.host())
+        else {
             return false;
         };
         // Tracking the head branch is not enough: a branch started from
         // `origin/main` tracks `main`, and is not a pull request from
         // `main`. Its name must be the head's too, or the name `gh pr
         // checkout` gives a fork's: `<owner>/<head>`.
-        let owner = head.split('/').next().unwrap_or_default();
+        let owner = head.namespace().unwrap_or_default();
         let named_for_head = branch == pr.head_ref || branch == format!("{owner}/{}", pr.head_ref);
         if let (Some(tracked), Some(tracked_branch)) = (&self.tracked_repo, &self.tracked_branch) {
-            if named_for_head && *tracked_branch == pr.head_ref && same(tracked, head) {
+            if named_for_head && *tracked_branch == pr.head_ref && tracked == head {
                 return true;
             }
         }
         if pr.head_ref != branch {
             return false;
         }
-        if self
-            .push_repo
-            .as_deref()
-            .is_some_and(|push| same(push, head))
-        {
+        if self.push_repo.as_ref() == Some(head) {
             return true;
         }
         let tracks_its_own_name =
@@ -550,7 +547,7 @@ fn item_for_worktree(cache: &Cache, live: &Live) -> Result<Option<Item>, String>
     let Some(branch) = live.branch.as_deref() else {
         return Ok(None);
     };
-    if let Some(repo) = live.github.as_deref() {
+    if let Some(repo) = live.repo.as_ref() {
         if let Some(item) = cache
             .find_item_by_branch(repo, branch)
             .map_err(|e| e.to_string())?
@@ -659,7 +656,7 @@ fn run(args: &Args) -> Result<String, String> {
         return Err(format!("{} is not a directory", dir.display()));
     }
     let config = perch_github::Config::load();
-    let hosts = config.github_hosts();
+    let hosts = config.configured_hosts();
     let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
     let here = Live::of(&dir, &hosts);
 
@@ -706,7 +703,7 @@ fn run(args: &Args) -> Result<String, String> {
             match (&args.target, &gathered.subject) {
                 (Some(target), _) => target.clone(),
                 (None, Some(subject)) => Target {
-                    repo: subject.repo_full_name().to_string(),
+                    repo: subject.repo().clone(),
                     number: subject.number(),
                     kind: Some(subject.kind()),
                 },
@@ -1014,15 +1011,13 @@ fn fetch(
     config: &perch_github::Config,
     target: &Target,
 ) -> Result<(Subject, Discussion, Option<Checks>), String> {
-    let repo_key = crate::forges::resolve_repo_key(config, &target.repo)
-        .ok_or("No forge is configured for this repository")?;
-    let (gh, _) = crate::forges::github_for_cli(config, &repo_key)?;
+    let (gh, _) = crate::forges::github_for_cli(config, &target.repo)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        let (repo, number) = (repo_key.path(), target.number);
+        let (repo, number) = (target.repo.as_str(), target.number);
         let failed =
             |e: perch_github::Error| format!("could not read {} from GitHub: {e}", target.label());
         let pull = match target.kind {
@@ -1186,7 +1181,7 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
             out,
             "- Item: `{}` in {}{}",
             text_line(&item.id),
-            text_line(&item.repo_full_name),
+            text_line(item.repo.display_name()),
             if !archive && item.is_archived() {
                 ", archived"
             } else {
@@ -1221,7 +1216,7 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
             writeln!(
                 out,
                 "- Pull request: {}#{} · {state}{decision} · `{}` into `{}` · head `{}` · {}",
-                text_line(&pr.repo_full_name),
+                text_line(pr.repo.display_name()),
                 pr.number,
                 text_line(&pr.head_ref),
                 text_line(&pr.base_ref),
@@ -1231,11 +1226,16 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
             .unwrap();
         }
         Some(Subject::Issue(issue)) => {
-            let repo = text_line(&issue.repo_full_name);
+            let repo = text_line(issue.repo.display_name());
             let number = issue.number;
             let state = if issue.is_open() { "open" } else { "closed" };
             if archive && gathered.item.is_none() {
-                writeln!(out, "- Issue: {repo}#{number} · {state} · https://github.com/{repo}/issues/{number}").unwrap();
+                let key = text_line(issue.repo.as_str());
+                writeln!(
+                    out,
+                    "- Issue: {repo}#{number} · {state} · https://{key}/issues/{number}"
+                )
+                .unwrap();
             } else {
                 writeln!(out, "- Issue: {repo}#{number} · {state}").unwrap();
             }
@@ -1731,7 +1731,7 @@ mod tests {
         assert_eq!(
             parsed.target,
             Some(Target {
-                repo: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 12,
                 kind: None
             })
@@ -1761,7 +1761,7 @@ mod tests {
         assert_eq!(
             parse_target("https://github.com/a/b/pull/7/files"),
             Some(Target {
-                repo: "a/b".into(),
+                repo: "a/b".parse().unwrap(),
                 number: 7,
                 kind: Some(SubjectKind::PullRequest)
             })
@@ -1769,10 +1769,14 @@ mod tests {
         assert_eq!(
             parse_target("https://ghe.example.com/a/b/issues/3#issuecomment-1"),
             Some(Target {
-                repo: "a/b".into(),
+                repo: "ghe.example.com/a/b".parse().unwrap(),
                 number: 3,
                 kind: None
             })
+        );
+        assert_eq!(
+            parse_target(" HTTPS://WWW.GITHUB.COM/a/b/pull/7 "),
+            parse_target("https://github.com/a/b/pull/7"),
         );
         assert_eq!(parse_target("https://github.com/a/b/tree/main"), None);
         assert_eq!(parse_target("a/b#0"), None);
@@ -1780,7 +1784,7 @@ mod tests {
         assert_eq!(
             parse_target("a/b/c#1"),
             Some(Target {
-                repo: "a/b/c".into(),
+                repo: "a/b/c".parse().unwrap(),
                 number: 1,
                 kind: None
             })
@@ -1788,7 +1792,7 @@ mod tests {
         assert_eq!(
             parse_target("org/sub/repo!42"),
             Some(Target {
-                repo: "org/sub/repo".into(),
+                repo: "org/sub/repo".parse().unwrap(),
                 number: 42,
                 kind: Some(SubjectKind::PullRequest)
             })
@@ -1924,7 +1928,10 @@ mod tests {
     }
 
     fn item(path: &Path) -> Item {
-        let mut item = Item::new("slatedb/slatedb", at("2026-09-15T10:00:00Z"));
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            at("2026-09-15T10:00:00Z"),
+        );
         item.subject = Some(Subject::PullRequest(crate::test_support::pull_request(12)));
         item.checkout = Some(Checkout {
             branch: "feature".into(),
@@ -1956,7 +1963,10 @@ mod tests {
         let repo = worktree();
         let live = Live::of(repo.path(), &["github.com"]).unwrap();
         assert_eq!(live.branch.as_deref(), Some("feature"));
-        assert_eq!(live.github.as_deref(), Some("slatedb/slatedb"));
+        assert_eq!(
+            live.repo.as_ref().map(RepoKey::display_name),
+            Some("slatedb/slatedb")
+        );
         assert!(!live.dirty);
 
         // By its directory, typed any way that reaches it.
@@ -1978,7 +1988,10 @@ mod tests {
         );
 
         // A pull request from the branch with no checkout at all.
-        let mut pull = Item::new("slatedb/slatedb", at("2026-09-15T10:00:00Z"));
+        let mut pull = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            at("2026-09-15T10:00:00Z"),
+        );
         pull.subject = Some(Subject::PullRequest(crate::test_support::pull_request(13)));
         let (_home, db) = cache_with(&[&pull]);
         let cache = Cache::open_read_only(&db).unwrap();
@@ -1993,6 +2006,54 @@ mod tests {
             ..live.clone()
         };
         assert_eq!(item_for_worktree(&cache, &other).unwrap(), None);
+    }
+
+    #[test]
+    fn a_github_enterprise_url_and_remote_select_only_its_cached_subject() {
+        let public = pull_from(14, Some("slatedb/slatedb"), "feature");
+        let enterprise_key: RepoKey = "ghe.example/SlateDB/SlateDB".parse().unwrap();
+        let mut enterprise = pull_from(14, Some(enterprise_key.as_str()), "feature");
+        enterprise.repo = enterprise_key.clone();
+        let Some(Subject::PullRequest(pr)) = enterprise.subject.as_mut() else {
+            unreachable!()
+        };
+        pr.repo = enterprise_key.clone();
+        let (_home, db) = cache_with(&[&public, &enterprise]);
+        let cache = Cache::open_read_only(&db).unwrap();
+        for (name, id) in [
+            (
+                "https://ghe.example/slatedb/slatedb/pull/14",
+                &enterprise.id,
+            ),
+            ("ghe.example/SLATEDB/SlateDB#14", &enterprise.id),
+            ("slatedb/slatedb#14", &public.id),
+            ("github.com/SlateDB/SlateDB#14", &public.id),
+        ] {
+            assert_eq!(
+                item_for_target(&cache, &parse_target(name).unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                *id
+            );
+        }
+        let checkout = worktree();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(checkout.path())
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "git@ghe.example:SlateDB/SlateDB.git"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let live = Live::of(checkout.path(), &["github.com", "ghe.example"]).unwrap();
+        assert_eq!(live.repo, Some(enterprise_key));
+        assert!(!live.is_branch_of(public.pull_request().unwrap()));
+        assert!(live.is_branch_of(enterprise.pull_request().unwrap()));
     }
 
     #[test]
@@ -2028,9 +2089,12 @@ mod tests {
     /// A pull request into slatedb/slatedb from `head_repo:head_ref`.
     fn pull_from(number: u64, head_repo: Option<&str>, head_ref: &str) -> Item {
         let mut pr = crate::test_support::pull_request(number);
-        pr.head_repo_full_name = head_repo.map(str::to_string);
+        pr.head_repo = head_repo.map(|repo| repo.parse().unwrap());
         pr.head_ref = head_ref.into();
-        let mut item = Item::new("slatedb/slatedb", at("2026-09-15T10:00:00Z"));
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            at("2026-09-15T10:00:00Z"),
+        );
         item.subject = Some(Subject::PullRequest(pr));
         item
     }
@@ -2133,9 +2197,9 @@ mod tests {
         let upstreams = pull_from(14, Some("someone/slatedb"), "fix");
         let mut forks = pull_from(14, Some("me/slatedb"), "fix");
         if let Some(Subject::PullRequest(pr)) = forks.subject.as_mut() {
-            pr.repo_full_name = "me/slatedb".into();
+            pr.repo = "me/slatedb".parse().unwrap();
         }
-        forks.repo_full_name = "me/slatedb".into();
+        forks.repo = "me/slatedb".parse().unwrap();
         assert_eq!(found(repo.path(), &[&forks]), None);
         assert_eq!(
             found(repo.path(), &[&upstreams, &forks]),
@@ -2280,10 +2344,16 @@ mod tests {
         let mut merged = crate::test_support::pull_request(10);
         merged.state = "closed".into();
         merged.merged = true;
-        let mut old = Item::new("slatedb/slatedb", at("2026-09-15T10:00:00Z"));
+        let mut old = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            at("2026-09-15T10:00:00Z"),
+        );
         old.subject = Some(Subject::PullRequest(merged));
         old.last_opened_at = at("2026-09-20T10:00:00Z");
-        let mut new = Item::new("slatedb/slatedb", at("2026-09-15T10:00:00Z"));
+        let mut new = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            at("2026-09-15T10:00:00Z"),
+        );
         new.subject = Some(Subject::PullRequest(crate::test_support::pull_request(42)));
         let (_home, db) = cache_with(&[&old, &new]);
         let cache = Cache::open_read_only(&db).unwrap();
@@ -2316,7 +2386,10 @@ mod tests {
             }],
         };
         let gathered = Gathered {
-            item: Some(Item::new("slatedb/slatedb", at("2026-09-15T10:00:00Z"))),
+            item: Some(Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                at("2026-09-15T10:00:00Z"),
+            )),
             reviews: Some(ReviewArchive {
                 item_id: "i".into(),
                 repository: "slatedb/slatedb".into(),
@@ -2527,7 +2600,7 @@ mod tests {
                 snapshot: ReviewSnapshot {
                     id: "snapshot-1".into(),
                     item_id: item.id.clone(),
-                    repository: item.repo_full_name.clone(),
+                    repository: item.repo.to_string(),
                     branch_label: Some("feature".into()),
                     requested_base_ref: "main".into(),
                     base_tip_sha: "base".into(),
@@ -2694,7 +2767,7 @@ mod tests {
         let cache = Cache::open(&db, None).unwrap();
         seed_review(&cache, &pull);
         let stamp = at("2026-09-15T10:00:00Z");
-        let mut issue = Item::new("slatedb/slatedb", stamp);
+        let mut issue = Item::new(&"slatedb/slatedb".parse().unwrap(), stamp);
         issue.id = "issue-7".into();
         issue.subject = Some(Subject::Issue(crate::test_support::issue(
             "About the fence.",

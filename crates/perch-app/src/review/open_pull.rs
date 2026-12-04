@@ -76,7 +76,7 @@ pub(crate) fn take_description(app: AppState, item_id: &str, title: String, body
 /// subject, a worktree on disk, a repository on GitHub.
 pub(crate) fn is_branch(item: &Item) -> bool {
     item.subject.is_none()
-        && !perch_core::is_local(&item.repo_full_name)
+        && !item.repo.is_local()
         && item.checkout.as_ref().is_some_and(|c| c.on_disk)
 }
 
@@ -878,7 +878,10 @@ mod tests {
     }
 
     fn branch() -> Item {
-        let mut item = Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"acme/repo".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
         item.id = "item-7".into();
         item.name = Some("Fix the fence".into());
         item.checkout = Some(ItemCheckout {
@@ -926,8 +929,8 @@ mod tests {
             additions: 1,
             deletions: 0,
             changed_files: 1,
-            repo_full_name: "acme/repo".into(),
-            head_repo_full_name: Some("acme/repo".into()),
+            repo: "acme/repo".parse().unwrap(),
+            head_repo: Some("acme/repo".parse().unwrap()),
             updated_at: None,
             review_requested: false,
             checks: None,

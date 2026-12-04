@@ -127,32 +127,45 @@ pub enum RepoKeyError {
 
 /// Canonical repository identity: a lowercase host paired with an
 /// arbitrary-depth forge path.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(try_from = "RawRepoKey")]
-pub struct RepoKey {
-    host: String,
-    #[serde(serialize_with = "serialize_path")]
-    path: Ascii<String>,
-}
+pub struct RepoKey(Ascii<String>);
 
-fn serialize_path<S: serde::Serializer>(
-    path: &Ascii<String>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(path)
+impl Serialize for RepoKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.canonical())
+    }
 }
 
 #[derive(Deserialize)]
-struct RawRepoKey {
-    host: String,
-    path: String,
+#[serde(untagged)]
+enum RawRepoKey {
+    Identity(String),
+    Parts { host: String, path: String },
 }
 
 impl TryFrom<RawRepoKey> for RepoKey {
     type Error = RepoKeyError;
 
     fn try_from(raw: RawRepoKey) -> Result<Self, Self::Error> {
-        Self::new(&raw.host, &raw.path)
+        match raw {
+            RawRepoKey::Identity(raw) => Self::parse_identity(&raw),
+            RawRepoKey::Parts { host, path } => Self::new(&host, &path),
+        }
+    }
+}
+
+impl std::str::FromStr for RepoKey {
+    type Err = RepoKeyError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse_identity(raw)
+    }
+}
+
+impl AsRef<str> for RepoKey {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -160,8 +173,13 @@ impl RepoKey {
     /// Construct a validated key, retaining the path spelling used by the forge.
     pub fn new(host: &str, path: &str) -> Result<Self, RepoKeyError> {
         let host = Self::normalize_host(host)?;
-        let path = Ascii::new(normalize_path(path, &host)?);
-        Ok(Self { host, path })
+        let path = normalize_path(path, &host)?;
+        Ok(Self(Ascii::new(format!("{host}/{path}"))))
+    }
+
+    /// Host-qualified identity with the repository's original path spelling.
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 
     /// Normalize a DNS name, IPv4 address, or bracketed IPv6 address and optional port.
@@ -235,14 +253,20 @@ impl RepoKey {
 
     /// The historical full-name spelling stored by older clients and caches.
     pub fn legacy_full_name(&self) -> String {
-        if self.host == GITHUB_COM
+        self.display_name().to_owned()
+    }
+
+    /// Public GitHub slugs retain their familiar spelling. Other hosts and
+    /// the hosted GitHub owner named "local" require their qualifier.
+    pub fn display_name(&self) -> &str {
+        if self.host() == GITHUB_COM
             && !self
                 .namespace()
                 .is_some_and(|ns| ns.eq_ignore_ascii_case(LOCAL_HOST))
         {
-            self.path.to_string()
+            self.path()
         } else {
-            self.to_string()
+            self.as_str()
         }
     }
 
@@ -257,38 +281,44 @@ impl RepoKey {
     }
 
     pub fn host(&self) -> &str {
-        &self.host
+        self.as_str()
+            .split_once('/')
+            .expect("validated repository key")
+            .0
     }
 
     pub fn path(&self) -> &str {
-        &self.path
+        self.as_str()
+            .split_once('/')
+            .expect("validated repository key")
+            .1
     }
 
     pub fn is_local(&self) -> bool {
-        self.host == LOCAL_HOST
+        self.host() == LOCAL_HOST
     }
 
     /// Canonical `<host>/<path>` representation used in caches and logs.
     pub fn canonical(&self) -> String {
-        format!("{}/{}", self.host, self.path.to_ascii_lowercase())
+        self.as_str().to_ascii_lowercase()
     }
 
     /// Final path segment, e.g. `"blob-gateway-worker"` from
     /// `"org/storage/r2/blob-gateway-worker"`.
     pub fn leaf_name(&self) -> &str {
-        self.path.rsplit('/').next().unwrap_or(&self.path)
+        self.path().rsplit('/').next().unwrap_or(self.path())
     }
 
     /// Everything before the final path segment, or `None` for single-segment
     /// local repository keys.
     pub fn namespace(&self) -> Option<&str> {
-        self.path.rsplit_once('/').map(|(ns, _)| ns)
+        self.path().rsplit_once('/').map(|(ns, _)| ns)
     }
 
     /// Collision-free, filesystem-safe slug for worktree and home directories.
     pub fn fs_slug(&self) -> String {
-        let host = utf8_percent_encode(&self.host, SLUG_ENCODE_SET);
-        let folded = self.path.to_ascii_lowercase();
+        let host = utf8_percent_encode(self.host(), SLUG_ENCODE_SET);
+        let folded = self.path().to_ascii_lowercase();
         let path = utf8_percent_encode(&folded, SLUG_ENCODE_SET);
         let slug = format!("{host}__{path}");
         if slug.len() <= 120 {
@@ -303,7 +333,7 @@ impl RepoKey {
 
 impl fmt::Display for RepoKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.host, self.path)
+        f.write_str(self.as_str())
     }
 }
 
@@ -319,6 +349,18 @@ fn valid_dns_label(label: &str) -> bool {
 
 fn normalize_path(raw: &str, host: &str) -> Result<String, RepoKeyError> {
     let invalid = || RepoKeyError::InvalidPath(raw.to_owned());
+    // A local identity comes from the checkout's name, not a remote URL.
+    // In particular "Notes.git" and "Notes" can be separate local roots.
+    if host == LOCAL_HOST {
+        if matches!(raw, "" | "." | "..")
+            || raw
+                .chars()
+                .any(|c| matches!(c, '/' | '\\') || c.is_control())
+        {
+            return Err(invalid());
+        }
+        return Ok(raw.to_owned());
+    }
     let path = raw.trim_matches('/');
     let path = if path
         .get(path.len().saturating_sub(4)..)
@@ -345,7 +387,6 @@ fn normalize_path(raw: &str, host: &str) -> Result<String, RepoKeyError> {
         count += 1;
     }
     if match host {
-        LOCAL_HOST => count != 1,
         GITHUB_COM => count != 2,
         _ => count < 2,
     } {
@@ -663,6 +704,71 @@ mod tests {
     }
 
     #[test]
+    fn repository_wire_keys_accept_legacy_names_and_objects_and_write_canonical_strings() {
+        let expected = RepoKey::github("Team/Project").unwrap();
+        for legacy in [
+            serde_json::json!("Team/Project"),
+            serde_json::json!("GitHub.Com/Team/Project"),
+            serde_json::json!({"host": "github.com", "path": "Team/Project"}),
+        ] {
+            let decoded: RepoKey = serde_json::from_value(legacy).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(decoded.as_str(), "github.com/Team/Project");
+            assert_eq!(decoded.display_name(), "Team/Project");
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                "github.com/team/project"
+            );
+        }
+        let foreign: RepoKey =
+            serde_json::from_value(serde_json::json!("ghe.corp/Team/Project")).unwrap();
+        assert_ne!(foreign, expected);
+        for bad in ["x", "a//b", "ghe.corp/a/../c"] {
+            assert!(serde_json::from_value::<RepoKey>(serde_json::json!(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn local_names_round_trip_without_remote_suffix_or_escape_aliases() {
+        let mut keys = std::collections::HashSet::new();
+        let mut slugs = std::collections::HashSet::new();
+        for name in [
+            "My Repo",
+            "My Repo.git",
+            "My%20Repo",
+            "My#Repo",
+            "My-Repo",
+            ".git",
+            "Équipe",
+        ] {
+            let key = RepoKey::local(name).unwrap();
+            assert_eq!(key.path(), name);
+            assert_eq!(
+                RepoKey::parse_identity(&format!("Local/{name}")).unwrap(),
+                key
+            );
+            let object = serde_json::json!({"host":"local", "path":name});
+            assert_eq!(serde_json::from_value::<RepoKey>(object).unwrap(), key);
+            let json = serde_json::to_string(&key).unwrap();
+            assert_eq!(serde_json::from_str::<RepoKey>(&json).unwrap(), key);
+            assert!(slugs.insert(key.fs_slug()));
+            assert!(keys.insert(key));
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../notes",
+            "/notes",
+            "two/names",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(RepoKey::local(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn repo_key_rejects_traversal_and_malformed_inputs() {
         for (host, path) in [
             ("", "a/b"),
@@ -793,7 +899,7 @@ mod tests {
         assert_eq!(key.canonical(), lowercase.canonical());
         assert_eq!(key.fs_slug(), lowercase.fs_slug());
         assert_eq!(key.legacy_full_name(), "gitlab/Group.Sub/App");
-        assert_eq!(serde_json::to_value(&key).unwrap()["path"], "Group.Sub/App");
+        assert_eq!(serde_json::to_value(&key).unwrap(), "gitlab/group.sub/app");
         assert_eq!(HashSet::from([key.clone(), lowercase.clone()]).len(), 1);
         assert_eq!(BTreeSet::from([key, lowercase]).len(), 1);
         assert_eq!(

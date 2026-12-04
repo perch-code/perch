@@ -1118,8 +1118,10 @@ mod tests {
     #[test]
     fn show_whole_is_the_open_tabs_alone_and_goes_with_the_tab() {
         let state = ReviewState::new();
-        let mut item =
-            perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = "wt".into();
         state.item.set(Some(Arc::new(item)));
 

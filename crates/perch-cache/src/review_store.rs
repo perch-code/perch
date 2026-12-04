@@ -3012,7 +3012,7 @@ mod tests {
     }
 
     fn insert_item(cache: &Cache, id: &str) {
-        let mut item = Item::new("acme/widgets", stamp(0));
+        let mut item = Item::new(&"acme/widgets".parse().unwrap(), stamp(0));
         item.id = id.into();
         item.checkout = Some(Checkout {
             branch: format!("feature-{id}"),

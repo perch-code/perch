@@ -1,6 +1,6 @@
 //! Filesystem operations for the live knowledge archive.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write as _};
@@ -151,6 +151,75 @@ pub fn child_dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
     }
     children.sort_unstable();
     Ok(children)
+}
+
+/// Recognize the repository overview written by the exporter. Both item and
+/// repository directories have INDEX.md, including in the old nested layout.
+pub fn has_repository_index(path: &Path) -> bool {
+    const HEADER: &[u8] = b"# Perch items\n\n- `";
+    let read = || -> io::Result<bool> {
+        let dir = open_directory(path, false)?;
+        let fd = fs::openat(
+            &dir,
+            "INDEX.md",
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        if FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
+            return Ok(false);
+        }
+        let mut header = [0; HEADER.len()];
+        File::from(fd).read_exact(&mut header)?;
+        Ok(header == HEADER)
+    };
+    read().unwrap_or(false)
+}
+
+/// Check the on-disk layout before sharing an archive that may predate
+/// repository isolation. An unexpected entry could belong to a nested forge
+/// repository. Walk with the same descriptor-relative symlink checks as sync.
+pub fn contains_only_archive_items(dir: &Path, items: &HashSet<&Path>) -> bool {
+    let Ok(root) = open_directory(dir, false) else {
+        return false;
+    };
+    let mut dirs = HashSet::new();
+    let mut conversations = HashSet::new();
+    for item in items {
+        dirs.extend(item.ancestors().map(Path::to_owned));
+        for subdir in ["private", "threads"] {
+            let path = item.join(subdir);
+            dirs.insert(path.clone());
+            conversations.insert(path);
+        }
+    }
+    walk_tree(&root, Path::new(""), &mut |path, kind| {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        if name == "INDEX.md" && items.contains(parent) && has_repository_index(&dir.join(parent)) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let owned = match kind {
+            Some(FileType::Directory) => dirs.contains(path),
+            Some(FileType::RegularFile) => {
+                path == Path::new("INDEX.md")
+                    || (items.contains(parent)
+                        && matches!(
+                            name,
+                            "INDEX.md" | "findings.md" | "checks.md" | "conversation.md"
+                        ))
+                    || (conversations.contains(parent)
+                        && name.ends_with(".md")
+                        && name != "INDEX.md")
+            }
+            _ => false,
+        };
+        if owned {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    })
+    .is_ok()
 }
 
 /// Why an external source can't be shared with a run, without creating or

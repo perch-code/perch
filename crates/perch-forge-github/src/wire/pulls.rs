@@ -119,7 +119,10 @@ pub struct MilestoneRef {
 }
 
 impl PullPayload {
-    pub fn into_pull_request(self, fallback_repo: &str) -> PullRequest {
+    pub fn into_pull_request(
+        self,
+        fallback_repo: &perch_core::RepoKey,
+    ) -> Result<PullRequest, perch_core::RepoKeyError> {
         let (author_login, author_avatar_url) = self
             .user
             .map(|u| (u.login, u.avatar_url))
@@ -127,28 +130,30 @@ impl PullPayload {
 
         // The base repo is the one to clone: a pull request from a fork has a
         // different head repo, but `refs/pull/N/head` lives on the base.
-        let repo_full_name = self
+        let key = |r: &RepoRef| crate::wire::repo_key(fallback_repo.host(), &r.full_name);
+        let repo = self
             .base
             .repo
             .as_ref()
-            .map(|r| r.full_name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| fallback_repo.to_string());
-
-        let head_repo_full_name = self
+            .filter(|r| !r.full_name.is_empty())
+            .map(key)
+            .transpose()?
+            .unwrap_or_else(|| fallback_repo.clone());
+        let head_repo = self
             .head
             .repo
             .as_ref()
-            .map(|r| r.full_name.clone())
-            .filter(|n| !n.is_empty());
+            .filter(|r| !r.full_name.is_empty())
+            .map(key)
+            .transpose()?;
 
-        PullRequest {
+        Ok(PullRequest {
             number: self.number,
             title: self.title,
             html_url: self.html_url,
             author_login,
             author_avatar_url,
-            head_repo_full_name,
+            head_repo,
             head_sha: self.head.sha,
             head_ref: self.head.ref_name,
             base_sha: self.base.sha,
@@ -159,7 +164,7 @@ impl PullPayload {
             additions: self.additions,
             deletions: self.deletions,
             changed_files: self.changed_files,
-            repo_full_name,
+            repo,
             updated_at: self.updated_at,
             review_requested: !self.requested_reviewers.is_empty()
                 || !self.requested_teams.is_empty(),
@@ -186,7 +191,7 @@ impl PullPayload {
                 })
                 .collect(),
             assignees: self.assignees.into_iter().map(|u| u.login).collect(),
-        }
+        })
     }
 }
 
@@ -1032,7 +1037,9 @@ mod tests {
     #[test]
     fn a_pull_request_payload_maps_to_what_a_checkout_needs() {
         let payload: PullPayload = serde_json::from_str(SAMPLE).unwrap();
-        let pr = payload.into_pull_request("fallback/repo");
+        let pr = payload
+            .into_pull_request(&perch_core::RepoKey::github("fallback/repo").unwrap())
+            .unwrap();
 
         assert_eq!(pr.number, 2091);
         assert_eq!(pr.html_url, "https://github.com/slatedb/slatedb/pull/2091");
@@ -1047,16 +1054,20 @@ mod tests {
     fn a_fork_still_clones_the_base_repository() {
         // refs/pull/N/head lives on the base repo, not the contributor's fork.
         let payload: PullPayload = serde_json::from_str(SAMPLE).unwrap();
-        let pr = payload.into_pull_request("fallback/repo");
-        assert_eq!(pr.repo_full_name, "slatedb/slatedb");
+        let pr = payload
+            .into_pull_request(&perch_core::RepoKey::github("fallback/repo").unwrap())
+            .unwrap();
+        assert_eq!(pr.repo.path(), "slatedb/slatedb");
     }
 
     #[test]
     fn a_missing_base_repo_falls_back_to_the_notification_repository() {
         let json = SAMPLE.replace(r#", "repo": { "full_name": "slatedb/slatedb" }"#, "");
         let payload: PullPayload = serde_json::from_str(&json).unwrap();
-        let pr = payload.into_pull_request("slatedb/slatedb");
-        assert_eq!(pr.repo_full_name, "slatedb/slatedb");
+        let pr = payload
+            .into_pull_request(&perch_core::RepoKey::github("slatedb/slatedb").unwrap())
+            .unwrap();
+        assert_eq!(pr.repo.path(), "slatedb/slatedb");
     }
 
     #[test]
@@ -1066,7 +1077,9 @@ mod tests {
             "",
         );
         let payload: PullPayload = serde_json::from_str(&json).unwrap();
-        let pr = payload.into_pull_request("a/b");
+        let pr = payload
+            .into_pull_request(&perch_core::RepoKey::github("a/b").unwrap())
+            .unwrap();
         assert_eq!(pr.author_login, "");
     }
 
@@ -1076,7 +1089,9 @@ mod tests {
             .replace(r#""state": "open""#, r#""state": "closed""#)
             .replace(r#""merged": false"#, r#""merged": true"#);
         let payload: PullPayload = serde_json::from_str(&json).unwrap();
-        let pr = payload.into_pull_request("a/b");
+        let pr = payload
+            .into_pull_request(&perch_core::RepoKey::github("a/b").unwrap())
+            .unwrap();
         assert!(!pr.is_open());
         assert!(pr.merged);
     }
@@ -1084,7 +1099,9 @@ mod tests {
     #[test]
     fn the_fields_the_header_shows_are_read_when_present_and_empty_when_not() {
         let bare: PullPayload = serde_json::from_str(SAMPLE).unwrap();
-        let pr = bare.into_pull_request("a/b");
+        let pr = bare
+            .into_pull_request(&perch_core::RepoKey::github("a/b").unwrap())
+            .unwrap();
         assert_eq!(pr.merged_at, None);
         assert_eq!(pr.merged_by, None);
         assert_eq!(pr.closed_at, None);
@@ -1102,7 +1119,9 @@ mod tests {
             "milestone": { "title": "0.9", "number": 4 },"#,
         );
         let payload: PullPayload = serde_json::from_str(&json).unwrap();
-        let pr = payload.into_pull_request("a/b");
+        let pr = payload
+            .into_pull_request(&perch_core::RepoKey::github("a/b").unwrap())
+            .unwrap();
         assert_eq!(pr.merged_at, Some("2026-09-17T15:00:00Z".parse().unwrap()));
         assert_eq!(pr.merged_by.as_deref(), Some("rohan"));
         assert_eq!(pr.closed_at, Some("2026-09-17T15:00:00Z".parse().unwrap()));
@@ -1120,7 +1139,9 @@ mod tests {
     #[test]
     fn a_snapshot_written_before_the_header_fields_still_loads() {
         let payload: PullPayload = serde_json::from_str(SAMPLE).unwrap();
-        let pr = payload.into_pull_request("a/b");
+        let pr = payload
+            .into_pull_request(&perch_core::RepoKey::github("a/b").unwrap())
+            .unwrap();
         let mut old: serde_json::Value = serde_json::to_value(&pr).unwrap();
         for field in [
             "html_url",

@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
+use perch_core::RepoKey;
 use serde::Deserialize;
 
 use crate::model::{Participant, SubjectKind, SubjectSnapshot, SubjectState, Thread};
@@ -24,7 +25,7 @@ const PARTICIPANTS: usize = 3;
 /// and what is needed to read the answer back.
 pub(crate) struct SubjectLook {
     /// Each repository's name, in alias order: `r0`, `r1`, ...
-    repos: Vec<String>,
+    repos: Vec<RepoKey>,
     /// The threads about each subject, by repository alias index and
     /// number: their ids and `updated_at`s, which stamp the snapshot.
     /// None about a subject asked after for an item or a search hit.
@@ -184,7 +185,7 @@ fragment subject on IssueOrPullRequest {
 impl SubjectLook {
     /// The look at the pull requests and the issues among `threads`, or
     /// `None` when there is nothing among them to ask after.
-    pub(crate) fn new(threads: &[Thread]) -> Option<Self> {
+    pub(crate) fn new(host: &str, threads: &[Thread]) -> Option<Self> {
         let mut look = Self::empty();
         for thread in threads {
             if !matches!(
@@ -196,7 +197,8 @@ impl SubjectLook {
             let Some(number) = thread.number_hint() else {
                 continue;
             };
-            if let Some(stamps) = look.add(&thread.repository.full_name, number) {
+            let repo = &thread.repository.key;
+            if let Some(stamps) = look.add(host, repo, number) {
                 stamps.push((thread.id.clone(), thread.updated_at));
             }
         }
@@ -206,12 +208,10 @@ impl SubjectLook {
     /// The look at pull requests and issues named by repository and
     /// number, for rows that are not notifications: items and search
     /// hits. `None` when there is nothing to ask after.
-    pub(crate) fn of_subjects<'a>(
-        subjects: impl IntoIterator<Item = (&'a str, u64)>,
-    ) -> Option<Self> {
+    pub(crate) fn of_subjects(host: &str, subjects: &[(RepoKey, u64)]) -> Option<Self> {
         let mut look = Self::empty();
         for (repo, number) in subjects {
-            look.add(repo, number);
+            look.add(host, repo, *number);
         }
         look.or_none()
     }
@@ -227,14 +227,20 @@ impl SubjectLook {
         (!self.threads.is_empty()).then_some(self)
     }
 
-    /// Ask after `number` in `name`, and the threads about it. `None` for
-    /// a name that is not `owner/repo`.
-    fn add(&mut self, name: &str, number: u64) -> Option<&mut Vec<(String, Timestamp)>> {
-        crate::client::github_repo_slug(name)?;
-        let repo = match self.repos.iter().position(|r| r == name) {
+    /// Only this client's GitHub repositories can be queried in one batch.
+    fn add(
+        &mut self,
+        host: &str,
+        key: &RepoKey,
+        number: u64,
+    ) -> Option<&mut Vec<(String, Timestamp)>> {
+        if !key.host().eq_ignore_ascii_case(host) || key.path().split('/').count() != 2 {
+            return None;
+        }
+        let repo = match self.repos.iter().position(|r| r == key) {
             Some(i) => i,
             None => {
-                self.repos.push(name.to_string());
+                self.repos.push(key.clone());
                 self.repos.len() - 1
             }
         };
@@ -258,10 +264,8 @@ impl SubjectLook {
             numbers.entry(repo).or_default().push(number);
         }
         let mut query = String::from("query {\n");
-        for (i, name) in self.repos.iter().enumerate() {
-            let Some((owner, repo)) =
-                crate::client::github_repo_slug(name).and_then(|s| s.split_once('/'))
-            else {
+        for (i, key) in self.repos.iter().enumerate() {
+            let Some((owner, repo)) = key.path().split_once('/') else {
                 continue;
             };
             let mut numbers = numbers.remove(&i).unwrap_or_default();
@@ -359,7 +363,7 @@ impl SubjectLook {
 
     /// The state of each subject the answer holds, by repository and
     /// number.
-    pub(crate) fn states(&self, data: SubjectLookData) -> Vec<((String, u64), SubjectState)> {
+    pub(crate) fn states(&self, data: SubjectLookData) -> Vec<((RepoKey, u64), SubjectState)> {
         self.nodes(data)
             .into_iter()
             .filter_map(|(repo, number, node)| {
@@ -373,7 +377,7 @@ impl SubjectLook {
     pub(crate) fn participants(
         &self,
         data: SubjectLookData,
-    ) -> Vec<((String, u64), Vec<Participant>)> {
+    ) -> Vec<((RepoKey, u64), Vec<Participant>)> {
         self.nodes(data)
             .into_iter()
             .map(|(repo, number, node)| ((self.repos[repo].clone(), number), participants(&node)))
@@ -472,7 +476,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: repo.into(),
+                key: perch_core::RepoKey::parse_identity(repo).unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -490,9 +494,9 @@ mod tests {
             // Nothing to ask after: no number, or no one who opened it.
             thread("4", "slatedb/slatedb", SubjectKind::PullRequest, None),
             thread("5", "slatedb/slatedb", SubjectKind::CheckSuite, Some(9)),
-            thread("6", "not-a-repository", SubjectKind::Issue, Some(1)),
+            thread("6", "other.example/owner/repo", SubjectKind::Issue, Some(1)),
         ];
-        let look = SubjectLook::new(&threads).unwrap();
+        let look = SubjectLook::new(perch_core::GITHUB_COM, &threads).unwrap();
         let query = look.query();
         assert!(
             query.contains(
@@ -523,8 +527,12 @@ mod tests {
 
     #[test]
     fn a_look_at_states_asks_only_the_state_and_reads_it_back() {
-        let look =
-            SubjectLook::of_subjects([("a/b", 7), ("a/b", 8), ("c/d", 9), ("c/d", 10)]).unwrap();
+        let look = SubjectLook::of_subjects(
+            perch_core::GITHUB_COM,
+            &[("A/b", 7), ("github.com/a/B", 8), ("c/d", 9), ("C/D", 10)]
+                .map(|(s, n)| (RepoKey::parse_identity(s).unwrap(), n)),
+        )
+        .unwrap();
         let query = look.state_query();
         assert!(
             query.contains("n7: issueOrPullRequest(number: 7) { ...subject }"),
@@ -545,9 +553,12 @@ mod tests {
         assert_eq!(
             states,
             [
-                (("a/b".to_string(), 7), SubjectState::PrMerged),
-                (("c/d".to_string(), 9), SubjectState::PrDraft),
-                (("c/d".to_string(), 10), SubjectState::IssueClosed),
+                ((RepoKey::github("a/b").unwrap(), 7), SubjectState::PrMerged),
+                ((RepoKey::github("c/d").unwrap(), 9), SubjectState::PrDraft),
+                (
+                    (RepoKey::github("c/d").unwrap(), 10),
+                    SubjectState::IssueClosed
+                ),
             ]
         );
     }
@@ -558,8 +569,8 @@ mod tests {
             thread("1", "a/b", SubjectKind::CheckSuite, None),
             thread("2", "a/b", SubjectKind::Release, Some(3)),
         ];
-        assert!(SubjectLook::new(&threads).is_none());
-        assert!(SubjectLook::new(&[]).is_none());
+        assert!(SubjectLook::new(perch_core::GITHUB_COM, &threads).is_none());
+        assert!(SubjectLook::new(perch_core::GITHUB_COM, &[]).is_none());
     }
 
     #[test]
@@ -571,7 +582,7 @@ mod tests {
             thread("4", "criccomini/perch", SubjectKind::Issue, Some(7)),
             thread("5", "gone/repository", SubjectKind::Issue, Some(1)),
         ];
-        let look = SubjectLook::new(&threads).unwrap();
+        let look = SubjectLook::new(perch_core::GITHUB_COM, &threads).unwrap();
         let data: SubjectLookData = serde_json::from_str(
             r#"{
               "r0": {
@@ -720,8 +731,14 @@ mod tests {
     /// and answered the same way.
     #[test]
     fn subjects_are_asked_after_by_repository_and_number() {
-        let look =
-            SubjectLook::of_subjects([("slatedb/slatedb", 2084), ("not-a-repository", 1)]).unwrap();
+        let look = SubjectLook::of_subjects(
+            perch_core::GITHUB_COM,
+            &[
+                (RepoKey::github("slatedb/slatedb").unwrap(), 2084),
+                (RepoKey::new("other.example", "org/repo").unwrap(), 1),
+            ],
+        )
+        .unwrap();
         let query = look.query();
         assert!(
             query.contains("n2084: issueOrPullRequest(number: 2084)"),
@@ -740,14 +757,18 @@ mod tests {
         assert_eq!(
             look.participants(data),
             vec![(
-                ("slatedb/slatedb".to_string(), 2084),
+                (RepoKey::github("slatedb/slatedb").unwrap(), 2084),
                 vec![Participant {
                     login: "someone".into(),
                     avatar_url: "https://avatars/2".into()
                 }]
             )]
         );
-        assert!(SubjectLook::of_subjects([("local", 3)]).is_none());
+        assert!(SubjectLook::of_subjects(
+            perch_core::GITHUB_COM,
+            &[(RepoKey::local("checkout").unwrap(), 3)]
+        )
+        .is_none());
     }
 
     #[test]

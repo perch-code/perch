@@ -1962,7 +1962,10 @@ mod tests {
         use perch_core::Item;
         let state = ReviewState::new();
         let item = |id: &str| {
-            let mut item = Item::new("slatedb/slatedb", "2026-09-22T09:00:00Z".parse().unwrap());
+            let mut item = Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-22T09:00:00Z".parse().unwrap(),
+            );
             item.id = id.into();
             Some(Arc::new(item))
         };
@@ -2026,7 +2029,7 @@ mod window {
         let app = AppState::new();
         let state = ReviewState::new();
         let now = "2026-09-22T09:00:00Z".parse().unwrap();
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "wt".into();
         item.checkout = Some(ItemCheckout {
             branch: "perch/pr-812".into(),

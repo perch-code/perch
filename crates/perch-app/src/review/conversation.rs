@@ -798,7 +798,7 @@ fn card_view(
                 let item = i.as_deref()?;
                 Some((
                     item.subject.as_ref()?.number(),
-                    crate::ui::items::github_url(item)?,
+                    crate::ui::items::github_url(app, item)?,
                 ))
             });
             cards::event_row(
@@ -925,9 +925,9 @@ mod tests {
             additions: 12,
             deletions: 3,
             changed_files: 1,
-            repo_full_name: "criccomini/perch".into(),
+            repo: "criccomini/perch".parse().unwrap(),
             html_url: "https://github.com/criccomini/perch/pull/57".into(),
-            head_repo_full_name: None,
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -1159,7 +1159,7 @@ mod tests {
         let state = ReviewState::new();
         let pr = pull();
         let now = at("2026-09-18T09:59:00Z");
-        let mut item = Item::new("criccomini/perch", now);
+        let mut item = Item::new(&"criccomini/perch".parse().unwrap(), now);
         item.id = "wt".into();
         item.subject = Some(ItemSubject::PullRequest(pr.clone()));
         item.checkout = Some(ItemCheckout {
@@ -2772,7 +2772,7 @@ mod tests {
             })
             .collect();
         let now = at("2026-09-18T09:59:00Z");
-        let mut item = Item::new("criccomini/perch", now);
+        let mut item = Item::new(&"criccomini/perch".parse().unwrap(), now);
         item.id = "wt".into();
         item.subject = Some(ItemSubject::PullRequest(pr.clone()));
         state.item.set(Some(Arc::new(item)));
@@ -2908,7 +2908,7 @@ mod tests {
             event(
                 PullEventKind::CrossReferenced {
                     reference: perch_core::Reference {
-                        repo_full_name: "slatedb/slatedb".into(),
+                        repo: "slatedb/slatedb".parse().unwrap(),
                         number: 2098,
                         title: "Use remote_seq".into(),
                         pull: true,
@@ -3860,7 +3860,7 @@ mod tests {
                     comments: 1,
                     created_at: None,
                     updated_at: at("2026-09-16T11:40:00Z"),
-                    repo_full_name: "criccomini/perch".into(),
+                    repo: "criccomini/perch".parse().unwrap(),
                 })));
             });
         let comment = find(harness.root_id(), "card:comment").unwrap();
@@ -4847,7 +4847,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "criccomini/perch".into(),
+                key: "criccomini/perch".parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,

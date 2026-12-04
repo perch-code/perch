@@ -26,10 +26,8 @@ pub fn can_start_work(item: &Item) -> bool {
         return false;
     }
     match &item.subject {
-        Some(ItemSubject::Issue(_)) => !perch_core::is_local(&item.repo_full_name),
-        Some(ItemSubject::PullRequest(pr)) => {
-            !pr.merged && !perch_core::is_local(&item.repo_full_name)
-        }
+        Some(ItemSubject::Issue(_)) => !item.repo.is_local(),
+        Some(ItemSubject::PullRequest(pr)) => !pr.merged && !item.repo.is_local(),
         None => item.checkout.is_some(),
     }
 }
@@ -60,7 +58,7 @@ pub fn start_work_on_thread(app: AppState, backend: &Backend, thread: &Thread) {
     let Some((kind, number)) = thread_subject(thread) else {
         return;
     };
-    let navigation_id = backend.start_work_on_subject(&thread.repository.full_name, kind, number);
+    let navigation_id = backend.start_work_on_subject(&thread.repository.key, kind, number);
     app.begin_open("Cutting a branch", navigation_id);
 }
 
@@ -245,7 +243,7 @@ mod tests {
     fn work_starts_from_anything_with_something_to_cut_from() {
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
         let mut pr = crate::review::header::tests::pull_request(812);
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.subject = Some(ItemSubject::PullRequest(pr.clone()));
         assert!(can_start_work(&item), "an open pull request");
         pr.merged = true;
@@ -260,7 +258,7 @@ mod tests {
         item.archived_at = Some(now);
         assert!(!can_start_work(&item), "nothing archived");
 
-        let branch = Item::new("slatedb/slatedb", now);
+        let branch = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         assert!(!can_start_work(&branch), "a branch row with no checkout");
     }
 }

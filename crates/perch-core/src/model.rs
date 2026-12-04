@@ -1,5 +1,6 @@
 //! Notification threads and their cached item and workflow snapshots.
 
+use crate::RepoKey;
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -68,17 +69,12 @@ impl Thread {
     /// Whether the thread is the notification about the given pull
     /// request or issue: the one viewing it reads, whichever row it was
     /// opened from, and whose unread state that row shows.
-    pub fn is_about(&self, repo_full_name: &str, kind: ItemKind, number: u64) -> bool {
+    pub fn is_about(&self, repo: &RepoKey, kind: ItemKind, number: u64) -> bool {
         let same_kind = match kind {
             ItemKind::PullRequest => self.subject.kind == SubjectKind::PullRequest,
             ItemKind::Issue => self.subject.kind == SubjectKind::Issue,
         };
-        same_kind
-            && self
-                .repository
-                .full_name
-                .eq_ignore_ascii_case(repo_full_name)
-            && self.number_hint() == Some(number)
+        same_kind && &self.repository.key == repo && self.number_hint() == Some(number)
     }
 
     /// Whether the subject wants looking at: a pull request or an issue
@@ -316,7 +312,8 @@ impl<'de> Deserialize<'de> for SubjectKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Repository {
-    pub full_name: String,
+    #[serde(alias = "full_name")]
+    pub key: RepoKey,
     /// Stored under the historical cache key `owner`.
     #[serde(rename = "owner", default, deserialize_with = "cached_owner_avatar")]
     pub owner_avatar_url: String,
@@ -593,27 +590,59 @@ mod tests {
     #[test]
     fn a_thread_is_about_its_subject_by_repository_kind_and_number() {
         let issue = thread_with_url(Some("https://api.github.com/repos/a/b/issues/42"));
-        assert!(issue.is_about("a/b", ItemKind::Issue, 42));
+        assert!(issue.is_about(
+            &RepoKey::parse_identity("a/b").unwrap(),
+            ItemKind::Issue,
+            42
+        ));
         assert!(
-            issue.is_about("A/B", ItemKind::Issue, 42),
+            issue.is_about(
+                &RepoKey::parse_identity("A/B").unwrap(),
+                ItemKind::Issue,
+                42
+            ),
             "as GitHub spells it, or not"
         );
         assert!(
-            !issue.is_about("a/b", ItemKind::PullRequest, 42),
+            !issue.is_about(
+                &RepoKey::parse_identity("a/b").unwrap(),
+                ItemKind::PullRequest,
+                42
+            ),
             "a pull request is not the issue"
         );
-        assert!(!issue.is_about("a/b", ItemKind::Issue, 43));
-        assert!(!issue.is_about("a/c", ItemKind::Issue, 42));
+        assert!(!issue.is_about(
+            &RepoKey::parse_identity("a/b").unwrap(),
+            ItemKind::Issue,
+            43
+        ));
+        assert!(!issue.is_about(
+            &RepoKey::parse_identity("a/c").unwrap(),
+            ItemKind::Issue,
+            42
+        ));
 
         let mut pull = thread_with_url(Some("https://api.github.com/repos/a/b/pulls/42"));
         pull.subject.kind = SubjectKind::PullRequest;
-        assert!(pull.is_about("a/b", ItemKind::PullRequest, 42));
-        assert!(!pull.is_about("a/b", ItemKind::Issue, 42));
+        assert!(pull.is_about(
+            &RepoKey::parse_identity("a/b").unwrap(),
+            ItemKind::PullRequest,
+            42
+        ));
+        assert!(!pull.is_about(
+            &RepoKey::parse_identity("a/b").unwrap(),
+            ItemKind::Issue,
+            42
+        ));
 
         // A subject with no number is about nothing an item can be.
         let mut run = thread_with_url(None);
         run.subject.kind = SubjectKind::CheckSuite;
-        assert!(!run.is_about("a/b", ItemKind::PullRequest, 42));
+        assert!(!run.is_about(
+            &RepoKey::parse_identity("a/b").unwrap(),
+            ItemKind::PullRequest,
+            42
+        ));
     }
 
     #[test]
@@ -673,7 +702,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "a/b".into(),
+                key: RepoKey::parse_identity("a/b").unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,

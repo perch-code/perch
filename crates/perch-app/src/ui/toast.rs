@@ -155,12 +155,8 @@ fn destination(
     Rc::new(move || {
         state.dismiss_toast(token);
         match &open {
-            ToastOpen::Subject {
-                repo_full_name,
-                kind,
-                number,
-            } => {
-                let navigation_id = backend.open_subject(repo_full_name, *kind, *number);
+            ToastOpen::Subject { repo, kind, number } => {
+                let navigation_id = backend.open_subject(repo, *kind, *number);
                 state.begin_open(
                     match kind {
                         perch_core::ItemKind::PullRequest => "Reading the pull request",
@@ -405,7 +401,11 @@ fn always_trust(state: AppState, ask: TrustAsk) -> impl IntoView {
             true => Checked::Full,
             false => Checked::Empty,
         };
-        let words = format!("Always trust {} in {}", kind.name(), ask.repo);
+        let words = format!(
+            "Always trust {} in {}",
+            kind.name(),
+            ask.repo.display_name()
+        );
         Stack::horizontal((
             widgets::checkbox(ticked, toggle),
             Label::new(words.clone()).style(|s| {
@@ -602,7 +602,7 @@ mod tests {
         let view = crate::ui::app_view(state, review, Rc::new(backend));
         let mut harness = HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut item = perch_core::Item::new("slatedb/slatedb", now);
+        let mut item = perch_core::Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "pr".into();
         item.subject = Some(perch_core::ItemSubject::PullRequest(
             crate::review::header::tests::pull_request(812),
@@ -768,7 +768,7 @@ mod tests {
             harness.paint();
         };
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
-        let mut item = perch_core::Item::new("slatedb/slatedb", now);
+        let mut item = perch_core::Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "pr".into();
         item.subject = Some(perch_core::ItemSubject::PullRequest(
             crate::review::header::tests::pull_request(2125),

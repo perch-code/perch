@@ -6,6 +6,7 @@ use super::{Cache, CacheError};
 use perch_core::discussion::Discussion;
 use perch_core::history::HistorySubject;
 use perch_core::items::{Subject, SubjectKind};
+use perch_core::RepoKey;
 
 pub(super) const HISTORY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS history_subjects (
@@ -24,10 +25,35 @@ pub const HISTORY_SUBJECT_ID_PREFIX: &str = "github-history:";
 /// Stable archive change key for an imported issue or pull request.
 /// GitHub numbers issues and pull requests in a single sequence.
 pub fn history_subject_id(repo: &str, number: u64) -> String {
+    // Preserve keys written before repository names acquired a host. Both
+    // public GitHub spellings must still open the same archive snapshot.
+    let parsed = RepoKey::parse_identity(repo).ok();
+    let repo = parsed.as_ref().map_or(repo, RepoKey::display_name);
     format!(
         "{HISTORY_SUBJECT_ID_PREFIX}{}:{number}",
         repo.to_ascii_lowercase()
     )
+}
+
+/// An older build could archive a public GitHub repository under either
+/// spelling. Keep both IDs usable until the archive itself is migrated.
+fn history_alias(id: &str) -> Option<String> {
+    let (name, number) = id
+        .strip_prefix(HISTORY_SUBJECT_ID_PREFIX)?
+        .rsplit_once(':')?;
+    let key = RepoKey::parse_identity(name).ok()?;
+    if key.display_name() == key.as_str() {
+        return None;
+    }
+    let alias = if name.eq_ignore_ascii_case(key.display_name()) {
+        key.as_str()
+    } else {
+        key.display_name()
+    };
+    Some(format!(
+        "{HISTORY_SUBJECT_ID_PREFIX}{}:{number}",
+        alias.to_ascii_lowercase()
+    ))
 }
 
 /// Forge-neutral archive key that separates issues and change requests with
@@ -48,9 +74,12 @@ impl Cache {
         subject: &Subject,
         discussion: &Discussion,
     ) -> Result<(), CacheError> {
+        let id = history_subject_id(subject.repo().display_name(), subject.number());
         self.conn.execute(
-            "INSERT INTO history_subjects (id, repo, number, kind, subject_json, discussion_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "WITH existing(id) AS (SELECT id FROM history_subjects WHERE id IN (?1, ?7)),
+                  targets(id) AS (SELECT id FROM existing UNION ALL SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM existing))
+             INSERT INTO history_subjects (id, repo, number, kind, subject_json, discussion_json)
+             SELECT id, ?2, ?3, ?4, ?5, ?6 FROM targets WHERE true
              ON CONFLICT(id) DO UPDATE SET
                  repo = excluded.repo,
                  kind = excluded.kind,
@@ -59,12 +88,13 @@ impl Cache {
              WHERE history_subjects.subject_json != excluded.subject_json
                 OR history_subjects.discussion_json != excluded.discussion_json",
             params![
-                history_subject_id(subject.repo_full_name(), subject.number()),
-                subject.repo_full_name(),
+                id,
+                subject.repo().display_name(),
                 subject.number(),
                 subject.kind().column(),
                 serde_json::to_string(subject)?,
                 serde_json::to_string(discussion)?,
+                history_alias(&id),
             ],
         )?;
         Ok(())
@@ -72,8 +102,10 @@ impl Cache {
 
     /// Remove an imported snapshot for a GitHub item that has gone.
     pub fn delete_history_subject(&self, id: &str) -> Result<(), CacheError> {
-        self.conn
-            .execute("DELETE FROM history_subjects WHERE id = ?1", params![id])?;
+        self.conn.execute(
+            "DELETE FROM history_subjects WHERE id IN (?1, ?2)",
+            params![id, history_alias(id)],
+        )?;
         Ok(())
     }
 
@@ -84,8 +116,8 @@ impl Cache {
         let row: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT subject_json, discussion_json FROM history_subjects WHERE id = ?1",
-                params![id],
+                "SELECT subject_json, discussion_json FROM history_subjects WHERE id IN (?1, ?2) ORDER BY id=?1 DESC LIMIT 1",
+                params![id, history_alias(id)],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;

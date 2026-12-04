@@ -518,11 +518,12 @@ const GRANTS_HEIGHT: f64 = 240.0;
 /// another repository, which write the same map, don't wake this one's
 /// list.
 fn grants_of(page: &Page, identity: &str) -> Memo<Vec<WorkGrantRecord>> {
-    let (review, repo) = (page.state.review, identity.to_lowercase());
+    let review = page.state.review;
+    let repo = identity.parse::<perch_core::RepoKey>().ok();
     Memo::new(move |_| {
         review
             .get()
-            .and_then(|review| review.grants.with(|all| all.get(&repo).cloned()))
+            .and_then(|review| review.grants.with(|all| all.get(repo.as_ref()?).cloned()))
             .unwrap_or_default()
     })
 }
@@ -1090,7 +1091,7 @@ mod tests {
         let review = state.review.get_untracked().unwrap();
         let set_grants = |grants: Vec<WorkGrantRecord>| {
             review.grants.update(|all| {
-                all.insert("acme/widgets".into(), grants);
+                all.insert("acme/widgets".parse().unwrap(), grants);
             });
         };
         set_grants(vec![
@@ -1186,7 +1187,7 @@ mod tests {
         let review = state.review.get_untracked().unwrap();
         let set_grants = |repo: &str, grants: Vec<WorkGrantRecord>| {
             review.grants.update(|all| {
-                all.insert(repo.into(), grants);
+                all.insert(repo.parse().unwrap(), grants);
             });
         };
         set_grants("acme/widgets", (0..50).map(grant).collect());
@@ -1252,7 +1253,7 @@ mod tests {
             .collect();
         let review = state.review.get_untracked().unwrap();
         review.grants.update(|all| {
-            all.insert("acme/widgets".into(), grants);
+            all.insert("acme/widgets".parse().unwrap(), grants);
         });
         open_on(&mut harness, state, Section::Repositories);
         let list = exactly_named(harness.root_id(), "settings-grants")

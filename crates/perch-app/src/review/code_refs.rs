@@ -146,13 +146,16 @@ fn github_lines(anchor: &str) -> Option<(usize, Option<usize>, Option<usize>)> {
 /// The SHA in a commit's address on GitHub,
 /// `https://github.com/<repo>/commit/<sha>`, when the commit is `repo`'s.
 /// The SHA may be cut short, to no fewer than seven digits.
-fn commit_in<'u>(url: &'u str, repo: &str) -> Option<&'u str> {
-    let path = url.strip_prefix("https://github.com/")?;
+fn commit_in<'u>(url: &'u str, repo: &perch_core::RepoKey) -> Option<&'u str> {
+    let path = url.strip_prefix("https://")?;
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let (named, sha) = path.split_once("/commit/")?;
     let sha = sha.strip_suffix('/').unwrap_or(sha);
     let hex = sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
-    (named.eq_ignore_ascii_case(repo) && hex && (7..=40).contains(&sha.len())).then_some(sha)
+    (perch_core::RepoKey::parse_canonical(named).as_ref().ok() == Some(repo)
+        && hex
+        && (7..=40).contains(&sha.len()))
+    .then_some(sha)
 }
 
 /// A symbol someone named, as they wrote it: `Db`, `Db::open`,
@@ -731,7 +734,7 @@ impl Refs {
         let repo = self
             .state
             .item
-            .with_untracked(|i| i.as_ref().map(|i| i.repo_full_name.clone()))?;
+            .with_untracked(|i| i.as_ref().map(|i| i.subject_repo().clone()))?;
         let sha = commit_in(url, &repo)?.to_string();
         let state = self.state;
         let tip = state
@@ -741,7 +744,7 @@ impl Refs {
         let link = Some(url.clone());
         let preview = Some(Preview::Commit {
             state: Rc::new(state),
-            repo,
+            repo: repo.display_name().to_owned(),
             sha: sha.clone(),
             url: Some(url.clone()),
         });
@@ -910,8 +913,10 @@ pub fn linked_run(
 #[cfg(test)]
 pub(crate) fn review_of(files: &[&str]) -> ReviewState {
     let state = ReviewState::new();
-    let mut item =
-        perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+    let mut item = perch_core::Item::new(
+        &"slatedb/slatedb".parse().unwrap(),
+        "2026-09-18T09:59:00Z".parse().unwrap(),
+    );
     item.id = "wt".into();
     item.checkout = Some(perch_core::ItemCheckout {
         branch: "perch/pr-1".into(),
@@ -968,15 +973,15 @@ mod tests {
         let full = "89af92ef".repeat(5);
         let url = |path: &str| format!("https://github.com/{path}");
         assert_eq!(
-            commit_in(&url(&format!("o/r/commit/{full}")), "o/r"),
+            commit_in(&url(&format!("o/r/commit/{full}")), &"o/r".parse().unwrap()),
             Some(full.as_str())
         );
         assert_eq!(
-            commit_in(&url("O/R/commit/89af92e/"), "o/r"),
+            commit_in(&url("O/R/commit/89af92e/"), &"o/r".parse().unwrap()),
             Some("89af92e")
         );
         assert_eq!(
-            commit_in(&url("o/r/commit/89af92e#diff-1"), "o/r"),
+            commit_in(&url("o/r/commit/89af92e#diff-1"), &"o/r".parse().unwrap()),
             Some("89af92e")
         );
         for path in [
@@ -986,10 +991,17 @@ mod tests {
             "o/r/commits/89af92e",
             "o/r/pull/1",
         ] {
-            assert_eq!(commit_in(&url(path), "o/r"), None, "{path}");
+            assert_eq!(
+                commit_in(&url(path), &"o/r".parse().unwrap()),
+                None,
+                "{path}"
+            );
         }
         assert_eq!(
-            commit_in("http://github.com/o/r/commit/89af92e", "o/r"),
+            commit_in(
+                "http://github.com/o/r/commit/89af92e",
+                &"o/r".parse().unwrap()
+            ),
             None
         );
     }

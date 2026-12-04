@@ -156,7 +156,7 @@ async fn a_root_lists_itself_and_its_worktrees_with_their_branches() {
         .await
         .expect("scan");
 
-    assert_eq!(scan.github.as_deref(), Some("acme/widgets"));
+    assert_eq!(scan.repo, Some("github.com/acme/widgets".parse().unwrap()));
     assert_eq!(scan.remote.as_deref(), Some("origin"));
     assert_eq!(scan.base, "main", "set by git clone in origin/HEAD");
     assert_eq!(scan.base_ref, "origin/main");
@@ -247,7 +247,7 @@ async fn a_root_without_an_origin_scans_as_local() {
     git(&f.root, &["remote", "remove", "origin"]);
 
     let scan = scan_root(&f.git, &f.root, None, GITHUB).await.unwrap();
-    assert_eq!(scan.github, None);
+    assert_eq!(scan.repo, None);
     assert_eq!(scan.remote, None);
     assert_eq!(scan.base, "main", "the local branch, with origin/HEAD gone");
     assert_eq!(scan.base_ref, "main");
@@ -266,7 +266,7 @@ async fn a_repository_with_no_remote_scans_as_local_on_main() {
         .await
         .expect("scan");
 
-    assert_eq!(scan.github, None);
+    assert_eq!(scan.repo, None);
     assert_eq!(scan.remote, None);
     assert_eq!(scan.base, "main");
     assert_eq!(scan.base_ref, "main");
@@ -286,7 +286,7 @@ async fn a_repository_with_no_remote_on_master_has_master_as_its_base() {
         .await
         .expect("scan");
 
-    assert_eq!(scan.github, None);
+    assert_eq!(scan.repo, None);
     assert_eq!(scan.remote, None);
     assert_eq!(scan.base, "master");
 }
@@ -347,7 +347,7 @@ async fn a_fork_is_named_by_upstream_and_its_base_falls_back_to_the_local_branch
         .await
         .expect("scan");
 
-    assert_eq!(scan.github.as_deref(), Some("acme/widgets"));
+    assert_eq!(scan.repo, Some("github.com/acme/widgets".parse().unwrap()));
     assert_eq!(scan.remote.as_deref(), Some("upstream"));
     assert_eq!(
         scan.base, "main",
@@ -399,7 +399,7 @@ async fn a_root_whose_origin_is_elsewhere_scans_as_local() {
         .await
         .expect("scan");
 
-    assert_eq!(scan.github, None);
+    assert_eq!(scan.repo, None);
     assert_eq!(scan.remote, None);
     assert_eq!(
         scan.base, "main",

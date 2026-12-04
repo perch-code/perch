@@ -57,9 +57,9 @@ impl FileTextData {
 }
 
 /// The variables for a commit of `contents` to `path` on `branch` of
-/// `repo_full_name`, over `expected_head`.
+/// `repo`, over `expected_head`.
 pub(crate) fn commit_variables(
-    repo_full_name: &str,
+    repo: &str,
     branch: &str,
     expected_head: &str,
     path: &str,
@@ -73,7 +73,7 @@ pub(crate) fn commit_variables(
     }
     serde_json::json!({
         "input": {
-            "branch": { "repositoryNameWithOwner": repo_full_name, "branchName": branch },
+            "branch": { "repositoryNameWithOwner": repo, "branchName": branch },
             "message": message,
             "expectedHeadOid": expected_head,
             "fileChanges": {

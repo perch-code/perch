@@ -89,7 +89,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         } else if path == "/2.0/repositories/ws/service/commit/bbb222bbb222" {
             r#"{"hash":"bbb222bbb2220000000000000000000000000000"}"#.into()
         } else if path.ends_with("/pullrequests/5") {
-            r#"{"id":5,"title":"Bitbucket PR","state":"OPEN","draft":false,"author":{"username":"bb-user"},"source":{"branch":{"name":"feat"},"commit":{"hash":"bbb222bbb222"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"ccc333"}}}"#.into()
+            r#"{"id":5,"title":"Bitbucket PR","state":"OPEN","draft":false,"author":{"username":"bb-user"},"source":{"repository":{"full_name":"ws/service"},"branch":{"name":"feat"},"commit":{"hash":"bbb222bbb222"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"ccc333"}}}"#.into()
         } else {
             r#"{"values":[]}"#.into()
         }
@@ -177,7 +177,10 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         .fetch_issue(&SubjectKey::new(enterprise_key, ItemKind::Issue, 7))
         .await
         .unwrap();
-    assert_eq!(issue.repo_full_name, "enterprise.example/acme/service");
+    assert_eq!(
+        issue.repo,
+        "enterprise.example/acme/service".parse().unwrap()
+    );
     assert_eq!(issue.title, "Enterprise issue");
 
     // The same image in a comment can appear on any forge. Its server must

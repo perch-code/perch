@@ -461,9 +461,9 @@ pub(crate) mod tests {
             additions: 0,
             deletions: 0,
             changed_files: 0,
-            repo_full_name: "criccomini/perch".into(),
+            repo: "criccomini/perch".parse().unwrap(),
             html_url: "https://github.com/criccomini/perch/pull/57".into(),
-            head_repo_full_name: None,
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -495,7 +495,7 @@ pub(crate) mod tests {
             comments: 0,
             created_at: Some(at("2026-09-14T14:02:00Z")),
             updated_at: at("2026-09-16T11:40:00Z"),
-            repo_full_name: "criccomini/perch".into(),
+            repo: "criccomini/perch".parse().unwrap(),
         }
     }
 
@@ -973,7 +973,7 @@ pub(crate) mod tests {
         assert_eq!(
             name(PullEventKind::CrossReferenced {
                 reference: Reference {
-                    repo_full_name: "slatedb/slatedb".into(),
+                    repo: "slatedb/slatedb".parse().unwrap(),
                     number: 2098,
                     title: "Use remote_seq".into(),
                     pull: true,

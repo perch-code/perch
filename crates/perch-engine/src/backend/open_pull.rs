@@ -15,9 +15,8 @@ use perch_git::PushError;
 use perch_github::{Item, ItemCheckout, PullLookup, PullRequest};
 
 use super::{
-    attach_pull_request, configured_base, count_divergence, head_repo_of,
-    install_pull_request_snapshot, refresh_open_item, refresh_open_pull_details, refresh_scope,
-    root_of, Ctx, Event,
+    attach_pull_request, count_divergence, head_repo_of, install_pull_request_snapshot,
+    refresh_open_item, refresh_open_pull_details, refresh_scope, scan_configured_root, Ctx, Event,
 };
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -129,7 +128,7 @@ pub(super) async fn readiness(
 pub(super) async fn bases(ctx: &Ctx, item_id: &str) -> Result<Vec<String>, String> {
     let item = ctx.item(item_id).ok_or("The item is gone")?;
     let checkout = branch_checkout(&item)?;
-    let listed = super::list_bases(ctx, &item.repo_full_name).await?;
+    let listed = super::list_bases(ctx, item.repo.as_str()).await?;
     let first = default_base(ctx, &item, checkout).await.ok();
     let mut names: Vec<String> = Vec::new();
     if let Some(first) = first {
@@ -190,7 +189,7 @@ async fn create_inner(
     }
     let item = ctx.item(item_id).ok_or("The item is gone")?;
     let github = ctx
-        .legacy_github_for_repo(&item.repo_full_name)
+        .legacy_github_for_repo(&item.repo)
         .ok_or("A GitHub token is required to open a pull request")?;
     let checkout = branch_checkout(&item)?.clone();
     if ctx.runs.has_active_work(&checkout.path) {
@@ -221,10 +220,11 @@ async fn create_inner(
     }
 
     step(ctx, item_id, OpenStep::Checking);
-    let item_repo = super::branch_repo_key(&item.repo_full_name)
-        .filter(|key| key.host() == perch_core::GITHUB_COM)
-        .ok_or("Opening a pull request here requires a github.com repository")?;
-    let head_key = head_repo_of(ctx, &item_repo, &checkout).await;
+    let item_repo = &item.repo;
+    if item_repo.host() != perch_core::GITHUB_COM {
+        return Err("Opening a pull request here requires a github.com repository".into());
+    }
+    let head_key = head_repo_of(ctx, item_repo, &checkout).await;
     if head_key.host() != item_repo.host() {
         return Err("The branch and its target are on different forge hosts".into());
     }
@@ -232,7 +232,7 @@ async fn create_inner(
     let (head_owner, _) = head_repo
         .split_once('/')
         .ok_or_else(|| format!("{head_repo} is not a GitHub repository"))?;
-    if let Some(pr) = open_pull(ctx, &item, head_owner, head_repo, &checkout.branch).await? {
+    if let Some(pr) = open_pull(ctx, &item, head_owner, &head_key, &checkout.branch).await? {
         let number = pr.number;
         attach(ctx, item_id, pr).await?;
         return Ok((
@@ -246,17 +246,17 @@ async fn create_inner(
     }
 
     step(ctx, item_id, OpenStep::Pushing);
-    push(ctx, &item, &checkout, head_repo, &checkout.branch).await?;
+    push(ctx, &item, &checkout, &head_key, &checkout.branch).await?;
 
     step(ctx, item_id, OpenStep::Opening);
     let head = format!("{head_owner}:{}", checkout.branch);
     let pr = match github
-        .create_pull_request(&item.repo_full_name, &head, base, title, body, draft)
+        .create_pull_request(item.repo.as_str(), &head, base, title, body, draft)
         .await
     {
         Ok(pr) => pr,
         Err(e) if already_exists(&e) => {
-            match open_pull(ctx, &item, head_owner, head_repo, &checkout.branch).await? {
+            match open_pull(ctx, &item, head_owner, &head_key, &checkout.branch).await? {
                 Some(pr) => pr,
                 None => return Err(github_says(&e)),
             }
@@ -318,7 +318,7 @@ async fn commit_all(
 
 #[derive(Clone)]
 struct PushedPull {
-    repo_full_name: String,
+    repo: RepoKey,
     number: u64,
     old_head: String,
     pushed_head: String,
@@ -375,8 +375,8 @@ pub(super) async fn push_to_pull_with_delays(
     // returns. Forget any pre-push cached response and poll briefly until
     // GitHub reports the pushed head, so the divergence clears instead of
     // sticking at `N unpushed`.
-    if let Some(github) = ctx.legacy_github_for_repo(&pushed.repo_full_name) {
-        github.forget_pull_request(&pushed.repo_full_name, pushed.number);
+    if let Some(github) = ctx.legacy_github_for_repo(&pushed.repo) {
+        github.forget_pull_request(pushed.repo.as_str(), pushed.number);
     }
 
     let mut spawn_trailing = false;
@@ -415,7 +415,7 @@ pub(super) async fn push_to_pull_with_delays(
 
 async fn push_branch_to_pull(ctx: &Ctx, item_id: &str) -> Result<PushedPull, String> {
     let item = ctx.item(item_id).ok_or("The item is gone")?;
-    ctx.legacy_github_for_repo(&item.repo_full_name)
+    ctx.legacy_github_for_repo(&item.repo)
         .ok_or("A GitHub token is required to push")?;
     let checkout = item
         .checkout
@@ -439,10 +439,7 @@ async fn push_branch_to_pull(ctx: &Ctx, item_id: &str) -> Result<PushedPull, Str
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| checkout.head_sha.clone());
-    let head_repo = pr
-        .head_repo_full_name
-        .clone()
-        .unwrap_or_else(|| pr.repo_full_name.clone());
+    let head_repo = pr.head_repo.clone().unwrap_or_else(|| pr.repo.clone());
     push(ctx, &item, &checkout, &head_repo, &pr.head_ref).await?;
 
     let _ = ctx.with_cache(|cache| -> Result<(), perch_cache::CacheError> {
@@ -459,7 +456,7 @@ async fn push_branch_to_pull(ctx: &Ctx, item_id: &str) -> Result<PushedPull, Str
     });
 
     Ok(PushedPull {
-        repo_full_name: pr.repo_full_name,
+        repo: pr.repo,
         number: pr.number,
         old_head: pr.head_sha,
         pushed_head,
@@ -529,20 +526,18 @@ async fn poll_pushed_pull_request(
             let Some(current_pr) = ctx.item(item_id).and_then(|i| i.pull_request().cloned()) else {
                 return PushPoll::Gone;
             };
-            if current_pr.repo_full_name != pushed.repo_full_name
-                || current_pr.number != pushed.number
-            {
+            if current_pr.repo != pushed.repo || current_pr.number != pushed.number {
                 return PushPoll::Gone;
             }
             if push_reflected(&current_pr, &pushed.old_head, &pushed.pushed_head) {
                 return PushPoll::AlreadyUpdated;
             }
         }
-        let Some(github) = ctx.legacy_github_for_repo(&pushed.repo_full_name) else {
+        let Some(github) = ctx.legacy_github_for_repo(&pushed.repo) else {
             return PushPoll::Failed;
         };
         match github
-            .fetch_pull_request(&pushed.repo_full_name, pushed.number)
+            .fetch_pull_request(pushed.repo.as_str(), pushed.number)
             .await
         {
             Ok(fresh) if push_reflected(&fresh, &pushed.old_head, &pushed.pushed_head) => {
@@ -622,7 +617,7 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
         return Err("A Work run is running here. Wait for the run to finish.".into());
     }
     let fetched = if in_perchs_clone(&checkout) {
-        let clone = RepoKey::parse_identity(&item.repo_full_name).map_err(|e| e.to_string())?;
+        let clone = item.repo.clone();
         let (key, ref_spec) = ctx
             .change_fetch_spec(&clone, &pr)
             .map_err(|e| e.to_string())?;
@@ -638,10 +633,7 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
             )
             .await
     } else {
-        let head_repo = pr
-            .head_repo_full_name
-            .clone()
-            .unwrap_or_else(|| pr.repo_full_name.clone());
+        let head_repo = pr.head_repo.clone().unwrap_or_else(|| pr.repo.clone());
         let remote = remote_for(ctx, &checkout, &head_repo).await;
         ctx.preparer
             .fetch_branch(&checkout.path, &remote, &pr.head_ref)
@@ -1052,7 +1044,7 @@ fn branch_checkout(item: &Item) -> Result<&ItemCheckout, String> {
     if item.subject.is_some() {
         return Err("The item has a pull request already".into());
     }
-    if perch_github::is_local(&item.repo_full_name) {
+    if item.repo.is_local() {
         return Err("The repository isn't on GitHub".into());
     }
     item.checkout
@@ -1081,17 +1073,10 @@ async fn default_base(ctx: &Ctx, item: &Item, checkout: &ItemCheckout) -> Result
             .unwrap_or_default();
         return Ok(strip_remote(stored, &remotes).to_string());
     }
-    if let Some(root) = root_of(ctx, &item.repo_full_name) {
-        let hosts = ctx.config().github_hosts();
-        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-        let base = configured_base(ctx, &item.repo_full_name);
-        return perch_git::scan_root(ctx.preparer.git(), &root, base.as_deref(), &hosts)
-            .await
-            .map(|scan| scan.base)
-            .map_err(|e| e.to_string());
+    if let Some((_, scan)) = scan_configured_root(ctx, &item.repo).await? {
+        return Ok(scan.base);
     }
-    let repo = RepoKey::parse_identity(&item.repo_full_name)
-        .map_err(|_| format!("{} is not a repository name", item.repo_full_name))?;
+    let repo = item.repo.clone();
     ctx.preparer
         .default_branch(&repo)
         .await
@@ -1119,14 +1104,13 @@ pub(super) async fn resolve_base(
     base: &str,
 ) -> Option<String> {
     let git = ctx.preparer.git();
-    let hosts = ctx.config().github_hosts();
+    let hosts = ctx.config().configured_hosts();
     let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
     let mut remotes = perch_git::remotes(git, &checkout.path)
         .await
         .unwrap_or_default();
     remotes.sort_by_key(|(name, url)| {
-        let this_repo = perch_git::repo_from_remote(url, &hosts)
-            .is_some_and(|r| r.eq_ignore_ascii_case(&item.repo_full_name));
+        let this_repo = perch_git::repo_key_from_remote(url, &hosts).as_ref() == Some(&item.repo);
         (!this_repo, name != "origin")
     });
     let mut candidates: Vec<String> = remotes
@@ -1198,10 +1182,7 @@ fn closes_subject(ctx: &Ctx, item: &Item) -> Option<u64> {
         return None;
     }
     let source = ctx.item(item.from_item_id.as_deref()?)?;
-    if !source
-        .repo_full_name
-        .eq_ignore_ascii_case(&item.repo_full_name)
-    {
+    if source.repo != item.repo {
         return None;
     }
     match source.subject.as_ref()? {
@@ -1255,14 +1236,14 @@ async fn open_pull(
     ctx: &Ctx,
     item: &Item,
     head_owner: &str,
-    head_repo: &str,
+    head_repo: &RepoKey,
     branch: &str,
 ) -> Result<Option<PullRequest>, String> {
     let github = ctx
-        .legacy_github_for_repo(&item.repo_full_name)
+        .legacy_github_for_repo(&item.repo)
         .ok_or("A GitHub token is required to open a pull request")?;
     let lookup = github
-        .find_pull_for_branch(&item.repo_full_name, head_owner, branch, None)
+        .find_pull_for_branch(item.repo.as_str(), head_owner, branch, None)
         .await
         .map_err(|e| github_says(&e))?;
     let PullLookup::Answer { pull, .. } = lookup else {
@@ -1271,11 +1252,7 @@ async fn open_pull(
     Ok(pull
         .map(|pr| *pr)
         .filter(|pr| pr.is_open() && !pr.merged)
-        .filter(|pr| {
-            pr.head_repo_full_name
-                .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(head_repo))
-        }))
+        .filter(|pr| pr.head_repo.as_ref() == Some(head_repo)))
 }
 
 /// Push the worktree's HEAD to `branch` on `head_repo`.
@@ -1283,13 +1260,11 @@ async fn push(
     ctx: &Ctx,
     item: &Item,
     checkout: &ItemCheckout,
-    head_repo: &str,
+    head_repo: &RepoKey,
     branch: &str,
 ) -> Result<(), String> {
     let pushed = if in_perchs_clone(checkout) {
-        let key = RepoKey::parse_identity(head_repo)
-            .map_err(|_| format!("{head_repo} is not a repository name"))?;
-        let url = perch_git::default_clone_url(&key).map_err(|e| e.to_string())?;
+        let url = perch_git::default_clone_url(head_repo).map_err(|e| e.to_string())?;
         ctx.preparer
             .push_branch(&checkout.path, &url, branch, false)
             .await
@@ -1326,9 +1301,9 @@ async fn push(
 
 /// The remote of one of the reader's clones that is `head_repo`, else the
 /// one the branch tracks, else `origin`.
-async fn remote_for(ctx: &Ctx, checkout: &ItemCheckout, head_repo: &str) -> String {
+async fn remote_for(ctx: &Ctx, checkout: &ItemCheckout, head_repo: &RepoKey) -> String {
     let git = ctx.preparer.git();
-    let hosts = ctx.config().github_hosts();
+    let hosts = ctx.config().configured_hosts();
     let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
     let remotes = perch_git::remotes(git, &checkout.path)
         .await
@@ -1336,10 +1311,7 @@ async fn remote_for(ctx: &Ctx, checkout: &ItemCheckout, head_repo: &str) -> Stri
     let named = |name: &str| remotes.iter().any(|(n, _)| n == name);
     if let Some(origin) = remotes
         .iter()
-        .filter(|(_, url)| {
-            perch_git::repo_from_remote(url, &hosts)
-                .is_some_and(|r| r.eq_ignore_ascii_case(head_repo))
-        })
+        .filter(|(_, url)| perch_git::repo_key_from_remote(url, &hosts).as_ref() == Some(head_repo))
         .min_by_key(|(name, _)| name != "origin")
     {
         return origin.0.clone();
@@ -1504,7 +1476,10 @@ mod tests {
     #[test]
     fn one_commit_fills_both_and_several_list_their_subjects() {
         let dir = tempfile::tempdir().unwrap();
-        let mut item = Item::new("a/b", "2026-09-10T00:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-10T00:00:00Z".parse().unwrap(),
+        );
         item.name = Some("Fix the fence".into());
         let one = vec![("Add b".to_string(), "Because b.".to_string())];
         assert_eq!(

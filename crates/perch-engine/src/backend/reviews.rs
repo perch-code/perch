@@ -436,7 +436,7 @@ async fn start_inner(ctx: &Ctx, request: ReviewLaunchRequest) -> Result<(), Stri
         .capture(SnapshotCapture {
             snapshot_id: snapshot_id.clone(),
             source_checkout: checkout.path.clone(),
-            source_repository: item.repo_full_name.clone(),
+            source_repository: item.repo.to_string(),
             branch_label: checkout.branch.clone(),
             requested_base: request.base_ref.clone(),
             base_rev,
@@ -4108,7 +4108,7 @@ pub fn review_archive(
 
     Ok(perch_knowledge::ReviewArchive {
         item_id: item.id.clone(),
-        repository: item.repo_full_name.clone(),
+        repository: item.repo.display_name().to_owned(),
         title: item.title().to_string(),
         groups: group_archives,
         findings: finding_archives,
@@ -4312,7 +4312,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _events) =
             super::super::tests::ctx(dir.path(), &super::super::tests::nowhere(), &[]);
-        let mut item = perch_github::Item::new("a/b", "2026-09-10T00:00:00Z".parse().unwrap());
+        let mut item = perch_github::Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-10T00:00:00Z".parse().unwrap(),
+        );
         item.checkout = Some(perch_github::ItemCheckout {
             branch: "chris/readme".into(),
             base_ref: "main".into(),
@@ -4521,7 +4524,7 @@ mod tests {
             .capture(SnapshotCapture {
                 snapshot_id: "snap-stop".into(),
                 source_checkout: wt,
-                source_repository: item.repo_full_name.clone(),
+                source_repository: item.repo.to_string(),
                 branch_label: "feat".into(),
                 requested_base: "main".into(),
                 base_rev: "main".into(),
@@ -4537,7 +4540,7 @@ mod tests {
         let snap = ReviewSnapshot {
             id: "snap-stop".into(),
             item_id: item.id.clone(),
-            repository: item.repo_full_name.clone(),
+            repository: item.repo.display_name().to_owned(),
             branch_label: Some("feat".into()),
             requested_base_ref: "main".into(),
             base_tip_sha: captured.manifest.range.base_tip.clone(),

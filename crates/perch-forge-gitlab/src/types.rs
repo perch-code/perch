@@ -4,8 +4,8 @@ use jiff::Timestamp;
 use perch_core::{
     Check, CheckKind, CheckRunState, CheckState, Checks, Discussion, Issue, IssueComment, ItemKind,
     Label, MergeMethods, MergeState, MergeableState, PullRequest, PullRequestOverview,
-    ReactionGroup, ReactionKind, Reactions, Reason, Repository, ReviewComment, ReviewDecision,
-    ReviewThreadState, Reviewer, SearchHit, Side, Subject, SubjectKind, Thread,
+    ReactionGroup, ReactionKind, Reactions, Reason, RepoKey, Repository, ReviewComment,
+    ReviewDecision, ReviewThreadState, Reviewer, SearchHit, Side, Subject, SubjectKind, Thread,
 };
 use serde::Deserialize;
 
@@ -34,6 +34,8 @@ pub struct GitLabDiffRefs {
 #[derive(Debug, Deserialize)]
 pub struct GitLabMergeRequest {
     pub iid: u64,
+    pub source_project_id: Option<u64>,
+    pub target_project_id: Option<u64>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -89,7 +91,7 @@ pub struct GitLabReferences {
 }
 
 impl GitLabMergeRequest {
-    pub fn into_pull_request(self, repo_full_name: &str) -> PullRequest {
+    pub fn into_pull_request(self, repo: &RepoKey, head_repo: Option<RepoKey>) -> PullRequest {
         let draft = self.draft || self.work_in_progress;
         let merged = self.state.eq_ignore_ascii_case("merged") || self.merged_at.is_some();
         let head_sha = self
@@ -120,8 +122,8 @@ impl GitLabMergeRequest {
             draft,
             merged,
             state: normalize_state(&self.state),
-            repo_full_name: repo_full_name.to_string(),
-            head_repo_full_name: Some(repo_full_name.to_string()),
+            repo: repo.clone(),
+            head_repo,
             additions: 0,
             deletions: 0,
             changed_files: 0,
@@ -153,19 +155,30 @@ impl GitLabMergeRequest {
         }
     }
 
-    pub fn into_search_hit(self, host: &str, default_repo: &str) -> SearchHit {
-        let repo = self
+    pub fn into_search_hit(
+        self,
+        host: &str,
+        project: Option<&RepoKey>,
+    ) -> Result<SearchHit, perch_forge::ForgeError> {
+        let repo = match self
             .references
             .as_ref()
-            .and_then(|r| r.full.split_once('!').map(|(p, _)| format!("{host}/{p}")))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_repo.to_string());
+            .and_then(|r| r.full.rsplit_once('!'))
+        {
+            Some((path, _)) => RepoKey::new(host, path)
+                .map_err(|e| perch_forge::ForgeError::Decode(e.to_string()))?,
+            None => project.cloned().ok_or_else(|| {
+                perch_forge::ForgeError::Decode(
+                    "GitLab merge request has no repository identity".into(),
+                )
+            })?,
+        };
         let (author_login, author_avatar_url) = self
             .author
             .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
             .unwrap_or_default();
-        SearchHit {
-            repo_full_name: repo,
+        Ok(SearchHit {
+            repo,
             kind: ItemKind::PullRequest,
             number: self.iid,
             title: self.title,
@@ -177,7 +190,7 @@ impl GitLabMergeRequest {
             author_avatar_url,
             updated_at: parse_ts(self.updated_at.as_deref()).unwrap_or_else(Timestamp::now),
             html_url: self.web_url,
-        }
+        })
     }
 }
 
@@ -420,13 +433,13 @@ pub struct GitLabTodo {
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
-    pub project: Option<GitLabTodoProject>,
+    pub project: Option<GitLabProject>,
     #[serde(default)]
     pub target: Option<GitLabTodoTarget>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct GitLabTodoProject {
+pub struct GitLabProject {
     #[serde(default)]
     pub path_with_namespace: String,
 }
@@ -440,7 +453,7 @@ pub struct GitLabTodoTarget {
 }
 
 impl GitLabTodo {
-    pub fn into_thread(self, host: &str) -> Thread {
+    pub fn into_thread(self, host: &str) -> Result<Thread, perch_forge::ForgeError> {
         let kind = match self.target_type.as_str() {
             "MergeRequest" => SubjectKind::PullRequest,
             "Issue" => SubjectKind::Issue,
@@ -453,15 +466,12 @@ impl GitLabTodo {
             "build_failed" | "unmergeable" => Reason::CiActivity,
             other => Reason::Other(other.to_string()),
         };
-        let raw_repo = self
+        let path = self
             .project
-            .map(|p| p.path_with_namespace)
-            .unwrap_or_default();
-        let repo_name = if raw_repo.is_empty() || raw_repo.starts_with(&format!("{host}/")) {
-            raw_repo
-        } else {
-            format!("{host}/{raw_repo}")
-        };
+            .ok_or_else(|| perch_forge::ForgeError::Decode("GitLab to-do has no project".into()))?
+            .path_with_namespace;
+        let key = RepoKey::new(host, &path)
+            .map_err(|e| perch_forge::ForgeError::Decode(e.to_string()))?;
         let title = self
             .target
             .as_ref()
@@ -474,7 +484,7 @@ impl GitLabTodo {
             .map(|iid| format!("{}/{iid}", self.target_url.trim_end_matches('/')))
             .or_else(|| (!self.target_url.is_empty()).then_some(self.target_url));
 
-        Thread {
+        Ok(Thread {
             id: format!("gl:todo:{}", self.id),
             unread: self.state.eq_ignore_ascii_case("pending"),
             local_unread: false,
@@ -491,13 +501,13 @@ impl GitLabTodo {
                 kind,
             },
             repository: Repository {
-                full_name: repo_name,
+                key,
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
-        }
+        })
     }
 }
 
@@ -604,7 +614,7 @@ pub struct GitLabIssue {
 }
 
 impl GitLabIssue {
-    pub fn into_issue(self, repo_full_name: &str) -> Issue {
+    pub fn into_issue(self, repo: &RepoKey) -> Issue {
         let (author_login, author_avatar_url) = self
             .author
             .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
@@ -618,7 +628,7 @@ impl GitLabIssue {
             author_avatar_url,
             state: normalize_state(&self.state),
             state_reason: None,
-            repo_full_name: repo_full_name.to_string(),
+            repo: repo.clone(),
             labels: self
                 .labels
                 .into_iter()

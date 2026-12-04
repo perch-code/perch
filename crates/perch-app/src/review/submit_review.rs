@@ -822,7 +822,7 @@ fn submit(state: ReviewState, backend: &Backend) {
 
     match backend.submit_pull_request_review(
         &item_id,
-        &pull.repo_full_name,
+        &pull.repo,
         pull.number,
         &pull.head_sha,
         body.trim(),
@@ -954,8 +954,8 @@ mod tests {
             additions: 1,
             deletions: 0,
             changed_files: 1,
-            repo_full_name: "acme/repo".into(),
-            head_repo_full_name: Some("acme/repo".into()),
+            repo: "acme/repo".parse().unwrap(),
+            head_repo: Some("acme/repo".parse().unwrap()),
             updated_at: None,
             review_requested: true,
             checks: None,
@@ -972,7 +972,10 @@ mod tests {
 
     fn review_state() -> ReviewState {
         let state = ReviewState::new();
-        let mut item = Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"acme/repo".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
         item.id = "item-42".into();
         item.checkout = Some(ItemCheckout {
             branch: "feature".into(),

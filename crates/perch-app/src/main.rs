@@ -161,9 +161,12 @@ fn launch_hooks(
     // PERCH_OPEN_BRANCH=owner/repo:branch opens a branch item once
     // the cache has painted it. Its id is not known until then.
     if let Ok(spec) = std::env::var("PERCH_OPEN_BRANCH") {
-        if let Some((repo, branch)) = spec.split_once(':') {
+        if let Some((repo, branch)) = spec
+            .rsplit_once(':')
+            .and_then(|(repo, branch)| Some((repo.parse::<perch_core::RepoKey>().ok()?, branch)))
+        {
             state.pending_restore.set(None);
-            let (repo, branch) = (repo.to_string(), branch.to_string());
+            let branch = branch.to_string();
             let backend = backend.clone();
             floem::reactive::Effect::new(move |opened: Option<bool>| {
                 if opened == Some(true) {
@@ -171,10 +174,7 @@ fn launch_hooks(
                 }
                 let found = state.items.with(|all| {
                     all.iter()
-                        .find(|i| {
-                            i.repo_full_name.eq_ignore_ascii_case(&repo)
-                                && i.branch() == Some(branch.as_str())
-                        })
+                        .find(|i| i.repo == repo && i.branch() == Some(branch.as_str()))
                         .map(|i| i.id.clone())
                 });
                 match found {

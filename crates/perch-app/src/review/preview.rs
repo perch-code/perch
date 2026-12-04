@@ -413,7 +413,7 @@ mod tests {
             let app = AppState::new();
             let state = ReviewState::new();
             let now = "2026-11-04T09:59:00Z".parse().unwrap();
-            let mut item = Item::new("slatedb/slatedb", now);
+            let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
             item.id = "wt".into();
             item.checkout = Some(ItemCheckout {
                 branch: "perch/pr-2206".into(),

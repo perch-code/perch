@@ -734,7 +734,10 @@ pub(crate) mod test_support {
         let app = AppState::new();
         let state = ReviewState::new();
         let pull = crate::review::header::tests::pull_request(812);
-        let mut item = perch_core::Item::new("slatedb/slatedb", at("2026-09-20T12:00:00Z"));
+        let mut item = perch_core::Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            at("2026-09-20T12:00:00Z"),
+        );
         item.id = "pr".into();
         item.subject = Some(perch_core::ItemSubject::PullRequest(pull.clone()));
         app.items.set(vec![item.clone()]);

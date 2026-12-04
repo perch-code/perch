@@ -1072,6 +1072,9 @@ impl ServerStatuses {
     }
 }
 
+type SubjectUsers =
+    HashMap<(perch_core::RepoKey, u64), Option<Arc<Vec<perch_core::MentionableUser>>>>;
+
 /// Everything the review view renders from. All fields are signals, so the
 /// struct is `Copy` and can be handed to any view closure.
 #[derive(Clone, Copy)]
@@ -1535,18 +1538,17 @@ pub struct ReviewState {
     /// Requests Work runs are waiting on the reader for, oldest first,
     /// whichever item they are on.
     pub approvals: RwSignal<Vec<crate::backend::ApprovalView>>,
-    /// Each repository's grants, by its identity in lower case.
-    pub grants: RwSignal<HashMap<String, Vec<perch_cache::WorkGrantRecord>>>,
+    /// Grants for each repository.
+    pub grants: RwSignal<HashMap<perch_core::RepoKey, Vec<perch_cache::WorkGrantRecord>>>,
     /// Who each issue or pull request can be assigned to, by
-    /// `assignable_key`, when the reader may assign them; none when they
+    /// repository and number, when the reader may assign them; none when they
     /// may not, and absent until GitHub says. Kept per item, not per
     /// repository, since whoever took part in one can be assigned to it.
-    pub assignable: RwSignal<HashMap<String, Option<Arc<Vec<perch_core::MentionableUser>>>>>,
+    pub assignable: RwSignal<SubjectUsers>,
     /// Who each open pull request can request a review from, by
-    /// `assignable_key`, when the reader may request reviewers; none when
+    /// repository and number, when the reader may request reviewers; none when
     /// they may not, and absent until GitHub says.
-    pub requestable_reviewers:
-        RwSignal<HashMap<String, Option<Arc<Vec<perch_core::MentionableUser>>>>>,
+    pub requestable_reviewers: RwSignal<SubjectUsers>,
     /// The destination last sent from each face, by `ThreadFace::index`:
     /// inline in the code, and on Conversation. A new composer on lines
     /// starts on its face's. Kept for the app's life, as `agent_last` is.
@@ -1775,13 +1777,13 @@ impl ReviewState {
     pub fn forge_name(&self) -> &'static str {
         let repo = self
             .pull_request
-            .with_untracked(|pr| pr.as_ref().map(|p| p.repo_full_name.clone()))
+            .with_untracked(|pr| pr.as_ref().map(|p| p.repo.clone()))
             .or_else(|| {
                 self.issue
-                    .with_untracked(|i| i.as_ref().map(|issue| issue.repo_full_name.clone()))
+                    .with_untracked(|i| i.as_ref().map(|issue| issue.repo.clone()))
             });
         if let Some(repo) = repo {
-            let lower = repo.to_ascii_lowercase();
+            let lower = repo.host();
             if lower.contains("gitlab") {
                 return "GitLab";
             }
@@ -5726,12 +5728,6 @@ pub fn anchors_of(threads: &[CommentThread], path: &str) -> Vec<(usize, usize)> 
         .collect()
 }
 
-/// The key of an issue or pull request in `ReviewState::assignable`: its
-/// repository's identity in lower case and its number.
-pub fn assignable_key(repo_full_name: &str, number: u64) -> String {
-    format!("{}#{number}", repo_full_name.to_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6740,7 +6736,10 @@ mod tests {
             perch_agent::Effort::Medium,
         );
         let mode = || state.composer.with_untracked(|c| c.as_ref().unwrap().mode);
-        let mut item = perch_core::Item::new("a/b", "2026-09-18T10:00:00Z".parse().unwrap());
+        let mut item = perch_core::Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-18T10:00:00Z".parse().unwrap(),
+        );
         item.checkout = Some(perch_core::ItemCheckout {
             branch: "chris/readme".into(),
             base_ref: "main".into(),
@@ -7223,8 +7222,10 @@ mod tests {
     fn code_opens_no_file_asks_for_the_tree_once_and_stays_when_its_last_tab_closes() {
         let state = ReviewState::new();
         let open = |id: &str| {
-            let mut item =
-                perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+            let mut item = perch_core::Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
             item.id = id.into();
             state.begin("Reading the worktree");
             state.item.set(Some(Arc::new(item)));
@@ -7284,8 +7285,10 @@ mod tests {
     fn an_item_opens_on_conversation_the_first_time_and_on_its_pane_after() {
         let state = ReviewState::new();
         let open = |id: &str| {
-            let mut item =
-                perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+            let mut item = perch_core::Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
             item.id = id.into();
             state.begin("Reading the worktree");
             state.item.set(Some(Arc::new(item)));
@@ -7339,8 +7342,10 @@ mod tests {
     fn the_places_on_an_items_tabs_wait_with_its_pane() {
         let state = ReviewState::new();
         let open = |id: &str| {
-            let mut item =
-                perch_core::Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+            let mut item = perch_core::Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
             item.id = id.into();
             state.begin("Reading the worktree");
             state.item.set(Some(Arc::new(item)));

@@ -31,7 +31,7 @@ use crate::ui::widgets::{
     without_shortcuts, ShortcutHint,
 };
 use crate::update::UpdateStatus;
-use perch_core::Item;
+use perch_core::{Item, RepoKey};
 
 /// The drawer, open.
 pub fn sidebar(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl IntoView {
@@ -552,7 +552,12 @@ impl Row {
         match self {
             Row::Thread(thread) => format!("thread:{}", thread.id),
             Row::Item(item) => format!("item:{}", item.id),
-            Row::Hit(hit) => format!("hit:{}#{}", hit.repo_full_name, hit.number),
+            Row::Hit(hit) => format!(
+                "hit:{}:{}:{}",
+                hit.repo.canonical(),
+                hit.kind.column(),
+                hit.number
+            ),
         }
     }
 
@@ -567,7 +572,7 @@ impl Row {
                 open.as_ref()
                     .and_then(|item| item.subject.as_ref())
                     .is_some_and(|subject| {
-                        subject.repo_full_name() == hit.repo_full_name
+                        subject.repo() == &hit.repo
                             && subject.kind() == hit.kind
                             && subject.number() == hit.number
                     })
@@ -639,7 +644,7 @@ pub(crate) fn step(
         Row::Thread(thread) => crate::ui::notifications::open_thread(state, backend, thread),
         Row::Item(item) => crate::ui::open_item(state, review, backend, item),
         Row::Hit(hit) => {
-            crate::ui::browse::open_hit(state, backend, &hit.repo_full_name, hit.kind, hit.number)
+            crate::ui::browse::open_hit(state, backend, &hit.repo, hit.kind, hit.number)
         }
     }
     true
@@ -848,18 +853,18 @@ fn view_items<V: Copy + PartialEq + std::fmt::Display + 'static>(
 fn repository_submenu(
     menu: Menu,
     current: Option<String>,
-    mut repositories: Vec<String>,
+    repositories: Vec<String>,
     set: SetFilters,
 ) -> Menu {
-    if let Some(selected) = current.as_ref() {
-        if !repositories
-            .iter()
-            .any(|repo| repo.eq_ignore_ascii_case(selected))
-        {
-            repositories.push(selected.clone());
-            repositories.sort_by_key(|repo| repo.to_lowercase());
-        }
-    }
+    let current = current.and_then(|r| RepoKey::parse_identity(&r).ok());
+    let mut seen = std::collections::HashSet::new();
+    let mut choices: Vec<_> = repositories
+        .iter()
+        .filter_map(|r| RepoKey::parse_identity(r).ok())
+        .chain(current.iter().cloned())
+        .filter(|key| seen.insert(key.clone()))
+        .collect();
+    choices.sort_by_cached_key(|r| r.display_name().to_lowercase());
     menu.submenu("Repository", move |mut sub| {
         sub = sub.icon(SidebarIcon::Repository);
         let all = set.clone();
@@ -869,13 +874,12 @@ fn repository_submenu(
                 .action(move || all(Box::new(|f| f.repository = None)))
         });
         sub = sub.separator();
-        for repo in &repositories {
+        for repo in &choices {
             let set = set.clone();
-            let repo = repo.clone();
-            let selected = current
-                .as_ref()
-                .is_some_and(|current| current.eq_ignore_ascii_case(&repo));
-            sub = sub.item(repo.clone(), move |item| {
+            let selected = current.as_ref() == Some(repo);
+            let label = repo.display_name().to_owned();
+            let repo = repo.canonical();
+            sub = sub.item(label, move |item| {
                 item.checked(selected).action(move || {
                     let repo = repo.clone();
                     set(Box::new(move |f| f.repository = Some(repo)))
@@ -1392,7 +1396,7 @@ mod tests {
 
     fn issue(id: &str, repo: &str, author: &str) -> Item {
         let now = "2026-09-19T12:00:00Z".parse().unwrap();
-        let mut item = Item::new(repo, now);
+        let mut item = Item::new(&repo.parse().unwrap(), now);
         item.id = id.into();
         item.subject = Some(ItemSubject::Issue(Issue {
             viewer_can_update: false,
@@ -1407,7 +1411,7 @@ mod tests {
             author_avatar_url: String::new(),
             labels: vec![],
             assignees: vec![],
-            repo_full_name: repo.into(),
+            repo: repo.parse().unwrap(),
             comments: 0,
             created_at: Some(now),
             updated_at: now,
@@ -1419,7 +1423,7 @@ mod tests {
     /// measured.
     fn pull_request(id: &str, repo: &str, author: &str) -> Item {
         let now = "2026-09-19T12:00:00Z".parse().unwrap();
-        let mut item = Item::new(repo, now);
+        let mut item = Item::new(&repo.parse().unwrap(), now);
         item.id = id.into();
         item.subject = Some(ItemSubject::PullRequest(perch_core::PullRequest {
             number: 57,
@@ -1437,8 +1441,8 @@ mod tests {
             additions: 10,
             deletions: 2,
             changed_files: 1,
-            repo_full_name: repo.into(),
-            head_repo_full_name: None,
+            repo: repo.parse().unwrap(),
+            head_repo: None,
             updated_at: Some(now),
             review_requested: false,
             checks: None,
@@ -1468,7 +1472,10 @@ mod tests {
 
     /// A worktree of the reader's own, checked out, with no pull request.
     fn branch(id: &str, repo: &str) -> Item {
-        let mut item = Item::new(repo, "2026-09-19T12:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &repo.parse().unwrap(),
+            "2026-09-19T12:00:00Z".parse().unwrap(),
+        );
         item.id = id.into();
         item.name = Some(format!("Branch {id}"));
         item.checkout = Some(perch_core::ItemCheckout {
@@ -1503,7 +1510,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: repo.into(),
+                key: repo.parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -1936,6 +1943,29 @@ mod tests {
         set_filters(state, |f| f.worktrees.view = WorktreeView::Recent);
         repaint(&mut harness);
         assert!(find(harness.root_id(), "item row:quiet").is_some());
+    }
+
+    #[test]
+    fn a_saved_qualified_repository_checks_its_one_menu_row_on_every_tab() {
+        let (_harness, state) = harness();
+        set_filters(state, |filters| {
+            filters.repository = Some("GITHUB.COM/ORG/ONE".into())
+        });
+        let backend = Rc::new(Backend::detached());
+        for menu in [
+            inbox_menu(state, backend),
+            worktree_menu(state),
+            browse_menu(state),
+        ] {
+            let repos = menu.submenu_named("Repository").unwrap().outline();
+            assert!(repos.iter().any(|r| r == "✓ org/one"), "{repos:?}");
+            assert!(
+                !repos
+                    .iter()
+                    .any(|r| r.to_lowercase().contains("github.com/")),
+                "{repos:?}"
+            );
+        }
     }
 
     /// Every tab's menu has the same shape: View, then the narrowing,
@@ -2908,7 +2938,7 @@ mod tests {
             avatar_url: String::new(),
         };
         state.apply(crate::backend::Event::Participants(vec![(
-            ("org/one".into(), 57),
+            ("org/one".parse().unwrap(), 57),
             vec![who("recent"), who("middle"), who("earliest")],
         )]));
         harness.rebuild();

@@ -2777,7 +2777,7 @@ mod window {
         let app = AppState::new();
         let state = ReviewState::new();
         let now = "2026-09-18T09:59:00Z".parse().unwrap();
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "wt".into();
         item.checkout = Some(ItemCheckout {
             branch: "perch/pr-812".into(),
@@ -3724,8 +3724,8 @@ mod window {
             additions: 1,
             deletions: 1,
             changed_files: 1,
-            repo_full_name: "slatedb/slatedb".into(),
-            head_repo_full_name: None,
+            repo: "slatedb/slatedb".parse().unwrap(),
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,

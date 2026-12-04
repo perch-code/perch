@@ -254,9 +254,11 @@ pub fn parse_sourced(
     repo: Option<&str>,
     commits: &[String],
 ) -> Vec<(Block, Vec<Range<usize>>)> {
-    let repo = repo.filter(|r| r.contains('/') && !perch_core::config::is_local(r));
+    let repo = repo
+        .and_then(|r| r.parse::<perch_core::RepoKey>().ok())
+        .filter(|r| !r.is_local());
     let mut builder = Builder {
-        repo,
+        repo: repo.as_ref(),
         commits,
         events: Events::new(text),
         numbers: Vec::new(),
@@ -387,7 +389,7 @@ impl<'a> Iterator for Events<'a> {
 struct Builder<'a> {
     events: Events<'a>,
     /// The repository a bare `#12` is an issue of.
-    repo: Option<&'a str>,
+    repo: Option<&'a perch_core::RepoKey>,
     /// The commits a bare SHA may name, in full.
     commits: &'a [String],
     /// Footnote labels in the order they were first referenced; a label's
@@ -769,7 +771,7 @@ impl<'a> Builder<'a> {
                         );
                         continue;
                     };
-                    for (piece, link) in mentions(piece) {
+                    for (piece, link) in mentions(piece, repo.host()) {
                         if link.is_some() {
                             push_text(
                                 spans,
@@ -787,7 +789,7 @@ impl<'a> Builder<'a> {
                             let s = match sha {
                                 Some(sha) => Span {
                                     code: true,
-                                    link: Some(format!("https://github.com/{repo}/commit/{sha}")),
+                                    link: Some(format!("https://{repo}/commit/{sha}")),
                                     ..style.span()
                                 },
                                 None => style.span(),
@@ -2303,7 +2305,10 @@ fn next_address(text: &str) -> Option<(usize, usize)> {
 /// GitHub would link given their address: `#12` in `repo`, and
 /// `owner/repo#12` anywhere. A reference stands alone as a word: `a#12`,
 /// `#12a` and `x/y/z#12` are left as written.
-fn issue_refs<'t>(text: &'t str, repo: Option<&str>) -> Vec<(&'t str, Option<String>)> {
+fn issue_refs<'t>(
+    text: &'t str,
+    repo: Option<&perch_core::RepoKey>,
+) -> Vec<(&'t str, Option<String>)> {
     let mut out = Vec::new();
     let mut from = 0;
     for (hash, _) in text.match_indices('#') {
@@ -2338,9 +2343,10 @@ fn issue_refs<'t>(text: &'t str, repo: Option<&str>) -> Vec<(&'t str, Option<Str
             continue;
         }
         let number = &text[hash + 1..end];
+        let host = repo.map_or(perch_core::GITHUB_COM, perch_core::RepoKey::host);
         let url = match &text[start..hash] {
             "" => match repo {
-                Some(repo) => format!("https://github.com/{repo}/issues/{number}"),
+                Some(repo) => format!("https://{repo}/issues/{number}"),
                 None => continue,
             },
             name => match name.split_once('/') {
@@ -2352,7 +2358,7 @@ fn issue_refs<'t>(text: &'t str, repo: Option<&str>) -> Vec<(&'t str, Option<Str
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) =>
                 {
-                    format!("https://github.com/{name}/issues/{number}")
+                    format!("https://{host}/{name}/issues/{number}")
                 }
                 _ => continue,
             },
@@ -2374,7 +2380,7 @@ fn issue_refs<'t>(text: &'t str, repo: Option<&str>) -> Vec<(&'t str, Option<Str
 /// mention follows no word character, so an email address is left alone,
 /// and it ends at a character a login can't hold, or at dots with no word
 /// after them: `@a_b` and `@a.b` are left as written, `@a.` is linked.
-fn mentions(text: &str) -> Vec<(&str, Option<String>)> {
+fn mentions<'a>(text: &'a str, host: &str) -> Vec<(&'a str, Option<String>)> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let name = |s: &str, extra: &[char]| {
         let mut chars = s.char_indices();
@@ -2413,16 +2419,15 @@ fn mentions(text: &str) -> Vec<(&str, Option<String>)> {
                     continue;
                 }
                 let url = format!(
-                    "https://github.com/orgs/{}/teams/{}",
+                    "https://{host}/orgs/{}/teams/{}",
                     &text[at + 1..login],
                     &text[login + 1..team]
                 );
                 (team, url)
             }
-            None if ends(&text[login..]) => (
-                login,
-                format!("https://github.com/{}", &text[at + 1..login]),
-            ),
+            None if ends(&text[login..]) => {
+                (login, format!("https://{host}/{}", &text[at + 1..login]))
+            }
             None => continue,
         };
         if at > from {
@@ -2499,8 +2504,12 @@ fn named_commit<'c>(written: &str, commits: &'c [String]) -> Option<&'c str> {
 /// An issue or pull request's address, written as GitHub writes it:
 /// `#12` in `repo`, `owner/repo#12` elsewhere, and `(comment)` after it
 /// when the address is to one of its comments.
-fn issue_address(url: &str, repo: Option<&str>) -> Option<String> {
-    let rest = url.strip_prefix("https://github.com/")?;
+fn issue_address(url: &str, repo: Option<&perch_core::RepoKey>) -> Option<String> {
+    let (host, rest) = url.strip_prefix("https://")?.split_once('/')?;
+    if host != perch_core::GITHUB_COM && !repo.is_some_and(|r| r.host().eq_ignore_ascii_case(host))
+    {
+        return None;
+    }
     let (path, fragment) = match rest.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment)),
         None => (rest, None),
@@ -2527,10 +2536,11 @@ fn issue_address(url: &str, repo: Option<&str>) -> Option<String> {
         }
         Some(_) => return None,
     };
-    let here = repo.is_some_and(|r| r.eq_ignore_ascii_case(&format!("{owner}/{name}")));
+    let key = perch_core::RepoKey::new(host, &format!("{owner}/{name}")).ok()?;
+    let here = repo == Some(&key);
     Some(match here {
         true => format!("#{number}{comment}"),
-        false => format!("{owner}/{name}#{number}{comment}"),
+        false => format!("{}#{number}{comment}", key.display_name()),
     })
 }
 
@@ -2599,7 +2609,7 @@ fn review_body(
 ) -> AnyView {
     let repo = state
         .item
-        .with_untracked(|i| i.as_ref().map(|i| i.repo_full_name.clone()));
+        .with_untracked(|i| i.as_ref().map(|i| i.subject_repo().as_str().to_owned()));
     let written: Vec<String> = sha_words(text)
         .into_iter()
         .map(|w| text[w].to_string())
@@ -2658,7 +2668,7 @@ pub fn render_marked(
     };
     let repo = state
         .item
-        .with_untracked(|i| i.as_ref().map(|i| i.repo_full_name.clone()));
+        .with_untracked(|i| i.as_ref().map(|i| i.subject_repo().as_str().to_owned()));
     let written: Vec<String> = sha_words(text)
         .into_iter()
         .map(|w| text[w].to_string())
@@ -4206,6 +4216,30 @@ mod tests {
     }
 
     #[test]
+    fn enterprise_references_use_the_subject_host_for_local_and_cross_repository_links() {
+        let repo = perch_core::RepoKey::new("ghe.example", "Owner/Upstream").unwrap();
+        let linked: Vec<_> = issue_refs("#6 and Fork/Project#7", Some(&repo))
+            .into_iter()
+            .filter_map(|(_, link)| link)
+            .collect();
+        assert_eq!(
+            linked,
+            [
+                "https://ghe.example/Owner/Upstream/issues/6",
+                "https://ghe.example/Fork/Project/issues/7"
+            ]
+        );
+        assert_eq!(
+            issue_address("https://ghe.example/owner/upstream/issues/6", Some(&repo)).as_deref(),
+            Some("#6")
+        );
+        assert_eq!(
+            issue_address("https://github.com/owner/upstream/issues/6", Some(&repo)).as_deref(),
+            Some("owner/upstream#6")
+        );
+    }
+
+    #[test]
     fn inline_styles_become_spans() {
         let blocks = parse("Use `epoch` here, **not** there.");
         assert_eq!(
@@ -4610,7 +4644,7 @@ mod tests {
             );
         }
         let linked = |text: &str| -> Vec<String> {
-            issue_refs(text, Some("o/r"))
+            issue_refs(text, Some(&"o/r".parse().unwrap()))
                 .into_iter()
                 .filter(|(_, l)| l.is_some())
                 .map(|(t, _)| t.to_string())
@@ -4709,7 +4743,7 @@ mod tests {
             );
         }
         let linked = |text: &str| -> Vec<String> {
-            mentions(text)
+            mentions(text, "github.com")
                 .into_iter()
                 .filter(|(_, l)| l.is_some())
                 .map(|(t, _)| t.to_string())
@@ -4860,7 +4894,7 @@ mod tests {
             Some("slatedb/slatedb#2097")
         );
         assert_eq!(
-            issue_address(here, Some("SlateDB/SlateDB")).as_deref(),
+            issue_address(here, Some(&"SlateDB/SlateDB".parse().unwrap())).as_deref(),
             Some("#2097")
         );
         for url in [
@@ -4872,7 +4906,11 @@ mod tests {
             "https://github.com/o/r/blob/main/x",
             "https://example.com/o/r/issues/1",
         ] {
-            assert_eq!(issue_address(url, Some("o/r")), None, "{url}");
+            assert_eq!(
+                issue_address(url, Some(&"o/r".parse().unwrap())),
+                None,
+                "{url}"
+            );
         }
         // A link with text of its own keeps it.
         assert_eq!(
@@ -6342,8 +6380,10 @@ mod tests {
         fn an_issues_paths_link_once_its_default_branch_is_here() {
             let root = TestRoot::new();
             let state = ReviewState::new();
-            let mut item =
-                perch_core::Item::new("acme/repo", "2026-09-20T09:00:00Z".parse().unwrap());
+            let mut item = perch_core::Item::new(
+                &"acme/repo".parse().unwrap(),
+                "2026-09-20T09:00:00Z".parse().unwrap(),
+            );
             item.id = "issue".into();
             state.item.set(Some(std::sync::Arc::new(item)));
             let view = Container::new(render_linked("Look at `manifest.rs:12` first.", state))

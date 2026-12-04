@@ -114,7 +114,8 @@ async fn an_issue_arrives_with_its_repository_filled_in() {
         Some("2026-09-14T14:02:00Z".parse().unwrap())
     );
     assert_eq!(
-        issue.repo_full_name, "a/b",
+        issue.repo.path(),
+        "a/b",
         "the repository comes from the caller"
     );
     assert_eq!(requests.load(Ordering::SeqCst), 1);

@@ -1093,7 +1093,7 @@ mod tests {
     fn manager(limit: usize) -> RunManager {
         let cache = perch_cache::Cache::open_in_memory().unwrap();
         let now = Timestamp::now();
-        let mut item = perch_github::Item::new("acme/widgets", now);
+        let mut item = perch_github::Item::new(&"acme/widgets".parse().unwrap(), now);
         item.id = "item".into();
         item.checkout = Some(perch_github::ItemCheckout {
             branch: "feature".into(),

@@ -879,8 +879,10 @@ mod tests {
     ) {
         let (mut harness, app, review, commands) = recording_window();
         let pr = (*review.item.get().unwrap()).clone();
-        let mut other =
-            perch_core::Item::new("slatedb/slatedb", "2026-09-20T12:00:00Z".parse().unwrap());
+        let mut other = perch_core::Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-20T12:00:00Z".parse().unwrap(),
+        );
         other.id = "other".into();
         other.name = Some("other-branch".into());
         app.items.set(vec![pr, other]);

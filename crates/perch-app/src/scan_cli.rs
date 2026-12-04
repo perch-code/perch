@@ -1,7 +1,7 @@
 //! `perch --scan [root...]`
 //!
 //! Prints what the root scan finds: for each `[[repo]]` root in config,
-//! or for the directories given instead, the repository its GitHub remote
+//! or for the directories given instead, the repository its forge remote
 //! names and which remote that was, its base branch, and every worktree
 //! with its path, branch, head and the lines it has added and removed
 //! against the base. Reads only; nothing is written to the cache or to
@@ -24,11 +24,7 @@ async fn scan(args: &[String]) {
     let git = Git::new(None);
 
     if !args.is_empty() {
-        // The directories given, with the hosts config names: github.com,
-        // and the enterprise host when the file has one. A config that
-        // does not load leaves github.com alone, which is what the app
-        // would count too.
-        let hosts = perch_core::Config::load().github_hosts();
+        let hosts = perch_core::Config::load().configured_hosts();
         let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
         for root in args {
             print_root(&git, Path::new(root), None, &hosts).await;
@@ -44,7 +40,7 @@ async fn scan(args: &[String]) {
         eprintln!("no [[repo]] entries in config.toml");
         return;
     }
-    let hosts = config.github_hosts();
+    let hosts = config.configured_hosts();
     let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
 
     for repo in &config.repo {
@@ -73,14 +69,14 @@ async fn print_root(git: &Git, root: &Path, base: Option<&str>, hosts: &[&str]) 
         }
     };
 
-    match (&scan.github, &scan.remote) {
-        (Some(github), Some(remote)) => {
+    match (&scan.repo, &scan.remote) {
+        (Some(repo), Some(remote)) => {
             println!(
-                "    github {github} (remote {remote}), base {}, diffed against {}",
+                "    repo {repo} (remote {remote}), base {}, diffed against {}",
                 scan.base, scan.base_ref
             )
         }
-        _ => println!("    no GitHub remote (local), base {}", scan.base),
+        _ => println!("    no configured forge remote (local), base {}", scan.base),
     }
     for entry in &scan.entries {
         println!(

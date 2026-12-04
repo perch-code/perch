@@ -22,10 +22,12 @@ use perch_core::items::{Checkout as ItemCheckout, Item, Subject, SubjectKind};
 use perch_core::model::Thread;
 use perch_core::reactions::Reactions;
 use perch_core::workflow_runs::Checks;
+use perch_core::RepoKey;
 
 mod history_store;
 mod item_changes;
 mod migration_backup;
+mod migration_repo_keys;
 mod notification_ids;
 mod review_store;
 
@@ -67,10 +69,11 @@ pub fn notifications_cursor_key(forge_id: &str) -> String {
 /// from their source issues. Version 42 adds per-forge metadata columns
 /// (`forge_id` on notification tables, `remote_id` on comment tables, and
 /// per-forge notification cursor keys in `meta`) so multiple forges can
-/// share one cache without collisions. Schemas 13 through 23
+/// share one cache without collisions. Version 43 qualifies repository keys in
+/// item lookups, work grants and language server trust. Schemas 13 through 23
 /// migrate in place so local conversations and agent history are never
 /// discarded.
-pub const SCHEMA_VERSION: u32 = 42;
+pub const SCHEMA_VERSION: u32 = 43;
 
 const DESCRIPTION_REWRITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS description_rewrites (
@@ -301,6 +304,12 @@ fn parse_mark_time(thread_id: &str, column: &str, value: &str) -> Result<Timesta
     })
 }
 
+const ITEM_IDENTITY_INDEXES: &str = r#"
+CREATE UNIQUE INDEX items_subject ON items(subject_repo COLLATE NOCASE, subject_kind, subject_number)
+    WHERE subject_kind IS NOT NULL;
+CREATE UNIQUE INDEX items_branch ON items(repo_full_name COLLATE NOCASE, branch) WHERE branch IS NOT NULL;
+"#;
+
 const BASE_SCHEMA: &str = r#"
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
@@ -349,9 +358,6 @@ CREATE TABLE items (
     worktree_description TEXT,
     CHECK (subject_kind IS NOT NULL OR branch IS NOT NULL)
 );
-CREATE UNIQUE INDEX items_subject ON items(subject_repo, subject_kind, subject_number)
-    WHERE subject_kind IS NOT NULL;
-CREATE UNIQUE INDEX items_branch ON items(repo_full_name, branch) WHERE branch IS NOT NULL;
 CREATE INDEX items_repo ON items(repo_full_name COLLATE NOCASE);
 CREATE TABLE comment_threads (
     id             TEXT PRIMARY KEY,
@@ -583,6 +589,7 @@ fn initialize_schema(
     // Another opener may have created or upgraded the cache while we waited.
     let Some(version) = schema_version(&tx)? else {
         tx.execute_batch(BASE_SCHEMA)?;
+        tx.execute_batch(ITEM_IDENTITY_INDEXES)?;
         tx.execute_batch(RUN_SCHEMA)?;
         tx.execute_batch(review_store::REVIEW_SCHEMA)?;
         tx.execute_batch(GRANT_SCHEMA)?;
@@ -640,6 +647,7 @@ fn initialize_schema(
             39 => tx.execute_batch(DESCRIPTION_REWRITE_SCHEMA)?,
             40 => add_worktree_summary(&tx)?,
             41 => add_multi_forge_columns(&tx)?,
+            42 => migration_repo_keys::migrate(&tx)?,
             other => return Err(CacheError::UnsupportedSchema { found: other }),
         }
         from += 1;
@@ -4489,7 +4497,7 @@ impl Cache {
 
     pub fn find_item_by_subject(
         &self,
-        repo_full_name: &str,
+        repo: impl AsRef<str>,
         kind: SubjectKind,
         number: u64,
     ) -> Result<Option<Item>, CacheError> {
@@ -4500,7 +4508,7 @@ impl Cache {
                     "SELECT {ITEM_COLUMNS} FROM items
                      WHERE subject_repo = ?1 COLLATE NOCASE AND subject_kind = ?2 AND subject_number = ?3"
                 ),
-                params![repo_full_name, kind.column(), number as i64],
+                params![canonical_repo(repo)?, kind.column(), number as i64],
                 read_item,
             )
             .optional()?)
@@ -4508,7 +4516,7 @@ impl Cache {
 
     pub fn find_item_by_branch(
         &self,
-        repo_full_name: &str,
+        repo: impl AsRef<str>,
         branch: &str,
     ) -> Result<Option<Item>, CacheError> {
         Ok(self
@@ -4518,7 +4526,7 @@ impl Cache {
                     "SELECT {ITEM_COLUMNS} FROM items
                      WHERE repo_full_name = ?1 COLLATE NOCASE AND branch = ?2"
                 ),
-                params![repo_full_name, branch],
+                params![canonical_repo(repo)?, branch],
                 read_item,
             )
             .optional()?)
@@ -4541,7 +4549,7 @@ impl Cache {
               subject_repo, last_seen_head, source_path, divergence, worktree_title, worktree_description)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
-                item.id, item.repo_full_name,
+                item.id, item.repo.canonical(),
                 c.subject_kind, c.subject_number, c.subject_json,
                 c.branch, c.base_ref, c.head_sha, c.checkout_path, c.owned, c.on_disk,
                 item.from_item_id, item.name,
@@ -4603,7 +4611,7 @@ impl Cache {
              WHERE id = ?1",
             params![
                 item.id,
-                item.repo_full_name,
+                item.repo.canonical(),
                 c.subject_kind,
                 c.subject_number,
                 c.subject_json,
@@ -4665,6 +4673,18 @@ impl Cache {
                 "the pull request has an active agent run".into(),
             ));
         }
+        Self::transfer_item_children(&tx, from, to)?;
+        tx.execute("DELETE FROM items WHERE id=?1", [from])?;
+        Self::update_item_on(&tx, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn transfer_item_children(
+        tx: &Transaction<'_>,
+        from: &str,
+        to: &str,
+    ) -> Result<(), CacheError> {
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         tx.execute(
             "UPDATE comment_threads SET worktree_id=?2 WHERE worktree_id=?1",
@@ -4779,9 +4799,6 @@ impl Cache {
             "UPDATE items SET from_item_id=?2 WHERE from_item_id=?1 AND id<>?2",
             params![from, to],
         )?;
-        tx.execute("DELETE FROM items WHERE id=?1", [from])?;
-        Self::update_item_on(&tx, item)?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -5134,12 +5151,12 @@ impl Cache {
     }
 
     /// A repository's grants, oldest first.
-    pub fn grants_for(&self, repo: &str) -> Result<Vec<WorkGrantRecord>, CacheError> {
+    pub fn grants_for(&self, repo: impl AsRef<str>) -> Result<Vec<WorkGrantRecord>, CacheError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, repo, key, label, created_at FROM work_grants
              WHERE repo = ?1 COLLATE NOCASE ORDER BY created_at, id",
         )?;
-        let rows = stmt.query_map(params![repo], |row| {
+        let rows = stmt.query_map(params![canonical_repo(repo)?], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -5207,16 +5224,20 @@ impl Cache {
 
     /// Whether the reader trusts the language server named `server` on
     /// everything in `repo`.
-    pub fn repo_server_trusted(&self, repo: &str, server: &str) -> Result<bool, CacheError> {
+    pub fn repo_server_trusted(
+        &self,
+        repo: impl AsRef<str>,
+        server: &str,
+    ) -> Result<bool, CacheError> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM repo_lsp_trust WHERE repo = ?1 AND server = ?2)",
-            params![repo, server],
+            params![canonical_repo(repo)?, server],
             |r| r.get(0),
         )?)
     }
 
     /// Every repository and server the reader trusts on everything there,
-    /// as `(repository, server)` in the spelling first written.
+    /// as `(canonical repository key, server)`.
     pub fn repo_server_trust(&self) -> Result<Vec<(String, String)>, CacheError> {
         let mut stmt = self
             .conn
@@ -5229,19 +5250,19 @@ impl Cache {
     /// from now on, or stop.
     pub fn set_repo_server_trust(
         &self,
-        repo: &str,
+        repo: impl AsRef<str>,
         server: &str,
         trusted: bool,
     ) -> Result<(), CacheError> {
         if trusted {
             self.conn.execute(
                 "INSERT OR IGNORE INTO repo_lsp_trust (repo, server) VALUES (?1, ?2)",
-                params![repo, server],
+                params![canonical_repo(repo)?, server],
             )?;
         } else {
             self.conn.execute(
                 "DELETE FROM repo_lsp_trust WHERE repo = ?1 AND server = ?2",
-                params![repo, server],
+                params![canonical_repo(repo)?, server],
             )?;
         }
         Ok(())
@@ -5345,7 +5366,7 @@ impl Cache {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 grant.id,
-                grant.repo,
+                canonical_repo(&grant.repo)?,
                 grant.key,
                 grant.label,
                 grant.created_at.to_string()
@@ -5371,10 +5392,10 @@ impl Cache {
 
     /// Take back every grant a repository has, whatever the case of its
     /// name, as `grants_for` reads them. Returns how many there were.
-    pub fn delete_grants(&self, repo: &str) -> Result<usize, CacheError> {
+    pub fn delete_grants(&self, repo: impl AsRef<str>) -> Result<usize, CacheError> {
         Ok(self.conn.execute(
             "DELETE FROM work_grants WHERE repo = ?1 COLLATE NOCASE",
-            params![repo],
+            params![canonical_repo(repo)?],
         )?)
     }
 
@@ -5480,10 +5501,7 @@ impl ItemColumns {
             on_disk: c.map(|c| c.on_disk as i64).unwrap_or(1),
             additions: c.and_then(|c| c.churn).map(|(a, _)| a as i64),
             deletions: c.and_then(|c| c.churn).map(|(_, d)| d as i64),
-            subject_repo: item
-                .subject
-                .as_ref()
-                .map(|s| s.repo_full_name().to_lowercase()),
+            subject_repo: item.subject.as_ref().map(|s| s.repo().canonical()),
             last_seen_head: c.and_then(|c| c.last_seen_head.clone()),
             source_path: c
                 .and_then(|c| c.source.as_ref())
@@ -5494,6 +5512,13 @@ impl ItemColumns {
             },
         })
     }
+}
+
+fn canonical_repo(raw: impl AsRef<str>) -> Result<String, CacheError> {
+    let raw = raw.as_ref();
+    RepoKey::parse_identity(raw)
+        .map(|key| key.canonical())
+        .map_err(|error| CacheError::Corrupt(format!("invalid repository key {raw:?}: {error}")))
 }
 
 fn stamp(s: Option<String>) -> Option<Timestamp> {
@@ -5550,7 +5575,13 @@ fn read_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     let opened: String = r.get(17)?;
     Ok(Item {
         id: r.get(0)?,
-        repo_full_name: r.get(1)?,
+        repo: RepoKey::parse_identity(&r.get::<_, String>(1)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
         subject,
         checkout,
         from_item_id: r.get(11)?,
@@ -5591,8 +5622,8 @@ mod tests {
             additions: 10,
             deletions: 2,
             changed_files: 3,
-            repo_full_name: "acme/widgets".into(),
-            head_repo_full_name: None,
+            repo: "acme/widgets".parse().unwrap(),
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -5653,7 +5684,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "acme/widgets".into(),
+                key: "acme/widgets".parse().unwrap(),
                 owner_avatar_url: "https://avatars/1".into(),
             },
             subject_snapshot: None,
@@ -7029,14 +7060,20 @@ mod tests {
     }
 
     fn pr_item(number: u64) -> Item {
-        let mut i = Item::new("acme/widgets", stamp_of("2026-09-18T10:00:00Z"));
+        let mut i = Item::new(
+            &"acme/widgets".parse().unwrap(),
+            stamp_of("2026-09-18T10:00:00Z"),
+        );
         i.id = format!("item-pr-{number}");
         i.subject = Some(ItemSubject::PullRequest(pull_request(number)));
         i
     }
 
     fn branch_item(branch: &str) -> Item {
-        let mut i = Item::new("acme/widgets", stamp_of("2026-09-18T10:00:00Z"));
+        let mut i = Item::new(
+            &"acme/widgets".parse().unwrap(),
+            stamp_of("2026-09-18T10:00:00Z"),
+        );
         i.id = format!("item-{branch}");
         i.checkout = Some(ItemCheckout {
             branch: branch.into(),
@@ -7237,6 +7274,36 @@ mod tests {
                 .unwrap(),
             Some((subject, discussion))
         );
+    }
+
+    #[test]
+    fn legacy_qualified_github_archive_id_survives_reads_and_updates_through_either_name() {
+        let cache = Cache::open_in_memory().unwrap();
+        let subject = pr_item(7).subject.unwrap();
+        let mut discussion = discussion();
+        let bare = history_subject_id("acme/widgets", 7);
+        let qualified = "github-history:github.com/acme/widgets:7";
+        cache.store_history_subject(&subject, &discussion).unwrap();
+        cache
+            .conn
+            .execute(
+                "UPDATE history_subjects SET id=?2 WHERE id=?1",
+                params![bare, qualified],
+            )
+            .unwrap();
+        assert_eq!(
+            cache.load_history_subject(&bare).unwrap(),
+            Some((subject.clone(), discussion.clone()))
+        );
+        discussion.body = "new discussion".into();
+        cache.store_history_subject(&subject, &discussion).unwrap();
+        assert_eq!(cache.load_history_ids().unwrap(), [qualified]);
+        assert_eq!(
+            cache.load_history_subject(qualified).unwrap(),
+            Some((subject, discussion))
+        );
+        cache.delete_history_subject(&bare).unwrap();
+        assert!(cache.load_history_ids().unwrap().is_empty());
     }
 
     #[test]
@@ -7771,7 +7838,7 @@ mod tests {
         );
 
         i.archived_at = Some(stamp_of("2026-09-19T00:00:00Z"));
-        i.repo_full_name = "acme/widgets-fork".into();
+        i.repo = "acme/widgets-fork".parse().unwrap();
         c.update_item(&i).unwrap();
         assert_eq!(c.load_items().unwrap(), vec![i]);
     }
@@ -7783,7 +7850,7 @@ mod tests {
         // notification names the upstream.
         let c = Cache::open_in_memory().unwrap();
         let mut i = branch_item("feature");
-        i.repo_full_name = "chris/widgets".into();
+        i.repo = "chris/widgets".parse().unwrap();
         i.subject = Some(ItemSubject::PullRequest(pull_request(7)));
         c.insert_item(&i).unwrap();
         assert_eq!(
@@ -7821,7 +7888,10 @@ mod tests {
     #[test]
     fn an_item_with_neither_part_is_refused() {
         let c = Cache::open_in_memory().unwrap();
-        let empty = Item::new("acme/widgets", stamp_of("2026-09-18T10:00:00Z"));
+        let empty = Item::new(
+            &"acme/widgets".parse().unwrap(),
+            stamp_of("2026-09-18T10:00:00Z"),
+        );
         assert!(c.insert_item(&empty).is_err());
         assert!(c.load_items().unwrap().is_empty());
     }
@@ -8187,8 +8257,11 @@ mod tests {
         );
         assert_eq!(
             c.repo_server_trust().unwrap(),
-            [("slatedb/slatedb".to_string(), "rust-analyzer".to_string())],
-            "once, as first written"
+            [(
+                "github.com/slatedb/slatedb".to_string(),
+                "rust-analyzer".to_string()
+            )],
+            "each server once per canonical repository"
         );
 
         c.set_repo_server_trust("slatedb/slatedb", "jdtls", true)
@@ -8198,7 +8271,10 @@ mod tests {
         assert!(!rust("slatedb/slatedb"));
         assert_eq!(
             c.repo_server_trust().unwrap(),
-            [("slatedb/slatedb".to_string(), "jdtls".to_string())]
+            [(
+                "github.com/slatedb/slatedb".to_string(),
+                "jdtls".to_string()
+            )]
         );
     }
 
@@ -10449,7 +10525,7 @@ mod tests {
 
         let subject = Item {
             id: "sub-pr-1".into(),
-            repo_full_name: "acme/widgets".into(),
+            repo: "acme/widgets".parse().unwrap(),
             subject: Some(ItemSubject::PullRequest(pull_request(1))),
             checkout: None,
             from_item_id: None,

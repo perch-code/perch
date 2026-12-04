@@ -23,21 +23,20 @@ struct RepositoryPayload {
     owner: Option<UserPayload>,
 }
 
-impl From<RepositoryPayload> for Repository {
-    fn from(repository: RepositoryPayload) -> Self {
-        Self {
-            full_name: repository.full_name,
-            owner_avatar_url: repository
-                .owner
-                .map(|owner| owner.avatar_url)
-                .unwrap_or_default(),
-        }
+impl RepositoryPayload {
+    fn into_repository(self, host: &str) -> Result<Repository, perch_core::RepoKeyError> {
+        Ok(Repository {
+            key: crate::wire::repo_key(host, &self.full_name)?,
+            owner_avatar_url: self.owner.map(|owner| owner.avatar_url).unwrap_or_default(),
+        })
     }
 }
 
-impl From<NotificationPayload> for Thread {
-    fn from(thread: NotificationPayload) -> Self {
-        Self {
+impl NotificationPayload {
+    pub fn into_thread(self, host: &str) -> Result<Thread, perch_core::RepoKeyError> {
+        let thread = self;
+        let repository = thread.repository.into_repository(host)?;
+        Ok(Thread {
             id: thread.id,
             unread: thread.unread,
             local_unread: false,
@@ -47,11 +46,11 @@ impl From<NotificationPayload> for Thread {
             updated_at: thread.updated_at,
             last_read_at: thread.last_read_at,
             subject: thread.subject,
-            repository: thread.repository.into(),
+            repository,
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
-        }
+        })
     }
 }
 
@@ -113,7 +112,7 @@ mod tests {
         assert_eq!(
             WorkflowRunQuery::from_thread(&t),
             Some(WorkflowRunQuery {
-                repo_full_name: "a/b".into(),
+                repo: perch_core::RepoKey::github("a/b").unwrap(),
                 workflow: "Hourly DST".into(),
                 branch: "main".into(),
                 at: t.updated_at,
@@ -146,7 +145,8 @@ mod tests {
         }"#;
         let t: Thread = serde_json::from_str::<NotificationPayload>(json)
             .unwrap()
-            .into();
+            .into_thread(perch_core::GITHUB_COM)
+            .unwrap();
         assert!(!t.local_unread);
         assert_eq!(t.restored_at, None);
         assert_eq!(t.reason, Reason::Mention);
@@ -175,7 +175,8 @@ mod tests {
             r#"{"full_name":"a/b","owner":{"avatar_url":"https://avatars/9"}}"#,
         )
         .unwrap()
-        .into();
+        .into_repository(perch_core::GITHUB_COM)
+        .unwrap();
         assert_eq!(from_api.owner_avatar_url, "https://avatars/9");
 
         // Our own shape, as written to the cache.
@@ -200,7 +201,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "a/b".into(),
+                key: perch_core::RepoKey::github("a/b").unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,

@@ -1081,9 +1081,9 @@ mod window {
             additions: 0,
             deletions: 0,
             changed_files: 0,
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
             html_url: "https://github.com/slatedb/slatedb/pull/812".into(),
-            head_repo_full_name: None,
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -1097,7 +1097,7 @@ mod window {
             assignees: vec![],
         };
         let now = "2026-09-18T09:59:00Z".parse().unwrap();
-        let mut item = Item::new("slatedb/slatedb", now);
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "wt".into();
         item.subject = Some(ItemSubject::PullRequest(pr.clone()));
         item.checkout = Some(ItemCheckout {

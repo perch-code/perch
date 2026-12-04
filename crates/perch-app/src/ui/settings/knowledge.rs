@@ -132,7 +132,7 @@ fn repositories(page: &Page, dir: &Path) -> Row {
         "Repositories",
         move || match repos_of(&description_page, &description_dir) {
             Some(repos) if repos.is_empty() => {
-                "No repository yet. Enter owner/repo names separated by commas.".into()
+                "No repository selected. Enter comma-separated names such as owner/repo, host/group/repo, or local/name.".into()
             }
             _ => "Repository names, separated by commas.".into(),
         },
@@ -142,7 +142,7 @@ fn repositories(page: &Page, dir: &Path) -> Row {
             setting_text(
                 &control_page,
                 move || list_line(&repos_of(&value_page, &value_dir).unwrap_or_default()),
-                "owner/repo",
+                "owner/repo, host/group/repo",
                 // Blank is no repository: every repository is the switch.
                 move |line| {
                     write_page.write(setting(

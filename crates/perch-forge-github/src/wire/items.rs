@@ -57,7 +57,7 @@ impl IssuePayload {
         self.pull_request.is_some()
     }
 
-    pub fn into_issue(self, repo_full_name: &str) -> Issue {
+    pub fn into_issue(self, repo: &perch_core::RepoKey) -> Issue {
         let (author_login, author_avatar_url) = self
             .user
             .map(|u| (u.login, u.avatar_url))
@@ -85,7 +85,7 @@ impl IssuePayload {
             comments: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,
-            repo_full_name: repo_full_name.to_string(),
+            repo: repo.clone(),
         }
     }
 }
@@ -118,7 +118,7 @@ mod tests {
     fn an_issue_payload_maps_to_what_perch_keeps() {
         let payload: IssuePayload = serde_json::from_str(ISSUE_PAYLOAD).unwrap();
         assert!(!payload.is_pull_request());
-        let issue = payload.into_issue("slatedb/slatedb");
+        let issue = payload.into_issue(&perch_core::RepoKey::github("slatedb/slatedb").unwrap());
         assert_eq!(issue.number, 42);
         assert_eq!(issue.body, "", "a null body is an empty one");
         assert_eq!(issue.state_reason.as_deref(), Some("completed"));
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(issue.assignees, vec!["chris", "rohan"]);
         assert_eq!(issue.comments, 3);
         assert_eq!(issue.created_at, Some(at("2026-09-14T14:02:00Z")));
-        assert_eq!(issue.repo_full_name, "slatedb/slatedb");
+        assert_eq!(issue.repo.path(), "slatedb/slatedb");
     }
 
     #[test]

@@ -54,7 +54,7 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                 } else if path == "/rest/api/1.0/users/current" {
                     r#"{"slug":"bob","displayName":"Bob"}"#
                 } else if path.ends_with("/pull-requests/9") {
-                    r#"{"id":9,"title":"Bitbucket DC PR","description":"DC body","state":"OPEN","draft":false,"author":{"user":{"slug":"bob"}},"fromRef":{"displayId":"feat","latestCommit":"111aaa"},"toRef":{"displayId":"main","latestCommit":"222bbb"}}"#
+                    r#"{"id":9,"title":"Bitbucket DC PR","description":"DC body","state":"OPEN","draft":false,"author":{"user":{"slug":"bob"}},"fromRef":{"displayId":"feat","latestCommit":"111aaa","repository":{"slug":"Worker","project":{"key":"Fork"}}},"toRef":{"displayId":"main","latestCommit":"222bbb"}}"#
                 } else if path.ends_with("/pull-requests") {
                     r#"{"values":[{"id":9,"title":"Bitbucket DC PR","state":"OPEN","draft":false,"author":{"user":{"slug":"bob"}}}]}"#
                 } else {
@@ -176,5 +176,15 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 9);
     assert_core_read_contract(&forge, &subject).await;
+    assert_eq!(
+        forge
+            .fetch_change_request(&subject)
+            .await
+            .unwrap()
+            .head_repo
+            .unwrap()
+            .as_str(),
+        "bitbucket.internal.example/Fork/Worker"
+    );
     server.abort();
 }

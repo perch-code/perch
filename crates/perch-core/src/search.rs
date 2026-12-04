@@ -2,12 +2,14 @@
 
 use crate::items::SubjectKind;
 use crate::model::SubjectState;
+use crate::RepoKey;
 use jiff::Timestamp;
 /// One pull request or issue a search found, as a Browse row shows it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchHit {
     pub kind: SubjectKind,
-    pub repo_full_name: String,
+    #[serde(alias = "repo_full_name")]
+    pub repo: RepoKey,
     pub number: u64,
     pub title: String,
     /// `open` or `closed`.

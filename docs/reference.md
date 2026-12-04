@@ -440,6 +440,12 @@ The copy includes committed changes from the SQLite write-ahead log. A
 successful upgrade keeps this backup and the most recent previous backup.
 If the upgrade fails, the database keeps its original schema and contents.
 
+Schema 43 records the forge host in each repository identity. For example,
+`Owner/Project` and `github.com/owner/project` share work grants and LSP trust.
+The upgrade keeps existing checkout paths. If two records for the same branch
+have different checkout paths or conflicting local edits, the upgrade stops
+and reports their item IDs so you can reconcile them with the previous build.
+
 An older engine refuses a newer schema. To downgrade, quit Perch and stop
 every `perchd` using this data directory. Move `perch.db` and any
 `perch.db-wal`, `perch.db-shm`, and `perch.db-journal` files together to a
@@ -988,10 +994,14 @@ installer puts the `perch` launcher in `~/.local/bin`. See
 
 ### Repository history for agents
 
-Each repository has a Markdown archive at
-`$PERCH_HOME/knowledge/perch/repos/<owner>/<repo>/`. Names are lowercase. Local
-repositories use `local/<name>`. For a remote environment, look on the SSH
-host.
+Perch stores each repository’s Markdown archive under
+`$PERCH_HOME/knowledge/perch/repos/` on the machine running the engine.
+Public GitHub repositories use `<owner>/<repo>/`, and local repositories use
+`local/<name>/`. Repositories on other hosts and public GitHub repositories
+owned by `local` use `<host>/<encoded-path>/`. For example, `gitlab.example/team/subgroup/app` uses
+`gitlab.example/team%2fsubgroup%2fapp/`. Encoding the path keeps each
+repository’s archive in a separate directory when an agent receives read
+access. Directory names use lowercase ASCII for case-insensitive identities.
 
 Start with the repository's `INDEX.md`, which lists each item by directory,
 state and title. Each pull request, issue and worktree has its own index with

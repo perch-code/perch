@@ -73,8 +73,7 @@ fn print(filters: &ItemFilters) -> Result<(), String> {
     let unread = |item: &Item| {
         item.subject.as_ref().is_some_and(|subject| {
             threads.iter().any(|thread| {
-                thread.unread
-                    && thread.is_about(subject.repo_full_name(), subject.kind(), subject.number())
+                thread.unread && thread.is_about(subject.repo(), subject.kind(), subject.number())
             })
         })
     };
@@ -159,7 +158,10 @@ mod tests {
 
     /// An open pull request and a pinned branch.
     fn fixture() -> Vec<Item> {
-        let mut wanted = Item::new("criccomini/perch", at("2026-09-10T10:00:00Z"));
+        let mut wanted = Item::new(
+            &"criccomini/perch".parse().unwrap(),
+            at("2026-09-10T10:00:00Z"),
+        );
         wanted.id = "a".into();
         wanted.subject = Some(ItemSubject::PullRequest(PullRequest {
             number: 57,
@@ -177,8 +179,8 @@ mod tests {
             additions: 0,
             deletions: 0,
             changed_files: 0,
-            repo_full_name: "criccomini/perch".into(),
-            head_repo_full_name: None,
+            repo: "criccomini/perch".parse().unwrap(),
+            head_repo: None,
             updated_at: Some(at("2026-09-17T10:00:00Z")),
             review_requested: true,
             checks: Some(CheckStatus::Failure),
@@ -191,7 +193,10 @@ mod tests {
             labels: vec![],
             assignees: vec![],
         }));
-        let mut branch = Item::new("criccomini/perch", at("2026-09-14T10:00:00Z"));
+        let mut branch = Item::new(
+            &"criccomini/perch".parse().unwrap(),
+            at("2026-09-14T10:00:00Z"),
+        );
         branch.id = "b".into();
         branch.checkout = Some(ItemCheckout {
             branch: "perch/issue-42".into(),

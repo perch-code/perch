@@ -10,11 +10,7 @@ pub(super) fn account(id: &str) -> &str {
 }
 
 fn carry_local_state(old: &Thread, current: &mut Thread) {
-    if !old
-        .repository
-        .full_name
-        .eq_ignore_ascii_case(&current.repository.full_name)
-    {
+    if old.repository.key != current.repository.key {
         return;
     }
     current.restored_at = current.restored_at.max(old.restored_at);

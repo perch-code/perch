@@ -170,14 +170,13 @@ pub trait Forge: Send + Sync {
         if spec.primary_ref().is_some() {
             return Ok(spec);
         }
-        let Some(head) = pull.head_repo_full_name.as_deref() else {
+        let Some(source) = pull.head_repo.as_ref() else {
             return Ok(spec);
         };
-        let source = RepoKey::parse_identity(head)?;
         if source.host() != repo.host() {
-            return Err(perch_core::ChangeRefError::ForeignSource(source));
+            return Err(perch_core::ChangeRefError::ForeignSource(source.clone()));
         }
-        spec.with_source(source, &pull.head_ref)
+        spec.with_source(source.clone(), &pull.head_ref)
     }
     fn template_paths(&self, kind: ItemKind) -> &'static [&'static str];
     fn git_credential_username(&self) -> &'static str;

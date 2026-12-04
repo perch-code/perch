@@ -135,7 +135,7 @@ pub struct ServerOffer {
 pub struct TrustAsk {
     pub item_id: String,
     /// The item's repository, which an Always trust box covers.
-    pub repo: String,
+    pub repo: perch_core::RepoKey,
     /// The servers held back, each with its own Always trust box.
     pub kinds: Vec<perch_lsp::ServerKind>,
 }
@@ -193,16 +193,18 @@ impl ServerOffer {
             Some(ItemSubject::PullRequest(pr)) => (
                 format!(
                     "{}#{} by @{}",
-                    pr.repo_full_name, pr.number, pr.author_login
+                    pr.repo.display_name(),
+                    pr.number,
+                    pr.author_login
                 ),
                 " Trusting it covers later pushes too.",
             ),
             Some(ItemSubject::Issue(_)) => {
-                (format!("{}'s default branch", item.repo_full_name), "")
+                (format!("{}'s default branch", item.repo.display_name()), "")
             }
             None => match &item.checkout {
-                Some(c) => (format!("{} on {}", item.repo_full_name, c.branch), ""),
-                None => (item.repo_full_name.clone(), ""),
+                Some(c) => (format!("{} on {}", item.repo.display_name(), c.branch), ""),
+                None => (item.repo.display_name().to_owned(), ""),
             },
         };
         ServerOffer {
@@ -213,7 +215,7 @@ impl ServerOffer {
             key: format!("trust {}", item.id),
             trust: Some(TrustAsk {
                 item_id: item.id.clone(),
-                repo: item.repo_full_name.clone(),
+                repo: item.repo.clone(),
                 kinds: kinds.to_vec(),
             }),
             start: false,
@@ -226,7 +228,7 @@ impl ServerOffer {
 pub enum ToastOpen {
     /// A pull request or issue, opened as anything is.
     Subject {
-        repo_full_name: String,
+        repo: perch_core::RepoKey,
         kind: perch_core::ItemKind,
         number: u64,
     },
@@ -247,7 +249,7 @@ pub struct AppState {
     /// most recent first, by repository and number: the faces an item's
     /// or a search hit's row stacks. A notification keeps its own on its
     /// snapshot.
-    pub participants: RwSignal<HashMap<(String, u64), Vec<perch_core::Participant>>>,
+    pub participants: RwSignal<HashMap<(perch_core::RepoKey, u64), Vec<perch_core::Participant>>>,
     /// Declared repository identities and display names, also offered by
     /// the sidebar's Repository filter when they have no cached items.
     pub repos: RwSignal<Vec<DeclaredRepo>>,
@@ -734,41 +736,31 @@ impl AppState {
 
     /// Human-readable forge name (`"GitLab"`, `"Bitbucket"`, or `"GitHub"`)
     /// for a repository identity.
-    pub fn forge_name_for_repo(&self, repo_identity: &str) -> &'static str {
-        let forges = self.forges.get_untracked();
-        if let Some((host, _)) = repo_identity.split_once('/') {
-            if let Some(found) = forges.iter().find(|f| f.host.eq_ignore_ascii_case(host)) {
-                return match found.kind {
-                    perch_core::ForgeKind::GitLab => "GitLab",
-                    perch_core::ForgeKind::BitbucketCloud
-                    | perch_core::ForgeKind::BitbucketDataCenter => "Bitbucket",
-                    perch_core::ForgeKind::GitHub | perch_core::ForgeKind::Local => "GitHub",
-                };
+    pub fn forge_name_for_repo(&self, repo: &perch_core::RepoKey) -> &'static str {
+        self.forges.with_untracked(|forges| {
+            if let Some(found) = forges.iter().find(|f| f.host == repo.host()) {
+                return found.kind.display_name();
             }
-            let lower = host.to_ascii_lowercase();
-            if lower.contains("gitlab") {
-                return "GitLab";
+            match repo.host() {
+                host if host.contains("gitlab") => "GitLab",
+                host if host.contains("bitbucket") => "Bitbucket",
+                _ => "GitHub",
             }
-            if lower.contains("bitbucket") {
-                return "Bitbucket";
-            }
-        }
-        "GitHub"
+        })
     }
 
     /// Advertised `ForgeCapabilities` for the forge owning `repo_identity`.
-    pub fn forge_capabilities_for(&self, repo_identity: &str) -> perch_forge::ForgeCapabilities {
-        let forges = self.forges.get_untracked();
-        if let Some((host, _)) = repo_identity.split_once('/') {
-            if let Some(found) = forges.iter().find(|f| f.host.eq_ignore_ascii_case(host)) {
-                return found.capabilities;
-            }
-        }
-        forges
-            .iter()
-            .find(|f| f.host.eq_ignore_ascii_case("github.com"))
-            .map(|f| f.capabilities)
-            .unwrap_or_else(perch_forge::ForgeCapabilities::all)
+    pub fn forge_capabilities_for(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> perch_forge::ForgeCapabilities {
+        self.forges.with_untracked(|forges| {
+            forges
+                .iter()
+                .find(|f| f.host == repo.host())
+                .map(|f| f.capabilities)
+                .unwrap_or_else(perch_forge::ForgeCapabilities::all)
+        })
     }
 
     /// Ask for a page of an item's runs for the Agents dropdown: the first, or
@@ -1409,11 +1401,11 @@ impl AppState {
     }
 
     /// Whether the reader trusts `kind` on everything in `repo`.
-    pub fn trusts_everywhere(&self, repo: &str, kind: perch_lsp::ServerKind) -> bool {
+    pub fn trusts_everywhere(&self, repo: impl AsRef<str>, kind: perch_lsp::ServerKind) -> bool {
         self.trusted_servers.with_untracked(|trusted| {
-            trusted
-                .iter()
-                .any(|(r, k)| *k == kind && r.eq_ignore_ascii_case(repo))
+            trusted.iter().any(|(r, k)| {
+                *k == kind && perch_core::config::same_repo_identity(r, repo.as_ref())
+            })
         })
     }
 
@@ -2901,7 +2893,7 @@ impl AppState {
             }
             Event::ChecksReady {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 head_sha,
                 status_generation,
@@ -2909,9 +2901,7 @@ impl AppState {
             } => {
                 let is_current_subject = review.pull_request.with(|pull| {
                     pull.as_ref().is_some_and(|pull| {
-                        pull.repo_full_name == repo_full_name
-                            && pull.number == number
-                            && pull.head_sha == head_sha
+                        pull.repo == repo && pull.number == number && pull.head_sha == head_sha
                     })
                 });
                 let is_current_generation =
@@ -2923,16 +2913,14 @@ impl AppState {
             }
             Event::PullRequestOverviewLoading {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 head_sha,
                 status_generation,
             } => {
                 let is_current_subject = review.pull_request.with(|pull| {
                     pull.as_ref().is_some_and(|pull| {
-                        pull.repo_full_name == repo_full_name
-                            && pull.number == number
-                            && pull.head_sha == head_sha
+                        pull.repo == repo && pull.number == number && pull.head_sha == head_sha
                     })
                 });
                 let is_current_generation =
@@ -2951,14 +2939,14 @@ impl AppState {
             }
             Event::PullRequestOverviewReady {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 status_generation,
                 overview,
             } => {
                 let is_current_subject = review.pull_request.with(|pull| {
                     pull.as_ref().is_some_and(|pull| {
-                        pull.repo_full_name == repo_full_name
+                        pull.repo == repo
                             && pull.number == number
                             && pull.head_sha == overview.head_sha
                     })
@@ -2974,7 +2962,7 @@ impl AppState {
             }
             Event::PullRequestOverviewFailed {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 head_sha,
                 status_generation,
@@ -2983,9 +2971,7 @@ impl AppState {
             } => {
                 let is_current_subject = review.pull_request.with(|pull| {
                     pull.as_ref().is_some_and(|pull| {
-                        pull.repo_full_name == repo_full_name
-                            && pull.number == number
-                            && pull.head_sha == head_sha
+                        pull.repo == repo && pull.number == number && pull.head_sha == head_sha
                     })
                 });
                 let is_current_generation =
@@ -3062,14 +3048,14 @@ impl AppState {
             }
             Event::PullRequestMergeStarted {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 expected_head_sha,
                 attempt_id,
             } => {
                 let is_current_subject = review.pull_request.with(|pull| {
                     pull.as_ref().is_some_and(|pull| {
-                        pull.repo_full_name == repo_full_name
+                        pull.repo == repo
                             && pull.number == number
                             && pull.head_sha == expected_head_sha
                     })
@@ -3086,7 +3072,7 @@ impl AppState {
             }
             Event::PullRequestMergeFailed {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 expected_head_sha,
                 attempt_id,
@@ -3095,7 +3081,7 @@ impl AppState {
             } => {
                 let current_subject_is_open = review.pull_request.with(|pull| {
                     pull.as_ref().is_some_and(|pull| {
-                        pull.repo_full_name == repo_full_name
+                        pull.repo == repo
                             && pull.number == number
                             && pull.head_sha == expected_head_sha
                             && pull.is_open()
@@ -3120,14 +3106,14 @@ impl AppState {
             }
             Event::PullRequestReviewStarted {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 expected_head_sha,
                 attempt_id,
             } => {
                 let is_current_subject = review.pull_request.with(|pull| {
                     pull.as_ref().is_some_and(|pull| {
-                        pull.repo_full_name == repo_full_name
+                        pull.repo == repo
                             && pull.number == number
                             && pull.head_sha == expected_head_sha
                     })
@@ -3144,7 +3130,7 @@ impl AppState {
             }
             Event::PullRequestReviewSubmitted {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 expected_head_sha,
                 attempt_id,
@@ -3162,7 +3148,7 @@ impl AppState {
                     pull.as_ref()
                         .map(|pull| {
                             (
-                                pull.repo_full_name == repo_full_name && pull.number == number,
+                                pull.repo == repo && pull.number == number,
                                 pull.head_sha == expected_head_sha,
                             )
                         })
@@ -3204,7 +3190,7 @@ impl AppState {
             }
             Event::PullRequestReviewFailed {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 expected_head_sha,
                 attempt_id,
@@ -3214,7 +3200,7 @@ impl AppState {
                     pull.as_ref()
                         .map(|pull| {
                             (
-                                pull.repo_full_name == repo_full_name && pull.number == number,
+                                pull.repo == repo && pull.number == number,
                                 pull.head_sha == expected_head_sha,
                             )
                         })
@@ -3313,8 +3299,7 @@ impl AppState {
             } => {
                 let same_issue = review.issue.with_untracked(|current| {
                     current.as_ref().is_some_and(|current| {
-                        current.repo_full_name == issue.repo_full_name
-                            && current.number == issue.number
+                        current.repo == issue.repo && current.number == issue.number
                     })
                 });
                 if review.is_item(&item_id) && same_issue {
@@ -3324,14 +3309,14 @@ impl AppState {
             }
             Event::IssueClosable {
                 item_id,
-                repo_full_name,
+                repo,
                 number,
                 rights,
             } => {
                 let same_issue = review.issue.with_untracked(|current| {
-                    current.as_ref().is_some_and(|current| {
-                        current.repo_full_name == repo_full_name && current.number == number
-                    })
+                    current
+                        .as_ref()
+                        .is_some_and(|current| current.repo == repo && current.number == number)
                 });
                 if review.is_item(&item_id) && same_issue {
                     review.issue_closable.set(Some(rights.close));
@@ -3841,37 +3826,34 @@ impl AppState {
                 }
             }
             Event::Grants { repo, grants } => {
-                if let Some(review) = self.review.get_untracked() {
+                if let (Some(review), Ok(key)) = (
+                    self.review.get_untracked(),
+                    perch_core::RepoKey::parse_identity(&repo),
+                ) {
                     review.grants.update(|all| {
-                        all.insert(repo.to_lowercase(), grants);
+                        all.insert(key, grants);
                     });
                 }
             }
             Event::AssignableUsers {
-                repo_full_name,
+                repo,
                 number,
                 users,
             } => {
                 if let Some(review) = self.review.get_untracked() {
                     review.assignable.update(|all| {
-                        all.insert(
-                            crate::review::model::assignable_key(&repo_full_name, number),
-                            users,
-                        );
+                        all.insert((repo, number), users);
                     });
                 }
             }
             Event::RequestableReviewers {
-                repo_full_name,
+                repo,
                 number,
                 users,
             } => {
                 if let Some(review) = self.review.get_untracked() {
                     review.requestable_reviewers.update(|all| {
-                        all.insert(
-                            crate::review::model::assignable_key(&repo_full_name, number),
-                            users,
-                        );
+                        all.insert((repo, number), users);
                     });
                 }
             }
@@ -4166,14 +4148,14 @@ impl AppState {
     /// whichever scope the row is.
     pub fn subject_unread(
         &self,
-        repo_full_name: &str,
+        repo: &perch_core::RepoKey,
         kind: perch_core::ItemKind,
         number: u64,
     ) -> bool {
         self.notifications.with(|threads| {
             threads
                 .iter()
-                .any(|thread| thread.unread && thread.is_about(repo_full_name, kind, number))
+                .any(|thread| thread.unread && thread.is_about(repo, kind, number))
         })
     }
 
@@ -4182,14 +4164,14 @@ impl AppState {
     /// notification about it is read.
     pub fn unread_thread(
         &self,
-        repo_full_name: &str,
+        repo: &perch_core::RepoKey,
         kind: perch_core::ItemKind,
         number: u64,
     ) -> Option<Thread> {
         self.notifications.with_untracked(|threads| {
             threads
                 .iter()
-                .find(|thread| thread.unread && thread.is_about(repo_full_name, kind, number))
+                .find(|thread| thread.unread && thread.is_about(repo, kind, number))
                 .cloned()
         })
     }
@@ -4199,7 +4181,7 @@ impl AppState {
     /// Move to Inbox takes back. None while the inbox still has it.
     pub fn put_away_thread(
         &self,
-        repo_full_name: &str,
+        repo: &perch_core::RepoKey,
         kind: perch_core::ItemKind,
         number: u64,
     ) -> Option<String> {
@@ -4209,7 +4191,7 @@ impl AppState {
                 list.with_untracked(|threads| {
                     threads
                         .iter()
-                        .find(|thread| thread.is_about(repo_full_name, kind, number))
+                        .find(|thread| thread.is_about(repo, kind, number))
                         .map(|thread| thread.id.clone())
                 })
             })
@@ -4224,7 +4206,7 @@ impl AppState {
                 item.as_ref()
                     .and_then(|item| item.subject.as_ref())
                     .is_some_and(|subject| {
-                        thread.is_about(subject.repo_full_name(), subject.kind(), subject.number())
+                        thread.is_about(subject.repo(), subject.kind(), subject.number())
                     })
             })
         })
@@ -4396,7 +4378,7 @@ impl AppState {
     pub fn item_unread(&self, item: &Item) -> bool {
         self.activity_unread(item)
             || item.subject.as_ref().is_some_and(|subject| {
-                self.subject_unread(subject.repo_full_name(), subject.kind(), subject.number())
+                self.subject_unread(subject.repo(), subject.kind(), subject.number())
             })
     }
 
@@ -4428,7 +4410,7 @@ impl AppState {
             let held = self
                 .browse
                 .with(|all| all.get(&query).and_then(|page| page.held.clone()))?;
-            let shown: HashSet<(String, u64)> = self.browse.with_untracked(|all| {
+            let shown: HashSet<_> = self.browse.with_untracked(|all| {
                 all.get(&query)
                     .map(|page| page.hits.iter().map(hit_key).collect())
                     .unwrap_or_default()
@@ -4535,7 +4517,7 @@ impl AppState {
             .get()
             .and_then(|id| self.item(&id))
             .map(|item| item.subject_repo().to_owned());
-        self.avatar_for_repo(repo.as_deref(), url)
+        self.avatar_for_repo(repo.as_ref().map(perch_core::RepoKey::as_str), url)
     }
 
     pub fn avatar_for_repo(&self, repo: Option<&str>, url: &str) -> Option<Arc<Vec<u8>>> {
@@ -4603,7 +4585,7 @@ impl BrowsePage {
                 self.held = None;
             }
         } else if page == self.pages + 1 {
-            let known: HashSet<(String, u64)> = self.hits.iter().map(hit_key).collect();
+            let known: HashSet<_> = self.hits.iter().map(hit_key).collect();
             self.hits.extend(
                 found
                     .hits
@@ -4626,8 +4608,8 @@ impl BrowsePage {
 }
 
 /// A search result's identity: its repository and number.
-fn hit_key(hit: &perch_core::SearchHit) -> (String, u64) {
-    (hit.repo_full_name.to_lowercase(), hit.number)
+fn hit_key(hit: &perch_core::SearchHit) -> perch_core::SubjectKey {
+    perch_core::SubjectKey::new(hit.repo.clone(), hit.kind, hit.number)
 }
 
 /// Activity as the backend sends it, by item.
@@ -4733,7 +4715,10 @@ mod tests {
     /// A review with an item open, by id.
     fn review_of(id: &str) -> ReviewState {
         let review = ReviewState::new();
-        let mut item = Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = id.into();
         review.item.set(Some(Arc::new(item)));
         review
@@ -4756,8 +4741,8 @@ mod tests {
             additions: 0,
             deletions: 0,
             changed_files: 0,
-            repo_full_name: "slatedb/slatedb".into(),
-            head_repo_full_name: Some("slatedb/slatedb".into()),
+            repo: "slatedb/slatedb".parse().unwrap(),
+            head_repo: Some("slatedb/slatedb".parse().unwrap()),
             updated_at: None,
             review_requested: false,
             checks: None,
@@ -4837,7 +4822,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                full_name: "org/repo".into(),
+                key: "org/repo".parse().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -4851,7 +4836,10 @@ mod tests {
     }
 
     fn review_ready_at_scope(item_id: &str, navigation_id: u64, scope_gen: u64) -> Event {
-        let mut item = Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = item_id.into();
         Event::ReviewReady {
             navigation_id,
@@ -5023,7 +5011,7 @@ mod tests {
     fn hit(number: u64, title: &str) -> perch_core::SearchHit {
         perch_core::SearchHit {
             kind: perch_core::ItemKind::PullRequest,
-            repo_full_name: "a/b".into(),
+            repo: "a/b".parse().unwrap(),
             number,
             title: title.into(),
             state: "open".into(),
@@ -5130,7 +5118,10 @@ mod tests {
     #[test]
     fn a_poll_with_new_items_waits_to_be_asked_for() {
         let item = |id: &str| {
-            let mut item = Item::new("a/b", "2026-09-18T09:59:00Z".parse().unwrap());
+            let mut item = Item::new(
+                &"a/b".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
             item.id = id.into();
             item
         };
@@ -5198,7 +5189,7 @@ mod tests {
     fn done_closes_only_the_pane_showing_the_notifications_subject() {
         let issue = |repo: &str, number: u64| {
             let now = "2026-09-19T12:00:00Z".parse().unwrap();
-            let mut item = Item::new(repo, now);
+            let mut item = Item::new(&repo.parse().unwrap(), now);
             item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
                 viewer_can_update: false,
                 node_id: String::new(),
@@ -5212,7 +5203,7 @@ mod tests {
                 author_avatar_url: String::new(),
                 labels: vec![],
                 assignees: vec![],
-                repo_full_name: repo.into(),
+                repo: repo.parse().unwrap(),
                 comments: 0,
                 created_at: Some(now),
                 updated_at: now,
@@ -5285,7 +5276,10 @@ mod tests {
         let app = AppState::new();
         let review = ReviewState::new();
         app.begin_item_review(review, "Reading the pull request", "pr", 40);
-        let mut item = Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         let pull = pull_request(7, "h", "open");
         app.apply_with_review(
@@ -5359,7 +5353,10 @@ mod tests {
         assert!(!review.is_loading("src/x.rs"));
         app.reload.set(Vec::new());
 
-        let mut item = Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         app.expect_item_navigation("pr", 41);
         app.apply_with_review(
@@ -5388,7 +5385,10 @@ mod tests {
         let app = AppState::new();
         let review = ReviewState::new();
         app.begin_item_review(review, "Reading the pull request", "pr", 40);
-        let mut item = Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         app.apply_with_review(
             Event::PullRequestReady {
@@ -6138,7 +6138,10 @@ mod tests {
     #[test]
     fn a_held_offer_names_a_pull_request_and_its_author() {
         let rust = perch_lsp::ServerKind::RustAnalyzer;
-        let mut item = Item::new("slatedb/slatedb", "2026-09-18T09:59:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            "2026-09-18T09:59:00Z".parse().unwrap(),
+        );
         item.id = "pr".into();
         let pull = crate::review::header::tests::pull_request(812);
         item.subject = Some(ItemSubject::PullRequest(pull));
@@ -6793,7 +6796,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewLoading {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 head_sha: "head".into(),
                 status_generation: 2,
@@ -6806,7 +6809,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewReady {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 status_generation: 1,
                 overview: pull_request_overview("head"),
@@ -6819,7 +6822,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewReady {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 status_generation: 2,
                 overview: latest.clone(),
@@ -6829,7 +6832,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 head_sha: "head".into(),
                 status_generation: 1,
@@ -6853,7 +6856,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewReady {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 status_generation: 4,
                 overview: pull_request_overview("head"),
@@ -6865,7 +6868,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 head_sha: "head".into(),
                 status_generation: 4,
@@ -6892,7 +6895,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 head_sha: "head".into(),
                 status_generation: 1,
@@ -6906,7 +6909,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestOverviewFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 head_sha: "head".into(),
                 status_generation: 2,
@@ -7009,7 +7012,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestMergeStarted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 10,
@@ -7040,7 +7043,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestMergeFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 9,
@@ -7056,7 +7059,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestMergeFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 10,
@@ -7074,7 +7077,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestMergeStarted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 11,
@@ -7341,12 +7344,12 @@ mod tests {
             comments: 0,
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
         };
         review.issue.set(Some(Arc::new(issue("open"))));
         let closable = |item_id: &str, number: u64| Event::IssueClosable {
             item_id: item_id.into(),
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
             number,
             rights: perch_core::IssueRights {
                 close: true,
@@ -7394,7 +7397,7 @@ mod tests {
             comments: 1,
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
-            repo_full_name: "slatedb/slatedb".into(),
+            repo: "slatedb/slatedb".parse().unwrap(),
         };
         let comments = discussion_with_reactions(thumbs.clone()).comments;
         let item = review.item.get_untracked().unwrap();
@@ -7451,7 +7454,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewStarted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 10,
@@ -7475,7 +7478,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 9,
@@ -7498,7 +7501,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 10,
@@ -7555,7 +7558,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 5,
@@ -7610,7 +7613,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 6,
@@ -7637,7 +7640,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 7,
@@ -7732,7 +7735,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 4,
@@ -7782,7 +7785,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewStarted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 12,
@@ -7798,7 +7801,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 12,
@@ -7853,7 +7856,7 @@ mod tests {
         app.apply_with_review(
             Event::PullRequestReviewFailed {
                 item_id: "wt".into(),
-                repo_full_name: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
                 expected_head_sha: "head".into(),
                 attempt_id: 12,
@@ -8476,7 +8479,7 @@ mod tests {
         data.snoozed_notifications
             .set(vec![notification("snoozed", false)]);
         data.participants.set(HashMap::from([(
-            ("slatedb/slatedb".to_string(), 7),
+            ("slatedb/slatedb".parse().unwrap(), 7),
             vec![perch_core::Participant {
                 login: "u".into(),
                 avatar_url: "https://example.com/u.png".into(),

@@ -471,7 +471,7 @@ async fn reopening_an_issue_patches_it_open() {
 
     let reopened = github.reopen_issue("a/b", 7).await.unwrap();
     assert!(reopened.is_open());
-    assert_eq!(reopened.repo_full_name, "a/b");
+    assert_eq!(reopened.repo.path(), "a/b");
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests[0].method, "PATCH");
@@ -598,7 +598,7 @@ async fn closing_an_issue_patches_it_closed_with_the_reason() {
         .unwrap();
     assert!(!closed.is_open());
     assert_eq!(closed.state_reason.as_deref(), Some("not_planned"));
-    assert_eq!(closed.repo_full_name, "a/b");
+    assert_eq!(closed.repo.path(), "a/b");
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);

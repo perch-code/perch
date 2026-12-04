@@ -1,5 +1,6 @@
 //! Events in a pull request or issue timeline.
 
+use crate::RepoKey;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -118,7 +119,8 @@ pub enum PullEventKind {
 pub struct Reference {
     /// `owner/name`, which may not be the repository being read: a fork's
     /// pull request references the upstream issue it closes.
-    pub repo_full_name: String,
+    #[serde(alias = "repo_full_name")]
+    pub repo: RepoKey,
     pub number: u64,
     pub title: String,
     /// A pull request rather than an issue.
@@ -129,7 +131,7 @@ pub struct Reference {
 impl Reference {
     /// `owner/name#7`, as a reference is written.
     pub fn slug(&self) -> String {
-        format!("{}#{}", self.repo_full_name, self.number)
+        format!("{}#{}", self.repo.display_name(), self.number)
     }
 }
 /// Whether two stamps are one thing as GitHub records it. A merge's

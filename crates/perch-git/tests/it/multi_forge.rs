@@ -25,6 +25,55 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn remote_authorities_preserve_port_and_ipv6_identity() {
+    let hosts = &[
+        "forge.example",
+        "forge.example:8443",
+        "forge.example:9443",
+        "[2001:db8::1]",
+        "[2001:db8::1]:8443",
+    ];
+    for (url, expected) in [
+        (
+            "https://FORGE.example:8443/Team/Repo.git",
+            "forge.example:8443",
+        ),
+        ("https://forge.example:9443/Team/Repo", "forge.example:9443"),
+        ("https://forge.example:443/Team/Repo", "forge.example"),
+        (
+            "ssh://git@forge.example:8443/Team/Repo.git",
+            "forge.example:8443",
+        ),
+        (
+            "ssh://git@forge.example:2222/Team/Repo.git",
+            "forge.example",
+        ),
+        (
+            "https://[2001:0db8::1]:8443/Team/Repo",
+            "[2001:db8::1]:8443",
+        ),
+        ("ssh://git@[2001:db8::1]:2222/Team/Repo", "[2001:db8::1]"),
+        ("git@[2001:db8::1]:Team/Repo.git", "[2001:db8::1]"),
+        ("[2001:db8::1]:Team/Repo", "[2001:db8::1]"),
+        ("git@forge.example:9443:Team/Repo.git", "forge.example:9443"),
+        ("git@[2001:db8::1]:8443:Team/Repo.git", "[2001:db8::1]:8443"),
+    ] {
+        assert_eq!(
+            repo_key_from_remote(url, hosts).unwrap().as_str(),
+            format!("{expected}/Team/Repo"),
+            "{url}"
+        );
+    }
+    assert!(repo_key_from_remote("https://forge.example:444/Team/Repo", hosts).is_none());
+    assert!(repo_key_from_remote("git@[2001:db8::1:Team/Repo", hosts).is_none());
+    assert!(repo_key_from_remote(
+        "git@forge.example:Team/Repo",
+        &["forge.example:8443", "forge.example:9443"]
+    )
+    .is_none());
+}
+
+#[test]
 fn remote_urls_parse_nested_gitlab_and_bitbucket_paths() {
     let hosts = &["github.com", "gitlab.internal.example", "bitbucket.org"];
     assert_eq!(

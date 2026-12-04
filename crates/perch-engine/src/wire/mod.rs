@@ -54,8 +54,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// repository's grants at once. 17: Close as issue says whether it closes,
 /// so an issue can be opened from a closed pull request. 18: hover preview
 /// commands and events for GitHub links and code links. 19: multi-forge
-/// summaries (`Event::Forges`).
-pub const PROTOCOL: u32 = 19;
+/// summaries (`Event::Forges`). 20: repository references carry validated
+/// host-qualified keys in commands, events and domain snapshots.
+pub const PROTOCOL: u32 = 20;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1174,6 +1175,11 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("Update the engine"), "{reason}");
+        let previous = refused(serde_json::json!({ "protocol": 19, "app_version": "older" }));
+        assert!(
+            previous.contains("protocol 19") && previous.contains("Update the app"),
+            "{previous}"
+        );
         assert!(matches!(
             check_hello(serde_json::json!({ "app_version": "1" })),
             Err(WireError::Malformed(_))

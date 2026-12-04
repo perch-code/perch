@@ -75,7 +75,7 @@ async fn a_search_sends_its_query_and_reads_the_page() {
 
     assert_eq!(page.hits.len(), 1);
     assert_eq!(page.hits[0].kind, ItemKind::PullRequest);
-    assert_eq!(page.hits[0].repo_full_name, "a/b");
+    assert_eq!(page.hits[0].repo.path(), "a/b");
     assert!(!page.more);
     let path = paths.lock().unwrap()[0].clone();
     assert_eq!(

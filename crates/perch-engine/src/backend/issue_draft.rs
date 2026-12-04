@@ -155,7 +155,7 @@ fn issue_prompt(
             "Pull request {repo}#{number}, \"{title}\" by {author}, into {base}. The merge \
              base is {merge_base}.\n\n{description}\n\nWhat it changes (`git diff --stat \
              {merge_base} HEAD`):\n\n{stat}\n\nThe diff:\n\n```diff\n{diff}\n```",
-            repo = pull.repo_full_name,
+            repo = pull.repo.display_name(),
             number = pull.number,
             title = pull.title,
             author = pull.author_login,
@@ -195,9 +195,9 @@ mod tests {
             additions: 1,
             deletions: 1,
             changed_files: 1,
-            repo_full_name: "acme/repo".into(),
+            repo: "acme/repo".parse().unwrap(),
             html_url: String::new(),
-            head_repo_full_name: None,
+            head_repo: None,
             updated_at: None,
             review_requested: false,
             checks: None,
