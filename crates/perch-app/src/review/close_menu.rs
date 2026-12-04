@@ -80,6 +80,14 @@ fn face(state: ReviewState) -> (SubjectState, String) {
         };
         return (SubjectState::PrClosed, label.to_string());
     }
+    if !state.supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS) {
+        let label = if commented {
+            "Close with comment"
+        } else {
+            "Close issue"
+        };
+        return (SubjectState::IssueClosed, label.to_string());
+    }
     match state.composer_close_reason.get() {
         IssueCloseReason::Completed => {
             let label = if commented {
@@ -123,6 +131,14 @@ pub fn close(state: ReviewState) {
 /// or issue.
 pub fn split_button(app: AppState, state: ReviewState) -> impl IntoView {
     let offered = Memo::new(move |_| crate::review::threads::close_offered(app, state));
+    let has_menu = Memo::new(move |_| {
+        if state.issue.with(Option::is_some) {
+            state.supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS)
+        } else {
+            state.supports(perch_forge::ForgeCapabilities::ISSUES)
+                && crate::review::threads::pull_request_close_offered(app, state)
+        }
+    });
     let face = Memo::new(move |_| face(state));
     let inner = theme::RADIUS - 1.0;
 
@@ -144,12 +160,15 @@ pub fn split_button(app: AppState, state: ReviewState) -> impl IntoView {
         ask(state);
     })
     .style(move |s| {
+        let right = if has_menu.get() { 0.0 } else { inner };
         clickable(s)
             .height_full()
             .items_center()
             .padding_horiz(10.0)
             .set(BorderTopLeftRadius, inner)
             .set(BorderBottomLeftRadius, inner)
+            .set(BorderTopRightRadius, right)
+            .set(BorderBottomRightRadius, right)
             .hover(|s| s.background(theme::canvas_hover()))
     })
     .debug_name("subject-close");
@@ -161,6 +180,9 @@ pub fn split_button(app: AppState, state: ReviewState) -> impl IntoView {
             .style(|s| s.size(10.0, 10.0).pointer_events_none()),
     )
     .on_event_stop(el::Click, move |_, _| {
+        if !has_menu.get_untracked() {
+            return;
+        }
         if state.close_menu.with_untracked(Option::is_some) {
             close(state);
         } else if state.posting.with_untracked(Option::is_none) {
@@ -186,11 +208,17 @@ pub fn split_button(app: AppState, state: ReviewState) -> impl IntoView {
             .apply_if(state.close_menu.with(Option::is_some), |s| {
                 s.background(theme::canvas_hover())
             })
+            .apply_if(!has_menu.get(), |s| s.hide())
     })
     .debug_name("subject-close-menu");
     let button = Stack::horizontal((
         main,
-        Empty::new().style(|s| s.width(1.0).height_full().background(theme::border())),
+        Empty::new().style(move |s| {
+            s.width(1.0)
+                .height_full()
+                .background(theme::border())
+                .apply_if(!has_menu.get(), |s| s.hide())
+        }),
         arrow,
     ))
     .style(|s| {
@@ -212,8 +240,14 @@ fn height(app: AppState, state: ReviewState, duplicate: bool) -> f64 {
         HEADER_HEIGHT + 8.0 + SEARCH_HEIGHT + 6.0 + list_height(state)
     } else {
         let rows = if state.issue.with(Option::is_some) {
-            3.0
-        } else if crate::review::threads::pull_request_close_offered(app, state) {
+            if state.supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS) {
+                3.0
+            } else {
+                1.0
+            }
+        } else if state.supports(perch_forge::ForgeCapabilities::ISSUES)
+            && crate::review::threads::pull_request_close_offered(app, state)
+        {
             2.0
         } else {
             1.0
@@ -352,45 +386,58 @@ fn reasons(app: AppState, state: ReviewState) -> impl IntoView {
                 close(state);
             }
         };
-        Stack::vertical((
+        if !state.supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS) {
             row(
-                move || reason() == IssueCloseReason::Completed,
+                || true,
                 SubjectState::IssueClosed,
+                "Close issue",
                 "Close as completed",
-                "Done, closed, fixed, resolved",
                 false,
                 pick(IssueCloseReason::Completed),
             )
-            .debug_name("close-as-completed"),
-            separator(),
-            row(
-                move || reason() == IssueCloseReason::NotPlanned,
-                SubjectState::IssueNotPlanned,
-                "Close as not planned",
-                "Won't fix, can't repro, stale",
-                false,
-                pick(IssueCloseReason::NotPlanned),
-            )
-            .debug_name("close-as-not-planned"),
-            separator(),
-            row(
-                move || matches!(reason(), IssueCloseReason::Duplicate(_)),
-                SubjectState::IssueNotPlanned,
-                "Close as duplicate",
-                "Duplicate of another issue",
-                true,
-                move || {
-                    state.close_duplicate_query.set(String::new());
-                    state.close_menu.update(|m| {
-                        if let Some(m) = m {
-                            m.duplicate = true;
-                        }
-                    })
-                },
-            )
-            .debug_name("close-as-duplicate"),
-        ))
-        .into_any()
+            .debug_name("close-as-completed")
+            .into_any()
+        } else {
+            Stack::vertical((
+                row(
+                    move || reason() == IssueCloseReason::Completed,
+                    SubjectState::IssueClosed,
+                    "Close as completed",
+                    "Done, closed, fixed, resolved",
+                    false,
+                    pick(IssueCloseReason::Completed),
+                )
+                .debug_name("close-as-completed"),
+                separator(),
+                row(
+                    move || reason() == IssueCloseReason::NotPlanned,
+                    SubjectState::IssueNotPlanned,
+                    "Close as not planned",
+                    "Won't fix, can't repro, stale",
+                    false,
+                    pick(IssueCloseReason::NotPlanned),
+                )
+                .debug_name("close-as-not-planned"),
+                separator(),
+                row(
+                    move || matches!(reason(), IssueCloseReason::Duplicate(_)),
+                    SubjectState::IssueNotPlanned,
+                    "Close as duplicate",
+                    "Duplicate of another issue",
+                    true,
+                    move || {
+                        state.close_duplicate_query.set(String::new());
+                        state.close_menu.update(|m| {
+                            if let Some(m) = m {
+                                m.duplicate = true;
+                            }
+                        })
+                    },
+                )
+                .debug_name("close-as-duplicate"),
+            ))
+            .into_any()
+        }
     } else {
         let as_issue = Memo::new(move |_| {
             state.supports(perch_forge::ForgeCapabilities::ISSUES)

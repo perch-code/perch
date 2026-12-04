@@ -639,6 +639,9 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     // as an issue or a pull request opens, since whoever took part in it
     // can be as well as the repository's assignable users.
     let assign_item = Memo::new(move |_| {
+        if !state.supports(perch_forge::ForgeCapabilities::ASSIGNEES) {
+            return None;
+        }
         state.item.with(|item| {
             item.as_ref().and_then(|item| {
                 let subject = item.subject.as_ref()?;
@@ -671,6 +674,9 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         (pr.state.eq_ignore_ascii_case("open") && !pr.merged).then(|| (pr.repo.clone(), pr.number))
     };
     let request_item = Memo::new(move |_| {
+        if !state.supports(perch_forge::ForgeCapabilities::REQUEST_REVIEWERS) {
+            return None;
+        }
         if let Some(result) = state
             .pull_request
             .with(|pr| pr.as_ref().map(|pr| open_pull(pr)))
@@ -1704,8 +1710,15 @@ pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
     }
     if state.pull_request.with(Option::is_some) {
         return state.pull_request.with(|pull| {
-            pull.as_ref()
-                .is_some_and(|pull| !pull.merged && may_update_pull(app, state, pull, true))
+            pull.as_ref().is_some_and(|pull| {
+                !pull.merged
+                    && state.supports(if pull.is_open() {
+                        perch_forge::ForgeCapabilities::CHANGE_CLOSE
+                    } else {
+                        perch_forge::ForgeCapabilities::CHANGE_REOPEN
+                    })
+                    && may_update_pull(app, state, pull, true)
+            })
         });
     }
     if !state.supports(perch_forge::ForgeCapabilities::ISSUES) {
@@ -1831,22 +1844,29 @@ fn state_menu(
         }
         SubjectState::IssueOpen if may_state => {
             use perch_core::IssueCloseReason;
-            menu = change(
-                "Close as completed",
-                StateChange::CloseIssue(IssueCloseReason::Completed),
-            )(menu);
-            menu = change(
-                "Close as not planned",
-                StateChange::CloseIssue(IssueCloseReason::NotPlanned),
-            )(menu);
-            menu = menu.item("Close as duplicate\u{2026}", move |item| {
-                item.action(move || {
-                    crate::review::close_menu::search_duplicate(
-                        state,
-                        pill.get_visual_rect_no_clip(),
-                    )
-                })
-            });
+            if state.supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS) {
+                menu = change(
+                    "Close as completed",
+                    StateChange::CloseIssue(IssueCloseReason::Completed),
+                )(menu);
+                menu = change(
+                    "Close as not planned",
+                    StateChange::CloseIssue(IssueCloseReason::NotPlanned),
+                )(menu);
+                menu = menu.item("Close as duplicate\u{2026}", move |item| {
+                    item.action(move || {
+                        crate::review::close_menu::search_duplicate(
+                            state,
+                            pill.get_visual_rect_no_clip(),
+                        )
+                    })
+                });
+            } else {
+                menu = change(
+                    "Close issue",
+                    StateChange::CloseIssue(IssueCloseReason::Completed),
+                )(menu);
+            }
         }
         SubjectState::IssueClosed | SubjectState::IssueNotPlanned if may_state => {
             menu = change("Reopen issue", StateChange::Reopen)(menu);
@@ -5642,7 +5662,9 @@ pub(crate) mod tests {
                 host: "gitlab.example".into(),
                 web_base_path: None,
                 plain_http: false,
-                capabilities: perch_forge::ForgeCapabilities::DRAFT_TOGGLE,
+                capabilities: perch_forge::ForgeCapabilities::DRAFT_TOGGLE
+                    | perch_forge::ForgeCapabilities::CHANGE_CLOSE
+                    | perch_forge::ForgeCapabilities::CHANGE_REOPEN,
                 experimental: false,
                 auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
                 viewer_identity: None,
@@ -6745,5 +6767,89 @@ pub(crate) mod tests {
         app.apply_with_review(crate::backend::Event::OpenItemRefreshed { item_id }, state);
         assert!(!state.item_refreshing.get());
         assert_eq!(state.fetched_at.get(), Some(now));
+    }
+
+    #[test]
+    fn state_actions_issue_close_reasons_and_merge_follow_forge_capabilities() {
+        let _root = floem::headless::TestRoot::new();
+        let app = AppState::new();
+        let state = ReviewState::new().with_forges(app);
+        let set_summary = |kind, host: &str, caps| {
+            app.apply(crate::backend::Event::Forges(
+                perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
+                    id: perch_core::ForgeId::new("forge").unwrap(),
+                    kind,
+                    host: host.into(),
+                    web_base_path: None,
+                    plain_http: false,
+                    capabilities: caps,
+                    experimental: false,
+                    auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                    viewer_identity: None,
+                }]),
+            ));
+        };
+
+        // Bitbucket Cloud PR: can close, cannot reopen, cannot merge.
+        set_summary(
+            perch_core::ForgeKind::BitbucketCloud,
+            "bitbucket.org",
+            perch_forge::ForgeCapabilities::CHANGE_CLOSE
+                | perch_forge::ForgeCapabilities::DRAFT_TOGGLE,
+        );
+        let mut pull = pull_request(9);
+        pull.repo = perch_core::RepoKey::new("bitbucket.org", "ws/repo").unwrap();
+        let mut view = overview(perch_core::Checks {
+            state: CheckState::Passing,
+            url: None,
+            runs: Vec::new(),
+        });
+        view.viewer_permission = Some(perch_core::RepositoryPermission::Write);
+        state.pull_request_overview.set(Some(Arc::new(view)));
+        state.pull_request.set(Some(Arc::new(pull.clone())));
+        assert!(may_change_state(app, state));
+        assert!(!crate::review::merge::may_merge(state));
+        let mut closed_pull = pull;
+        closed_pull.state = "closed".into();
+        state.pull_request.set(Some(Arc::new(closed_pull)));
+        assert!(!may_change_state(app, state));
+
+        // GitLab issue without ISSUE_CLOSE_REASONS shows only "Close issue".
+        state.pull_request.set(None);
+        state.pull_request_overview.set(None);
+        set_summary(
+            perch_core::ForgeKind::GitLab,
+            "gitlab.example",
+            perch_forge::ForgeCapabilities::ISSUES,
+        );
+        let issue = perch_core::Issue {
+            viewer_can_update: true,
+            node_id: String::new(),
+            reactions: Default::default(),
+            number: 4,
+            title: "GitLab issue".into(),
+            body: String::new(),
+            state: "open".into(),
+            state_reason: None,
+            author_login: "u".into(),
+            author_avatar_url: String::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            comments: 0,
+            created_at: None,
+            updated_at: "2026-10-01T00:00:00Z".parse().unwrap(),
+            repo: perch_core::RepoKey::new("gitlab.example", "team/repo").unwrap(),
+        };
+        state.issue.set(Some(Arc::new(issue)));
+        let backend = Rc::new(Backend::detached());
+        let menu = state_menu(
+            app,
+            state,
+            backend,
+            SubjectState::IssueOpen,
+            (false, true),
+            Empty::new().view_id(),
+        );
+        assert_eq!(menu.outline(), ["Close issue"]);
     }
 }

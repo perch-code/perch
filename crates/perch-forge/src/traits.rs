@@ -346,6 +346,10 @@ pub trait Forge: Send + Sync {
         None
     }
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>>;
+    /// Refresh any server-probed capability flags after viewer credentials succeed.
+    fn probe_capabilities(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn link_preview<'a>(
         &'a self,
         _target: &'a crate::preview::Target,
@@ -697,6 +701,9 @@ pub trait Forge: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
         Box::pin(async move {
+            if !self.capabilities().contains(ForgeCapabilities::BROWSE_TEXT) {
+                return Err(ForgeError::Unsupported("browse text search"));
+            }
             let query = BrowseQuery {
                 repos: vec![repo.clone()],
                 // Native # references follow the same namespace as subject_kind.
@@ -725,6 +732,11 @@ pub trait Forge: Send + Sync {
     }
 
     // --- Optional Capability Sub-Traits ---
+
+    /// Whether [`Self::participants`] is supported by this forge.
+    fn supports_participants(&self) -> bool {
+        false
+    }
 
     /// Most recent actors on change requests and issues, grouped by account.
     fn participants<'a>(

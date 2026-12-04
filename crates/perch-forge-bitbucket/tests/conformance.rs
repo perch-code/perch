@@ -167,7 +167,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         matches!(forge.link_preview(&target).await.unwrap(),Some(perch_forge::preview::Preview::PullRequest{number:5, body_excerpt,..}) if body_excerpt=="Cloud body")
     );
 
-    assert_capability_consistency(&forge);
+    assert_capability_consistency(&forge, &repo).await;
     assert!(!forge
         .capabilities()
         .contains(ForgeCapabilities::NOTIFICATIONS));
@@ -335,7 +335,7 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
         matches!(forge.link_preview(&target).await.unwrap(),Some(perch_forge::preview::Preview::PullRequest{number:9, body_excerpt,..}) if body_excerpt=="DC body")
     );
 
-    assert_capability_consistency(&forge);
+    assert_capability_consistency(&forge, &repo).await;
     assert_eq!(
         forge
             .change_ref_spec(9, &"1".repeat(40))
@@ -530,4 +530,141 @@ async fn a_failed_verdict_keeps_confirmed_inline_and_summary_receipts() {
     assert_eq!(summary.target.kind, CommentKind::Conversation);
     assert_eq!(summary.body, "summary");
     assert!(summary.data.is_none());
+}
+
+#[tokio::test]
+async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_batches() {
+    use perch_core::{Config, Side};
+    use perch_forge::{
+        DiffAnchor, ForgeError, InlineCommentDraft, ReviewSubmission, ReviewVerdict,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let comment_posts = Arc::new(AtomicUsize::new(0));
+    let comment_posts_copy = comment_posts.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let comment_posts = comment_posts_copy.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = if method == "POST" && path.contains("/comments") {
+                    comment_posts.fetch_add(1, Ordering::SeqCst);
+                    "{}"
+                } else if path == "/2.0/user" {
+                    r#"{"account_id":"557058:alice-id","uuid":"{11111111-1111-1111-1111-111111111111}","username":"alice","nickname":"alice","display_name":"Alice"}"#
+                } else if path == "/2.0/repositories/our/project/pullrequests/7" {
+                    r#"{"id":7,"title":"PR","description":"Desc","state":"OPEN","author":{"account_id":"557058:alice-id","nickname":"alice"}}"#
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/7/comments?pagelen=100"
+                {
+                    r#"{"values":[
+                        {"id":1,"user":{"account_id":"557058:alice-id","nickname":"alice"},"content":{"raw":"mine by account_id"}},
+                        {"id":2,"user":{"account_id":"557058:other-id","nickname":"alice"},"content":{"raw":"not mine despite nickname"}},
+                        {"id":3,"user":{"uuid":"{11111111-1111-1111-1111-111111111111}","nickname":"alice2"},"inline":{"to":5,"path":"a.rs"},"content":{"raw":"mine by uuid"}}
+                    ]}"#
+                } else {
+                    "{}"
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let config = Config::parse(&format!(
+        "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+    ))
+    .unwrap();
+    let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        7,
+    );
+
+    forge.viewer().await.unwrap();
+    let discussion = forge.fetch_discussion(&key).await.unwrap();
+    assert!(
+        discussion.viewer_can_update,
+        "PR author matching viewer account_id must be editable"
+    );
+    let own_conv = discussion.comments.iter().find(|c| c.id == 1).unwrap();
+    assert!(own_conv.viewer_can_update && own_conv.viewer_can_delete);
+    let spoofed_nickname = discussion.comments.iter().find(|c| c.id == 2).unwrap();
+    assert!(
+        !spoofed_nickname.viewer_can_update && !spoofed_nickname.viewer_can_delete,
+        "matching only nickname must never grant edit/delete rights"
+    );
+    let own_inline = discussion
+        .review_comments
+        .iter()
+        .find(|c| c.id == 3)
+        .unwrap();
+    assert!(own_inline.viewer_can_update && own_inline.viewer_can_delete);
+
+    // Pre-batch validation must reject a multi-line comment before posting any earlier comment.
+    let err = forge
+        .submit_review(
+            &key,
+            ReviewSubmission {
+                commit_sha: "head".into(),
+                verdict: ReviewVerdict::Comment,
+                body: None,
+                comments: vec![
+                    InlineCommentDraft {
+                        body: "valid first".into(),
+                        anchor: DiffAnchor {
+                            path: "a.rs".into(),
+                            old_path: None,
+                            side: Side::Right,
+                            start_line: None,
+                            line: Some(4),
+                            start_side: None,
+                            opposite_line: None,
+                            start_opposite_line: None,
+                            commit_sha: "head".into(),
+                            diff_refs: None,
+                        },
+                    },
+                    InlineCommentDraft {
+                        body: "invalid multi-line second".into(),
+                        anchor: DiffAnchor {
+                            path: "a.rs".into(),
+                            old_path: None,
+                            side: Side::Right,
+                            start_line: Some(1),
+                            line: Some(3),
+                            start_side: None,
+                            opposite_line: None,
+                            start_opposite_line: None,
+                            commit_sha: "head".into(),
+                            diff_refs: None,
+                        },
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ForgeError::Unsupported(_)), "{err:?}");
+    assert_eq!(comment_posts.load(Ordering::SeqCst), 0);
+    server.abort();
 }

@@ -720,10 +720,12 @@ fn anchor_slot(
                 .on_event_stop(el::Click, move |_, _| {
                     // The selection if this line is inside it, else this
                     // line. Each side of a split reads its own selection.
+                    let multiline =
+                        state.supports(perch_forge::ForgeCapabilities::INLINE_MULTILINE_COMMENTS);
                     let anchor = match anchor {
                         AnchorRow::Base { base, .. } => {
                             let (first, last) = match state.selection_base.get() {
-                                Some((a, b)) if (a..=b).contains(&base) => (a, b),
+                                Some((a, b)) if multiline && (a..=b).contains(&base) => (a, b),
                                 _ => (base, base),
                             };
                             state.anchor_on(&plus_file, AnchorSide::Left, first, last)
@@ -734,7 +736,11 @@ fn anchor_slot(
                                 .get()
                                 .filter(|_| state.selection_base.get().is_none());
                             let (first, last) = match selection {
-                                Some((a, b)) if (a.min(b)..=a.max(b)).contains(&display) => (a, b),
+                                Some((a, b))
+                                    if multiline && (a.min(b)..=a.max(b)).contains(&display) =>
+                                {
+                                    (a, b)
+                                }
                                 _ => (display, display),
                             };
                             state.anchor_for_display_range(&plus_file, first, last)

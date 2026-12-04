@@ -429,7 +429,10 @@ fn method_count(methods: MergeMethods) -> usize {
 /// stands in the way, checks or conflicts or a worktree behind, is the
 /// box's to say once it is open. Tracked.
 pub(crate) fn may_merge(state: ReviewState) -> bool {
-    if state.offline.get() || state.historical_review.with(Option::is_some) {
+    if !state.supports(perch_forge::ForgeCapabilities::MERGE)
+        || state.offline.get()
+        || state.historical_review.with(Option::is_some)
+    {
         return false;
     }
     let open = state.pull_request.with(|pull| {

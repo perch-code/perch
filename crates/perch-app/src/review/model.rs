@@ -1814,9 +1814,11 @@ impl ReviewState {
             Some(routes) => self
                 .subject_repo()
                 .is_some_and(|r| routes.capabilities(&r).contains(capability)),
-            None => self
-                .subject_repo()
-                .is_none_or(|r| r.host() == perch_core::GITHUB_COM),
+            None => {
+                self.subject_repo()
+                    .is_none_or(|r| r.host() == perch_core::GITHUB_COM)
+                    && perch_forge::ForgeCapabilities::github_defaults().contains(capability)
+            }
         }
     }
 
@@ -5005,6 +5007,14 @@ impl ReviewState {
         start: usize,
         end: usize,
     ) -> Option<Anchor> {
+        let (start, end) = (start.min(end), start.max(end));
+        let start = if start != end
+            && !self.supports(perch_forge::ForgeCapabilities::INLINE_MULTILINE_COMMENTS)
+        {
+            end
+        } else {
+            start
+        };
         Some(Anchor {
             path: file.path.clone(),
             start_line: start as u32 + 1,

@@ -103,7 +103,7 @@ async fn github_forge_passes_conformance_contract() {
 
     let repo = RepoKey::github("acme/widgets").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 7);
-    assert_capability_consistency(&forge);
+    assert_capability_consistency(&forge, &repo).await;
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 7);
     assert_core_read_contract(&forge, &subject).await;

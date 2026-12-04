@@ -586,6 +586,15 @@ impl GitLabForge {
         if key.kind != ItemKind::PullRequest {
             return Err(invalid("review subject"));
         }
+        if review.verdict == ReviewVerdict::RequestChanges
+            && !self
+                .capabilities()
+                .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES)
+        {
+            return Err(ForgeError::Unsupported(
+                "this GitLab schema does not support requesting changes",
+            ));
+        }
         let (positions, head) = self
             .positions(
                 key,

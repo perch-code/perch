@@ -284,7 +284,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
 
     let repo = RepoKey::new("gitlab.internal.example", "org/storage/r2/worker").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 42);
-    assert_capability_consistency(&forge);
+    assert_capability_consistency(&forge, &repo).await;
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 42);
     assert_core_read_contract(&forge, &subject).await;
@@ -1829,5 +1829,66 @@ mod reads {
             assert!(matches!(error, ForgeError::Conflict(_)), "{step}: {error}");
             assert_eq!(writes.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn probe_capabilities_updates_request_changes_and_retains_static_default_on_failure() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let mode_copy = mode.clone();
+        let posts_copy = posts.clone();
+        let (forge, _server) = mock(move |path, request| {
+            if request.starts_with("post ") && path == "/api/graphql" {
+                posts_copy.fetch_add(1, Ordering::SeqCst);
+                match mode_copy.load(Ordering::SeqCst) {
+                    // Older schema omitting `mergeRequestRequestChanges`
+                    0 => Reply::json(r#"{"data":{"__type":{"fields":[{"name":"createNote"}]}}}"#),
+                    // Newer schema advertising `mergeRequestRequestChanges`
+                    1 => Reply::json(
+                        r#"{"data":{"__type":{"fields":[{"name":"mergeRequestRequestChanges"}]}}}"#,
+                    ),
+                    // Failed probe must retain static default
+                    _ => Reply::status(500),
+                }
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        assert!(forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+
+        forge.probe_capabilities().await;
+        assert!(!forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+        let before_submit = posts.load(Ordering::SeqCst);
+        let err = forge
+            .submit_review(
+                &key(ItemKind::PullRequest, 5),
+                ReviewSubmission {
+                    commit_sha: "a".repeat(40),
+                    verdict: ReviewVerdict::RequestChanges,
+                    body: Some("blocked".into()),
+                    comments: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::Unsupported(_)), "{err:?}");
+        assert_eq!(posts.load(Ordering::SeqCst), before_submit);
+
+        mode.store(1, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert!(forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+
+        mode.store(2, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert!(forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
     }
 }

@@ -15,6 +15,7 @@ mod position;
 pub mod types;
 pub mod url;
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -46,6 +47,10 @@ const MR_TEMPLATES: &[&str] = &[
 ];
 const ISSUE_TEMPLATES: &[&str] = &[".gitlab/issue_templates/Default.md"];
 
+const REQUEST_CHANGES_UNPROBED: u8 = 0;
+const REQUEST_CHANGES_SUPPORTED: u8 = 1;
+const REQUEST_CHANGES_UNSUPPORTED: u8 = 2;
+
 /// GitLab (Cloud or self-hosted) provider implementing `perch_forge::Forge`.
 pub struct GitLabForge {
     id: ForgeId,
@@ -56,6 +61,7 @@ pub struct GitLabForge {
     mention_searches: browse::MentionSearches,
     cached_viewer:
         tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, ViewerIdentity)>>,
+    probed_request_changes: AtomicU8,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -127,6 +133,7 @@ impl GitLabForge {
             graphql,
             mention_searches: Default::default(),
             cached_viewer: Default::default(),
+            probed_request_changes: AtomicU8::new(REQUEST_CHANGES_UNPROBED),
         })
     }
 
@@ -408,10 +415,27 @@ impl Forge for GitLabForge {
     }
 
     fn additional_capabilities(&self) -> ForgeCapabilities {
-        ForgeCapabilities::THREAD_RESOLUTION
+        let mut caps = ForgeCapabilities::THREAD_RESOLUTION
             | ForgeCapabilities::SUGGESTIONS
             | ForgeCapabilities::DRAFT_TOGGLE
             | ForgeCapabilities::AUTO_MERGE
+            | ForgeCapabilities::INLINE_MULTILINE_COMMENTS
+            | ForgeCapabilities::REVIEW_APPROVE
+            | ForgeCapabilities::REQUEST_REVIEWERS
+            | ForgeCapabilities::ASSIGNEES
+            | ForgeCapabilities::CHANGE_CLOSE
+            | ForgeCapabilities::CHANGE_REOPEN
+            | ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST
+            | ForgeCapabilities::MERGE
+            | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE
+            | ForgeCapabilities::BROWSE_INVOLVEMENT
+            | ForgeCapabilities::BROWSE_TEXT
+            | ForgeCapabilities::BROWSE_ALL_REPOS
+            | ForgeCapabilities::NESTED_REPO_PATHS;
+        if self.probed_request_changes.load(Ordering::Acquire) != REQUEST_CHANGES_UNSUPPORTED {
+            caps |= ForgeCapabilities::REVIEW_REQUEST_CHANGES;
+        }
+        caps
     }
 
     fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
@@ -473,6 +497,36 @@ impl Forge for GitLabForge {
                 name: user.name,
                 avatar_url: user.avatar_url,
             })
+        })
+    }
+
+    fn probe_capabilities(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let revision = self.credential_version();
+            let query =
+                "query PerchCapabilities { __type(name: \"Mutation\") { fields { name } } }";
+            let state = match self
+                .graphql(query, serde_json::Value::Object(Default::default()), None)
+                .await
+            {
+                Ok(data) => match data["__type"]["fields"].as_array() {
+                    Some(fields) => {
+                        if fields
+                            .iter()
+                            .any(|f| f["name"].as_str() == Some("mergeRequestRequestChanges"))
+                        {
+                            REQUEST_CHANGES_SUPPORTED
+                        } else {
+                            REQUEST_CHANGES_UNSUPPORTED
+                        }
+                    }
+                    None => REQUEST_CHANGES_UNPROBED,
+                },
+                Err(_) => REQUEST_CHANGES_UNPROBED,
+            };
+            if self.credential_version() == revision {
+                self.probed_request_changes.store(state, Ordering::Release);
+            }
         })
     }
 
@@ -1183,9 +1237,19 @@ impl IssueForge for GitLabForge {
     fn close_issue<'a>(
         &'a self,
         key: &'a SubjectKey,
-        _reason: Option<IssueCloseReason>,
+        reason: Option<IssueCloseReason>,
     ) -> BoxFuture<'a, Result<Issue, ForgeError>> {
-        Box::pin(async move { self.change_issue_state(key, "close").await })
+        Box::pin(async move {
+            if matches!(
+                reason,
+                Some(IssueCloseReason::NotPlanned | IssueCloseReason::Duplicate(_))
+            ) {
+                return Err(ForgeError::Unsupported(
+                    "GitLab issues do not support close reasons",
+                ));
+            }
+            self.change_issue_state(key, "close").await
+        })
     }
 
     fn reopen_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {

@@ -7471,10 +7471,8 @@ impl ForgeState {
     fn finish_probe(
         &mut self,
         generation: u64,
-        status: &perch_forge::ForgeAuthStatus,
         id: &perch_core::ForgeId,
-        version: Option<perch_forge::CredentialVersion>,
-        viewer: Option<perch_forge::ViewerIdentity>,
+        probe: &crate::forges::ViewerProbe,
         events: &EventSender<Event>,
     ) {
         if generation != self.generation {
@@ -7486,17 +7484,19 @@ impl ForgeState {
                 .summaries()
                 .iter()
                 .any(|s| &s.id == id && s.viewer_identity.is_some());
-        registry.record_verification(id, status, version);
+        registry.record_verification(id, &probe.status, probe.version);
         let mut summaries = registry.summaries().to_vec();
         let Some(summary) = summaries.iter_mut().find(|s| &s.id == id) else {
             return;
         };
         if replaced_credentials
-            || summary.auth_status != *status
-            || summary.viewer_identity != viewer
+            || summary.auth_status != probe.status
+            || summary.viewer_identity != probe.viewer
+            || summary.capabilities != probe.capabilities
         {
-            summary.viewer_identity = viewer;
-            summary.auth_status = status.clone();
+            summary.capabilities = probe.capabilities;
+            summary.viewer_identity = probe.viewer.clone();
+            summary.auth_status = probe.status.clone();
             registry.set_summaries(summaries);
             if replaced_credentials {
                 self.media_generation = Some(format!(
@@ -8198,14 +8198,7 @@ impl Ctx {
                         return;
                     }
                     let generation = state.generation;
-                    state.finish_probe(
-                        generation,
-                        &result.status,
-                        forge.id(),
-                        result.version,
-                        result.viewer.clone(),
-                        &ctx.events,
-                    );
+                    state.finish_probe(generation, forge.id(), &result, &ctx.events);
                     if let Some(status) = notification_poll::probe_failure(&state.registry) {
                         if !state.inbox_authenticated() {
                             ctx.send_status(status);
@@ -8858,7 +8851,11 @@ impl Ctx {
                 return;
             };
             for subject in subjects {
-                let Some(forge) = connections.registry.for_repo(&subject.0) else {
+                let Some(forge) = connections
+                    .registry
+                    .for_repo(&subject.0)
+                    .filter(|forge| forge.supports_participants())
+                else {
                     continue;
                 };
                 if asked.insert(subject.clone()) {
@@ -8873,6 +8870,9 @@ impl Ctx {
                 continue;
             };
             tokio::spawn(async move {
+                if !forge.supports_participants() {
+                    return;
+                }
                 for (i, batch) in wanted.chunks(SUBJECTS_PER_LOOK).enumerate() {
                     let pairs = batch
                         .iter()
@@ -26943,7 +26943,10 @@ mod tests {
         todo.repository.key = "team.example/a/b".parse().unwrap();
         todo.id = "gl:todo:2".into();
         ctx.replace_notifications(vec![todo.clone()], None);
-        ignore_notification(&ctx, &todo.id).await.unwrap();
+        assert!(matches!(
+            ignore_notification(&ctx, &todo.id).await,
+            Err(perch_forge::ForgeError::Unsupported(_))
+        ));
         todo.id = "gl:todo:3".into();
         send_notification_read(&ctx, &todo).await.unwrap();
         todo.id = "gl:todo:4".into();
@@ -26958,10 +26961,7 @@ mod tests {
                 .filter(|path| path.ends_with("/mark_as_done"))
                 .cloned()
                 .collect::<Vec<_>>(),
-            [
-                "/api/v4/todos/2/mark_as_done",
-                "/api/v4/todos/4/mark_as_done",
-            ]
+            ["/api/v4/todos/4/mark_as_done"]
         );
         assert!(unrelated_requests.lock().unwrap().is_empty());
         assert_eq!(
@@ -36184,12 +36184,18 @@ read eof || true
         {
             let mut state = ctx.forges.write().unwrap();
             let previous = state.generation - 1;
+            let stale = crate::forges::ViewerProbe {
+                viewer: None,
+                status: initial[0].auth_status.clone(),
+                capabilities: initial[0].capabilities,
+                version: None,
+                observed_version: None,
+                retry_after: None,
+            };
             state.finish_probe(
                 previous,
-                &initial[0].auth_status,
                 &perch_core::ForgeId::new("github").unwrap(),
-                None,
-                None,
+                &stale,
                 &ctx.events,
             );
         }
@@ -36210,6 +36216,49 @@ read eof || true
         let (reused, _) = ctx.forge_for_repo(&"a/b".parse().unwrap()).unwrap();
         assert!(Arc::ptr_eq(&old, &reused));
         assert_eq!(ctx.forges().verified_login(reused.id()), Some("reader"));
+
+        // A capability-only probe change on the same viewer and status must still republish `Event::Forges`.
+        {
+            let current_summary = ctx.forges().summaries()[0].clone();
+            let mut state = ctx.forges.write().unwrap();
+            let generation = state.generation;
+            let version = probed_version(&state.registry, "github");
+            let probe = crate::forges::ViewerProbe {
+                viewer: current_summary.viewer_identity.clone(),
+                status: current_summary.auth_status.clone(),
+                capabilities: ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::ISSUES,
+                version,
+                observed_version: version,
+                retry_after: None,
+            };
+            state.finish_probe(
+                generation,
+                &perch_core::ForgeId::new("github").unwrap(),
+                &probe,
+                &ctx.events,
+            );
+        }
+        let republished = received
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Forges(snapshot) => Some(snapshot.summaries),
+                _ => None,
+            })
+            .last()
+            .expect("capability-only change must republish Event::Forges");
+        assert_eq!(
+            republished[0].capabilities,
+            ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::ISSUES
+        );
+    }
+
+    fn probed_version(
+        registry: &perch_forge::ForgeRegistry,
+        id: &str,
+    ) -> Option<perch_forge::CredentialVersion> {
+        registry
+            .by_id(&perch_core::ForgeId::new(id).unwrap())
+            .and_then(|forge| forge.credential_version())
     }
 
     #[tokio::test]

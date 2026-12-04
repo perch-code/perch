@@ -11,7 +11,7 @@ mod cloud;
 mod common;
 mod datacenter;
 
-use cloud::{CloudPr, CloudUser};
+use cloud::{CloudPr, CloudUser, CloudViewerAccount};
 use common::{bb_thread, comment_number, parse_ts};
 use datacenter::DcPr;
 use http::Method;
@@ -48,6 +48,8 @@ pub struct BitbucketForge {
     git_username: Option<String>,
     urls: perch_forge::GitRemoteUrls,
     http: HttpClient,
+    cached_cloud_viewer:
+        tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, CloudViewerAccount)>>,
 }
 
 impl BitbucketForge {
@@ -120,7 +122,33 @@ impl BitbucketForge {
             git_username,
             urls,
             http,
+            cached_cloud_viewer: Default::default(),
         })
+    }
+
+    async fn cloud_viewer_account(&self) -> Option<CloudViewerAccount> {
+        if self.dialect != Dialect::Cloud {
+            return None;
+        }
+        let version = self.credential_version();
+        {
+            let guard = self.cached_cloud_viewer.lock().await;
+            if let Some((cached_ver, account)) = guard.as_ref() {
+                if *cached_ver == version {
+                    return Some(account.clone());
+                }
+            }
+        }
+        let user: CloudUser = self
+            .http
+            .get_json(&format!("{}/user", self.api_base))
+            .await
+            .ok()?;
+        let account = CloudViewerAccount::from_user(&user);
+        if self.credential_version() == version {
+            *self.cached_cloud_viewer.lock().await = Some((version, account.clone()));
+        }
+        Some(account)
     }
 
     fn https_clone_prefix(&self) -> &'static str {
@@ -192,7 +220,11 @@ impl Forge for BitbucketForge {
     fn additional_capabilities(&self) -> ForgeCapabilities {
         match self.dialect {
             Dialect::Cloud => {
-                ForgeCapabilities::THREAD_RESOLUTION | ForgeCapabilities::DRAFT_TOGGLE
+                ForgeCapabilities::THREAD_RESOLUTION
+                    | ForgeCapabilities::DRAFT_TOGGLE
+                    | ForgeCapabilities::REVIEW_APPROVE
+                    | ForgeCapabilities::REVIEW_REQUEST_CHANGES
+                    | ForgeCapabilities::CHANGE_CLOSE
             }
             Dialect::DataCenter => ForgeCapabilities::empty(),
         }
@@ -304,10 +336,15 @@ impl Forge for BitbucketForge {
         Box::pin(async move {
             match self.dialect {
                 Dialect::Cloud => {
+                    let version = self.credential_version();
                     let u: CloudUser = self
                         .http
                         .get_json(&format!("{}/user", self.api_base))
                         .await?;
+                    let account = CloudViewerAccount::from_user(&u);
+                    if self.credential_version() == version {
+                        *self.cached_cloud_viewer.lock().await = Some((version, account));
+                    }
                     Ok(ViewerIdentity {
                         login: u
                             .username
@@ -681,13 +718,7 @@ impl Forge for BitbucketForge {
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
             let url = format!("{}/comments", self.subject_url(key)?);
-            if draft
-                .anchor
-                .start_line
-                .is_some_and(|s| Some(s) != draft.anchor.line)
-            {
-                return Err(ForgeError::Unsupported("multi-line Bitbucket comment"));
-            }
+            validate_inline_draft(&draft)?;
             let payload = match self.dialect {
                 Dialect::Cloud => {
                     let mut inline = serde_json::json!({ "path": draft.anchor.path });
@@ -928,6 +959,9 @@ impl Forge for BitbucketForge {
             if self.dialect == Dialect::DataCenter && review.verdict != ReviewVerdict::Comment {
                 return Err(ForgeError::Unsupported("Data Center participant verdicts"));
             }
+            for draft in &review.comments {
+                validate_inline_draft(draft)?;
+            }
             let mut submitted = SubmittedReview::default();
             let remaining = async {
                 for draft in review.comments {
@@ -1008,4 +1042,15 @@ impl Forge for BitbucketForge {
     fn ci(&self) -> Option<&dyn CiForge> {
         Some(self)
     }
+}
+
+fn validate_inline_draft(draft: &InlineCommentDraft) -> Result<(), ForgeError> {
+    if draft
+        .anchor
+        .start_line
+        .is_some_and(|s| Some(s) != draft.anchor.line)
+    {
+        return Err(ForgeError::Unsupported("multi-line Bitbucket comment"));
+    }
+    Ok(())
 }

@@ -71,11 +71,24 @@ impl ForgeRouting {
             .map(|f| f.capabilities)
             .unwrap_or_else(|| {
                 if self.legacy_public(repo) {
-                    perch_forge::ForgeCapabilities::all()
+                    perch_forge::ForgeCapabilities::github_defaults()
                 } else {
                     perch_forge::ForgeCapabilities::empty()
                 }
             })
+    }
+
+    pub(crate) fn any_forge_supports(self, capability: perch_forge::ForgeCapabilities) -> bool {
+        let known = self.known.get();
+        let empty = self.summaries.with(Vec::is_empty);
+        if !known && empty {
+            return perch_forge::ForgeCapabilities::github_defaults().contains(capability);
+        }
+        self.summaries.with(|summaries| {
+            summaries
+                .iter()
+                .any(|f| f.capabilities.contains(capability))
+        })
     }
 }
 
@@ -4511,10 +4524,31 @@ impl AppState {
 
     /// The search Browse is showing, if it is the tab and has one.
     pub fn browse_query(&self) -> Option<String> {
-        let github = self
-            .repos
-            .with(|repos| crate::items::github_repositories(repos));
-        self.item_filters.with(|f| f.browse_query(&github))
+        let query = self.item_filters.with(|f| {
+            let need_involvement = f.browse.view != crate::items::BrowseView::All;
+            if let Some(repo) = f.repository.as_deref() {
+                if let Ok(key) = perch_core::RepoKey::parse_identity(repo) {
+                    if need_involvement
+                        && !self
+                            .repo_supports(&key, perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT)
+                    {
+                        return None;
+                    }
+                }
+            } else if need_involvement
+                && !self.forge_routing().any_forge_supports(
+                    perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT
+                        | perch_forge::ForgeCapabilities::BROWSE_ALL_REPOS,
+                )
+            {
+                return None;
+            }
+            let github = self
+                .repos
+                .with(|repos| crate::items::github_repositories(repos));
+            f.browse_query(&github)
+        });
+        query
     }
 
     /// What the drawer's pill says while a poll is held back for the list

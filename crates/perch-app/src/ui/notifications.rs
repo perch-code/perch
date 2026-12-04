@@ -605,7 +605,10 @@ pub(crate) fn more_menu_of(state: AppState, backend: Rc<Backend>, item: &Item) -
     });
     if let Some(InboxRow::Thread(thread)) = row.filter(|row| {
         row.thread().is_some_and(|thread| {
-            state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS)
+            state.repo_supports(
+                &thread.repository.key,
+                ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE,
+            )
         })
     }) {
         let id = thread.id;
@@ -954,6 +957,10 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
             ForgeCapabilities::NOTIFICATION_UNREAD,
         );
     let has_inbox = state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS);
+    let can_unsubscribe = state.repo_supports(
+        &thread.repository.key,
+        ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE,
+    );
     let done_backend = backend.clone();
     let done_thread = thread.clone();
     let unsubscribe_backend = backend.clone();
@@ -1003,7 +1010,7 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
         let backend = unsubscribe_backend.clone();
         let id = unsubscribe_id.clone();
         item.icon(SidebarIcon::BellOff)
-            .enabled(has_inbox)
+            .enabled(can_unsubscribe)
             .action(move || backend.unsubscribe_notification(&id))
     })
 }

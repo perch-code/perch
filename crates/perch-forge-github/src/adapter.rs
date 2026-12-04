@@ -473,6 +473,20 @@ impl Forge for GitHubForge {
             | ForgeCapabilities::MERGE_ADMIN_BYPASS
             | ForgeCapabilities::DRAFT_TOGGLE
             | ForgeCapabilities::AUTO_MERGE
+            | ForgeCapabilities::INLINE_MULTILINE_COMMENTS
+            | ForgeCapabilities::REVIEW_APPROVE
+            | ForgeCapabilities::REVIEW_REQUEST_CHANGES
+            | ForgeCapabilities::REQUEST_REVIEWERS
+            | ForgeCapabilities::ASSIGNEES
+            | ForgeCapabilities::CHANGE_CLOSE
+            | ForgeCapabilities::CHANGE_REOPEN
+            | ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST
+            | ForgeCapabilities::MERGE
+            | ForgeCapabilities::ISSUE_CLOSE_REASONS
+            | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE
+            | ForgeCapabilities::BROWSE_INVOLVEMENT
+            | ForgeCapabilities::BROWSE_TEXT
+            | ForgeCapabilities::BROWSE_ALL_REPOS
     }
 
     fn parse_remote_url(&self, url: &str) -> Option<RepoKey> {
@@ -1475,6 +1489,9 @@ impl Forge for GitHubForge {
     }
     fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
         Some(self)
+    }
+    fn supports_participants(&self) -> bool {
+        true
     }
     fn participants<'a>(
         &'a self,

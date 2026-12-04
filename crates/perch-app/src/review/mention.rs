@@ -485,7 +485,10 @@ pub(crate) fn ask_references(state: ReviewState, backend: Rc<Backend>, query: &s
     let Some((item_id, repo)) = repo else {
         return;
     };
-    if repo.is_local() || !names_a_reference(query) || state.mentions.is_asked(Trigger::Hash, query)
+    if repo.is_local()
+        || !names_a_reference(query)
+        || !state.supports(perch_forge::ForgeCapabilities::BROWSE_TEXT)
+        || state.mentions.is_asked(Trigger::Hash, query)
     {
         return;
     }
@@ -817,7 +820,10 @@ pub fn attach(
         // After a `#`, nothing typed asks for the recent ones.
         let askable = match trigger {
             Trigger::At => !query.is_empty() && names_someone(query),
-            Trigger::Hash => names_a_reference(query),
+            Trigger::Hash => {
+                names_a_reference(query)
+                    && state.supports(perch_forge::ForgeCapabilities::BROWSE_TEXT)
+            }
             Trigger::Colon => false,
         };
         let ask = repo.filter(|(_, repo)| {

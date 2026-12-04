@@ -61,7 +61,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// can edit forge accounts, completion providers, and the summary provider.
 /// 24: the summary provider setting selects a coding-agent CLI.
 /// 25: `SettingsFile` carries redacted `ClientConfig`, `Event::Forges` ships `ForgeSnapshot`
-/// (with `ForgeRoutes` and `plain_http`), and `Event::AgentConfig` redacts secrets.
+/// (with `ForgeRoutes`, `plain_http`, widened `u64` `ForgeCapabilities` bits, and the completed
+/// discussion/review/change-request/browse capability flags), and `Event::AgentConfig` redacts secrets.
 pub const PROTOCOL: u32 = 25;
 
 /// The version of Perch this is, as each side names itself.

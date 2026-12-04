@@ -211,6 +211,7 @@ pub async fn probe_forge_summaries(
         let Ok((index, result)) = probe else {
             continue;
         };
+        summaries[index].capabilities = result.capabilities;
         summaries[index].viewer_identity = result.viewer;
         summaries[index].auth_status = result.status;
     }
@@ -220,6 +221,7 @@ pub async fn probe_forge_summaries(
 pub(crate) struct ViewerProbe {
     pub viewer: Option<perch_forge::ViewerIdentity>,
     pub status: ForgeAuthStatus,
+    pub capabilities: perch_forge::ForgeCapabilities,
     pub version: Option<perch_forge::CredentialVersion>,
     pub observed_version: Option<perch_forge::CredentialVersion>,
     pub retry_after: Option<Duration>,
@@ -235,6 +237,10 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
     }
     let observed_version = forge.credential_version();
     let verified = before.filter(|v| result.is_ok() && Some(*v) == observed_version);
+    if verified.is_some() {
+        forge.probe_capabilities().await;
+    }
+    let capabilities = forge.capabilities();
     let retry_after = match &result {
         Ok(_) if verified.is_none() => Some(Duration::from_secs(1)),
         Err(perch_forge::ForgeError::Network(_)) => Some(Duration::from_secs(1)),
@@ -270,6 +276,7 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
     ViewerProbe {
         viewer,
         status,
+        capabilities,
         version: verified,
         observed_version,
         retry_after,
