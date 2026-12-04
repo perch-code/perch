@@ -21,15 +21,7 @@ pub struct GitLabUser {
     pub web_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct GitLabDiffRefs {
-    #[serde(default)]
-    pub base_sha: String,
-    #[serde(default)]
-    pub start_sha: String,
-    #[serde(default)]
-    pub head_sha: String,
-}
+pub type GitLabDiffRefs = perch_core::DiffRefs;
 
 #[derive(Debug, Deserialize)]
 pub struct GitLabMergeRequest {
@@ -116,6 +108,7 @@ impl GitLabMergeRequest {
             author_login,
             author_avatar_url,
             head_sha,
+            diff_refs: self.diff_refs,
             head_ref: self.source_branch,
             base_sha,
             base_ref: self.target_branch,
@@ -317,7 +310,7 @@ pub struct GitLabNote {
     pub position: Option<GitLabPosition>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GitLabPosition {
     #[serde(default)]
     pub head_sha: Option<String>,
@@ -333,14 +326,16 @@ pub struct GitLabPosition {
     pub line_range: Option<GitLabLineRange>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GitLabLineRange {
     #[serde(default)]
     pub start: Option<GitLabLinePoint>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GitLabLinePoint {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub old_line: Option<u64>,
     #[serde(default)]
@@ -356,58 +351,138 @@ pub struct GitLabDescription {
     pub web_url: String,
 }
 
-pub fn build_discussion(
-    kind: ItemKind,
+pub(crate) fn build_discussion(
+    key: &perch_core::SubjectKey,
     subject: GitLabDescription,
     discussions: Vec<GitLabDiscussion>,
+    metadata: &super::discussion::Metadata,
 ) -> Discussion {
-    let mut comments = Vec::new();
-    let mut review_comments = Vec::new();
-    let mut review_threads = Vec::new();
-
+    use perch_core::{
+        CommentKind, CommentRef, DiscussionHandle, PullEvent, PullEventKind, RemoteId,
+    };
+    let mut discussion = Discussion {
+        node_id: format!(
+            "gl:{}:{}",
+            if key.kind == ItemKind::Issue {
+                "issue"
+            } else {
+                "mr"
+            },
+            key.number
+        ),
+        body: subject.description.unwrap_or_default(),
+        opened_at: parse_ts(subject.created_at.as_deref()),
+        viewer_can_update: metadata.update,
+        reactions: metadata.reactions.clone(),
+        ..Default::default()
+    };
+    discussion.comment_refs.insert(
+        discussion.node_id.clone(),
+        CommentRef {
+            subject: key.clone(),
+            discussion: None,
+            native_id: None,
+            comment_id: RemoteId::new(&discussion.node_id),
+            kind: if key.kind == ItemKind::Issue {
+                CommentKind::IssueBody
+            } else {
+                CommentKind::PullRequestBody
+            },
+        },
+    );
     for disc in discussions {
-        let mut root_id: Option<u64> = None;
+        let root = disc.notes.iter().find(|n| !n.system);
+        let root_id = root.map(|n| n.id);
+        let root_position = root.and_then(|n| n.position.clone());
+        let handle = (!disc.individual_note).then(|| DiscussionHandle {
+            subject: key.clone(),
+            discussion_id: Some(RemoteId::new(format!("gl:disc:{}", disc.id))),
+            root_comment_id: root_id,
+        });
+        if let Some(root) = root.filter(|root| root.resolvable) {
+            discussion.review_threads.push(ReviewThreadState {
+                node_id: format!("gl:disc:{}", disc.id),
+                root_comment_id: root.id,
+                resolved: root.resolved,
+                outdated: false,
+                can_resolve: metadata.notes.get(&root.id).is_some_and(|m| m.resolve),
+            });
+        }
         for note in disc.notes {
-            if note.system {
-                continue;
-            }
             let (user, avatar) = note
                 .author
                 .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
                 .unwrap_or_default();
             let created_at = parse_ts(note.created_at.as_deref()).unwrap_or(Timestamp::UNIX_EPOCH);
-            let html_url = if !subject.web_url.is_empty() {
-                format!("{}#note_{}", subject.web_url, note.id)
-            } else {
+            if note.system {
+                discussion.events.push(PullEvent::new(
+                    PullEventKind::SystemNote { body: note.body },
+                    created_at,
+                    user,
+                ));
+                continue;
+            }
+            let node_id = format!("gl:note:{}", note.id);
+            let meta = metadata.notes.get(&note.id);
+            let reactions = meta.map(|m| m.reactions.clone()).unwrap_or_default();
+            let can_admin = meta.is_some_and(|m| m.admin);
+            let html_url = if subject.web_url.is_empty() {
                 String::new()
+            } else {
+                format!("{}#note_{}", subject.web_url, note.id)
             };
-
-            if let Some(pos) = note.position {
-                let is_left = pos.new_line.is_none() && pos.old_line.is_some();
-                let side = if is_left { Side::Left } else { Side::Right };
-                let line = if is_left { pos.old_line } else { pos.new_line };
-                let start_line = pos.line_range.as_ref().and_then(|lr| {
-                    lr.start
-                        .as_ref()
-                        .and_then(|s| if is_left { s.old_line } else { s.new_line })
+            let updated_at = parse_ts(note.updated_at.as_deref());
+            let pos = note.position.or_else(|| root_position.clone());
+            let kind = match &pos {
+                Some(p) if p.old_line.is_none() && p.new_line.is_none() => CommentKind::FileComment,
+                Some(_) => CommentKind::Line,
+                None => CommentKind::Conversation,
+            };
+            discussion.comment_refs.insert(
+                node_id.clone(),
+                CommentRef {
+                    subject: key.clone(),
+                    discussion: handle.clone(),
+                    native_id: Some(note.id),
+                    comment_id: RemoteId::new(&node_id),
+                    kind,
+                },
+            );
+            if let Some(pos) = pos {
+                let side = if pos.new_line.is_none() && pos.old_line.is_some() {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+                let line = if side == Side::Left {
+                    pos.old_line
+                } else {
+                    pos.new_line
+                };
+                let start = pos
+                    .line_range
+                    .as_ref()
+                    .and_then(|range| range.start.as_ref());
+                let start_side = start.map(|point| {
+                    if point.kind.as_deref() == Some("old") || point.new_line.is_none() {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    }
+                });
+                let start_line = start.and_then(|p| {
+                    if start_side == Some(Side::Left) {
+                        p.old_line
+                    } else {
+                        p.new_line
+                    }
                 });
                 let path = pos.new_path.or(pos.old_path).unwrap_or_default();
-                let in_reply_to_id = root_id;
-                if root_id.is_none() {
-                    root_id = Some(note.id);
-                    review_threads.push(ReviewThreadState {
-                        node_id: format!("gl:disc:{}", disc.id),
-                        root_comment_id: note.id,
-                        resolved: note.resolved,
-                        outdated: false,
-                        can_resolve: note.resolvable,
-                    });
-                }
                 let head_sha = pos.head_sha.unwrap_or_default();
-                review_comments.push(ReviewComment {
+                discussion.review_comments.push(ReviewComment {
                     id: note.id,
-                    node_id: format!("gl:note:{}", note.id),
-                    in_reply_to_id,
+                    node_id,
+                    in_reply_to_id: root_id.filter(|id| *id != note.id),
                     pull_request_review_id: None,
                     path,
                     line,
@@ -415,7 +490,7 @@ pub fn build_discussion(
                     start_line,
                     original_start_line: start_line,
                     side,
-                    start_side: start_line.map(|_| side),
+                    start_side,
                     commit_id: head_sha.clone(),
                     original_commit_id: head_sha,
                     user,
@@ -423,49 +498,30 @@ pub fn build_discussion(
                     body: note.body,
                     diff_hunk: String::new(),
                     created_at,
-                    updated_at: parse_ts(note.updated_at.as_deref()),
+                    updated_at,
                     html_url,
-                    reactions: Reactions::default(),
-                    viewer_can_update: false,
-                    viewer_can_delete: false,
+                    reactions,
+                    viewer_can_update: can_admin,
+                    viewer_can_delete: can_admin,
                 });
             } else {
-                comments.push(IssueComment {
+                discussion.comments.push(IssueComment {
                     id: note.id,
-                    node_id: format!("gl:note:{}", note.id),
+                    node_id,
                     user,
                     user_avatar_url: avatar,
                     body: note.body,
                     created_at,
-                    updated_at: parse_ts(note.updated_at.as_deref()),
+                    updated_at,
                     html_url,
-                    reactions: Reactions::default(),
-                    viewer_can_update: false,
-                    viewer_can_delete: false,
+                    reactions,
+                    viewer_can_update: can_admin,
+                    viewer_can_delete: can_admin,
                 });
             }
         }
     }
-
-    Discussion {
-        node_id: format!(
-            "gl:{}:{}",
-            match kind {
-                ItemKind::PullRequest => "mr",
-                ItemKind::Issue => "issue",
-            },
-            subject.iid
-        ),
-        body: subject.description.unwrap_or_default(),
-        opened_at: parse_ts(subject.created_at.as_deref()),
-        reactions: Reactions::default(),
-        viewer_can_update: false,
-        comments,
-        reviews: Vec::new(),
-        review_comments,
-        review_threads,
-        events: Vec::new(),
-    }
+    discussion
 }
 
 #[derive(Debug, Deserialize)]
@@ -715,6 +771,7 @@ impl GitLabIssue {
 
 #[derive(Debug, Deserialize)]
 pub struct GitLabAwardEmoji {
+    #[serde(default)]
     pub id: u64,
     pub name: String,
     #[serde(default)]

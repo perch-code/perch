@@ -5,6 +5,8 @@
 //! non-interactive corporate reverse-proxy access headers (such as Cloudflare
 //! Access).
 
+mod discussion;
+mod position;
 pub mod types;
 pub mod url;
 
@@ -13,24 +15,23 @@ use std::time::Duration;
 use base64::Engine;
 use http::Method;
 use perch_core::{
-    ChangeRefSpec, Checks, CommentKind, CommentRef, Discussion, ForgeConfig, ForgeId, ForgeKind,
-    GitProtocol, Issue, IssueCloseReason, IssueRights, ItemKind, MentionableUser, MergeMethod,
-    MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind, Reactions,
-    RemoteId, RepoKey, Side, SubjectKey,
+    ChangeRefSpec, Checks, CommentRef, Discussion, DiscussionHandle, ForgeConfig, ForgeId,
+    ForgeKind, GitProtocol, Issue, IssueCloseReason, IssueRights, ItemKind, MentionableUser,
+    MergeMethod, MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind,
+    Reactions, RemoteId, RepoKey, Review, SubjectKey,
 };
 use perch_forge::{
     AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
     CreateChangeRequest, CreateIssueRequest, FilterState, Forge, ForgeCapabilities, ForgeError,
     HttpClient, InlineCommentDraft, Involvement, IssueForge, MergeOptions, NotificationForge,
     NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge, RemoteFileForge,
-    ReviewSubmission, ReviewVerdict, ViewerIdentity, WebUrlTarget,
+    ReviewSubmission, SubmittedReview, ViewerIdentity, WebUrlTarget,
 };
 
 use crate::types::{
     build_checks, build_discussion, build_overview, build_reactions, reaction_to_gitlab_emoji,
     GitLabApprovals, GitLabAwardEmoji, GitLabDescription, GitLabDiscussion, GitLabIssue, GitLabJob,
-    GitLabMergeRequest, GitLabNote, GitLabPipeline, GitLabRepoFile, GitLabReviewer, GitLabTodo,
-    GitLabUser,
+    GitLabMergeRequest, GitLabPipeline, GitLabRepoFile, GitLabReviewer, GitLabTodo, GitLabUser,
 };
 use crate::url::{encode_file_path, encode_project_path};
 
@@ -46,6 +47,9 @@ pub struct GitLabForge {
     urls: url::GitLabUrls,
     api_base: String,
     http: HttpClient,
+    graphql: String,
+    cached_viewer:
+        tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, ViewerIdentity)>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -96,13 +100,23 @@ impl GitLabForge {
                 (http::header::AUTHORIZATION, format!("Bearer {token}"))
             }
         }));
-        let http =
-            HttpClient::new(config, auth, &[&urls.web_base(), &api_base])?.restrict_to_base_paths();
+        let graphql =
+            config
+                .graphql_url
+                .clone()
+                .unwrap_or_else(|| match api_base.strip_suffix("/api/v4") {
+                    Some(base) => format!("{base}/api/graphql"),
+                    None => format!("{}/api/graphql", urls.web_base()),
+                });
+        let http = HttpClient::new(config, auth, &[&urls.web_base(), &api_base, &graphql])?
+            .restrict_to_base_paths();
         Ok(Self {
             id: config.id.clone(),
             urls,
             api_base,
             http,
+            graphql,
+            cached_viewer: Default::default(),
         })
     }
 
@@ -222,16 +236,6 @@ impl GitLabForge {
         Ok(format!("{}/projects/{encoded}{suffix}", self.api_base))
     }
 
-    fn strip_prefix<'a>(&self, id: &'a RemoteId) -> &'a str {
-        let raw = id.as_str();
-        raw.strip_prefix("gl:note:")
-            .or_else(|| raw.strip_prefix("gl:disc:"))
-            .or_else(|| raw.strip_prefix("gl:todo:"))
-            .or_else(|| raw.strip_prefix("gl:mr:"))
-            .or_else(|| raw.strip_prefix("gl:issue:"))
-            .unwrap_or(raw)
-    }
-
     async fn fetch_mr_raw(&self, key: &SubjectKey) -> Result<GitLabMergeRequest, ForgeError> {
         let url = self.project_url(&key.repo, &format!("/merge_requests/{}", key.number))?;
         self.http.get_json(&url).await.map_err(Into::into)
@@ -338,79 +342,6 @@ impl GitLabForge {
         jobs.extend(bridges);
         Ok(build_checks(Some(pipeline), jobs))
     }
-
-    fn build_position_json(
-        draft: &InlineCommentDraft,
-        fallback_refs: Option<&crate::types::GitLabDiffRefs>,
-    ) -> serde_json::Value {
-        let (base_sha, start_sha, head_sha) = if let Some(refs) = &draft.anchor.diff_refs {
-            (
-                refs.base_sha.clone(),
-                refs.start_sha.clone(),
-                refs.head_sha.clone(),
-            )
-        } else if let Some(refs) = fallback_refs {
-            (
-                refs.base_sha.clone(),
-                refs.start_sha.clone(),
-                refs.head_sha.clone(),
-            )
-        } else {
-            (
-                draft.anchor.commit_sha.clone(),
-                draft.anchor.commit_sha.clone(),
-                draft.anchor.commit_sha.clone(),
-            )
-        };
-
-        let old_path = draft
-            .anchor
-            .old_path
-            .as_deref()
-            .unwrap_or(&draft.anchor.path);
-        let mut position = serde_json::json!({
-            "position_type": "text",
-            "base_sha": base_sha,
-            "start_sha": start_sha,
-            "head_sha": head_sha,
-            "old_path": old_path,
-            "new_path": draft.anchor.path,
-        });
-
-        match draft.anchor.side {
-            Side::Left => {
-                position["old_line"] = serde_json::json!(draft.anchor.line);
-            }
-            Side::Right => {
-                position["new_line"] = serde_json::json!(draft.anchor.line);
-            }
-        }
-
-        if let Some(start) = draft.anchor.start_line {
-            let line_type = match draft.anchor.side {
-                Side::Left => "old",
-                Side::Right => "new",
-            };
-            let mut start_obj = serde_json::json!({ "type": line_type });
-            let mut end_obj = serde_json::json!({ "type": line_type });
-            match draft.anchor.side {
-                Side::Left => {
-                    start_obj["old_line"] = serde_json::json!(start);
-                    end_obj["old_line"] = serde_json::json!(draft.anchor.line);
-                }
-                Side::Right => {
-                    start_obj["new_line"] = serde_json::json!(start);
-                    end_obj["new_line"] = serde_json::json!(draft.anchor.line);
-                }
-            }
-            position["line_range"] = serde_json::json!({
-                "start": start_obj,
-                "end": end_obj,
-            });
-        }
-
-        position
-    }
 }
 
 impl Forge for GitLabForge {
@@ -483,6 +414,9 @@ impl Forge for GitLabForge {
                 .http
                 .get_json(&format!("{}/user", self.api_base))
                 .await?;
+            if user.username.is_empty() {
+                return Err(ForgeError::Decode("GitLab viewer has no login".into()));
+            }
             Ok(ViewerIdentity {
                 login: user.username,
                 name: user.name,
@@ -857,14 +791,16 @@ impl Forge for GitLabForge {
                     .map(|[subject_tag, _]| ("If-None-Match", subject_tag.as_str()))
                     .into_iter()
                     .collect();
-                let (subject, notes) = tokio::join!(
+                let (subject, notes, meta) = tokio::join!(
                     self.http.send(Method::GET, &url, None, &headers),
                     self.all_pages::<GitLabDiscussion>(&discussions_url),
+                    self.metadata(key, true),
                 );
                 let mut subject = subject?;
                 let notes = notes?;
+                let meta = meta?;
                 let previous_notes = previous.as_ref().map(|v| v[1].as_str());
-                let notes_tag = match Conditional::from_snapshot(&notes, previous_notes)? {
+                let notes_tag = match Conditional::from_snapshot((&notes, &meta), previous_notes)? {
                     Conditional::Unchanged if subject.status == http::StatusCode::NOT_MODIFIED => {
                         return Ok(Conditional::Unchanged);
                     }
@@ -878,7 +814,7 @@ impl Forge for GitLabForge {
                 }
                 let description: GitLabDescription = serde_json::from_slice(&subject.body)
                     .map_err(|e| ForgeError::Decode(e.to_string()))?;
-                let value = build_discussion(key.kind, description, notes);
+                let value = build_discussion(key, description, notes, &meta);
                 let etag = subject
                     .headers
                     .get(http::header::ETAG)
@@ -905,275 +841,118 @@ impl Forge for GitLabForge {
     fn fetch_timeline<'a>(
         &'a self,
         key: &'a SubjectKey,
+        _reviews: &'a [Review],
     ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>> {
-        Box::pin(async move {
-            self.validate_repo(&key.repo)?;
-            Ok(Vec::new())
-        })
+        Box::pin(self.consistent_read(move |_| async move {
+            let url = format!("{}/discussions", self.subject_url(key)?);
+            let notes = self.all_pages::<GitLabDiscussion>(&url).await?;
+            Ok(build_discussion(
+                key,
+                GitLabDescription {
+                    iid: key.number,
+                    description: None,
+                    created_at: None,
+                    web_url: String::new(),
+                },
+                notes,
+                &Default::default(),
+            )
+            .events)
+        }))
     }
-
     fn create_conversation_comment<'a>(
         &'a self,
         key: &'a SubjectKey,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-        Box::pin(async move {
-            let path_part = match key.kind {
-                ItemKind::PullRequest => format!("/merge_requests/{}/notes", key.number),
-                ItemKind::Issue => format!("/issues/{}/notes", key.number),
-            };
-            let url = self.project_url(&key.repo, &path_part)?;
-            let note: GitLabNote = self
-                .http
-                .post_json(&url, &serde_json::json!({ "body": body }))
-                .await?;
-            Ok(PostedComment {
-                id: RemoteId::new(format!("gl:note:{}", note.id)),
-                discussion_id: None,
-                body: note.body,
-                html_url: None,
-                subject_updated_at: None,
-            })
-        })
+        Box::pin(self.post_discussion(key, body, None))
     }
-
     fn create_inline_comment<'a>(
         &'a self,
         key: &'a SubjectKey,
         draft: InlineCommentDraft,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            let fallback_refs = if draft.anchor.diff_refs.is_none() {
-                self.fetch_mr_raw(key)
-                    .await
-                    .ok()
-                    .and_then(|mr| mr.diff_refs)
-            } else {
-                None
-            };
-            let position = Self::build_position_json(&draft, fallback_refs.as_ref());
-            let url = self.project_url(
-                &key.repo,
-                &format!("/merge_requests/{}/discussions", key.number),
-            )?;
-            let disc: GitLabDiscussion = self
-                .http
-                .post_json(
-                    &url,
-                    &serde_json::json!({
-                        "body": draft.body,
-                        "position": position,
-                    }),
+            let (positions, _) = self
+                .positions(
+                    key,
+                    std::slice::from_ref(&draft),
+                    &draft.anchor.commit_sha,
+                    false,
                 )
                 .await?;
-            let note = disc.notes.into_iter().next();
-            Ok(PostedComment {
-                id: RemoteId::new(format!("gl:note:{}", note.as_ref().map_or(0, |n| n.id))),
-                discussion_id: Some(RemoteId::new(format!("gl:disc:{}", disc.id))),
-                body: note.map(|n| n.body).unwrap_or(draft.body),
-                html_url: None,
-                subject_updated_at: None,
-            })
+            self.post_discussion(key, &draft.body, positions.first())
+                .await
         })
     }
-
     fn reply_to_discussion<'a>(
         &'a self,
-        key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        handle: &'a DiscussionHandle,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-        Box::pin(async move {
-            let disc_id = self.strip_prefix(discussion_id);
-            let url = self.project_url(
-                &key.repo,
-                &format!("/merge_requests/{}/discussions/{disc_id}/notes", key.number),
-            )?;
-            let note: GitLabNote = self
-                .http
-                .post_json(&url, &serde_json::json!({ "body": body }))
-                .await?;
-            Ok(PostedComment {
-                id: RemoteId::new(format!("gl:note:{}", note.id)),
-                discussion_id: Some(discussion_id.clone()),
-                body: note.body,
-                html_url: None,
-                subject_updated_at: None,
-            })
-        })
+        Box::pin(self.reply(handle, body))
     }
-
     fn update_comment<'a>(
         &'a self,
         target: &'a CommentRef,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-        Box::pin(async move {
-            let note_id = self.strip_prefix(&target.comment_id);
-            let resource = match target.subject.kind {
-                ItemKind::PullRequest => format!("/merge_requests/{}", target.subject.number),
-                ItemKind::Issue => format!("/issues/{}", target.subject.number),
-            };
-            let (suffix, field) = match target.kind {
-                CommentKind::PullRequestBody | CommentKind::IssueBody => (resource, "description"),
-                _ => (format!("{resource}/notes/{note_id}"), "body"),
-            };
-            let url = self.project_url(&target.subject.repo, &suffix)?;
-            let bytes = serde_json::to_vec(&serde_json::json!({ field: body }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
-                )
-                .await?;
-            Ok(PostedComment {
-                id: target.comment_id.clone(),
-                discussion_id: target.discussion_id.clone(),
-                body: body.to_string(),
-                html_url: None,
-                subject_updated_at: None,
-            })
-        })
+        Box::pin(self.edit(target, body))
     }
-
     fn delete_comment<'a>(
         &'a self,
         target: &'a CommentRef,
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
-            let note_id = self.strip_prefix(&target.comment_id);
-            let suffix = match target.subject.kind {
-                ItemKind::PullRequest => {
-                    format!("/merge_requests/{}/notes/{note_id}", target.subject.number)
-                }
-                ItemKind::Issue => format!("/issues/{}/notes/{note_id}", target.subject.number),
-            };
-            let url = self.project_url(&target.subject.repo, &suffix)?;
+            let id = discussion::note_id(target)?.ok_or(ForgeError::Unsupported(
+                "cannot delete a GitLab description",
+            ))?;
+            let url = format!("{}/notes/{id}", self.subject_url(&target.subject)?);
             self.http.send(Method::DELETE, &url, None, &[]).await?;
             Ok(())
         })
     }
-
     fn set_discussion_resolved<'a>(
         &'a self,
-        key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        handle: &'a DiscussionHandle,
         resolved: bool,
     ) -> BoxFuture<'a, Result<bool, ForgeError>> {
         Box::pin(async move {
-            let disc_id = self.strip_prefix(discussion_id);
-            let url = self.project_url(
-                &key.repo,
-                &format!("/merge_requests/{}/discussions/{disc_id}", key.number),
-            )?;
-            let bytes = serde_json::to_vec(&serde_json::json!({ "resolved": resolved }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.http
+            let url = format!(
+                "{}/discussions/{}",
+                self.subject_url(&handle.subject)?,
+                discussion::thread_hash(handle)?
+            );
+            if handle.subject.kind != ItemKind::PullRequest {
+                return Err(ForgeError::Unsupported(
+                    "GitLab issue discussions cannot be resolved",
+                ));
+            }
+            let bytes = serde_json::json!({"resolved":resolved}).to_string();
+            let response = self
+                .http
                 .send(
                     Method::PUT,
                     &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
+                    Some(bytes.as_bytes()),
+                    &[("content-type", "application/json")],
                 )
                 .await?;
-            Ok(resolved)
+            let disc: GitLabDiscussion = serde_json::from_slice(&response.body)
+                .map_err(|e| ForgeError::Decode(e.to_string()))?;
+            disc.notes
+                .iter()
+                .find(|note| note.resolvable)
+                .map(|n| n.resolved)
+                .ok_or_else(|| ForgeError::Decode("GitLab returned no resolvable notes".into()))
         })
     }
-
     fn submit_review<'a>(
         &'a self,
         key: &'a SubjectKey,
         review: ReviewSubmission,
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
-        Box::pin(async move {
-            self.validate_repo(&key.repo)?;
-            let fallback_refs = if review.comments.iter().any(|c| c.anchor.diff_refs.is_none()) {
-                self.fetch_mr_raw(key)
-                    .await
-                    .ok()
-                    .and_then(|mr| mr.diff_refs)
-            } else {
-                None
-            };
-
-            // 1. Batch inline comments via GitLab Draft Notes API when available;
-            // fall back to direct discussion posts on older instances without Draft Notes.
-            if !review.comments.is_empty() {
-                let draft_url = self.project_url(
-                    &key.repo,
-                    &format!("/merge_requests/{}/draft_notes", key.number),
-                )?;
-                let mut used_drafts = true;
-                for (idx, draft) in review.comments.iter().enumerate() {
-                    let position = Self::build_position_json(draft, fallback_refs.as_ref());
-                    let payload = serde_json::json!({
-                        "note": draft.body,
-                        "position": position,
-                    });
-                    match self
-                        .http
-                        .post_json::<_, serde_json::Value>(&draft_url, &payload)
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(perch_forge::HttpError::NotFound(_)) if idx == 0 => {
-                            used_drafts = false;
-                            break;
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                if used_drafts {
-                    let publish_url = self.project_url(
-                        &key.repo,
-                        &format!("/merge_requests/{}/draft_notes/bulk_publish", key.number),
-                    )?;
-                    self.http
-                        .send(Method::POST, &publish_url, None, &[])
-                        .await?;
-                } else {
-                    for draft in review.comments {
-                        self.create_inline_comment(key, draft).await?;
-                    }
-                }
-            }
-
-            // 2. Post summary comment if provided.
-            if let Some(body) = review
-                .body
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                self.create_conversation_comment(key, body).await?;
-            }
-
-            // 3. Apply approval verdict.
-            match review.verdict {
-                ReviewVerdict::Approve => {
-                    let approve_url = self.project_url(
-                        &key.repo,
-                        &format!("/merge_requests/{}/approve", key.number),
-                    )?;
-                    let bytes =
-                        serde_json::to_vec(&serde_json::json!({ "sha": review.commit_sha }))
-                            .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-                    self.http
-                        .send(
-                            Method::POST,
-                            &approve_url,
-                            Some(&bytes),
-                            &[("Content-Type", "application/json")],
-                        )
-                        .await?;
-                }
-                ReviewVerdict::RequestChanges | ReviewVerdict::Comment => {}
-            }
-            Ok(())
-        })
+    ) -> BoxFuture<'a, Result<SubmittedReview, ForgeError>> {
+        Box::pin(self.review(key, review))
     }
 
     fn browse<'a>(
@@ -1331,12 +1110,16 @@ impl NotificationForge for GitLabForge {
     fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
             let raw = thread_id.as_str();
-            let id = raw.strip_prefix("gl:todo:").unwrap_or(raw);
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            let id = raw.strip_prefix("gl:todo:").and_then(|raw| {
+                raw.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0 && n.to_string() == raw)
+            });
+            let Some(id) = id else {
                 return Err(ForgeError::InvalidRequest(
                     "invalid GitLab To-Do number".into(),
                 ));
-            }
+            };
             let url = format!("{}/todos/{id}/mark_as_done", self.api_base);
             self.http.send(Method::POST, &url, None, &[]).await?;
             Ok(())
@@ -1350,11 +1133,21 @@ impl NotificationForge for GitLabForge {
 
 impl IssueForge for GitLabForge {
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {
-        Box::pin(async move {
-            let url = self.project_url(&key.repo, &format!("/issues/{}", key.number))?;
-            let issue: GitLabIssue = self.http.get_json(&url).await?;
-            Ok(issue.into_issue(&key.repo))
-        })
+        Box::pin(self.consistent_read(move |_| async move {
+            if key.kind != ItemKind::Issue {
+                return Err(ForgeError::InvalidRequest("expected a GitLab issue".into()));
+            }
+            let url = self.subject_url(key)?;
+            let (raw, meta) = tokio::join!(
+                self.http.get_json::<GitLabIssue>(&url),
+                self.metadata(key, false)
+            );
+            let mut issue = raw?.into_issue(&key.repo);
+            let meta = meta?;
+            issue.viewer_can_update = meta.update;
+            issue.reactions = meta.reactions;
+            Ok(issue)
+        }))
     }
 
     fn fetch_issue_view<'a>(
@@ -1364,11 +1157,13 @@ impl IssueForge for GitLabForge {
         Box::pin(self.consistent_read(move |_| async move {
             let url = self.project_url(&key.repo, &format!("/issues/{}", key.number))?;
             let notes_url = format!("{url}/discussions");
-            let (issue, notes) = tokio::join!(
+            let (issue, notes, meta) = tokio::join!(
                 self.http.get_json::<GitLabIssue>(&url),
                 self.all_pages::<GitLabDiscussion>(&notes_url),
+                self.metadata(key, true),
             );
             let issue = issue?;
+            let meta = meta?;
             let description = GitLabDescription {
                 iid: issue.iid,
                 description: issue.description.clone(),
@@ -1376,14 +1171,17 @@ impl IssueForge for GitLabForge {
                 web_url: issue.web_url.clone(),
             };
             let discussion = match notes {
-                Ok(notes) => Some(build_discussion(ItemKind::Issue, description, notes)),
+                Ok(notes) => Some(build_discussion(key, description, notes, &meta)),
                 Err(ForgeError::Forbidden(_) | ForgeError::NotFound(_)) => None,
                 Err(error) => return Err(error),
             };
+            let mut issue = issue.into_issue(&key.repo);
+            issue.viewer_can_update = meta.update;
+            issue.reactions = meta.reactions;
             Ok(perch_forge::IssueRead {
-                issue: issue.into_issue(&key.repo),
+                issue,
                 discussion,
-                body_rights_authoritative: false,
+                body_rights_authoritative: meta.authoritative,
             })
         }))
     }
@@ -1491,53 +1289,58 @@ impl ReactionForge for GitLabForge {
         add: bool,
     ) -> BoxFuture<'a, Result<Reactions, ForgeError>> {
         Box::pin(async move {
-            let note_id = self.strip_prefix(&target.comment_id);
-            let base_suffix = match (target.subject.kind, target.kind) {
-                (ItemKind::PullRequest, CommentKind::PullRequestBody) => {
-                    format!("/merge_requests/{}/award_emoji", target.subject.number)
-                }
-                (ItemKind::Issue, CommentKind::IssueBody) => {
-                    format!("/issues/{}/award_emoji", target.subject.number)
-                }
-                (ItemKind::PullRequest, _) => format!(
-                    "/merge_requests/{}/notes/{note_id}/award_emoji",
-                    target.subject.number
-                ),
-                (ItemKind::Issue, _) => format!(
-                    "/issues/{}/notes/{note_id}/award_emoji",
-                    target.subject.number
-                ),
+            let base = self.subject_url(&target.subject)?;
+            let url = match discussion::note_id(target)? {
+                Some(id) => format!("{base}/notes/{id}/award_emoji"),
+                None => format!("{base}/award_emoji"),
             };
-            let list_url = self.project_url(&target.subject.repo, &base_suffix)?;
-            let emoji_name = reaction_to_gitlab_emoji(kind);
-            let viewer_login = self.viewer().await.ok().map(|v| v.login);
-
-            if add {
-                let _ = self
-                    .http
-                    .post_json::<_, serde_json::Value>(
-                        &list_url,
-                        &serde_json::json!({ "name": emoji_name }),
-                    )
-                    .await?;
-            } else {
-                let existing: Vec<GitLabAwardEmoji> = self.http.get_json(&list_url).await?;
-                if let Some(mine) = existing.into_iter().find(|a| {
-                    a.name == emoji_name
-                        && viewer_login.as_deref().is_none_or(|v| {
-                            a.user
-                                .as_ref()
-                                .is_some_and(|u| u.username.eq_ignore_ascii_case(v))
-                        })
-                }) {
-                    let del_url = self
-                        .project_url(&target.subject.repo, &format!("{base_suffix}/{}", mine.id))?;
-                    self.http.send(Method::DELETE, &del_url, None, &[]).await?;
+            let (version, viewer, existing) = self
+                .consistent_read(|_| async {
+                    let existing = self.all_pages::<GitLabAwardEmoji>(&url).await?;
+                    let viewer = self.scoped_viewer().await?;
+                    let version = self.credential_version().ok_or_else(|| {
+                        ForgeError::Conflict("GitLab credentials unavailable".into())
+                    })?;
+                    Ok((version, viewer, existing))
+                })
+                .await?;
+            let mine = existing.iter().find(|a| {
+                types::gitlab_emoji_to_reaction(&a.name) == Some(kind)
+                    && a.user
+                        .as_ref()
+                        .is_some_and(|u| u.username.eq_ignore_ascii_case(&viewer.login))
+            });
+            match (add, mine) {
+                (false, Some(award)) if award.id > 0 => {
+                    self.http
+                        .send_for_credentials(
+                            Method::DELETE,
+                            &format!("{url}/{}", award.id),
+                            None,
+                            version,
+                        )
+                        .await?;
                 }
+                (false, Some(_)) => {
+                    return Err(ForgeError::Decode(
+                        "GitLab returned an invalid award id".into(),
+                    ))
+                }
+                (true, None) => {
+                    let body =
+                        serde_json::json!({"name":reaction_to_gitlab_emoji(kind)}).to_string();
+                    self.http
+                        .send_for_credentials(Method::POST, &url, Some(body.as_bytes()), version)
+                        .await?;
+                }
+                _ => return Ok(build_reactions(existing, Some(&viewer.login))),
             }
-
-            let refreshed: Vec<GitLabAwardEmoji> = self.http.get_json(&list_url).await?;
-            Ok(build_reactions(refreshed, viewer_login.as_deref()))
+            self.consistent_read(|_| async {
+                let refreshed = self.all_pages::<GitLabAwardEmoji>(&url).await?;
+                let viewer = self.scoped_viewer().await?;
+                Ok(build_reactions(refreshed, Some(&viewer.login)))
+            })
+            .await
         })
     }
 }

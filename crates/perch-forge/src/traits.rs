@@ -9,10 +9,11 @@ use futures_util::{stream, StreamExt};
 use jiff::Timestamp;
 use perch_core::{
     ChangeRefSpec, CheckKind, CheckRunState, Checks, CommentRef, CommitMessage, DiffRefs,
-    Discussion, ForgeId, ForgeKind, GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue,
-    IssueCloseReason, IssueRights, ItemKind, ItemSubject, MentionableUser, MergeMethod,
-    MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind, Reactions,
-    RemoteId, RepoKey, Side, SubjectKey, SubjectState, Thread,
+    Discussion, DiscussionHandle, ForgeId, ForgeKind, GitProtocol, HistoryPage, HistoryStream,
+    HistorySubject, Issue, IssueCloseReason, IssueComment, IssueRights, ItemKind, ItemSubject,
+    MentionableUser, MergeMethod, MergeResult, Profile, PullEvent, PullRequest,
+    PullRequestOverview, ReactionKind, Reactions, RemoteId, RepoKey, Review, ReviewComment, Side,
+    SubjectKey, SubjectState, Thread,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +29,22 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum WebUrlTarget {
     Repo(RepoKey),
     Subject(SubjectKey),
-    Commit { repo: RepoKey, sha: String },
+    Commit {
+        repo: RepoKey,
+        sha: String,
+    },
+    FileLines {
+        repo: RepoKey,
+        commit: String,
+        path: String,
+        start_line: u32,
+        line: u32,
+    },
     User(String),
-    Pipeline { repo: RepoKey, id: String },
+    Pipeline {
+        repo: RepoKey,
+        id: String,
+    },
 }
 
 /// What `Forge::parse_web_url` recognized from a pasted link.
@@ -47,7 +61,14 @@ pub struct DiffAnchor {
     pub old_path: Option<String>,
     pub side: Side,
     pub start_line: Option<u32>,
-    pub line: u32,
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub start_side: Option<Side>,
+    /// The other side of an unchanged context line.
+    #[serde(default)]
+    pub opposite_line: Option<u32>,
+    #[serde(default)]
+    pub start_opposite_line: Option<u32>,
     pub commit_sha: String,
     /// Full diff refs (`base_sha`, `start_sha`, `head_sha`) when available
     /// (required by GitLab's Discussions API).
@@ -127,15 +148,33 @@ pub struct CreateIssueRequest {
     pub labels: Vec<String>,
 }
 
-/// A posted remote comment returned after creation or edit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A confirmed write and its complete row when the operation returns one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PostedComment {
-    pub id: RemoteId,
-    pub discussion_id: Option<RemoteId>,
+    pub target: CommentRef,
     pub body: String,
     pub html_url: Option<String>,
-    /// The subject's modification time when the forge returns it after a description edit.
     pub subject_updated_at: Option<Timestamp>,
+    pub data: Option<PostedCommentData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PostedCommentData {
+    Conversation(IssueComment),
+    Inline(ReviewComment),
+}
+
+/// Confirmed parts of a review. Some forges return a review ID but list its
+/// inline comments only on the next discussion read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubmittedReview {
+    pub review: Option<Review>,
+    /// A standalone summary posted as a conversation comment.
+    pub summary: Option<PostedComment>,
+    /// Inline draft receipts in submission order.
+    pub comments: Vec<PostedComment>,
+    /// A later step failed after the server had already accepted a write.
+    pub warning: Option<String>,
 }
 
 /// Result of polling notifications / To-Dos from a forge.
@@ -399,6 +438,7 @@ pub trait Forge: Send + Sync {
     fn fetch_timeline<'a>(
         &'a self,
         key: &'a SubjectKey,
+        reviews: &'a [Review],
     ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>>;
 
     fn create_conversation_comment<'a>(
@@ -415,8 +455,7 @@ pub trait Forge: Send + Sync {
 
     fn reply_to_discussion<'a>(
         &'a self,
-        key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        discussion: &'a DiscussionHandle,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
 
@@ -433,8 +472,7 @@ pub trait Forge: Send + Sync {
 
     fn set_discussion_resolved<'a>(
         &'a self,
-        key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        discussion: &'a DiscussionHandle,
         resolved: bool,
     ) -> BoxFuture<'a, Result<bool, ForgeError>>;
 
@@ -442,7 +480,7 @@ pub trait Forge: Send + Sync {
         &'a self,
         key: &'a SubjectKey,
         review: ReviewSubmission,
-    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+    ) -> BoxFuture<'a, Result<SubmittedReview, ForgeError>>;
 
     // --- Browse & Mentions ---
 

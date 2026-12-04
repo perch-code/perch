@@ -169,6 +169,25 @@ impl GitLabUrls {
                     s.number
                 )
             }
+            WebUrlTarget::FileLines {
+                repo,
+                commit,
+                path,
+                start_line,
+                line,
+            } => {
+                let anchor = if start_line == line {
+                    format!("L{line}")
+                } else {
+                    format!("L{start_line}-{line}")
+                };
+                format!(
+                    "{base}/{}/-/blob/{}/{}#{anchor}",
+                    encoded_path(repo.path()),
+                    utf8_percent_encode(commit, SEGMENT),
+                    encoded_path(path)
+                )
+            }
             WebUrlTarget::Commit { repo, sha } => format!(
                 "{base}/{}/-/commit/{}",
                 encoded_path(repo.path()),
@@ -357,5 +376,23 @@ mod tests {
         assert!(urls
             .parse_remote_url("ssh://git@gitlab.example:2222/org/project")
             .is_none());
+    }
+
+    #[test]
+    fn file_line_urls_encode_nested_paths_and_preserve_instance_subpaths() {
+        let urls = GitLabUrls::new("git.example:443", Some("/work/git"), None, None).unwrap();
+        let repo = RepoKey::new(&urls.host, "A/B/C").unwrap();
+        for (start, end, fragment) in [(1, 1, "L1"), (2, 6, "L2-6")] {
+            let link = urls.web_url(&WebUrlTarget::FileLines {
+                repo: repo.clone(),
+                commit: "add/file".into(),
+                path: "a b/c#d".into(),
+                start_line: start,
+                line: end,
+            });
+            assert!(link.ends_with(&format!(
+                "/work/git/A/B/C/-/blob/add%2Ffile/a%20b/c%23d#{fragment}"
+            )));
+        }
     }
 }

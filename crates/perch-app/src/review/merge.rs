@@ -1679,6 +1679,7 @@ mod tests {
             deletions: 0,
             changed_files: 1,
             repo: "acme/repo".parse().unwrap(),
+            diff_refs: None,
             head_repo: Some("acme/repo".parse().unwrap()),
             updated_at: None,
             review_requested: false,

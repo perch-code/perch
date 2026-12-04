@@ -18,7 +18,7 @@ pub use registry::ForgeRegistry;
 pub use traits::{
     BoxFuture, ChangeStateAction, CheckProbe, CiForge, CreateChangeRequest, CreateIssueRequest,
     DiffAnchor, Forge, HistoryForge, InlineCommentDraft, IssueForge, IssueRead, MergeOptions,
-    NotificationForge, NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge,
-    RemoteFileForge, ReviewSubmission, ReviewVerdict, StarForge, SubjectRead, ViewerIdentity,
-    WebUrlTarget,
+    NotificationForge, NotificationPoll, ParsedForgeUrl, PostedComment, PostedCommentData,
+    ReactionForge, RemoteFileForge, ReviewSubmission, ReviewVerdict, StarForge, SubjectRead,
+    SubmittedReview, ViewerIdentity, WebUrlTarget,
 };

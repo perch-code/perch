@@ -16,6 +16,9 @@ pub struct PullRequest {
     pub html_url: String,
     pub author_login: String,
     pub author_avatar_url: String,
+    /// Immutable diff coordinates used by forges that require both parent refs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_refs: Option<crate::DiffRefs>,
     pub head_sha: String,
     /// Branch name on the head side, for the header.
     pub head_ref: String,

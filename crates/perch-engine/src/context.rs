@@ -98,7 +98,7 @@ pub fn archive(
                     .messages
                     .iter()
                     .filter_map(|message| {
-                        let Author::GitHubUser(login) = &message.author else {
+                        let Author::RemoteUser(login) = &message.author else {
                             return None;
                         };
                         Some(Post {
@@ -186,6 +186,7 @@ fn event_line(event: &PullEvent) -> Option<EventLine> {
             format!("{actor} mentioned it from {}", reference.slug())
         }
         PullEventKind::HeadDeleted => format!("{actor} deleted the head branch"),
+        PullEventKind::SystemNote { body } => format!("{actor} {body}"),
         PullEventKind::HeadRestored => format!("{actor} restored the head branch"),
         _ => return None,
     };

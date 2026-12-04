@@ -14,6 +14,7 @@ pub fn pull_request(number: u64) -> PullRequest {
         author_avatar_url: String::new(),
         head_sha: "h".into(),
         head_ref: "feature".into(),
+        diff_refs: None,
         base_sha: "base".into(),
         base_ref: "main".into(),
         draft: false,

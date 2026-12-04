@@ -19,10 +19,9 @@ use perch_github::{
     resolve_token, Anchor, Author, CommentMessage, CommentPlace, CommentThread, CommitMessage,
     Config, GitHub, Item, ItemCheckout, ItemKind, ItemSubject, MergeMethod, MergeState,
     MergeableState, NewRunEvent, PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind,
-    Reactions, RepositoryPermission, Review, ReviewCommentDraft, RevisionContext,
-    RunEvent as StoredRunEvent, RunEventRecord, RunHistoryFilter, RunLabels, RunMode, RunOwner,
-    RunPurpose, RunRecord, RunStatus, RunSummary, SubjectKind, TerminalReason, Thread,
-    ThreadOrigin,
+    Reactions, RepositoryPermission, Review, RevisionContext, RunEvent as StoredRunEvent,
+    RunEventRecord, RunHistoryFilter, RunLabels, RunMode, RunOwner, RunPurpose, RunRecord,
+    RunStatus, RunSummary, SubjectKind, TerminalReason, Thread, ThreadOrigin,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
@@ -1717,6 +1716,10 @@ pub enum Event {
         expected_head_sha: String,
         attempt_id: u64,
         review: Option<Arc<Review>>,
+        #[serde(default)]
+        partial: Option<String>,
+        #[serde(default)]
+        summary_posted: bool,
         posted: usize,
         unmatched: Vec<String>,
         failed: Vec<(String, String)>,
@@ -7998,22 +8001,6 @@ impl Ctx {
             .configured_forge_for_repo(repo_identity)
     }
 
-    /// Find the provider for a cached item that uses the forge API.
-    pub(crate) fn configured_forge_for_item(
-        &self,
-        item_id: &str,
-    ) -> Option<(Arc<dyn perch_forge::Forge>, perch_core::SubjectKey)> {
-        let item = self.item(item_id)?;
-        let (repo, kind, number) = if let Some(pr) = item.pull_request() {
-            (&pr.repo, ItemKind::PullRequest, pr.number)
-        } else {
-            let issue = item.issue()?;
-            (&issue.repo, ItemKind::Issue, issue.number)
-        };
-        let (forge, key) = self.configured_forge_for_repo(repo)?;
-        Some((forge, perch_core::SubjectKey::new(key, kind, number)))
-    }
-
     /// Rebuild the multi-forge registry from the current `Config` and `Session`,
     /// and kick off a non-blocking live auth probe so Settings and toasts
     /// reflect real viewer logins, `Unauthorized`, and `AccessExpired` states.
@@ -12873,7 +12860,7 @@ async fn submit_open_pull_request_review(
         );
         return false;
     }
-    let Some(github) = ctx.legacy_github_for_repo(repo) else {
+    let Some(reader) = ForgeReader::new(ctx, repo, ItemKind::PullRequest, number) else {
         send_pull_request_review_failure(
             ctx,
             attempt_id,
@@ -12881,12 +12868,13 @@ async fn submit_open_pull_request_review(
             repo,
             number,
             expected_head_sha,
-            "GitHub is unavailable while Perch is offline",
+            "The repository's forge connection is unavailable",
         );
         return false;
     };
-
-    let fresh = match github.fetch_pull_request(repo.as_str(), number).await {
+    let forge = &reader.forge;
+    let subject = &reader.key;
+    let fresh = match reader.pull().await {
         Ok(pull_request) => pull_request,
         Err(error) => {
             send_pull_request_review_failure(
@@ -12907,6 +12895,7 @@ async fn submit_open_pull_request_review(
         .unwrap_or_default();
     let mut drafts = split_drafts(drafts, expected_head_sha);
     if let Err(message) = validate_pull_request_review_attempt(
+        forge.kind(),
         &pull_request,
         &checkout.head_sha,
         historical,
@@ -12927,11 +12916,15 @@ async fn submit_open_pull_request_review(
         );
         return false;
     }
-    let repo_url = fresh
-        .html_url
-        .find("/pull/")
-        .map_or(fresh.html_url.as_str(), |at| &fresh.html_url[..at]);
-    hold_back_outside_diff(ctx, &checkout, repo_url, &fresh.base_sha, &mut drafts).await;
+    hold_back_outside_diff(
+        ctx,
+        &checkout,
+        forge.as_ref(),
+        repo,
+        &fresh.base_sha,
+        &mut drafts,
+    )
+    .await;
 
     // Nothing else commits to the item's discussion until the drafts are
     // matched to what posted: a read landing in between would list a
@@ -12945,102 +12938,77 @@ async fn submit_open_pull_request_review(
     let review_needed = event != PullReviewEvent::Comment
         || !body.trim().is_empty()
         || !drafts.in_review.is_empty();
-    let in_review: Vec<ReviewCommentDraft> =
-        drafts.in_review.iter().map(review_comment_draft).collect();
-    let review = if review_needed {
-        if let Some((forge, key)) = ctx.configured_forge_for_repo(repo) {
-            let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, number);
-            let verdict = match event {
-                PullReviewEvent::Comment => perch_forge::ReviewVerdict::Comment,
-                PullReviewEvent::Approve => perch_forge::ReviewVerdict::Approve,
-                PullReviewEvent::RequestChanges => perch_forge::ReviewVerdict::RequestChanges,
-            };
-            let comments = in_review
-                .iter()
-                .map(|d| perch_forge::InlineCommentDraft {
-                    anchor: perch_forge::DiffAnchor {
-                        path: d.path.clone(),
-                        old_path: None,
-                        side: d.side,
-                        start_line: d.start_line.map(|n| n as u32),
-                        line: d.line as u32,
-                        commit_sha: expected_head_sha.to_string(),
-                        diff_refs: None,
-                    },
-                    body: d.body.clone(),
-                })
-                .collect();
-            match forge
-                .submit_review(
-                    &subject,
-                    perch_forge::ReviewSubmission {
-                        verdict,
-                        body: (!body.trim().is_empty()).then(|| body.to_string()),
-                        commit_sha: expected_head_sha.to_string(),
-                        comments,
-                    },
-                )
-                .await
-            {
-                Ok(()) => None,
-                Err(error) => {
-                    send_pull_request_review_failure(
-                        ctx,
-                        attempt_id,
-                        item_id,
-                        repo,
-                        number,
-                        expected_head_sha,
-                        format!("Could not submit this review: {error}"),
-                    );
-                    return false;
-                }
-            }
-        } else {
-            match github
-                .submit_pull_request_review(
-                    repo.as_str(),
+    let positions = std::mem::take(&mut drafts.positions);
+    let prepare_comment = |draft: &DraftRow| {
+        let mut comment = review_comment_draft(draft);
+        if let Some(anchor) = positions.get(&draft.message_id) {
+            comment.anchor = anchor.clone();
+        }
+        if comment.anchor.commit_sha == fresh.head_sha {
+            comment.anchor.diff_refs = fresh.diff_refs.clone();
+        }
+        comment
+    };
+    let submitted = if review_needed {
+        let verdict = match event {
+            PullReviewEvent::Comment => perch_forge::ReviewVerdict::Comment,
+            PullReviewEvent::Approve => perch_forge::ReviewVerdict::Approve,
+            PullReviewEvent::RequestChanges => perch_forge::ReviewVerdict::RequestChanges,
+        };
+        let submission = perch_forge::ReviewSubmission {
+            verdict,
+            body: (!body.trim().is_empty()).then(|| body.to_owned()),
+            commit_sha: expected_head_sha.to_owned(),
+            comments: drafts.in_review.iter().map(prepare_comment).collect(),
+        };
+        match forge.submit_review(subject, submission).await {
+            Ok(result) => Some(result),
+            Err(error) => {
+                send_pull_request_review_failure(
+                    ctx,
+                    attempt_id,
+                    item_id,
+                    repo,
                     number,
                     expected_head_sha,
-                    body,
-                    event,
-                    &in_review,
-                )
-                .await
-            {
-                Ok(review) => Some(review),
-                Err(error) => {
-                    send_pull_request_review_failure(
-                        ctx,
-                        attempt_id,
-                        item_id,
-                        repo,
-                        number,
-                        expected_head_sha,
-                        format!("GitHub could not submit this review: {error}"),
-                    );
-                    return false;
-                }
+                    format!("Could not submit this review: {error}"),
+                );
+                return false;
             }
         }
     } else {
         None
     };
-
-    ctx.forget_item_reads(item_id);
-    // Fence any discussion read that began before the mutation, then retain
-    // GitHub's successful response before doing best-effort refreshes. A
-    // transient follow-up failure must not turn a submitted review into a
-    // failed one or let an older response erase it from the cache.
-    if let Some(review) = &review {
+    let mut review = None;
+    let mut partial_warning = None;
+    let mut summary_posted = false;
+    let mut confirmed = 0;
+    if let Some(submitted) = submitted {
+        ctx.forget_item_reads(item_id);
+        summary_posted = submitted.summary.is_some() || submitted.review.is_some();
+        review = submitted.review;
+        for (draft, comment) in drafts.in_review.iter().zip(&submitted.comments) {
+            record_posted(ctx, item_id, &draft.message_id, comment, true);
+            confirmed += 1;
+        }
+        // Keep confirmed writes ahead of best-effort refreshes, including a standalone
+        // review summary on a provider that has no native review object.
         let _ = ctx.discussion_requests.fence_with(item_id, || {
-            upsert_cached_review(ctx, item_id, repo, number, review)
+            if let Some(review) = &review {
+                upsert_cached_review(ctx, item_id, repo, number, review);
+            }
+            if let Some(summary) = submitted.summary {
+                if let Some(perch_forge::PostedCommentData::Conversation(comment)) = summary.data {
+                    append_cached_issue_comment(ctx, item_id, &comment, Some(&summary.target));
+                }
+            }
         });
+        partial_warning = submitted.warning;
     }
 
     // The review is up. From here every draft that does not post is told
     // and kept, and nothing stops the rest.
-    let mut posted = 0;
+    let mut posted = confirmed;
     let mut failed: Vec<(String, String)> = Vec::new();
     for draft in &drafts.stranded {
         failed.push((
@@ -13048,24 +13016,28 @@ async fn submit_open_pull_request_review(
             "it has no lines to go on and no comment to reply to".into(),
         ));
     }
+    if let Some(warning) = &partial_warning {
+        failed.extend(
+            drafts
+                .unsent_after_partial(confirmed, review.is_some())
+                .into_iter()
+                .map(|id| (id, warning.clone())),
+        );
+    }
     for draft in &drafts.after_review {
-        let result = match (draft.thread_github_id, &draft.anchor) {
-            (Some(root), _) => {
-                github
-                    .reply_to_review_comment(repo.as_str(), number, root, &draft.body)
-                    .await
-            }
-            (None, Some(anchor)) => {
-                let comment = review_comment_draft(draft);
-                github
-                    .create_review_comment(repo.as_str(), number, &anchor.commit_sha, &comment)
-                    .await
-            }
-            (None, None) => continue,
+        let thread = draft_handle(subject, draft);
+        let opens_thread = thread.is_none();
+        let result = if let Some(handle) = thread {
+            forge.reply_to_discussion(&handle, &draft.body).await
+        } else if draft.anchor.is_some() {
+            forge
+                .create_inline_comment(subject, prepare_comment(draft))
+                .await
+        } else {
+            continue;
         };
         match result {
             Ok(comment) => {
-                let opens_thread = draft.thread_github_id.is_none();
                 record_posted(ctx, item_id, &draft.message_id, &comment, opens_thread);
                 posted += 1;
             }
@@ -13073,19 +13045,14 @@ async fn submit_open_pull_request_review(
         }
     }
     for (draft, body) in &drafts.on_file {
-        let Some(anchor) = &draft.anchor else {
-            continue;
-        };
-        match github
-            .create_file_comment(
-                repo.as_str(),
-                number,
-                &anchor.commit_sha,
-                &anchor.path,
-                body,
-            )
-            .await
-        {
+        let mut file = prepare_comment(draft);
+        file.anchor.line = None;
+        file.anchor.start_line = None;
+        file.anchor.start_side = None;
+        file.anchor.opposite_line = None;
+        file.anchor.start_opposite_line = None;
+        file.body = body.clone();
+        match forge.create_inline_comment(subject, file).await {
             Ok(comment) => {
                 record_posted(ctx, item_id, &draft.message_id, &comment, true);
                 posted += 1;
@@ -13100,9 +13067,10 @@ async fn submit_open_pull_request_review(
     let in_review_ids: Vec<String> = drafts
         .in_review
         .iter()
+        .skip(confirmed)
         .map(|d| d.message_id.clone())
         .collect();
-    let unmatched = match github.fetch_discussion(repo.as_str(), number).await {
+    let unmatched = match reader.discussion().await {
         Ok(discussion) => {
             let reconciled = ctx.discussion_requests.fence_with(item_id, || {
                 let reconciled = match &review {
@@ -13138,6 +13106,7 @@ async fn submit_open_pull_request_review(
                 item = item_id, %error,
                 "could not read the discussion back after the review"
             );
+            show_kept_comments(ctx, item_id);
             in_review_ids.clone()
         }
     };
@@ -13146,25 +13115,22 @@ async fn submit_open_pull_request_review(
     // A draft under a thread another draft opened replies under the root
     // that draft became, if it did.
     if !drafts.follow_ups.is_empty() {
-        let roots: std::collections::HashMap<String, Option<u64>> = ctx
+        let roots: std::collections::HashMap<_, _> = ctx
             .with_cache(|c| c.load_drafts(item_id))
             .and_then(Result::ok)
             .unwrap_or_default()
             .into_iter()
-            .map(|d| (d.message_id, d.thread_github_id))
+            .filter_map(|d| draft_handle(subject, &d).map(|h| (d.message_id, h)))
             .collect();
         for draft in &drafts.follow_ups {
-            let Some(Some(root)) = roots.get(&draft.message_id) else {
+            let Some(handle) = roots.get(&draft.message_id) else {
                 failed.push((
                     draft.message_id.clone(),
                     "the comment that opens its thread did not post".into(),
                 ));
                 continue;
             };
-            match github
-                .reply_to_review_comment(repo.as_str(), number, *root, &draft.body)
-                .await
-            {
+            match forge.reply_to_discussion(handle, &draft.body).await {
                 Ok(comment) => {
                     record_posted(ctx, item_id, &draft.message_id, &comment, false);
                     posted += 1;
@@ -13172,6 +13138,7 @@ async fn submit_open_pull_request_review(
                 Err(error) => failed.push((draft.message_id.clone(), error.to_string())),
             }
         }
+        show_kept_comments(ctx, item_id);
     }
     drop(hold);
     let outside_diff: Vec<String> = drafts
@@ -13190,11 +13157,17 @@ async fn submit_open_pull_request_review(
             expected_head_sha: expected_head_sha.to_string(),
             attempt_id,
             review: review.map(Arc::new),
+            partial: partial_warning.clone(),
+            summary_posted,
             posted,
             unmatched,
             failed,
             outside_diff,
         });
+    }
+    if let Some(warning) = partial_warning {
+        ctx.notice(format!("The forge accepted part of the review: {warning}"));
+        return false;
     }
     let mut notice = if review_needed {
         "Review submitted".to_string()
@@ -13231,27 +13204,90 @@ async fn submit_open_pull_request_review(
 /// A draft is on GitHub as `comment`; the cache says so. A cache that
 /// cannot is a warning: the comment is up, and the next refresh lists it
 /// beside the draft rather than losing either.
+fn draft_handle(
+    subject: &perch_core::SubjectKey,
+    draft: &DraftRow,
+) -> Option<perch_core::DiscussionHandle> {
+    (draft.thread_remote_id.is_some() || draft.thread_github_id.is_some()).then(|| {
+        perch_core::DiscussionHandle {
+            subject: subject.clone(),
+            discussion_id: draft.thread_remote_id.clone(),
+            root_comment_id: draft.thread_github_id,
+        }
+    })
+}
+
 fn record_posted(
     ctx: &Ctx,
     item_id: &str,
     message_id: &str,
-    comment: &perch_github::ReviewComment,
-    set_thread_github_id: bool,
+    comment: &perch_forge::PostedComment,
+    opens_thread: bool,
 ) {
     ctx.forget_item_reads(item_id);
-    if let Some(Err(e)) =
-        ctx.with_cache(|c| c.mark_draft_posted(message_id, comment, set_thread_github_id))
-    {
-        tracing::warn!(
-            item = item_id, message = message_id, %e,
-            "posted a comment but could not mark its draft posted"
-        );
+    let detail = match &comment.data {
+        Some(perch_forge::PostedCommentData::Inline(detail)) => Some(detail),
+        _ => None,
+    };
+    let kept = ctx.discussion_requests.fence_with(item_id, || {
+        ctx.with_cache(|c| {
+            c.mark_remote_draft_posted(
+                item_id,
+                message_id,
+                &comment.target,
+                detail,
+                comment.html_url.as_deref(),
+                opens_thread,
+            )?;
+            keep_posted_comment(c, item_id, comment)
+        })
+    });
+    if let Some(Some(Err(error))) = kept {
+        tracing::warn!(item = item_id, message = message_id, %error, "could not keep the posted draft");
     }
+}
+
+fn keep_posted_comment(
+    cache: &Cache,
+    item_id: &str,
+    posted: &perch_forge::PostedComment,
+) -> Result<(), CacheError> {
+    let mut discussion = cache
+        .load_discussion(item_id)?
+        .map(|(_, d)| d)
+        .unwrap_or_default();
+    let node = match &posted.data {
+        Some(perch_forge::PostedCommentData::Inline(comment)) => {
+            if !discussion
+                .review_comments
+                .iter()
+                .any(|c| c.id == comment.id)
+            {
+                discussion.review_comments.push(comment.clone());
+            }
+            &comment.node_id
+        }
+        Some(perch_forge::PostedCommentData::Conversation(comment)) => {
+            push_new_comment(&mut discussion, comment, Some(&posted.target));
+            &comment.node_id
+        }
+        None => posted.target.comment_id.as_str(),
+    };
+    let key = if node.is_empty() {
+        posted.target.comment_id.as_str()
+    } else {
+        node
+    };
+    discussion
+        .comment_refs
+        .insert(key.to_owned(), posted.target.clone());
+    cache.rewrite_discussion(item_id, &discussion)
 }
 
 /// The drafts of a submission, each by how it goes to GitHub.
 #[derive(Debug, Default, PartialEq)]
 struct SplitDrafts {
+    positions: std::collections::HashMap<String, perch_forge::DiffAnchor>,
     /// Opens a thread at the head: rides in the review's comments.
     in_review: Vec<DraftRow>,
     /// Would open a thread on lines its commit's diff does not show, which
@@ -13278,6 +13314,23 @@ struct SplitDrafts {
 }
 
 impl SplitDrafts {
+    /// Leave native review comments available for read-back reconciliation.
+    /// Sequential providers identify every write they accepted in the receipt.
+    fn unsent_after_partial(&mut self, confirmed: usize, native_review: bool) -> Vec<String> {
+        let first_unsent = if native_review {
+            self.in_review.len()
+        } else {
+            confirmed
+        };
+        self.in_review
+            .drain(first_unsent..)
+            .chain(self.after_review.drain(..))
+            .chain(self.on_file.drain(..).map(|(draft, _)| draft))
+            .chain(self.follow_ups.drain(..))
+            .map(|draft| draft.message_id)
+            .collect()
+    }
+
     fn is_empty(&self) -> bool {
         self.in_review.is_empty() && self.after_review.is_empty() && self.follow_ups.is_empty()
     }
@@ -13290,7 +13343,7 @@ fn split_drafts(drafts: Vec<DraftRow>, head_sha: &str) -> SplitDrafts {
     let mut split = SplitDrafts::default();
     let mut opened: std::collections::HashSet<String> = std::collections::HashSet::new();
     for draft in drafts {
-        if draft.thread_github_id.is_some() {
+        if draft.thread_remote_id.is_some() || draft.thread_github_id.is_some() {
             split.after_review.push(draft);
         } else if opened.contains(&draft.thread_id) {
             split.follow_ups.push(draft);
@@ -13325,7 +13378,8 @@ fn split_drafts(drafts: Vec<DraftRow>, head_sha: &str) -> SplitDrafts {
 async fn hold_back_outside_diff(
     ctx: &Ctx,
     checkout: &perch_git::Checkout,
-    repo_url: &str,
+    forge: &dyn perch_forge::Forge,
+    repo: &RepoKey,
     base_sha: &str,
     drafts: &mut SplitDrafts,
 ) {
@@ -13337,7 +13391,10 @@ async fn hold_back_outside_diff(
         hunks: std::collections::HashMap::new(),
     };
     for draft in std::mem::take(&mut drafts.in_review) {
-        match diffs.outside(repo_url, &draft).await {
+        match diffs
+            .outside(forge, repo, &draft, &mut drafts.positions)
+            .await
+        {
             None => drafts.in_review.push(draft),
             Some(OffDiff::OnFile(body)) => drafts.on_file.push((draft, body)),
             Some(OffDiff::Kept) => drafts.outside_diff.push(draft),
@@ -13346,10 +13403,12 @@ async fn hold_back_outside_diff(
     // A reply goes under its thread wherever that is; only a draft that
     // opens one has lines GitHub checks.
     for draft in std::mem::take(&mut drafts.after_review) {
-        let outside = if draft.thread_github_id.is_some() {
+        let outside = if draft.thread_remote_id.is_some() || draft.thread_github_id.is_some() {
             None
         } else {
-            diffs.outside(repo_url, &draft).await
+            diffs
+                .outside(forge, repo, &draft, &mut drafts.positions)
+                .await
         };
         match outside {
             None => drafts.after_review.push(draft),
@@ -13378,7 +13437,7 @@ struct CommitDiffs<'a> {
     read: std::collections::HashMap<String, Option<(String, perch_git::RangeDiff)>>,
     /// A file's hunks on a side of a commit's diff, by commit, path and
     /// side; `None` where git could not read them.
-    hunks: std::collections::HashMap<HunksKey, Option<Vec<std::ops::RangeInclusive<u32>>>>,
+    hunks: std::collections::HashMap<HunksKey, Option<perch_git::review_snapshot::ReviewHunks>>,
 }
 
 type HunksKey = (String, String, perch_git::DiffSide);
@@ -13386,7 +13445,13 @@ type HunksKey = (String, String, perch_git::DiffSide);
 impl CommitDiffs<'_> {
     /// Where `draft` goes instead of on its lines: `None` for one GitHub
     /// takes there, or that cannot be checked.
-    async fn outside(&mut self, repo_url: &str, draft: &DraftRow) -> Option<OffDiff> {
+    async fn outside(
+        &mut self,
+        forge: &dyn perch_forge::Forge,
+        repo: &RepoKey,
+        draft: &DraftRow,
+        positions: &mut std::collections::HashMap<String, perch_forge::DiffAnchor>,
+    ) -> Option<OffDiff> {
         let anchor = draft.anchor.as_ref()?;
         let commit = anchor.commit_sha.as_str();
         if !self.read.contains_key(commit) {
@@ -13397,7 +13462,7 @@ impl CommitDiffs<'_> {
         let side = reviews::git_side(anchor.side);
         let key = (commit.to_string(), anchor.path.clone(), side);
         if !self.hunks.contains_key(&key) {
-            let read = match diff.hunks(&anchor.path, side).await {
+            let read = match diff.hunks_with_context(&anchor.path, side).await {
                 Ok(read) => Some(read),
                 Err(error) => {
                     tracing::warn!(
@@ -13410,24 +13475,31 @@ impl CommitDiffs<'_> {
             self.hunks.insert(key.clone(), read);
         }
         let hunks = self.hunks[&key].as_ref()?;
-        if in_one_hunk(hunks, anchor) {
-            return None;
-        }
         let Some(file) = diff.file(&anchor.path) else {
             return Some(OffDiff::Kept);
         };
+        let mut position = review_comment_draft(draft).anchor;
+        position.old_path = file.old_path.clone();
+        position.opposite_line = hunks.context.get(&anchor.line).copied();
+        position.start_opposite_line = position
+            .start_line
+            .and_then(|start| hunks.context.get(&start).copied());
+        positions.insert(draft.message_id.clone(), position);
+        if in_one_hunk(&hunks.ranges, anchor) {
+            return None;
+        }
         let at = match side {
             perch_git::DiffSide::Left => merge_base.as_str(),
             perch_git::DiffSide::Right => commit,
         };
-        Some(OffDiff::OnFile(perch_github::comments::file_comment_body(
-            repo_url,
-            at,
-            file.path_on(side).unwrap_or(&anchor.path),
-            anchor.start_line,
-            anchor.line,
-            &draft.body,
-        )))
+        let link = forge.web_url(&perch_forge::WebUrlTarget::FileLines {
+            repo: repo.clone(),
+            commit: at.to_owned(),
+            path: file.path_on(side).unwrap_or(&anchor.path).to_owned(),
+            start_line: anchor.start_line,
+            line: anchor.line,
+        });
+        Some(OffDiff::OnFile(format!("{link}\n\n{}", draft.body)))
     }
 
     async fn read_diff(&self, commit: &str) -> Option<(String, perch_git::RangeDiff)> {
@@ -13484,18 +13556,25 @@ async fn github_merge_base(
 
 /// A draft as the review, or a comment on its own, carries it. A draft's
 /// anchor is checked before this is asked.
-fn review_comment_draft(draft: &DraftRow) -> ReviewCommentDraft {
+fn review_comment_draft(draft: &DraftRow) -> perch_forge::InlineCommentDraft {
     let anchor = draft
         .anchor
         .as_ref()
         .expect("a draft that opens a thread has an anchor");
     let ranged = anchor.start_line != anchor.line;
-    ReviewCommentDraft {
-        path: anchor.path.clone(),
-        line: u64::from(anchor.line),
-        side: anchor.side,
-        start_line: ranged.then_some(u64::from(anchor.start_line)),
-        start_side: ranged.then_some(anchor.side),
+    perch_forge::InlineCommentDraft {
+        anchor: perch_forge::DiffAnchor {
+            path: anchor.path.clone(),
+            old_path: None,
+            line: Some(anchor.line),
+            side: anchor.side,
+            start_line: ranged.then_some(anchor.start_line),
+            start_side: ranged.then_some(anchor.side),
+            opposite_line: None,
+            start_opposite_line: None,
+            commit_sha: anchor.commit_sha.clone(),
+            diff_refs: None,
+        },
         body: draft.body.clone(),
     }
 }
@@ -13520,6 +13599,7 @@ async fn settle_pull_request_review_attempt(
 /// two need what they need without them.
 #[allow(clippy::too_many_arguments)]
 fn validate_pull_request_review_attempt(
+    forge_kind: perch_core::ForgeKind,
     pull_request: &PullRequest,
     checkout_head_sha: &str,
     historical: bool,
@@ -13545,7 +13625,9 @@ fn validate_pull_request_review_attempt(
             "The pull request moved; refresh and review the new head before submitting".into(),
         );
     }
-    let summary_optional = event == PullReviewEvent::Comment && has_drafts;
+    let summary_optional = (event == PullReviewEvent::Comment && has_drafts)
+        || (event == PullReviewEvent::RequestChanges
+            && forge_kind != perch_core::ForgeKind::GitHub);
     if event.requires_body() && body.trim().is_empty() && !summary_optional {
         return Err("Comment and request-changes reviews need a summary".into());
     }
@@ -13807,6 +13889,54 @@ async fn issue_references(ctx: &Ctx, item_id: &str, repo: &RepoKey, query: &str)
     }
 }
 
+/// Use the read representation to recover both the mutation target and its thread.
+fn comment_target(
+    ctx: &Ctx,
+    item_id: &str,
+    subject: perch_core::SubjectKey,
+    node_id: &str,
+    explicit: Option<CommentPlace>,
+) -> Option<perch_core::CommentRef> {
+    let discussion = kept_discussion(ctx, item_id).unwrap_or_default();
+    let raw = node_id.strip_prefix("gh:node:").unwrap_or(node_id);
+    let indexed = discussion.comment_refs.get(raw).or_else(|| {
+        discussion
+            .comment_refs
+            .values()
+            .find(|target| target.comment_id.as_str() == node_id)
+    });
+    let issue_body = || {
+        subject.kind == ItemKind::Issue
+            && !raw.is_empty()
+            && ctx
+                .item(item_id)
+                .is_some_and(|item| item.issue().is_some_and(|issue| issue.node_id == raw))
+    };
+    let kind = explicit
+        .or_else(|| indexed.map(|target| target.kind))
+        .or_else(|| {
+            discussion
+                .place_of(raw)
+                .map(|place| match (place, subject.kind) {
+                    (CommentPlace::PullRequestBody, ItemKind::Issue) => CommentPlace::IssueBody,
+                    _ => place,
+                })
+        })
+        .or_else(|| issue_body().then_some(CommentPlace::IssueBody))?;
+    if let Some(target) = discussion.comment_ref(&subject, node_id, kind) {
+        return Some(target);
+    }
+    (kind == CommentPlace::IssueBody && indexed.is_none() && issue_body()).then(|| {
+        perch_core::CommentRef {
+            subject,
+            discussion: None,
+            comment_id: perch_core::RemoteId::new(node_id),
+            native_id: None,
+            kind,
+        }
+    })
+}
+
 async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKind, add: bool) {
     let refuse = |message: String| {
         tracing::info!(item = item_id, node_id, %message, "reaction not taken");
@@ -13828,11 +13958,9 @@ async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKin
         refuse("Reactions are not supported by this forge".into());
         return;
     };
-    let target = perch_core::CommentRef {
-        subject,
-        discussion_id: None,
-        comment_id: perch_core::RemoteId::new(node_id),
-        kind: perch_core::CommentKind::Conversation,
+    let Some(target) = comment_target(ctx, item_id, subject, node_id, None) else {
+        refuse("This reaction target is no longer available on the item".into());
+        return;
     };
     let reactions = match react_forge.set_reaction(&target, kind, add).await {
         Ok(reactions) => reactions,
@@ -13863,11 +13991,10 @@ async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKin
 async fn delete_github_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: CommentPlace) {
     let deleted = match ctx.forge_for_item(item_id) {
         Some((forge, subject)) => {
-            let target = perch_core::CommentRef {
-                subject,
-                discussion_id: None,
-                comment_id: perch_core::RemoteId::new(node_id),
-                kind: place,
+            let Some(target) = comment_target(ctx, item_id, subject, node_id, Some(place)) else {
+                ctx.notice("This comment is no longer available on the item");
+                read_after_comment_change(ctx, item_id).await;
+                return;
             };
             forge
                 .delete_comment(&target)
@@ -13878,12 +14005,7 @@ async fn delete_github_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: C
     };
     match deleted {
         Ok(()) => {
-            tracing::info!(
-                item = item_id,
-                node_id,
-                ?place,
-                "deleted a comment on GitHub"
-            );
+            tracing::info!(item = item_id, node_id, ?place, "deleted a remote comment");
             forget_cached_comment(ctx, item_id, node_id);
         }
         Err(message) => {
@@ -13909,11 +14031,10 @@ async fn update_github_comment(
 ) {
     let updated = match ctx.forge_for_item(item_id) {
         Some((forge, subject)) => {
-            let target = perch_core::CommentRef {
-                subject,
-                discussion_id: None,
-                comment_id: perch_core::RemoteId::new(node_id),
-                kind: place,
+            let Some(target) = comment_target(ctx, item_id, subject, node_id, Some(place)) else {
+                ctx.notice("This comment is no longer available on the item");
+                read_after_comment_change(ctx, item_id).await;
+                return;
             };
             forge
                 .update_comment(&target, body)
@@ -13934,12 +14055,7 @@ async fn update_github_comment(
     let edited = updated.is_ok();
     match updated {
         Ok(kept) => {
-            tracing::info!(
-                item = item_id,
-                node_id,
-                ?place,
-                "edited a comment on GitHub"
-            );
+            tracing::info!(item = item_id, node_id, ?place, "edited a remote comment");
             rewrite_cached_comment(ctx, item_id, node_id, place, &kept);
         }
         Err(message) => {
@@ -14027,12 +14143,24 @@ fn edit_kept_discussion(
 fn push_new_comment(
     discussion: &mut perch_github::Discussion,
     comment: &perch_github::IssueComment,
+    target: Option<&perch_core::CommentRef>,
 ) -> bool {
-    let new = !discussion.comments.iter().any(|c| c.id == comment.id);
+    let mut changed_ref = false;
+    if let Some(target) = target.filter(|_| !comment.node_id.is_empty()) {
+        changed_ref = discussion
+            .comment_refs
+            .insert(comment.node_id.clone(), target.clone())
+            .as_ref()
+            != Some(target);
+    }
+    let new = !discussion.comments.iter().any(|c| {
+        (!c.node_id.is_empty() && c.node_id == comment.node_id)
+            || (comment.id != 0 && c.id == comment.id)
+    });
     if new {
         discussion.comments.push(comment.clone());
     }
-    new
+    new || changed_ref
 }
 
 /// Read the open pull request's checks and merge status again, as an open
@@ -14119,6 +14247,7 @@ fn forget_cached_comment(ctx: &Ctx, item_id: &str, node_id: &str) {
     let _ = ctx.discussion_requests.fence_with(item_id, || {
         edit_kept_discussion(ctx, item_id, "could not forget the deleted comment", |d| {
             let before = d.comments.len() + d.review_comments.len();
+            d.comment_refs.remove(node_id);
             d.comments.retain(|c| c.node_id != node_id);
             d.review_comments.retain(|c| c.node_id != node_id);
             d.comments.len() + d.review_comments.len() != before
@@ -14226,16 +14355,21 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
             settle();
             return;
         }
-        Ok(ResolvedIn::GitHub { node_id }) => node_id,
+        Ok(ResolvedIn::Remote { node_id }) => node_id,
     };
     let Some((forge, subject)) = ctx.forge_for_item(item_id) else {
         refuse("The remote forge is unavailable while Perch is offline".into());
         return;
     };
-    let resolved = match forge
-        .set_discussion_resolved(&subject, &perch_core::RemoteId::new(&node_id), resolve)
-        .await
-    {
+    let handle = perch_core::DiscussionHandle {
+        subject,
+        discussion_id: thread
+            .remote_id
+            .clone()
+            .or_else(|| Some(perch_core::RemoteId::new(node_id))),
+        root_comment_id: thread.github_id,
+    };
+    let resolved = match forge.set_discussion_resolved(&handle, resolve).await {
         Ok(resolved) => resolved,
         Err(error) => {
             refuse(format!("Could not {verb} the thread: {error}"));
@@ -14262,7 +14396,7 @@ enum ResolvedIn {
     /// GitHub with a draft.
     Perch,
     /// On GitHub, asked by the thread's id there.
-    GitHub { node_id: String },
+    Remote { node_id: String },
 }
 
 /// Where a thread's resolution goes, or why it cannot be resolved: one on
@@ -14270,8 +14404,15 @@ enum ResolvedIn {
 /// which is dismissed and reopened instead.
 fn resolved_in(thread: &CommentThread, finding: bool, verb: &str) -> Result<ResolvedIn, String> {
     if thread.on_github() {
-        return match (thread.can_resolve, thread.node_id.clone()) {
-            (true, Some(node_id)) => Ok(ResolvedIn::GitHub { node_id }),
+        return match (
+            thread.can_resolve,
+            thread
+                .remote_id
+                .as_ref()
+                .map(|r| r.as_str().to_owned())
+                .or_else(|| thread.node_id.clone()),
+        ) {
+            (true, Some(node_id)) => Ok(ResolvedIn::Remote { node_id }),
             _ => Err(format!("GitHub does not let you {verb} this thread")),
         };
     }
@@ -14307,58 +14448,85 @@ async fn post_issue_comment(ctx: &Ctx, item_id: &str, token: u64, body: &str) {
             result,
         });
     };
-    let item = ctx.item(item_id);
-    let pull_request = item.as_ref().and_then(|item| item.pull_request().cloned());
-    let issue = item.as_ref().and_then(|item| item.issue().cloned());
-    let (repo, number) = match (&pull_request, &issue) {
-        (Some(pull), _) => (pull.repo.clone(), pull.number),
-        (None, Some(issue)) => (issue.repo.clone(), issue.number),
-        (None, None) => {
-            answer(Err(
-                "Only a pull request or an issue takes a comment from here".into(),
-            ));
-            return;
+    let Some(item) = ctx.item(item_id) else {
+        return answer(Err(
+            "Only a pull request or an issue takes a comment from here".into(),
+        ));
+    };
+    let Some(stored) = item.subject.as_ref() else {
+        return answer(Err(
+            "Only a pull request or an issue takes a comment from here".into(),
+        ));
+    };
+    let Some(reader) = ForgeReader::new(ctx, stored.repo(), stored.kind(), stored.number()) else {
+        return answer(Err(
+            "The remote forge is unavailable while Perch is offline".into(),
+        ));
+    };
+    let posted = match reader
+        .forge
+        .create_conversation_comment(&reader.key, body)
+        .await
+    {
+        Ok(posted) => posted,
+        Err(e) => {
+            return answer(Err(format!(
+                "{} could not post the comment: {e}",
+                reader.forge.kind().display_name()
+            )))
         }
     };
-    let comment = if let Some((forge, subject)) = ctx.configured_forge_for_item(item_id) {
-        match forge.create_conversation_comment(&subject, body).await {
-            Ok(posted) => perch_github::IssueComment {
-                id: 0,
-                node_id: posted.id.0,
-                user: String::new(),
-                user_avatar_url: String::new(),
-                body: posted.body,
-                created_at: Timestamp::now(),
-                updated_at: None,
-                html_url: posted.html_url.unwrap_or_default(),
-                reactions: Default::default(),
-                viewer_can_update: true,
-                viewer_can_delete: true,
-            },
-            Err(error) => {
-                answer(Err(format!("Could not post the comment: {error}")));
-                return;
-            }
-        }
-    } else {
-        let Some(github) = ctx.legacy_github_for_repo(&repo) else {
-            answer(Err("GitHub is unavailable while Perch is offline".into()));
-            return;
-        };
-        match github
-            .create_issue_comment(repo.as_str(), number, body)
-            .await
-        {
-            Ok(comment) => comment,
-            Err(error) => {
-                answer(Err(format!("GitHub could not post the comment: {error}")));
-                return;
+    let target = posted.target;
+    let mut comment = match posted.data {
+        Some(perch_forge::PostedCommentData::Conversation(comment)) => comment,
+        _ => {
+            // A provider may confirm the create with only a reference. Recover the
+            // presentation row through that same connection before publishing it.
+            ctx.forget_subject_reads(&reader.key);
+            let row = reader.discussion().await.ok().and_then(|d| {
+                d.comments.into_iter().find(|c| {
+                    Some(c.id) == target.native_id || c.node_id == target.comment_id.as_str()
+                })
+            });
+            match (row, target.native_id) {
+                (Some(comment), _) => comment,
+                (None, Some(id)) => {
+                    // The create succeeded. Settle the composer with the observed
+                    // receipt, even when the subsequent read is unavailable.
+                    perch_core::IssueComment {
+                        id,
+                        node_id: target.comment_id.as_str().to_owned(),
+                        body: posted.body,
+                        created_at: Timestamp::now(),
+                        html_url: posted.html_url.unwrap_or_default(),
+                        user: String::new(),
+                        user_avatar_url: String::new(),
+                        updated_at: None,
+                        reactions: Default::default(),
+                        viewer_can_update: false,
+                        viewer_can_delete: false,
+                    }
+                }
+                (None, None) => {
+                    return answer(Err(
+                        "The forge accepted the comment. Its details could not be read back."
+                            .into(),
+                    ))
+                }
             }
         }
     };
+    if comment.user.is_empty() {
+        if let Some(login) = ctx.forges().verified_login(reader.forge.id()) {
+            comment.user = login.to_owned();
+        } else if let Ok(viewer) = reader.stable(|| reader.forge.viewer()).await {
+            comment.user = viewer.login;
+        }
+    }
+    let pull_request = item.pull_request().cloned();
     match &pull_request {
-        Some(pull_request) => show_posted_comment(ctx, item_id, pull_request, &comment).await,
-        None => show_posted_issue_comment(ctx, item_id, &comment).await,
+        Some(pr) => show_posted_comment(ctx, item_id, pr, &comment, Some(&target)).await,
+        None => show_posted_issue_comment(ctx, item_id, &comment, Some(&target)).await,
     }
     answer(Ok(Arc::new(comment)));
 }
@@ -14379,123 +14547,89 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
             result,
         });
     };
-    let Some(pull_request) = ctx
-        .item(item_id)
-        .and_then(|item| item.pull_request().cloned())
-    else {
-        return answer(Err("Only a pull request's threads take a reply".into()));
+    let Some(item) = ctx.item(item_id) else {
+        return answer(Err("This item no longer exists".into()));
+    };
+    let Some(stored) = &item.subject else {
+        return answer(Err("Only a remote discussion takes a reply".into()));
     };
     let found_thread = ctx
         .with_cache(|c| c.load_comment_threads(item_id))
         .and_then(Result::ok)
         .and_then(|all| all.into_iter().find(|t| t.id == thread_id));
-    if let Some((forge, key)) = ctx.configured_forge_for_repo(&pull_request.repo) {
-        let Some(disc_id) = found_thread.as_ref().and_then(|t| t.node_id.clone()) else {
-            return answer(Err("That thread is not on the remote forge".into()));
-        };
-        let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, pull_request.number);
-        let posted = match forge
-            .reply_to_discussion(&subject, &perch_core::RemoteId::new(&disc_id), body)
-            .await
-        {
-            Ok(p) => p,
-            Err(error) => return answer(Err(format!("Could not post the reply: {error}"))),
-        };
-        let comment = perch_github::ReviewComment {
-            id: 0,
-            node_id: posted.id.0,
-            in_reply_to_id: found_thread.as_ref().and_then(|t| t.github_id),
-            pull_request_review_id: None,
-            path: found_thread
-                .as_ref()
-                .and_then(|t| t.anchor.as_ref().map(|a| a.path.clone()))
-                .unwrap_or_default(),
-            line: found_thread
-                .as_ref()
-                .and_then(|t| t.anchor.as_ref().map(|a| u64::from(a.line))),
-            original_line: found_thread
-                .as_ref()
-                .and_then(|t| t.anchor.as_ref().map(|a| u64::from(a.line))),
-            start_line: None,
-            original_start_line: None,
-            side: found_thread
-                .as_ref()
-                .and_then(|t| t.anchor.as_ref().map(|a| a.side))
-                .unwrap_or(perch_core::Side::Right),
-            start_side: None,
-            commit_id: pull_request.head_sha.clone(),
-            original_commit_id: pull_request.head_sha.clone(),
-            user: String::new(),
-            user_avatar_url: String::new(),
-            body: posted.body,
-            diff_hunk: String::new(),
-            created_at: Timestamp::now(),
-            updated_at: None,
-            html_url: posted.html_url.unwrap_or_default(),
-            reactions: Default::default(),
-            viewer_can_update: true,
-            viewer_can_delete: true,
-        };
-        ctx.forget_item_reads(item_id);
-        let message = CommentMessage {
-            id: perch_github::comments::new_id(),
-            thread_id: thread_id.to_string(),
-            origin: ThreadOrigin::GitHub,
-            author: Author::User,
-            body: body.to_string(),
-            created_at: comment.created_at,
-            run: None,
-            github_id: None,
-            node_id: None,
-            html_url: None,
-            diff_hunk: None,
-            reactions: Default::default(),
-        };
-        if let Some(Err(e)) = ctx.with_cache(|c| c.insert_posted_reply(&message, &comment)) {
-            tracing::warn!(item = item_id, %e, "posted a reply but could not keep it");
-        }
-        ctx.send_threads(item_id);
-        answer(Ok(()));
-        let discussion_generation = ctx.discussion_requests.begin(item_id);
-        fetch_discussion(ctx, item_id, &pull_request, discussion_generation).await;
-        return;
+    let Some((forge, subject)) = ctx.forge_for_item(item_id) else {
+        return answer(Err(
+            "The remote forge is unavailable while Perch is offline".into(),
+        ));
+    };
+    let Some(thread) = found_thread else {
+        return answer(Err("That discussion is no longer on this item".into()));
+    };
+    if thread.remote_id.is_none() && thread.github_id.is_none() && thread.node_id.is_none() {
+        return answer(Err("That thread is not on the remote forge".into()));
     }
-    let root = found_thread.and_then(|t| t.github_id);
-    let Some(root) = root else {
-        return answer(Err("That thread is not on GitHub".into()));
+    let handle = perch_core::DiscussionHandle {
+        subject,
+        discussion_id: thread
+            .remote_id
+            .or_else(|| thread.node_id.map(perch_core::RemoteId::new)),
+        root_comment_id: thread.github_id,
     };
-    let Some(github) = ctx.legacy_github_for_repo(&pull_request.repo) else {
-        return answer(Err("GitHub is unavailable while Perch is offline".into()));
-    };
-    let comment = match github
-        .reply_to_review_comment(pull_request.repo.as_str(), pull_request.number, root, body)
-        .await
-    {
-        Ok(comment) => comment,
-        Err(error) => return answer(Err(format!("GitHub could not post the reply: {error}"))),
+    let posted = match forge.reply_to_discussion(&handle, body).await {
+        Ok(p) => p,
+        Err(e) => {
+            return answer(Err(format!(
+                "{} could not post the reply: {e}",
+                forge.kind().display_name()
+            )))
+        }
     };
     ctx.forget_item_reads(item_id);
+    let detail = match &posted.data {
+        Some(perch_forge::PostedCommentData::Inline(c)) => Some(c),
+        _ => None,
+    };
     let message = CommentMessage {
         id: perch_github::comments::new_id(),
-        thread_id: thread_id.to_string(),
-        origin: ThreadOrigin::GitHub,
+        thread_id: thread_id.to_owned(),
+        origin: ThreadOrigin::Remote,
         author: Author::User,
-        body: body.to_string(),
-        created_at: comment.created_at,
+        body: posted.body.clone(),
+        created_at: detail.map_or_else(Timestamp::now, |c| c.created_at),
         run: None,
         github_id: None,
         node_id: None,
+        remote_id: None,
         html_url: None,
         diff_hunk: None,
         reactions: Default::default(),
     };
-    if let Some(Err(e)) = ctx.with_cache(|c| c.insert_posted_reply(&message, &comment)) {
-        tracing::warn!(item = item_id, %e, "posted a reply but could not keep it");
+    let kept = ctx.discussion_requests.fence_with(item_id, || {
+        ctx.with_cache(|c| {
+            c.insert_remote_posted_reply(
+                item_id,
+                &message,
+                &posted.target,
+                detail,
+                posted.html_url.as_deref(),
+            )?;
+            keep_posted_comment(c, item_id, &posted)
+        })
+    });
+    if let Some(Some(Err(e))) = kept {
+        tracing::warn!(item=item_id,%e,"posted a reply but could not keep it");
     }
     ctx.send_threads(item_id);
     answer(Ok(()));
     let discussion_generation = ctx.discussion_requests.begin(item_id);
-    fetch_discussion(ctx, item_id, &pull_request, discussion_generation).await;
+    match stored {
+        ItemSubject::PullRequest(pr) => {
+            fetch_discussion(ctx, item_id, pr, discussion_generation).await;
+        }
+        ItemSubject::Issue(issue) => {
+            refresh_open_issue(ctx, item_id, issue, discussion_generation).await;
+        }
+    }
 }
 
 /// Commit a suggestion on the item's pull request, as Apply suggestion
@@ -14525,7 +14659,7 @@ async fn commit_suggestion(
                 !t.resolved
                     && matches!(
                         resolved_in(&t, false, "resolve"),
-                        Ok(ResolvedIn::GitHub { .. })
+                        Ok(ResolvedIn::Remote { .. })
                     )
             });
     let committed = result.is_ok();
@@ -14698,7 +14832,12 @@ async fn show_applied_suggestion(
 /// add it to, nothing is fenced and the issue is fetched again, here and
 /// not through `refresh_open_item`, which does nothing while a refresh is
 /// under way, and that one's answer may be from before the post.
-async fn show_posted_issue_comment(ctx: &Ctx, item_id: &str, comment: &perch_github::IssueComment) {
+async fn show_posted_issue_comment(
+    ctx: &Ctx,
+    item_id: &str,
+    comment: &perch_github::IssueComment,
+    target: Option<&perch_core::CommentRef>,
+) {
     // Whichever window has the issue open now, which the posting one may
     // have left.
     let view = ctx.view_for(item_id);
@@ -14706,7 +14845,7 @@ async fn show_posted_issue_comment(ctx: &Ctx, item_id: &str, comment: &perch_git
     ctx.forget_item_reads(item_id);
     let posted = ctx.discussion_requests.fence_if(item_id, || {
         edit_kept_discussion(ctx, item_id, "could not cache the posted comment", |d| {
-            push_new_comment(d, comment)
+            push_new_comment(d, comment, target)
         })
     });
     let Some((discussion, _)) = posted else {
@@ -14753,12 +14892,13 @@ async fn show_posted_comment(
     item_id: &str,
     pull_request: &PullRequest,
     comment: &perch_github::IssueComment,
+    target: Option<&perch_core::CommentRef>,
 ) {
     ctx.forget_item_reads(item_id);
     let appended = ctx
         .discussion_requests
         .fence_with(item_id, || {
-            append_cached_issue_comment(ctx, item_id, comment)
+            append_cached_issue_comment(ctx, item_id, comment, target)
         })
         .unwrap_or(false);
     if !appended {
@@ -14912,7 +15052,7 @@ async fn close_issue(
             .create_issue_comment(repo.as_str(), number, body)
             .await
         {
-            Ok(comment) => show_posted_issue_comment(ctx, item_id, &comment).await,
+            Ok(comment) => show_posted_issue_comment(ctx, item_id, &comment, None).await,
             Err(error) => {
                 return answer(Err(format!("GitHub could not post the comment: {error}")))
             }
@@ -15215,7 +15355,7 @@ async fn open_issue_from_pull(ctx: &Ctx, item_id: &str, title: &str, body: &str,
             .create_issue_comment(repo, pull_request.number, &comment)
             .await
         {
-            Ok(posted) => show_posted_comment(ctx, item_id, &pull_request, &posted).await,
+            Ok(posted) => show_posted_comment(ctx, item_id, &pull_request, &posted, None).await,
             Err(error) => {
                 ctx.notice(format!(
                     "Opened {repo}#{number}, but GitHub could not post the comment: {error}"
@@ -15295,7 +15435,7 @@ async fn comment_and_close(
             .create_issue_comment(repo.as_str(), number, body)
             .await
         {
-            Ok(comment) => show_posted_comment(ctx, item_id, pull_request, &comment).await,
+            Ok(comment) => show_posted_comment(ctx, item_id, pull_request, &comment, None).await,
             Err(error) => {
                 return Err(CloseFailure::Comment(format!(
                     "GitHub could not post the comment: {error}"
@@ -15334,9 +15474,10 @@ fn append_cached_issue_comment(
     ctx: &Ctx,
     item_id: &str,
     comment: &perch_github::IssueComment,
+    target: Option<&perch_core::CommentRef>,
 ) -> bool {
     let posted = edit_kept_discussion(ctx, item_id, "could not cache the posted comment", |d| {
-        push_new_comment(d, comment)
+        push_new_comment(d, comment, target)
     });
     let Some((discussion, added)) = posted else {
         return false;
@@ -17789,10 +17930,10 @@ async fn refresh_open_issue(
     let mut discussion_generation = discussion_generation;
     let mut once_more = true;
     let (issue, comments, events) = loop {
-        let IssueView {
+        let perch_forge::IssueRead {
             issue: fresh,
-            conversation,
-            read_nodes,
+            discussion,
+            body_rights_authoritative: read_nodes,
         } = match source.read().await {
             Ok(fetched) => fetched,
             Err(e) => {
@@ -17803,16 +17944,18 @@ async fn refresh_open_issue(
         let Some(fresh) = install_fetched_issue(ctx, item_id, fresh, read_nodes) else {
             return Some(false);
         };
-        let Some((comments, events)) = conversation else {
+        let Some(mut discussion) = discussion else {
             return Some(false);
         };
+        discussion.reactions = fresh.reactions.clone();
+        discussion.viewer_can_update = fresh.viewer_can_update;
         let kept = ctx
             .discussion_requests
             .with_current(item_id, discussion_generation, || {
-                keep_issue_comments(ctx, item_id, &fresh, &comments, &events)
+                keep_issue_discussion(ctx, item_id, &discussion)
             });
         if kept.is_some() {
-            break (fresh, comments, events);
+            break (fresh, discussion.comments, discussion.events);
         }
         if !once_more {
             return Some(false);
@@ -17897,20 +18040,6 @@ fn install_fetched_issue(
     Some(fetched)
 }
 
-/// An issue and the conversation available to its owning account.
-struct IssueView {
-    issue: perch_github::Issue,
-    /// Its conversation and timeline. None when the conversation could not
-    /// be read though the issue was.
-    conversation: Option<(
-        Vec<perch_github::IssueComment>,
-        Vec<perch_github::PullEvent>,
-    )>,
-    /// Whether the reactions on the body and whether the reader may edit
-    /// it were read. Unless they were, the issue has none and may not.
-    read_nodes: bool,
-}
-
 /// The client that owns the issue and its conversation. A configured host
 /// without a working client can still show the last cached snapshot.
 struct IssueSource<'a>(ForgeReader<'a>);
@@ -17922,7 +18051,7 @@ impl<'a> IssueSource<'a> {
         Some(Self(reader))
     }
 
-    async fn read(&self) -> Result<IssueView, String> {
+    async fn read(&self) -> Result<perch_forge::IssueRead, String> {
         let reader = &self.0;
         let issues = reader
             .forge
@@ -17935,11 +18064,7 @@ impl<'a> IssueSource<'a> {
         if view.issue.repo != reader.key.repo || view.issue.number != reader.key.number {
             return Err("Forge returned a different issue".into());
         }
-        Ok(IssueView {
-            issue: view.issue,
-            read_nodes: view.body_rights_authoritative,
-            conversation: view.discussion.map(|d| (d.comments, d.events)),
-        })
+        Ok(view)
     }
 
     async fn rights(&self) -> Result<perch_core::IssueRights, String> {
@@ -17958,37 +18083,10 @@ impl<'a> IssueSource<'a> {
 /// An issue's comments are kept the way a pull request's discussion is,
 /// in the same table, so the next open paints them before the network
 /// answers and the harness can print them.
-fn keep_issue_comments(
-    ctx: &Ctx,
-    item_id: &str,
-    issue: &perch_github::Issue,
-    comments: &[perch_github::IssueComment],
-    events: &[perch_github::PullEvent],
-) {
-    ctx.with_cache(|c| c.store_discussion(item_id, &issue_discussion(issue, comments, events)));
+fn keep_issue_discussion(ctx: &Ctx, item_id: &str, discussion: &perch_core::Discussion) {
+    ctx.with_cache(|c| c.store_discussion(item_id, discussion));
     if ctx.is_open(item_id) {
         ctx.send_threads(item_id);
-    }
-}
-
-/// An issue, its comments and its timeline in the shape a pull request's
-/// discussion has, which is the one shape the table keeps.
-pub(super) fn issue_discussion(
-    issue: &perch_github::Issue,
-    comments: &[perch_github::IssueComment],
-    events: &[perch_github::PullEvent],
-) -> perch_github::Discussion {
-    perch_github::Discussion {
-        node_id: issue.node_id.clone(),
-        opened_at: issue.created_at,
-        body: issue.body.clone(),
-        reactions: issue.reactions.clone(),
-        viewer_can_update: issue.viewer_can_update,
-        comments: comments.to_vec(),
-        reviews: Vec::new(),
-        review_comments: Vec::new(),
-        events: events.to_vec(),
-        review_threads: Vec::new(),
     }
 }
 
@@ -19243,45 +19341,32 @@ async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -
 
     // The conversation as it was last kept, for offline and for a first
     // paint that does not wait on the network.
-    let (kept_fetched_at, kept, kept_events): (
-        Option<Timestamp>,
-        Vec<perch_github::IssueComment>,
-        Vec<perch_github::PullEvent>,
-    ) = existing
+    let (kept_fetched_at, kept) = existing
         .as_ref()
         .and_then(|i| {
             ctx.with_cache(|c| c.load_discussion(&i.id).ok().flatten())
                 .flatten()
         })
-        .map(|(at, d)| (Some(at), d.comments, d.events))
+        .map(|(at, d)| (Some(at), d))
         .unwrap_or_default();
     let snapshot = existing.as_ref().and_then(|item| item.issue().cloned());
     // Whether what shows now is the kept snapshot, to be fetched again
     // once it does.
     let mut refetch = false;
     let source = IssueSource::for_repo(ctx, &repo, number);
-    let (issue, comments, timeline, offline) = match (snapshot, source.as_ref()) {
+    let (issue, discussion, offline) = match (snapshot, source.as_ref()) {
         (Some(snapshot), Some(_)) => {
             refetch = true;
-            (snapshot, kept, kept_events, false)
+            (snapshot, kept, false)
         }
         (Some(snapshot), None) => {
             ctx.notice("Offline; showing the issue as it was last fetched");
-            (snapshot, kept, kept_events, true)
+            (snapshot, kept, true)
         }
         // Never kept, the issue has nothing to fall back on for reactions
         // and leave to edit the fetch could not read.
         (None, Some(source)) => match source.read().await {
-            Ok(IssueView {
-                issue,
-                conversation: Some((comments, timeline)),
-                ..
-            }) => (issue, comments, timeline, false),
-            Ok(IssueView {
-                issue,
-                conversation: None,
-                ..
-            }) => (issue, kept, kept_events, false),
+            Ok(view) => (view.issue, view.discussion.unwrap_or(kept), false),
             Err(e) => {
                 ctx.send_navigation_event(
                     navigation_id,
@@ -19359,16 +19444,16 @@ async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -
 
     let item = Arc::new(item);
     let issue = Arc::new(issue);
-    let comments = Arc::new(comments);
-    let timeline = Arc::new(timeline);
     let scope_gen = next_scope_gen();
-    tracing::info!(repo = %issue.repo, number, comments = comments.len(), offline, kept = refetch, "issue ready");
+    tracing::info!(repo = %issue.repo, number, comments = discussion.comments.len(), offline, kept = refetch, "issue ready");
     let fetched_at = if !offline && !refetch {
-        keep_issue_comments(ctx, &item.id, &issue, &comments, &timeline);
+        keep_issue_discussion(ctx, &item.id, &discussion);
         Some(now)
     } else {
         kept_fetched_at
     };
+    let comments = Arc::new(discussion.comments);
+    let timeline = Arc::new(discussion.events);
     let installed = ctx
         .navigation_requests
         .with_current_item(&item.id, navigation_id, || {
@@ -21139,6 +21224,7 @@ async fn ask_as(
             id: perch_github::comments::new_id(),
             worktree_id: item_id.clone(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: anchor.clone(),
             outdated: false,
@@ -21315,6 +21401,7 @@ async fn ask_as(
         body: question.clone(),
         created_at: now,
         run: None,
+        remote_id: None,
         github_id: None,
         node_id: None,
         html_url: None,
@@ -22966,6 +23053,7 @@ async fn execute_question(
             body: final_text,
             created_at: Timestamp::now(),
             run: Some(final_run.clone()),
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -23735,11 +23823,12 @@ fn write_draft(
     let draft = |thread_id: String| CommentMessage {
         id: perch_github::comments::new_id(),
         thread_id,
-        origin: ThreadOrigin::GitHub,
+        origin: ThreadOrigin::Remote,
         author: Author::User,
         body,
         created_at: now,
         run: None,
+        remote_id: None,
         github_id: None,
         node_id: None,
         html_url: None,
@@ -23771,7 +23860,8 @@ fn write_draft(
             let thread = CommentThread {
                 id: id.clone(),
                 worktree_id: item_id.to_string(),
-                origin: ThreadOrigin::GitHub,
+                origin: ThreadOrigin::Remote,
+                remote_id: None,
                 github_id: None,
                 anchor: Some(anchor),
                 outdated: false,
@@ -25862,6 +25952,7 @@ mod tests {
             id: id.into(),
             worktree_id: "item".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -28130,6 +28221,7 @@ mod tests {
             author_avatar_url: String::new(),
             head_sha: format!("h{number}"),
             head_ref: format!("branch-{number}"),
+            diff_refs: None,
             base_sha: "m".into(),
             base_ref: "main".into(),
             draft: false,
@@ -28507,6 +28599,7 @@ mod tests {
         let pull = pull_request(7);
         assert_eq!(
             validate_pull_request_review_attempt(
+                perch_core::ForgeKind::GitHub,
                 &pull,
                 "h7",
                 false,
@@ -28523,6 +28616,7 @@ mod tests {
         draft.draft = true;
         assert_eq!(
             validate_pull_request_review_attempt(
+                perch_core::ForgeKind::GitHub,
                 &draft,
                 "h7",
                 false,
@@ -28537,6 +28631,7 @@ mod tests {
         );
 
         assert!(validate_pull_request_review_attempt(
+            perch_core::ForgeKind::GitHub,
             &pull,
             "h7",
             true,
@@ -28552,6 +28647,7 @@ mod tests {
         let mut moved = pull.clone();
         moved.head_sha = "new-head".into();
         assert!(validate_pull_request_review_attempt(
+            perch_core::ForgeKind::GitHub,
             &pull,
             "h7",
             false,
@@ -28565,6 +28661,7 @@ mod tests {
         .contains("moved"));
 
         assert!(validate_pull_request_review_attempt(
+            perch_core::ForgeKind::GitHub,
             &pull,
             "h7",
             false,
@@ -28580,6 +28677,7 @@ mod tests {
         let mut closed = pull.clone();
         closed.state = "closed".into();
         assert!(validate_pull_request_review_attempt(
+            perch_core::ForgeKind::GitHub,
             &pull,
             "h7",
             false,
@@ -28595,6 +28693,7 @@ mod tests {
         // changes still says what to change.
         assert_eq!(
             validate_pull_request_review_attempt(
+                perch_core::ForgeKind::GitHub,
                 &pull,
                 "h7",
                 false,
@@ -28607,6 +28706,7 @@ mod tests {
             Ok(())
         );
         assert!(validate_pull_request_review_attempt(
+            perch_core::ForgeKind::GitHub,
             &pull,
             "h7",
             false,
@@ -28627,6 +28727,8 @@ mod tests {
             message_id: id.into(),
             thread_id: thread.into(),
             thread_github_id: root,
+            thread_remote_id: None,
+            thread_node_id: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: 41,
@@ -28638,6 +28740,26 @@ mod tests {
             thread_created_at: "2026-09-20T10:00:00Z".parse().unwrap(),
             created_at: format!("2026-09-20T10:{minute:02}:00Z").parse().unwrap(),
         }
+    }
+
+    #[test]
+    fn a_partial_sequential_review_keeps_unsent_drafts_distinct_from_confirmed_writes() {
+        let mut drafts = split_drafts(
+            vec![
+                draft_row("accepted", "a", "head", None, 0),
+                draft_row("refused", "b", "head", None, 1),
+                draft_row("reply", "remote", "head", Some(1), 2),
+                draft_row("follow", "a", "head", None, 3),
+            ],
+            "head",
+        );
+        assert_eq!(
+            drafts.unsent_after_partial(1, false),
+            ["refused", "reply", "follow"]
+        );
+        assert_eq!(drafts.in_review.len(), 1);
+        assert_eq!(drafts.in_review[0].message_id, "accepted");
+        assert!(drafts.after_review.is_empty() && drafts.follow_ups.is_empty());
     }
 
     #[test]
@@ -28673,15 +28795,20 @@ mod tests {
         // As the review carries one: a range names its start, one line does not.
         let one = review_comment_draft(&split.in_review[0]);
         assert_eq!(
-            (one.path.as_str(), one.line, one.start_line, one.start_side),
-            ("src/x.rs", 41, None, None)
+            (
+                one.anchor.path.as_str(),
+                one.anchor.line,
+                one.anchor.start_line,
+                one.anchor.start_side
+            ),
+            ("src/x.rs", Some(41), None, None)
         );
         assert_eq!(one.body, "draft opens");
         let mut ranged = split.after_review[1].clone();
         ranged.anchor.as_mut().unwrap().start_line = 39;
         let ranged = review_comment_draft(&ranged);
         assert_eq!(
-            (ranged.start_line, ranged.start_side),
+            (ranged.anchor.start_line, ranged.anchor.start_side),
             (Some(39), Some(perch_github::Side::Right))
         );
     }
@@ -28760,11 +28887,24 @@ mod tests {
             on("removed", "code.rs", perch_github::Side::Left, 10, 10),
         ]);
         let repo_url = "https://github.com/a/b";
+        let key = "a/b".parse().unwrap();
+        let (forge, _) = ctx.forge_for_repo(&key).unwrap();
         drafts
             .in_review
             .push(on("base", "code.rs", perch_github::Side::Left, 25, 26));
-        hold_back_outside_diff(&ctx, &checkout, repo_url, &merge_base, &mut drafts).await;
+        hold_back_outside_diff(
+            &ctx,
+            &checkout,
+            forge.as_ref(),
+            &key,
+            &merge_base,
+            &mut drafts,
+        )
+        .await;
         assert_eq!(ids(&drafts.in_review), ["changed", "hunk", "removed"]);
+        assert_eq!(drafts.positions["changed"].opposite_line, None);
+        assert_eq!(drafts.positions["hunk"].opposite_line, Some(13));
+        assert_eq!(drafts.positions["hunk"].start_opposite_line, Some(7));
         assert_eq!(ids(&drafts.outside_diff), ["untouched"]);
         let on_file: Vec<(&str, &str)> = drafts
             .on_file
@@ -28792,7 +28932,15 @@ mod tests {
         // A base the clone has not fetched: the merge base it was opened with.
         let unfetched = "0".repeat(40);
         let mut drafts = split(vec![at("changed", 10, 10), at("below", 20, 20)]);
-        hold_back_outside_diff(&ctx, &checkout, repo_url, &unfetched, &mut drafts).await;
+        hold_back_outside_diff(
+            &ctx,
+            &checkout,
+            forge.as_ref(),
+            &key,
+            &unfetched,
+            &mut drafts,
+        )
+        .await;
         assert_eq!(drafts.on_file.len(), 1);
         assert_eq!(drafts.on_file[0].0.message_id, "below");
 
@@ -28807,7 +28955,7 @@ mod tests {
         };
         for (checkout, base) in [(&unmerged, &unfetched), (&gone, &merge_base)] {
             let mut drafts = split(vec![at("below", 20, 20)]);
-            hold_back_outside_diff(&ctx, checkout, repo_url, base, &mut drafts).await;
+            hold_back_outside_diff(&ctx, checkout, forge.as_ref(), &key, base, &mut drafts).await;
             assert_eq!(
                 ids(&drafts.in_review),
                 ["below"],
@@ -28872,7 +29020,17 @@ mod tests {
             ..SplitDrafts::default()
         };
         let repo_url = "https://github.com/a/b";
-        hold_back_outside_diff(&ctx, &checkout, repo_url, &merge_base, &mut drafts).await;
+        let key = "a/b".parse().unwrap();
+        let (forge, _) = ctx.forge_for_repo(&key).unwrap();
+        hold_back_outside_diff(
+            &ctx,
+            &checkout,
+            forge.as_ref(),
+            &key,
+            &merge_base,
+            &mut drafts,
+        )
+        .await;
         assert_eq!(ids(&drafts.in_review), ["head"]);
         assert_eq!(ids(&drafts.after_review), ["reply", "changed"]);
         assert_eq!(ids(&drafts.outside_diff), ["untouched"]);
@@ -29049,6 +29207,21 @@ mod tests {
         }
         ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
         item
+    }
+
+    #[tokio::test]
+    async fn reaction_targets_resolve_cached_issue_bodies_and_qualified_comment_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
+        let issue = store_editable_issue(&ctx, 8);
+        let (_, subject) = ctx.forge_for_item(&issue.id).unwrap();
+        let target = comment_target(&ctx, &issue.id, subject.clone(), "gh:node:I_8", None).unwrap();
+        assert_eq!(target.kind, CommentPlace::IssueBody);
+        assert!(comment_target(&ctx, &issue.id, subject.clone(), "gh:node:I_9", None).is_none());
+        store_commented_discussion(&ctx, &issue);
+        let target = comment_target(&ctx, &issue.id, subject, "gh:node:IC_1", None).unwrap();
+        assert_eq!(target.kind, CommentPlace::Conversation);
+        assert_eq!(target.native_id, Some(1));
     }
 
     /// What GitHub answers `GET /repos/a/b/issues/<number>` with for the
@@ -29504,6 +29677,7 @@ mod tests {
         assert_eq!(open.0.body, "Rewritten");
 
         let pull = store_pull(&ctx, 7);
+        store_commented_discussion(&ctx, &pull);
         open_in_slot(&ctx, &pull);
         update_github_comment(
             &ctx,
@@ -29572,7 +29746,7 @@ mod tests {
         posted.body = "And another thing".into();
 
         let older_read = ctx.discussion_requests.begin(&item.id);
-        show_posted_issue_comment(&ctx, &item.id, &posted).await;
+        show_posted_issue_comment(&ctx, &item.id, &posted, None).await;
         let read = refresh_open_issue(&ctx, &item.id, item.issue().unwrap(), older_read).await;
 
         assert_eq!(read, Some(true));
@@ -29620,7 +29794,7 @@ mod tests {
         ctx.refreshing.lock().unwrap().insert(item.id.clone());
         let refresh_under_way = ctx.discussion_requests.begin(&item.id);
 
-        show_posted_issue_comment(&ctx, &item.id, &posted).await;
+        show_posted_issue_comment(&ctx, &item.id, &posted, None).await;
 
         let asked = paths.lock().unwrap().clone();
         assert!(
@@ -29680,7 +29854,7 @@ mod tests {
             viewer_can_update: false,
         };
 
-        show_posted_issue_comment(&ctx.for_window(1), &item.id, &posted).await;
+        show_posted_issue_comment(&ctx.for_window(1), &item.id, &posted, None).await;
 
         let asked = paths.lock().unwrap().clone();
         assert!(
@@ -30936,6 +31110,11 @@ while True:
     /// A kept discussion with one conversation comment, `IC_1`.
     fn store_commented_discussion(ctx: &Ctx, item: &Item) {
         let discussion = perch_github::Discussion {
+            node_id: match &item.subject {
+                Some(ItemSubject::PullRequest(pr)) => format!("PR_{}", pr.number),
+                Some(ItemSubject::Issue(issue)) => issue.node_id.clone(),
+                _ => String::new(),
+            },
             comments: vec![perch_github::IssueComment {
                 id: 1,
                 node_id: "IC_1".into(),
@@ -31833,6 +32012,7 @@ while True:
             id: id.into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "poem.txt".into(),
@@ -33139,6 +33319,7 @@ read eof || true
                 body: body.into(),
                 created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
                 run,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -33160,6 +33341,7 @@ read eof || true
             id: "t1".into(),
             worktree_id: "i".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -33233,16 +33415,19 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot(&ctx, &item);
         let question = CommentMessage {
             id: "q1".into(),
-            thread_id: "gh-31".into(),
+            thread_id: row.into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "why?".into(),
             created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -33253,20 +33438,16 @@ read eof || true
             .unwrap()
             .unwrap();
 
-        delete_private_messages(&ctx, "gh-31").await;
+        delete_private_messages(&ctx, row).await;
 
         let threads = ctx
             .with_cache(|c| c.load_comment_threads(&item.id))
             .unwrap()
             .unwrap();
         assert_eq!(threads.len(), 1);
-        assert_eq!(threads[0].id, "gh-31");
+        assert_eq!(threads[0].id, row);
         let ids: Vec<_> = threads[0].messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["gh-31"],
-            "GitHub's comment stays; the question goes"
-        );
+        assert_eq!(ids, vec![row], "GitHub's comment stays; the question goes");
         let events: Vec<Event> = received.try_iter().collect();
         assert!(
             matches!(&events[..], [Event::CommentThreads { item_id, threads, .. }]
@@ -33326,7 +33507,7 @@ read eof || true
         let threads = threads_of(&ctx, &item);
         assert_eq!(threads.len(), 1);
         let t = &threads[0];
-        assert_eq!(t.origin, ThreadOrigin::GitHub);
+        assert_eq!(t.origin, ThreadOrigin::Remote);
         assert_eq!(t.github_id, None);
         assert_eq!(t.anchor, Some(lines(3, 4)));
         assert_eq!(t.messages.len(), 1);
@@ -33352,13 +33533,15 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot(&ctx, &item);
 
         save_draft(
             &ctx,
             &item.id,
-            Some("gh-31".into()),
+            Some(row.into()),
             None,
             "will do".into(),
             None,
@@ -33370,7 +33553,7 @@ read eof || true
         assert_eq!(t.github_id, Some(31), "still the thread it was");
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids.len(), 2);
-        assert_eq!(ids[0], "gh-31");
+        assert_eq!(ids[0], row);
         assert!(t.messages[1].is_draft());
         assert_eq!(threads_sent(&received).len(), 1);
     }
@@ -33385,6 +33568,7 @@ read eof || true
             id: "t1".into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(lines(3, 3)),
             outdated: false,
@@ -33400,6 +33584,7 @@ read eof || true
                 body: "why?".into(),
                 created_at: "2026-09-16T12:00:00Z".parse().unwrap(),
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -33421,7 +33606,7 @@ read eof || true
         );
 
         let t = threads_of(&ctx, &item).pop().unwrap();
-        assert_eq!(t.origin, ThreadOrigin::GitHub);
+        assert_eq!(t.origin, ThreadOrigin::Remote);
         assert_eq!(t.github_id, None);
         assert_eq!(t.messages.len(), 2);
         assert!(t.messages[0].is_private(), "the question stays Perch's");
@@ -33471,6 +33656,8 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         open_in_slot(&ctx, &item);
         save_draft(
             &ctx,
@@ -33501,14 +33688,7 @@ read eof || true
         assert_eq!(threads_sent(&received).len(), 1);
 
         // Only a draft's body is rewritten.
-        save_draft(
-            &ctx,
-            &item.id,
-            None,
-            None,
-            "no".into(),
-            Some("gh-31".into()),
-        );
+        save_draft(&ctx, &item.id, None, None, "no".into(), Some(row.into()));
         assert_eq!(notices(&received).len(), 1);
     }
 
@@ -33517,6 +33697,8 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot(&ctx, &item);
         save_draft(
@@ -33530,7 +33712,7 @@ read eof || true
         save_draft(
             &ctx,
             &item.id,
-            Some("gh-31".into()),
+            Some(row.into()),
             None,
             "will do".into(),
             None,
@@ -33542,13 +33724,13 @@ read eof || true
             .find(|t| t.github_id.is_none())
             .unwrap()
             .clone();
-        let reply = threads.iter().find(|t| t.id == "gh-31").unwrap().clone();
+        let reply = threads.iter().find(|t| t.id == row).unwrap().clone();
         let _ = threads_sent(&received);
 
         delete_draft(&ctx, &item.id, &fresh.messages[0].id);
         let threads = threads_of(&ctx, &item);
         assert_eq!(threads.len(), 1, "the thread went with its only draft");
-        assert_eq!(threads[0].id, "gh-31");
+        assert_eq!(threads[0].id, row);
 
         delete_draft(&ctx, &item.id, &reply.messages[1].id);
         let threads = threads_of(&ctx, &item);
@@ -33559,7 +33741,7 @@ read eof || true
 
         // Not a draft: nothing deleted, the threads sent all the same so
         // the view matches the cache.
-        delete_draft(&ctx, &item.id, "gh-31");
+        delete_draft(&ctx, &item.id, row);
         assert_eq!(threads_of(&ctx, &item)[0].messages.len(), 1);
         let events: Vec<Event> = received.try_iter().collect();
         assert!(
@@ -33576,28 +33758,11 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
-        let issue = perch_github::Issue {
-            viewer_can_update: false,
-            node_id: String::new(),
-            reactions: Default::default(),
-            number: 7,
-            title: "t".into(),
-            body: String::new(),
-            state: "open".into(),
-            state_reason: None,
-            author_login: "rohan".into(),
-            author_avatar_url: String::new(),
-            labels: vec![],
-            assignees: vec![],
-            comments: 0,
-            created_at: None,
-            updated_at: "2026-09-16T11:40:00Z".parse().unwrap(),
-            repo: "a/b".parse().unwrap(),
-        };
-        keep_issue_comments(&ctx, &item.id, &issue, &[], &[]);
+        let discussion = perch_core::Discussion::default();
+        keep_issue_discussion(&ctx, &item.id, &discussion);
         assert!(received.try_iter().next().is_none(), "nobody is looking");
         open_in_slot(&ctx, &item);
-        keep_issue_comments(&ctx, &item.id, &issue, &[], &[]);
+        keep_issue_discussion(&ctx, &item.id, &discussion);
         assert!(matches!(
             received.try_iter().next(),
             Some(Event::CommentThreads { item_id, .. }) if item_id == item.id
@@ -33683,11 +33848,13 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, false, true);
         open_in_slot(&ctx, &item);
         let older_read = ctx.discussion_requests.begin(&item.id);
 
-        resolve_thread(&ctx, &item.id, "gh-31", true).await;
+        resolve_thread(&ctx, &item.id, row, true).await;
 
         assert_eq!(paths.lock().unwrap().as_slice(), ["/graphql"]);
         let events: Vec<Event> = received.try_iter().collect();
@@ -33701,9 +33868,9 @@ read eof || true
                     Event::ThreadResolveSettled { item_id, thread_id },
                 ]
                     if threads_item == &item.id
-                        && threads.iter().any(|t| t.id == "gh-31" && t.resolved)
+                        && threads.iter().any(|t| t.id == row && t.resolved)
                         && item_id == &item.id
-                        && thread_id == "gh-31"
+                        && thread_id == row
             ),
             "{events:?}"
         );
@@ -33724,17 +33891,19 @@ read eof || true
         );
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, true, true);
         open_in_slot(&ctx, &item);
 
-        resolve_thread(&ctx, &item.id, "gh-31", false).await;
+        resolve_thread(&ctx, &item.id, row, false).await;
 
         let events: Vec<Event> = received.try_iter().collect();
         assert!(
             matches!(
                 &events[..],
                 [Event::ThreadResolveSettled { thread_id, .. }, Event::Notice(message)]
-                    if thread_id == "gh-31"
+                    if thread_id == row
                         && message.contains("unresolve")
                         && message.contains("not accessible")
             ),
@@ -33752,10 +33921,12 @@ read eof || true
         let (base, paths) = serve("200 OK", "{}");
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, false, false);
         open_in_slot(&ctx, &item);
 
-        resolve_thread(&ctx, &item.id, "gh-31", true).await;
+        resolve_thread(&ctx, &item.id, row, true).await;
         // Nor a thread of another item, or none at all.
         resolve_thread(&ctx, &item.id, "gh-99", true).await;
 
@@ -33786,6 +33957,7 @@ read eof || true
             id: "t1".into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(lines(3, 4)),
             outdated: false,
@@ -33830,11 +34002,12 @@ read eof || true
                 id: "t".into(),
                 worktree_id: "w".into(),
                 origin: if github_id.is_some() {
-                    ThreadOrigin::GitHub
+                    ThreadOrigin::Remote
                 } else {
                     ThreadOrigin::Local
                 },
                 github_id,
+                remote_id: None,
                 anchor: None,
                 outdated: false,
                 resolved: false,
@@ -33848,7 +34021,7 @@ read eof || true
             Ok(ResolvedIn::Perch)
         );
         let mut draft = thread(None, None, false);
-        draft.origin = ThreadOrigin::GitHub;
+        draft.origin = ThreadOrigin::Remote;
         assert_eq!(
             resolved_in(&draft, false, "resolve"),
             Ok(ResolvedIn::Perch),
@@ -33856,7 +34029,7 @@ read eof || true
         );
         assert_eq!(
             resolved_in(&thread(Some(31), Some("PRRT_31"), true), false, "resolve"),
-            Ok(ResolvedIn::GitHub {
+            Ok(ResolvedIn::Remote {
                 node_id: "PRRT_31".into()
             })
         );
@@ -33952,10 +34125,12 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot_at(&ctx, &item, "h7");
 
-        reply_to_thread(&ctx, &item.id, 4, "gh-31", "I will fix it").await;
+        reply_to_thread(&ctx, &item.id, 4, row, "I will fix it").await;
 
         let posted = posted.lock().unwrap().clone();
         assert_eq!(posted.len(), 1);
@@ -34010,10 +34185,12 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         let before = threads_of(&ctx, &item);
 
-        reply_to_thread(&ctx, &item.id, 5, "gh-31", "I will fix it").await;
+        reply_to_thread(&ctx, &item.id, 5, row, "I will fix it").await;
 
         let events: Vec<Event> = received.try_iter().collect();
         assert!(
@@ -34048,16 +34225,19 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_line_commented_discussion(&ctx, &item);
         open_in_slot_at(&ctx, &item, "h7");
         let draft = CommentMessage {
             id: "d1".into(),
-            thread_id: "gh-31".into(),
-            origin: ThreadOrigin::GitHub,
+            thread_id: row.into(),
+            origin: ThreadOrigin::Remote,
             author: Author::User,
             body: "I will fix it".into(),
             created_at: "2026-09-20T12:00:00Z".parse().unwrap(),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -34245,7 +34425,8 @@ read eof || true
             let thread = CommentThread {
                 id: format!("t-{id}"),
                 worktree_id: item.id.clone(),
-                origin: ThreadOrigin::GitHub,
+                origin: ThreadOrigin::Remote,
+                remote_id: None,
                 github_id: None,
                 anchor: Some(Anchor {
                     path: path.into(),
@@ -34262,11 +34443,12 @@ read eof || true
                 messages: vec![CommentMessage {
                     id: id.into(),
                     thread_id: format!("t-{id}"),
-                    origin: ThreadOrigin::GitHub,
+                    origin: ThreadOrigin::Remote,
                     author: Author::User,
                     body: id.into(),
                     created_at: at,
                     run: None,
+                    remote_id: None,
                     github_id: None,
                     node_id: None,
                     html_url: None,
@@ -35383,6 +35565,31 @@ read eof || true
         assert!(paths.lock().unwrap().is_empty(), "GitHub was not asked");
     }
 
+    #[tokio::test]
+    async fn a_confirmed_comment_settles_when_its_details_cannot_be_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _) = serve_by_method(|method, path, _| match (method, path) {
+            ("POST", "/repos/a/b/issues/8/comments") => {
+                ("201 Created", r#"{"id":920,"node_id":"IC_920"}"#.into())
+            }
+            _ => ("404 Not Found", "{}".into()),
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let issue = store_issue(&ctx, 8);
+        store_commented_discussion(&ctx, &issue);
+        open_issue_in_slot(&ctx, &issue);
+        post_issue_comment(&ctx, &issue.id, 9, "Thanks").await;
+        assert!(received.try_iter().any(|e| matches!(e,
+            Event::IssueCommentPosted { token: 9, result: Ok(comment), .. }
+                if comment.id == 920 && comment.body == "Thanks"
+        )));
+        assert!(kept_discussion(&ctx, &issue.id)
+            .unwrap()
+            .comments
+            .iter()
+            .any(|c| c.id == 920));
+    }
+
     /// A comment on an issue goes to the issue's own comments, is kept
     /// after the ones already there, and reaches the view and the next
     /// question's prompt as the issue's comments before the answer.
@@ -36006,6 +36213,7 @@ read eof || true
         let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
         let discussion = perch_github::Discussion {
+            comment_refs: Default::default(),
             viewer_can_update: false,
             node_id: String::new(),
             reactions: Default::default(),
@@ -37756,9 +37964,11 @@ read eof || true
         });
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let item = store_pull(&ctx, 7);
+        let row_id = perch_core::comments::remote_row_id(&item.id, 31);
+        let row = row_id.as_str();
         store_github_thread_state(&ctx, &item, false, true);
         let commit = |lines: &[&str]| crate::review::suggestion::Commit {
-            thread_id: "gh-31".into(),
+            thread_id: row.into(),
             path: "src/x.rs".into(),
             original: crate::review::suggestion::Original {
                 first: 2,
@@ -37775,7 +37985,7 @@ read eof || true
         assert!(
             matches!(
                 events.first(),
-                Some(Event::SuggestionCommitted { token: 5, thread_id, result: Ok(true), .. }) if thread_id == "gh-31"
+                Some(Event::SuggestionCommitted { token: 5, thread_id, result: Ok(true), .. }) if thread_id == row
             ),
             "{events:?}"
         );
@@ -37793,7 +38003,7 @@ read eof || true
         let kept = ctx
             .with_cache(|c| c.load_comment_threads(&item.id).unwrap())
             .unwrap();
-        assert!(kept.iter().any(|t| t.id == "gh-31" && t.resolved));
+        assert!(kept.iter().any(|t| t.id == row && t.resolved));
 
         sent.lock().unwrap().clear();
         commit_suggestion(&ctx, &item.id, 6, commit(&["x"])).await;
@@ -44424,6 +44634,7 @@ while True:
             id: "t-orch".into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -44439,6 +44650,7 @@ while True:
                 body: "why?".into(),
                 created_at: Timestamp::now(),
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,

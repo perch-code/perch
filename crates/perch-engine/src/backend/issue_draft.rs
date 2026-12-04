@@ -187,6 +187,7 @@ mod tests {
             author_avatar_url: String::new(),
             head_sha: "h".into(),
             head_ref: "fix".into(),
+            diff_refs: None,
             base_sha: "b".into(),
             base_ref: "main".into(),
             draft: false,

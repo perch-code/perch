@@ -1,0 +1,386 @@
+use crate::support::rest::{self, Response};
+use perch_core::{
+    CommentKind, CommentRef, DiscussionHandle, ForgeId, ItemKind, RemoteId, RepoKey, Side,
+    SubjectKey,
+};
+use perch_forge::{DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
+use perch_forge_github::{GitHub, GitHubForge};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+fn forge(base: &str) -> GitHubForge {
+    GitHubForge::new(
+        ForgeId::new("work").unwrap(),
+        "ghe.example",
+        Arc::new(GitHub::with_base_uri("fixture", base).unwrap()),
+    )
+}
+
+fn key() -> SubjectKey {
+    SubjectKey::new(
+        RepoKey::new("ghe.example", "octo/perch").unwrap(),
+        ItemKind::PullRequest,
+        9,
+    )
+}
+
+fn anchor() -> DiffAnchor {
+    DiffAnchor {
+        path: "src/my file.rs".into(),
+        old_path: None,
+        side: Side::Right,
+        start_line: Some(4),
+        line: Some(6),
+        start_side: Some(Side::Left),
+        opposite_line: None,
+        start_opposite_line: None,
+        commit_sha: "head".into(),
+        diff_refs: None,
+    }
+}
+
+fn comment(id: u64, body: &str) -> Value {
+    json!({"id":id,"node_id":format!("PRRC_{id}"),"user":{"login":"alice","avatar_url":"https://ghe.example/alice"},"body":body,"line":6,"side":"RIGHT","path":"src/my file.rs","created_at":"2026-10-01T10:00:00Z","html_url":format!("https://ghe.example/octo/perch/pull/9#discussion_r{id}")})
+}
+
+#[tokio::test]
+async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
+    let base = rest::route(|req| {
+        let data: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        let (status, body) = match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/repos/octo/perch/pulls/9/comments") => {
+                if data["in_reply_to"].is_null() {
+                    assert_eq!(
+                        data,
+                        json!({"body":"contract thread","path":"src/my file.rs","side":"RIGHT","line":6,"start_side":"LEFT","start_line":4,"commit_id":"head"})
+                    );
+                    ("201 Created", comment(12, "contract thread"))
+                } else {
+                    assert_eq!(data, json!({"in_reply_to":12,"body":"contract reply"}));
+                    ("201 Created", comment(24, "contract reply"))
+                }
+            }
+            ("GET", "/repos/octo/perch/pulls/9") => {
+                ("200 OK", json!({"node_id":"PR_9","body":"discussion"}))
+            }
+            ("GET", "/repos/octo/perch/pulls/9/comments?per_page=100&page=1") => {
+                let reply = |id, parent| {
+                    let mut note = comment(id, "reply");
+                    note["in_reply_to_id"] = json!(parent);
+                    note
+                };
+                (
+                    "200 OK",
+                    json!([
+                        comment(12, "contract thread"),
+                        reply(24, 12),
+                        reply(25, 24),
+                        reply(40, 39),
+                        reply(41, 40)
+                    ]),
+                )
+            }
+            (
+                "GET",
+                "/repos/octo/perch/issues/9/comments?per_page=100&page=1"
+                | "/repos/octo/perch/pulls/9/reviews?per_page=100&page=1"
+                | "/repos/octo/perch/issues/9/timeline?per_page=100&page=1",
+            ) => ("200 OK", json!([])),
+            ("POST", "/graphql") => {
+                let query = data["query"].as_str().unwrap();
+                let vars = &data["variables"];
+                let answer = if query.contains("reviewThreads") {
+                    json!({"repository":{"pull_request":{"review_threads":{"nodes":[{"id":"PRRT_4","comments":{"nodes":[{"database_id":12}]}},
+                        {"id":"PRRT_surviving","comments":{"nodes":[{"database_id":40}]}}],"page_info":{"has_next_page":false}}}}})
+                } else if query.contains("resolveReviewThread") {
+                    assert_eq!(vars["thread"], "PRRT_4");
+                    json!({"resolveReviewThread":{"thread":{"isResolved":true}}})
+                } else if query.contains("updatePullRequestReviewComment") {
+                    assert_eq!(vars["id"], "PRRC_24");
+                    json!({"updatePullRequestReviewComment":{"pullRequestReviewComment":{"body":vars["body"]}}})
+                } else if query.contains("deletePullRequestReviewComment") {
+                    assert_eq!(vars["id"], "PRRC_24");
+                    json!({"deletePullRequestReviewComment":{"clientMutationId":null}})
+                } else if query.contains("addReaction") || query.contains("removeReaction") {
+                    assert_eq!(vars["subject"], "PRRC_24");
+                    let field = if query.contains("addReaction") {
+                        "addReaction"
+                    } else {
+                        "removeReaction"
+                    };
+                    json!({field:{"subject":{"reactionGroups":[]}}})
+                } else {
+                    assert_eq!(
+                        vars["ids"],
+                        json!(["PR_9", "PRRC_12", "PRRC_24", "PRRC_25", "PRRC_40", "PRRC_41"])
+                    );
+                    json!({"nodes":vec![json!({});6]})
+                };
+                ("200 OK", json!({"data":answer}))
+            }
+            other => panic!("unexpected request {other:?}"),
+        };
+        Response::new(status, body.to_string())
+    });
+    let forge = forge(&base);
+    perch_forge_conformance::assert_discussion_write_contract(&forge, &key(), anchor()).await;
+    let mut read = forge.fetch_discussion(&key()).await.unwrap();
+    let check_parents = |read: &perch_core::Discussion| {
+        for (id, root, node) in [
+            (25, 12, "PRRT_4"),
+            (40, 40, "PRRT_surviving"),
+            (41, 40, "PRRT_surviving"),
+        ] {
+            let handle = read
+                .comment_ref(&key(), &format!("PRRC_{id}"), CommentKind::Line)
+                .unwrap()
+                .discussion
+                .unwrap();
+            assert_eq!(handle.root_comment_id, Some(root));
+            assert_eq!(
+                handle.discussion_id,
+                Some(RemoteId::new(format!("gh:node:{node}")))
+            );
+        }
+    };
+    check_parents(&read);
+    let expected = read
+        .comment_ref(&key(), "PRRC_12", CommentKind::Line)
+        .unwrap();
+    assert_eq!(
+        read.comment_ref(&key(), "gh:node:PRRC_12", CommentKind::Line),
+        Some(expected.clone())
+    );
+    let mut other = key();
+    other.number += 1;
+    assert!(read
+        .comment_ref(&other, "PRRC_12", CommentKind::Line)
+        .is_none());
+    read.comment_refs.clear();
+    check_parents(&read);
+    assert_eq!(
+        read.comment_ref(&key(), "PRRC_12", CommentKind::Line),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        read.comment_ref(&key(), "gh:node:PRRC_12", CommentKind::Line),
+        Some(expected)
+    );
+    read.review_comments[0].line = None;
+    read.review_comments[0].original_line = None;
+    assert_eq!(
+        read.comment_ref(&key(), "PRRC_12", CommentKind::Line)
+            .unwrap()
+            .kind,
+        CommentKind::FileComment
+    );
+    assert_eq!(
+        read.comment_ref(&key(), "PR_9", CommentKind::PullRequestBody)
+            .unwrap()
+            .comment_id
+            .as_str(),
+        "gh:node:PR_9"
+    );
+}
+
+#[tokio::test]
+async fn file_posts_and_confirmed_reviews_preserve_native_responses() {
+    let responses = vec![
+        Response::new("201 Created", comment(3, "file").to_string()),
+        Response::new(
+            "200 OK",
+            r#"{"id":14,"node_id":"PRR_14","user":{"login":"alice"},"body":"approved","state":"APPROVED"}"#,
+        ),
+    ];
+    let (base, requests) = rest::spawn(responses);
+    let forge = forge(&base);
+    let mut file = anchor();
+    file.line = None;
+    file.start_line = None;
+    file.start_side = None;
+    let posted = forge
+        .create_inline_comment(
+            &key(),
+            InlineCommentDraft {
+                anchor: file,
+                body: "file".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(posted.target.kind, CommentKind::FileComment);
+    let confirmed = forge
+        .submit_review(
+            &key(),
+            ReviewSubmission {
+                verdict: ReviewVerdict::Approve,
+                body: Some("approved".into()),
+                commit_sha: "head".into(),
+                comments: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.review.unwrap().id, 14);
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[0].body).unwrap(),
+        json!({"subject_type":"file","commit_id":"head","path":"src/my file.rs","body":"file"})
+    );
+    assert_eq!(requests[1].path, "/repos/octo/perch/pulls/9/reviews");
+}
+
+#[tokio::test]
+async fn a_rest_only_comment_is_resolved_before_a_node_mutation() {
+    let (base, requests) = rest::spawn(vec![
+        Response::new("200 OK", r#"{"id":3,"node_id":"IC_3"}"#),
+        Response::new("200 OK", r#"{"data":{"deleteIssueComment":{}}}"#),
+    ]);
+    let target = CommentRef {
+        subject: key(),
+        discussion: None,
+        comment_id: RemoteId::new("gh:rest:3"),
+        native_id: Some(3),
+        kind: CommentKind::Conversation,
+    };
+    forge(&base).delete_comment(&target).await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[0].path, "/repos/octo/perch/issues/comments/3");
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].body).unwrap()["variables"]["id"],
+        "IC_3"
+    );
+}
+
+#[tokio::test]
+async fn single_id_threads_resolve_the_missing_identity_in_the_same_pull() {
+    let threads = json!({"data":{"repository":{"pull_request":{"review_threads":{"nodes":[{"id":"PRRT_9","comments":{"nodes":[{"database_id":3}]}}],"page_info":{"has_next_page":false}}}}}});
+    let (base, requests) = rest::spawn(vec![
+        Response::new("200 OK", threads.to_string()),
+        Response::new(
+            "200 OK",
+            r#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#,
+        ),
+        Response::new("200 OK", threads.to_string()),
+        Response::new("201 Created", comment(15, "reply").to_string()),
+    ]);
+    let forge = forge(&base);
+    let mut thread = DiscussionHandle {
+        subject: key(),
+        discussion_id: Some(RemoteId::new("gh:rest:3")),
+        root_comment_id: None,
+    };
+    assert!(forge.set_discussion_resolved(&thread, true).await.unwrap());
+    thread.discussion_id = Some(RemoteId::new("gh:node:PRRT_9"));
+    let posted = forge.reply_to_discussion(&thread, "reply").await.unwrap();
+    assert_eq!(
+        posted.target.discussion.as_ref().unwrap().root_comment_id,
+        Some(3)
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].body).unwrap()["variables"]["thread"],
+        "PRRT_9"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[3].body).unwrap()["in_reply_to"],
+        3
+    );
+}
+
+#[tokio::test]
+async fn partial_creation_responses_preserve_the_remote_receipts() {
+    let (base, requests) = rest::spawn(vec![
+        Response::new(
+            "201 Created",
+            r#"{"id":17,"html_url":"https://ghe.example/x#issuecomment-17"}"#,
+        ),
+        Response::new(
+            "201 Created",
+            r#"{"id":18,"node_id":"PRRC_18","body":"as stored"}"#,
+        ),
+    ]);
+    let forge = forge(&base);
+    let posted = forge
+        .create_conversation_comment(&key(), "draft")
+        .await
+        .unwrap();
+    assert_eq!(posted.target.comment_id.as_str(), "gh:rest:17");
+    assert_eq!(posted.target.native_id, Some(17));
+    assert_eq!(posted.body, "draft");
+    assert!(posted.data.is_none());
+    let posted = forge
+        .create_inline_comment(
+            &key(),
+            InlineCommentDraft {
+                body: "line".into(),
+                anchor: anchor(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(posted.target.comment_id.as_str(), "gh:node:PRRC_18");
+    assert_eq!(posted.target.discussion.unwrap().root_comment_id, Some(18));
+    assert_eq!(posted.body, "as stored");
+    assert!(posted.data.is_none());
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_rest_comment_must_belong_to_the_requested_repository_and_subject_before_mutation() {
+    for (kind, field, uri) in [
+        (
+            CommentKind::Conversation,
+            "issue_url",
+            "https://ghe.example/api/v3/repos/octo/perch/issues/8",
+        ),
+        (
+            CommentKind::Line,
+            "pull_request_url",
+            "https://ghe.example/api/v3/repos/octo/perch/pulls/10",
+        ),
+        (
+            CommentKind::Conversation,
+            "issue_url",
+            "https://ghe.example/api/v3/repos/another/perch/issues/9",
+        ),
+        (
+            CommentKind::Line,
+            "pull_request_url",
+            "https://outside.example/api/v3/repos/octo/perch/pulls/9",
+        ),
+    ] {
+        let body = json!({"id":3,"node_id":"NODE_3",field:uri});
+        let (base, requests) = rest::spawn(vec![Response::new("200 OK", body.to_string())]);
+        let target = CommentRef {
+            subject: key(),
+            discussion: None,
+            comment_id: RemoteId::new("gh:rest:3"),
+            native_id: Some(3),
+            kind,
+        };
+        let error = forge(&base).delete_comment(&target).await.unwrap_err();
+        assert!(error.to_string().contains("another subject"), "{error}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    let (base, requests) = rest::spawn(vec![
+        Response::new(
+            "200 OK",
+            r#"{"id":3,"node_id":"PRRC_3","pull_request_url":"https://ghe.example/api/v3/repos/Octo/Perch/pulls/9"}"#,
+        ),
+        Response::new(
+            "200 OK",
+            r#"{"data":{"deletePullRequestReviewComment":{}}}"#,
+        ),
+    ]);
+    let target = CommentRef {
+        subject: key(),
+        discussion: None,
+        comment_id: RemoteId::new("gh:rest:3"),
+        native_id: Some(3),
+        kind: CommentKind::Line,
+    };
+    forge(&base).delete_comment(&target).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}

@@ -76,6 +76,53 @@ const JUST_READ: Duration = Duration::from_secs(5);
 /// answer says what the query cost.
 const COST_FIELD: &str = "perch_cost: rateLimit { cost }";
 
+/// A successful POST may return only a comment identity. Keep that receipt
+/// even when a proxy omits the fields needed for a full discussion row.
+pub(crate) enum CreatedComment<T> {
+    Full(T),
+    Receipt(CommentReceipt),
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct CommentReceipt {
+    pub id: u64,
+    #[serde(default)]
+    pub node_id: String,
+    pub body: Option<String>,
+    pub html_url: Option<String>,
+}
+
+impl<T> CreatedComment<T> {
+    fn decode<W: serde::de::DeserializeOwned>(
+        body: &str,
+        full: impl FnOnce(W) -> T,
+    ) -> Result<Self, Error> {
+        match serde_json::from_str(body) {
+            Ok(row) => Ok(Self::Full(full(row))),
+            Err(error) => {
+                let receipt: CommentReceipt =
+                    serde_json::from_str(body).map_err(|_| Error::Decode(error.to_string()))?;
+                if receipt.id == 0 {
+                    return Err(Error::Decode(
+                        "GitHub answered with an invalid created comment ID".into(),
+                    ));
+                }
+                Ok(Self::Receipt(receipt))
+            }
+        }
+    }
+
+    fn complete(self) -> Result<T, Error> {
+        match self {
+            Self::Full(value) => Ok(value),
+            Self::Receipt(receipt) => Err(Error::Decode(format!(
+                "GitHub created comment {} but omitted its details",
+                receipt.id
+            ))),
+        }
+    }
+}
+
 /// A request that sends a body, for [`GitHub::write`].
 #[derive(Debug, Clone, Copy)]
 enum Write {
@@ -936,7 +983,10 @@ impl GitHub {
         let body = self.finish_response(response, &[StatusCode::OK], &format!("POST {path}"))?;
         let review: ReviewPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(Review::from(review))
+        Ok(Review {
+            viewer_can_update: true,
+            ..Review::from(review)
+        })
     }
 
     /// Open a review thread on a line outside any review, against
@@ -950,6 +1000,18 @@ impl GitHub {
         commit_id: &str,
         comment: &ReviewCommentDraft,
     ) -> Result<ReviewComment, Error> {
+        self.create_review_comment_receipt(repo, number, commit_id, comment)
+            .await?
+            .complete()
+    }
+
+    pub(crate) async fn create_review_comment_receipt(
+        &self,
+        repo: &str,
+        number: u64,
+        commit_id: &str,
+        comment: &ReviewCommentDraft,
+    ) -> Result<CreatedComment<ReviewComment>, Error> {
         if commit_id.is_empty() || commit_id.trim() != commit_id {
             return Err(Error::Decode(
                 "pull request comment commit SHA is empty or invalid".into(),
@@ -979,6 +1041,19 @@ impl GitHub {
         path: &str,
         body: &str,
     ) -> Result<ReviewComment, Error> {
+        self.create_file_comment_receipt(repo, number, commit_id, path, body)
+            .await?
+            .complete()
+    }
+
+    pub(crate) async fn create_file_comment_receipt(
+        &self,
+        repo: &str,
+        number: u64,
+        commit_id: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<CreatedComment<ReviewComment>, Error> {
         if commit_id.is_empty() || commit_id.trim() != commit_id {
             return Err(Error::Decode(
                 "pull request comment commit SHA is empty or invalid".into(),
@@ -1015,6 +1090,18 @@ impl GitHub {
         comment_id: u64,
         body: &str,
     ) -> Result<ReviewComment, Error> {
+        self.reply_to_review_comment_receipt(repo, number, comment_id, body)
+            .await?
+            .complete()
+    }
+
+    pub(crate) async fn reply_to_review_comment_receipt(
+        &self,
+        repo: &str,
+        number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<CreatedComment<ReviewComment>, Error> {
         if body.trim().is_empty() {
             return Err(Error::Decode("a reply requires a body".into()));
         }
@@ -1043,7 +1130,7 @@ impl GitHub {
         repo: &str,
         number: u64,
         request: &R,
-    ) -> Result<ReviewComment, Error> {
+    ) -> Result<CreatedComment<ReviewComment>, Error> {
         let (owner, name) = self.repo_parts(repo)?;
         let path = format!("/repos/{owner}/{name}/pulls/{number}/comments");
         let _request_guard = self.api_permit().await;
@@ -1051,10 +1138,7 @@ impl GitHub {
         let response = self.write(Write::Post, &path, Some(request)).await?;
         let body =
             self.finish_response(response, &[StatusCode::CREATED], &format!("POST {path}"))?;
-        let comment: ReviewCommentPayload =
-            serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        // Its author may edit and delete it, as the reader now is.
-        Ok(ReviewComment {
+        CreatedComment::decode(&body, |comment: ReviewCommentPayload| ReviewComment {
             viewer_can_delete: true,
             viewer_can_update: true,
             ..ReviewComment::from(comment)
@@ -1071,6 +1155,17 @@ impl GitHub {
         number: u64,
         body: &str,
     ) -> Result<IssueComment, Error> {
+        self.create_issue_comment_receipt(repo, number, body)
+            .await?
+            .complete()
+    }
+
+    pub(crate) async fn create_issue_comment_receipt(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<CreatedComment<IssueComment>, Error> {
         if body.trim().is_empty() {
             return Err(Error::Decode("a comment requires a body".into()));
         }
@@ -1089,10 +1184,7 @@ impl GitHub {
             .await?;
         let body =
             self.finish_response(response, &[StatusCode::CREATED], &format!("POST {path}"))?;
-        let comment: IssueCommentPayload =
-            serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        // Its author may edit and delete it, as the reader now is.
-        Ok(IssueComment {
+        CreatedComment::decode(&body, |comment: IssueCommentPayload| IssueComment {
             viewer_can_delete: true,
             viewer_can_update: true,
             ..IssueComment::from(comment)
@@ -1642,6 +1734,73 @@ impl GitHub {
         let data: ReactionMutationData = self.graphql(&payload, "react").await?;
         data.into_reactions()
             .ok_or_else(|| Error::Decode("GitHub answered the reaction without its subject".into()))
+    }
+
+    /// GitHub's REST list and GraphQL mutations identify the same comment differently.
+    pub(crate) async fn comment_node_id(
+        &self,
+        key: &perch_core::SubjectKey,
+        place: CommentPlace,
+        id: u64,
+    ) -> Result<String, Error> {
+        let repo = self.repo_slug(key.repo.as_str())?;
+        let path = match place {
+            CommentPlace::Conversation => format!("issues/comments/{id}"),
+            CommentPlace::Line | CommentPlace::FileComment => format!("pulls/comments/{id}"),
+            CommentPlace::Review => format!("pulls/{}/reviews/{id}", key.number),
+            CommentPlace::IssueBody => format!("issues/{}", key.number),
+            CommentPlace::PullRequestBody => format!("pulls/{}", key.number),
+        };
+        #[derive(serde::Deserialize)]
+        struct Node {
+            id: u64,
+            node_id: String,
+            issue_url: Option<String>,
+            pull_request_url: Option<String>,
+        }
+        let body = self.get_text(&format!("/repos/{repo}/{path}")).await?;
+        let node: Node = serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        if node.id != id {
+            return Err(Error::Decode(
+                "GitHub returned another node for the database ID".into(),
+            ));
+        }
+        // The comment lookup endpoint is repository-wide. Verify the parent
+        // returned by GitHub before using its GraphQL ID in a mutation.
+        for (link, collection) in [(node.issue_url, "issues"), (node.pull_request_url, "pulls")] {
+            let Some(link) = link else { continue };
+            let parent = url::Url::parse(&link)
+                .map_err(|_| Error::Decode("invalid GitHub comment parent URL".into()))?;
+            let path = format!("/repos/{repo}/{collection}/{}", key.number);
+            // Proxies can return either the configured API URL or the
+            // repository host's canonical public/Enterprise API URL.
+            let canonical = if key.repo.host().eq_ignore_ascii_case(GITHUB_COM) {
+                "https://api.github.com".to_string()
+            } else {
+                format!("https://{}/api/v3", key.repo.host())
+            };
+            let canonical = url::Url::parse(&canonical)
+                .map_err(|_| Error::Decode("invalid GitHub repository host".into()))?;
+            let belongs = [&self.api_url, &canonical].iter().any(|base| {
+                parent.origin() == base.origin()
+                    && parent
+                        .path()
+                        .strip_prefix(base.path().trim_end_matches('/'))
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(&path))
+            });
+            if !belongs
+                || !parent.username().is_empty()
+                || parent.password().is_some()
+                || parent.query().is_some()
+                || parent.fragment().is_some()
+                || (collection == "pulls" && key.kind != perch_core::ItemKind::PullRequest)
+            {
+                return Err(Error::Decode(
+                    "GitHub returned a comment on another subject".into(),
+                ));
+            }
+        }
+        Ok(node.node_id)
     }
 
     /// Delete a comment on GitHub, for good, by its GraphQL id: one in

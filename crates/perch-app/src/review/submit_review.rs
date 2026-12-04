@@ -761,21 +761,27 @@ fn can_submit(state: ReviewState) -> bool {
     review_body_is_valid(
         state.submit_review_event.get(),
         &state.submit_review_draft.get(),
-        !state.comment_threads.with(|threads| {
+        state.comment_threads.with(|threads| {
             threads
                 .iter()
-                .all(|t| t.messages.iter().all(|m| !m.is_draft()))
+                .any(|thread| thread.messages.iter().any(|message| message.is_draft()))
         }),
+        state.submit_review_summary_posted.get(),
     )
 }
 
 /// Approve needs nothing. Comment needs a summary or a draft on a line.
 /// Request changes needs a summary.
-fn review_body_is_valid(event: PullReviewEvent, body: &str, has_drafts: bool) -> bool {
+fn review_body_is_valid(
+    event: PullReviewEvent,
+    body: &str,
+    has_drafts: bool,
+    summary_posted: bool,
+) -> bool {
     match event {
         PullReviewEvent::Approve => true,
         PullReviewEvent::Comment => has_drafts || !body.trim().is_empty(),
-        PullReviewEvent::RequestChanges => !body.trim().is_empty(),
+        PullReviewEvent::RequestChanges => summary_posted || !body.trim().is_empty(),
     }
 }
 
@@ -790,7 +796,12 @@ fn submit(state: ReviewState, backend: &Backend) {
             .iter()
             .any(|t| t.messages.iter().any(|m| m.is_draft()))
     });
-    if !review_body_is_valid(event, &body, has_drafts) {
+    if !review_body_is_valid(
+        event,
+        &body,
+        has_drafts,
+        state.submit_review_summary_posted.get_untracked(),
+    ) {
         state.submit_review_error.set(Some(match event {
             PullReviewEvent::Comment => "Write a comment before submitting.".into(),
             PullReviewEvent::RequestChanges => {
@@ -955,6 +966,7 @@ mod tests {
             deletions: 0,
             changed_files: 1,
             repo: "acme/repo".parse().unwrap(),
+            diff_refs: None,
             head_repo: Some("acme/repo".parse().unwrap()),
             updated_at: None,
             review_requested: true,
@@ -1001,32 +1013,72 @@ mod tests {
         assert!(!review_body_is_valid(
             PullReviewEvent::Comment,
             " \n",
+            false,
             false
         ));
         assert!(review_body_is_valid(
             PullReviewEvent::Comment,
             "Looks good overall",
+            false,
             false
         ));
-        assert!(review_body_is_valid(PullReviewEvent::Approve, "", false));
+        assert!(review_body_is_valid(
+            PullReviewEvent::Approve,
+            "",
+            false,
+            false
+        ));
         assert!(!review_body_is_valid(
             PullReviewEvent::RequestChanges,
             "",
+            false,
             false
         ));
         assert!(review_body_is_valid(
             PullReviewEvent::RequestChanges,
             "Please cover the failure path",
+            false,
             false
         ));
         // Drafts on lines are a comment review's content; a request for
         // changes still says what to change.
-        assert!(review_body_is_valid(PullReviewEvent::Comment, "", true));
+        assert!(review_body_is_valid(
+            PullReviewEvent::Comment,
+            "",
+            true,
+            false
+        ));
         assert!(!review_body_is_valid(
             PullReviewEvent::RequestChanges,
             "",
-            true
+            true,
+            false
         ));
+    }
+
+    #[test]
+    fn retrying_a_partial_verdict_leaves_the_confirmed_summary_on_the_forge() {
+        let _root = TestRoot::new();
+        let state = review_state();
+        state.submit_review_draft.set("Needs tests".into());
+        state
+            .submit_review_event
+            .set(PullReviewEvent::RequestChanges);
+        state.begin_submit_review(14);
+        state.finish_submit_review(
+            14,
+            None,
+            crate::review::model::ReviewFormOutcome::Partial {
+                summary_posted: true,
+                reason: "Could not submit verdict".into(),
+            },
+        );
+        let (backend, mut commands) = Backend::recording();
+        assert!(can_submit(state));
+        submit(state, &backend);
+        assert!(
+            matches!(next_command(&mut commands),Ok(crate::backend::Command::SubmitPullRequestReview { event:PullReviewEvent::RequestChanges, body,..}) if body.is_empty())
+        );
     }
 
     #[test]
@@ -1047,7 +1099,8 @@ mod tests {
         CommentThread {
             id: id.into(),
             worktree_id: "item-42".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
+            remote_id: None,
             github_id: root,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -1064,11 +1117,12 @@ mod tests {
             messages: vec![CommentMessage {
                 id: format!("{id}-d1"),
                 thread_id: id.into(),
-                origin: ThreadOrigin::GitHub,
+                origin: ThreadOrigin::Remote,
                 author: Author::User,
                 body: body.into(),
                 created_at: at,
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -1564,7 +1618,10 @@ mod tests {
         assert!(state.finish_submit_review(
             attempt,
             Some(accepted),
-            Some("Posted the review. 1 reply did not post: boom.".into()),
+            crate::review::model::ReviewFormOutcome::Partial {
+                reason: "Posted the review. 1 reply did not post: boom.".into(),
+                summary_posted: true,
+            },
         ));
         harness.rebuild();
         harness.paint();

@@ -27,6 +27,7 @@ use perch_core::RepoKey;
 mod history_store;
 mod item_changes;
 mod migration_backup;
+mod migration_comments;
 mod migration_repo_keys;
 mod notification_ids;
 mod review_store;
@@ -73,7 +74,8 @@ pub fn notifications_cursor_key(forge_id: &str) -> String {
 /// item lookups, work grants and language server trust. Schemas 13 through 23
 /// migrate in place so local conversations and agent history are never
 /// discarded.
-pub const SCHEMA_VERSION: u32 = 43;
+/// Version 44 keys remote comments and discussions within their item.
+pub const SCHEMA_VERSION: u32 = 44;
 
 const DESCRIPTION_REWRITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS description_rewrites (
@@ -165,6 +167,8 @@ pub struct DraftRow {
     /// The root comment on GitHub the draft replies to. `None` for a
     /// thread the draft opens.
     pub thread_github_id: Option<u64>,
+    pub thread_remote_id: Option<perch_core::RemoteId>,
+    pub thread_node_id: Option<String>,
     pub anchor: Option<Anchor>,
     pub body: String,
     pub thread_created_at: Timestamp,
@@ -592,6 +596,7 @@ fn initialize_schema(
         tx.execute_batch(ITEM_IDENTITY_INDEXES)?;
         tx.execute_batch(RUN_SCHEMA)?;
         tx.execute_batch(review_store::REVIEW_SCHEMA)?;
+        migration_comments::migrate(&tx)?;
         tx.execute_batch(GRANT_SCHEMA)?;
         tx.execute_batch(ACTIVITY_SCHEMA)?;
         tx.execute_batch(LSP_TRUST_SCHEMA)?;
@@ -648,9 +653,13 @@ fn initialize_schema(
             40 => add_worktree_summary(&tx)?,
             41 => add_multi_forge_columns(&tx)?,
             42 => migration_repo_keys::migrate(&tx)?,
+            43 => migration_comments::migrate(&tx)?,
             other => return Err(CacheError::UnsupportedSchema { found: other }),
         }
         from += 1;
+    }
+    if version <= 20 {
+        ingest_legacy_discussions(&tx)?;
     }
     tx.execute(
         "UPDATE meta SET value=?1 WHERE key='schema_version'",
@@ -886,12 +895,26 @@ fn migrate_16_to_17(tx: &Transaction<'_>) -> Result<(), CacheError> {
     Ok(())
 }
 
-/// Schema 21 projects stored discussions into thread rows. File-level comments
-/// in that representation embed a GitHub blob permalink in their message.
+/// Project file comments using a permalink under the same repository as the
+/// comment itself. The forge's web base can include a self-hosted subpath.
 fn cached_review_threads(discussion: &Discussion, item_id: &str, head: &str) -> Vec<CommentThread> {
     comments::project_review_threads(discussion, item_id, head, |comment, head| {
-        let (repo, _) = comment.html_url.rsplit_once("/pull/")?;
-        comments::anchor_from_permalink(comment, head, &format!("{repo}/blob/"))
+        let (repo, browse) =
+            if let Some((repo, _)) = comment.html_url.rsplit_once("/-/merge_requests/") {
+                (repo, "/-/blob/")
+            } else if let Some((repo, _)) = comment.html_url.rsplit_once("/pull-requests/") {
+                (
+                    repo,
+                    if repo.contains("/projects/") && repo.contains("/repos/") {
+                        "/browse/"
+                    } else {
+                        "/src/"
+                    },
+                )
+            } else {
+                (comment.html_url.rsplit_once("/pull/")?.0, "/blob/")
+            };
+        comments::anchor_from_permalink(comment, head, &format!("{repo}{browse}"))
     })
 }
 
@@ -918,6 +941,12 @@ fn migrate_20_to_21(tx: &Transaction<'_>) -> Result<(), CacheError> {
             )?;
         }
     }
+    Ok(())
+}
+
+// Old caches without projected threads are populated after all schema steps,
+// when ingestion can use the current scoped IDs and columns.
+fn ingest_legacy_discussions(tx: &Transaction<'_>) -> Result<(), CacheError> {
     let discussions = {
         let mut stmt = tx.prepare("SELECT item_id, json FROM discussions")?;
         let rows = stmt.query_map([], |row| {
@@ -1157,38 +1186,107 @@ fn sql_ts_key(col: &str) -> String {
     )
 }
 
+fn stored_remote(
+    id: Option<&perch_core::RemoteId>,
+    native: Option<u64>,
+    node: Option<&str>,
+) -> Option<String> {
+    id.map(ToString::to_string)
+        .or_else(|| {
+            node.and_then(comments::legacy_comment_node)
+                .map(|r| r.to_string())
+        })
+        .or_else(|| native.map(|n| format!("gh:rest:{n}")))
+}
+
+fn discussion_remote(value: Option<String>) -> Option<perch_core::RemoteId> {
+    value
+        .filter(|v| !v.starts_with("gh:rest:"))
+        .map(perch_core::RemoteId::new)
+}
+
+/// Replace the provider's projection for one item. An existing caller-owned
+/// transaction includes these writes; standalone callers get one transaction.
 pub fn ingest_review_threads(
     conn: &Connection,
     item_id: &str,
     incoming: &[CommentThread],
 ) -> Result<(), CacheError> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        ingest_review_threads_on(&tx, item_id, incoming)?;
+        tx.commit()?;
+        return Ok(());
+    }
+    ingest_review_threads_on(conn, item_id, incoming)
+}
+
+fn ingest_review_threads_on(
+    conn: &Connection,
+    item_id: &str,
+    incoming: &[CommentThread],
+) -> Result<(), CacheError> {
     let roots: HashSet<u64> = incoming.iter().filter_map(|t| t.github_id).collect();
+    let mut seen_threads = HashSet::new();
+    let mut seen_messages = HashSet::new();
     let existing_created = sql_ts_key("comment_threads.created_at");
     let excluded_created = sql_ts_key("excluded.created_at");
     let upsert_thread_sql = format!(
         "INSERT INTO comment_threads
          (id, worktree_id, origin, github_id, path, start_line, line, side, commit_sha,
-          outdated, resolved, created_at, node_id, can_resolve)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+          outdated, resolved, created_at, node_id, can_resolve, remote_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET
-            worktree_id=excluded.worktree_id, origin=excluded.origin,
+            origin=excluded.origin,
             github_id=excluded.github_id, path=excluded.path,
             start_line=excluded.start_line, line=excluded.line, side=excluded.side,
             commit_sha=excluded.commit_sha,
-            outdated=CASE WHEN excluded.node_id IS NOT NULL OR comment_threads.node_id IS NULL THEN excluded.outdated ELSE comment_threads.outdated END,
-            resolved=CASE WHEN excluded.node_id IS NOT NULL THEN excluded.resolved ELSE comment_threads.resolved END,
+            outdated=CASE WHEN excluded.node_id IS NOT NULL OR excluded.remote_id NOT LIKE 'gh:rest:%' OR comment_threads.node_id IS NULL THEN excluded.outdated ELSE comment_threads.outdated END,
+            resolved=CASE WHEN excluded.node_id IS NOT NULL OR excluded.remote_id NOT LIKE 'gh:rest:%' THEN excluded.resolved ELSE comment_threads.resolved END,
             created_at=CASE WHEN {existing_created} <= {excluded_created} THEN comment_threads.created_at ELSE excluded.created_at END,
             node_id=COALESCE(excluded.node_id, comment_threads.node_id),
-            can_resolve=CASE WHEN excluded.node_id IS NOT NULL THEN excluded.can_resolve ELSE comment_threads.can_resolve END"
+            can_resolve=CASE WHEN excluded.node_id IS NOT NULL OR excluded.remote_id NOT LIKE 'gh:rest:%' THEN excluded.can_resolve ELSE comment_threads.can_resolve END,
+            remote_id=CASE WHEN excluded.remote_id LIKE 'gh:rest:%' AND excluded.github_id = comment_threads.github_id
+                THEN COALESCE(comment_threads.remote_id,excluded.remote_id) ELSE excluded.remote_id END
+         WHERE comment_threads.worktree_id=excluded.worktree_id"
     );
     for thread in incoming {
+        if thread.worktree_id != item_id {
+            return Err(CacheError::Corrupt(
+                "remote thread belongs to another item".into(),
+            ));
+        }
+        let remote = stored_remote(
+            thread.remote_id.as_ref(),
+            thread.github_id,
+            thread.node_id.as_deref(),
+        );
+        let remote =
+            remote.ok_or_else(|| CacheError::Corrupt("remote thread has no identity".into()))?;
         let anchor = thread.anchor.as_ref();
-        let thread_id = match thread.github_id {
-            Some(github_id) => thread_row_for_root(conn, item_id, github_id, &roots)?
-                .unwrap_or_else(|| thread.id.clone()),
-            None => thread.id.clone(),
-        };
-        conn.execute(
+        let mut existing = conn
+            .query_row(
+                "SELECT id FROM comment_threads WHERE worktree_id=?1 AND
+                (remote_id=?2 OR github_id=?3) ORDER BY remote_id=?2 DESC LIMIT 1",
+                params![item_id, remote, thread.github_id.map(|n| n.to_string())],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        // When a root disappears, the surviving reply becomes the root. Keep
+        // the same thread row, including drafts and private replies under it.
+        if existing.is_none() {
+            if let Some(root) = thread.github_id {
+                let holding = conn.query_row(
+                    "SELECT t.id,t.github_id FROM comment_threads t JOIN comment_messages m ON t.id=m.thread_id
+                     WHERE m.worktree_id=?1 AND m.github_id=?2", params![item_id,root.to_string()],
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
+                existing = holding
+                    .filter(|(_, n)| !github_id_of(n.clone()).is_some_and(|n| roots.contains(&n)))
+                    .map(|(id, _)| id);
+            }
+        }
+        let thread_id = existing.unwrap_or_else(|| thread.id.clone());
+        let changed = conn.execute(
             &upsert_thread_sql,
             params![
                 thread_id,
@@ -1205,27 +1303,42 @@ pub fn ingest_review_threads(
                 format_timestamp(thread.created_at),
                 thread.node_id,
                 thread.can_resolve as i64,
+                remote,
             ],
         )?;
+        if changed != 1 {
+            return Err(CacheError::Corrupt(
+                "remote thread belongs to another item".into(),
+            ));
+        }
+        seen_threads.insert(thread_id.clone());
         for message in &thread.messages {
-            let posted: Option<String> = match message.github_id {
-                Some(github_id) => conn
-                    .query_row(
-                        "SELECT m.id FROM comment_messages m
-                         JOIN comment_threads t ON t.id = m.thread_id
-                         WHERE t.worktree_id = ?1 AND m.github_id = ?2",
-                        params![item_id, github_id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-                None => None,
-            };
+            if message.thread_id != thread.id {
+                return Err(CacheError::Corrupt(
+                    "projected comment belongs to another thread".into(),
+                ));
+            }
+            let remote = stored_remote(
+                message.remote_id.as_ref(),
+                message.github_id,
+                message.node_id.as_deref(),
+            )
+            .ok_or_else(|| CacheError::Corrupt("remote comment has no identity".into()))?;
+            let posted = conn
+                .query_row(
+                    "SELECT id FROM comment_messages WHERE worktree_id=?1 AND
+                     (remote_id=?2 OR github_id=?3) ORDER BY remote_id=?2 DESC LIMIT 1",
+                    params![item_id, remote, message.github_id.map(|n| n.to_string())],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
             if let Some(id) = posted {
                 conn.execute(
-                    "UPDATE comment_messages
-                     SET thread_id = ?2, body = ?3, node_id = ?4, html_url = ?5,
-                         diff_hunk = ?6, reactions_json = ?7
-                     WHERE id = ?1",
+                    "UPDATE comment_messages SET thread_id=?2,body=?3,node_id=coalesce(?4,node_id),html_url=?5,
+                    diff_hunk=?6,reactions_json=?7,
+                    remote_id=CASE WHEN ?8 LIKE 'gh:rest:%' AND github_id=?9 THEN coalesce(remote_id,?8) ELSE ?8 END,
+                    github_id=coalesce(?9,github_id)
+                    WHERE id=?1 AND worktree_id=?10",
                     params![
                         id,
                         thread_id,
@@ -1234,160 +1347,54 @@ pub fn ingest_review_threads(
                         message.html_url,
                         message.diff_hunk,
                         reactions_json(&message.reactions),
+                        remote,
+                        message.github_id.map(|n| n.to_string()),
+                        item_id
                     ],
                 )?;
-                continue;
+                seen_messages.insert(id);
+            } else {
+                let mut inserted = message.clone();
+                inserted.thread_id.clone_from(&thread_id);
+                insert_comment_message_row(conn, &inserted)?;
+                seen_messages.insert(inserted.id);
             }
-            let (kind, author) = comments::sql::author_columns(&message.author);
-            conn.execute(
-                "INSERT INTO comment_messages
-                 (id, thread_id, origin, github_id, author_kind, author, author_model, body,
-                  run_id, created_at, node_id, html_url, diff_hunk, reactions_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(id) DO UPDATE SET
-                    thread_id=excluded.thread_id, origin=excluded.origin,
-                    github_id=excluded.github_id, author_kind=excluded.author_kind,
-                    author=excluded.author, body=excluded.body, created_at=excluded.created_at,
-                    node_id=excluded.node_id, html_url=excluded.html_url,
-                    diff_hunk=excluded.diff_hunk, reactions_json=excluded.reactions_json",
-                params![
-                    message.id,
-                    thread_id,
-                    message.origin.name(),
-                    message.github_id.map(|id| id.to_string()),
-                    kind,
-                    author,
-                    message.body,
-                    message.created_at.to_string(),
-                    message.node_id,
-                    message.html_url,
-                    message.diff_hunk,
-                    reactions_json(&message.reactions),
-                ],
-            )?;
         }
     }
-
-    // What is on GitHub is known by its id there, not by its row's.
-    let keep: HashSet<u64> = incoming
-        .iter()
-        .flat_map(|t| t.messages.iter().filter_map(|m| m.github_id))
-        .collect();
-    for id in stale_message_rows(conn, item_id, &keep)? {
-        conn.execute("DELETE FROM comment_messages WHERE id = ?1", params![id])?;
-    }
-    // A review finding's thread stays whatever went from under it: the
-    // finding, and its history, would go with the row.
-    conn.execute(
-        "DELETE FROM comment_threads
-         WHERE worktree_id = ?1 AND origin = 'github'
-           AND NOT EXISTS (SELECT 1 FROM comment_messages WHERE thread_id = comment_threads.id)
-           AND NOT EXISTS (SELECT 1 FROM review_findings WHERE thread_id = comment_threads.id)",
-        params![item_id],
-    )?;
-
-    for id in stale_thread_rows(conn, item_id, &roots)? {
+    let stale = |table: &str, kept: &HashSet<String>| -> Result<Vec<String>, CacheError> {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM {table} WHERE worktree_id=?1 AND remote_id IS NOT NULL"
+        ))?;
+        let rows = stmt.query_map([item_id], |r| r.get::<_, String>(0))?;
+        Ok(rows
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|id| !kept.contains(id))
+            .collect())
+    };
+    for id in stale("comment_messages", &seen_messages)? {
         conn.execute(
-            "UPDATE comment_threads SET github_id = NULL, node_id = NULL, can_resolve = 0
-             WHERE id = ?1",
-            params![id],
+            "DELETE FROM comment_messages WHERE worktree_id=?1 AND id=?2",
+            params![item_id, id],
         )?;
     }
-    // A thread with nothing bound for GitHub under it any more carries no
-    // destination of its own: the messages do.
     conn.execute(
-        "UPDATE comment_threads SET origin = 'local'
-         WHERE worktree_id = ?1 AND origin = 'github' AND github_id IS NULL
-           AND NOT EXISTS (SELECT 1 FROM comment_messages
-                           WHERE thread_id = comment_threads.id AND origin = 'github')",
-        params![item_id],
+        "DELETE FROM comment_threads WHERE worktree_id=?1 AND origin='github'
+         AND NOT EXISTS (SELECT 1 FROM comment_messages WHERE thread_id=comment_threads.id)
+         AND NOT EXISTS (SELECT 1 FROM review_findings WHERE thread_id=comment_threads.id)",
+        [item_id],
     )?;
-    Ok(())
-}
-
-/// The row of the thread whose root is comment `github_id`, when the
-/// cache has one: the thread pointing at it, else the thread holding it
-/// as a message, a reply whose own root is gone from GitHub, unless that
-/// thread is still another incoming root's. `None` when the comment is
-/// new here.
-fn thread_row_for_root(
-    conn: &Connection,
-    item_id: &str,
-    github_id: u64,
-    roots: &HashSet<u64>,
-) -> Result<Option<String>, CacheError> {
-    let pointing: Option<String> = conn
-        .query_row(
-            "SELECT id FROM comment_threads WHERE worktree_id = ?1 AND github_id = ?2",
-            params![item_id, github_id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if pointing.is_some() {
-        return Ok(pointing);
+    for id in stale("comment_threads", &seen_threads)? {
+        conn.execute(
+            "UPDATE comment_threads SET github_id=NULL,remote_id=NULL,node_id=NULL,can_resolve=0
+             WHERE worktree_id=?1 AND id=?2",
+            params![item_id, id],
+        )?;
     }
-    let holding: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT t.id, t.github_id FROM comment_threads t
-             JOIN comment_messages m ON m.thread_id = t.id
-             WHERE t.worktree_id = ?1 AND m.github_id = ?2",
-            params![item_id, github_id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    Ok(holding
-        .filter(|(_, root)| !is_kept(root, roots))
-        .map(|(id, _)| id))
-}
-
-/// Whether a `github_id` column names a comment among `keep`.
-fn is_kept(column: &Option<String>, keep: &HashSet<u64>) -> bool {
-    github_id_of(column.clone()).is_some_and(|id| keep.contains(&id))
-}
-
-/// The rows of comments on GitHub under `item_id` whose comment is not
-/// among `keep`, the ids GitHub still lists: what a refresh deletes.
-fn stale_message_rows(
-    conn: &Connection,
-    item_id: &str,
-    keep: &HashSet<u64>,
-) -> Result<Vec<String>, CacheError> {
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.github_id FROM comment_messages m
-         JOIN comment_threads t ON t.id = m.thread_id
-         WHERE t.worktree_id = ?1 AND m.origin = 'github' AND m.github_id IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![item_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })?;
-    Ok(rows
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(_, github_id)| !is_kept(github_id, keep))
-        .map(|(id, _)| id)
-        .collect())
-}
-
-/// The rows of threads under `item_id` pointing at a root comment not
-/// among `keep`, the roots GitHub still lists: what a refresh unpoints.
-fn stale_thread_rows(
-    conn: &Connection,
-    item_id: &str,
-    keep: &HashSet<u64>,
-) -> Result<Vec<String>, CacheError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, github_id FROM comment_threads
-         WHERE worktree_id = ?1 AND origin = 'github' AND github_id IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![item_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })?;
-    Ok(rows
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(_, github_id)| !is_kept(github_id, keep))
-        .map(|(id, _)| id)
-        .collect())
+    conn.execute("UPDATE comment_threads SET origin='local'
+        WHERE worktree_id=?1 AND origin='github' AND remote_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM comment_messages WHERE thread_id=comment_threads.id AND origin='github')", [item_id])?;
+    Ok(())
 }
 
 /// The reactions column: the groups as JSON, or nothing when there are
@@ -2684,7 +2691,7 @@ fn remove_draft_on(conn: &Connection, message_id: &str) -> Result<(), CacheError
     let thread_id: Option<String> = conn
         .query_row(
             "SELECT thread_id FROM comment_messages
-             WHERE id = ?1 AND origin = 'github' AND github_id IS NULL AND author_kind = 'user'",
+             WHERE id = ?1 AND origin = 'github' AND remote_id IS NULL AND author_kind = 'user'",
             params![message_id],
             |row| row.get(0),
         )
@@ -2697,7 +2704,7 @@ fn remove_draft_on(conn: &Connection, message_id: &str) -> Result<(), CacheError
         params![message_id],
     )?;
     let on_its_way: bool = conn.query_row(
-        "SELECT origin = 'github' AND github_id IS NULL FROM comment_threads WHERE id = ?1",
+        "SELECT origin = 'github' AND remote_id IS NULL FROM comment_threads WHERE id = ?1",
         params![thread_id],
         |row| row.get(0),
     )?;
@@ -2743,7 +2750,7 @@ fn mark_draft_posted_on(
     let thread_id: Option<String> = conn
         .query_row(
             "SELECT thread_id FROM comment_messages
-             WHERE id = ?1 AND origin = 'github' AND github_id IS NULL AND author_kind = 'user'",
+             WHERE id = ?1 AND origin = 'github' AND remote_id IS NULL AND author_kind = 'user'",
             params![message_id],
             |row| row.get(0),
         )
@@ -2751,23 +2758,232 @@ fn mark_draft_posted_on(
     let Some(thread_id) = thread_id else {
         return Err(CacheError::Corrupt(format!("no draft {message_id}")));
     };
-    conn.execute(
-        "UPDATE comment_messages
-         SET github_id = ?2, node_id = ?3, html_url = ?4, diff_hunk = ?5
-         WHERE id = ?1",
+    let item_id: String = conn.query_row(
+        "SELECT worktree_id FROM comment_threads WHERE id=?1",
+        [&thread_id],
+        |r| r.get(0),
+    )?;
+    let remote = stored_remote(None, Some(comment.id), Some(&comment.node_id)).unwrap();
+    mark_receipt(
+        conn,
+        &item_id,
+        message_id,
+        Receipt {
+            comment_id: &perch_core::RemoteId::new(remote),
+            native: Some(comment.id),
+            discussion: None,
+            detail: Some(comment),
+            url: Some(&comment.html_url),
+        },
+        set_thread_github_id,
+    )
+}
+
+fn check_receipt_subject(
+    conn: &Connection,
+    item_id: &str,
+    target: &perch_core::CommentRef,
+) -> Result<(), CacheError> {
+    if target.comment_id.is_empty()
+        || target.discussion.as_ref().is_some_and(|d| {
+            d.subject != target.subject
+                || d.discussion_id
+                    .as_ref()
+                    .is_some_and(perch_core::RemoteId::is_empty)
+        })
+    {
+        return Err(CacheError::Corrupt("invalid posted comment handle".into()));
+    }
+    let belongs: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND subject_repo=?2 COLLATE NOCASE
+         AND subject_kind=?3 AND subject_number=?4)",
         params![
+            item_id,
+            target.subject.repo.canonical(),
+            target.subject.kind.column(),
+            target.subject.number
+        ],
+        |r| r.get(0),
+    )?;
+    if !belongs {
+        return Err(CacheError::Corrupt(
+            "posted comment belongs to another subject".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct Receipt<'a> {
+    comment_id: &'a perch_core::RemoteId,
+    native: Option<u64>,
+    discussion: Option<&'a perch_core::DiscussionHandle>,
+    detail: Option<&'a perch_core::ReviewComment>,
+    url: Option<&'a str>,
+}
+
+impl<'a> Receipt<'a> {
+    fn new(
+        target: &'a perch_core::CommentRef,
+        detail: Option<&'a perch_core::ReviewComment>,
+        url: Option<&'a str>,
+    ) -> Self {
+        Self {
+            comment_id: &target.comment_id,
+            native: target.native_id,
+            discussion: target.discussion.as_ref(),
+            detail,
+            url,
+        }
+    }
+}
+
+fn mark_receipt(
+    conn: &Connection,
+    item_id: &str,
+    message_id: &str,
+    receipt: Receipt<'_>,
+    opens: bool,
+) -> Result<(), CacheError> {
+    let Receipt {
+        comment_id,
+        native,
+        discussion,
+        detail,
+        url,
+    } = receipt;
+    let thread: String = conn
+        .query_row(
+            "SELECT thread_id FROM comment_messages WHERE worktree_id=?1 AND id=?2
+         AND origin='github' AND author_kind='user'",
+            params![item_id, message_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| CacheError::Corrupt(format!("no draft {message_id} on item {item_id}")))?;
+    if native.zip(detail).is_some_and(|(id, c)| id != c.id) {
+        return Err(CacheError::Corrupt(
+            "posted comment detail does not match its handle".into(),
+        ));
+    }
+    let native = native.or(detail.map(|c| c.id));
+    let disc = discussion.and_then(|d| d.discussion_id.as_ref());
+    let root = discussion
+        .and_then(|d| d.root_comment_id)
+        .or(if opens { native } else { None });
+    if opens && root.zip(native).is_some_and(|(root, note)| root != note) {
+        return Err(CacheError::Corrupt(
+            "posted root belongs to a different thread".into(),
+        ));
+    }
+    let source = conn
+        .query_row(
+            "SELECT id,thread_id,author_kind FROM comment_messages
+         WHERE worktree_id=?1 AND (remote_id=?2 OR github_id=?3) AND id!=?4",
+            params![
+                item_id,
+                comment_id.as_str(),
+                native.map(|n| n.to_string()),
+                message_id
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, other, author)) = source {
+        if author != "github_user" || (!opens && other != thread) {
+            return Err(CacheError::Corrupt(
+                "posted comment is already linked to a different draft".into(),
+            ));
+        }
+        // A refresh saw the post first. Keep the authored draft's UUID, along
+        // with any findings, agent replies and other notes in either thread.
+        migration_comments::merge_message(conn, item_id, &id, message_id)?;
+        if other != thread {
+            migration_comments::merge_thread(conn, item_id, &other, &thread)?;
+        }
+    }
+    let (saved_id, saved_native): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT remote_id,github_id FROM comment_messages WHERE worktree_id=?1 AND id=?2",
+        [item_id, message_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if github_id_of(saved_native)
+        .zip(native)
+        .is_some_and(|(old, new)| old != new)
+        || saved_id.as_deref().is_some_and(|old| {
+            old != comment_id.as_str()
+                && !old.starts_with("gh:rest:")
+                && !comment_id.as_str().starts_with("gh:rest:")
+        })
+    {
+        return Err(CacheError::Corrupt(
+            "draft already linked to another comment".into(),
+        ));
+    }
+    let remote = if comment_id.as_str().starts_with("gh:rest:") {
+        saved_id.as_deref().unwrap_or(comment_id.as_str())
+    } else {
+        comment_id.as_str()
+    };
+    let node = detail
+        .map(|c| c.node_id.as_str())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            comment_id.as_str().strip_prefix("gh:node:").or_else(|| {
+                (!comment_id.as_str().starts_with("gh:rest:")).then_some(comment_id.as_str())
+            })
+        });
+    conn.execute(
+        "UPDATE comment_messages SET remote_id=?3,github_id=coalesce(?4,github_id),
+         node_id=coalesce(?5,node_id),html_url=coalesce(?6,html_url),
+         diff_hunk=coalesce(?7,diff_hunk),reactions_json=coalesce(?8,reactions_json) WHERE worktree_id=?1 AND id=?2",
+        params![
+            item_id,
             message_id,
-            comment.id.to_string(),
-            Some(comment.node_id.as_str()).filter(|id| !id.is_empty()),
-            Some(comment.html_url.as_str()).filter(|url| !url.is_empty()),
-            Some(comment.diff_hunk.as_str()).filter(|hunk| !hunk.is_empty()),
+            remote,
+            native.map(|i| i.to_string()),
+            node,
+            url.filter(|s| !s.is_empty()).or_else(|| detail
+                .map(|c| c.html_url.as_str())
+                .filter(|s| !s.is_empty())),
+            detail
+                .map(|c| c.diff_hunk.as_str())
+                .filter(|s| !s.is_empty()),
+            detail.and_then(|c| reactions_json(&c.reactions))
         ],
     )?;
-    if set_thread_github_id {
+    if opens || disc.is_some() || root.is_some() {
+        let (saved_remote, saved_root): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT remote_id,github_id FROM comment_threads WHERE worktree_id=?1 AND id=?2",
+            params![item_id, thread],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if discussion_remote(saved_remote.clone())
+            .zip(disc)
+            .is_some_and(|(a, b)| &a != b)
+            || github_id_of(saved_root)
+                .zip(root)
+                .is_some_and(|(a, b)| a != b)
+        {
+            return Err(CacheError::Corrupt(
+                "posted reply belongs to a different thread".into(),
+            ));
+        }
+        let remote = disc
+            .map(ToString::to_string)
+            .or(saved_remote)
+            .or_else(|| root.map(|n| format!("gh:rest:{n}")));
+        let node = disc.map(|d| d.as_str().strip_prefix("gh:node:").unwrap_or(d.as_str()));
         conn.execute(
-            "UPDATE comment_threads SET origin = 'github', github_id = ?2
-             WHERE id = ?1 AND github_id IS NULL",
-            params![thread_id, comment.id.to_string()],
+            "UPDATE comment_threads SET origin='github',remote_id=?3,
+             github_id=coalesce(?4,github_id),node_id=coalesce(?5,node_id)
+             WHERE worktree_id=?1 AND id=?2",
+            params![item_id, thread, remote, root.map(|n| n.to_string()), node],
         )?;
     }
     Ok(())
@@ -2818,8 +3034,9 @@ fn insert_comment_message_row(
     conn.execute(
         "INSERT INTO comment_messages
          (id, thread_id, origin, github_id, author_kind, author, author_model, body, run_id,
-          created_at, node_id, html_url, diff_hunk, reactions_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+          created_at, node_id, html_url, diff_hunk, reactions_json, remote_id, worktree_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+             (SELECT worktree_id FROM comment_threads WHERE id=?2))",
         params![
             message.id,
             message.thread_id,
@@ -2835,6 +3052,15 @@ fn insert_comment_message_row(
             message.html_url,
             message.diff_hunk,
             reactions_json(&message.reactions),
+            if message.origin == ThreadOrigin::Remote {
+                stored_remote(
+                    message.remote_id.as_ref(),
+                    message.github_id,
+                    message.node_id.as_deref(),
+                )
+            } else {
+                None
+            },
         ],
     )?;
     Ok(())
@@ -2919,6 +3145,7 @@ fn link_admitted_discussion_run(conn: &Connection, run: &RunRecord) -> Result<()
                     // rather than appending it after newer conversation.
                     created_at: previous.ended_at.unwrap_or(previous.queued_at),
                     run: Some(previous),
+                    remote_id: None,
                     github_id: None,
                     node_id: None,
                     html_url: None,
@@ -3458,7 +3685,7 @@ impl Cache {
         let created_key = sql_ts_key("created_at");
         let sql = format!(
             "SELECT id, origin, path, start_line, line, side, commit_sha, outdated, resolved,
-                    created_at, github_id, node_id, can_resolve
+                    created_at, github_id, node_id, can_resolve, remote_id
              FROM comment_threads WHERE worktree_id = ?1 ORDER BY {created_key}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -3477,6 +3704,7 @@ impl Cache {
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, i64>(12)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })?;
 
@@ -3496,6 +3724,7 @@ impl Cache {
                 github_id,
                 node_id,
                 can_resolve,
+                remote_id,
             ) = row?;
             let Ok(created_at) = created.parse::<Timestamp>() else {
                 continue;
@@ -3515,6 +3744,7 @@ impl Cache {
                 id,
                 worktree_id: worktree_id.to_string(),
                 origin: comments::sql::origin(&origin),
+                remote_id: discussion_remote(remote_id),
                 github_id: github_id_of(github_id),
                 anchor,
                 outdated: outdated != 0,
@@ -3532,7 +3762,7 @@ impl Cache {
         let created_key = sql_ts_key("created_at");
         let sql = format!(
             "SELECT id, origin, author_kind, author, author_model, body, run_id, created_at,
-                    github_id, node_id, html_url, diff_hunk, reactions_json
+                    github_id, node_id, html_url, diff_hunk, reactions_json, remote_id
              FROM comment_messages WHERE thread_id = ?1 ORDER BY {created_key}, rowid"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -3551,6 +3781,7 @@ impl Cache {
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -3569,6 +3800,7 @@ impl Cache {
                 html_url,
                 diff_hunk,
                 reactions,
+                remote_id,
             ) = row?;
             let Ok(created_at) = created.parse::<Timestamp>() else {
                 continue;
@@ -3585,6 +3817,7 @@ impl Cache {
                 body,
                 created_at,
                 run,
+                remote_id: remote_id.map(perch_core::RemoteId::new),
                 github_id: github_id_of(github_id),
                 node_id,
                 html_url,
@@ -3658,8 +3891,8 @@ impl Cache {
         tx.execute(
             "INSERT INTO comment_threads
              (id, worktree_id, origin, github_id, path, start_line, line, side, commit_sha,
-              outdated, resolved, created_at, node_id, can_resolve)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+              outdated, resolved, created_at, node_id, can_resolve, remote_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 t.id,
                 t.worktree_id,
@@ -3675,9 +3908,19 @@ impl Cache {
                 t.created_at.to_string(),
                 t.node_id,
                 t.can_resolve as i64,
+                if t.origin == ThreadOrigin::Remote {
+                    stored_remote(t.remote_id.as_ref(), t.github_id, t.node_id.as_deref())
+                } else {
+                    None
+                },
             ],
         )?;
         for m in &t.messages {
+            if m.thread_id != t.id {
+                return Err(CacheError::Corrupt(
+                    "comment belongs to another thread".into(),
+                ));
+            }
             insert_comment_message_on(&tx, m)?;
         }
         tx.commit()?;
@@ -3719,7 +3962,7 @@ impl Cache {
     pub fn update_comment_message_body(&self, id: &str, body: &str) -> Result<(), CacheError> {
         let changed = self.conn.execute(
             "UPDATE comment_messages SET body = ?2
-             WHERE id = ?1 AND origin = 'github' AND github_id IS NULL AND author_kind = 'user'",
+             WHERE id = ?1 AND origin = 'github' AND remote_id IS NULL AND author_kind = 'user'",
             params![id, body],
         )?;
         if changed == 0 {
@@ -3782,7 +4025,7 @@ impl Cache {
             let mut stmt = tx.prepare(
                 "SELECT m.id FROM comment_messages m
                  JOIN comment_threads t ON t.id = m.thread_id
-                 WHERE t.worktree_id = ?1 AND m.origin = 'github' AND m.github_id IS NULL
+                 WHERE t.worktree_id = ?1 AND m.origin = 'github' AND m.remote_id IS NULL
                    AND m.author_kind = 'user'",
             )?;
             let rows = stmt.query_map(params![item_id], |row| row.get(0))?;
@@ -3802,10 +4045,10 @@ impl Cache {
     pub fn load_drafts(&self, item_id: &str) -> Result<Vec<DraftRow>, CacheError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, t.id, t.github_id, t.path, t.start_line, t.line, t.side, t.commit_sha,
-                    m.body, t.created_at, m.created_at
+                    m.body, t.created_at, m.created_at, t.remote_id, t.node_id
              FROM comment_messages m
              JOIN comment_threads t ON t.id = m.thread_id
-             WHERE t.worktree_id = ?1 AND m.origin = 'github' AND m.github_id IS NULL
+             WHERE t.worktree_id = ?1 AND m.origin = 'github' AND m.remote_id IS NULL
                AND m.author_kind = 'user'
              ORDER BY t.created_at, t.id, m.created_at, m.rowid",
         )?;
@@ -3822,6 +4065,8 @@ impl Cache {
                 r.get::<_, String>(8)?,
                 r.get::<_, String>(9)?,
                 r.get::<_, String>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -3838,6 +4083,8 @@ impl Cache {
                 body,
                 thread_created,
                 created,
+                remote_id,
+                node_id,
             ) = row?;
             let (Ok(thread_created_at), Ok(created_at)) = (
                 thread_created.parse::<Timestamp>(),
@@ -3859,6 +4106,8 @@ impl Cache {
                 message_id,
                 thread_id,
                 thread_github_id: github_id_of(github_id),
+                thread_remote_id: discussion_remote(remote_id),
+                thread_node_id: node_id,
                 anchor,
                 body,
                 thread_created_at,
@@ -3882,6 +4131,66 @@ impl Cache {
     ) -> Result<(), CacheError> {
         let tx = self.conn.unchecked_transaction()?;
         mark_draft_posted_on(&tx, message_id, comment, set_thread_github_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Bind the local draft to its provider's posted receipt. A concurrently
+    /// ingested copy of the same comment is folded into this stable local ID.
+    pub fn mark_remote_draft_posted(
+        &self,
+        item_id: &str,
+        message_id: &str,
+        target: &perch_core::CommentRef,
+        detail: Option<&perch_core::ReviewComment>,
+        html_url: Option<&str>,
+        opens_thread: bool,
+    ) -> Result<(), CacheError> {
+        let tx = self.conn.unchecked_transaction()?;
+        check_receipt_subject(&tx, item_id, target)?;
+        mark_receipt(
+            &tx,
+            item_id,
+            message_id,
+            Receipt::new(target, detail, html_url),
+            opens_thread,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert a locally authored reply and its remote handle atomically.
+    pub fn insert_remote_posted_reply(
+        &self,
+        item_id: &str,
+        message: &CommentMessage,
+        target: &perch_core::CommentRef,
+        detail: Option<&perch_core::ReviewComment>,
+        html_url: Option<&str>,
+    ) -> Result<(), CacheError> {
+        let tx = self.conn.unchecked_transaction()?;
+        check_receipt_subject(&tx, item_id, target)?;
+        if !message.is_draft() {
+            return Err(CacheError::Corrupt(
+                "posted reply must start as a local draft".into(),
+            ));
+        }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM comment_messages
+            WHERE worktree_id=?1 AND thread_id=?2 AND id=?3)",
+            params![item_id, message.thread_id, message.id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            insert_comment_message_on(&tx, message)?;
+        }
+        mark_receipt(
+            &tx,
+            item_id,
+            &message.id,
+            Receipt::new(target, detail, html_url),
+            false,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -4877,6 +5186,19 @@ impl Cache {
         discussion: &Discussion,
     ) -> Result<(), CacheError> {
         let tx = self.conn.unchecked_transaction()?;
+        if let Some(first) = discussion.comment_refs.values().next() {
+            check_receipt_subject(&tx, item_id, first)?;
+            if discussion.comment_refs.values().any(|r| {
+                r.subject != first.subject
+                    || r.discussion
+                        .as_ref()
+                        .is_some_and(|d| d.subject != first.subject)
+            }) {
+                return Err(CacheError::Corrupt(
+                    "discussion contains a comment for another subject".into(),
+                ));
+            }
+        }
         // If a transient GraphQL error returned empty `review_threads` while
         // REST still returned review comments, retain previously cached thread
         // state (resolved/node_id/can_resolve) for threads still present.
@@ -5597,6 +5919,7 @@ fn read_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 
 #[cfg(test)]
 mod tests {
+    mod comment_ids;
     use super::*;
     use perch_core::comments::{RunStatus, Side, ThreadOrigin};
     use perch_core::items::{Subject as ItemSubject, SubjectKind as ItemKind};
@@ -5607,6 +5930,7 @@ mod tests {
 
     fn pull_request(number: u64) -> PullRequest {
         PullRequest {
+            diff_refs: None,
             number,
             title: "Add a thing".into(),
             html_url: format!("https://github.com/acme/widgets/pull/{number}"),
@@ -5766,6 +6090,7 @@ mod tests {
             id: id.into(),
             worktree_id: worktree.into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -5788,6 +6113,7 @@ mod tests {
                     body: "why?".into(),
                     created_at: stamp("2026-09-18T09:59:00Z"),
                     run: None,
+                    remote_id: None,
                     github_id: None,
                     node_id: None,
                     html_url: None,
@@ -5805,6 +6131,7 @@ mod tests {
                     body: "because".into(),
                     created_at: stamp("2026-09-18T10:00:14Z"),
                     run: Some(run(&format!("{id}-r1"), id, RunStatus::Completed)),
+                    remote_id: None,
                     github_id: None,
                     node_id: None,
                     html_url: None,
@@ -6292,6 +6619,7 @@ mod tests {
             body: "because".into(),
             created_at: stamp("2026-09-18T10:00:14Z"),
             run: Some(completed.clone()),
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -6329,6 +6657,7 @@ mod tests {
             body: "because".into(),
             created_at: stamp("2026-09-18T10:00:14Z"),
             run: Some(completed),
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -6447,6 +6776,7 @@ mod tests {
             body: "a later question".into(),
             created_at: stamp("2026-09-18T11:00:00Z"),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -8577,6 +8907,7 @@ mod tests {
         use perch_core::discussion::{IssueComment, Review};
         use perch_core::timeline::{PullEvent, PullEventKind};
         Discussion {
+            comment_refs: Default::default(),
             viewer_can_update: false,
             node_id: "PR_7".into(),
             opened_at: Some(stamp_of("2026-09-14T14:02:00Z")),
@@ -8695,7 +9026,7 @@ mod tests {
         let t = &threads[0];
         assert_eq!(
             (t.id.as_str(), t.origin, t.github_id),
-            ("gh-3", ThreadOrigin::GitHub, Some(3))
+            ("remote:9:item-pr-7:3", ThreadOrigin::Remote, Some(3))
         );
         assert_eq!(
             t.anchor.as_ref().map(|a| a.commit_sha.as_str()),
@@ -8704,9 +9035,9 @@ mod tests {
         );
         assert_eq!(t.created_at, stamp_of("2026-09-16T11:38:00Z"));
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["gh-3", "gh-4"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:3", "remote:9:item-pr-7:4"]);
         let root = &t.messages[0];
-        assert_eq!(root.author, Author::GitHubUser("rohan".into()));
+        assert_eq!(root.author, Author::RemoteUser("rohan".into()));
         assert_eq!(root.github_id, Some(3));
         assert_eq!(root.node_id.as_deref(), Some("PRRC_3"));
         assert_eq!(
@@ -8736,12 +9067,13 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         let local = CommentMessage {
             id: "q1".into(),
-            thread_id: "gh-3".into(),
+            thread_id: "remote:9:item-pr-7:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
             created_at: stamp_of("2026-09-16T12:00:00Z"),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -8750,7 +9082,7 @@ mod tests {
         };
         let draft = CommentMessage {
             id: "d1".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
             body: "I will fix it".into(),
             created_at: stamp_of("2026-09-16T12:01:00Z"),
             ..local.clone()
@@ -8761,7 +9093,7 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["gh-3", "q1", "d1"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:3", "q1", "d1"]);
         assert!(t.messages[1].is_private());
         assert!(t.messages[2].is_draft());
 
@@ -8770,12 +9102,12 @@ mod tests {
         gone.review_comments.clear();
         c.store_discussion("item-pr-7", &gone).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
-        assert_eq!(t.id, "gh-3");
+        assert_eq!(t.id, "remote:9:item-pr-7:3");
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["q1", "d1"]);
         assert_eq!(
             (t.origin, t.github_id),
-            (ThreadOrigin::GitHub, None),
+            (ThreadOrigin::Remote, None),
             "nothing on GitHub to reply to any more"
         );
 
@@ -8804,7 +9136,7 @@ mod tests {
         assert!(!t.resolved);
 
         // Resolved from Perch, and kept so until a fetch says otherwise.
-        c.set_thread_resolved("gh-3", true).unwrap();
+        c.set_thread_resolved("remote:9:item-pr-7:3", true).unwrap();
         assert!(c.load_comment_threads("item-pr-7").unwrap()[0].resolved);
         d.review_threads[0].resolved = true;
         c.store_discussion("item-pr-7", &d).unwrap();
@@ -8815,12 +9147,13 @@ mod tests {
         // resolved in Perch from here on.
         let question = CommentMessage {
             id: "q1".into(),
-            thread_id: "gh-3".into(),
+            thread_id: "remote:9:item-pr-7:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
             created_at: stamp_of("2026-09-16T12:00:00Z"),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -8835,7 +9168,7 @@ mod tests {
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(
             (t.id.as_str(), t.github_id, t.node_id.as_deref()),
-            ("gh-3", None, None)
+            ("remote:9:item-pr-7:3", None, None)
         );
         assert!(!t.can_resolve);
         assert!(t.resolved, "as GitHub last had it");
@@ -8849,22 +9182,23 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         let question = CommentMessage {
             id: "q1".into(),
-            thread_id: "gh-3".into(),
+            thread_id: "remote:9:item-pr-7:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
             created_at: stamp_of("2026-09-16T12:00:00Z"),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
             diff_hunk: None,
             reactions: Reactions::default(),
         };
-        let mut answer_run = run("gh-3-r1", "gh-3", RunStatus::Completed);
+        let mut answer_run = run("gh-3-r1", "remote:9:item-pr-7:3", RunStatus::Completed);
         answer_run.owner = RunOwner::Discussion {
             item_id: "item-pr-7".into(),
-            thread_id: "gh-3".into(),
+            thread_id: "remote:9:item-pr-7:3".into(),
             request_id: "q1".into(),
         };
         let answer = CommentMessage {
@@ -8880,7 +9214,7 @@ mod tests {
         };
         let draft = CommentMessage {
             id: "d1".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
             body: "I will fix it".into(),
             created_at: stamp_of("2026-09-16T12:02:00Z"),
             ..question.clone()
@@ -8899,12 +9233,12 @@ mod tests {
             "nothing an agent wrote, nothing asked of one"
         );
 
-        c.delete_private_messages("gh-3").unwrap();
+        c.delete_private_messages("remote:9:item-pr-7:3").unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["gh-3", "d1"],
+            vec!["remote:9:item-pr-7:3", "d1"],
             "GitHub's comment and the draft stay"
         );
         assert_eq!(
@@ -8914,7 +9248,7 @@ mod tests {
         );
 
         // Nothing of Perch's under it is nothing to do.
-        c.delete_private_messages("gh-3").unwrap();
+        c.delete_private_messages("remote:9:item-pr-7:3").unwrap();
         assert_eq!(c.load_comment_threads("item-pr-7").unwrap().len(), 1);
     }
 
@@ -8925,12 +9259,13 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         c.insert_comment_message(&CommentMessage {
             id: "q1".into(),
-            thread_id: "gh-3".into(),
+            thread_id: "remote:9:item-pr-7:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
             created_at: stamp_of("2026-09-16T12:00:00Z"),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -8942,14 +9277,14 @@ mod tests {
         gone.review_comments.clear();
         c.store_discussion("item-pr-7", &gone).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
-        assert_eq!((t.id.as_str(), t.github_id), ("gh-3", None));
+        assert_eq!((t.id.as_str(), t.github_id), ("remote:9:item-pr-7:3", None));
         assert_eq!(
             t.origin,
             ThreadOrigin::Local,
             "nothing under it is bound for GitHub"
         );
 
-        c.delete_private_messages("gh-3").unwrap();
+        c.delete_private_messages("remote:9:item-pr-7:3").unwrap();
         assert!(
             c.load_comment_threads("item-pr-7").unwrap().is_empty(),
             "nothing was left under it"
@@ -8961,11 +9296,12 @@ mod tests {
         CommentMessage {
             id: id.into(),
             thread_id: thread_id.into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
             author: Author::User,
             body: "I will fix it".into(),
             created_at: stamp_of(at),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -9041,9 +9377,9 @@ mod tests {
     fn a_thread_turns_towards_github_and_back() {
         let c = Cache::open_in_memory().unwrap();
         c.insert_comment_thread(&comment_thread("t1", "w")).unwrap();
-        c.set_thread_origin("t1", ThreadOrigin::GitHub).unwrap();
+        c.set_thread_origin("t1", ThreadOrigin::Remote).unwrap();
         let t = c.load_comment_threads("w").unwrap().pop().unwrap();
-        assert_eq!(t.origin, ThreadOrigin::GitHub);
+        assert_eq!(t.origin, ThreadOrigin::Remote);
         assert_eq!(t.github_id, None, "not on GitHub yet");
         c.set_thread_origin("t1", ThreadOrigin::Local).unwrap();
         assert_eq!(
@@ -9063,7 +9399,7 @@ mod tests {
         c.insert_draft(&draft("d1", "t1", "2026-09-18T10:01:00Z"))
             .unwrap();
         let t = c.load_comment_threads("w").unwrap().pop().unwrap();
-        assert_eq!(t.origin, ThreadOrigin::GitHub);
+        assert_eq!(t.origin, ThreadOrigin::Remote);
         assert_eq!(t.github_id, None);
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["t1-m1", "t1-m2", "d1"]);
@@ -9095,7 +9431,7 @@ mod tests {
 
         // A thread that was only made for its draft goes with it.
         let mut fresh = comment_thread("t2", "w");
-        fresh.origin = ThreadOrigin::GitHub;
+        fresh.origin = ThreadOrigin::Remote;
         fresh.messages = vec![draft("d2", "t2", "2026-09-18T10:03:00Z")];
         c.insert_comment_thread(&fresh).unwrap();
         assert_eq!(c.load_comment_threads("w").unwrap().len(), 2);
@@ -9117,14 +9453,14 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         c.store_discussion("item-pr-7", &discussion()).unwrap();
-        c.insert_draft(&draft("d1", "gh-3", "2026-09-16T12:02:00Z"))
+        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
             .unwrap();
         c.delete_draft("d1").unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
-        assert_eq!(t.origin, ThreadOrigin::GitHub);
+        assert_eq!(t.origin, ThreadOrigin::Remote);
         assert_eq!(t.github_id, Some(3));
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["gh-3"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:3"]);
     }
 
     /// The root is deleted on github.com and its reply is a root of its
@@ -9140,12 +9476,13 @@ mod tests {
         c.store_discussion("item-pr-7", &d).unwrap();
         c.insert_comment_message(&CommentMessage {
             id: "q1".into(),
-            thread_id: "gh-3".into(),
+            thread_id: "remote:9:item-pr-7:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
             created_at: stamp_of("2026-09-16T12:00:00Z"),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -9166,12 +9503,12 @@ mod tests {
         let t = &threads[0];
         assert_eq!(
             (t.id.as_str(), t.origin, t.github_id),
-            ("gh-3", ThreadOrigin::GitHub, Some(4))
+            ("remote:9:item-pr-7:3", ThreadOrigin::Remote, Some(4))
         );
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["gh-4", "q1"],
+            vec!["remote:9:item-pr-7:4", "q1"],
             "comment 3 is gone; the question stays with the reply"
         );
         assert_eq!(
@@ -9184,7 +9521,7 @@ mod tests {
         // takes over the same way, and stays the reader's: one row for
         // comment 5, not the reader's under one thread and GitHub's copy
         // under another.
-        c.insert_draft(&draft("d1", "gh-3", "2026-09-16T12:02:00Z"))
+        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
             .unwrap();
         let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(4),
@@ -9198,7 +9535,10 @@ mod tests {
         let threads = c.load_comment_threads("item-pr-7").unwrap();
         assert_eq!(threads.len(), 1);
         let t = &threads[0];
-        assert_eq!((t.id.as_str(), t.github_id), ("gh-3", Some(5)));
+        assert_eq!(
+            (t.id.as_str(), t.github_id),
+            ("remote:9:item-pr-7:3", Some(5))
+        );
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["q1", "d1"]);
         assert_eq!(t.messages[1].author, Author::User);
@@ -9216,7 +9556,7 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         c.store_discussion("item-pr-7", &discussion()).unwrap();
-        c.insert_draft(&draft("d1", "gh-3", "2026-09-16T12:02:00Z"))
+        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
             .unwrap();
         let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(3),
@@ -9240,7 +9580,7 @@ mod tests {
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["gh-3", "d1"],
+            vec!["remote:9:item-pr-7:3", "d1"],
             "the posted reply is not taken for gone"
         );
         assert_eq!(t.messages[1].github_id, Some(5));
@@ -9250,7 +9590,7 @@ mod tests {
         c.store_discussion("item-pr-7", &kept).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["gh-3"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:3"]);
     }
 
     #[test]
@@ -9285,13 +9625,14 @@ mod tests {
     fn a_message_from_github_round_trips_its_columns() {
         let c = Cache::open_in_memory().unwrap();
         let mut t = comment_thread("t1", "w");
-        t.origin = ThreadOrigin::GitHub;
+        t.origin = ThreadOrigin::Remote;
         t.github_id = Some(77);
         let mut hooray = Reactions::default();
         hooray.toggle(perch_core::reactions::ReactionKind::Hooray, true);
         t.messages[0] = CommentMessage {
-            origin: ThreadOrigin::GitHub,
-            author: Author::GitHubUser("rohan".into()),
+            origin: ThreadOrigin::Remote,
+            author: Author::RemoteUser("rohan".into()),
+            remote_id: Some(perch_core::RemoteId::new("gh:node:PRRC_77")),
             github_id: Some(77),
             node_id: Some("PRRC_77".into()),
             html_url: Some("https://github.com/acme/widgets/pull/7#discussion_r77".into()),
@@ -9320,7 +9661,7 @@ mod tests {
     /// with one draft, `d1`, at `src/x.rs:41–58` of `abc`.
     fn draft_thread(id: &str, at: &str) -> CommentThread {
         let mut t = comment_thread(id, "item-pr-7");
-        t.origin = ThreadOrigin::GitHub;
+        t.origin = ThreadOrigin::Remote;
         t.created_at = stamp_of(at);
         t.messages = vec![draft(&format!("{id}-d1"), id, at)];
         t
@@ -9399,7 +9740,7 @@ mod tests {
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(t.id, "t1");
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["t1-d1", "q1", "gh-501"]);
+        assert_eq!(ids, vec!["t1-d1", "q1", "remote:9:item-pr-7:501"]);
         assert_eq!(t.messages[0].body, "I fixed it");
         assert_eq!(t.messages[0].author, Author::User);
 
@@ -9418,7 +9759,7 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         c.store_discussion("item-pr-7", &discussion()).unwrap();
-        c.insert_draft(&draft("d1", "gh-3", "2026-09-16T12:02:00Z"))
+        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
             .unwrap();
         let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(3),
@@ -9437,7 +9778,11 @@ mod tests {
         c.store_discussion("item-pr-7", &d).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["gh-3", "d1"], "not a second row, gh-88");
+        assert_eq!(
+            ids,
+            vec!["remote:9:item-pr-7:3", "d1"],
+            "not a second row, gh-88"
+        );
         assert_eq!(t.messages[1].author, Author::User);
         assert_eq!(t.messages[1].reactions, d.review_comments[1].reactions);
 
@@ -9456,8 +9801,12 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         c.insert_comment_thread(&draft_thread("t2", "2026-09-19T08:00:00Z"))
             .unwrap();
-        c.insert_draft(&draft("d-reply", "gh-3", "2026-09-19T09:00:00Z"))
-            .unwrap();
+        c.insert_draft(&draft(
+            "d-reply",
+            "remote:9:item-pr-7:3",
+            "2026-09-19T09:00:00Z",
+        ))
+        .unwrap();
         c.insert_draft(&draft("t2-d2", "t2", "2026-09-19T08:30:00Z"))
             .unwrap();
 
@@ -9469,7 +9818,7 @@ mod tests {
             "GitHub's thread came first"
         );
         assert_eq!(drafts[0].thread_github_id, Some(3));
-        assert_eq!(drafts[0].thread_id, "gh-3");
+        assert_eq!(drafts[0].thread_id, "remote:9:item-pr-7:3");
         assert_eq!(drafts[1].thread_github_id, None);
         assert_eq!(
             drafts[1].anchor.as_ref().map(|a| (a.start_line, a.line)),
@@ -9490,7 +9839,7 @@ mod tests {
             1,
             "the thread made for its drafts went with them"
         );
-        assert_eq!(threads[0].id, "gh-3");
+        assert_eq!(threads[0].id, "remote:9:item-pr-7:3");
         assert_eq!(c.delete_all_drafts("item-pr-7").unwrap(), (0, vec![]));
     }
 
@@ -9560,7 +9909,7 @@ mod tests {
         let threads = c.load_comment_threads("item-pr-7").unwrap();
         let mut ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
         ids.sort();
-        assert_eq!(ids, vec!["gh-603", "t1", "t1b", "t2", "t3"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:603", "t1", "t1b", "t2", "t3"]);
     }
 
     #[test]
@@ -9631,7 +9980,7 @@ mod tests {
         );
         let threads = cache.load_comment_threads(&item.id).unwrap();
         let ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["gh-3", "local-20"]);
+        assert_eq!(ids, vec!["remote:10:item-pr-20:3", "local-20"]);
         assert_eq!(threads[0].messages[0].node_id.as_deref(), Some("PRRC_3"));
         assert!(threads[0].resolved);
         assert_eq!(threads[0].node_id.as_deref(), Some("PRRT_3"));
@@ -10698,7 +11047,8 @@ mod tests {
         let make_draft = |tid: &str, mid: &str, start: u32, line: u32, body: &str| CommentThread {
             id: tid.into(),
             worktree_id: "item-1".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/lib.rs".into(),
@@ -10715,7 +11065,8 @@ mod tests {
             messages: vec![CommentMessage {
                 id: mid.into(),
                 thread_id: tid.into(),
-                origin: ThreadOrigin::GitHub,
+                origin: ThreadOrigin::Remote,
+                remote_id: None,
                 github_id: None,
                 author: Author::User,
                 body: body.into(),

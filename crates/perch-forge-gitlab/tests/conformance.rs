@@ -1,6 +1,6 @@
 //! Conformance and self-hosted integration tests for `GitLabForge`,
 //! covering nested subgroups, corporate Access proxy headers, inline diff
-//! notes, draft notes + fallback, thread resolution, pipelines, and To-Dos.
+//! notes, review submissions, thread resolution, pipelines, and To-Dos.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -15,10 +15,35 @@ use perch_forge_conformance::{
 };
 use perch_forge_gitlab::GitLabForge;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+
+async fn read_request(socket: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let count = socket.read(&mut chunk).await.unwrap();
+        if count == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..count]);
+        if let Some(end) = request.windows(4).position(|v| v == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&request[..end]).unwrap();
+            let body_len = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .map(|(_, len)| len.trim().parse::<usize>().unwrap())
+                .unwrap_or_default();
+            if request.len() >= end + 4 + body_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8(request).unwrap()
+}
 
 async fn start_mock_gitlab(
-    support_draft_notes: bool,
+    fail_second_comment: bool,
 ) -> (
     String,
     Arc<AtomicUsize>,
@@ -28,9 +53,9 @@ async fn start_mock_gitlab(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let approvals = Arc::new(AtomicUsize::new(0));
-    let bulk_publishes = Arc::new(AtomicUsize::new(0));
+    let comment_posts = Arc::new(AtomicUsize::new(0));
     let approvals_c = Arc::clone(&approvals);
-    let bulk_c = Arc::clone(&bulk_publishes);
+    let posts_c = Arc::clone(&comment_posts);
 
     let task = tokio::spawn(async move {
         loop {
@@ -38,11 +63,12 @@ async fn start_mock_gitlab(
                 break;
             };
             let approvals_c = Arc::clone(&approvals_c);
-            let bulk_c = Arc::clone(&bulk_c);
+            let posts_c = Arc::clone(&posts_c);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16384];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_request(&mut socket).await;
+                if req.is_empty() {
+                    return;
+                }
                 let lower = req.to_ascii_lowercase();
                 assert!(
                     lower.contains("private-token: glpat-test"),
@@ -75,12 +101,12 @@ async fn start_mock_gitlab(
                             "state": "opened",
                             "draft": false,
                             "web_url": "https://gitlab.internal.example/org/storage/r2/worker/-/merge_requests/42",
-                            "sha": "head111",
+                            "sha": "1111111111111111111111111111111111111111",
                             "source_branch": "feat/gitlab",
                             "source_project_id": 111,
                             "target_project_id": 222,
                             "target_branch": "main",
-                            "diff_refs": {"base_sha":"base000","start_sha":"start000","head_sha":"head111"},
+                            "diff_refs": {"base_sha":"2222222222222222222222222222222222222222","start_sha":"3333333333333333333333333333333333333333","head_sha":"1111111111111111111111111111111111111111"},
                             "author": {"id":1,"username":"tyson","avatar_url":""},
                             "detailed_merge_status": "mergeable",
                             "has_conflicts": false,
@@ -91,7 +117,7 @@ async fn start_mock_gitlab(
                     (
                         "200 OK",
                         r#"[{
-                            "id": "disc-abc",
+                            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                             "notes": [{
                                 "id": 501,
                                 "body": "Check error handling here",
@@ -100,7 +126,7 @@ async fn start_mock_gitlab(
                                 "resolvable": true,
                                 "resolved": false,
                                 "position": {
-                                    "head_sha": "head111",
+                                    "head_sha": "1111111111111111111111111111111111111111",
                                     "old_path": "src/lib.rs",
                                     "new_path": "src/lib.rs",
                                     "new_line": 12
@@ -121,31 +147,49 @@ async fn start_mock_gitlab(
                             "references": {"full":"org/storage/r2/worker!42"}
                         }]"#,
                     )
-                } else if method == "POST" && path.ends_with("/draft_notes") {
-                    if support_draft_notes {
-                        ("201 Created", r#"{"id":777}"#)
-                    } else {
-                        ("404 Not Found", r#"{"message":"404 Not Found"}"#)
-                    }
-                } else if method == "POST" && path.ends_with("/draft_notes/bulk_publish") {
-                    bulk_c.fetch_add(1, Ordering::SeqCst);
-                    ("204 No Content", "")
+                } else if path == "/api/graphql" {
+                    ("404 Not Found", "{}")
+                } else if method == "GET" && path.ends_with("/versions?per_page=100&page=1") {
+                    (
+                        "200 OK",
+                        r#"[{"id":7,"base_commit_sha":"2222222222222222222222222222222222222222","start_commit_sha":"3333333333333333333333333333333333333333","head_commit_sha":"1111111111111111111111111111111111111111"}]"#,
+                    )
+                } else if method == "GET" && path.ends_with("/versions/7") {
+                    (
+                        "200 OK",
+                        r#"{"diffs":[{"old_path":"src/old.rs","new_path":"src/lib.rs","diff":null}]}"#,
+                    )
                 } else if method == "POST" && path.ends_with("/merge_requests/42/discussions") {
+                    assert!(req.contains("position") && req.contains("src/old.rs"));
+                    posts_c.fetch_add(1, Ordering::SeqCst);
                     (
                         "201 Created",
-                        r#"{"id":"disc-new","notes":[{"id":601,"body":"Nit","system":false}]}"#,
+                        r#"{"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","notes":[{"id":601,"body":"Nit","position":{"new_line":12,"new_path":"src/lib.rs"}}]}"#,
                     )
                 } else if method == "POST" && path.ends_with("/merge_requests/42/notes") {
-                    ("201 Created", r#"{"id":602,"body":"LGTM","system":false}"#)
+                    posts_c.fetch_add(1, Ordering::SeqCst);
+                    if fail_second_comment {
+                        ("403 Forbidden", "{}")
+                    } else {
+                        (
+                            "201 Created",
+                            r#"{"id":602,"body":"LGTM","system":false,"resolvable":false}"#,
+                        )
+                    }
                 } else if method == "POST" && path.ends_with("/merge_requests/42/approve") {
                     approvals_c.fetch_add(1, Ordering::SeqCst);
                     ("201 Created", r#"{"approved":true}"#)
-                } else if method == "PUT" && path.ends_with("/discussions/disc-abc") {
-                    ("200 OK", r#"{"id":"disc-abc"}"#)
+                } else if method == "PUT"
+                    && path.ends_with("/discussions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                {
+                    (
+                        "200 OK",
+                        r#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","notes":[{"id":501,"resolvable":true,"resolved":true}]}"#,
+                    )
                 } else if method == "GET" && path.contains("/merge_requests/42/pipelines") {
                     (
                         "200 OK",
-                        r#"[{"id":9001,"sha":"head111","status":"success","web_url":"https://gitlab.internal.example/org/storage/r2/worker/-/pipelines/9001"}]"#,
+                        r#"[{"id":9001,"sha":"1111111111111111111111111111111111111111","status":"success","web_url":"https://gitlab.internal.example/org/storage/r2/worker/-/pipelines/9001"}]"#,
                     )
                 } else if method == "GET" && path.contains("/pipelines/9001/jobs") {
                     (
@@ -181,7 +225,7 @@ async fn start_mock_gitlab(
     (
         format!("http://{addr}/api/v4"),
         approvals,
-        bulk_publishes,
+        comment_posts,
         task,
     )
 }
@@ -219,7 +263,7 @@ fn gitlab_config(api_url: String) -> ForgeConfig {
 
 #[tokio::test]
 async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
-    let (api_url, approvals, bulk_publishes, server) = start_mock_gitlab(true).await;
+    let (api_url, approvals, comment_posts, server) = start_mock_gitlab(false).await;
     let forge = GitLabForge::from_config(&gitlab_config(api_url)).unwrap();
 
     let repo = RepoKey::new("gitlab.internal.example", "org/storage/r2/worker").unwrap();
@@ -239,26 +283,28 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
         "gitlab.internal.example/Team/Fork/Worker"
     );
 
-    // Submit review with batched draft note + summary + approve.
-    forge
+    let submitted = forge
         .submit_review(
             &subject,
             ReviewSubmission {
                 verdict: ReviewVerdict::Approve,
                 body: Some("LGTM".into()),
-                commit_sha: "head111".into(),
+                commit_sha: "1111111111111111111111111111111111111111".into(),
                 comments: vec![InlineCommentDraft {
                     anchor: DiffAnchor {
                         path: "src/lib.rs".into(),
                         old_path: None,
                         side: Side::Right,
                         start_line: Some(10),
-                        line: 12,
-                        commit_sha: "head111".into(),
+                        line: Some(12),
+                        opposite_line: Some(12),
+                        start_side: None,
+                        start_opposite_line: Some(10),
+                        commit_sha: "1111111111111111111111111111111111111111".into(),
                         diff_refs: Some(DiffRefs {
-                            base_sha: "base000".into(),
-                            start_sha: "start000".into(),
-                            head_sha: "head111".into(),
+                            base_sha: "2222222222222222222222222222222222222222".into(),
+                            start_sha: "3333333333333333333333333333333333333333".into(),
+                            head_sha: "1111111111111111111111111111111111111111".into(),
                         }),
                     },
                     body: "Nit".into(),
@@ -267,12 +313,31 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
         )
         .await
         .unwrap();
-    assert_eq!(bulk_publishes.load(Ordering::SeqCst), 1);
+    assert_eq!(comment_posts.load(Ordering::SeqCst), 2);
+    assert_eq!(submitted.comments.len(), 1);
+    let summary = submitted.summary.as_ref().unwrap();
+    assert!(summary.target.discussion.is_none());
+    assert!(
+        matches!(&summary.data,Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
+    );
+    assert!(
+        matches!(&submitted.comments[0].data,Some(perch_forge::PostedCommentData::Inline(row)) if row.viewer_can_update && row.viewer_can_delete)
+    );
+    assert!(submitted.warning.is_none());
     assert_eq!(approvals.load(Ordering::SeqCst), 1);
 
     // Resolve discussion thread.
     assert!(forge
-        .set_discussion_resolved(&subject, &RemoteId::new("gl:disc:disc-abc"), true)
+        .set_discussion_resolved(
+            &perch_core::DiscussionHandle {
+                subject: subject.clone(),
+                discussion_id: Some(RemoteId::new(
+                    "gl:disc:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                )),
+                root_comment_id: Some(501)
+            },
+            true
+        )
         .await
         .unwrap());
 
@@ -280,7 +345,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     let checks = forge
         .ci()
         .unwrap()
-        .fetch_checks(&subject, "head111")
+        .fetch_checks(&subject, "1111111111111111111111111111111111111111")
         .await
         .unwrap();
     assert_eq!(checks.state, perch_core::CheckState::Passing);
@@ -308,27 +373,30 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
 }
 
 #[tokio::test]
-async fn gitlab_submit_review_falls_back_to_direct_discussions_when_draft_notes_unavailable() {
-    let (api_url, approvals, bulk_publishes, server) = start_mock_gitlab(false).await;
+async fn gitlab_review_retains_published_inline_after_the_summary_is_rejected() {
+    let (api_url, approvals, comment_posts, server) = start_mock_gitlab(true).await;
     let forge = GitLabForge::from_config(&gitlab_config(api_url)).unwrap();
     let repo = RepoKey::new("gitlab.internal.example", "org/storage/r2/worker").unwrap();
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 42);
 
-    forge
+    let submitted = forge
         .submit_review(
             &subject,
             ReviewSubmission {
                 verdict: ReviewVerdict::Comment,
-                body: None,
-                commit_sha: "head111".into(),
+                body: Some("summary".into()),
+                commit_sha: "1111111111111111111111111111111111111111".into(),
                 comments: vec![InlineCommentDraft {
                     anchor: DiffAnchor {
                         path: "src/lib.rs".into(),
                         old_path: None,
                         side: Side::Right,
                         start_line: None,
-                        line: 12,
-                        commit_sha: "head111".into(),
+                        line: Some(12),
+                        opposite_line: Some(12),
+                        start_side: None,
+                        start_opposite_line: None,
+                        commit_sha: "1111111111111111111111111111111111111111".into(),
                         diff_refs: None,
                     },
                     body: "Nit".into(),
@@ -338,7 +406,10 @@ async fn gitlab_submit_review_falls_back_to_direct_discussions_when_draft_notes_
         .await
         .unwrap();
 
-    assert_eq!(bulk_publishes.load(Ordering::SeqCst), 0);
+    assert_eq!(comment_posts.load(Ordering::SeqCst), 2);
+    assert_eq!(submitted.comments.len(), 1);
+    assert_eq!(submitted.comments[0].target.native_id, Some(601));
+    assert!(submitted.warning.is_some());
     assert_eq!(approvals.load(Ordering::SeqCst), 0);
     server.abort();
 }
@@ -421,16 +492,10 @@ mod reads {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let respond = respond.clone();
                 tokio::spawn(async move {
-                    let mut request = Vec::new();
-                    let mut chunk = [0; 4096];
-                    while !request.windows(4).any(|s| s == b"\r\n\r\n") {
-                        let n = socket.read(&mut chunk).await.unwrap();
-                        if n == 0 {
-                            return;
-                        }
-                        request.extend(&chunk[..n]);
+                    let request = read_request(&mut socket).await;
+                    if request.is_empty() {
+                        return;
                     }
-                    let request = String::from_utf8(request).unwrap();
                     let path = request.split_ascii_whitespace().nth(1).unwrap();
                     let reply = respond(path, &request.to_ascii_lowercase());
                     let wire = format!(
@@ -474,6 +539,7 @@ mod reads {
         let version = Arc::new(AtomicUsize::new(0));
         let epoch = version.clone();
         let (forge, _server) = mock(move |path, headers| {
+            if path=="/api/graphql" {return Reply::status(404);}
             let resource = path.strip_prefix("/api/v4/projects/Team%2FSub%2FProj/").unwrap();
             match resource {
                 "merge_requests/42" if headers.contains("if-none-match: \"mr1\"") => Reply::status(304),
@@ -669,6 +735,9 @@ mod reads {
                 config.auth.token_command = vec!["cat".into(), path.to_str().unwrap().into()];
             },
             move |url, headers| {
+                if url == "/api/graphql" {
+                    return Reply::status(404);
+                }
                 let before = headers.contains("private-token: glpat-before");
                 if headers.contains("if-none-match: *") {
                     malformed.store(true, Ordering::SeqCst);
@@ -801,5 +870,302 @@ mod reads {
         assert!(
             matches!(forge.ci().unwrap().fetch_checks(&key,"ABCDEF").await,Err(ForgeError::Decode(message)) if message.contains("100-page"))
         );
+    }
+    #[tokio::test]
+    async fn review_distinguishes_an_absent_mutation_from_auth_and_validation_errors() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let response = mode.clone();
+        let (forge,_server)=mock(move |path,_|match path {
+            "/api/graphql"=>match response.load(Ordering::SeqCst) {
+                0=>Reply::json(r#"{"errors":[{"message":"unknown field","extensions":{"code":"undefinedField","fieldName":"mergeRequestRequestChanges"}},{"message":"input unused","extensions":{"code":"variableNotUsed"}}]}"#),
+                1=>Reply::json(r#"{"data":{"mergeRequestRequestChanges":{"mergeRequest":null,"errors":["permission denied"]}}}"#),
+                2=>Reply::status(403),
+                _=>Reply::json(r#"{"data":{"mergeRequestRequestChanges":{"mergeRequest":{"iid":"42"},"errors":[]}}}"#)
+            },
+            _ if path.ends_with("/merge_requests/42")=>Reply::json(r#"{"iid":42,"sha":"1111111111111111111111111111111111111111"}"#),
+            _=>panic!("unexpected route {path}"),
+        }).await;
+        let key = key(ItemKind::PullRequest, 42);
+        for i in 0..4 {
+            mode.store(i, Ordering::SeqCst);
+            let result = forge
+                .submit_review(
+                    &key,
+                    ReviewSubmission {
+                        verdict: ReviewVerdict::RequestChanges,
+                        body: (i == 0).then(|| {
+                            "keep this summary private if the verdict is unsupported".into()
+                        }),
+                        commit_sha: String::new(),
+                        comments: Vec::new(),
+                    },
+                )
+                .await;
+            match i {
+                0 => assert!(matches!(result, Err(ForgeError::Unsupported(_)))),
+                1 => assert!(matches!(result, Err(ForgeError::Graphql(_)))),
+                2 => assert!(matches!(result, Err(ForgeError::Forbidden(_)))),
+                _ => assert!(result.unwrap().warning.is_none()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reaction_requires_an_authenticated_viewer_and_matches_only_their_alias() {
+        let state = Arc::new((
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ));
+        let seen = state.clone();
+        let (forge, _server) = mock(move |path, request| {
+            if path == "/api/v4/user" {
+                seen.1.fetch_add(1, Ordering::SeqCst);
+                return if seen.0.load(Ordering::SeqCst) == 0 {
+                    Reply::status(403)
+                } else {
+                    Reply::json(r#"{"id":7,"username":"alice"}"#)
+                };
+            }
+            if path.ends_with("/award_emoji?per_page=100&page=1") {
+                return Reply::json(
+                    r#"[{"id":19,"name":"thumbsup","user":{"username":"someone_else"}}]"#,
+                )
+                .with_headers("X-Next-Page: 2\r\n");
+            }
+            if path.ends_with("/award_emoji?per_page=100&page=2") {
+                return if seen.2.load(Ordering::SeqCst) == 0 {
+                    Reply::json(r#"[{"id":22,"name":"+1","user":{"username":"alice"}}]"#)
+                } else {
+                    Reply::json("[]")
+                };
+            }
+            assert!(request.starts_with("delete ") && path.ends_with("/award_emoji/22"));
+            seen.2.fetch_add(1, Ordering::SeqCst);
+            Reply::status(204)
+        })
+        .await;
+        let key = key(ItemKind::Issue, 42);
+        let target = perch_core::CommentRef {
+            subject: key,
+            kind: perch_core::CommentKind::Conversation,
+            comment_id: RemoteId::new("gl:note:11"),
+            native_id: Some(11),
+            discussion: None,
+        };
+        let reactions = forge.reactions().unwrap();
+        assert!(matches!(
+            reactions
+                .set_reaction(&target, perch_core::ReactionKind::ThumbsUp, false)
+                .await,
+            Err(ForgeError::Forbidden(_))
+        ));
+        assert_eq!(state.2.load(Ordering::SeqCst), 0);
+        state.0.store(1, Ordering::SeqCst);
+        for _ in 0..2 {
+            let value = reactions
+                .set_reaction(&target, perch_core::ReactionKind::ThumbsUp, false)
+                .await
+                .unwrap();
+            assert_eq!(value.groups[0].count, 1);
+            assert!(!value.groups[0].viewer_reacted);
+        }
+        assert_eq!(state.2.load(Ordering::SeqCst), 1);
+        assert_eq!(state.1.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unsafe_ids_foreign_discussions_and_description_deletion_make_no_requests() {
+        use perch_core::{CommentKind, CommentRef, DiscussionHandle};
+        let (forge, _server) = mock(|path, _| panic!("unexpected request to {path}")).await;
+        let subject = key(ItemKind::Issue, 42);
+        for raw in [
+            "5",
+            "gl:note:0",
+            "gl:note:01",
+            "gl:note:+4",
+            "gl:mr:42",
+            "gl:note:1/../5",
+            "gl:note:1?override",
+            "gl:disc:abc",
+        ] {
+            let target = CommentRef {
+                subject: subject.clone(),
+                discussion: None,
+                native_id: None,
+                kind: CommentKind::Conversation,
+                comment_id: RemoteId::new(raw),
+            };
+            assert!(matches!(
+                forge.delete_comment(&target).await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                forge.update_comment(&target, "edit").await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                forge
+                    .reactions()
+                    .unwrap()
+                    .set_reaction(&target, perch_core::ReactionKind::Heart, false)
+                    .await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+        }
+        let target = CommentRef {
+            subject: subject.clone(),
+            discussion: None,
+            native_id: None,
+            kind: CommentKind::IssueBody,
+            comment_id: RemoteId::new("gl:issue:42"),
+        };
+        assert!(matches!(
+            forge.delete_comment(&target).await,
+            Err(ForgeError::Unsupported(_))
+        ));
+        let handle = DiscussionHandle {
+            subject,
+            discussion_id: Some(RemoteId::new("gl:disc:bad/1")),
+            root_comment_id: None,
+        };
+        assert!(matches!(
+            forge.reply_to_discussion(&handle, "oops").await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stray_file_anchor_fields_are_rejected_before_any_request() {
+        let (forge, _server) = mock(|path, _| panic!("unexpected call to {path}")).await;
+        let key = key(ItemKind::PullRequest, 42);
+        for (start_line, start_side, opposite_line, start_opposite_line) in [
+            (Some(1), None, None, None),
+            (None, Some(Side::Left), None, None),
+            (None, None, Some(1), None),
+            (None, None, None, Some(1)),
+        ] {
+            let draft = InlineCommentDraft {
+                anchor: DiffAnchor {
+                    path: "changed.rs".into(),
+                    old_path: None,
+                    side: Side::Right,
+                    line: None,
+                    start_line,
+                    start_side,
+                    opposite_line,
+                    start_opposite_line,
+                    commit_sha: String::new(),
+                    diff_refs: None,
+                },
+                body: "x".into(),
+            };
+            assert!(matches!(
+                forge.create_inline_comment(&key, draft).await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_mismatched_diff_refs_fail_before_any_write() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
+        let (forge, _server) = mock(move |path, req| {
+            assert!(req.starts_with("get ") && path.ends_with("/merge_requests/42"));
+            requests.fetch_add(1, Ordering::SeqCst);
+            Reply::json(r#"{"iid":42,"sha":"1111111111111111111111111111111111111111"}"#)
+        })
+        .await;
+        let key = key(ItemKind::PullRequest, 42);
+        let draft = InlineCommentDraft {
+            anchor: DiffAnchor {
+                path: "x".into(),
+                old_path: None,
+                commit_sha: "1111111111111111111111111111111111111111".into(),
+                line: Some(1),
+                side: Side::Right,
+                diff_refs: None,
+                start_line: None,
+                start_side: None,
+                start_opposite_line: None,
+                opposite_line: None,
+            },
+            body: "comment".into(),
+        };
+        assert!(matches!(
+            forge
+                .submit_review(
+                    &key,
+                    ReviewSubmission {
+                        verdict: ReviewVerdict::Comment,
+                        commit_sha: String::new(),
+                        body: None,
+                        comments: vec![draft.clone(), draft]
+                    }
+                )
+                .await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn edit_receipt_survives_unavailable_delete_permission() {
+        let edits = Arc::new(AtomicUsize::new(0));
+        let count = edits.clone();
+        let (forge, _server) = mock(move |path, request| {
+            if path == "/api/graphql" {
+                return Reply::status(403);
+            }
+            assert!(request.starts_with("put ") && path.ends_with("/merge_requests/42/notes/11"));
+            count.fetch_add(1, Ordering::SeqCst);
+            Reply::json(r#"{"id":11,"body":"edited","author":{"username":"note-author"}}"#)
+        })
+        .await;
+        let target = perch_core::CommentRef {
+            subject: key(ItemKind::PullRequest, 42),
+            discussion: None,
+            comment_id: RemoteId::new("gl:note:11"),
+            native_id: Some(11),
+            kind: perch_core::CommentKind::Conversation,
+        };
+        let confirmed = forge.update_comment(&target, "edited").await.unwrap();
+        assert_eq!(confirmed.target, target);
+        assert!(
+            matches!(confirmed.data,Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && !row.viewer_can_delete)
+        );
+        assert_eq!(edits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn older_gitlab_schema_reads_note_awards_through_the_rest_api() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = requests.clone();
+        let (forge,_server)=mock(move|path,_|{
+            if path=="/api/graphql"{
+                if calls.fetch_add(1,Ordering::SeqCst)==0 {
+                    return Reply::json(r#"{"errors":[{"extensions":{"code":"undefinedField","typeName":"Note","fieldName":"awardEmoji"}}]}"#);
+                }
+                return Reply::json(r#"{"data":{"currentUser":{"username":"alice"},"project":{"subject":{"userPermissions":{"update":true},"notes":{"nodes":[{"id":"gid://gitlab/DiscussionNote/12","system":false,"userPermissions":{"adminNote":true,"resolveNote":true}},{"id":"gid://gitlab/Note/14","system":true,"userPermissions":{"adminNote":false,"resolveNote":false}}],"pageInfo":{"hasNextPage":false}}}}}}"#);
+            }
+            if path.ends_with("/notes/12/award_emoji?per_page=100&page=1"){
+                return Reply::json(r#"[{"id":1,"name":"heart","user":{"username":"alice"}}]"#);
+            }
+            assert!(!path.contains("/notes/14/"),"system notes have no award collection");
+            if path.contains("/award_emoji?"){return Reply::json("[]");}
+            if path.ends_with("/discussions?per_page=100&page=1"){
+                return Reply::json(r#"[{"id":"0123456789012345678901234567890123456789","notes":[{"id":12,"body":"test"},{"id":14,"body":"assigned to Alice","system":true}]}]"#);
+            }
+            Reply::json(r#"{"iid":42,"description":"body"}"#)
+        }).await;
+        let view = forge
+            .fetch_discussion(&key(ItemKind::Issue, 42))
+            .await
+            .unwrap();
+        let row = &view.comments[0];
+        assert!(row.viewer_can_update && row.reactions.groups[0].viewer_reacted);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(view.events.len(), 1);
     }
 }

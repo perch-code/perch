@@ -552,6 +552,7 @@ mod tests {
             deletions: 0,
             changed_files: 1,
             repo: "acme/repo".parse().unwrap(),
+            diff_refs: None,
             head_repo: Some("drive-by/repo".parse().unwrap()),
             updated_at: None,
             review_requested: false,
@@ -583,7 +584,8 @@ mod tests {
         let thread = CommentThread {
             id: "t1".into(),
             worktree_id: "wt".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
+            remote_id: None,
             github_id: Some(7),
             anchor: Some(Anchor {
                 path: "src/manifest.rs".into(),
@@ -600,11 +602,12 @@ mod tests {
             messages: vec![CommentMessage {
                 id: "m1".into(),
                 thread_id: "t1".into(),
-                origin: ThreadOrigin::GitHub,
-                author: Author::GitHubUser("rohan".into()),
+                origin: ThreadOrigin::Remote,
+                author: Author::RemoteUser("rohan".into()),
                 body: body.into(),
                 created_at: at,
                 run: None,
+                remote_id: None,
                 github_id: Some(7),
                 node_id: Some("PRRC_7".into()),
                 html_url: None,

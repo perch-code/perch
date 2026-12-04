@@ -55,8 +55,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// so an issue can be opened from a closed pull request. 18: hover preview
 /// commands and events for GitHub links and code links. 19: multi-forge
 /// summaries (`Event::Forges`). 20: repository references carry validated
-/// host-qualified keys in commands, events and domain snapshots.
-pub const PROTOCOL: u32 = 20;
+/// host-qualified keys in commands, events and domain snapshots. 21: issue
+/// and pull request timelines can carry forge system notes.
+pub const PROTOCOL: u32 = 21;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

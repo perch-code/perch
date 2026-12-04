@@ -904,7 +904,7 @@ fn gather_item(
         if finding_threads.contains(&thread.id) {
             continue;
         }
-        if archive || thread.origin == ThreadOrigin::GitHub {
+        if archive || thread.origin == ThreadOrigin::Remote {
             thread.messages.retain(CommentMessage::is_private);
         }
         if thread.messages.is_empty() {
@@ -915,7 +915,7 @@ fn gather_item(
             anchor: thread.anchor.clone(),
             under: thread
                 .github_id
-                .filter(|_| thread.origin == ThreadOrigin::GitHub),
+                .filter(|_| thread.origin == ThreadOrigin::Remote),
             messages: thread.messages,
         });
     }
@@ -1648,7 +1648,7 @@ fn author(author: &Author) -> String {
         Author::Agent { backend, model } => {
             format!("Agent ({} · {})", text_line(backend), text_line(model))
         }
-        Author::GitHubUser(login) => files::who(login),
+        Author::RemoteUser(login) => files::who(login),
     }
 }
 
@@ -2284,6 +2284,7 @@ mod tests {
                 id: format!("run-{id}"),
                 ..perch_github::RunRecord::default()
             }),
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -2298,6 +2299,7 @@ mod tests {
             id: id.into(),
             worktree_id: "i".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -2497,6 +2499,7 @@ mod tests {
             id: id.into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: path.into(),
@@ -2520,6 +2523,7 @@ mod tests {
             body: body.into(),
             created_at: at("2026-09-17T10:00:00Z"),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -2552,13 +2556,13 @@ mod tests {
             ))
             .unwrap();
         let mut draft = local("d1", "src/other.rs", 9);
-        draft.origin = ThreadOrigin::GitHub;
+        draft.origin = ThreadOrigin::Remote;
         cache.insert_comment_thread(&draft).unwrap();
         cache
             .insert_comment_message(&message(
                 "d1-a",
                 "d1",
-                ThreadOrigin::GitHub,
+                ThreadOrigin::Remote,
                 Author::User,
                 "Could this be a const?",
             ))
@@ -2716,6 +2720,7 @@ mod tests {
             body: body.into(),
             created_at: at(time),
             run,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -2751,7 +2756,7 @@ mod tests {
         cache
             .insert_draft(&message(
                 "finding-draft",
-                ThreadOrigin::GitHub,
+                ThreadOrigin::Remote,
                 Author::User,
                 "This is a draft-marker reply.",
                 "2026-09-17T11:02:00Z",

@@ -141,6 +141,7 @@ pub fn is_rate_limited(
 }
 
 struct Request<'a> {
+    expected_credentials: Option<CredentialVersion>,
     method: Method,
     body: Option<&'a [u8]>,
     headers: &'a HeaderMap,
@@ -286,7 +287,8 @@ impl HttpClient {
         body: Option<&[u8]>,
         headers: &HeaderMap,
     ) -> Result<HttpResponse, HttpError> {
-        self.api_request(method, url, body, headers, false).await
+        self.api_request(method, url, body, headers, false, None)
+            .await
     }
 
     /// An explicitly replayable read, including a GraphQL query sent via POST.
@@ -297,7 +299,8 @@ impl HttpClient {
         body: Option<&[u8]>,
         headers: &HeaderMap,
     ) -> Result<HttpResponse, HttpError> {
-        self.api_request(method, url, body, headers, true).await
+        self.api_request(method, url, body, headers, true, None)
+            .await
     }
 
     async fn api_request(
@@ -307,10 +310,12 @@ impl HttpClient {
         body: Option<&[u8]>,
         headers: &HeaderMap,
         retryable: bool,
+        expected_credentials: Option<CredentialVersion>,
     ) -> Result<HttpResponse, HttpError> {
         self.exchange(
             url,
             Request {
+                expected_credentials,
                 method,
                 body,
                 headers,
@@ -339,7 +344,25 @@ impl HttpClient {
             map.insert(name, value);
         }
         let retryable = matches!(method, Method::GET | Method::HEAD);
-        self.api_request(method, url, body, &map, retryable)
+        self.api_request(method, url, body, &map, retryable, None)
+            .await?
+            .check(&self.provider)
+    }
+
+    /// A mutation derived from a prior viewer-specific read. Pin both the
+    /// application token and access headers, including across a 401 refresh.
+    pub async fn send_for_credentials(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        expected: CredentialVersion,
+    ) -> Result<HttpResponse, HttpError> {
+        let mut headers = HeaderMap::new();
+        if body.is_some() {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        self.api_request(method, url, body, &headers, false, Some(expected))
             .await?
             .check(&self.provider)
     }
@@ -489,6 +512,7 @@ impl HttpClient {
             .exchange(
                 url,
                 Request {
+                    expected_credentials: None,
                     method: Method::GET,
                     headers: &headers,
                     body: None,
@@ -585,6 +609,13 @@ impl HttpClient {
                         headers.insert(name, secret_header(value.expose())?);
                     }
                     sent_access = Some((generation, values));
+                }
+            }
+            if let Some(expected) = req.expected_credentials {
+                if !trusted || self.credential_version() != Some(expected) {
+                    return Err(HttpError::Conflict(
+                        "credentials changed since the viewer-specific read".into(),
+                    ));
                 }
             }
             // Conditional reads validate a representation from the original

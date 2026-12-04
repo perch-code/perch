@@ -153,6 +153,7 @@ impl PullPayload {
             html_url: self.html_url,
             author_login,
             author_avatar_url,
+            diff_refs: None,
             head_repo,
             head_sha: self.head.sha,
             head_ref: self.head.ref_name,

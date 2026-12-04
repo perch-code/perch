@@ -3526,6 +3526,7 @@ dependencies = [
  "perch-core",
  "perch-forge",
  "perch-forge-conformance",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

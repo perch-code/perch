@@ -19,3 +19,4 @@ mod stars;
 mod timeline_pages;
 mod users;
 mod workflow_runs;
+mod write_contract;

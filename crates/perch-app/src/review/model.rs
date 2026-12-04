@@ -635,8 +635,8 @@ pub fn default_destination(
             return last_agent();
         };
         return match (&message.author, message.origin) {
-            (Author::GitHubUser(_), _) => Destination::GitHub,
-            (Author::User, ThreadOrigin::GitHub) => Destination::GitHub,
+            (Author::RemoteUser(_), _) => Destination::GitHub,
+            (Author::User, ThreadOrigin::Remote) => Destination::GitHub,
             (Author::Agent { backend, model }, _) => {
                 let is_offered = |candidate: &str| {
                     agent
@@ -728,6 +728,15 @@ pub fn drafts_summary(drafts: &[Draft]) -> String {
         parts.push(count_of(comments, "comment", "comments"));
     }
     parts.join(", ")
+}
+
+pub enum ReviewFormOutcome {
+    Submitted,
+    DraftsRemain(String),
+    Partial {
+        reason: String,
+        summary_posted: bool,
+    },
 }
 
 /// What the reader is told once the submission is done and not every
@@ -1196,13 +1205,13 @@ pub struct ReviewState {
     pub submit_review_autofocus: RwSignal<bool>,
     /// The backend-assigned attempt currently in flight, if any.
     pub submit_review_pending: RwSignal<Option<u64>>,
+    /// The forge accepted this review's summary before its verdict failed.
+    pub submit_review_summary_posted: RwSignal<bool>,
     pub submit_review_error: RwSignal<Option<String>>,
     /// What the last submission left undone, once it is over: a line the
     /// form keeps until the next submission or a close, through edits.
     pub submit_review_outcome: RwSignal<Option<String>>,
-    /// Counts the submissions that came back with an outcome. The form's
-    /// summary box is built anew on each, so a summary that posted is
-    /// gone from it.
+    /// Rebuilds the form's editor when the forge confirms a standalone summary.
     pub submit_review_generation: RwSignal<u64>,
     /// Discard all was pressed and is being asked about.
     pub submit_review_confirm_discard: RwSignal<bool>,
@@ -1847,6 +1856,7 @@ impl ReviewState {
             submit_review_focused: RwSignal::new(false),
             submit_review_autofocus: RwSignal::new(true),
             submit_review_pending: RwSignal::new(None),
+            submit_review_summary_posted: RwSignal::new(false),
             submit_review_error: RwSignal::new(None),
             submit_review_outcome: RwSignal::new(None),
             submit_review_generation: RwSignal::new(0),
@@ -2104,6 +2114,7 @@ impl ReviewState {
         self.review_launcher_draft.set(None);
         self.review_launcher_instructions.set(String::new());
         self.review_launcher_uncommitted.set(None);
+        self.submit_review_summary_posted.set(false);
         self.submit_review_draft.set(String::new());
         self.submit_review_event.set(PullReviewEvent::Comment);
         self.submit_review_focused.set(false);
@@ -2612,19 +2623,13 @@ impl ReviewState {
         self.submit_review_confirm_discard.set(false);
     }
 
-    /// Install a review GitHub accepted before the follow-up discussion GET
-    /// completes. Keeping it in `submitted_reviews` also protects the UI from
-    /// an older discussion request that was already in flight. `None` is a
-    /// submission that needed no review: only replies and comments on
-    /// their own. With `outcome`, what did not post: the form stays open
-    /// to say so, its summary cleared and built anew since that posted,
-    /// and the drafts that stayed drafts listed as before. Answers whether
-    /// the form that sent the attempt was still there to be told.
+    /// Install the confirmed review even after navigation. Only the attempt
+    /// that owns the form may close it or consume its summary and verdict.
     pub fn finish_submit_review(
         &self,
         attempt_id: u64,
         review: Option<Review>,
-        outcome: Option<String>,
+        outcome: ReviewFormOutcome,
     ) -> bool {
         let pending = self.submit_review_pending.get_untracked();
         let owns_surface = pending == Some(attempt_id);
@@ -2634,16 +2639,27 @@ impl ReviewState {
         // the timeline, without disturbing that fresh draft or attempt.
         if owns_surface {
             self.submit_review_pending.set(None);
-            self.submit_review_draft.set(String::new());
-            self.submit_review_event.set(PullReviewEvent::Comment);
             self.submit_review_confirm_discard.set(false);
             self.submit_review_error.set(None);
             match outcome {
-                Some(message) => {
-                    self.submit_review_outcome.set(Some(message));
-                    self.submit_review_generation.update(|n| *n += 1);
+                ReviewFormOutcome::Partial {
+                    reason,
+                    summary_posted,
+                } => {
+                    if summary_posted {
+                        self.submit_review_summary_posted.set(true);
+                        self.submit_review_draft.set(String::new());
+                        self.submit_review_generation.update(|n| *n += 1);
+                    }
+                    self.submit_review_outcome.set(Some(reason));
                 }
-                None => {
+                ReviewFormOutcome::DraftsRemain(message) => {
+                    self.submit_review_outcome.set(Some(message));
+                }
+                ReviewFormOutcome::Submitted => {
+                    self.submit_review_summary_posted.set(false);
+                    self.submit_review_draft.set(String::new());
+                    self.submit_review_event.set(PullReviewEvent::Comment);
                     self.submit_review_outcome.set(None);
                     self.review_open.set(false);
                     self.review_tab.set(ReviewPopoverTab::YourReview);
@@ -2801,32 +2817,32 @@ impl ReviewState {
         });
     }
 
-    /// Whether GitHub lets the reader delete the line comment with this
-    /// node id, as the discussion read it. Tracked.
-    pub fn may_delete_line_comment(&self, node_id: &str) -> bool {
-        self.line_comment_allows(node_id, |c| c.viewer_can_delete)
-    }
-
-    /// Whether GitHub lets the reader edit the line comment with this
-    /// node id, as the discussion read it. Tracked.
-    pub fn may_update_line_comment(&self, node_id: &str) -> bool {
-        self.line_comment_allows(node_id, |c| c.viewer_can_update)
-    }
-
-    /// Whether the discussion holds a line comment with this node id that
-    /// `allows` says yes to. Tracked.
-    fn line_comment_allows(
-        &self,
-        node_id: &str,
-        allows: impl Fn(&perch_core::ReviewComment) -> bool,
-    ) -> bool {
-        self.discussion.with(|d| {
-            d.as_ref().is_some_and(|d| {
-                d.review_comments
-                    .iter()
-                    .any(|c| c.node_id == node_id && allows(c))
+    /// Read edit and delete permissions from the source row behind a projected
+    /// thread message. Issue notes, pull request notes and inline comments are
+    /// delivered separately; the thread alone does not carry those rights.
+    pub fn thread_comment_rights(&self, node_id: &str) -> Option<(bool, bool)> {
+        if node_id.is_empty() {
+            return None;
+        }
+        let note_rights = |notes: &[IssueComment]| {
+            notes
+                .iter()
+                .find(|c| c.node_id == node_id)
+                .map(|c| (c.viewer_can_update, c.viewer_can_delete))
+        };
+        self.issue_comments
+            .with(|notes| note_rights(notes))
+            .or_else(|| {
+                self.discussion.with(|discussion| {
+                    let d = discussion.as_ref()?;
+                    note_rights(&d.comments).or_else(|| {
+                        d.review_comments
+                            .iter()
+                            .find(|c| c.node_id == node_id)
+                            .map(|c| (c.viewer_can_update, c.viewer_can_delete))
+                    })
+                })
             })
-        })
     }
 
     /// Where what has this node id on GitHub is shown: the description,
@@ -2849,16 +2865,25 @@ impl ReviewState {
             return Some(CommentPlace::Conversation);
         }
         self.discussion
-            .with_untracked(|d| d.as_ref()?.place_of(node_id))
+            .with_untracked(|d| {
+                let d = d.as_ref()?;
+                d.comment_refs
+                    .get(node_id)
+                    .map(|r| r.kind)
+                    .or_else(|| d.place_of(node_id))
+            })
             .or_else(|| {
-                self.comment_threads
-                    .with_untracked(|threads| {
-                        threads
+                self.comment_threads.with_untracked(|threads| {
+                    let thread = threads.iter().find(|t| {
+                        t.messages
                             .iter()
-                            .flat_map(|t| &t.messages)
                             .any(|m| m.node_id.as_deref() == Some(node_id))
-                    })
-                    .then_some(CommentPlace::Line)
+                    })?;
+                    // Before mutation targets were cached, all remote thread
+                    // messages were GitHub review comments.
+                    (thread.anchor.is_some() || !node_id.contains(':'))
+                        .then_some(CommentPlace::Line)
+                })
             })
     }
 
@@ -2929,7 +2954,11 @@ impl ReviewState {
     /// with it when nothing else was under it. Where the comment was, or
     /// `None` when nothing shown has that id.
     pub fn take_out_github_comment(&self, node_id: &str, actor: &str) -> Option<CommentPlace> {
-        if node_id.is_empty() {
+        let place = self.github_comment_place(node_id)?;
+        if !matches!(
+            place,
+            CommentPlace::Conversation | CommentPlace::Line | CommentPlace::FileComment
+        ) {
             return None;
         }
         let deletion = |author: String| {
@@ -2939,7 +2968,6 @@ impl ReviewState {
                 actor,
             )
         };
-        let mut place = None;
         let issue_author = self.issue_comments.with_untracked(|comments| {
             comments
                 .iter()
@@ -2951,7 +2979,6 @@ impl ReviewState {
                 .update(|comments| Arc::make_mut(comments).retain(|c| c.node_id != node_id));
             self.issue_events
                 .update(|events| Arc::make_mut(events).push(deletion(author)));
-            place = Some(CommentPlace::Conversation);
         }
         let in_discussion = self.discussion.with_untracked(|d| {
             d.as_ref().and_then(|d| {
@@ -2965,14 +2992,10 @@ impl ReviewState {
             })
         });
         if let Some(author) = in_discussion {
-            place = place.or(Some(if author.is_some() {
-                CommentPlace::Conversation
-            } else {
-                CommentPlace::Line
-            }));
             self.discussion.update(|d| {
                 if let Some(d) = d {
                     let d = Arc::make_mut(d);
+                    d.comment_refs.remove(node_id);
                     d.comments.retain(|c| c.node_id != node_id);
                     d.review_comments.retain(|c| c.node_id != node_id);
                     if let Some(author) = author {
@@ -3000,9 +3023,8 @@ impl ReviewState {
                     !t.messages.is_empty()
                 });
             });
-            place = place.or(Some(CommentPlace::Line));
         }
-        place
+        Some(place)
     }
 
     /// Whether the review view should be on screen at all.
@@ -5967,10 +5989,11 @@ mod tests {
                     id: id.into(),
                     worktree_id: "wt".into(),
                     origin: if id.starts_with("gh-") {
-                        ThreadOrigin::GitHub
+                        ThreadOrigin::Remote
                     } else {
                         ThreadOrigin::Local
                     },
+                    remote_id: None,
                     github_id: id.strip_prefix("gh-").and_then(|n| n.parse().ok()),
                     anchor: Some(Anchor {
                         path: path.into(),
@@ -6025,8 +6048,8 @@ mod tests {
         let at = "2026-09-18T10:00:00Z";
         let finding = anchored("t1", 3, 3, at, false);
         let mut drafted = anchored("t2", 5, 5, at, false);
-        drafted.origin = ThreadOrigin::GitHub;
-        drafted.messages[0].origin = ThreadOrigin::GitHub;
+        drafted.origin = ThreadOrigin::Remote;
+        drafted.messages[0].origin = ThreadOrigin::Remote;
         assert!(drafted.messages[0].is_draft());
         let mut empty = anchored("t3", 7, 7, at, false);
         empty.messages.clear();
@@ -6063,6 +6086,7 @@ mod tests {
             id: id.into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -6084,6 +6108,7 @@ mod tests {
                 body: "why?".into(),
                 created_at: at,
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -6555,7 +6580,8 @@ mod tests {
         CommentThread {
             id: thread_id.clone(),
             worktree_id: "wt".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
+            remote_id: None,
             github_id: Some(id),
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -6573,11 +6599,12 @@ mod tests {
                 .map(|i| CommentMessage {
                     id: format!("gh-{}", id + i as u64),
                     thread_id: thread_id.clone(),
-                    origin: ThreadOrigin::GitHub,
-                    author: Author::GitHubUser("octocat".into()),
+                    origin: ThreadOrigin::Remote,
+                    author: Author::RemoteUser("octocat".into()),
                     body: "nit".into(),
                     created_at: at,
                     run: None,
+                    remote_id: None,
                     github_id: Some(id + i as u64),
                     node_id: None,
                     html_url: None,
@@ -8065,15 +8092,15 @@ mod tests {
             )
         };
         let theirs = thread_ending_in(
-            Author::GitHubUser("octocat".into()),
-            ThreadOrigin::GitHub,
+            Author::RemoteUser("octocat".into()),
+            ThreadOrigin::Remote,
             Some(31),
             None,
         );
         assert_eq!(under(theirs), Destination::GitHub);
-        let draft = thread_ending_in(Author::User, ThreadOrigin::GitHub, None, None);
+        let draft = thread_ending_in(Author::User, ThreadOrigin::Remote, None, None);
         assert_eq!(under(draft), Destination::GitHub, "a draft of the reader's");
-        let posted = thread_ending_in(Author::User, ThreadOrigin::GitHub, Some(32), None);
+        let posted = thread_ending_in(Author::User, ThreadOrigin::Remote, Some(32), None);
         assert_eq!(
             under(posted),
             Destination::GitHub,
@@ -8346,8 +8373,8 @@ mod tests {
         draft.body = "I will fix it".into();
         reply.messages.push(draft);
         let mut fresh = anchored("t2", 5, 6, "2026-09-18T10:01:00Z", false);
-        fresh.origin = ThreadOrigin::GitHub;
-        fresh.messages[0].origin = ThreadOrigin::GitHub;
+        fresh.origin = ThreadOrigin::Remote;
+        fresh.messages[0].origin = ThreadOrigin::Remote;
         fresh.messages[0].body = "and this".into();
         let mine = anchored("t3", 7, 7, "2026-09-18T10:02:00Z", false);
 
@@ -8379,8 +8406,8 @@ mod tests {
     fn a_second_draft_in_a_thread_not_yet_on_github_is_a_reply() {
         use perch_core::ThreadOrigin;
         let mut fresh = anchored("t2", 5, 6, "2026-09-18T10:01:00Z", false);
-        fresh.origin = ThreadOrigin::GitHub;
-        fresh.messages[0].origin = ThreadOrigin::GitHub;
+        fresh.origin = ThreadOrigin::Remote;
+        fresh.messages[0].origin = ThreadOrigin::Remote;
         let mut second = fresh.messages[0].clone();
         second.id = "d2".into();
         fresh.messages.push(second);

@@ -927,6 +927,7 @@ mod tests {
             changed_files: 1,
             repo: "criccomini/perch".parse().unwrap(),
             html_url: "https://github.com/criccomini/perch/pull/57".into(),
+            diff_refs: None,
             head_repo: None,
             updated_at: None,
             review_requested: false,
@@ -1010,6 +1011,7 @@ mod tests {
                 PullEvent::new(PullEventKind::Merged, at("2026-09-17T15:00:00Z"), "rohan"),
             ],
             review_threads: Vec::new(),
+            comment_refs: Default::default(),
         }
     }
 
@@ -1061,6 +1063,7 @@ mod tests {
             body: body.into(),
             created_at: at(when),
             run: Some(run()),
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -1071,6 +1074,7 @@ mod tests {
             id: "t1".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/manifest.rs".into(),
@@ -3267,7 +3271,8 @@ mod tests {
         let mut github = perch_github::comments::review_threads_of(&discussion, "wt", "h");
         assert_eq!(github.len(), 1);
         let github = github.remove(0);
-        assert_eq!(github.id, "gh-31");
+        let row_id = perch_core::comments::remote_row_id("wt", 31);
+        assert_eq!(github.id, row_id);
         state.set_comment_threads(Arc::new(vec![thread(), github]));
         harness.rebuild();
         harness.paint();
@@ -3331,7 +3336,7 @@ mod tests {
         harness.paint();
         crate::review::cards::more::pick(&mut harness, card, "Quote Reply");
         let composer = state.composer.get().expect("the composer opened");
-        assert_eq!(composer.thread_id.as_deref(), Some("gh-31"));
+        assert_eq!(composer.thread_id.as_deref(), Some(row_id.as_str()));
         assert_eq!(
             composer.anchor.as_ref().map(|a| a.label()),
             Some("src/manifest.rs:41".to_string())
@@ -4319,8 +4324,8 @@ mod tests {
         });
         thread.messages.truncate(1);
         let message = &mut thread.messages[0];
-        message.origin = ThreadOrigin::GitHub;
-        message.author = Author::GitHubUser("rohan".into());
+        message.origin = ThreadOrigin::Remote;
+        message.author = Author::RemoteUser("rohan".into());
         message.github_id = Some(7);
         message.run = None;
         message.body = "```suggestion\nlet c = 3;\n```".into();
@@ -5021,6 +5026,7 @@ mod tests {
             id: "t-idle".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -5036,6 +5042,7 @@ mod tests {
                 body: "Idle question".into(),
                 created_at: when,
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -5047,6 +5054,7 @@ mod tests {
             id: "t-live".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -5071,6 +5079,7 @@ mod tests {
                     started_at: Some(at("2026-09-18T10:01:01Z")),
                     ..RunRecord::default()
                 }),
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,

@@ -1376,10 +1376,8 @@ fn edit_kind(state: ReviewState, composer: &Composer) -> Option<EditKind> {
         Some(m) if matches!(m.author, Author::Agent { .. }) => Some(EditKind::Reviewer),
         Some(m) if m.from_github() => {
             let node_id = m.node_id.filter(|n| !n.is_empty())?;
-            Some(EditKind::Posted {
-                node_id,
-                place: perch_core::CommentPlace::Line,
-            })
+            let place = state.github_comment_place(&node_id)?;
+            Some(EditKind::Posted { node_id, place })
         }
         Some(_) => Some(EditKind::Draft),
         None => state
@@ -2111,7 +2109,7 @@ pub fn thread_card(
         // The two surfaces distinguish GitHub's threads from local threads.
         let (background, border) = match origin {
             ThreadOrigin::Local => (theme::perch_bg(), theme::border_muted()),
-            ThreadOrigin::GitHub => (theme::review_comment_bg(), theme::border()),
+            ThreadOrigin::Remote => (theme::review_comment_bg(), theme::border()),
         };
         base.background(background).border_color(if flashing.get() {
             theme::accent()
@@ -2514,7 +2512,7 @@ fn author_name(app: AppState, author: &Author, run: Option<&RunRecord>) -> Name 
             Some(run) => run_agent_name(run),
             None => model_name(backend, model),
         }),
-        Author::GitHubUser(login) => Name::Login(login.clone()),
+        Author::RemoteUser(login) => Name::Login(login.clone()),
     }
 }
 
@@ -2540,7 +2538,7 @@ pub(crate) fn author_avatar(
     size: f64,
 ) -> floem::AnyView {
     match author {
-        Author::GitHubUser(login) => crate::ui::widgets::avatar(
+        Author::RemoteUser(login) => crate::ui::widgets::avatar(
             app,
             cards::avatar_url_of(state, login.clone()),
             size,
@@ -3249,7 +3247,7 @@ pub fn message_view(
     lane: Lane,
 ) -> floem::AnyView {
     let place = Place::of(&thread, &message.id);
-    if let (ThreadOrigin::GitHub, Author::GitHubUser(login)) = (message.origin, &message.author) {
+    if let (ThreadOrigin::Remote, Author::RemoteUser(login)) = (message.origin, &message.author) {
         let login = login.clone();
         return github_message_view(app, state, backend, &thread, &message, login, face, place);
     }
@@ -3873,11 +3871,17 @@ fn github_message_view(
     let node_id = message.node_id.clone().unwrap_or_default();
     let may = node_id.clone();
     let delete = cards::delete_action(state, node_id.clone(), move || {
-        !may.is_empty() && state.may_delete_line_comment(&may)
+        state
+            .thread_comment_rights(&may)
+            .is_some_and(|(_, delete)| delete)
     });
     let may = node_id.clone();
     let edit = cards::edit_action(
-        move || !may.is_empty() && state.may_update_line_comment(&may),
+        move || {
+            state
+                .thread_comment_rights(&may)
+                .is_some_and(|(edit, _)| edit)
+        },
         edit_in_row(state, thread, message),
     );
     let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id);
@@ -3986,11 +3990,25 @@ fn posted_message_view(
     let hovered = RwSignal::new(false);
     let text = message_body(state, thread, &message.body, Some((app, backend.clone())));
     let quote = quote_reply_action(state, thread, message.body.clone(), text.id());
-    // The reader wrote it, so GitHub lets them edit and delete it.
+    // A fresh write belongs to the reader; use the forge's permissions once its row arrives.
     let node_id = message.node_id.clone().unwrap_or_default();
-    let deletable = !node_id.is_empty();
-    let delete = cards::delete_action(state, node_id.clone(), move || deletable);
-    let edit = cards::edit_action(move || deletable, edit_in_row(state, thread, message));
+    let may = node_id.clone();
+    let delete = cards::delete_action(state, node_id.clone(), move || {
+        !may.is_empty()
+            && state
+                .thread_comment_rights(&may)
+                .is_none_or(|(_, delete)| delete)
+    });
+    let may = node_id.clone();
+    let edit = cards::edit_action(
+        move || {
+            !may.is_empty()
+                && state
+                    .thread_comment_rights(&may)
+                    .is_none_or(|(edit, _)| edit)
+        },
+        edit_in_row(state, thread, message),
+    );
     let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id);
     let react = message.node_id.as_deref().and_then(cards::reactable);
     let more = cards::More {
@@ -5129,7 +5147,8 @@ mod tests {
             body: body.into(),
             created_at: at,
             run: None,
-            github_id: (origin == ThreadOrigin::GitHub).then_some(31),
+            remote_id: None,
+            github_id: (origin == ThreadOrigin::Remote).then_some(31),
             node_id: None,
             html_url: None,
             diff_hunk: None,
@@ -5138,7 +5157,8 @@ mod tests {
         CommentThread {
             id: "gh-31".into(),
             worktree_id: "item-1".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
+            remote_id: None,
             github_id: Some(31),
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -5155,8 +5175,8 @@ mod tests {
             messages: vec![
                 message(
                     "gh-31",
-                    ThreadOrigin::GitHub,
-                    Author::GitHubUser("rohan".into()),
+                    ThreadOrigin::Remote,
+                    Author::RemoteUser("rohan".into()),
                     "epoch",
                 ),
                 message("q1", ThreadOrigin::Local, Author::User, "why?"),
@@ -7131,6 +7151,85 @@ mod tests {
         assert_eq!(kept.review_comments[0].body, "epochs");
     }
 
+    #[test]
+    fn a_gitlab_general_thread_edits_and_deletes_its_conversation_note() {
+        for is_issue in [false, true] {
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let state = state_with_item();
+            if is_issue {
+                state.issue.set(Some(Arc::new(issue())));
+            } else {
+                state.pull_request.set(Some(Arc::new(pull())));
+            }
+            let node = "gl:note:31";
+            let mut thread = github_thread_with_private_messages();
+            thread.messages.truncate(1);
+            thread.anchor = None;
+            thread.messages[0].node_id = Some(node.into());
+            thread.messages[0].remote_id = Some(perch_core::RemoteId::new(node));
+            state.comment_threads.set(Arc::new(vec![thread.clone()]));
+            let set_rights = |edit, delete| {
+                let note = perch_core::IssueComment {
+                    id: 31,
+                    node_id: node.into(),
+                    user: "rohan".into(),
+                    body: "epoch".into(),
+                    created_at: thread.created_at,
+                    user_avatar_url: String::new(),
+                    updated_at: None,
+                    html_url: String::new(),
+                    reactions: Default::default(),
+                    viewer_can_update: edit,
+                    viewer_can_delete: delete,
+                };
+                if is_issue {
+                    state.issue_comments.set(Arc::new(vec![note]));
+                } else {
+                    state.discussion.set(Some(Arc::new(perch_core::Discussion {
+                        comments: vec![note],
+                        ..Default::default()
+                    })));
+                }
+            };
+            set_rights(false, false);
+            let (backend, mut commands) = Backend::recording();
+            let view = messages_view(
+                app,
+                state,
+                Rc::new(backend),
+                thread.id.clone(),
+                ThreadFace::Card,
+            )
+            .style(|s| s.width(600.0));
+            let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+            harness.rebuild();
+            harness.paint();
+            let card = harness.root_id();
+            let rows = cards::more::rows(&mut harness, card);
+            assert!(!rows.iter().any(|r| r == "Edit" || r.starts_with("Delete")));
+            set_rights(true, true);
+            harness.rebuild();
+            cards::more::pick(&mut harness, card, "Edit");
+            harness.dispatch_event(key(
+                Key::Character("s".into()),
+                Code::KeyS,
+                Modifiers::empty(),
+            ));
+            harness.dispatch_event(enter(crate::ui::OS_MOD));
+            harness.rebuild();
+            assert!(
+                matches!(commands.try_recv(),Ok(Command::UpdateGithubComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
+            );
+            cards::more::pick(&mut harness, card, "Delete…");
+            click(&mut harness, "confirm-delete-comment");
+            assert!(
+                matches!(commands.try_recv(), Ok(Command::DeleteGithubComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
+            );
+            assert!(state.comment_threads.get().is_empty());
+        }
+    }
+
     /// A comment of the reader's that posted: their byline with the time,
     /// the link and the reactions, and no Draft mark, edit or delete,
     /// whether it opened its thread or answered someone's; the thread it
@@ -7707,6 +7806,7 @@ mod tests {
             id: "finding-1".into(),
             worktree_id: "item-1".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -7731,6 +7831,7 @@ mod tests {
                 body: text.into(),
                 created_at: at,
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -7847,7 +7948,7 @@ mod tests {
     fn draft_under(thread: &CommentThread) -> CommentMessage {
         let mut draft = thread.messages[0].clone();
         draft.id = "d1".into();
-        draft.origin = ThreadOrigin::GitHub;
+        draft.origin = ThreadOrigin::Remote;
         draft.author = Author::User;
         draft.github_id = None;
         draft.body = "I will fix it".into();
@@ -8230,6 +8331,7 @@ mod tests {
             deletions: 0,
             changed_files: 1,
             repo: "acme/repo".parse().unwrap(),
+            diff_refs: None,
             head_repo: Some("acme/repo".parse().unwrap()),
             updated_at: None,
             review_requested: true,
@@ -8705,6 +8807,7 @@ mod tests {
             thread_id: "t1".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
+            remote_id: None,
             github_id: None,
             body: "why?".into(),
             ..theirs.messages[0].clone()
@@ -8815,7 +8918,7 @@ mod tests {
         let mut thread = resolvable_thread(false);
         let mut reply = thread.messages[0].clone();
         reply.id = "gh-32".into();
-        reply.author = Author::GitHubUser("octocat".into());
+        reply.author = Author::RemoteUser("octocat".into());
         reply.github_id = Some(32);
         reply.body = "fixed".into();
         thread.messages.push(reply);

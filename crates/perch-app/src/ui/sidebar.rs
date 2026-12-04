@@ -1442,6 +1442,7 @@ mod tests {
             deletions: 2,
             changed_files: 1,
             repo: repo.parse().unwrap(),
+            diff_refs: None,
             head_repo: None,
             updated_at: Some(now),
             review_requested: false,

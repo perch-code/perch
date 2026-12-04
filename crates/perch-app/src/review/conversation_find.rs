@@ -331,6 +331,7 @@ mod tests {
             changed_files: 1,
             repo: "criccomini/perch".parse().unwrap(),
             html_url: "https://github.com/criccomini/perch/pull/57".into(),
+            diff_refs: None,
             head_repo: None,
             updated_at: None,
             review_requested: false,
@@ -392,6 +393,7 @@ mod tests {
             review_comments: Vec::new(),
             events: Vec::new(),
             review_threads: Vec::new(),
+            comment_refs: Default::default(),
         }
     }
 

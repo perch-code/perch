@@ -1,6 +1,6 @@
 //! Run live_ce/seed.py once using a dedicated private fixture account. Export the
 //! printed GITLAB_TEST_PROJECT and run cargo test -p perch-forge-gitlab --test
-//! live_ce -- --ignored. The conformance tests below only read the project.
+//! live_ce -- --ignored. Run live_ce/seed_review.py for the separate write subjects.
 use std::{env, fs};
 
 use perch_core::{
@@ -82,10 +82,18 @@ async fn reads_private_nested_project_and_both_conversations() {
     assert_eq!(row.title, "Perch fixture issue");
     let discussion = forge.fetch_discussion(&mr).await.unwrap();
     assert_eq!(discussion.body, "Merge request conversation");
-    assert!(discussion
+    let existing_thread = discussion
         .comments
         .iter()
-        .any(|c| c.body == "perch MR note 1"));
+        .find(|c| c.body == "perch MR note 1")
+        .unwrap();
+    assert!(discussion.comment_refs[&existing_thread.node_id]
+        .discussion
+        .is_some());
+    assert!(discussion
+        .review_threads
+        .iter()
+        .any(|thread| thread.root_comment_id == existing_thread.id));
     let (comments, validator) = match forge
         .fetch_discussion_conditional(&issue, None)
         .await
@@ -210,4 +218,229 @@ async fn reads_jobs_beyond_the_first_page() {
         .map(|r| &r.name)
         .collect();
     assert_eq!(names.len(), 101);
+}
+
+fn writes_fixture() -> (GitLabForge, GitLabForge, SubjectKey, SubjectKey) {
+    let (owner, mr, _) = fixture();
+    let base = env::var("GITLAB_TEST_URL").unwrap();
+    let url = Url::parse(base.trim_end_matches('/')).unwrap();
+    let token = fs::read_to_string(env::var("GITLAB_TEST_REVIEWER_TOKEN_FILE").unwrap()).unwrap();
+    let config: ForgeConfig = serde_json::from_value(json!({
+        "id":"reviewer", "kind":"gitlab", "host":mr.repo.host(),
+        "web_base_path":url.path().trim_end_matches('/'),
+        "api_url":format!("{}/api/v4",base.trim_end_matches('/')), "auth":{"token":token.trim()}
+    }))
+    .unwrap();
+    let iid = |name: &str, default: u64| {
+        env::var(name)
+            .ok()
+            .map(|s| s.parse().unwrap())
+            .unwrap_or(default)
+    };
+    (
+        owner,
+        GitLabForge::from_config(&config).unwrap(),
+        SubjectKey::new(
+            mr.repo.clone(),
+            ItemKind::PullRequest,
+            iid("GITLAB_TEST_REVIEW_MR", 3),
+        ),
+        SubjectKey::new(mr.repo, ItemKind::Issue, iid("GITLAB_TEST_REVIEW_ISSUE", 2)),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated seed_review.py write subjects and reviewer credentials"]
+async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff() {
+    use perch_core::{CommentKind, Side};
+    use perch_forge::{DiffAnchor, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
+    let (owner, reviewer, mr, _) = writes_fixture();
+    let pull = owner.fetch_change_request(&mr).await.unwrap();
+    assert_eq!(pull.head_ref, "perch-review-feature");
+    let anchor = DiffAnchor {
+        path: "review/renamed.txt".into(),
+        old_path: None,
+        side: Side::Right,
+        line: Some(7),
+        start_line: Some(6),
+        start_side: Some(Side::Right),
+        opposite_line: None,
+        start_opposite_line: None,
+        commit_sha: pull.head_sha.clone(),
+        diff_refs: pull.diff_refs.clone(),
+    };
+    perch_forge_conformance::assert_discussion_write_contract(&reviewer, &mr, anchor.clone()).await;
+    let unique = format!("Perch context {}", jiff::Timestamp::now());
+    let mut context = anchor.clone();
+    context.start_line = Some(8);
+    context.line = Some(9);
+    context.start_opposite_line = Some(7);
+    context.opposite_line = Some(8);
+    let mut removed = anchor;
+    removed.side = Side::Left;
+    removed.line = Some(6);
+    removed.start_line = None;
+    removed.start_side = None;
+    let submitted = reviewer
+        .submit_review(
+            &mr,
+            ReviewSubmission {
+                verdict: ReviewVerdict::RequestChanges,
+                body: Some(format!("{unique} verdict")),
+                commit_sha: String::new(),
+                comments: vec![
+                    InlineCommentDraft {
+                        anchor: context,
+                        body: unique.clone(),
+                    },
+                    InlineCommentDraft {
+                        anchor: removed,
+                        body: format!("{unique} removal"),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.warning, None);
+    assert_eq!(submitted.comments.len(), 2);
+    let summary = submitted.summary.as_ref().unwrap();
+    let plain = reviewer
+        .create_conversation_comment(&mr, &format!("{unique} plain comment"))
+        .await
+        .unwrap();
+    assert!(plain.target.discussion.is_none());
+    let view = owner.fetch_discussion(&mr).await.unwrap();
+    for created in submitted.comments.iter().chain([summary, &plain]) {
+        assert_eq!(
+            view.comment_refs.get(created.target.comment_id.as_str()),
+            Some(&created.target)
+        );
+    }
+    let row = view
+        .review_comments
+        .iter()
+        .find(|n| n.body == unique)
+        .unwrap();
+    assert_eq!((row.start_line, row.line), (Some(8), Some(9)));
+    assert_eq!(row.path, "review/renamed.txt");
+    assert!(view
+        .review_comments
+        .iter()
+        .any(|n| n.side == Side::Left && n.line == Some(6)));
+    assert_eq!(summary.target.kind, CommentKind::Conversation);
+    assert!(summary.target.discussion.is_none());
+    assert!(
+        matches!(&summary.data,Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
+    );
+    assert!(submitted.comments.iter().all(|receipt|matches!(&receipt.data,Some(perch_forge::PostedCommentData::Inline(row)) if row.viewer_can_update && row.viewer_can_delete)));
+    assert!(!view
+        .review_threads
+        .iter()
+        .any(|t| Some(t.root_comment_id) == summary.target.native_id));
+    assert_eq!(
+        owner
+            .fetch_change_overview(&mr)
+            .await
+            .unwrap()
+            .review_decision,
+        Some(ReviewDecision::ChangesRequested)
+    );
+    for confirmed in submitted.comments.iter().chain([summary, &plain]) {
+        reviewer.delete_comment(&confirmed.target).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated seed_review.py write subjects and reviewer credentials"]
+async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() {
+    use perch_core::{CommentKind, ReactionKind};
+    let (owner, reviewer, _, issue) = writes_fixture();
+    assert_eq!(
+        owner
+            .issues()
+            .unwrap()
+            .fetch_issue(&issue)
+            .await
+            .unwrap()
+            .title,
+        "Perch issue comment writes"
+    );
+    let new = reviewer
+        .create_conversation_comment(&issue, &format!("Perch issue {}", jiff::Timestamp::now()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&new.data, Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
+    );
+    let writer = reviewer.viewer().await.unwrap();
+    let note_id = new.target.native_id.unwrap();
+    let reactions = reviewer.reactions().unwrap();
+    for adapter in [&owner, &reviewer] {
+        let groups = adapter
+            .reactions()
+            .unwrap()
+            .set_reaction(&new.target, ReactionKind::ThumbsUp, true)
+            .await
+            .unwrap();
+        assert!(groups
+            .groups
+            .iter()
+            .any(|g| g.kind == ReactionKind::ThumbsUp && g.viewer_reacted));
+    }
+    let members = reviewer.fetch_discussion(&issue).await.unwrap();
+    let row = members.comments.iter().find(|n| n.id == note_id).unwrap();
+    assert!(row.viewer_can_delete && row.viewer_can_update);
+    assert_eq!(row.user, writer.login);
+    assert!(row
+        .reactions
+        .groups
+        .iter()
+        .any(|g| g.kind == ReactionKind::ThumbsUp && g.count == 2 && g.viewer_reacted));
+    let remaining = reactions
+        .set_reaction(&new.target, ReactionKind::ThumbsUp, false)
+        .await
+        .unwrap();
+    assert!(remaining
+        .groups
+        .iter()
+        .any(|g| g.kind == ReactionKind::ThumbsUp && g.count == 1 && !g.viewer_reacted));
+    let reply = owner
+        .reply_to_discussion(new.target.discussion.as_ref().unwrap(), "issue reply")
+        .await
+        .unwrap();
+    assert_eq!(reply.target.kind, CommentKind::Conversation);
+    assert!(
+        matches!(&reply.data, Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
+    );
+    let foreign = reviewer.fetch_discussion(&issue).await.unwrap();
+    let other_note = foreign
+        .comments
+        .iter()
+        .find(|n| Some(n.id) == reply.target.native_id)
+        .unwrap();
+    assert!(!other_note.viewer_can_update && !other_note.viewer_can_delete);
+    let view = owner
+        .issues()
+        .unwrap()
+        .fetch_issue_view(&issue)
+        .await
+        .unwrap();
+    assert!(view.body_rights_authoritative && view.issue.viewer_can_update);
+    let discussion = view.discussion.unwrap();
+    let target = &discussion.comment_refs[&discussion.node_id];
+    assert!(matches!(
+        owner.delete_comment(target).await,
+        Err(perch_forge::ForgeError::Unsupported(_))
+    ));
+    let edited = reviewer
+        .update_comment(&new.target, "edited CE issue note")
+        .await
+        .unwrap();
+    assert_eq!(edited.target, new.target);
+    assert!(
+        matches!(&edited.data, Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
+    );
+    owner.delete_comment(&reply.target).await.unwrap();
+    reviewer.delete_comment(&new.target).await.unwrap();
 }

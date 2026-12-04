@@ -121,3 +121,58 @@ pub async fn assert_core_read_contract(forge: &dyn Forge, subject: &SubjectKey) 
 
 mod transport;
 pub use transport::assert_transport_contract;
+
+/// Exercise a provider's returned identities through a complete inline discussion.
+pub async fn assert_discussion_write_contract(
+    forge: &dyn Forge,
+    key: &SubjectKey,
+    anchor: perch_forge::DiffAnchor,
+) {
+    use perch_core::CommentKind;
+    use perch_forge::{InlineCommentDraft, PostedCommentData};
+    let posted = forge
+        .create_inline_comment(
+            key,
+            InlineCommentDraft {
+                anchor,
+                body: "contract thread".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let Some(PostedCommentData::Inline(root)) = posted.data else {
+        panic!("an inline write must return its persisted row")
+    };
+    assert!(root.id > 0 && !root.node_id.is_empty() && !root.user.is_empty());
+    assert_eq!(posted.target.native_id, Some(root.id));
+    assert_eq!(posted.target.subject, *key);
+    let read = forge.fetch_discussion(key).await.unwrap();
+    let remote = read
+        .comment_ref(key, &root.node_id, CommentKind::Line)
+        .unwrap();
+    assert_eq!(remote.comment_id, posted.target.comment_id);
+    let thread = remote.discussion.unwrap();
+    assert_eq!(thread.subject, *key);
+    let reply = forge
+        .reply_to_discussion(&thread, "contract reply")
+        .await
+        .unwrap();
+    assert_eq!(reply.target.subject, *key);
+    assert_ne!(reply.target.native_id, posted.target.native_id);
+    assert!(forge.set_discussion_resolved(&thread, true).await.unwrap());
+    let edited = forge
+        .update_comment(&reply.target, "contract edit")
+        .await
+        .unwrap();
+    assert_eq!(edited.target, reply.target);
+    assert_eq!(edited.body, "contract edit");
+    if let Some(reactions) = forge.reactions() {
+        for add in [true, false] {
+            reactions
+                .set_reaction(&reply.target, perch_core::ReactionKind::Heart, add)
+                .await
+                .unwrap();
+        }
+    }
+    forge.delete_comment(&reply.target).await.unwrap();
+}

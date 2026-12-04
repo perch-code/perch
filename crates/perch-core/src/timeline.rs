@@ -33,6 +33,10 @@ impl PullEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullEventKind {
+    /// Activity recorded as a system note by the forge.
+    SystemNote {
+        body: String,
+    },
     Opened,
     Merged,
     Closed,

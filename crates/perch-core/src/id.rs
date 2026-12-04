@@ -453,8 +453,10 @@ pub use crate::discussion::CommentPlace as CommentKind;
 #[serde(try_from = "RawCommentRef")]
 pub struct CommentRef {
     pub subject: SubjectKey,
-    pub discussion_id: Option<RemoteId>,
+    pub discussion: Option<DiscussionHandle>,
     pub comment_id: RemoteId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<u64>,
     #[serde(serialize_with = "serialize_comment_kind")]
     pub kind: CommentKind,
 }
@@ -477,6 +479,8 @@ fn serialize_comment_kind<S: serde::Serializer>(
 #[derive(Deserialize)]
 struct RawCommentRef {
     subject: SubjectKey,
+    discussion: Option<DiscussionHandle>,
+    native_id: Option<u64>,
     discussion_id: Option<RemoteId>,
     comment_id: RemoteId,
     kind: String,
@@ -497,9 +501,23 @@ impl TryFrom<RawCommentRef> for CommentRef {
             },
             unknown => return Err(format!("invalid comment kind {unknown:?}")),
         };
+        let discussion = raw.discussion.or_else(|| {
+            raw.discussion_id.map(|id| DiscussionHandle {
+                subject: raw.subject.clone(),
+                discussion_id: Some(id),
+                root_comment_id: None,
+            })
+        });
+        if discussion
+            .as_ref()
+            .is_some_and(|d| d.subject != raw.subject)
+        {
+            return Err("comment and discussion belong to different subjects".into());
+        }
         Ok(Self {
             subject: raw.subject,
-            discussion_id: raw.discussion_id,
+            discussion,
+            native_id: raw.native_id,
             comment_id: raw.comment_id,
             kind,
         })
@@ -508,10 +526,15 @@ impl TryFrom<RawCommentRef> for CommentRef {
 
 /// Forge-neutral handle used to reply to or resolve a remote discussion thread.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DiscussionRef {
+pub struct DiscussionHandle {
     pub subject: SubjectKey,
-    pub discussion_id: RemoteId,
+    pub discussion_id: Option<RemoteId>,
+    /// Some providers address replies by the root comment's numeric database ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_comment_id: Option<u64>,
 }
+
+pub type DiscussionRef = DiscussionHandle;
 
 /// How `perch-git` fetches a change request's head commit from the base remote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,7 +681,7 @@ fn valid_git_ref(name: &str) -> bool {
 ///
 /// GitHub requires only `head_sha`, while GitLab's Discussions API requires
 /// `base_sha`, `start_sha`, and `head_sha` together.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiffRefs {
     pub base_sha: String,
     pub start_sha: String,
@@ -1005,11 +1028,38 @@ mod tests {
     }
 
     #[test]
+    fn old_comment_reference_acquires_its_subject_and_new_threads_cannot_cross_subjects() {
+        let subject = SubjectKey::new(
+            RepoKey::github("octo/perch").unwrap(),
+            SubjectKind::PullRequest,
+            9,
+        );
+        let value = serde_json::json!({"subject":subject,"discussion_id":"gh:rest:12","comment_id":"gh:node:PRRC_15","kind":"inline_diff"});
+        let decoded: CommentRef = serde_json::from_value(value).unwrap();
+        let thread = decoded.discussion.as_ref().unwrap();
+        assert_eq!(thread.subject, subject);
+        assert_eq!(
+            thread.discussion_id.as_ref().unwrap().as_str(),
+            "gh:rest:12"
+        );
+        assert_eq!(decoded.native_id, None);
+        let mut encoded = serde_json::to_value(decoded).unwrap();
+        encoded["discussion"]["subject"]["number"] = 10.into();
+        assert!(serde_json::from_value::<CommentRef>(encoded).is_err());
+    }
+
+    #[test]
     fn canonical_ids_round_trip_through_json() {
         let repo = RepoKey::new("gitlab.example.com", "a/b/c").unwrap();
+        let subject = SubjectKey::new(repo, SubjectKind::PullRequest, 9);
         let comment = CommentRef {
-            subject: SubjectKey::new(repo, SubjectKind::PullRequest, 9),
-            discussion_id: Some(RemoteId::new("gl:disc:deadbeef")),
+            subject: subject.clone(),
+            discussion: Some(DiscussionHandle {
+                subject: subject.clone(),
+                discussion_id: Some(RemoteId::new("gl:disc:deadbeef")),
+                root_comment_id: None,
+            }),
+            native_id: Some(101),
             comment_id: RemoteId::new("gl:note:101"),
             kind: CommentKind::Line,
         };

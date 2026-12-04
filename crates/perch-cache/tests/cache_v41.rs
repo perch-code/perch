@@ -69,6 +69,13 @@ fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
             INSERT INTO notification_dismissals (thread_id, updated_at)
             VALUES ('t-old', '2026-01-01T00:00:00Z');
 
+            DROP INDEX comment_threads_native; DROP INDEX comment_messages_native; DROP INDEX comment_threads_remote;
+            DROP INDEX comment_messages_remote;
+            DROP TRIGGER comment_message_scope_default;
+            DROP TRIGGER comment_message_scope_insert;
+            DROP TRIGGER comment_message_scope_update;
+            DROP TRIGGER comment_thread_scope_move;
+            ALTER TABLE comment_messages DROP COLUMN worktree_id;
             ALTER TABLE comment_threads DROP COLUMN remote_id;
             ALTER TABLE comment_messages DROP COLUMN remote_id;
 
@@ -148,7 +155,7 @@ fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(thread_remote_id.as_deref(), Some("1001"));
+    assert_eq!(thread_remote_id.as_deref(), Some("gh:rest:1001"));
 
     let msg_remote_id: Option<String> = conn
         .query_row(
@@ -157,7 +164,7 @@ fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(msg_remote_id.as_deref(), Some("2002"));
+    assert_eq!(msg_remote_id.as_deref(), Some("gh:rest:2002"));
 
     let cursor: String = conn
         .query_row(

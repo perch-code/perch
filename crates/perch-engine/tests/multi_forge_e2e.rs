@@ -293,6 +293,19 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
 #[test]
 #[ignore = "requires a live GitLab CE project with an MR, discussion and pipeline"]
 fn gitlab_ce_engine_opens_and_refreshes_a_merge_request() {
+    with_live_merge_request(
+        "gitlab_ce_engine_opens_and_refreshes_a_merge_request",
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires the writable live GitLab CE fixture"]
+fn gitlab_ce_engine_posts_replies_reviews_and_reactions() {
+    with_live_merge_request("gitlab_ce_engine_posts_replies_reviews_and_reactions", true);
+}
+
+fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
     use perch_engine::backend::{Backend, Engine, Event, Lifetime};
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -341,12 +354,7 @@ fn gitlab_ce_engine_opens_and_refreshes_a_merge_request() {
             quote(host), quote(&format!("{url}/api/v4")), quote(address.strip_prefix(host).filter(|p| !p.is_empty()).unwrap_or("/")), quote(&token_file), quote(&project)
         )).unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "gitlab_ce_engine_opens_and_refreshes_a_merge_request",
-                "--ignored",
-                "--nocapture",
-            ])
+            .args(["--exact", test_name, "--ignored", "--nocapture"])
             .env("PERCH_HOME", home.path())
             .env("GH_CONFIG_DIR", home.path().join("gh"))
             .env_remove("GH_TOKEN")
@@ -485,6 +493,196 @@ fn gitlab_ce_engine_opens_and_refreshes_a_merge_request() {
             }
         }
     }
+    if exercise_comments {
+        let (item_id, head) = subject.unwrap();
+        live_review_actions(&window, &events, &item_id, &key, number, &head);
+    }
     engine.shutdown();
     engine.wait_stopped();
+}
+
+fn live_review_actions(
+    window: &perch_engine::backend::Backend,
+    events: &std::sync::mpsc::Receiver<(
+        perch_engine::backend::WindowId,
+        perch_engine::backend::Event,
+    )>,
+    id: &str,
+    repo: &RepoKey,
+    number: u64,
+    head: &str,
+) {
+    use perch_core::{CommentPlace, ReactionKind};
+    use perch_engine::backend::Event;
+    fn next<T>(
+        events: &std::sync::mpsc::Receiver<(perch_engine::backend::WindowId, Event)>,
+        action: &str,
+        see: impl Fn(Event) -> Option<T>,
+    ) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        loop {
+            let (_, e) = events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_else(|_| panic!("timed out waiting for {action}"));
+            if let Event::PullRequestReviewFailed { message, .. } = &e {
+                panic!("{action}: {message}");
+            }
+            if let Event::Notice(message) = &e {
+                eprintln!("{action}: {message}");
+            }
+            if let Some(answer) = see(e) {
+                return answer;
+            }
+        }
+    }
+    let unique = format!("Perch workflow {}", jiff::Timestamp::now().as_nanosecond());
+    let mut created = Vec::new();
+    for suffix in ["first", "second"] {
+        let body = format!("{unique} {suffix}");
+        let token = window.post_issue_comment(id, &body);
+        let row = next(events, "posting a comment", |e| match e {
+            Event::IssueCommentPosted {
+                token: t, result, ..
+            } if t == token => Some(result.unwrap()),
+            _ => None,
+        });
+        assert_eq!(row.body, body);
+        assert!(row.id > 0 && !row.node_id.is_empty() && !row.user.is_empty());
+        created.push(row);
+    }
+    assert_ne!(created[0].id, created[1].id);
+    let first = &created[0];
+    let edited = format!("{unique} edited");
+    window.update_github_comment(id, &first.node_id, CommentPlace::Conversation, &edited);
+    next(events, "editing a comment", |e| match e {
+        Event::DiscussionReady { discussion, .. }
+            if discussion
+                .comments
+                .iter()
+                .any(|c| c.id == first.id && c.body == edited)
+                && discussion.comments.iter().any(|c| c.id == created[1].id) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    for add in [true, false] {
+        window.set_reaction(id, &first.node_id, ReactionKind::Heart, add);
+        next(events, "changing a reaction", |e| match e {
+            Event::ReactionsUpdated {
+                node_id, reactions, ..
+            } if node_id == first.node_id => {
+                assert_eq!(reactions.viewer_reacted(ReactionKind::Heart), add);
+                Some(())
+            }
+            Event::Notice(message) if message.to_ascii_lowercase().contains("reaction") => {
+                panic!("reaction refused (add={add}): {message}")
+            }
+            _ => None,
+        });
+    }
+
+    let inline = format!("{unique} inline");
+    window.save_draft(
+        id,
+        None,
+        Some(perch_core::comments::Anchor {
+            path: "perch.txt".into(),
+            side: perch_core::Side::Right,
+            start_line: 1,
+            line: 1,
+            commit_sha: head.into(),
+        }),
+        &inline,
+        None,
+    );
+    let local_thread = next(events, "saving an inline draft", |e| match e {
+        Event::CommentThreads { threads, .. } => threads
+            .iter()
+            .find(|t| t.messages.iter().any(|m| m.body == inline))
+            .map(|t| t.id.clone()),
+        _ => None,
+    });
+    let attempt = window
+        .submit_pull_request_review(
+            id,
+            repo,
+            number,
+            head,
+            "",
+            perch_core::PullReviewEvent::Comment,
+        )
+        .unwrap();
+    next(events, "submitting an inline review", |e| match e {
+        Event::PullRequestReviewSubmitted {
+            attempt_id,
+            posted,
+            unmatched,
+            failed,
+            ..
+        } if attempt_id == attempt => {
+            assert_eq!(posted, 1);
+            assert!(unmatched.is_empty() && failed.is_empty());
+            Some(())
+        }
+        _ => None,
+    });
+    let reply = format!("{unique} reply");
+    let token = window.reply_to_thread(id, &local_thread, &reply);
+    next(events, "replying to a posted draft", |e| match e {
+        Event::ReplyPosted {
+            token: t, result, ..
+        } if t == token => {
+            result.unwrap();
+            Some(())
+        }
+        _ => None,
+    });
+    window.resolve_thread(id, &local_thread, true);
+    next(events, "resolving a discussion", |e| match e {
+        Event::CommentThreads { threads, .. }
+            if threads.iter().any(|t| t.id == local_thread && t.resolved) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    // Remove only the notes created by this run, after verifying native read-back.
+    window.refresh_open_item(id);
+    let inline_nodes = next(events, "reading posted inline notes", |e| match e {
+        Event::DiscussionReady { discussion, .. } => {
+            let nodes = discussion
+                .review_comments
+                .iter()
+                .filter(|c| c.body == inline || c.body == reply)
+                .map(|c| c.node_id.clone())
+                .collect::<Vec<_>>();
+            (nodes.len() == 2).then_some(nodes)
+        }
+        _ => None,
+    });
+    for (node, kind) in inline_nodes
+        .into_iter()
+        .rev()
+        .map(|n| (n, CommentPlace::Line))
+        .chain(
+            created
+                .into_iter()
+                .map(|c| (c.node_id.clone(), CommentPlace::Conversation)),
+        )
+    {
+        window.delete_github_comment(id, &node, kind);
+        next(events, "deleting the fixture note", |e| match e {
+            Event::DiscussionReady {
+                discussion,
+                fetched_at: Some(_),
+                ..
+            } if discussion.comments.iter().all(|c| c.node_id != node)
+                && discussion.review_comments.iter().all(|c| c.node_id != node) =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+    }
 }

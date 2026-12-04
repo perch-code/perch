@@ -183,6 +183,7 @@ impl Piece {
 pub fn event_pieces(event: &PullEvent) -> Vec<Piece> {
     let same = |who: &str| !who.is_empty() && who == event.actor;
     match &event.kind {
+        PullEventKind::SystemNote { body } => vec![Piece::words(body)],
         PullEventKind::Opened => vec![Piece::words("opened")],
         PullEventKind::Merged => vec![Piece::words("merged")],
         PullEventKind::Closed => vec![Piece::words("closed")],
@@ -334,6 +335,18 @@ fn cut(line: &str) -> String {
     line.chars().take(FIRST_LINE_CHARS).collect()
 }
 
+/// Older message rows store a GitHub node without its provider prefix. A
+/// bare database number or REST ID cannot distinguish the comment tables.
+fn comment_node(identity: &str) -> Option<&str> {
+    let node = match identity.strip_prefix("gh:node:") {
+        Some(raw) if raw.contains(':') => return None,
+        Some(raw) => raw,
+        None => identity,
+    };
+    (!node.is_empty() && !node.starts_with("gh:rest:") && !node.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(node)
+}
+
 /// The cards for one item, sorted. A pull request's description comes
 /// from the discussion when there is one, else from the pull request alone
 /// with no body; an issue's from the issue, with its comments and the
@@ -365,13 +378,43 @@ pub fn timeline<'a>(
         (None, None) => {}
     }
 
+    let mut threaded_nodes = std::collections::HashSet::new();
+    for thread in threads {
+        for message in &thread.messages {
+            if message.origin == perch_core::ThreadOrigin::Remote {
+                threaded_nodes.extend(message.node_id.as_deref().and_then(comment_node));
+                threaded_nodes.extend(
+                    message
+                        .remote_id
+                        .as_ref()
+                        .and_then(|id| comment_node(id.as_str())),
+                );
+            }
+        }
+        cards.push(Card::Thread(thread.clone()));
+    }
+    let unthreaded = |c: &&IssueComment| {
+        comment_node(&c.node_id).is_none_or(|node| !threaded_nodes.contains(node))
+    };
     if let Some(d) = discussion {
-        cards.extend(d.comments.iter().cloned().map(Card::Comment));
+        cards.extend(
+            d.comments
+                .iter()
+                .filter(unthreaded)
+                .cloned()
+                .map(Card::Comment),
+        );
         cards.extend(d.events.iter().cloned().map(Card::Event));
         cards.extend(review_cards(&d.reviews));
     }
     if let Some((_, comments, events)) = issue {
-        cards.extend(comments.iter().cloned().map(Card::Comment));
+        cards.extend(
+            comments
+                .iter()
+                .filter(unthreaded)
+                .cloned()
+                .map(Card::Comment),
+        );
         cards.extend(events.iter().cloned().map(Card::Event));
     }
     if pull.is_none() && issue.is_none() {
@@ -388,7 +431,6 @@ pub fn timeline<'a>(
             ))
         }));
     }
-    cards.extend(threads.into_iter().cloned().map(Card::Thread));
 
     // The sort is stable, so cards a list already had in order keep it.
     cards.sort_by_key(|c| (!matches!(c, Card::Description { .. }), c.at(), c.rank()));
@@ -463,6 +505,7 @@ pub(crate) mod tests {
             changed_files: 0,
             repo: "criccomini/perch".parse().unwrap(),
             html_url: "https://github.com/criccomini/perch/pull/57".into(),
+            diff_refs: None,
             head_repo: None,
             updated_at: None,
             review_requested: false,
@@ -511,6 +554,7 @@ pub(crate) mod tests {
             review_comments,
             events: vec![],
             review_threads: Vec::new(),
+            comment_refs: Default::default(),
         }
     }
 
@@ -589,6 +633,7 @@ pub(crate) mod tests {
             id: id.into(),
             worktree_id: "w".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -610,6 +655,7 @@ pub(crate) mod tests {
                 body: question.into(),
                 created_at: at(asked),
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -675,10 +721,10 @@ pub(crate) mod tests {
             "2026-09-16T11:38:00Z",
             "epoch",
         );
-        t.origin = ThreadOrigin::GitHub;
+        t.origin = ThreadOrigin::Remote;
         t.github_id = Some(31);
-        t.messages[0].origin = ThreadOrigin::GitHub;
-        t.messages[0].author = Author::GitHubUser("rohan".into());
+        t.messages[0].origin = ThreadOrigin::Remote;
+        t.messages[0].author = Author::RemoteUser("rohan".into());
         t.messages[0].github_id = Some(31);
         let cards = timeline(Some(&pull()), Some(&d), None, &[], &[t]);
         assert_eq!(
@@ -687,6 +733,80 @@ pub(crate) mod tests {
             "the empty review is noise"
         );
         assert_eq!(cards[2].first_line(), "epoch");
+    }
+
+    #[test]
+    fn a_general_discussion_shows_each_remote_note_once_on_pulls_and_issues() {
+        let when = "2026-09-16T11:00:00Z";
+        let mut thread = thread("discussion", when, when, "opening question");
+        thread.anchor = None;
+        thread.origin = ThreadOrigin::Remote;
+        let root = &mut thread.messages[0];
+        root.origin = ThreadOrigin::Remote;
+        root.node_id = Some("gl:note:31".into());
+        root.github_id = Some(31);
+        let mut reply = root.clone();
+        reply.node_id = None;
+        reply.github_id = None;
+        reply.remote_id = Some(perch_core::RemoteId::new("gl:note:32"));
+        reply.body = "reply".into();
+        thread.messages.push(reply);
+        let mut d = discussion(vec![], vec![]);
+        for (id, node, body) in [
+            (31, "gl:note:31", "opening question"),
+            (32, "gl:note:32", "reply"),
+            (
+                31,
+                "IC_different",
+                "standalone despite the same database number",
+            ),
+            (32, "", "legacy comment with no node"),
+        ] {
+            let mut note = comment(id, when, body);
+            note.node_id = node.into();
+            d.comments.push(note);
+        }
+        let threads = [thread];
+        for cards in [
+            timeline(Some(&pull()), Some(&d), None, &[], &threads),
+            timeline(
+                None,
+                None,
+                Some((&issue(), &d.comments, &[])),
+                &[],
+                &threads,
+            ),
+        ] {
+            assert_eq!(
+                kinds(&cards),
+                ["description", "comment", "comment", "thread"]
+            );
+            assert_eq!(
+                cards[1].first_line(),
+                "standalone despite the same database number"
+            );
+            assert_eq!(cards[2].first_line(), "legacy comment with no node");
+            let Card::Thread(thread) = &cards[3] else {
+                unreachable!()
+            };
+            assert_eq!(thread.messages.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_legacy_github_node_matches_its_qualified_spelling() {
+        let when = "2026-09-16T11:00:00Z";
+        let mut t = thread("legacy", when, when, "conversation");
+        t.messages[0].origin = ThreadOrigin::Remote;
+        t.messages[0].node_id = Some("IC_32".into());
+        let mut d = discussion(vec![], vec![]);
+        let mut note = comment(32, when, "conversation");
+        note.node_id = "gh:node:IC_32".into();
+        d.comments.push(note);
+        assert_eq!(
+            kinds(&timeline(Some(&pull()), Some(&d), None, &[], &[t])),
+            ["description", "thread"]
+        );
     }
 
     #[test]
@@ -1099,11 +1219,11 @@ pub(crate) mod tests {
     /// at `reply`, with a question of the reader's to Perch after both.
     fn github_thread(root: &str, reply: &str) -> CommentThread {
         let mut t = thread("gh-31", root, root, "epoch");
-        t.origin = ThreadOrigin::GitHub;
+        t.origin = ThreadOrigin::Remote;
         t.github_id = Some(31);
         let mut first = t.messages.remove(0);
-        first.origin = ThreadOrigin::GitHub;
-        first.author = Author::GitHubUser("rohan".into());
+        first.origin = ThreadOrigin::Remote;
+        first.author = Author::RemoteUser("rohan".into());
         first.github_id = Some(31);
         let mut answer = first.clone();
         answer.id = "gh-32".into();

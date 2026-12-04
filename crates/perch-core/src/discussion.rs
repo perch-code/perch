@@ -59,9 +59,105 @@ pub struct Discussion {
     /// may have none, as one an older build kept has none.
     #[serde(default)]
     pub review_threads: Vec<ReviewThreadState>,
+    /// Remote mutation targets keyed by the node identifiers carried by the view.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub comment_refs: std::collections::BTreeMap<String, crate::CommentRef>,
 }
 
 impl Discussion {
+    /// Resolve a comment selected in this subject, including rows cached before
+    /// adapters started persisting their mutation and thread identifiers.
+    pub fn comment_ref(
+        &self,
+        subject: &crate::SubjectKey,
+        node_id: &str,
+        place: CommentPlace,
+    ) -> Option<crate::CommentRef> {
+        use crate::{CommentRef, DiscussionHandle};
+        if node_id.is_empty() {
+            return None;
+        }
+        let matches_place = |kind| {
+            kind == place
+                || matches!(
+                    (kind, place),
+                    (CommentPlace::FileComment, CommentPlace::Line)
+                        | (CommentPlace::Line, CommentPlace::FileComment)
+                )
+        };
+        let target = self.comment_refs.get(node_id).or_else(|| {
+            self.comment_refs
+                .values()
+                .find(|c| c.comment_id.as_str() == node_id)
+        });
+        if let Some(target) = target {
+            return (target.subject == *subject && matches_place(target.kind))
+                .then(|| target.clone());
+        }
+        if self
+            .comment_refs
+            .values()
+            .any(|target| &target.subject != subject)
+        {
+            return None;
+        }
+        // Old snapshots retain the native node string on each projected row.
+        let node_id = node_id.strip_prefix("gh:node:").unwrap_or(node_id);
+        let (native_id, root, kind) = match place {
+            CommentPlace::IssueBody | CommentPlace::PullRequestBody if self.node_id == node_id => {
+                let expected = match subject.kind {
+                    crate::ItemKind::PullRequest => CommentPlace::PullRequestBody,
+                    crate::ItemKind::Issue => CommentPlace::IssueBody,
+                };
+                if place != expected {
+                    return None;
+                }
+                (None, None, place)
+            }
+            CommentPlace::Conversation => (
+                Some(self.comments.iter().find(|c| c.node_id == node_id)?.id),
+                None,
+                place,
+            ),
+            CommentPlace::Review => (
+                Some(self.reviews.iter().find(|c| c.node_id == node_id)?.id),
+                None,
+                place,
+            ),
+            CommentPlace::Line | CommentPlace::FileComment => {
+                let c = self.review_comments.iter().find(|c| c.node_id == node_id)?;
+                let kind = if c.line.or(c.original_line).is_some() {
+                    CommentPlace::Line
+                } else {
+                    CommentPlace::FileComment
+                };
+                let roots = review_comment_roots(&self.review_comments);
+                (Some(c.id), roots.get(&c.id).copied(), kind)
+            }
+            _ => return None,
+        };
+        let discussion = root.filter(|&id| id > 0).map(|root| {
+            let thread = self
+                .review_threads
+                .iter()
+                .find(|s| s.root_comment_id == root);
+            DiscussionHandle {
+                subject: subject.clone(),
+                discussion_id: thread
+                    .filter(|s| !s.node_id.is_empty())
+                    .and_then(|s| crate::comments::legacy_comment_node(&s.node_id)),
+                root_comment_id: Some(root),
+            }
+        });
+        Some(CommentRef {
+            subject: subject.clone(),
+            discussion,
+            comment_id: crate::comments::legacy_comment_node(node_id)?,
+            native_id: native_id.filter(|&n| n > 0),
+            kind,
+        })
+    }
+
     /// The node ids of everything here a reaction can be left on: the
     /// body, each comment, and each review with a summary to react to.
     /// An id an older build did not keep is left out.
@@ -360,6 +456,50 @@ pub struct ReviewComment {
     /// deleting does: read with the reactions, false until they are.
     #[serde(default)]
     pub viewer_can_update: bool,
+}
+
+/// Map each visible comment to the oldest reachable parent in this snapshot.
+/// A missing parent leaves its first surviving reply as the root. Memoizing
+/// complete paths also bounds the work for deep chains and malformed cycles.
+pub fn review_comment_roots<'a>(
+    comments: impl IntoIterator<Item = &'a ReviewComment>,
+) -> std::collections::HashMap<u64, u64> {
+    use std::collections::{HashMap, HashSet};
+    let parents: HashMap<_, _> = comments
+        .into_iter()
+        .map(|c| (c.id, c.in_reply_to_id))
+        .collect();
+    let mut roots = HashMap::with_capacity(parents.len());
+    let mut path = Vec::new();
+    let mut visited = HashSet::new();
+    for &id in parents.keys() {
+        let mut current = id;
+        let root = loop {
+            if let Some(&root) = roots.get(&current) {
+                break root;
+            }
+            if !visited.insert(current) {
+                // A cycle has no oldest parent. Use its smallest ID so all
+                // participants agree regardless of response or hash order.
+                break path
+                    .iter()
+                    .skip_while(|&&n| n != current)
+                    .copied()
+                    .min()
+                    .unwrap_or(current);
+            }
+            path.push(current);
+            match parents[&current].filter(|parent| parents.contains_key(parent)) {
+                Some(parent) => current = parent,
+                None => break current,
+            }
+        };
+        for n in path.drain(..) {
+            roots.insert(n, root);
+        }
+        visited.clear();
+    }
+    roots
 }
 
 impl ReviewComment {

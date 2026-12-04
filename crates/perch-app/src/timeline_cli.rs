@@ -114,11 +114,12 @@ mod tests {
         CommentMessage {
             id: format!("gh-{id}"),
             thread_id: "gh-31".into(),
-            origin: ThreadOrigin::GitHub,
-            author: Author::GitHubUser("rohan".into()),
+            origin: ThreadOrigin::Remote,
+            author: Author::RemoteUser("rohan".into()),
             body: body.into(),
             created_at: at(when),
             run: None,
+            remote_id: None,
             github_id: Some(id),
             node_id: None,
             html_url: None,
@@ -142,7 +143,8 @@ mod tests {
             Card::Thread(CommentThread {
                 id: "gh-31".into(),
                 worktree_id: "w".into(),
-                origin: ThreadOrigin::GitHub,
+                origin: ThreadOrigin::Remote,
+                remote_id: None,
                 github_id: Some(31),
                 anchor: Some(Anchor {
                     path: "src/manifest.rs".into(),

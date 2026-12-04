@@ -1083,6 +1083,7 @@ mod window {
             changed_files: 0,
             repo: "slatedb/slatedb".parse().unwrap(),
             html_url: "https://github.com/slatedb/slatedb/pull/812".into(),
+            diff_refs: None,
             head_repo: None,
             updated_at: None,
             review_requested: false,

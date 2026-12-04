@@ -289,9 +289,7 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
         ))
         .style(|s| s.items_start().width_full().gap(8.0)),
         tabs(app, state, submitting),
-        // The review is built anew on each submission that comes back with
-        // something left to say, so the summary box starts empty: what was
-        // in it posted.
+        // Rebuild the editor when a partial submission confirms its summary.
         dyn_container(
             move || {
                 (

@@ -3725,6 +3725,7 @@ mod window {
             deletions: 1,
             changed_files: 1,
             repo: "slatedb/slatedb".parse().unwrap(),
+            diff_refs: None,
             head_repo: None,
             updated_at: None,
             review_requested: false,
@@ -5257,6 +5258,7 @@ mod window {
                 body: body.into(),
                 created_at,
                 run,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,
@@ -5267,6 +5269,7 @@ mod window {
             id: id.into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -5305,6 +5308,7 @@ mod window {
             id: id.into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -5336,6 +5340,7 @@ mod window {
                     body: body.to_string(),
                     created_at,
                     run: None,
+                    remote_id: None,
                     github_id: None,
                     node_id: None,
                     html_url: None,
@@ -6506,7 +6511,8 @@ mod window {
         CommentThread {
             id: thread_id.clone(),
             worktree_id: "wt".into(),
-            origin: ThreadOrigin::GitHub,
+            origin: ThreadOrigin::Remote,
+            remote_id: None,
             github_id: Some(id),
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
@@ -6526,11 +6532,12 @@ mod window {
                 .map(|(i, body)| CommentMessage {
                     id: format!("gh-{}", id + i as u64),
                     thread_id: thread_id.clone(),
-                    origin: ThreadOrigin::GitHub,
-                    author: Author::GitHubUser(if i == 0 { "octocat" } else { "hubot" }.into()),
+                    origin: ThreadOrigin::Remote,
+                    author: Author::RemoteUser(if i == 0 { "octocat" } else { "hubot" }.into()),
                     body: body.to_string(),
                     created_at: created_at + jiff::SignedDuration::from_secs(60 * i as i64),
                     run: None,
+                    remote_id: None,
                     github_id: Some(id + i as u64),
                     node_id: Some(format!("PRRC_{}", id + i as u64)),
                     html_url: Some(format!(

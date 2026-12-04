@@ -642,7 +642,7 @@ pub(crate) fn thread_mark(
 ) -> (SidebarIcon, fn() -> Color) {
     match origin {
         _ if draft => (SidebarIcon::Thread, theme::github),
-        ThreadOrigin::GitHub => (SidebarIcon::ThreadHollow, theme::fg_muted),
+        ThreadOrigin::Remote => (SidebarIcon::ThreadHollow, theme::fg_muted),
         ThreadOrigin::Local if outdated => (SidebarIcon::Thread, theme::fg_subtle),
         ThreadOrigin::Local => (SidebarIcon::Thread, theme::accent),
     }
@@ -790,16 +790,16 @@ mod tests {
             (icon, color())
         };
         assert_eq!(
-            thread_mark(ThreadOrigin::GitHub, false, true),
+            thread_mark(ThreadOrigin::Remote, false, true),
             (SidebarIcon::Thread, theme::github())
         );
         assert_eq!(
-            thread_mark(ThreadOrigin::GitHub, true, true),
+            thread_mark(ThreadOrigin::Remote, true, true),
             (SidebarIcon::Thread, theme::github()),
             "a new draft thread has no id on GitHub yet, and is still on its way"
         );
         assert_eq!(
-            thread_mark(ThreadOrigin::GitHub, false, false),
+            thread_mark(ThreadOrigin::Remote, false, false),
             (SidebarIcon::ThreadHollow, theme::fg_muted())
         );
         assert_eq!(

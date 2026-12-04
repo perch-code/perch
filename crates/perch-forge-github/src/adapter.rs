@@ -1,23 +1,26 @@
 //! GitHub and GitHub Enterprise implementation of `perch-forge`.
 
 use crate::browse;
+use crate::client::{CommentReceipt, CreatedComment};
 
 use std::sync::Arc;
 
 use crate::{Error as GitHubError, GitHub, PullLookup, ReviewCommentDraft};
 use jiff::Timestamp;
 use perch_core::{
-    ChangeRefSpec, Checks, CommentRef, Discussion, ForgeId, ForgeKind, GitProtocol, HistoryPage,
-    HistoryStream, HistorySubject, Issue, IssueCloseReason, IssueRights, ItemKind, ItemSubject,
-    MentionableUser, MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview,
-    PullReviewEvent, ReactionKind, Reactions, RemoteId, RepoKey, SubjectKey, SubjectState,
+    ChangeRefSpec, Checks, CommentKind, CommentRef, Discussion, DiscussionHandle, ForgeId,
+    ForgeKind, GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue, IssueCloseReason,
+    IssueRights, ItemKind, ItemSubject, MentionableUser, MergeResult, Profile, PullEvent,
+    PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind, Reactions, RemoteId, RepoKey,
+    Review, ReviewComment, SubjectKey, SubjectState,
 };
 use perch_forge::{
     BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CheckProbe, CiForge, Conditional,
     CreateChangeRequest, CreateIssueRequest, Forge, ForgeCapabilities, ForgeError, HistoryForge,
     InlineCommentDraft, IssueForge, IssueRead, MergeOptions, NotificationForge, NotificationPoll,
-    ParsedForgeUrl, PostedComment, ReactionForge, RemoteFileForge, ReviewSubmission, ReviewVerdict,
-    StarForge, SubjectRead, ViewerIdentity, WebUrlTarget,
+    ParsedForgeUrl, PostedComment, PostedCommentData, ReactionForge, RemoteFileForge,
+    ReviewSubmission, ReviewVerdict, StarForge, SubjectRead, SubmittedReview, ViewerIdentity,
+    WebUrlTarget,
 };
 
 const PR_TEMPLATES: &[&str] = &[
@@ -99,11 +102,13 @@ impl GitHubForge {
         revalidate: bool,
     ) -> Result<(Discussion, bool), ForgeError> {
         if key.kind == ItemKind::PullRequest {
-            return self
+            let (mut value, complete) = self
                 .client
                 .read_discussion(key.repo.as_str(), key.number, revalidate)
                 .await
-                .map_err(|e| self.map_err(e));
+                .map_err(|e| self.map_err(e))?;
+            index_comments(key, &mut value);
+            return Ok((value, complete));
         }
         let (_, conversation) = self.read_issue(key, revalidate).await?;
         let conversation = conversation?;
@@ -159,6 +164,7 @@ impl GitHubForge {
                     (false, false)
                 }
             };
+            index_comments(key, &mut value);
             Ok(IssueConversation {
                 value,
                 complete: timeline_complete && nodes_complete,
@@ -172,6 +178,87 @@ impl GitHubForge {
         Ok((issue, conversation))
     }
 
+    fn check_subject(&self, key: &SubjectKey) -> Result<(), ForgeError> {
+        if key.repo.host() != self.host
+            || key.repo.path().split('/').count() != 2
+            || key.number == 0
+        {
+            return Err(ForgeError::InvalidRequest(
+                "invalid subject for this GitHub account".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn thread_ids<'a>(
+        &self,
+        thread: &'a DiscussionHandle,
+    ) -> Result<(Option<u64>, Option<&'a str>), ForgeError> {
+        self.check_subject(&thread.subject)?;
+        if thread.subject.kind != ItemKind::PullRequest {
+            return Err(ForgeError::InvalidRequest(
+                "GitHub review threads require a pull request".into(),
+            ));
+        }
+        let root = thread.root_comment_id.filter(|&n| n > 0);
+        match thread.discussion_id.as_ref().map(RemoteId::as_str) {
+            // Older snapshots represented a thread by just its root database ID.
+            Some(raw) if raw.starts_with("gh:rest:") => {
+                let id = raw["gh:rest:".len()..]
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0 && root.is_none_or(|r| r == n))
+                    .ok_or_else(|| {
+                        ForgeError::InvalidRequest("inconsistent GitHub review thread IDs".into())
+                    })?;
+                Ok((Some(id), None))
+            }
+            Some(raw) => Ok((root, Some(graphql_id(raw)?))),
+            None => Ok((root, None)),
+        }
+    }
+
+    async fn comment_node(&self, target: &CommentRef) -> Result<String, ForgeError> {
+        self.check_subject(&target.subject)?;
+        match (target.subject.kind, target.kind) {
+            (ItemKind::Issue, CommentKind::IssueBody | CommentKind::Conversation) => {}
+            (ItemKind::PullRequest, kind) if kind != CommentKind::IssueBody => {}
+            _ => {
+                return Err(ForgeError::InvalidRequest(
+                    "GitHub comment kind does not match the subject".into(),
+                ))
+            }
+        }
+        if target
+            .discussion
+            .as_ref()
+            .is_some_and(|d| d.subject != target.subject)
+        {
+            return Err(ForgeError::InvalidRequest(
+                "comment belongs to another discussion".into(),
+            ));
+        }
+        let raw = target.comment_id.as_str();
+        if let Some(rest) = raw.strip_prefix("gh:rest:") {
+            let id = rest
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0 && target.native_id.is_none_or(|n| n == id))
+                .ok_or_else(|| ForgeError::InvalidRequest("invalid GitHub database ID".into()))?;
+            let version = self.credential_version();
+            let node = self
+                .client
+                .comment_node_id(&target.subject, target.kind, id)
+                .await
+                .map_err(|e| self.map_err(e))?;
+            self.client
+                .check_read_credentials(version)
+                .map_err(|e| self.map_err(e))?;
+            return Ok(graphql_id(&node)?.to_owned());
+        }
+        Ok(graphql_id(raw)?.to_owned())
+    }
+
     fn strip_prefix<'a>(&self, id: &'a RemoteId) -> &'a str {
         let raw = id.as_str();
         raw.strip_prefix("gh:node:")
@@ -180,15 +267,158 @@ impl GitHubForge {
     }
 }
 
-fn to_review_draft(draft: &InlineCommentDraft) -> ReviewCommentDraft {
-    ReviewCommentDraft {
+fn graphql_id(raw: &str) -> Result<&str, ForgeError> {
+    let id = raw.strip_prefix("gh:node:").unwrap_or(raw);
+    if id.is_empty()
+        || id.bytes().all(|b| b.is_ascii_digit())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'='))
+    {
+        return Err(ForgeError::InvalidRequest(
+            "expected a GitHub GraphQL node ID".into(),
+        ));
+    }
+    Ok(id)
+}
+
+fn comment_target(
+    key: &SubjectKey,
+    kind: CommentKind,
+    node: &str,
+    id: Option<u64>,
+    discussion: Option<DiscussionHandle>,
+) -> Option<CommentRef> {
+    let native_id = id.filter(|n| *n > 0);
+    let comment_id = if node.is_empty() {
+        format!("gh:rest:{}", native_id?)
+    } else {
+        format!("gh:node:{node}")
+    };
+    Some(CommentRef {
+        subject: key.clone(),
+        kind,
+        comment_id: RemoteId::new(comment_id),
+        native_id,
+        discussion,
+    })
+}
+
+fn thread_handle(key: &SubjectKey, root: u64, node: Option<&str>) -> DiscussionHandle {
+    DiscussionHandle {
+        subject: key.clone(),
+        discussion_id: node
+            .filter(|n| !n.is_empty())
+            .map(|n| RemoteId::new(format!("gh:node:{n}"))),
+        root_comment_id: (root > 0).then_some(root),
+    }
+}
+
+fn index_comments(key: &SubjectKey, read: &mut Discussion) {
+    let mut insert = |node: &str, kind, id, thread| {
+        if let Some(target) = comment_target(key, kind, node, id, thread) {
+            let id = if node.is_empty() {
+                target.comment_id.to_string()
+            } else {
+                node.to_owned()
+            };
+            read.comment_refs.insert(id, target);
+        }
+    };
+    let place = if key.kind == ItemKind::Issue {
+        CommentKind::IssueBody
+    } else {
+        CommentKind::PullRequestBody
+    };
+    insert(&read.node_id, place, None, None);
+    for c in &read.comments {
+        insert(&c.node_id, CommentKind::Conversation, Some(c.id), None);
+    }
+    for r in &read.reviews {
+        insert(&r.node_id, CommentKind::Review, Some(r.id), None);
+    }
+    let threads: std::collections::HashMap<_, _> = read
+        .review_threads
+        .iter()
+        .map(|t| (t.root_comment_id, t.node_id.as_str()))
+        .collect();
+    let roots = perch_core::discussion::review_comment_roots(&read.review_comments);
+    for c in &read.review_comments {
+        let root = roots[&c.id];
+        let kind = if c.line.or(c.original_line).is_some() {
+            CommentKind::Line
+        } else {
+            CommentKind::FileComment
+        };
+        insert(
+            &c.node_id,
+            kind,
+            Some(c.id),
+            Some(thread_handle(key, root, threads.get(&root).copied())),
+        );
+    }
+}
+
+fn posted_receipt(
+    key: &SubjectKey,
+    receipt: CommentReceipt,
+    requested: &str,
+    kind: CommentKind,
+    thread: Option<DiscussionHandle>,
+) -> Result<PostedComment, ForgeError> {
+    let target = comment_target(key, kind, &receipt.node_id, Some(receipt.id), thread)
+        .ok_or_else(|| ForgeError::Decode("created comment has no ID".into()))?;
+    Ok(PostedComment {
+        target,
+        body: receipt.body.unwrap_or_else(|| requested.to_owned()),
+        html_url: receipt.html_url,
+        subject_updated_at: None,
+        data: None,
+    })
+}
+
+fn posted_inline(
+    key: &SubjectKey,
+    comment: ReviewComment,
+    thread: DiscussionHandle,
+    place: CommentKind,
+) -> Result<PostedComment, ForgeError> {
+    let target = comment_target(key, place, &comment.node_id, Some(comment.id), Some(thread))
+        .ok_or_else(|| ForgeError::Decode("created review comment has no ID".into()))?;
+    Ok(PostedComment {
+        target,
+        body: comment.body.clone(),
+        html_url: (!comment.html_url.is_empty()).then(|| comment.html_url.clone()),
+        subject_updated_at: None,
+        data: Some(PostedCommentData::Inline(comment)),
+    })
+}
+
+fn to_review_draft(draft: &InlineCommentDraft) -> Result<ReviewCommentDraft, ForgeError> {
+    let line = draft.anchor.line.filter(|&line| line > 0).ok_or_else(|| {
+        ForgeError::InvalidRequest("a GitHub batch review requires line-anchored comments".into())
+    })?;
+    if draft.anchor.start_line == Some(0)
+        || draft.anchor.start_line.is_some_and(|s| {
+            s > line && draft.anchor.start_side.unwrap_or(draft.anchor.side) == draft.anchor.side
+        })
+        || (draft.anchor.start_side.is_some() && draft.anchor.start_line.is_none())
+    {
+        return Err(ForgeError::InvalidRequest(
+            "invalid inline comment range".into(),
+        ));
+    }
+    Ok(ReviewCommentDraft {
         path: draft.anchor.path.clone(),
-        line: u64::from(draft.anchor.line),
+        line: u64::from(line),
         side: draft.anchor.side,
         start_line: draft.anchor.start_line.map(u64::from),
-        start_side: draft.anchor.start_line.map(|_| draft.anchor.side),
+        start_side: draft
+            .anchor
+            .start_line
+            .map(|_| draft.anchor.start_side.unwrap_or(draft.anchor.side)),
         body: draft.body.clone(),
-    }
+    })
 }
 
 impl Forge for GitHubForge {
@@ -272,6 +502,25 @@ impl Forge for GitHubForge {
             },
             WebUrlTarget::Commit { repo, sha } => {
                 format!("https://{}/{}/commit/{sha}", self.host, repo.path())
+            }
+            WebUrlTarget::FileLines {
+                repo,
+                commit,
+                path,
+                start_line,
+                line,
+            } => {
+                let path = perch_core::comments::encoded_file_path(path);
+                let lines = if start_line == line {
+                    format!("L{line}")
+                } else {
+                    format!("L{start_line}-L{line}")
+                };
+                format!(
+                    "https://{}/{}/blob/{commit}/{path}#{lines}",
+                    self.host,
+                    repo.path()
+                )
             }
             WebUrlTarget::User(login) => format!("https://{}/{login}", self.host),
             WebUrlTarget::Pipeline { repo, id } => {
@@ -608,10 +857,11 @@ impl Forge for GitHubForge {
     fn fetch_timeline<'a>(
         &'a self,
         key: &'a SubjectKey,
+        reviews: &'a [Review],
     ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_timeline(key.repo.as_str(), key.number, &[])
+                .fetch_timeline(key.repo.as_str(), key.number, reviews)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -623,21 +873,32 @@ impl Forge for GitHubForge {
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
+            self.check_subject(key)?;
             let comment = self
                 .client
-                .create_issue_comment(key.repo.as_str(), key.number, body)
+                .create_issue_comment_receipt(key.repo.as_str(), key.number, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
+            let comment = match comment {
+                CreatedComment::Full(comment) => comment,
+                CreatedComment::Receipt(receipt) => {
+                    return posted_receipt(key, receipt, body, CommentKind::Conversation, None)
+                }
+            };
+            let target = comment_target(
+                key,
+                CommentKind::Conversation,
+                &comment.node_id,
+                Some(comment.id),
+                None,
+            )
+            .ok_or_else(|| ForgeError::Decode("created issue comment has no ID".into()))?;
             Ok(PostedComment {
-                id: RemoteId::new(if !comment.node_id.is_empty() {
-                    format!("gh:node:{}", comment.node_id)
-                } else {
-                    format!("gh:rest:{}", comment.id)
-                }),
-                discussion_id: None,
-                body: comment.body,
-                html_url: (!comment.html_url.is_empty()).then_some(comment.html_url),
+                target,
+                body: comment.body.clone(),
+                html_url: (!comment.html_url.is_empty()).then(|| comment.html_url.clone()),
                 subject_updated_at: None,
+                data: Some(PostedCommentData::Conversation(comment)),
             })
         })
     }
@@ -648,62 +909,108 @@ impl Forge for GitHubForge {
         draft: InlineCommentDraft,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            let gh_draft = to_review_draft(&draft);
-            let comment = self
-                .client
-                .create_review_comment(
-                    key.repo.as_str(),
-                    key.number,
-                    &draft.anchor.commit_sha,
-                    &gh_draft,
+            self.check_subject(key)?;
+            if key.kind != ItemKind::PullRequest {
+                return Err(ForgeError::InvalidRequest(
+                    "inline comments require a pull request".into(),
+                ));
+            }
+            let (kind, comment) = if draft.anchor.line.is_none() {
+                if draft.anchor.start_line.is_some() || draft.anchor.start_side.is_some() {
+                    return Err(ForgeError::InvalidRequest(
+                        "file comment cannot have a line range".into(),
+                    ));
+                }
+                (
+                    CommentKind::FileComment,
+                    self.client
+                        .create_file_comment_receipt(
+                            key.repo.as_str(),
+                            key.number,
+                            &draft.anchor.commit_sha,
+                            &draft.anchor.path,
+                            &draft.body,
+                        )
+                        .await,
                 )
-                .await
-                .map_err(|e| self.map_err(e))?;
-            Ok(PostedComment {
-                id: RemoteId::new(if !comment.node_id.is_empty() {
-                    format!("gh:node:{}", comment.node_id)
-                } else {
-                    format!("gh:rest:{}", comment.id)
-                }),
-                discussion_id: Some(RemoteId::new(format!("gh:rest:{}", comment.id))),
-                body: comment.body,
-                html_url: (!comment.html_url.is_empty()).then_some(comment.html_url),
-                subject_updated_at: None,
-            })
+            } else {
+                let gh_draft = to_review_draft(&draft)?;
+                (
+                    CommentKind::Line,
+                    self.client
+                        .create_review_comment_receipt(
+                            key.repo.as_str(),
+                            key.number,
+                            &draft.anchor.commit_sha,
+                            &gh_draft,
+                        )
+                        .await,
+                )
+            };
+            let comment = comment.map_err(|e| self.map_err(e))?;
+            match comment {
+                CreatedComment::Full(comment) => {
+                    let thread = thread_handle(key, comment.id, None);
+                    posted_inline(key, comment, thread, kind)
+                }
+                CreatedComment::Receipt(receipt) => {
+                    let thread = thread_handle(key, receipt.id, None);
+                    posted_receipt(key, receipt, &draft.body, kind, Some(thread))
+                }
+            }
         })
     }
 
     fn reply_to_discussion<'a>(
         &'a self,
-        key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        discussion: &'a DiscussionHandle,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            let root_id: u64 = self
-                .strip_prefix(discussion_id)
-                .parse()
-                .map_err(|_| {
-                    ForgeError::InvalidRequest(format!(
-                        "GitHub review comment reply requires numeric root comment id, got {discussion_id}"
+            let key = &discussion.subject;
+            let (root, node) = self.thread_ids(discussion)?;
+            let root = match (root, node) {
+                (Some(root), _) => root,
+                (None, Some(node)) => {
+                    let version = self.credential_version();
+                    let states = self
+                        .client
+                        .fetch_review_thread_states(key.repo.as_str(), key.number)
+                        .await
+                        .map_err(|e| self.map_err(e))?;
+                    self.client
+                        .check_read_credentials(version)
+                        .map_err(|e| self.map_err(e))?;
+                    states
+                        .into_iter()
+                        .find(|s| s.node_id == node && s.root_comment_id > 0)
+                        .map(|s| s.root_comment_id)
+                        .ok_or_else(|| ForgeError::NotFound("GitHub review thread".into()))?
+                }
+                (None, None) => {
+                    return Err(ForgeError::InvalidRequest(
+                        "missing GitHub thread identity".into(),
                     ))
-                })?;
+                }
+            };
             let comment = self
                 .client
-                .reply_to_review_comment(key.repo.as_str(), key.number, root_id, body)
+                .reply_to_review_comment_receipt(key.repo.as_str(), key.number, root, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
-            Ok(PostedComment {
-                id: RemoteId::new(if !comment.node_id.is_empty() {
-                    format!("gh:node:{}", comment.node_id)
-                } else {
-                    format!("gh:rest:{}", comment.id)
-                }),
-                discussion_id: Some(discussion_id.clone()),
-                body: comment.body,
-                html_url: (!comment.html_url.is_empty()).then_some(comment.html_url),
-                subject_updated_at: None,
-            })
+            let thread = thread_handle(key, root, node);
+            let comment = match comment {
+                CreatedComment::Full(comment) => comment,
+                CreatedComment::Receipt(receipt) => {
+                    return posted_receipt(key, receipt, body, CommentKind::Line, Some(thread))
+                }
+            };
+            let kind = if comment.line.or(comment.original_line).is_some() {
+                CommentKind::Line
+            } else {
+                CommentKind::FileComment
+            };
+            posted_inline(key, comment, thread, kind)
         })
     }
 
@@ -713,15 +1020,15 @@ impl Forge for GitHubForge {
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            let node_id = self.strip_prefix(&target.comment_id);
+            let node_id = self.comment_node(target).await?;
             let edited = self
                 .client
-                .update_comment(node_id, target.kind, body)
+                .update_comment(&node_id, target.kind, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
             Ok(PostedComment {
-                id: target.comment_id.clone(),
-                discussion_id: target.discussion_id.clone(),
+                target: target.clone(),
+                data: None,
                 body: edited.body,
                 html_url: None,
                 subject_updated_at: edited.updated_at,
@@ -734,9 +1041,9 @@ impl Forge for GitHubForge {
         target: &'a CommentRef,
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
-            let node_id = self.strip_prefix(&target.comment_id);
+            let node_id = self.comment_node(target).await?;
             self.client
-                .delete_comment(node_id, target.kind)
+                .delete_comment(&node_id, target.kind)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -744,14 +1051,35 @@ impl Forge for GitHubForge {
 
     fn set_discussion_resolved<'a>(
         &'a self,
-        _key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        discussion: &'a DiscussionHandle,
         resolved: bool,
     ) -> BoxFuture<'a, Result<bool, ForgeError>> {
         Box::pin(async move {
-            let node_id = self.strip_prefix(discussion_id);
+            let key = &discussion.subject;
+            let (root, node) = self.thread_ids(discussion)?;
+            let version = self.credential_version();
+            let node = if let Some(node) = node {
+                node.to_owned()
+            } else {
+                let root = root.ok_or_else(|| {
+                    ForgeError::InvalidRequest("missing GitHub thread identity".into())
+                })?;
+                let states = self
+                    .client
+                    .fetch_review_thread_states(key.repo.as_str(), key.number)
+                    .await
+                    .map_err(|e| self.map_err(e))?;
+                let state = states
+                    .iter()
+                    .find(|s| s.root_comment_id == root)
+                    .ok_or_else(|| ForgeError::NotFound("GitHub review thread".into()))?;
+                graphql_id(&state.node_id)?.to_owned()
+            };
             self.client
-                .set_review_thread_resolved(node_id, resolved)
+                .check_read_credentials(version)
+                .map_err(|e| self.map_err(e))?;
+            self.client
+                .set_review_thread_resolved(&node, resolved)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -761,15 +1089,24 @@ impl Forge for GitHubForge {
         &'a self,
         key: &'a SubjectKey,
         review: ReviewSubmission,
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
+    ) -> BoxFuture<'a, Result<SubmittedReview, ForgeError>> {
         Box::pin(async move {
+            self.check_subject(key)?;
+            if key.kind != ItemKind::PullRequest {
+                return Err(ForgeError::InvalidRequest(
+                    "reviews require a pull request".into(),
+                ));
+            }
             let event = match review.verdict {
                 ReviewVerdict::Comment => PullReviewEvent::Comment,
                 ReviewVerdict::Approve => PullReviewEvent::Approve,
                 ReviewVerdict::RequestChanges => PullReviewEvent::RequestChanges,
             };
-            let drafts: Vec<ReviewCommentDraft> =
-                review.comments.iter().map(to_review_draft).collect();
+            let drafts: Vec<ReviewCommentDraft> = review
+                .comments
+                .iter()
+                .map(to_review_draft)
+                .collect::<Result<_, _>>()?;
             self.client
                 .submit_pull_request_review(
                     key.repo.as_str(),
@@ -780,7 +1117,10 @@ impl Forge for GitHubForge {
                     &drafts,
                 )
                 .await
-                .map(|_| ())
+                .map(|review| SubmittedReview {
+                    review: Some(review),
+                    ..Default::default()
+                })
                 .map_err(|e| self.map_err(e))
         })
     }
@@ -1076,9 +1416,9 @@ impl ReactionForge for GitHubForge {
         add: bool,
     ) -> BoxFuture<'a, Result<Reactions, ForgeError>> {
         Box::pin(async move {
-            let node_id = self.strip_prefix(&target.comment_id);
+            let node_id = self.comment_node(target).await?;
             self.client
-                .set_reaction(node_id, kind, add)
+                .set_reaction(&node_id, kind, add)
                 .await
                 .map_err(|e| self.map_err(e))
         })

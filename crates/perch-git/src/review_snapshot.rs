@@ -249,6 +249,7 @@ impl ReviewSnapshot {
             DiffSide::Right,
         )
         .await
+        .map(|h| h.ranges)
     }
 
     /// Load text/blob inputs for the pure mapper. Binary files and
@@ -328,8 +329,17 @@ impl RangeDiff {
         path: &str,
         side: DiffSide,
     ) -> Result<Vec<RangeInclusive<u32>>, SnapshotError> {
+        Ok(self.hunks_with_context(path, side).await?.ranges)
+    }
+
+    /// The visible hunk ranges and the counterpart numbers of unchanged lines.
+    pub async fn hunks_with_context(
+        &self,
+        path: &str,
+        side: DiffSide,
+    ) -> Result<ReviewHunks, SnapshotError> {
         let Some(file) = self.file(path) else {
-            return Ok(Vec::new());
+            return Ok(ReviewHunks::default());
         };
         file_hunks(&Git::new(None), &self.repo, file, side).await
     }
@@ -1226,17 +1236,23 @@ async fn range_files(
 /// Git is given the context, the joining of hunks and the algorithm
 /// rather than the reader's config, which can make the hunks wider than
 /// GitHub's.
+#[derive(Default)]
+pub struct ReviewHunks {
+    pub ranges: Vec<RangeInclusive<u32>>,
+    pub context: std::collections::BTreeMap<u32, u32>,
+}
+
 async fn file_hunks(
     git: &Git,
     repo: &Path,
     file: &SnapshotFile,
     side: DiffSide,
-) -> Result<Vec<RangeInclusive<u32>>, SnapshotError> {
+) -> Result<ReviewHunks, SnapshotError> {
     let Some(blob) = file
         .blob_on(side)
         .filter(|_| !file.binary && !file.is_gitlink(side))
     else {
-        return Ok(Vec::new());
+        return Ok(ReviewHunks::default());
     };
     let other_side = match side {
         DiffSide::Left => DiffSide::Right,
@@ -1253,9 +1269,12 @@ async fn file_hunks(
             .await?;
         let lines = text.split(|&byte| byte == b'\n').count()
             - usize::from(text.is_empty() || text.ends_with(b"\n"));
-        return Ok(match u32::try_from(lines) {
-            Ok(0) | Err(_) => Vec::new(),
-            Ok(lines) => vec![1..=lines],
+        return Ok(ReviewHunks {
+            ranges: match u32::try_from(lines) {
+                Ok(0) | Err(_) => Vec::new(),
+                Ok(lines) => vec![1..=lines],
+            },
+            ..Default::default()
         });
     };
     let (base, head) = match side {
@@ -1287,22 +1306,50 @@ async fn file_hunks(
 /// alone is one line, and a hunk with no lines on a side, `+c,0`, covers
 /// none. Only a header starts with `@@`: every line of a hunk's body
 /// starts with a space, `+`, `-` or `\`.
-fn hunk_ranges(diff: &str, side: DiffSide) -> Vec<RangeInclusive<u32>> {
-    diff.lines()
-        .filter_map(|line| line.strip_prefix("@@ "))
-        .filter_map(|header| {
-            let mut sides = header.split_whitespace();
-            let lines = match side {
-                DiffSide::Left => sides.next()?.strip_prefix('-')?,
-                DiffSide::Right => sides.nth(1)?.strip_prefix('+')?,
+fn hunk_ranges(diff: &str, side: DiffSide) -> ReviewHunks {
+    fn range(token: &str, sign: char) -> Option<(u32, u32)> {
+        let token = token.strip_prefix(sign)?;
+        let (start, count) = token.split_once(',').unwrap_or((token, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    }
+    let mut result = ReviewHunks::default();
+    let mut position = None;
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            position = None;
+            let mut tokens = header.split_whitespace();
+            let (Some(left), Some(right)) = (
+                tokens.next().and_then(|s| range(s, '-')),
+                tokens.next().and_then(|s| range(s, '+')),
+            ) else {
+                continue;
             };
-            let (start, count) = match lines.split_once(',') {
-                Some((start, count)) => (start.parse::<u32>().ok()?, count.parse::<u32>().ok()?),
-                None => (lines.parse::<u32>().ok()?, 1),
+            let (start, count) = match side {
+                DiffSide::Left => left,
+                DiffSide::Right => right,
             };
-            (count > 0).then(|| start..=start + (count - 1))
-        })
-        .collect()
+            if count > 0 {
+                result.ranges.push(start..=start.saturating_add(count - 1));
+            }
+            position = Some((left.0, right.0));
+        } else if let Some((left, right)) = &mut position {
+            match line.as_bytes().first() {
+                Some(b' ') => {
+                    let (source, target) = match side {
+                        DiffSide::Left => (*left, *right),
+                        DiffSide::Right => (*right, *left),
+                    };
+                    result.context.insert(source, target);
+                    *left += 1;
+                    *right += 1;
+                }
+                Some(b'+') => *right += 1,
+                Some(b'-') => *left += 1,
+                _ => {}
+            }
+        }
+    }
+    result
 }
 
 fn validate_repository_path(value: &str) -> Result<(), SnapshotError> {
@@ -2186,11 +2233,11 @@ mod tests {
                     @@ -40,2 +42,0 @@\n-gone\n-too\n\
                     @@ -50,0 +51,2 @@\n+new\n+too\n";
         assert_eq!(
-            hunk_ranges(diff, DiffSide::Right),
+            hunk_ranges(diff, DiffSide::Right).ranges,
             vec![7..=14, 31..=31, 51..=52]
         );
         assert_eq!(
-            hunk_ranges(diff, DiffSide::Left),
+            hunk_ranges(diff, DiffSide::Left).ranges,
             vec![7..=13, 30..=30, 40..=41]
         );
     }

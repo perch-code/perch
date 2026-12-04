@@ -676,6 +676,7 @@ pub(crate) mod test_support {
             id: id.into(),
             worktree_id: "pr".into(),
             origin: perch_core::ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: Some(perch_core::Anchor {
                 path: "src/a.rs".into(),
@@ -697,6 +698,7 @@ pub(crate) mod test_support {
                 body: body.into(),
                 created_at: when,
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,

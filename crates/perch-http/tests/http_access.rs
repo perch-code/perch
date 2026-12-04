@@ -612,3 +612,43 @@ async fn basic_credentials_and_oversized_declared_media() {
     ));
     server.abort();
 }
+
+#[tokio::test]
+async fn viewer_specific_write_never_replays_with_a_refreshed_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account");
+    std::fs::write(&path, "old").unwrap();
+    let next = path.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let (base, server) = start_mock_server(move |req| {
+        assert!(req.to_lowercase().contains("authorization: bearer old"));
+        seen.fetch_add(1, Ordering::SeqCst);
+        if req.starts_with("DELETE ") {
+            std::fs::write(&next, "new").unwrap();
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".into()
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".into()
+        }
+    })
+    .await;
+    let mut cfg = configured(&base);
+    cfg.auth = ForgeAuthConfig {
+        token_command: vec!["cat".into(), path.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&base]).unwrap();
+    client
+        .send(http::Method::GET, &base, None, &[])
+        .await
+        .unwrap();
+    let version = client.credential_version().unwrap();
+    assert!(matches!(
+        client
+            .send_for_credentials(http::Method::DELETE, &base, None, version)
+            .await,
+        Err(HttpError::Conflict(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+}

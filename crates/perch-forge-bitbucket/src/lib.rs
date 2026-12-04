@@ -10,17 +10,17 @@
 use http::Method;
 use jiff::Timestamp;
 use perch_core::{
-    ChangeRefSpec, Check, CheckKind, CheckRunState, CheckState, Checks, CommentRef, Discussion,
-    ForgeConfig, ForgeId, ForgeKind, GitProtocol, IssueComment, ItemKind, MentionableUser,
-    MergeMethod, MergeMethods, MergeResult, MergeState, MergeableState, Profile, PullEvent,
-    PullRequest, PullRequestOverview, RemoteId, RepoKey, ReviewComment, ReviewThreadState,
-    SearchHit, Side, SubjectKey,
+    ChangeRefSpec, Check, CheckKind, CheckRunState, CheckState, Checks, CommentKind, CommentRef,
+    Discussion, DiscussionHandle, ForgeConfig, ForgeId, ForgeKind, GitProtocol, IssueComment,
+    ItemKind, MentionableUser, MergeMethod, MergeMethods, MergeResult, MergeState, MergeableState,
+    Profile, PullEvent, PullRequest, PullRequestOverview, RemoteId, RepoKey, Review, ReviewComment,
+    ReviewThreadState, SearchHit, Side, SubjectKey,
 };
 use perch_forge::{
     AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
     CreateChangeRequest, Forge, ForgeCapabilities, ForgeError, HttpClient, InlineCommentDraft,
-    MergeOptions, ParsedForgeUrl, PostedComment, ReviewSubmission, ReviewVerdict, ViewerIdentity,
-    WebUrlTarget,
+    MergeOptions, ParsedForgeUrl, PostedComment, PostedCommentData, ReviewSubmission,
+    ReviewVerdict, SubmittedReview, ViewerIdentity, WebUrlTarget,
 };
 use serde::Deserialize;
 
@@ -76,6 +76,11 @@ impl BitbucketForge {
     }
 
     fn repo_parts<'a>(&self, repo: &'a RepoKey) -> Result<(&'a str, &'a str), ForgeError> {
+        if repo.host() != self.host {
+            return Err(ForgeError::InvalidRequest(
+                "repository belongs to another Bitbucket host".into(),
+            ));
+        }
         repo.path()
             .split_once('/')
             .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
@@ -136,11 +141,194 @@ impl BitbucketForge {
         Ok(pull)
     }
 
-    fn strip_prefix<'a>(&self, id: &'a RemoteId) -> &'a str {
-        id.as_str()
-            .strip_prefix("bb:comment:")
-            .unwrap_or(id.as_str())
+    fn discussion_root(&self, thread: &DiscussionHandle) -> Result<u64, ForgeError> {
+        self.repo_parts(&thread.subject.repo)?;
+        let id = thread
+            .discussion_id
+            .as_ref()
+            .map(comment_number)
+            .transpose()?;
+        match (id, thread.root_comment_id) {
+            (Some(a), Some(b)) if a != b => Err(ForgeError::InvalidRequest(
+                "inconsistent Bitbucket thread IDs".into(),
+            )),
+            (Some(id), _) | (_, Some(id)) if id > 0 => Ok(id),
+            _ => Err(ForgeError::InvalidRequest(
+                "missing Bitbucket thread root".into(),
+            )),
+        }
     }
+
+    async fn posted(
+        &self,
+        key: &SubjectKey,
+        mut value: serde_json::Value,
+        requested: &str,
+        kind: CommentKind,
+        thread: Option<&DiscussionHandle>,
+        anchor: Option<&perch_forge::DiffAnchor>,
+    ) -> Result<PostedComment, ForgeError> {
+        let id = value["id"].as_u64().filter(|&id| id > 0).ok_or_else(|| {
+            ForgeError::Decode("Bitbucket created comment has no database ID".into())
+        })?;
+        if comment_date(&value).is_none() {
+            let url = format!(
+                "{}/{}/comments/{id}",
+                self.pr_base_url(&key.repo)?,
+                key.number
+            );
+            let version = self.credential_version();
+            if let Ok(mut full) = self.http.get_json::<serde_json::Value>(&url).await {
+                if self.credential_version() == version && full["id"].as_u64() == Some(id) {
+                    // Reply anchors may have been inherited from their root.
+                    for field in ["inline", "anchor"] {
+                        if !full[field].is_object() && value[field].is_object() {
+                            full[field] = value[field].clone();
+                        }
+                    }
+                    value = full;
+                }
+            }
+        }
+        let node = format!("bb:comment:{id}");
+        let inline = matches!(kind, CommentKind::Line | CommentKind::FileComment);
+        let root = thread.and_then(|d| d.root_comment_id).unwrap_or(id);
+        let discussion = Some(thread.cloned().unwrap_or_else(|| bb_thread(key, root)));
+        let target = CommentRef {
+            subject: key.clone(),
+            comment_id: RemoteId::new(&node),
+            native_id: Some(id),
+            kind,
+            discussion,
+        };
+        let body = value
+            .pointer("/content/raw")
+            .or_else(|| value.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(requested)
+            .to_owned();
+        let html_url = value
+            .pointer("/links/html/href")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let user = value
+            .pointer("/user/username")
+            .or_else(|| value.pointer("/user/nickname"))
+            .or_else(|| value.pointer("/author/user/slug"))
+            .or_else(|| value.pointer("/author/slug"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let avatar = value
+            .pointer("/user/links/avatar/href")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let updated_at = value["updated_on"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                value["updatedDate"]
+                    .as_i64()
+                    .and_then(|v| Timestamp::from_millisecond(v).ok())
+            });
+        let data = comment_date(&value).map(|created_at| {
+            if inline {
+                let position = &value["inline"];
+                let line = anchor
+                    .and_then(|a| a.line.map(u64::from))
+                    .or_else(|| position["to"].as_u64())
+                    .or_else(|| position["from"].as_u64())
+                    .or_else(|| value.pointer("/anchor/line").and_then(|v| v.as_u64()));
+                let side = anchor.map(|a| a.side).unwrap_or_else(|| {
+                    if (position["from"].is_u64() && !position["to"].is_u64())
+                        || value.pointer("/anchor/fileType").and_then(|v| v.as_str())
+                            == Some("FROM")
+                    {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    }
+                });
+                let path = anchor
+                    .map(|a| a.path.as_str())
+                    .or_else(|| position["path"].as_str())
+                    .or_else(|| value.pointer("/anchor/path").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                PostedCommentData::Inline(ReviewComment {
+                    id,
+                    node_id: node,
+                    user,
+                    user_avatar_url: avatar,
+                    body: body.clone(),
+                    path: path.into(),
+                    line,
+                    original_line: line,
+                    side,
+                    start_side: None,
+                    start_line: None,
+                    original_start_line: None,
+                    created_at,
+                    updated_at,
+                    html_url: html_url.clone().unwrap_or_default(),
+                    commit_id: anchor.map(|a| a.commit_sha.clone()).unwrap_or_default(),
+                    original_commit_id: String::new(),
+                    in_reply_to_id: (root != id).then_some(root),
+                    pull_request_review_id: None,
+                    diff_hunk: String::new(),
+                    reactions: Default::default(),
+                    viewer_can_delete: true,
+                    viewer_can_update: true,
+                })
+            } else {
+                PostedCommentData::Conversation(IssueComment {
+                    id,
+                    node_id: node,
+                    user,
+                    user_avatar_url: avatar,
+                    body: body.clone(),
+                    created_at,
+                    updated_at,
+                    html_url: html_url.clone().unwrap_or_default(),
+                    reactions: Default::default(),
+                    viewer_can_delete: true,
+                    viewer_can_update: true,
+                })
+            }
+        });
+        Ok(PostedComment {
+            target,
+            body,
+            html_url,
+            subject_updated_at: None,
+            data,
+        })
+    }
+}
+
+fn comment_number(id: &RemoteId) -> Result<u64, ForgeError> {
+    id.as_str()
+        .strip_prefix("bb:comment:")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| ForgeError::InvalidRequest("expected a numeric Bitbucket comment ID".into()))
+}
+fn bb_thread(key: &SubjectKey, root: u64) -> DiscussionHandle {
+    DiscussionHandle {
+        subject: key.clone(),
+        discussion_id: Some(RemoteId::new(format!("bb:comment:{root}"))),
+        root_comment_id: Some(root),
+    }
+}
+fn comment_date(row: &serde_json::Value) -> Option<Timestamp> {
+    row["created_on"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| {
+            row["createdDate"]
+                .as_i64()
+                .and_then(|v| Timestamp::from_millisecond(v).ok())
+        })
 }
 
 impl Forge for BitbucketForge {
@@ -243,6 +431,28 @@ impl Forge for BitbucketForge {
             }
             (_, WebUrlTarget::Commit { repo, sha }) => {
                 format!("https://{}/{}/commits/{sha}", self.host, repo.path())
+            }
+            (
+                dialect,
+                WebUrlTarget::FileLines {
+                    repo,
+                    commit,
+                    path,
+                    start_line,
+                    line,
+                },
+            ) => {
+                let path = perch_core::comments::encoded_file_path(path);
+                let base = self.web_url(&WebUrlTarget::Repo(repo.clone()));
+                let range = if start_line == line {
+                    line.to_string()
+                } else {
+                    format!("{start_line}-{line}")
+                };
+                match dialect {
+                    Dialect::Cloud => format!("{base}/src/{commit}/{path}#lines-{range}"),
+                    Dialect::DataCenter => format!("{base}/browse/{path}?at={commit}#{range}"),
+                }
             }
             (_, WebUrlTarget::User(login)) => format!("https://{}/{login}", self.host),
             (_, WebUrlTarget::Pipeline { repo, id }) => {
@@ -548,13 +758,34 @@ impl Forge for BitbucketForge {
             let mut comments = Vec::new();
             let mut review_comments = Vec::new();
             let mut review_threads = Vec::new();
+            let mut comment_refs = std::collections::BTreeMap::new();
 
             let body = match self.dialect {
                 Dialect::Cloud => {
                     let pr: CloudPr = self.http.get_json(&pr_url).await?;
-                    let page: CloudCommentsPage =
-                        self.http.get_json(&comments_url).await.unwrap_or_default();
+                    let page: CloudCommentsPage = self.http.get_json(&comments_url).await?;
+                    let parents: std::collections::HashMap<_, _> = page
+                        .values
+                        .iter()
+                        .filter_map(|c| c.parent.as_ref().map(|p| (c.id, p.id)))
+                        .collect();
+                    let anchors: std::collections::HashMap<_, _> = page
+                        .values
+                        .iter()
+                        .filter_map(|c| c.inline.clone().map(|a| (c.id, a)))
+                        .collect();
                     for c in page.values {
+                        let mut root = c.id;
+                        let mut seen = std::collections::HashSet::new();
+                        while let Some(&parent) = parents.get(&root) {
+                            if !seen.insert(root) || parent == 0 {
+                                return Err(ForgeError::Decode(
+                                    "invalid Bitbucket comment parent".into(),
+                                ));
+                            }
+                            root = parent;
+                        }
+                        let node = format!("bb:comment:{}", c.id);
                         let author = c
                             .user
                             .and_then(|u| u.username.or(u.nickname))
@@ -562,21 +793,38 @@ impl Forge for BitbucketForge {
                         let text = c.content.map(|x| x.raw).unwrap_or_default();
                         let created_at =
                             parse_ts(c.created_on.as_deref()).unwrap_or_else(Timestamp::now);
-                        if let Some(inline) = c.inline {
+                        if let Some(inline) = c.inline.or_else(|| anchors.get(&root).cloned()) {
                             let is_left = inline.to.is_none() && inline.from.is_some();
                             let side = if is_left { Side::Left } else { Side::Right };
                             let line = if is_left { inline.from } else { inline.to };
-                            review_threads.push(ReviewThreadState {
-                                node_id: format!("bb:comment:{}", c.id),
-                                root_comment_id: c.id,
-                                resolved: c.resolution.is_some(),
-                                outdated: false,
-                                can_resolve: true,
-                            });
+                            let kind = if line.is_some() {
+                                CommentKind::Line
+                            } else {
+                                CommentKind::FileComment
+                            };
+                            comment_refs.insert(
+                                node.clone(),
+                                CommentRef {
+                                    subject: key.clone(),
+                                    discussion: Some(bb_thread(key, root)),
+                                    comment_id: RemoteId::new(&node),
+                                    native_id: Some(c.id),
+                                    kind,
+                                },
+                            );
+                            if root == c.id {
+                                review_threads.push(ReviewThreadState {
+                                    node_id: format!("bb:comment:{}", c.id),
+                                    root_comment_id: c.id,
+                                    resolved: c.resolution.is_some(),
+                                    outdated: false,
+                                    can_resolve: true,
+                                });
+                            }
                             review_comments.push(ReviewComment {
                                 id: c.id,
                                 node_id: format!("bb:comment:{}", c.id),
-                                in_reply_to_id: None,
+                                in_reply_to_id: (root != c.id).then_some(root),
                                 pull_request_review_id: None,
                                 path: inline.path,
                                 line,
@@ -599,6 +847,16 @@ impl Forge for BitbucketForge {
                                 viewer_can_delete: false,
                             });
                         } else {
+                            comment_refs.insert(
+                                node.clone(),
+                                CommentRef {
+                                    subject: key.clone(),
+                                    discussion: Some(bb_thread(key, root)),
+                                    comment_id: RemoteId::new(&node),
+                                    native_id: Some(c.id),
+                                    kind: CommentKind::Conversation,
+                                },
+                            );
                             comments.push(IssueComment {
                                 id: c.id,
                                 node_id: format!("bb:comment:{}", c.id),
@@ -623,6 +881,7 @@ impl Forge for BitbucketForge {
             };
 
             Ok(Discussion {
+                comment_refs,
                 node_id: format!("bb:pr:{}", key.number),
                 body,
                 opened_at: None,
@@ -640,6 +899,7 @@ impl Forge for BitbucketForge {
     fn fetch_timeline<'a>(
         &'a self,
         _key: &'a SubjectKey,
+        _reviews: &'a [Review],
     ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
@@ -656,14 +916,8 @@ impl Forge for BitbucketForge {
                 Dialect::DataCenter => serde_json::json!({ "text": body }),
             };
             let val: serde_json::Value = self.http.post_json(&url, &payload).await?;
-            let id = val["id"].as_u64().unwrap_or(0);
-            Ok(PostedComment {
-                id: RemoteId::new(format!("bb:comment:{id}")),
-                discussion_id: None,
-                body: body.to_string(),
-                html_url: None,
-                subject_updated_at: None,
-            })
+            self.posted(key, val, body, CommentKind::Conversation, None, None)
+                .await
         })
     }
 
@@ -674,54 +928,72 @@ impl Forge for BitbucketForge {
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
             let url = format!("{}/{}/comments", self.pr_base_url(&key.repo)?, key.number);
+            if draft
+                .anchor
+                .start_line
+                .is_some_and(|s| Some(s) != draft.anchor.line)
+            {
+                return Err(ForgeError::Unsupported("multi-line Bitbucket comment"));
+            }
             let payload = match self.dialect {
                 Dialect::Cloud => {
                     let mut inline = serde_json::json!({ "path": draft.anchor.path });
-                    match draft.anchor.side {
-                        Side::Left => inline["from"] = serde_json::json!(draft.anchor.line),
-                        Side::Right => inline["to"] = serde_json::json!(draft.anchor.line),
+                    if let Some(line) = draft.anchor.line {
+                        let (field, other) = match draft.anchor.side {
+                            Side::Left => ("from", "to"),
+                            Side::Right => ("to", "from"),
+                        };
+                        inline[field] = line.into();
+                        if let Some(opposite) = draft.anchor.opposite_line {
+                            inline[other] = opposite.into();
+                        }
                     }
-                    serde_json::json!({
-                        "content": { "raw": draft.body },
-                        "inline": inline,
-                    })
+                    serde_json::json!({"content": {"raw": draft.body}, "inline": inline})
                 }
                 Dialect::DataCenter => {
-                    let (file_type, line_type) = match draft.anchor.side {
-                        Side::Left => ("FROM", "REMOVED"),
-                        Side::Right => ("TO", "ADDED"),
-                    };
-                    serde_json::json!({
-                        "text": draft.body,
-                        "anchor": {
-                            "path": draft.anchor.path,
-                            "line": draft.anchor.line,
-                            "lineType": line_type,
-                            "fileType": file_type,
+                    let mut anchor = serde_json::json!({"path":draft.anchor.path});
+                    if let Some(line) = draft.anchor.line {
+                        let (file_type, line_type) = match draft.anchor.side {
+                            Side::Left => ("FROM", "REMOVED"),
+                            Side::Right => ("TO", "ADDED"),
+                        };
+                        anchor["line"] = line.into();
+                        anchor["fileType"] = file_type.into();
+                        anchor["lineType"] = if draft.anchor.opposite_line.is_some() {
+                            "CONTEXT"
+                        } else {
+                            line_type
                         }
-                    })
+                        .into();
+                    }
+                    serde_json::json!({"text": draft.body, "anchor": anchor})
                 }
             };
             let val: serde_json::Value = self.http.post_json(&url, &payload).await?;
-            let id = val["id"].as_u64().unwrap_or(0);
-            Ok(PostedComment {
-                id: RemoteId::new(format!("bb:comment:{id}")),
-                discussion_id: Some(RemoteId::new(format!("bb:comment:{id}"))),
-                body: draft.body,
-                html_url: None,
-                subject_updated_at: None,
-            })
+            self.posted(
+                key,
+                val,
+                &draft.body,
+                if draft.anchor.line.is_some() {
+                    CommentKind::Line
+                } else {
+                    CommentKind::FileComment
+                },
+                None,
+                Some(&draft.anchor),
+            )
+            .await
         })
     }
 
     fn reply_to_discussion<'a>(
         &'a self,
-        key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        discussion: &'a DiscussionHandle,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            let parent_id: u64 = self.strip_prefix(discussion_id).parse().unwrap_or(0);
+            let key = &discussion.subject;
+            let parent_id = self.discussion_root(discussion)?;
             let url = format!("{}/{}/comments", self.pr_base_url(&key.repo)?, key.number);
             let payload = match self.dialect {
                 Dialect::Cloud => serde_json::json!({
@@ -733,15 +1005,38 @@ impl Forge for BitbucketForge {
                     "parent": { "id": parent_id },
                 }),
             };
-            let val: serde_json::Value = self.http.post_json(&url, &payload).await?;
-            let id = val["id"].as_u64().unwrap_or(0);
-            Ok(PostedComment {
-                id: RemoteId::new(format!("bb:comment:{id}")),
-                discussion_id: Some(discussion_id.clone()),
-                body: body.to_string(),
-                html_url: None,
-                subject_updated_at: None,
-            })
+            let mut val: serde_json::Value = self.http.post_json(&url, &payload).await?;
+            let field = match self.dialect {
+                Dialect::Cloud => "inline",
+                Dialect::DataCenter => "anchor",
+            };
+            // Bitbucket often omits the anchor on replies. Read the root to
+            // retain both the file/line distinction and the original position.
+            if !val[field].is_object() {
+                let version = self.credential_version();
+                if let Ok(parent) = self
+                    .http
+                    .get_json::<serde_json::Value>(&format!("{url}/{parent_id}"))
+                    .await
+                {
+                    if self.credential_version() == version
+                        && parent["id"].as_u64() == Some(parent_id)
+                        && parent[field].is_object()
+                    {
+                        val[field] = parent[field].clone();
+                    }
+                }
+            }
+            let pos = &val[field];
+            let kind = if !pos.is_object() {
+                CommentKind::Conversation
+            } else if pos["line"].is_u64() || pos["from"].is_u64() || pos["to"].is_u64() {
+                CommentKind::Line
+            } else {
+                CommentKind::FileComment
+            };
+            self.posted(key, val, body, kind, Some(&bb_thread(key, parent_id)), None)
+                .await
         })
     }
 
@@ -751,7 +1046,7 @@ impl Forge for BitbucketForge {
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            let id = self.strip_prefix(&target.comment_id);
+            let id = comment_number(&target.comment_id)?;
             let url = format!(
                 "{}/{}/comments/{id}",
                 self.pr_base_url(&target.subject.repo)?,
@@ -763,7 +1058,8 @@ impl Forge for BitbucketForge {
             };
             let bytes = serde_json::to_vec(&payload)
                 .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.http
+            let response = self
+                .http
                 .send(
                     Method::PUT,
                     &url,
@@ -771,11 +1067,24 @@ impl Forge for BitbucketForge {
                     &[("Content-Type", "application/json")],
                 )
                 .await?;
+            let value = serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .filter(|v| v["id"].as_u64() == Some(id));
+            let body = value
+                .as_ref()
+                .and_then(|v| v.pointer("/content/raw").or_else(|| v.get("text")))
+                .and_then(|v| v.as_str())
+                .unwrap_or(body)
+                .to_owned();
+            let html_url = value
+                .as_ref()
+                .and_then(|v| v.pointer("/links/html/href")?.as_str())
+                .map(str::to_owned);
             Ok(PostedComment {
-                id: target.comment_id.clone(),
-                discussion_id: target.discussion_id.clone(),
-                body: body.to_string(),
-                html_url: None,
+                target: target.clone(),
+                data: None,
+                body,
+                html_url,
                 subject_updated_at: None,
             })
         })
@@ -786,7 +1095,7 @@ impl Forge for BitbucketForge {
         target: &'a CommentRef,
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
-            let id = self.strip_prefix(&target.comment_id);
+            let id = comment_number(&target.comment_id)?;
             let url = format!(
                 "{}/{}/comments/{id}",
                 self.pr_base_url(&target.subject.repo)?,
@@ -799,12 +1108,12 @@ impl Forge for BitbucketForge {
 
     fn set_discussion_resolved<'a>(
         &'a self,
-        key: &'a SubjectKey,
-        discussion_id: &'a RemoteId,
+        discussion: &'a DiscussionHandle,
         resolved: bool,
     ) -> BoxFuture<'a, Result<bool, ForgeError>> {
         Box::pin(async move {
-            let id = self.strip_prefix(discussion_id);
+            let key = &discussion.subject;
+            let id = self.discussion_root(discussion)?;
             let url = format!(
                 "{}/{}/comments/{id}/resolve",
                 self.pr_base_url(&key.repo)?,
@@ -824,34 +1133,47 @@ impl Forge for BitbucketForge {
         &'a self,
         key: &'a SubjectKey,
         review: ReviewSubmission,
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
+    ) -> BoxFuture<'a, Result<SubmittedReview, ForgeError>> {
         Box::pin(async move {
-            for draft in review.comments {
-                self.create_inline_comment(key, draft).await?;
-            }
-            if let Some(body) = review
-                .body
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                self.create_conversation_comment(key, body).await?;
-            }
-            let base = format!("{}/{}", self.pr_base_url(&key.repo)?, key.number);
-            match review.verdict {
-                ReviewVerdict::Approve => {
-                    self.http
-                        .send(Method::POST, &format!("{base}/approve"), None, &[])
-                        .await?;
+            let mut submitted = SubmittedReview::default();
+            let remaining = async {
+                for draft in review.comments {
+                    submitted
+                        .comments
+                        .push(self.create_inline_comment(key, draft).await?);
                 }
-                ReviewVerdict::RequestChanges => {
-                    self.http
-                        .send(Method::POST, &format!("{base}/request-changes"), None, &[])
-                        .await?;
+                if let Some(body) = review
+                    .body
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    submitted.summary = Some(self.create_conversation_comment(key, body).await?);
                 }
-                ReviewVerdict::Comment => {}
+                let base = format!("{}/{}", self.pr_base_url(&key.repo)?, key.number);
+                match review.verdict {
+                    ReviewVerdict::Approve => {
+                        self.http
+                            .send(Method::POST, &format!("{base}/approve"), None, &[])
+                            .await?;
+                    }
+                    ReviewVerdict::RequestChanges => {
+                        self.http
+                            .send(Method::POST, &format!("{base}/request-changes"), None, &[])
+                            .await?;
+                    }
+                    ReviewVerdict::Comment => {}
+                }
+                Ok::<_, ForgeError>(())
             }
-            Ok(())
+            .await;
+            if let Err(e) = remaining {
+                if submitted.comments.is_empty() && submitted.summary.is_none() {
+                    return Err(e);
+                }
+                submitted.warning = Some(e.to_string());
+            }
+            Ok(submitted)
         })
     }
 
@@ -1093,6 +1415,7 @@ impl CloudPr {
             merged,
             state,
             repo: repo.clone(),
+            diff_refs: None,
             head_repo,
             additions: 0,
             deletions: 0,
@@ -1151,6 +1474,7 @@ struct CloudCommentsPage {
 #[derive(Debug, Deserialize)]
 struct CloudComment {
     id: u64,
+    parent: Option<CloudParent>,
     user: Option<CloudUser>,
     content: Option<CloudContent>,
     inline: Option<CloudInline>,
@@ -1165,6 +1489,11 @@ struct CloudContent {
 }
 
 #[derive(Debug, Deserialize)]
+struct CloudParent {
+    id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct CloudInline {
     path: String,
     from: Option<u64>,
@@ -1263,6 +1592,7 @@ impl DcPr {
             merged,
             state,
             repo: repo.clone(),
+            diff_refs: None,
             head_repo,
             additions: 0,
             deletions: 0,

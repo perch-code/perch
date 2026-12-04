@@ -345,7 +345,7 @@ fn message_line(message: &CommentMessage, mixed: bool) -> String {
     let author = match &message.author {
         Author::User => "you",
         Author::Agent { model, .. } => model.as_str(),
-        Author::GitHubUser(login) => login.as_str(),
+        Author::RemoteUser(login) => login.as_str(),
     };
     let mark = if message.is_draft() {
         " [draft]"
@@ -487,6 +487,7 @@ mod tests {
             created_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             run: None,
             github_id,
+            remote_id: None,
             node_id: None,
             html_url: None,
             diff_hunk: None,
@@ -496,11 +497,11 @@ mod tests {
 
     #[test]
     fn a_draft_is_marked_after_its_author_and_a_posted_comment_is_not() {
-        let draft = message(Author::User, ThreadOrigin::GitHub, None);
+        let draft = message(Author::User, ThreadOrigin::Remote, None);
         assert_eq!(message_line(&draft, true), "    you [draft]: I will fix it");
         let posted = message(
-            Author::GitHubUser("rohan".into()),
-            ThreadOrigin::GitHub,
+            Author::RemoteUser("rohan".into()),
+            ThreadOrigin::Remote,
             Some(31),
         );
         assert_eq!(message_line(&posted, true), "    rohan: I will fix it");

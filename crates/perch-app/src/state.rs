@@ -3139,6 +3139,8 @@ impl AppState {
                 unmatched,
                 failed,
                 outside_diff,
+                partial,
+                summary_posted,
             } => {
                 // The review is already durable on GitHub. Accept it for the
                 // same pull request even if a follow-up refresh has meanwhile
@@ -3170,16 +3172,28 @@ impl AppState {
                         &outside_diff,
                         &review.drafts(),
                     );
-                    // Once something is up the form is done with, and
-                    // what did not go is a warning in the popup: said in
-                    // the form, under Submit, it read as a review that
-                    // had failed. With nothing up the form stays to say
-                    // why, or the popup does when the form is gone.
-                    let went = submitted.is_some() || posted > 0;
-                    let review_of = submitted.as_deref().cloned();
-                    let in_form = outcome.clone().filter(|_| !went);
-                    let owned = review.finish_submit_review(attempt_id, review_of, in_form);
-                    if let Some(outcome) = outcome {
+                    use crate::review::model::ReviewFormOutcome;
+                    let went = submitted.is_some() || posted > 0 || summary_posted;
+                    let form = match (&partial, &outcome) {
+                        (Some(reason), _) => ReviewFormOutcome::Partial {
+                            reason: reason.clone(),
+                            summary_posted,
+                        },
+                        (None, Some(message)) if !went => {
+                            ReviewFormOutcome::DraftsRemain(message.clone())
+                        }
+                        _ => ReviewFormOutcome::Submitted,
+                    };
+                    let owned = review.finish_submit_review(
+                        attempt_id,
+                        submitted.as_deref().cloned(),
+                        form,
+                    );
+                    if let Some(reason) = partial {
+                        if !owned {
+                            self.notify(reason, Tone::Warning);
+                        }
+                    } else if let Some(outcome) = outcome {
                         if went {
                             self.notify(outcome, Tone::Warning);
                         } else if !owned {
@@ -4742,6 +4756,7 @@ mod tests {
             deletions: 0,
             changed_files: 0,
             repo: "slatedb/slatedb".parse().unwrap(),
+            diff_refs: None,
             head_repo: Some("slatedb/slatedb".parse().unwrap()),
             updated_at: None,
             review_requested: false,
@@ -7257,7 +7272,8 @@ mod tests {
         perch_core::CommentThread {
             id: "gh-31".into(),
             worktree_id: "wt".into(),
-            origin: perch_core::ThreadOrigin::GitHub,
+            origin: perch_core::ThreadOrigin::Remote,
+            remote_id: None,
             github_id: Some(31),
             anchor: None,
             outdated: false,
@@ -7477,6 +7493,8 @@ mod tests {
         };
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
+                partial: None,
+                summary_posted: false,
                 item_id: "wt".into(),
                 repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
@@ -7500,6 +7518,8 @@ mod tests {
 
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
+                partial: None,
+                summary_posted: false,
                 item_id: "wt".into(),
                 repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
@@ -7557,6 +7577,8 @@ mod tests {
         };
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
+                partial: None,
+                summary_posted: false,
                 item_id: "wt".into(),
                 repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
@@ -7599,6 +7621,53 @@ mod tests {
     }
 
     #[test]
+    fn partially_accepted_reviews_keep_the_unsent_verdict_and_summary() {
+        for summary_posted in [false, true] {
+            let _root = floem::headless::TestRoot::new();
+            let app = AppState::new();
+            let review = review_of_pull("wt", 7, "head");
+            review.review_open.set(true);
+            review.submit_review_draft.set("Needs tests".into());
+            review
+                .submit_review_event
+                .set(PullReviewEvent::RequestChanges);
+            review.begin_submit_review(8);
+            app.apply_with_review(
+                Event::PullRequestReviewSubmitted {
+                    item_id: "wt".into(),
+                    repo: "slatedb/slatedb".parse().unwrap(),
+                    number: 7,
+                    expected_head_sha: "head".into(),
+                    attempt_id: 8,
+                    posted: 1,
+                    review: None,
+                    unmatched: Vec::new(),
+                    failed: Vec::new(),
+                    outside_diff: Vec::new(),
+                    partial: Some("The forge refused the verdict".into()),
+                    summary_posted,
+                },
+                review,
+            );
+            assert!(review.review_open.get());
+            assert_eq!(review.submit_review_pending.get(), None);
+            assert_eq!(
+                review.submit_review_event.get(),
+                PullReviewEvent::RequestChanges
+            );
+            assert_eq!(
+                review.submit_review_draft.get(),
+                if summary_posted { "" } else { "Needs tests" }
+            );
+            assert_eq!(review.submit_review_summary_posted.get(), summary_posted);
+            assert_eq!(
+                review.submit_review_outcome.get().as_deref(),
+                Some("The forge refused the verdict")
+            );
+        }
+    }
+
+    #[test]
     fn a_submission_with_no_review_settles_the_form_and_adds_no_review() {
         // The popup times its messages out, which needs a root.
         let _root = floem::headless::TestRoot::new();
@@ -7612,6 +7681,8 @@ mod tests {
 
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
+                partial: None,
+                summary_posted: false,
                 item_id: "wt".into(),
                 repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
@@ -7639,6 +7710,8 @@ mod tests {
         review.submit_review_pending.set(None);
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
+                partial: None,
+                summary_posted: false,
                 item_id: "wt".into(),
                 repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
@@ -7800,6 +7873,8 @@ mod tests {
         // enters its timeline without settling the new surface.
         app.apply_with_review(
             Event::PullRequestReviewSubmitted {
+                partial: None,
+                summary_posted: false,
                 item_id: "wt".into(),
                 repo: "slatedb/slatedb".parse().unwrap(),
                 number: 7,
@@ -8131,6 +8206,7 @@ mod tests {
             id: "current-thread".into(),
             worktree_id: "wt".into(),
             origin: perch_core::ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,

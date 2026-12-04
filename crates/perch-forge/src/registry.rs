@@ -180,7 +180,7 @@ mod tests {
     use crate::traits::*;
     use perch_core::{
         ChangeRefSpec, CommentRef, Discussion, ForgeKind, GitProtocol, ItemKind, MentionableUser,
-        MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, RemoteId, SubjectKey,
+        MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, SubjectKey,
     };
 
     struct StubForge {
@@ -319,6 +319,7 @@ mod tests {
         fn fetch_timeline<'a>(
             &'a self,
             _key: &'a SubjectKey,
+            _reviews: &'a [perch_core::Review],
         ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>> {
             Box::pin(async { Err(ForgeError::Unsupported("stub")) })
         }
@@ -338,8 +339,7 @@ mod tests {
         }
         fn reply_to_discussion<'a>(
             &'a self,
-            _key: &'a SubjectKey,
-            _discussion_id: &'a RemoteId,
+            _discussion: &'a perch_core::DiscussionHandle,
             _body: &'a str,
         ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
             Box::pin(async { Err(ForgeError::Unsupported("stub")) })
@@ -359,8 +359,7 @@ mod tests {
         }
         fn set_discussion_resolved<'a>(
             &'a self,
-            _key: &'a SubjectKey,
-            _discussion_id: &'a RemoteId,
+            _discussion: &'a perch_core::DiscussionHandle,
             _resolved: bool,
         ) -> BoxFuture<'a, Result<bool, ForgeError>> {
             Box::pin(async { Err(ForgeError::Unsupported("stub")) })
@@ -369,7 +368,7 @@ mod tests {
             &'a self,
             _key: &'a SubjectKey,
             _review: ReviewSubmission,
-        ) -> BoxFuture<'a, Result<(), ForgeError>> {
+        ) -> BoxFuture<'a, Result<crate::SubmittedReview, ForgeError>> {
             Box::pin(async { Err(ForgeError::Unsupported("stub")) })
         }
         fn browse<'a>(

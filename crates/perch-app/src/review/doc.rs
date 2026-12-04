@@ -2080,6 +2080,7 @@ mod tests {
             id: "t1".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
+            remote_id: None,
             github_id: None,
             anchor: None,
             outdated: false,
@@ -2105,6 +2106,7 @@ mod tests {
                     body: body.to_string(),
                     created_at: at,
                     run: None,
+                    remote_id: None,
                     github_id: None,
                     node_id: None,
                     html_url: None,
@@ -2175,11 +2177,11 @@ mod tests {
     fn a_github_thread_is_estimated_as_a_readers_thread_of_the_same_messages_is() {
         use perch_core::{Author, ThreadOrigin};
         let mut thread = thread_of(&["nit", "done\n\nthanks"]);
-        thread.origin = ThreadOrigin::GitHub;
+        thread.origin = ThreadOrigin::Remote;
         thread.github_id = Some(100);
         for (i, m) in thread.messages.iter_mut().enumerate() {
-            m.origin = ThreadOrigin::GitHub;
-            m.author = Author::GitHubUser("octocat".into());
+            m.origin = ThreadOrigin::Remote;
+            m.author = Author::RemoteUser("octocat".into());
             m.github_id = Some(100 + i as u64);
         }
         assert_eq!(

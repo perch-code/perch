@@ -187,6 +187,21 @@ pub mod rest {
         stream.flush().unwrap();
     }
 
+    /// Serve independent requests by method, path and body (including concurrent reads).
+    pub fn route(handler: impl Fn(&Request) -> Response + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                if let Some(request) = read_request(&mut stream) {
+                    respond(&mut stream, handler(&request));
+                }
+            }
+        });
+        format!("http://{address}")
+    }
+
     pub fn spawn(responses: Vec<Response>) -> (String, Arc<Mutex<Vec<Request>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

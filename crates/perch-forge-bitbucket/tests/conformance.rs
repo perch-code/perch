@@ -200,3 +200,110 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn a_failed_verdict_keeps_confirmed_inline_and_summary_receipts() {
+    use perch_core::{CommentKind, Config, Side};
+    use perch_forge::{
+        DiffAnchor, InlineCommentDraft, PostedCommentData, ReviewSubmission, ReviewVerdict,
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let base = "/2.0/repositories/our/project/pullrequests/12";
+        let steps = [
+            (
+                "POST",
+                "comments",
+                "201 Created",
+                r#"{"id":18,"created_on":"2026-10-01T10:00:00Z","user":{"nickname":"alice"},"content":{"raw":"draft"},"inline":{"path":"a.rs","to":4}}"#,
+            ),
+            ("POST", "comments", "201 Created", r#"{"id":19}"#),
+            ("GET", "comments/19", "404 Not Found", "{}"),
+            ("POST", "approve", "403 Forbidden", "{}"),
+        ];
+        for (method, path, status, response) in steps {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), format!("{method} {base}/{path} HTTP/1.1"));
+            let mut len = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).await.unwrap();
+            if !body.is_empty() {
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if value["content"]["raw"] == "draft" {
+                    assert_eq!(
+                        value["inline"],
+                        serde_json::json!({"path":"a.rs","to":4,"from":3})
+                    );
+                } else {
+                    assert_eq!(value["content"]["raw"], "summary");
+                }
+            }
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let config = Config::parse(&format!("[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'")).unwrap();
+    let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        12,
+    );
+    let submitted = forge
+        .submit_review(
+            &key,
+            ReviewSubmission {
+                commit_sha: "head".into(),
+                verdict: ReviewVerdict::Approve,
+                body: Some("summary".into()),
+                comments: vec![InlineCommentDraft {
+                    body: "draft".into(),
+                    anchor: DiffAnchor {
+                        path: "a.rs".into(),
+                        old_path: None,
+                        side: Side::Right,
+                        start_line: None,
+                        line: Some(4),
+                        start_side: None,
+                        opposite_line: Some(3),
+                        start_opposite_line: None,
+                        commit_sha: "head".into(),
+                        diff_refs: None,
+                    },
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(submitted.warning.is_some());
+    assert_eq!(submitted.comments.len(), 1);
+    let inline = &submitted.comments[0];
+    assert_eq!(inline.target.comment_id.as_str(), "bb:comment:18");
+    assert_eq!(
+        inline.target.discussion.as_ref().unwrap().root_comment_id,
+        Some(18)
+    );
+    assert!(
+        matches!(&inline.data,Some(PostedCommentData::Inline(c)) if c.user == "alice" && c.viewer_can_update && c.id==18 && c.line==Some(4))
+    );
+    let summary = submitted.summary.unwrap();
+    assert_eq!(summary.target.native_id, Some(19));
+    assert_eq!(summary.target.kind, CommentKind::Conversation);
+    assert_eq!(summary.body, "summary");
+    assert!(summary.data.is_none());
+}

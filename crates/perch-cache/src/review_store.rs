@@ -1764,7 +1764,7 @@ fn remove_own_draft_on(conn: &rusqlite::Connection, finding_id: &str) -> Result<
             "SELECT m.id FROM review_observations o
              JOIN comment_messages m ON m.id = o.message_id
              WHERE o.finding_id = ?1 AND o.kind = 'reported'
-               AND m.origin = 'github' AND m.github_id IS NULL AND m.author_kind = 'user'
+               AND m.origin = 'github' AND m.remote_id IS NULL AND m.author_kind = 'user'
              LIMIT 1",
             params![finding_id],
             |row| row.get(0),
@@ -2541,7 +2541,7 @@ fn insert_finding_thread_on(
     // A draft is the reader's, on its way to GitHub with the thread it
     // opens; otherwise the reviewer speaks, in a thread of Perch's own.
     let (origin, author) = if new.draft {
-        (ThreadOrigin::GitHub, Author::User)
+        (ThreadOrigin::Remote, Author::User)
     } else {
         (
             ThreadOrigin::Local,
@@ -2580,6 +2580,7 @@ fn insert_finding_thread_on(
             body: new.initial_message.body.clone(),
             created_at: observation.created_at,
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -2614,6 +2615,7 @@ fn append_review_message_on(
             body: message.body.clone(),
             created_at: at,
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -4061,11 +4063,12 @@ mod tests {
         let draft = perch_core::comments::CommentMessage {
             id: "d1".into(),
             thread_id: "t1".into(),
-            origin: perch_core::comments::ThreadOrigin::GitHub,
+            origin: perch_core::comments::ThreadOrigin::Remote,
             author: perch_core::comments::Author::User,
             body: "please".into(),
             created_at: stamp(4),
             run: None,
+            remote_id: None,
             github_id: None,
             node_id: None,
             html_url: None,
@@ -4160,7 +4163,7 @@ mod tests {
             .unwrap();
 
         let t = thread_of(&cache, "t1");
-        assert_eq!(t.origin, ThreadOrigin::GitHub, "on its way to GitHub");
+        assert_eq!(t.origin, ThreadOrigin::Remote, "on its way to GitHub");
         assert_eq!(t.github_id, None);
         assert_eq!(
             t.messages.len(),
@@ -4204,11 +4207,12 @@ mod tests {
             .insert_draft(&CommentMessage {
                 id: "d2".into(),
                 thread_id: "t2".into(),
-                origin: ThreadOrigin::GitHub,
+                origin: ThreadOrigin::Remote,
                 author: Author::User,
                 body: "please".into(),
                 created_at: stamp(4),
                 run: None,
+                remote_id: None,
                 github_id: None,
                 node_id: None,
                 html_url: None,

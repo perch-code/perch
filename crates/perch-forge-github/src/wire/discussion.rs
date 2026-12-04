@@ -738,6 +738,7 @@ mod tests {
         let mut thumbs = Reactions::default();
         thumbs.toggle(crate::wire::reactions::ReactionKind::ThumbsUp, true);
         let d = Discussion {
+            comment_refs: Default::default(),
             viewer_can_update: false,
             node_id: "PR_1".into(),
             opened_at: Some(at("2026-09-14T14:02:00Z")),

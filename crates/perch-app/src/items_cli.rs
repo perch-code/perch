@@ -180,6 +180,7 @@ mod tests {
             deletions: 0,
             changed_files: 0,
             repo: "criccomini/perch".parse().unwrap(),
+            diff_refs: None,
             head_repo: None,
             updated_at: Some(at("2026-09-17T10:00:00Z")),
             review_requested: true,
