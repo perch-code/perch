@@ -471,7 +471,7 @@ fn configured_secrets(
         config
             .resolved_forges()
             .into_iter()
-            .filter_map(|forge| forge.auth.token),
+            .filter_map(|forge| forge.connection.auth.token),
     );
     exact.extend(config.token.iter().cloned());
     for backend in perch_agent::Backend::ALL {

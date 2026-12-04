@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use perch_core::{
-    DiffRefs, ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GitProtocol,
-    ItemKind, RemoteId, RepoKey, Side, SubjectKey,
+    DiffRefs, ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId,
+    ForgeKind, ForgeRouteConfig, GitProtocol, ItemKind, RemoteId, RepoKey, Side, SubjectKey,
 };
 use perch_forge::{DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
 use perch_forge_conformance::{
@@ -247,32 +247,33 @@ async fn start_mock_gitlab(
 fn gitlab_config(api_url: String) -> ForgeConfig {
     ForgeConfig {
         id: ForgeId::new("work-gitlab").expect("valid forge ID"),
-        kind: ForgeKind::GitLab,
-        host: "gitlab.internal.example".into(),
-        api_url: Some(api_url),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: None,
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("glpat-test".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.internal.example".into(),
+            api_url: Some(api_url),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: None,
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("glpat-test".into()),
+            },
+            access: Some(ForgeAccessConfig {
+                header_name: Some("cf-access-token".into()),
+                header_command: vec!["sh".into(), "-c".into(), "printf 'access-jwt-ok'".into()],
+                headers_json_command: vec![],
+                ttl_secs: 300,
+                remediation: None,
+            }),
+            tls: None,
         },
-        access: Some(ForgeAccessConfig {
-            header_name: Some("cf-access-token".into()),
-            header_command: vec!["sh".into(), "-c".into(), "printf 'access-jwt-ok'".into()],
-            headers_json_command: vec![],
-            ttl_secs: 300,
-            remediation: None,
-        }),
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     }
 }
 
@@ -437,7 +438,7 @@ mod reads {
     #[test]
     fn adapter_scopes_media_credentials_to_its_api_and_web_mounts() {
         let mut config = gitlab_config("https://gitlab.internal.example/tools/git/api/v4".into());
-        config.web_base_path = Some("/tools/git".into());
+        config.connection.web_base_path = Some("/tools/git".into());
         let forge = GitLabForge::from_config(&config).unwrap();
         for (path, expected) in [
             ("/tools/git/uploads/image", true),
@@ -450,7 +451,7 @@ mod reads {
             );
         }
         for mount in ["//foreign.example", "/x/../sibling", "/x%2f.."] {
-            config.web_base_path = Some(mount.into());
+            config.connection.web_base_path = Some(mount.into());
             assert!(GitLabForge::from_config(&config).is_err());
         }
     }
@@ -525,7 +526,7 @@ mod reads {
             }
         });
         let mut config = gitlab_config(format!("http://{addr}/api/v4"));
-        config.access = None;
+        config.connection.access = None;
         configure(&mut config);
         (GitLabForge::from_config(&config).unwrap(), Server(task))
     }
@@ -1087,8 +1088,9 @@ mod reads {
         let malformed = malformed_was_sent.clone();
         let (forge, _server) = mock_with(
             |config| {
-                config.auth.token = None;
-                config.auth.token_command = vec!["cat".into(), path.to_str().unwrap().into()];
+                config.connection.auth.token = None;
+                config.connection.auth.token_command =
+                    vec!["cat".into(), path.to_str().unwrap().into()];
             },
             move |url, headers| {
                 if url == "/api/graphql" {
@@ -1763,7 +1765,7 @@ mod reads {
             let attempts = writes.clone();
             let (forge, _server) = mock_with(
                 |cfg| {
-                    cfg.access = Some(ForgeAccessConfig {
+                    cfg.connection.access = Some(ForgeAccessConfig {
                         header_name: Some("x-session".into()),
                         header_command: vec!["cat".into(), file.to_string_lossy().into_owned()],
                         ttl_secs: 0,

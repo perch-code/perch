@@ -52,7 +52,7 @@ pub struct BitbucketForge {
 
 impl BitbucketForge {
     pub fn from_config(config: &ForgeConfig) -> Result<Self, ForgeError> {
-        let dialect = match config.kind {
+        let dialect = match config.connection.kind {
             ForgeKind::BitbucketCloud => Dialect::Cloud,
             ForgeKind::BitbucketDataCenter => Dialect::DataCenter,
             other => {
@@ -61,12 +61,13 @@ impl BitbucketForge {
                 )));
             }
         };
-        let host = config.host.trim().to_ascii_lowercase();
+        let host = config.connection.host.trim().to_ascii_lowercase();
         let urls = perch_forge::GitRemoteUrls::new(
             &host,
-            config.web_base_path.as_deref(),
-            config.ssh_user.as_deref(),
+            config.connection.web_base_path.as_deref(),
+            config.connection.ssh_user.as_deref(),
             config
+                .connection
                 .ssh_port
                 .or((dialect == Dialect::DataCenter).then_some(7999)),
         )
@@ -74,11 +75,13 @@ impl BitbucketForge {
             ForgeError::InvalidRequest("invalid Bitbucket repository URL configuration".into())
         })?;
         config
+            .connection
             .auth
-            .validate(config.kind)
+            .validate(config.connection.kind)
             .map_err(ForgeError::InvalidRequest)?;
         let web = urls.web_base();
         let api_base = config
+            .connection
             .api_url
             .as_deref()
             .map(|u| u.trim_end_matches('/').to_owned())
@@ -87,14 +90,14 @@ impl BitbucketForge {
                 Dialect::Cloud => format!("{web}/2.0"),
                 Dialect::DataCenter => format!("{web}/rest/api/1.0"),
             });
-        let scheme = match config.auth.basic_username.as_ref() {
+        let scheme = match config.connection.auth.basic_username.as_ref() {
             Some(username) => AuthScheme::Basic {
                 username: username.clone(),
             },
             None => AuthScheme::Bearer,
         };
         let git_username = (dialect == Dialect::Cloud).then(|| {
-            match config.auth.basic_username.as_deref() {
+            match config.connection.auth.basic_username.as_deref() {
                 Some(email) if email.contains('@') => "x-bitbucket-api-token-auth",
                 Some(username) => username,
                 None => "x-token-auth",

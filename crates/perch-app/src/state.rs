@@ -68,7 +68,7 @@ impl ForgeRouting {
         }
         self.summary(repo)
             .map(|f| f.kind)
-            .or_else(|| self.configured(repo).flatten().map(|f| f.kind))
+            .or_else(|| self.configured(repo).flatten().map(|f| f.connection.kind))
             .or_else(|| {
                 self.legacy_public(repo)
                     .then_some(perch_core::ForgeKind::GitHub)
@@ -4678,11 +4678,11 @@ impl AppState {
         let mount = summary
             .as_ref()
             .and_then(|s| s.web_base_path.as_deref())
-            .or_else(|| config.as_ref().and_then(|f| f.web_base_path.as_deref()));
+            .or_else(|| config.as_ref().and_then(|f| f.connection.web_base_path.as_deref()));
         let base = perch_forge::GitRemoteUrls::new(repo.host(), mount, None, None)?.web_base();
         let http = config
             .as_ref()
-            .and_then(|f| f.api_url.as_deref())
+            .and_then(|f| f.connection.api_url.as_deref())
             .and_then(|api| api.strip_prefix("http://"))
             .and_then(|s| s.split('/').next())
             .is_some_and(|host| host.eq_ignore_ascii_case(repo.host()));

@@ -78,24 +78,28 @@ fn entity_tag(value: &str) -> bool {
 
 impl GitLabForge {
     pub fn from_config(config: &ForgeConfig) -> Result<Self, ForgeError> {
-        if config.kind != ForgeKind::GitLab
-            || config.host.eq_ignore_ascii_case(perch_core::id::LOCAL_HOST)
+        if config.connection.kind != ForgeKind::GitLab
+            || config
+                .connection
+                .host
+                .eq_ignore_ascii_case(perch_core::id::LOCAL_HOST)
         {
             return Err(ForgeError::InvalidRequest(
                 "expected a remote GitLab provider".into(),
             ));
         }
         let urls = url::GitLabUrls::new(
-            &config.host,
-            config.web_base_path.as_deref(),
-            config.ssh_user.as_deref(),
-            config.ssh_port,
+            &config.connection.host,
+            config.connection.web_base_path.as_deref(),
+            config.connection.ssh_user.as_deref(),
+            config.connection.ssh_port,
         )
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid GitLab web or SSH configuration".into())
         })?;
-        let urls = urls.with_api_origin(config.api_url.as_deref());
+        let urls = urls.with_api_origin(config.connection.api_url.as_deref());
         let api_base = config
+            .connection
             .api_url
             .as_deref()
             .map(|u| u.trim_end_matches('/').to_string())
@@ -107,14 +111,14 @@ impl GitLabForge {
                 (http::header::AUTHORIZATION, format!("Bearer {token}"))
             }
         }));
-        let graphql =
-            config
-                .graphql_url
-                .clone()
-                .unwrap_or_else(|| match api_base.strip_suffix("/api/v4") {
-                    Some(base) => format!("{base}/api/graphql"),
-                    None => format!("{}/api/graphql", urls.web_base()),
-                });
+        let graphql = config
+            .connection
+            .graphql_url
+            .clone()
+            .unwrap_or_else(|| match api_base.strip_suffix("/api/v4") {
+                Some(base) => format!("{base}/api/graphql"),
+                None => format!("{}/api/graphql", urls.web_base()),
+            });
         let http = HttpClient::new(config, auth, &[&urls.web_base(), &api_base, &graphql])?
             .restrict_to_base_paths();
         Ok(Self {

@@ -546,11 +546,11 @@ pub fn take_up(table: &BTreeMap<String, toml::Value>) {
     set(Keymap::from_config(table).0);
 }
 
-/// Add what's wrong with `config`'s `[keybindings]` to its warnings, so
+/// Add what's wrong with `config`'s `[keybindings]` to `warnings`, so
 /// they are said as the file's other warnings are.
-pub fn add_warnings(config: &mut perch_core::Config) {
-    let (_, warnings) = Keymap::from_config(&config.keybindings);
-    config.warnings.extend(warnings);
+pub fn add_warnings(config: &perch_core::Config, warnings: &mut Vec<String>) {
+    let (_, found) = Keymap::from_config(&config.keybindings);
+    warnings.extend(found);
 }
 
 /// The keymap now, without tracking it.

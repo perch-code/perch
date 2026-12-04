@@ -290,8 +290,8 @@ fn validate_removal(doc: &DocumentMut, after: &Config, id: &str) -> Result<(), S
 /// account's owner/default routing.
 pub(super) fn validate_changes(
     doc: &DocumentMut,
-    before: &Config,
-    after: &Config,
+    before: &LoadedConfig,
+    after: &LoadedConfig,
     changes: &[Setting],
 ) -> Result<(), String> {
     for change in changes {
@@ -301,7 +301,11 @@ pub(super) fn validate_changes(
                 id,
                 edit: ProviderEdit::Add(_) | ProviderEdit::Edit(_),
             } => {
-                let available = after.forge.providers.contains_key(&id.to_ascii_lowercase());
+                let available = after
+                    .config
+                    .forge
+                    .providers
+                    .contains_key(&id.to_ascii_lowercase());
                 if let Some(warning) = after.warnings.iter().find(|w| {
                     w.contains(&format!("[{}.providers.", scope.table()))
                         && !before.warnings.contains(w)
@@ -317,7 +321,7 @@ pub(super) fn validate_changes(
                 edit: ProviderEdit::Remove,
                 ..
             } => {
-                validate_removal(doc, after, id)?;
+                validate_removal(doc, &after.config, id)?;
             }
             Setting::AgentSummaryProvider(Some(id)) if crate::AgentBackend::parse(id).is_none() => {
                 return Err("Choose claude-code, codex, gemini, or opencode for summaries".into());
@@ -385,10 +389,15 @@ anything = 42
             assert!(changed.contains(kept), "{kept}: {changed}");
         }
         let account = &after.forge.providers["work.ce"];
-        assert_eq!(account.owners, ["new"]);
-        assert!(account.auth.token_env.is_empty());
+        assert_eq!(account.routing.owners, ["new"]);
+        assert!(account.connection.auth.token_env.is_empty());
         assert_eq!(
-            account.access.as_ref().unwrap().header_command,
+            account
+                .connection
+                .access
+                .as_ref()
+                .unwrap()
+                .header_command,
             ["corp", "team west"]
         );
         let view = editable_providers(&changed);
@@ -459,7 +468,7 @@ anything = 42
         );
         let (fixed, cfg) = edit_text(&bad, &[fix], &[]).unwrap();
         assert!(fixed.contains("extra=23") && fixed.contains("# keep"));
-        assert_eq!(cfg.forge.providers["a"].host, "lab.example");
+        assert_eq!(cfg.forge.providers["a"].connection.host, "lab.example");
     }
 
     #[test]
@@ -501,7 +510,10 @@ path = "team/repo"
                     &[],
                 )
                 .unwrap();
-                assert_eq!(config.forge_by_id(reference).unwrap().host, surviving_host);
+                assert_eq!(
+                    config.forge_by_id(reference).unwrap().connection.host,
+                    surviving_host
+                );
                 assert_eq!(
                     config.repo[0].repo_key(&config).unwrap().host(),
                     surviving_host

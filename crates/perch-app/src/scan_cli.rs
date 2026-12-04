@@ -23,10 +23,11 @@ pub fn run(args: &[String]) {
 async fn scan(args: &[String]) {
     let git = Git::new(None);
 
-    let config = if args.is_empty() {
-        crate::repos::load_resolved_async().await
+    let (config, warnings) = if args.is_empty() {
+        let loaded = crate::repos::load_resolved_loaded_async().await;
+        (loaded.config, loaded.warnings)
     } else {
-        perch_core::Config::load()
+        (perch_core::Config::load(), Vec::new())
     };
     let (registry, _) = perch_engine::forges::build_registry(&config, None);
     if !args.is_empty() {
@@ -36,7 +37,7 @@ async fn scan(args: &[String]) {
         return;
     }
 
-    for warning in &config.warnings {
+    for warning in &warnings {
         eprintln!("warning: {warning}");
     }
     if config.repo.is_empty() {

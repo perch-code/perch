@@ -3,7 +3,8 @@
 //! `!REACTIONS`, `!STARS`) and distinct ref/URL conventions.
 
 use perch_core::{
-    ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GitProtocol, ItemKind, RepoKey, SubjectKey,
+    ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeKind, ForgeRouteConfig,
+    GitProtocol, ItemKind, RepoKey, SubjectKey,
 };
 use perch_forge::{Forge, ForgeCapabilities};
 use perch_forge_bitbucket::BitbucketForge;
@@ -132,26 +133,27 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     let (api_url, server) = start_mock_bitbucket(false).await;
     let cfg = ForgeConfig {
         id: ForgeId::new("bb-cloud").expect("valid forge ID"),
-        kind: ForgeKind::BitbucketCloud,
-        host: "bitbucket.org".into(),
-        api_url: Some(api_url),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: Some("alice@example.com".into()),
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("bb-token".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::BitbucketCloud,
+            host: "bitbucket.org".into(),
+            api_url: Some(api_url),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: Some("alice@example.com".into()),
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("bb-token".into()),
+            },
+            access: None,
+            tls: None,
         },
-        access: None,
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     };
     let forge = BitbucketForge::from_config(&cfg).unwrap();
     let repo = RepoKey::new("bitbucket.org", "my-ws/service").unwrap();
@@ -299,26 +301,27 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     let (api_url, server) = start_mock_bitbucket(true).await;
     let cfg = ForgeConfig {
         id: ForgeId::new("bb-dc").expect("valid forge ID"),
-        kind: ForgeKind::BitbucketDataCenter,
-        host: "bitbucket.internal.example".into(),
-        api_url: Some(api_url),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: None,
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("bb-dc-token".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::BitbucketDataCenter,
+            host: "bitbucket.internal.example".into(),
+            api_url: Some(api_url),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: None,
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("bb-dc-token".into()),
+            },
+            access: None,
+            tls: None,
         },
-        access: None,
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     };
     let forge = BitbucketForge::from_config(&cfg).unwrap();
     let repo = RepoKey::new("bitbucket.internal.example", "PROJ/service").unwrap();
@@ -396,11 +399,11 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     };
     assert!(!row.viewer_can_update && !row.viewer_can_delete);
     let mut corporate = cfg;
-    corporate.host = "bb.example:8443".into();
-    corporate.ssh_user = Some("vcs".into());
-    corporate.web_base_path = Some("/stash".into());
+    corporate.connection.host = "bb.example:8443".into();
+    corporate.connection.ssh_user = Some("vcs".into());
+    corporate.connection.web_base_path = Some("/stash".into());
     let forge = BitbucketForge::from_config(&corporate).unwrap();
-    let repo = RepoKey::new(&corporate.host, "PROJ/Repo").unwrap();
+    let repo = RepoKey::new(&corporate.connection.host, "PROJ/Repo").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 9);
     assert_eq!(
         forge.web_url(&perch_forge::WebUrlTarget::User("bob".into())),

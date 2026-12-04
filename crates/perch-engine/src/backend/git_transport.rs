@@ -23,27 +23,31 @@ impl Ctx {
                 .config
                 .resolved_forges()
                 .into_iter()
-                .find(|p| &p.id == id && p.host == repo.host()),
+                .find(|p| &p.id == id && p.connection.host == repo.host()),
             None => state.config.forge_for_repo(repo),
         }
         .ok_or_else(|| format!("No forge configured for {repo}"))?;
         let forge = state.registry.by_id(&cfg.id);
-        let ambient =
-            crate::forges::uses_public_session(&state.config, cfg.kind, &cfg.host, &cfg.id);
+        let ambient = crate::forges::uses_public_session(
+            &state.config,
+            cfg.connection.kind,
+            &cfg.connection.host,
+            &cfg.id,
+        );
         let (clone_url, username) = match forge.as_ref() {
             Some(f) if f.id() == &cfg.id => (
-                f.clone_url(repo, cfg.git_protocol),
+                f.clone_url(repo, cfg.connection.git_protocol),
                 f.git_credential_username().map(|s| s.into_owned()),
             ),
             None if ambient => (
                 perch_forge::GitRemoteUrls::new(
-                    &cfg.host,
-                    cfg.web_base_path.as_deref(),
-                    cfg.ssh_user.as_deref(),
-                    cfg.ssh_port,
+                    &cfg.connection.host,
+                    cfg.connection.web_base_path.as_deref(),
+                    cfg.connection.ssh_user.as_deref(),
+                    cfg.connection.ssh_port,
                 )
                 .ok_or_else(|| format!("Invalid Git endpoint for {repo}"))?
-                .clone_url(repo, cfg.git_protocol, ""),
+                .clone_url(repo, cfg.connection.git_protocol, ""),
                 Some("x-access-token".into()),
             ),
             _ => return Err(format!("The configured forge for {repo} is unavailable")),
@@ -54,7 +58,7 @@ impl Ctx {
             tls: None,
             extra_headers: Vec::new(),
         };
-        if cfg.git_protocol == GitProtocol::Https {
+        if cfg.connection.git_protocol == GitProtocol::Https {
             if let Some(forge) = forge {
                 let credentials = forge
                     .git_http_credentials()
@@ -73,7 +77,7 @@ impl Ctx {
                     .map(|(k, v)| (k, v.expose().to_owned()))
                     .collect();
             }
-            transport.tls = cfg.tls.map(|t| GitTlsPaths {
+            transport.tls = cfg.connection.tls.map(|t| GitTlsPaths {
                 ca_bundle: t.ca_cert,
                 client_cert: t.client_cert,
                 client_key: t.client_key,

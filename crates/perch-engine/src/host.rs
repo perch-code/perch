@@ -590,8 +590,13 @@ pub async fn look(
         .unwrap_or_default();
     let provider_handles_auth = !crate::forges::public_session_enabled(config)
         || config.resolved_forges().iter().any(|p| {
-            p.kind != perch_core::ForgeKind::Local
-                && !crate::forges::uses_public_session(config, p.kind, &p.host, &p.id)
+            p.connection.kind != perch_core::ForgeKind::Local
+                && !crate::forges::uses_public_session(
+                    config,
+                    p.connection.kind,
+                    &p.connection.host,
+                    &p.id,
+                )
         });
     let token = async {
         if provider_handles_auth {
@@ -652,18 +657,18 @@ fn on_disk(config: &Config, path: Option<&OsStr>, linux: bool) -> Found {
                 clone_url: r.repo_key(config).and_then(|key| {
                     let settings = config.forge_for_repo(&key)?;
                     if let Some(forge) = registry.for_repo(&key) {
-                        return Some(forge.clone_url(&key, settings.git_protocol));
+                        return Some(forge.clone_url(&key, settings.connection.git_protocol));
                     }
-                    if settings.kind != perch_core::ForgeKind::GitHub {
+                    if settings.connection.kind != perch_core::ForgeKind::GitHub {
                         return None;
                     }
                     let urls = perch_forge::GitRemoteUrls::new(
                         key.host(),
-                        settings.web_base_path.as_deref(),
-                        settings.ssh_user.as_deref(),
-                        settings.ssh_port,
+                        settings.connection.web_base_path.as_deref(),
+                        settings.connection.ssh_user.as_deref(),
+                        settings.connection.ssh_port,
                     )?;
-                    Some(urls.clone_url(&key, settings.git_protocol, ""))
+                    Some(urls.clone_url(&key, settings.connection.git_protocol, ""))
                 }),
                 root,
                 exists,

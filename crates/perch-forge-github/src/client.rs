@@ -12,7 +12,10 @@ use std::time::Duration;
 use http::header::{HeaderMap, HeaderValue, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LINK};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
-use perch_core::{ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GITHUB_COM};
+use perch_core::{
+    ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeKind, ForgeRouteConfig,
+    GITHUB_COM,
+};
 use perch_forge::Conditional;
 use perch_http::{is_rate_limited, rate_headers, AuthScheme, HttpClient, HttpError, HttpResponse};
 
@@ -296,24 +299,25 @@ impl GitHub {
         };
         let mut client = Self::from_config(&ForgeConfig {
             id: ForgeId::new("github").expect("valid forge ID"),
-            kind: ForgeKind::GitHub,
-            host: host.into(),
-            api_url: Some(base_uri.into()),
-            graphql_url: Some(format!("{}/graphql", base_uri.trim_end_matches('/'))),
-            connect_timeout_secs: None,
-            request_timeout_secs: None,
-            git_protocol: Default::default(),
-            owners: Vec::new(),
-            default: false,
-            ssh_port: None,
-            ssh_user: None,
-            web_base_path: None,
-            auth: ForgeAuthConfig {
-                token: Some(token.into()),
-                ..Default::default()
+            connection: ForgeConnectionConfig {
+                kind: ForgeKind::GitHub,
+                host: host.into(),
+                api_url: Some(base_uri.into()),
+                graphql_url: Some(format!("{}/graphql", base_uri.trim_end_matches('/'))),
+                connect_timeout_secs: None,
+                request_timeout_secs: None,
+                git_protocol: Default::default(),
+                ssh_port: None,
+                ssh_user: None,
+                web_base_path: None,
+                auth: ForgeAuthConfig {
+                    token: Some(token.into()),
+                    ..Default::default()
+                },
+                access: None,
+                tls: None,
             },
-            access: None,
-            tls: None,
+            routing: ForgeRouteConfig::default(),
         })?;
         client.identity_host = GITHUB_COM.to_owned();
         Ok(client)
@@ -321,24 +325,24 @@ impl GitHub {
 
     pub fn from_config(config: &ForgeConfig) -> Result<Self, Error> {
         let web = perch_forge::GitRemoteUrls::new(
-            &config.host,
-            config.web_base_path.as_deref(),
-            config.ssh_user.as_deref(),
-            config.ssh_port,
+            &config.connection.host,
+            config.connection.web_base_path.as_deref(),
+            config.connection.ssh_user.as_deref(),
+            config.connection.ssh_port,
         )
         .ok_or_else(|| {
             Error::InvalidRequest("invalid GitHub repository URL configuration".into())
         })?;
         let web_url = web.web_base();
-        let public = config.host.eq_ignore_ascii_case(GITHUB_COM);
-        let rest = config.api_url.clone().unwrap_or_else(|| {
+        let public = config.connection.host.eq_ignore_ascii_case(GITHUB_COM);
+        let rest = config.connection.api_url.clone().unwrap_or_else(|| {
             if public {
                 "https://api.github.com".into()
             } else {
                 format!("{web_url}/api/v3")
             }
         });
-        let graphql_url = config.graphql_url.clone().unwrap_or_else(|| {
+        let graphql_url = config.connection.graphql_url.clone().unwrap_or_else(|| {
             if public {
                 "https://api.github.com/graphql".into()
             } else {
@@ -348,6 +352,7 @@ impl GitHub {
         let http = HttpClient::new(config, AuthScheme::Bearer, &[&web_url, &rest, &graphql_url])
             .map_err(map_http_error)?;
         let http = if config
+            .connection
             .web_base_path
             .as_deref()
             .is_some_and(|path| !path.trim_end_matches('/').is_empty())
@@ -361,11 +366,12 @@ impl GitHub {
         Ok(Self {
             provider_paths: false,
             write_credentials: None,
-            identity_host: config.host.clone(),
+            identity_host: config.connection.host.clone(),
             http: Arc::new(http),
             api_url,
             graphql_url,
             request_timeout: config
+                .connection
                 .request_timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(API_TIMEOUT),

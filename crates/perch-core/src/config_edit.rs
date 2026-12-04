@@ -18,7 +18,8 @@ use std::path::Path;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::config::{
-    toml_error_line, Appearance, Approvals, Config, KnowledgeSource, PromptKind, RepoConfig, Theme,
+    toml_error_line, Appearance, Approvals, Config, KnowledgeSource, LoadedConfig, PromptKind,
+    RepoConfig, Theme,
 };
 
 /// Remote windows write app preferences on the UI thread while the local
@@ -326,31 +327,32 @@ pub fn write_settings(
         Err(e) => Err(format!("Couldn't read {}: {e}", path.display())),
     };
     let mut text = read_current()?;
-    let (mut edited, mut config) = edit_text(&text, changes, known)?;
+    let (mut edited, mut loaded) = edit_text_loaded(&text, changes, known)?;
     if edited != text {
         if guard
             .ensure_locked(path)
             .map_err(|e| format!("Couldn't lock {}: {e}", path.display()))?
         {
             text = read_current()?;
-            (edited, config) = edit_text(&text, changes, known)?;
+            (edited, loaded) = edit_text_loaded(&text, changes, known)?;
         }
         if edited != text {
             replace_file(path, &edited)
                 .map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
         }
     }
-    let warnings = config.warnings.clone();
-    Ok(Written { config, warnings })
+    Ok(Written {
+        config: loaded.config,
+        warnings: loaded.warnings,
+    })
 }
 
-/// `write_settings` on the text alone: the new text, and the config it
-/// loads as.
-fn edit_text(
+/// `write_settings` on the text alone: the new text, and the loaded config + warnings.
+fn edit_text_loaded(
     text: &str,
     changes: &[Setting],
     known: &[RepoConfig],
-) -> Result<(String, Config), String> {
+) -> Result<(String, LoadedConfig), String> {
     // toml_edit reads a byte-order mark and CRLF line ends but writes
     // neither, so they come off here and go back on the result. Otherwise
     // a file kept that way would change on every line, not just the keys.
@@ -365,21 +367,22 @@ fn edit_text(
             toml_error_line(text, e.span(), e.message())
         )
     })?;
-    let before = Config::parse_text(text)
+    let before = Config::parse_text_loaded(text)
         .map_err(|e| format!("config.toml doesn't load, so nothing was changed: {e}"))?;
     let loaded_before: Vec<Option<String>> = repo_elements(&doc)
-        .zip(loaded(&doc, &before))
+        .zip(loaded(&doc, &before.config))
         .map(|(element, loads)| {
             loads.then(|| {
-                element_identity(element, known, &before).unwrap_or_else(|| "[[repo]]".into())
+                element_identity(element, known, &before.config)
+                    .unwrap_or_else(|| "[[repo]]".into())
             })
         })
         .collect();
     for change in changes {
-        apply(&mut doc, change, known, &before)?;
+        apply(&mut doc, change, known, &before.config)?;
     }
     let edited = doc.to_string();
-    let after = Config::parse_text(&edited).map_err(|e| {
+    let after = Config::parse_text_loaded(&edited).map_err(|e| {
         format!("That change would leave config.toml unreadable, so it wasn't made: {e}")
     })?;
     providers::validate_changes(&doc, &before, &after, changes)?;
@@ -388,7 +391,7 @@ fn edit_text(
     // was skipped may come back, as when a rename settles a clash.
     let lost: Vec<String> = loaded_before
         .into_iter()
-        .zip(loaded(&doc, &after))
+        .zip(loaded(&doc, &after.config))
         .filter_map(|(before, loads)| before.filter(|_| !loads))
         .collect();
     if !lost.is_empty() {
@@ -412,6 +415,15 @@ fn edit_text(
         edited = edited.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     Ok((format!("{bom}{edited}"), after))
+}
+
+#[cfg(test)]
+fn edit_text(
+    text: &str,
+    changes: &[Setting],
+    known: &[RepoConfig],
+) -> Result<(String, Config), String> {
+    edit_text_loaded(text, changes, known).map(|(text, loaded)| (text, loaded.config))
 }
 
 fn repo_elements(doc: &DocumentMut) -> impl Iterator<Item = &Table> {
@@ -1836,8 +1848,9 @@ mod tests {
                 keys: Some(vec!["super+t".into()]),
             },
         ];
-        let (text, c) = edit_text("", &changes, &[]).unwrap();
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let (text, loaded) = edit_text_loaded("", &changes, &[]).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let c = loaded.config;
         assert_eq!(c.poll_interval_secs, 600);
         assert_eq!(c.github_host.as_deref(), Some("ghe.corp"));
         assert_eq!(c.clone_root.as_deref(), Some("~/Code"));

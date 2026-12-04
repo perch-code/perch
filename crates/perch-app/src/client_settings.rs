@@ -46,9 +46,10 @@ pub fn route(changes: Vec<Setting>, remote: bool) -> (Vec<Setting>, Vec<Setting>
 pub struct Local {
     /// The file's text, empty with no file.
     pub text: String,
-    /// What it loads as, with what is wrong with its `[keybindings]` in
-    /// its warnings; the defaults when it does not parse.
+    /// What it loads as; the defaults when it does not parse.
     pub config: Config,
+    /// What is wrong with its `[keybindings]`.
+    pub warnings: Vec<String>,
     /// Why it does not parse.
     pub error: Option<String>,
 }
@@ -89,6 +90,7 @@ impl Local {
             (Some(_), Some(whole)) => Local {
                 text: whole.text.clone(),
                 config: whole.config.clone(),
+                warnings: whole.warnings.clone(),
                 error: read.error,
             },
             (Some(_), None) => read,
@@ -97,20 +99,22 @@ impl Local {
 
     pub fn of(text: String) -> Self {
         match Config::parse_text(&text) {
-            Ok(mut config) => {
+            Ok(config) => {
                 // The engine's check of its file is for the app in
                 // process; the keys are this machine's, so checked here.
-                config.warnings.clear();
-                crate::keymap::add_warnings(&mut config);
+                let mut warnings = Vec::new();
+                crate::keymap::add_warnings(&config, &mut warnings);
                 Local {
                     text,
                     config,
+                    warnings,
                     error: None,
                 }
             }
             Err(error) => Local {
                 text,
                 config: Config::parse_text("").unwrap_or_default(),
+                warnings: Vec::new(),
                 error: Some(error),
             },
         }
@@ -159,9 +163,6 @@ pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
     config.display = local.config.display.clone();
     config.keybindings = local.config.keybindings.clone();
     config.remote = local.config.remote.clone();
-    config
-        .warnings
-        .extend(local.config.warnings.iter().cloned());
     let config = Some(Arc::new(config));
     let mut present: std::collections::BTreeSet<String> = engine
         .present
@@ -174,7 +175,7 @@ pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
             .filter(|key| is_client_key(key)),
     );
     let mut warnings = engine.warnings;
-    warnings.extend(local.config.warnings.iter().cloned());
+    warnings.extend(local.warnings.iter().cloned());
     if let Some(error) = &local.error {
         warnings.push(format!(
             "{}'s config.toml: {error}",

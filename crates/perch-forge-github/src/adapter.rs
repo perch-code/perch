@@ -68,10 +68,10 @@ impl GitHubForge {
         client: Arc<GitHub>,
     ) -> Result<Self, ForgeError> {
         let urls = perch_forge::GitRemoteUrls::new(
-            &config.host,
-            config.web_base_path.as_deref(),
-            config.ssh_user.as_deref(),
-            config.ssh_port,
+            &config.connection.host,
+            config.connection.web_base_path.as_deref(),
+            config.connection.ssh_user.as_deref(),
+            config.connection.ssh_port,
         )
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid GitHub repository URL configuration".into())

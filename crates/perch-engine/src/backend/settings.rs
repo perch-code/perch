@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use perch_core::{AgentConfig, Config};
+use perch_core::{AgentConfig, Config, LoadedConfig};
 use perch_git::cmd::Git;
 
 use super::{
@@ -19,10 +19,10 @@ use super::{
 
 /// What the app checks in a config as it is read, beyond what the engine
 /// knows: the keys `[keybindings]` names are the window's. What it finds
-/// goes in the config's warnings and is said as the file's others are.
+/// goes in the warnings and is said as the file's others are.
 /// Given to [`spawn`](super::spawn), so no way of starting the engine
 /// can leave it out.
-pub type CheckConfig = fn(&mut Config);
+pub type CheckConfig = fn(&Config, &mut Vec<String>);
 
 /// config.toml as the Settings page shows it, sent at startup, after every
 /// write and after an edit made outside Perch.
@@ -60,11 +60,11 @@ impl SettingsFile {
         self.config.as_deref().filter(|_| !self.client_overlay_only)
     }
 
-    pub(super) fn read(path: &Path, text: &str, config: &Config) -> Self {
+    pub(super) fn read(path: &Path, text: &str, config: &Config, warnings: &[String]) -> Self {
         SettingsFile {
             path: path.to_path_buf(),
             present: perch_core::present_keys(text, &config.repo),
-            warnings: config.warnings.clone(),
+            warnings: warnings.to_vec(),
             config: Some(Arc::new(config.clone())),
             error: None,
             knowledge_problems: BTreeMap::new(),
@@ -107,15 +107,15 @@ pub(super) fn stamp(path: &Path) -> Option<Stamp> {
 }
 
 /// The file's text, empty when there is no file, and the config it loads
-/// as, or why it can't be read or loaded.
-pub(super) fn read(path: &Path) -> Result<(String, Config), String> {
+/// as with its warnings, or why it can't be read or loaded.
+pub(super) fn read(path: &Path) -> Result<(String, LoadedConfig), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("can't read {}: {e}", path.display())),
     };
-    let config = Config::parse_text(&text)?;
-    Ok((text, config))
+    let loaded = Config::parse_text_loaded(&text)?;
+    Ok((text, loaded))
 }
 
 /// What the backend keeps of config.toml between reads.
@@ -147,7 +147,7 @@ pub(super) struct Held {
 
 impl Default for Held {
     fn default() -> Self {
-        Held::new(None, AgentConfig::default(), &[], None, |_| {})
+        Held::new(None, AgentConfig::default(), &[], None, |_, _| {})
     }
 }
 
@@ -422,21 +422,26 @@ pub(super) fn watch(ctx: Ctx, path: PathBuf) {
 /// given another base is scanned straight away rather than at the next
 /// poll.
 ///
-/// Returns the running config the file now gives.
-pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Config, String> {
+/// Returns the running config the file now gives and all collected warnings.
+pub(super) async fn take_up_whole_config(
+    ctx: &Ctx,
+    path: &Path,
+) -> Result<LoadedConfig, String> {
     let held = ctx.settings.clone();
     let _turn = held.turn.lock().await;
     // Before the read, so an edit landing during it is looked at again.
     held.set_stamp(stamp(path));
-    let (text, mut file) = match read(path) {
+    let (text, mut loaded) = match read(path) {
         Ok(read) => read,
         Err(error) => {
             held.send(ctx, SettingsFile::broken(path, error.clone()));
             return Err(error);
         }
     };
-    crate::repos::resolve(&mut file, &Git::new(None)).await;
-    (held.check)(&mut file);
+    crate::repos::resolve(&mut loaded.config, &mut loaded.warnings, &Git::new(None)).await;
+    (held.check)(&loaded.config, &mut loaded.warnings);
+    let file = loaded.config;
+    let warnings = loaded.warnings;
 
     let before = ctx.config();
     let previous_agent = held.swap_file_agent(&file.agent);
@@ -488,10 +493,10 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     if running.agent != before.agent {
         let _ = ctx.events.send(Event::AgentConfig(running.agent.clone()));
     }
-    for warning in held.new_warnings(&running.warnings) {
+    for warning in held.new_warnings(&warnings) {
         ctx.notice(warning);
     }
-    held.send(ctx, SettingsFile::read(path, &text, &file));
+    held.send(ctx, SettingsFile::read(path, &text, &file, &warnings));
     tokio::spawn(super::knowledge::refresh_knowledge_status(ctx.clone()));
 
     // Servers held for code a repository now trusts may start; ones on
@@ -526,7 +531,10 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     } else {
         ctx.look_at_host();
     }
-    Ok(running)
+    Ok(LoadedConfig {
+        config: running,
+        warnings,
+    })
 }
 
 /// What a scan of the roots reads off the config: each repository's
@@ -633,7 +641,12 @@ mod tests {
         assert_eq!(cfg.agent.summary_provider.as_deref(), Some("codex"));
         assert_eq!(cfg.agent.summary_model.as_deref(), Some("team-model"));
         assert_eq!(cfg.agent.summary_effort.as_deref(), Some("high"));
-        let ui = SettingsFile::read(&path, &std::fs::read_to_string(&path).unwrap(), &cfg);
+        let ui = SettingsFile::read(
+            &path,
+            &std::fs::read_to_string(&path).unwrap(),
+            &cfg,
+            &[],
+        );
         assert_eq!(
             ui.editable_providers[&ProviderScope::Forge]["lab"]["owners"][0],
             "group"
@@ -769,7 +782,7 @@ printf '{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":%s
         };
         let old = config("old");
         let new = config("new");
-        let held = Held::new(None, old.agent.clone(), &[], None, |_| {});
+        let held = Held::new(None, old.agent.clone(), &[], None, |_, _| {});
         let (events, mut reports) = tokio::sync::mpsc::unbounded_channel();
         let sender = super::super::EventSender::to_sink(move |_, event| {
             if let Event::Usage(board) = event {

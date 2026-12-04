@@ -96,7 +96,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     })
     .await;
 
-    let config = Config::parse(&format!(
+    let loaded = Config::parse_loaded(&format!(
         r#"
         [forge.providers.work-gitlab]
         kind = "gitlab"
@@ -147,7 +147,8 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     ))
     .unwrap();
 
-    assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    let config = loaded.config;
 
     let gh_client = Arc::new(GitHub::with_base_uri("gh-e2e", &gh_base).unwrap());
     let (registry, mut summaries) = build_registry(&config, Some(gh_client));
@@ -506,7 +507,7 @@ path = {}
     let key = RepoKey::new(&std::env::var("PERCH_TEST_LIVE_HOST").unwrap(), &project).unwrap();
     let unstarted = Engine::build(Lifetime::Service).unwrap();
     let (backend, events) = Backend::in_process(unstarted.engine());
-    let engine = unstarted.start(|_| {});
+    let engine = unstarted.start(|_, _| {});
     let window = backend.open_window();
     let number = std::env::var("GITLAB_TEST_MR_IID")
         .ok()

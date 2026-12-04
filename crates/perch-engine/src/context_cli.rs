@@ -1093,8 +1093,8 @@ fn fetch(
                 .ok_or_else(|| format!("No forge account for {}", target.repo))?;
             if !crate::forges::uses_public_session(
                 config,
-                provider.kind,
-                &provider.host,
+                provider.connection.kind,
+                &provider.connection.host,
                 &provider.id,
             ) {
                 return Err(format!(

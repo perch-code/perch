@@ -180,26 +180,29 @@ impl HttpClient {
         scheme: AuthScheme,
         trusted_urls: &[&str],
     ) -> Result<Self, HttpError> {
-        let tokens = TokenProvider::new(config.id.clone(), config.auth.clone());
+        let tokens = TokenProvider::new(config.id.clone(), config.connection.auth.clone());
         let access = config
+            .connection
             .access
             .clone()
-            .map(|access| AccessHeaderProvider::new(config.id.clone(), &config.host, access));
+            .map(|access| AccessHeaderProvider::new(config.id.clone(), &config.connection.host, access));
         Self::with_providers(
             config.id.as_str(),
-            &config.host,
+            &config.connection.host,
             tokens,
             access,
-            config.tls.clone(),
+            config.connection.tls.clone(),
             scheme,
             trusted_urls,
         )?
         .with_timeouts(
             config
+                .connection
                 .connect_timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(CONNECT_TIMEOUT),
             config
+                .connection
                 .request_timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(REQUEST_TIMEOUT),

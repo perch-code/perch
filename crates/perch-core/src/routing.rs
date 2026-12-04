@@ -4,14 +4,14 @@
 use crate::{config::RejectedRoutes, Config, ForgeConfig, ForgeId, RepoKey};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForgeRoutes {
     explicit: BTreeMap<RepoKey, BTreeSet<ForgeId>>,
     unavailable: BTreeSet<RepoKey>,
     hosts: BTreeMap<String, HostRoutes>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct HostRoutes {
     providers: BTreeSet<ForgeId>,
     rejected: Option<RejectedRoutes>,
@@ -26,15 +26,15 @@ impl ForgeRoutes {
             ..Self::default()
         };
         for provider in providers {
-            let Ok(normalized) = RepoKey::normalize_host(&provider.host) else {
+            let Ok(normalized) = RepoKey::normalize_host(&provider.connection.host) else {
                 continue;
             };
             let host = routes.hosts.entry(normalized).or_default();
             host.providers.insert(provider.id.clone());
-            if provider.default {
+            if provider.routing.default {
                 host.defaults.insert(provider.id.clone());
             }
-            for owner in &provider.owners {
+            for owner in &provider.routing.owners {
                 host.owners
                     .entry(owner.to_ascii_lowercase())
                     .or_default()
@@ -50,7 +50,7 @@ impl ForgeRoutes {
                     .iter()
                     .find(|p| p.id.as_str().eq_ignore_ascii_case(id))
                 {
-                    if let Ok(key) = RepoKey::new(&provider.host, path) {
+                    if let Ok(key) = RepoKey::new(&provider.connection.host, path) {
                         routes
                             .explicit
                             .entry(key)
@@ -240,9 +240,9 @@ mod tests {
         .unwrap();
         let mut providers = config.resolved_forges();
         let b = providers.iter_mut().find(|p| p.id.as_str() == "b").unwrap();
-        b.host = "GITHUB.COM.".into();
-        b.default = true;
-        b.owners = vec!["SHARED".into()];
+        b.connection.host = "GITHUB.COM.".into();
+        b.routing.default = true;
+        b.routing.owners = vec!["SHARED".into()];
         let routes = ForgeRoutes::new(&providers, &config);
         let selected = |slug: &str| {
             routes

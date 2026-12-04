@@ -1428,12 +1428,12 @@ mod tests {
 
     /// config.toml holding `text`, as the backend sends it.
     pub(super) fn file(text: &str) -> SettingsFile {
-        let config = Config::parse_text(text).unwrap();
+        let loaded = Config::parse_text_loaded(text).unwrap();
         SettingsFile {
             path: PathBuf::from("/srv/perch/config.toml"),
-            present: perch_core::present_keys(text, &config.repo),
-            warnings: config.warnings.clone(),
-            config: Some(Arc::new(config)),
+            present: perch_core::present_keys(text, &loaded.config.repo),
+            warnings: loaded.warnings,
+            config: Some(Arc::new(loaded.config)),
             error: None,
             knowledge_problems: Default::default(),
             client_overlay_only: false,

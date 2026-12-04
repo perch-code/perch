@@ -7,11 +7,140 @@ use serde::Deserialize;
 
 use crate::id::{ForgeId, ForgeKind, GitProtocol, RepoKey, GITHUB_COM};
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
+/// Validation rules supplied by the active forge drivers without requiring
+/// `perch-core` to depend on driver crates.
+pub trait ForgeValidationRules: Sync {
+    fn validate_auth(&self, kind: ForgeKind, auth: &ForgeAuthConfig) -> Result<(), String>;
+    fn validate_repo_path(&self, kind: ForgeKind, path: &str) -> bool;
+}
+
+/// Built-in forge validation rules used when the caller does not inject drivers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BuiltinForgeValidationRules;
+
+impl ForgeValidationRules for BuiltinForgeValidationRules {
+    fn validate_auth(&self, kind: ForgeKind, auth: &ForgeAuthConfig) -> Result<(), String> {
+        auth.validate(kind)
+    }
+
+    fn validate_repo_path(&self, kind: ForgeKind, path: &str) -> bool {
+        match kind {
+            ForgeKind::GitHub => is_full_name(path),
+            ForgeKind::Local => RepoKey::local(path).is_ok(),
+            _ => is_repo_path(path),
+        }
+    }
+}
+
+/// A parsed, validated runtime config alongside all warnings emitted during load.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
+
+fn fmt_redacted_env(
+    env: &BTreeMap<String, String>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    let mut map = f.debug_map();
+    for key in env.keys() {
+        map.entry(key, &"[redacted]");
+    }
+    map.finish()
+}
+
+/// Raw TOML file schema for `config.toml` (`Deserialize`-only, zero derived state).
+#[derive(Clone, Deserialize)]
+pub struct RawConfig {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default = "default_poll_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default)]
+    pub agent: RawAgentConfig,
+    #[serde(default)]
+    pub github_host: Option<String>,
+    #[serde(default)]
+    pub forge: RawForgeSection,
+    #[serde(default)]
+    pub clone_root: Option<String>,
+    #[serde(default)]
+    pub worktrees_dir: Option<String>,
+    #[serde(default)]
+    pub repo: Vec<RawRepoConfig>,
+    #[serde(default)]
+    pub knowledge: Vec<KnowledgeSource>,
+    #[serde(default)]
+    pub work: WorkDefaults,
+    #[serde(default)]
+    pub prompts: PromptsConfig,
+    #[serde(default)]
+    pub lsp: LspConfig,
+    #[serde(default)]
+    pub display: DisplayConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    pub remote: RemoteConfig,
+    /// Legacy `[[project]]` table detected so `validate` can refuse the file explicitly.
+    #[serde(default)]
+    project: Vec<toml::Value>,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        Self {
+            token: None,
+            poll_interval_secs: default_poll_secs(),
+            agent: RawAgentConfig::default(),
+            github_host: None,
+            forge: RawForgeSection::default(),
+            clone_root: None,
+            worktrees_dir: None,
+            repo: Vec::new(),
+            knowledge: Vec::new(),
+            work: WorkDefaults::default(),
+            prompts: PromptsConfig::default(),
+            lsp: LspConfig::default(),
+            display: DisplayConfig::default(),
+            ui: UiConfig::default(),
+            keybindings: BTreeMap::new(),
+            remote: RemoteConfig::default(),
+            project: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RawConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawConfig")
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("agent", &self.agent)
+            .field("github_host", &self.github_host)
+            .field("forge", &self.forge)
+            .field("clone_root", &self.clone_root)
+            .field("worktrees_dir", &self.worktrees_dir)
+            .field("repo", &self.repo)
+            .field("knowledge", &self.knowledge)
+            .field("work", &self.work)
+            .field("prompts", &self.prompts)
+            .field("lsp", &self.lsp)
+            .field("display", &self.display)
+            .field("ui", &self.ui)
+            .field("keybindings", &self.keybindings)
+            .field("remote", &self.remote)
+            .finish()
+    }
+}
+
+/// Validated runtime configuration owned by the engine.
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
 pub struct Config {
     /// Last-resort token, used only when env vars and `gh` come up empty.
-    /// Read, never written: settings go to a client as written, and the
-    /// token stays with the engine that resolves it.
     #[serde(default, skip_serializing)]
     pub token: Option<String>,
     /// Floor for the poll interval. `X-Poll-Interval` may raise it, never lower it.
@@ -72,15 +201,44 @@ pub struct Config {
     /// from the file on the machine the window is on, whatever the engine.
     #[serde(default)]
     pub remote: RemoteConfig,
-    /// The old `[[project]]` key. Read only so `load` can refuse the file
-    /// by name: with no field for it, toml would drop the table without a
-    /// word and the reader would see an empty sidebar and no reason.
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::fallback()
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("agent", &self.agent)
+            .field("github_host", &self.github_host)
+            .field("forge", &self.forge)
+            .field("clone_root", &self.clone_root)
+            .field("worktrees_dir", &self.worktrees_dir)
+            .field("repo", &self.repo)
+            .field("knowledge", &self.knowledge)
+            .field("work", &self.work)
+            .field("prompts", &self.prompts)
+            .field("lsp", &self.lsp)
+            .field("display", &self.display)
+            .field("ui", &self.ui)
+            .field("keybindings", &self.keybindings)
+            .field("remote", &self.remote)
+            .finish()
+    }
+}
+
+/// File-schema `[forge]` table (no derived routing state).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawForgeSection {
     #[serde(default)]
-    project: Vec<toml::Value>,
-    /// Things wrong with the file that are worth one line in the status
-    /// bar. Filled by `load`, never by the file.
+    pub default_provider: Option<String>,
     #[serde(default)]
-    pub warnings: Vec<String>,
+    pub providers: BTreeMap<String, ForgeProviderConfig>,
 }
 
 /// `[forge]` configuration table, mirroring `[agent]`.
@@ -118,19 +276,13 @@ pub(crate) struct RejectedRoutes {
     inherits_public_auth: bool,
 }
 
-/// Configuration for one `[forge.providers.<id>]` table.
+/// Transport, endpoint, and credential settings for one forge provider.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
-pub struct ForgeProviderConfig {
+pub struct ForgeConnectionConfig {
     /// Which forge protocol this host speaks.
     pub kind: ForgeKind,
     /// Hostname (lowercase), e.g. `"github.com"` or `"gitlab.internal.example"`.
     pub host: String,
-    /// Top-level owners or groups whose repositories use this account.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub owners: Vec<String>,
-    /// Use this account for repositories with no explicit or owner route on its host.
-    #[serde(default)]
-    pub default: bool,
     /// Port and login for SSH clone URLs on this host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_port: Option<u16>,
@@ -165,53 +317,36 @@ pub struct ForgeProviderConfig {
     pub tls: Option<ForgeTlsConfig>,
 }
 
-/// Resolved forge provider pairing its `[forge.providers.<id>]` key with its settings.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
-pub struct ForgeConfig {
-    /// Stable identifier referenced by `[[repo]] forge = "..."`, e.g. `"work-gitlab"`.
-    pub id: ForgeId,
-    /// Which forge protocol this host speaks.
-    pub kind: ForgeKind,
-    /// Hostname (lowercase), e.g. `"github.com"` or `"gitlab.internal.example"`.
-    pub host: String,
+/// Host-level routing claims for one forge provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeRouteConfig {
     /// Top-level owners or groups whose repositories use this account.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owners: Vec<String>,
     /// Use this account for repositories with no explicit or owner route on its host.
     #[serde(default)]
     pub default: bool,
-    /// Port and login for SSH clone URLs on this host.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_user: Option<String>,
-    /// Absolute URL path under which the web UI is mounted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_base_path: Option<String>,
-    /// Optional explicit REST API base URL; derived from `host` and `kind` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_url: Option<String>,
-    /// Optional explicit GraphQL URL; derived from `host` and `kind` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub graphql_url: Option<String>,
-    /// HTTP connection timeout in seconds (default 10).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connect_timeout_secs: Option<u64>,
-    /// Total timeout in seconds for one API request, including read retries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_timeout_secs: Option<u64>,
-    /// Git transport preference when cloning or fetching from this forge.
-    #[serde(default)]
-    pub git_protocol: GitProtocol,
-    /// Primary forge authentication (env vars, CLI token command, or fallback token).
-    #[serde(default)]
-    pub auth: ForgeAuthConfig,
-    /// Optional corporate reverse-proxy / zero-trust access header layer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<ForgeAccessConfig>,
-    /// Optional custom CA bundle or mTLS client certificate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls: Option<ForgeTlsConfig>,
+}
+
+/// Configuration for one `[forge.providers.<id>]` table.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct ForgeProviderConfig {
+    #[serde(flatten)]
+    pub connection: ForgeConnectionConfig,
+    #[serde(default, flatten)]
+    pub routing: ForgeRouteConfig,
+}
+
+/// Resolved forge provider pairing its `[forge.providers.<id>]` key with its settings.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct ForgeConfig {
+    /// Stable identifier referenced by `[[repo]] forge = "..."`, e.g. `"work-gitlab"`.
+    pub id: ForgeId,
+    #[serde(flatten)]
+    pub connection: ForgeConnectionConfig,
+    #[serde(default, flatten)]
+    pub routing: ForgeRouteConfig,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -234,21 +369,22 @@ impl ForgeConfig {
     fn builtin_github(id: &str, host: &str, auth: ForgeAuthConfig) -> Self {
         Self {
             id: ForgeId::new(id).expect("valid built-in provider id"),
-            kind: ForgeKind::GitHub,
-            host: host.to_owned(),
-            owners: Vec::new(),
-            default: false,
-            ssh_port: None,
-            ssh_user: None,
-            web_base_path: None,
-            api_url: None,
-            graphql_url: None,
-            connect_timeout_secs: None,
-            request_timeout_secs: None,
-            git_protocol: GitProtocol::Https,
-            auth,
-            access: None,
-            tls: None,
+            connection: ForgeConnectionConfig {
+                kind: ForgeKind::GitHub,
+                host: host.to_owned(),
+                ssh_port: None,
+                ssh_user: None,
+                web_base_path: None,
+                api_url: None,
+                graphql_url: None,
+                connect_timeout_secs: None,
+                request_timeout_secs: None,
+                git_protocol: GitProtocol::Https,
+                auth,
+                access: None,
+                tls: None,
+            },
+            routing: ForgeRouteConfig::default(),
         }
     }
 }
@@ -291,29 +427,33 @@ pub fn validate_forge_paths(
 
 impl ForgeProviderConfig {
     fn requests_public_auth(&self) -> bool {
-        self.kind == ForgeKind::GitHub
-            && RepoKey::normalize_host(self.host.trim()).as_deref() == Ok(GITHUB_COM)
-            && self.auth == ForgeAuthConfig::default()
+        self.connection.kind == ForgeKind::GitHub
+            && RepoKey::normalize_host(self.connection.host.trim()).as_deref() == Ok(GITHUB_COM)
+            && self.connection.auth == ForgeAuthConfig::default()
     }
 
-    fn normalize(&mut self) -> Result<(), String> {
-        self.host = RepoKey::normalize_host(&self.host).map_err(|error| error.to_string())?;
-        if (self.host == crate::id::LOCAL_HOST) != (self.kind == ForgeKind::Local) {
+    fn normalize(&mut self, rules: &dyn ForgeValidationRules) -> Result<(), String> {
+        self.connection.host =
+            RepoKey::normalize_host(&self.connection.host).map_err(|error| error.to_string())?;
+        if (self.connection.host == crate::id::LOCAL_HOST)
+            != (self.connection.kind == ForgeKind::Local)
+        {
             return Err("the host local is reserved for local repositories".into());
         }
-        self.auth.validate(self.kind)?;
+        rules.validate_auth(self.connection.kind, &self.connection.auth)?;
         validate_forge_paths(
-            self.web_base_path.as_deref(),
-            self.ssh_user.as_deref(),
-            self.ssh_port,
+            self.connection.web_base_path.as_deref(),
+            self.connection.ssh_user.as_deref(),
+            self.connection.ssh_port,
         )?;
-        self.web_base_path = self
+        self.connection.web_base_path = self
+            .connection
             .web_base_path
             .take()
             .map(|p| p.trim_end_matches('/').to_owned())
             .filter(|s| !s.is_empty());
         let mut owners = BTreeSet::new();
-        for owner in &self.owners {
+        for owner in &self.routing.owners {
             if !valid_path_segment(owner) {
                 return Err(format!(
                     "owner {owner:?} must be one repository namespace segment"
@@ -321,8 +461,8 @@ impl ForgeProviderConfig {
             }
             owners.insert(owner.to_ascii_lowercase());
         }
-        self.owners = owners.into_iter().collect();
-        if let Some(tls) = &mut self.tls {
+        self.routing.owners = owners.into_iter().collect();
+        if let Some(tls) = &mut self.connection.tls {
             for path in [&mut tls.ca_cert, &mut tls.client_cert, &mut tls.client_key]
                 .into_iter()
                 .flatten()
@@ -447,6 +587,322 @@ impl KnowledgeSource {
     }
 }
 
+/// File-schema `[agent]` table omitting discovery-populated fields (`binary_version`, `efforts`).
+#[derive(Clone, Deserialize)]
+pub struct RawAgentConfig {
+    #[serde(default = "default_binary")]
+    pub binary: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default)]
+    pub summary_model: Option<String>,
+    #[serde(default)]
+    pub summary_effort: Option<String>,
+    #[serde(default = "default_effort")]
+    pub effort: String,
+    #[serde(default = "default_models")]
+    pub models: Vec<String>,
+    #[serde(default = "default_max_concurrent_runs")]
+    pub max_concurrent_runs: usize,
+    #[serde(default = "default_sandbox")]
+    pub sandbox: bool,
+    #[serde(default)]
+    pub default_provider: Option<String>,
+    #[serde(default)]
+    pub summary_provider: Option<String>,
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_commands: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub codex: RawCodexConfig,
+    #[serde(default)]
+    pub gemini: RawGeminiConfig,
+    #[serde(default)]
+    pub opencode: RawOpenCodeConfig,
+    #[serde(default)]
+    pub providers: BTreeMap<String, AgentProviderConfig>,
+}
+
+impl Default for RawAgentConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_binary(),
+            model: default_model(),
+            summary_model: None,
+            summary_effort: None,
+            effort: default_effort(),
+            models: default_models(),
+            max_concurrent_runs: default_max_concurrent_runs(),
+            sandbox: default_sandbox(),
+            default_provider: None,
+            summary_provider: None,
+            env_passthrough: Vec::new(),
+            env: BTreeMap::new(),
+            env_commands: BTreeMap::new(),
+            codex: RawCodexConfig::default(),
+            gemini: RawGeminiConfig::default(),
+            opencode: RawOpenCodeConfig::default(),
+            providers: BTreeMap::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RawAgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawAgentConfig")
+            .field("binary", &self.binary)
+            .field("model", &self.model)
+            .field("summary_model", &self.summary_model)
+            .field("summary_effort", &self.summary_effort)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("sandbox", &self.sandbox)
+            .field("default_provider", &self.default_provider)
+            .field("summary_provider", &self.summary_provider)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .field("codex", &self.codex)
+            .field("gemini", &self.gemini)
+            .field("opencode", &self.opencode)
+            .field("providers", &self.providers)
+            .finish()
+    }
+}
+
+impl RawAgentConfig {
+    fn into_agent(self) -> AgentConfig {
+        AgentConfig {
+            binary: self.binary,
+            binary_version: None,
+            model: self.model,
+            summary_model: self.summary_model,
+            summary_effort: self.summary_effort,
+            effort: self.effort,
+            models: self.models,
+            max_concurrent_runs: self.max_concurrent_runs,
+            sandbox: self.sandbox,
+            default_provider: self.default_provider,
+            summary_provider: self.summary_provider,
+            env_passthrough: self.env_passthrough,
+            env: self.env,
+            env_commands: self.env_commands,
+            codex: self.codex.into_codex(),
+            gemini: self.gemini.into_gemini(),
+            opencode: self.opencode.into_opencode(),
+            providers: self.providers,
+        }
+    }
+}
+
+struct RedactedEnv<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_redacted_env(self.0, f)
+    }
+}
+
+/// File-schema `[agent.codex]` table omitting `binary_version` and `efforts`.
+#[derive(Clone, Deserialize)]
+pub struct RawCodexConfig {
+    #[serde(default = "default_codex_binary")]
+    pub binary: String,
+    #[serde(default = "default_effort")]
+    pub effort: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default = "default_max_concurrent_runs")]
+    pub max_concurrent_runs: usize,
+    #[serde(default = "default_sandbox")]
+    pub sandbox: bool,
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_commands: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for RawCodexConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_codex_binary(),
+            effort: default_effort(),
+            models: Vec::new(),
+            max_concurrent_runs: default_max_concurrent_runs(),
+            sandbox: default_sandbox(),
+            env_passthrough: Vec::new(),
+            env: BTreeMap::new(),
+            env_commands: BTreeMap::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RawCodexConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawCodexConfig")
+            .field("binary", &self.binary)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("sandbox", &self.sandbox)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .finish()
+    }
+}
+
+impl RawCodexConfig {
+    fn into_codex(self) -> CodexConfig {
+        CodexConfig {
+            binary: self.binary,
+            binary_version: None,
+            effort: self.effort,
+            models: self.models,
+            max_concurrent_runs: self.max_concurrent_runs,
+            sandbox: self.sandbox,
+            efforts: BTreeMap::new(),
+            env_passthrough: self.env_passthrough,
+            env: self.env,
+            env_commands: self.env_commands,
+        }
+    }
+}
+
+/// File-schema `[agent.gemini]` table omitting `binary_version` and `efforts`.
+#[derive(Clone, Deserialize)]
+pub struct RawGeminiConfig {
+    #[serde(default = "default_gemini_binary")]
+    pub binary: String,
+    #[serde(default = "default_effort")]
+    pub effort: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default = "default_gemini_max_concurrent_runs")]
+    pub max_concurrent_runs: usize,
+    #[serde(default = "default_sandbox")]
+    pub sandbox: bool,
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_commands: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for RawGeminiConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_gemini_binary(),
+            effort: default_effort(),
+            models: Vec::new(),
+            max_concurrent_runs: default_gemini_max_concurrent_runs(),
+            sandbox: default_sandbox(),
+            env_passthrough: Vec::new(),
+            env: BTreeMap::new(),
+            env_commands: BTreeMap::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RawGeminiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawGeminiConfig")
+            .field("binary", &self.binary)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("sandbox", &self.sandbox)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .finish()
+    }
+}
+
+impl RawGeminiConfig {
+    fn into_gemini(self) -> GeminiConfig {
+        GeminiConfig {
+            binary: self.binary,
+            binary_version: None,
+            effort: self.effort,
+            models: self.models,
+            max_concurrent_runs: self.max_concurrent_runs,
+            sandbox: self.sandbox,
+            efforts: BTreeMap::new(),
+            env_passthrough: self.env_passthrough,
+            env: self.env,
+            env_commands: self.env_commands,
+        }
+    }
+}
+
+/// File-schema `[agent.opencode]` table omitting `binary_version`.
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct RawOpenCodeConfig {
+    pub binary: String,
+    pub effort: String,
+    pub models: Vec<String>,
+    pub max_concurrent_runs: usize,
+    pub respect_user_config: bool,
+    pub env_passthrough: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub env_commands: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for RawOpenCodeConfig {
+    fn default() -> Self {
+        Self {
+            binary: "opencode".into(),
+            effort: default_effort(),
+            models: Vec::new(),
+            max_concurrent_runs: default_max_concurrent_runs(),
+            respect_user_config: false,
+            env_passthrough: Vec::new(),
+            env: BTreeMap::new(),
+            env_commands: BTreeMap::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RawOpenCodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawOpenCodeConfig")
+            .field("binary", &self.binary)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("respect_user_config", &self.respect_user_config)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .finish()
+    }
+}
+
+impl RawOpenCodeConfig {
+    fn into_opencode(self) -> OpenCodeConfig {
+        OpenCodeConfig {
+            binary: self.binary,
+            binary_version: None,
+            effort: self.effort,
+            models: self.models,
+            max_concurrent_runs: self.max_concurrent_runs,
+            respect_user_config: self.respect_user_config,
+            env_passthrough: self.env_passthrough,
+            env: self.env,
+            env_commands: self.env_commands,
+        }
+    }
+}
+
 /// The coding agent a thread's question goes to.
 ///
 /// The top-level keys mean Claude Code, as they did before there was a
@@ -455,7 +911,7 @@ impl KnowledgeSource {
 /// `[agent.gemini]`. A model name picks the backend: one listed only under
 /// Codex goes to Codex, one listed only under Gemini to Gemini, anything
 /// else to Claude Code.
-#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq)]
+#[derive(Clone, serde::Serialize, Deserialize, PartialEq)]
 pub struct AgentConfig {
     /// The Claude Code executable. Found on `PATH` unless a path is given here.
     #[serde(default = "default_binary")]
@@ -523,8 +979,33 @@ pub struct AgentConfig {
     pub providers: BTreeMap<String, AgentProviderConfig>,
 }
 
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("binary", &self.binary)
+            .field("binary_version", &self.binary_version)
+            .field("model", &self.model)
+            .field("summary_model", &self.summary_model)
+            .field("summary_effort", &self.summary_effort)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("sandbox", &self.sandbox)
+            .field("default_provider", &self.default_provider)
+            .field("summary_provider", &self.summary_provider)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .field("codex", &self.codex)
+            .field("gemini", &self.gemini)
+            .field("opencode", &self.opencode)
+            .field("providers", &self.providers)
+            .finish()
+    }
+}
+
 /// Configuration for one `[agent.providers.<id>]` entry.
-#[derive(Debug, Clone, Default, serde::Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, serde::Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AgentProviderConfig {
     /// Reserved custom CLI adapter (currently unavailable for execution).
@@ -545,10 +1026,30 @@ pub struct AgentProviderConfig {
     pub env_commands: BTreeMap<String, Vec<String>>,
 }
 
+impl std::fmt::Debug for AgentProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentProviderConfig")
+            .field("adapter", &self.adapter)
+            .field("binary", &self.binary)
+            .field("args", &self.args)
+            .field("model", &self.model)
+            .field("models", &self.models)
+            .field("effort", &self.effort)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("sandbox", &self.sandbox)
+            .field("respect_user_config", &self.respect_user_config)
+            .field("token_env", &self.token_env)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .finish()
+    }
+}
+
 /// The second backend. Absent from an old file is the usual case: the
 /// binary is looked for, and the models come from Codex's own catalog.
 /// Naming models here pins the list instead.
-#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq)]
+#[derive(Clone, serde::Serialize, Deserialize, PartialEq)]
 pub struct CodexConfig {
     /// The Codex executable. Found on `PATH` unless a path is given here.
     #[serde(default = "default_codex_binary")]
@@ -586,10 +1087,27 @@ pub struct CodexConfig {
     pub env_commands: BTreeMap<String, Vec<String>>,
 }
 
+impl std::fmt::Debug for CodexConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexConfig")
+            .field("binary", &self.binary)
+            .field("binary_version", &self.binary_version)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("sandbox", &self.sandbox)
+            .field("efforts", &self.efforts)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .finish()
+    }
+}
+
 /// The third backend: Gemini, through the Antigravity CLI. Like Codex, its
 /// models come from the CLI's own catalog (`agy models`) unless the file
 /// names them.
-#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq)]
+#[derive(Clone, serde::Serialize, Deserialize, PartialEq)]
 pub struct GeminiConfig {
     /// The `agy` executable. Found on `PATH` unless a path is given here.
     #[serde(default = "default_gemini_binary")]
@@ -628,7 +1146,24 @@ pub struct GeminiConfig {
     pub env_commands: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq)]
+impl std::fmt::Debug for GeminiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiConfig")
+            .field("binary", &self.binary)
+            .field("binary_version", &self.binary_version)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("sandbox", &self.sandbox)
+            .field("efforts", &self.efforts)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .finish()
+    }
+}
+
+#[derive(Clone, serde::Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OpenCodeConfig {
     pub binary: String,
@@ -642,6 +1177,22 @@ pub struct OpenCodeConfig {
     pub env_passthrough: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_commands: BTreeMap<String, Vec<String>>,
+}
+
+impl std::fmt::Debug for OpenCodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenCodeConfig")
+            .field("binary", &self.binary)
+            .field("binary_version", &self.binary_version)
+            .field("effort", &self.effort)
+            .field("models", &self.models)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("respect_user_config", &self.respect_user_config)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env", &RedactedEnv(&self.env))
+            .field("env_commands", &self.env_commands)
+            .finish()
+    }
 }
 
 impl Default for OpenCodeConfig {
@@ -944,6 +1495,22 @@ impl AgentConfig {
     pub fn effort_supported_for(&self, backend: &str, model: &str, effort: &str) -> bool {
         self.listed_efforts_for(backend, model)
             .is_none_or(|levels| levels.iter().any(|level| level == effort))
+    }
+
+    /// Return a copy of `self` with server-only secret maps and execution
+    /// commands stripped for wire and UI transport.
+    pub fn redacted_for_wire(&self) -> Self {
+        let mut out = self.clone();
+        out.env.clear();
+        out.env_commands.clear();
+        out.providers.clear();
+        out.codex.env.clear();
+        out.codex.env_commands.clear();
+        out.gemini.env.clear();
+        out.gemini.env_commands.clear();
+        out.opencode.env.clear();
+        out.opencode.env_commands.clear();
+        out
     }
 }
 
@@ -1606,7 +2173,7 @@ pub fn append_routed_repo(
         if !parsed
             .resolved_forges()
             .iter()
-            .any(|p| p.id == *id && p.host == key.host())
+            .any(|p| p.id == *id && p.connection.host == key.host())
         {
             return Err(std::io::Error::other(format!(
                 "The configured account {id} for {key} has changed"
@@ -1737,6 +2304,37 @@ fn repo_table(text: &str, entry: &RepoConfig, config: &Config) -> Option<std::op
     None
 }
 
+/// File-schema `[[repo]]` entry omitting resolved `identity`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawRepoConfig {
+    #[serde(default)]
+    pub github: Option<String>,
+    #[serde(default)]
+    pub forge: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    roots: Vec<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub sync_history: bool,
+    #[serde(default)]
+    pub work: RepoWork,
+    #[serde(default)]
+    pub lsp: RepoLsp,
+}
+
+#[derive(Deserialize)]
+struct RawRepoBlock {
+    #[serde(default)]
+    repo: Vec<RawRepoConfig>,
+}
+
 /// A repository the reader follows. Remote entries resolve to a host and
 /// forge path. A root without a remote uses `local/<name>`, with the sidebar
 /// name or directory basename retained as a single component.
@@ -1762,10 +2360,6 @@ pub struct RepoConfig {
     /// directory.
     #[serde(default)]
     pub root: Option<String>,
-    /// The old `roots` list. `parse` takes its first entry as `root` and
-    /// empties it, so nothing past `parse` reads it.
-    #[serde(default)]
-    roots: Vec<String>,
     /// The base branch, used when no remote HEAD says which it is.
     #[serde(default)]
     pub base: Option<String>,
@@ -1787,6 +2381,21 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
+    fn from_raw(raw: RawRepoConfig) -> Self {
+        Self {
+            github: raw.github,
+            forge: raw.forge,
+            path: raw.path,
+            name: raw.name,
+            root: raw.root,
+            base: raw.base,
+            sync_history: raw.sync_history,
+            work: raw.work,
+            lsp: raw.lsp,
+            identity: None,
+        }
+    }
+
     /// Fields that identify a declaration across config reloads and root scans.
     pub(crate) fn same_declaration(&self, other: &Self) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
@@ -1850,7 +2459,7 @@ impl RepoConfig {
     pub fn repo_key(&self, config: &Config) -> Option<RepoKey> {
         if let (Some(forge_id), Some(path)) = (&self.forge, &self.path) {
             let forge = config.forge_by_id(forge_id)?;
-            return RepoKey::new(&forge.host, path).ok();
+            return RepoKey::new(&forge.connection.host, path).ok();
         }
         if let Some(github) = &self.github {
             return RepoKey::github(github).ok();
@@ -1899,7 +2508,7 @@ impl Config {
         self.forge
             .providers
             .values()
-            .flat_map(|provider| &provider.auth.token_env)
+            .flat_map(|provider| &provider.connection.auth.token_env)
             .chain(&self.forge.rejected_token_env)
             .cloned()
             .collect::<BTreeSet<_>>()
@@ -1907,8 +2516,6 @@ impl Config {
             .collect()
     }
 
-    /// The hosts whose remotes name a GitHub repository: github.com, and
-    /// the enterprise host when the file names one.
     /// Where a repository added by its name is cloned, with `~` read as
     /// `home`: `clone_root`, or `home` itself with none. One that names no
     /// root is taken from `home`.
@@ -1932,8 +2539,9 @@ impl Config {
     pub fn github_hosts(&self) -> Vec<String> {
         let mut hosts = Vec::new();
         for forge in self.resolved_forges() {
-            if forge.kind == ForgeKind::GitHub && !hosts.contains(&forge.host) {
-                hosts.push(forge.host);
+            if forge.connection.kind == ForgeKind::GitHub && !hosts.contains(&forge.connection.host)
+            {
+                hosts.push(forge.connection.host);
             }
         }
         hosts
@@ -1958,11 +2566,9 @@ impl Config {
             if candidates.next().is_none() && !rejected.is_some_and(|r| r.inherits_public_auth) {
                 return Some(id);
             }
-            let mut defaults = self
-                .forge
-                .providers
-                .iter()
-                .filter(|(_, p)| p.host.eq_ignore_ascii_case(GITHUB_COM) && p.default);
+            let mut defaults = self.forge.providers.iter().filter(|(_, p)| {
+                p.connection.host.eq_ignore_ascii_case(GITHUB_COM) && p.routing.default
+            });
             let (id, provider) = defaults.next()?;
             return (defaults.next().is_none() && inherits(id, provider)).then_some(id);
         }
@@ -1970,15 +2576,13 @@ impl Config {
     }
 
     fn forge_declared(&self, id: &str, host: &str) -> bool {
-        self.forge
-            .providers
+        self.forge.providers.iter().any(|(key, p)| {
+            key.eq_ignore_ascii_case(id) || p.connection.host.eq_ignore_ascii_case(host)
+        }) || self
+            .forge
+            .skipped_providers
             .iter()
-            .any(|(key, p)| key.eq_ignore_ascii_case(id) || p.host.eq_ignore_ascii_case(host))
-            || self
-                .forge
-                .skipped_providers
-                .iter()
-                .any(|(key, h)| key.eq_ignore_ascii_case(id) || h.eq_ignore_ascii_case(host))
+            .any(|(key, h)| key.eq_ignore_ascii_case(id) || h.eq_ignore_ascii_case(host))
     }
 
     /// All configured forges, synthesizing default `github.com` (and
@@ -2002,27 +2606,15 @@ impl Config {
             .providers
             .iter()
             .filter_map(|(id, f)| {
+                let mut connection = f.connection.clone();
+                connection.host = connection.host.trim().to_ascii_lowercase();
+                if public == Some(id.as_str()) {
+                    connection.auth = public_auth();
+                }
                 Some(ForgeConfig {
                     id: ForgeId::new(id).ok()?,
-                    owners: f.owners.clone(),
-                    default: f.default,
-                    ssh_port: f.ssh_port,
-                    ssh_user: f.ssh_user.clone(),
-                    web_base_path: f.web_base_path.clone(),
-                    kind: f.kind,
-                    host: f.host.trim().to_ascii_lowercase(),
-                    api_url: f.api_url.clone(),
-                    graphql_url: f.graphql_url.clone(),
-                    connect_timeout_secs: f.connect_timeout_secs,
-                    request_timeout_secs: f.request_timeout_secs,
-                    git_protocol: f.git_protocol,
-                    auth: if public == Some(id.as_str()) {
-                        public_auth()
-                    } else {
-                        f.auth.clone()
-                    },
-                    access: f.access.clone(),
-                    tls: f.tls.clone(),
+                    connection,
+                    routing: f.routing.clone(),
                 })
             })
             .collect();
@@ -2081,9 +2673,9 @@ impl Config {
         for f in self.resolved_forges() {
             if !hosts
                 .iter()
-                .any(|h: &String| h.eq_ignore_ascii_case(&f.host))
+                .any(|h: &String| h.eq_ignore_ascii_case(&f.connection.host))
             {
-                hosts.push(f.host);
+                hosts.push(f.connection.host);
             }
         }
         for host in self.forge.rejected_routes.keys() {
@@ -2179,7 +2771,7 @@ impl Config {
     /// already refused a repeated `github`, so what lands here is a
     /// root-only entry whose checkout turned out to be of a repository
     /// declared above it.
-    pub fn drop_repeated_identities(&mut self) {
+    pub fn drop_repeated_identities(&mut self, warnings: &mut Vec<String>) {
         let mut kept: Vec<RepoConfig> = Vec::new();
         for r in std::mem::take(&mut self.repo) {
             let repeated = r.identity().and_then(|id| {
@@ -2189,7 +2781,7 @@ impl Config {
                 Some((id, first))
             });
             match repeated {
-                Some((id, first)) => self.warnings.push(format!(
+                Some((id, first)) => warnings.push(format!(
                     "config.toml: {} is {id}, which {} already declares; the later entry was skipped",
                     r.label(),
                     first.label()
@@ -2258,101 +2850,72 @@ fn default_poll_secs() -> u64 {
     60
 }
 
-impl Config {
-    pub fn load() -> Self {
-        let Some(path) = config_path() else {
-            return Self::fallback();
-        };
-        Self::load_from(&path)
-    }
-
-    /// The config in `path`, or the defaults when it cannot be read.
-    pub fn load_from(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::fallback();
-        };
-        match Self::parse(&text) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "ignoring malformed config");
-                Self::fallback()
-            }
-        }
-    }
-
-    /// The config in `path`, or why it can't be had: the file can't be
-    /// read, or doesn't parse. Unlike `load_from` it never falls back to
-    /// the defaults over a broken file, so a caller can say what is wrong
-    /// and keep what it had. A missing file is the defaults, as it is at
-    /// startup.
-    pub fn read(path: &Path) -> Result<Self, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse_text(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::fallback()),
-            Err(e) => Err(format!("can't read {}: {e}", path.display())),
-        }
-    }
-
-    /// Load one repository declaration using the forge definitions from its file.
-    pub(crate) fn parse_repo_block(&self, text: &str) -> Option<RepoConfig> {
-        let mut one: Config = toml::from_str(text).ok()?;
-        one.forget_derived();
-        one.forge.clone_from(&self.forge);
-        one.github_host.clone_from(&self.github_host);
-        one.keep_well_formed_repos();
-        let [entry] = one.repo.try_into().ok()?;
-        Some(entry)
-    }
-
-    /// The text of a config file as a config, or one line saying where and
-    /// why it doesn't parse.
-    pub fn parse_text(text: &str) -> Result<Self, String> {
-        Self::parse(text).map_err(|e| toml_error_line(text, e.span(), e.message()))
-    }
-
-    /// The file's text as a config. A file that still declares its
-    /// repositories under `[[project]]` is not loaded at all: the fallback
-    /// comes back with one warning naming the new key. Taking everything but
-    /// that table would look like a config with no repositories, which is
-    /// harder to notice than one with none of the reader's settings and a
-    /// line saying why.
+impl RawConfig {
+    /// Deserialize `config.toml` text into the pure file schema.
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        let mut c = toml::from_str::<Config>(text)?;
-        // What startup fills in travels with the config to a window over
-        // the wire, so it is a field serde reads; the file never sets it.
-        c.forget_derived();
-        if !c.project.is_empty() {
-            let mut refused = Self::fallback();
-            refused.warnings.push(
-                "config.toml: [[project]] is no longer read; declare each repository as [[repo]] with github = \"owner/repo\". The file was not loaded."
-                    .to_string(),
-            );
-            return Ok(refused);
+        toml::from_str(text)
+    }
+
+    /// Validate a parsed TOML config into a runtime `Config` and collected load warnings.
+    pub fn validate(self, rules: &dyn ForgeValidationRules) -> LoadedConfig {
+        if !self.project.is_empty() {
+            return LoadedConfig {
+                config: Config::fallback(),
+                warnings: vec![
+                    "config.toml: [[project]] is no longer read; declare each repository as [[repo]] with github = \"owner/repo\". The file was not loaded."
+                        .to_string(),
+                ],
+            };
         }
-        c.validate_forges();
-        c.keep_well_formed_repos();
-        if let Some(id) = &mut c.agent.summary_provider {
+        let mut warnings = Vec::new();
+        let raw_repos = self.repo;
+        let raw_forge = self.forge;
+        let mut config = Config {
+            token: self.token,
+            poll_interval_secs: self.poll_interval_secs,
+            agent: self.agent.into_agent(),
+            github_host: self.github_host,
+            forge: ForgeSection {
+                default_provider: raw_forge.default_provider,
+                providers: raw_forge.providers,
+                ..ForgeSection::default()
+            },
+            clone_root: self.clone_root,
+            worktrees_dir: self.worktrees_dir,
+            repo: Vec::new(),
+            knowledge: self.knowledge,
+            work: self.work,
+            prompts: self.prompts,
+            lsp: self.lsp,
+            display: self.display,
+            ui: self.ui,
+            keybindings: self.keybindings,
+            remote: self.remote,
+        };
+        config.validate_forges(rules, &mut warnings);
+        config.keep_well_formed_repos(raw_repos, rules, &mut warnings);
+        if let Some(id) = &mut config.agent.summary_provider {
             if let Some(backend) = crate::AgentBackend::parse(id) {
                 *id = backend.name().to_owned();
             } else {
-                c.warnings.push(format!(
+                warnings.push(format!(
                     "config.toml: [agent] summary_provider {id:?} is unavailable; choose claude-code, codex, gemini, or opencode"
                 ));
             }
         }
-        for (id, entry) in &c.agent.providers {
-            c.warnings.push(format!(
+        for (id, entry) in &config.agent.providers {
+            warnings.push(format!(
                 "config.toml: [agent.providers.{id}] adapter {:?} is unavailable; configure an installed CLI under [agent], [agent.codex], [agent.gemini], or [agent.opencode]",
                 entry.adapter
             ));
         }
         let mut seen = std::collections::HashSet::new();
-        c.knowledge.retain(|source| {
+        config.knowledge.retain(|source| {
             let problem = source.validate().err().or_else(|| {
                 (!seen.insert(source.dir.clone())).then(|| "the directory appears twice".into())
             });
             if let Some(problem) = problem {
-                c.warnings.push(format!(
+                warnings.push(format!(
                     "config.toml: [[knowledge]] dir = {:?} was skipped: {problem}",
                     source.dir
                 ));
@@ -2361,67 +2924,138 @@ impl Config {
                 true
             }
         });
-        let display = c.display.keep_in_range();
-        c.warnings.extend(display);
-        if c.work.approvals == Approvals::Never {
-            c.work.approvals = Approvals::Auto;
-            c.warnings.push(
+        warnings.extend(config.display.keep_in_range());
+        if config.work.approvals == Approvals::Never {
+            config.work.approvals = Approvals::Auto;
+            warnings.push(
                 "config.toml: [work] approvals = \"never\" was read as \"auto\"; set it under a repository's [repo.work] instead"
                     .to_string(),
             );
         }
-        if c.work.approval_timeout_mins == Some(0) {
-            c.work.approval_timeout_mins = None;
-            c.warnings.push(
+        if config.work.approval_timeout_mins == Some(0) {
+            config.work.approval_timeout_mins = None;
+            warnings.push(
                 "config.toml: [work] approval_timeout_mins = 0 was left out; a request needs at least a minute to be answered"
                     .to_string(),
             );
         }
-        Ok(c)
+        LoadedConfig { config, warnings }
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        Self::load_loaded().config
     }
 
-    /// Drop a `[[repo]]` that could not be identified or scanned, with a
-    /// warning naming it, and let the rest of the file load. A `github`
-    /// that is not `owner/repo` would not split the way everything
-    /// downstream splits an identity; the owner `local` is kept for
-    /// repositories with no GitHub remote; an entry with neither `github`
-    /// nor root has nothing to identify and nothing to scan; and two entries
-    /// with the same `github`, or two the sidebar would call the same
-    /// thing, are one repository or an ambiguity, so the later one goes.
-    ///
-    /// A file from before `github` existed said `name = "owner/repo"`.
-    /// That reads as `github` when nothing else set it, with a notice, so
-    /// nothing breaks on upgrade.
-    ///
-    /// An entry with `github` has its identity from here on. One with only
-    /// a root waits for the scan to say whether its checkout is on GitHub.
-    ///
-    /// A file from before `root` said `roots = [..]`. Its first entry reads
-    /// as `root`, with a notice when there were more, which are not read.
-    /// Clear what discovery and `resolve` fill in, should the file name
-    /// it: those are serde fields only so a config can cross the wire.
-    fn forget_derived(&mut self) {
-        self.warnings.clear();
-        self.forge.skipped_providers.clear();
-        self.forge.rejected_routes.clear();
-        self.forge.private_auth.clear();
-        self.forge.unavailable_repos.clear();
-        self.agent.binary_version = None;
-        self.agent.codex.binary_version = None;
-        self.agent.codex.efforts.clear();
-        self.agent.gemini.binary_version = None;
-        self.agent.gemini.efforts.clear();
-        self.agent.opencode.binary_version = None;
-        for repo in &mut self.repo {
-            repo.identity = None;
+    /// Load the default config file alongside any load warnings.
+    pub fn load_loaded() -> LoadedConfig {
+        let Some(path) = config_path() else {
+            return LoadedConfig {
+                config: Self::fallback(),
+                warnings: Vec::new(),
+            };
+        };
+        Self::load_loaded_from(&path)
+    }
+
+    /// The config in `path`, or the defaults when it cannot be read.
+    pub fn load_from(path: &Path) -> Self {
+        Self::load_loaded_from(path).config
+    }
+
+    /// Read and validate `path`, returning fallback defaults if missing or malformed.
+    pub fn load_loaded_from(path: &Path) -> LoadedConfig {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return LoadedConfig {
+                config: Self::fallback(),
+                warnings: Vec::new(),
+            };
+        };
+        match Self::parse_loaded(&text) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ignoring malformed config");
+                LoadedConfig {
+                    config: Self::fallback(),
+                    warnings: Vec::new(),
+                }
+            }
         }
     }
 
-    fn validate_forges(&mut self) {
+    /// The config in `path`, or why it can't be had.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        Self::read_loaded(path).map(|loaded| loaded.config)
+    }
+
+    /// Read and validate the config in `path`, returning both the runtime config
+    /// and all load warnings.
+    pub fn read_loaded(path: &Path) -> Result<LoadedConfig, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse_text_loaded(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoadedConfig {
+                config: Self::fallback(),
+                warnings: Vec::new(),
+            }),
+            Err(e) => Err(format!("can't read {}: {e}", path.display())),
+        }
+    }
+
+    /// Load one repository declaration using the forge definitions from its file.
+    pub(crate) fn parse_repo_block(&self, text: &str) -> Option<RepoConfig> {
+        let block: RawRepoBlock = toml::from_str(text).ok()?;
+        let [raw_entry] = block.repo.try_into().ok()?;
+        let forges = self.resolved_forges();
+        let mut kept = Vec::new();
+        let mut warnings = Vec::new();
+        validate_repo_entry(
+            raw_entry,
+            &forges,
+            &self.forge.skipped_providers,
+            None,
+            &mut kept,
+            &BuiltinForgeValidationRules,
+            &mut warnings,
+        );
+        let [entry] = kept.try_into().ok()?;
+        Some(entry)
+    }
+
+    /// The text of a config file as a config, or one line saying where and
+    /// why it doesn't parse.
+    pub fn parse_text(text: &str) -> Result<Self, String> {
+        Self::parse_text_loaded(text).map(|loaded| loaded.config)
+    }
+
+    /// Parse and validate `text`, formatting any TOML syntax/type error on one line.
+    pub fn parse_text_loaded(text: &str) -> Result<LoadedConfig, String> {
+        Self::parse_loaded(text).map_err(|e| toml_error_line(text, e.span(), e.message()))
+    }
+
+    /// Parse and validate `text` into runtime config, ignoring load warnings.
+    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        Self::parse_loaded(text).map(|loaded| loaded.config)
+    }
+
+    /// Parse and validate `text` using the built-in forge validation rules.
+    pub fn parse_loaded(text: &str) -> Result<LoadedConfig, toml::de::Error> {
+        Self::parse_loaded_with(text, &BuiltinForgeValidationRules)
+    }
+
+    /// Parse and validate `text` using caller-supplied forge validation rules.
+    pub fn parse_loaded_with(
+        text: &str,
+        rules: &dyn ForgeValidationRules,
+    ) -> Result<LoadedConfig, toml::de::Error> {
+        RawConfig::parse(text).map(|raw| raw.validate(rules))
+    }
+
+    fn validate_forges(&mut self, rules: &dyn ForgeValidationRules, warnings: &mut Vec<String>) {
         if let Some(host) = self.github_host.take() {
             match RepoKey::normalize_host(host.trim()) {
                 Ok(host) if host != crate::id::LOCAL_HOST => self.github_host = Some(host),
-                _ => self.warnings.push(format!(
+                _ => warnings.push(format!(
                     "config.toml: invalid github_host {host:?} was skipped"
                 )),
             }
@@ -2437,23 +3071,23 @@ impl Config {
         let mut owners = BTreeMap::new();
         let mut defaults = BTreeMap::new();
         for (raw_id, mut provider) in std::mem::take(&mut self.forge.providers) {
-            let host = RepoKey::normalize_host(provider.host.trim())
-                .unwrap_or_else(|_| provider.host.trim().to_ascii_lowercase());
+            let host = RepoKey::normalize_host(provider.connection.host.trim())
+                .unwrap_or_else(|_| provider.connection.host.trim().to_ascii_lowercase());
             let result = ForgeId::new(&raw_id)
                 .map_err(|e| e.to_string())
                 .and_then(|id| {
                     if collisions.contains(&id) {
                         return Err(format!("provider id {id} has multiple spellings. Every declaration of this id is unavailable"));
                     }
-                    provider.normalize()?;
-                    if provider.default {
+                    provider.normalize(rules)?;
+                    if provider.routing.default {
                         if let Some(other) = defaults.get(&host) {
                             return Err(format!(
                                 "providers {id} and {other} both claim the default for {host}. Fallback routing is unavailable"
                             ));
                         }
                     }
-                    for owner in &provider.owners {
+                    for owner in &provider.routing.owners {
                         if let Some(other) = owners.get(&(host.clone(), owner.clone())) {
                             return Err(format!(
                                 "providers {id} and {other} both claim owner {owner:?} on {host}. This owner needs an explicit repository route"
@@ -2465,15 +3099,16 @@ impl Config {
             let id = match result {
                 Ok(id) => id.as_str().to_owned(),
                 Err(reason) => {
-                    self.warnings.push(format!(
+                    warnings.push(format!(
                         "config.toml: [forge.providers.{raw_id}] was skipped: {reason}"
                     ));
                     if RepoKey::normalize_host(&host).is_ok() {
                         let rejected = self.forge.rejected_routes.entry(host.clone()).or_default();
-                        rejected.default |= provider.default;
+                        rejected.default |= provider.routing.default;
                         rejected.inherits_public_auth |= provider.requests_public_auth();
                         rejected.owners.extend(
                             provider
+                                .routing
                                 .owners
                                 .iter()
                                 .filter(|owner| valid_path_segment(owner))
@@ -2482,27 +3117,28 @@ impl Config {
                     }
                     self.forge
                         .rejected_token_env
-                        .extend(provider.auth.token_env);
+                        .extend(provider.connection.auth.token_env);
                     self.forge.skipped_providers.push((raw_id, host));
                     continue;
                 }
             };
-            if provider.default {
+            if provider.routing.default {
                 defaults.insert(host.clone(), id.clone());
             }
-            for owner in &provider.owners {
+            for owner in &provider.routing.owners {
                 owners.insert((host.clone(), owner.clone()), id.clone());
             }
             // Keep the route when transport construction will fail. A broken
             // identity must not inherit a sibling account or a synthesized one.
             if provider
+                .connection
                 .tls
                 .as_ref()
                 .is_some_and(|tls| tls.client_cert.is_some() != tls.client_key.is_some())
             {
-                self.warnings.push(format!("config.toml: [forge.providers.{id}.tls] client_cert and client_key must be configured together; the connection is unavailable"));
+                warnings.push(format!("config.toml: [forge.providers.{id}.tls] client_cert and client_key must be configured together; the connection is unavailable"));
             }
-            if provider.auth.token.is_some() {
+            if provider.connection.auth.token.is_some() {
                 self.forge.private_auth.insert(id.clone());
             }
             self.forge.providers.insert(id, provider);
@@ -2510,194 +3146,33 @@ impl Config {
         let ambient = self.public_auth_provider().map(str::to_owned);
         for (id, provider) in &self.forge.providers {
             if provider.requests_public_auth() && ambient.as_ref() != Some(id) {
-                self.warnings.push(format!("config.toml: [forge.providers.{id}] needs its own auth on shared host github.com. This account is unavailable"));
+                warnings.push(format!("config.toml: [forge.providers.{id}] needs its own auth on shared host github.com. This account is unavailable"));
             }
         }
     }
 
-    fn keep_well_formed_repos(&mut self) {
-        let mut kept: Vec<RepoConfig> = Vec::new();
-        for mut r in std::mem::take(&mut self.repo) {
-            let roots = std::mem::take(&mut r.roots);
-            match (&r.root, roots.as_slice()) {
-                (_, []) => {}
-                (Some(root), _) => self.warnings.push(format!(
-                    "config.toml: [[repo]] root = {root:?} also has roots = {roots:?}, which was not read"
-                )),
-                (None, [only]) => r.root = Some(only.clone()),
-                (None, [first, ..]) => {
-                    self.warnings.push(format!(
-                        "config.toml: [[repo]] roots = {roots:?} was read as root = {first:?}; a repository has one root now"
-                    ));
-                    r.root = Some(first.clone());
-                }
-            }
-            if r.github.is_none()
-                && r.forge.is_none()
-                && r.path.is_none()
-                && r.name.as_deref().is_some_and(|n| n.contains('/'))
-            {
-                let old = r.name.take().unwrap_or_default();
-                self.warnings.push(format!(
-                    "config.toml: [[repo]] name = {old:?} was read as github = {old:?}; the key is now github, and name is what the sidebar shows"
-                ));
-                r.github = Some(old);
-            }
-            if let (Some(id), Some(path)) = (&r.forge, &r.path) {
-                let rejected = self
-                    .forge
-                    .skipped_providers
-                    .iter()
-                    .filter(|(skipped, _)| skipped.eq_ignore_ascii_case(id))
-                    .map(|(_, host)| host);
-                let mut rejected = rejected.peekable();
-                if rejected.peek().is_some() {
-                    self.forge
-                        .unavailable_repos
-                        .extend(rejected.filter_map(|host| RepoKey::new(host, path).ok()));
-                    self.warnings.push(format!("config.toml: {} names a rejected forge {id:?}; the repository is unavailable", r.label()));
-                    continue;
-                }
-            }
-            if r.github.is_some() && (r.forge.is_some() || r.path.is_some()) {
-                self.warnings.push(format!(
-                    "config.toml: {} sets both github and forge/path; the entry was skipped",
-                    r.label()
-                ));
-                continue;
-            }
-            if let Some(github) = r.github.as_deref().filter(|g| !is_full_name(g)) {
-                self.warnings.push(format!(
-                    "config.toml: [[repo]] github = {github:?} is not owner/repo; the entry was skipped"
-                ));
-                continue;
-            }
-            if r.github.as_deref().is_some_and(is_local) {
-                self.warnings.push(format!(
-                    "config.toml: {} has the owner {LOCAL_OWNER}, which is reserved for repositories with no GitHub remote; the entry was skipped",
-                    r.label()
-                ));
-                continue;
-            }
-            if let Some(github) = &r.github {
-                match RepoKey::github(github) {
-                    Ok(key) => r.github = Some(key.path().to_owned()),
-                    Err(error) => {
-                        self.warnings
-                            .push(format!("config.toml: {} was skipped: {error}", r.label()));
-                        continue;
-                    }
-                }
-            }
-            match (r.forge.as_deref(), r.path.as_deref()) {
-                (Some(forge_id), Some(path)) => {
-                    let Some(forge) = self.forge_by_id(forge_id) else {
-                        self.warnings.push(format!(
-                            "config.toml: {} names unknown forge {forge_id:?}; the entry was skipped",
-                            r.label()
-                        ));
-                        continue;
-                    };
-                    let valid_shape = match forge.kind {
-                        ForgeKind::GitHub => is_full_name(path),
-                        ForgeKind::Local => RepoKey::local(path).is_ok(),
-                        _ => is_repo_path(path),
-                    };
-                    if !valid_shape {
-                        self.warnings.push(format!(
-                            "config.toml: [[repo]] path = {path:?} is not a valid repository path; the entry was skipped"
-                        ));
-                        continue;
-                    }
-                    match RepoKey::new(&forge.host, path) {
-                        Ok(key) => {
-                            r.identity = Some(key.legacy_full_name());
-                            r.forge = Some(forge.id.as_str().to_owned());
-                            r.path = Some(key.path().to_owned());
-                        }
-                        Err(error) => {
-                            self.warnings
-                                .push(format!("config.toml: {} was skipped: {error}", r.label()));
-                            continue;
-                        }
-                    }
-                }
-                (Some(_), None) | (None, Some(_)) => {
-                    self.warnings.push(format!(
-                        "config.toml: {} must set both forge and path together; the entry was skipped",
-                        r.label()
-                    ));
-                    continue;
-                }
-                (None, None) => {}
-            }
-            if r.github.is_none() && r.identity.is_none() && r.root.is_none() {
-                self.warnings.push(format!(
-                    "config.toml: {} has neither github nor root, so there is nothing to identify or scan; the entry was skipped",
-                    r.label()
-                ));
-                continue;
-            }
-            if r.github.is_none()
-                && r.forge.is_none()
-                && r.root.is_some()
-                && r.local_key().is_none()
-            {
-                let rejected = r.name.take();
-                let fallback = r.display_name();
-                let reason = match rejected {
-                    Some(name) => format!("has an invalid local name {name:?}"),
-                    None => "has no usable directory basename".to_string(),
-                };
-                let action = if fallback.is_empty() {
-                    "set name to identify this checkout when it has no recognized remote"
-                        .to_string()
-                } else {
-                    format!("using its directory basename {fallback:?}")
-                };
-                self.warnings
-                    .push(format!("config.toml: {} {reason}; {action}", r.label()));
-            }
-            if let Some(first) = kept.iter().find(|k| {
-                k.identity()
-                    .zip(r.identity())
-                    .is_some_and(|(a, b)| same_repo_identity(a, b))
-            }) {
-                self.warnings.push(format!(
-                    "config.toml: {} repeats {}; the later entry was skipped",
-                    r.label(),
-                    first.label()
-                ));
-                continue;
-            }
-            let name = r.display_name();
-            if let Some(first) = kept
-                .iter()
-                .find(|k| !name.is_empty() && k.display_name().eq_ignore_ascii_case(&name))
-            {
-                self.warnings.push(format!(
-                    "config.toml: {} and {} would both show as {name:?}; give one of them a name. The later entry was skipped",
-                    r.label(),
-                    first.label()
-                ));
-                continue;
-            }
-            let root = r.root_path();
-            let label = r.label();
-            let warnings = &mut self.warnings;
-            r.work.write.retain(|entry| {
-                match refused_write(&expand_home(entry), root.as_deref()) {
-                    Some(why) => {
-                        warnings.push(format!(
-                        "config.toml: {label} [repo.work] write = {entry:?} was left out: {why}"
-                    ));
-                        false
-                    }
-                    None => true,
-                }
-            });
-            kept.push(r);
+    fn keep_well_formed_repos(
+        &mut self,
+        raw_repos: Vec<RawRepoConfig>,
+        rules: &dyn ForgeValidationRules,
+        warnings: &mut Vec<String>,
+    ) {
+        let forges = self.resolved_forges();
+        let skipped = self.forge.skipped_providers.clone();
+        let mut unavailable = std::mem::take(&mut self.forge.unavailable_repos);
+        let mut kept = Vec::new();
+        for raw in raw_repos {
+            validate_repo_entry(
+                raw,
+                &forges,
+                &skipped,
+                Some(&mut unavailable),
+                &mut kept,
+                rules,
+                warnings,
+            );
         }
+        self.forge.unavailable_repos = unavailable;
         self.repo = kept;
     }
 
@@ -2719,10 +3194,193 @@ impl Config {
             ui: UiConfig::default(),
             keybindings: BTreeMap::new(),
             remote: RemoteConfig::default(),
-            project: Vec::new(),
-            warnings: Vec::new(),
         }
     }
+}
+
+fn validate_repo_entry(
+    mut raw: RawRepoConfig,
+    forges: &[ForgeConfig],
+    skipped_providers: &[(String, String)],
+    unavailable_repos: Option<&mut BTreeSet<RepoKey>>,
+    kept: &mut Vec<RepoConfig>,
+    rules: &dyn ForgeValidationRules,
+    warnings: &mut Vec<String>,
+) {
+    let roots = std::mem::take(&mut raw.roots);
+    let mut r = RepoConfig::from_raw(raw);
+    match (&r.root, roots.as_slice()) {
+        (_, []) => {}
+        (Some(root), _) => warnings.push(format!(
+            "config.toml: [[repo]] root = {root:?} also has roots = {roots:?}, which was not read"
+        )),
+        (None, [only]) => r.root = Some(only.clone()),
+        (None, [first, ..]) => {
+            warnings.push(format!(
+                "config.toml: [[repo]] roots = {roots:?} was read as root = {first:?}; a repository has one root now"
+            ));
+            r.root = Some(first.clone());
+        }
+    }
+    if r.github.is_none()
+        && r.forge.is_none()
+        && r.path.is_none()
+        && r.name.as_deref().is_some_and(|n| n.contains('/'))
+    {
+        let old = r.name.take().unwrap_or_default();
+        warnings.push(format!(
+            "config.toml: [[repo]] name = {old:?} was read as github = {old:?}; the key is now github, and name is what the sidebar shows"
+        ));
+        r.github = Some(old);
+    }
+    if let (Some(id), Some(path)) = (&r.forge, &r.path) {
+        let rejected = skipped_providers
+            .iter()
+            .filter(|(skipped, _)| skipped.eq_ignore_ascii_case(id))
+            .map(|(_, host)| host);
+        let mut rejected = rejected.peekable();
+        if rejected.peek().is_some() {
+            if let Some(unavailable) = unavailable_repos {
+                unavailable.extend(rejected.filter_map(|host| RepoKey::new(host, path).ok()));
+            }
+            warnings.push(format!(
+                "config.toml: {} names a rejected forge {id:?}; the repository is unavailable",
+                r.label()
+            ));
+            return;
+        }
+    }
+    if r.github.is_some() && (r.forge.is_some() || r.path.is_some()) {
+        warnings.push(format!(
+            "config.toml: {} sets both github and forge/path; the entry was skipped",
+            r.label()
+        ));
+        return;
+    }
+    if let Some(github) = r.github.as_deref().filter(|g| !is_full_name(g)) {
+        warnings.push(format!(
+            "config.toml: [[repo]] github = {github:?} is not owner/repo; the entry was skipped"
+        ));
+        return;
+    }
+    if r.github.as_deref().is_some_and(is_local) {
+        warnings.push(format!(
+            "config.toml: {} has the owner {LOCAL_OWNER}, which is reserved for repositories with no GitHub remote; the entry was skipped",
+            r.label()
+        ));
+        return;
+    }
+    if let Some(github) = &r.github {
+        match RepoKey::github(github) {
+            Ok(key) => r.github = Some(key.path().to_owned()),
+            Err(error) => {
+                warnings.push(format!("config.toml: {} was skipped: {error}", r.label()));
+                return;
+            }
+        }
+    }
+    match (r.forge.as_deref(), r.path.as_deref()) {
+        (Some(forge_id), Some(path)) => {
+            let Some(forge) = forges
+                .iter()
+                .find(|f| f.id.as_str().eq_ignore_ascii_case(forge_id))
+            else {
+                warnings.push(format!(
+                    "config.toml: {} names unknown forge {forge_id:?}; the entry was skipped",
+                    r.label()
+                ));
+                return;
+            };
+            if !rules.validate_repo_path(forge.connection.kind, path) {
+                warnings.push(format!(
+                    "config.toml: [[repo]] path = {path:?} is not a valid repository path; the entry was skipped"
+                ));
+                return;
+            }
+            match RepoKey::new(&forge.connection.host, path) {
+                Ok(key) => {
+                    r.identity = Some(key.legacy_full_name());
+                    r.forge = Some(forge.id.as_str().to_owned());
+                    r.path = Some(key.path().to_owned());
+                }
+                Err(error) => {
+                    warnings.push(format!("config.toml: {} was skipped: {error}", r.label()));
+                    return;
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            warnings.push(format!(
+                "config.toml: {} must set both forge and path together; the entry was skipped",
+                r.label()
+            ));
+            return;
+        }
+        (None, None) => {}
+    }
+    if r.github.is_none() && r.identity.is_none() && r.root.is_none() {
+        warnings.push(format!(
+            "config.toml: {} has neither github nor root, so there is nothing to identify or scan; the entry was skipped",
+            r.label()
+        ));
+        return;
+    }
+    if r.github.is_none()
+        && r.forge.is_none()
+        && r.root.is_some()
+        && r.local_key().is_none()
+    {
+        let rejected = r.name.take();
+        let fallback = r.display_name();
+        let reason = match rejected {
+            Some(name) => format!("has an invalid local name {name:?}"),
+            None => "has no usable directory basename".to_string(),
+        };
+        let action = if fallback.is_empty() {
+            "set name to identify this checkout when it has no recognized remote".to_string()
+        } else {
+            format!("using its directory basename {fallback:?}")
+        };
+        warnings.push(format!("config.toml: {} {reason}; {action}", r.label()));
+    }
+    if let Some(first) = kept.iter().find(|k| {
+        k.identity()
+            .zip(r.identity())
+            .is_some_and(|(a, b)| same_repo_identity(a, b))
+    }) {
+        warnings.push(format!(
+            "config.toml: {} repeats {}; the later entry was skipped",
+            r.label(),
+            first.label()
+        ));
+        return;
+    }
+    let name = r.display_name();
+    if let Some(first) = kept
+        .iter()
+        .find(|k| !name.is_empty() && k.display_name().eq_ignore_ascii_case(&name))
+    {
+        warnings.push(format!(
+            "config.toml: {} and {} would both show as {name:?}; give one of them a name. The later entry was skipped",
+            r.label(),
+            first.label()
+        ));
+        return;
+    }
+    let root = r.root_path();
+    let label = r.label();
+    r.work.write.retain(|entry| {
+        match refused_write(&expand_home(entry), root.as_deref()) {
+            Some(why) => {
+                warnings.push(format!(
+                    "config.toml: {label} [repo.work] write = {entry:?} was left out: {why}"
+                ));
+                false
+            }
+            None => true,
+        }
+    });
+    kept.push(r);
 }
 
 /// A TOML error as one line, `line 3: expected ...`, for a notice or a
@@ -2816,7 +3474,7 @@ host = "gl.internal"
 
     #[test]
     fn knowledge_sources_are_opt_in_and_keep_their_repository_scope() {
-        let config = Config::parse_text(
+        let LoadedConfig { config, warnings } = Config::parse_text_loaded(
             r#"
 [[knowledge]]
 dir = "discord/slatedb"
@@ -2850,7 +3508,7 @@ repos = ["*"]
 "#,
         )
         .unwrap();
-        assert_eq!(config.warnings.len(), 6, "{:?}", config.warnings);
+        assert_eq!(warnings.len(), 6, "{warnings:?}");
         let [discord, notes, disabled] = config.knowledge.as_slice() else {
             panic!("{:?}", config.knowledge);
         };
@@ -3043,7 +3701,7 @@ repos = ["*"]
 
     #[test]
     fn never_asking_is_per_repository() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             "[work]\napprovals = \"ask\"\n\n[[repo]]\ngithub = \"a/one\"\n[repo.work]\napprovals = \"never\"\n\n[[repo]]\ngithub = \"a/two\"\n",
         )
         .unwrap();
@@ -3055,16 +3713,19 @@ repos = ["*"]
         for repo in ["a/one", "A/One", "a/two", "a/undeclared"] {
             assert_eq!(table.for_repo(repo), config.approvals_for(repo), "{repo}");
         }
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
 
-        let global = Config::parse("[work]\napprovals = \"never\"\n").unwrap();
+        let LoadedConfig {
+            config: global,
+            warnings: global_warnings,
+        } = Config::parse_loaded("[work]\napprovals = \"never\"\n").unwrap();
         assert_eq!(global.work.approvals, Approvals::Auto);
-        assert_eq!(global.warnings.len(), 1, "{:?}", global.warnings);
+        assert_eq!(global_warnings.len(), 1, "{global_warnings:?}");
     }
 
     #[test]
     fn language_server_trust_is_per_repository() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             "[[repo]]\ngithub = \"a/one\"\n[repo.lsp]\ntrust = true\n\n[[repo]]\ngithub = \"a/two\"\n[repo.work]\ntrust = true\n",
         )
         .unwrap();
@@ -3075,7 +3736,7 @@ repos = ["*"]
             "[repo.work] trust is for agents"
         );
         assert!(!config.lsp_trusted("a/undeclared"));
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -3083,12 +3744,14 @@ repos = ["*"]
         assert_eq!(Config::parse("").unwrap().work.approval_timeout_mins, None);
         let set = Config::parse("[work]\napproval_timeout_mins = 30\n").unwrap();
         assert_eq!(set.work.approval_timeout_mins, Some(30));
-        let zero = Config::parse("[work]\napproval_timeout_mins = 0\n").unwrap();
+        let LoadedConfig {
+            config: zero,
+            warnings,
+        } = Config::parse_loaded("[work]\napproval_timeout_mins = 0\n").unwrap();
         assert_eq!(zero.work.approval_timeout_mins, None);
         assert!(
-            zero.warnings[0].contains("approval_timeout_mins = 0"),
-            "{:?}",
-            zero.warnings
+            warnings[0].contains("approval_timeout_mins = 0"),
+            "{warnings:?}"
         );
     }
 
@@ -3105,23 +3768,21 @@ root = "/srv/notes"
 write = ["~/.cargo/registry", "~", "/", "/srv/notes/.git/hooks", "/srv/notes/.git/..", "~/Code/../.perch"]
 network = ["index.crates.io"]
 "#;
-        let config = Config::parse(text).unwrap();
+        let LoadedConfig { config, warnings } = Config::parse_loaded(text).unwrap();
         assert_eq!(config.work.branch_prefix, "chris/");
         let work = &config.repo[0].work;
         assert_eq!(work.write, ["~/.cargo/registry"]);
         assert_eq!(work.write_paths(), [home_dir().join(".cargo/registry")]);
         assert_eq!(work.network, ["index.crates.io"]);
-        assert_eq!(config.warnings.len(), 5, "{:?}", config.warnings);
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
         assert!(
-            config.warnings[0]
+            warnings[0]
                 .contains("write = \"~\" was left out: it is or holds the home directory"),
-            "{:?}",
-            config.warnings
+            "{warnings:?}"
         );
         assert!(
-            config.warnings[2].contains("/srv/notes/.git"),
-            "{:?}",
-            config.warnings
+            warnings[2].contains("/srv/notes/.git"),
+            "{warnings:?}"
         );
     }
 
@@ -3142,20 +3803,20 @@ network = ["index.crates.io"]
 
     #[test]
     fn an_old_config_still_parses() {
-        let c: Config = toml::from_str("poll_interval_secs = 30").unwrap();
+        let c = Config::parse("poll_interval_secs = 30").unwrap();
         assert_eq!(c.poll_interval_secs, 30);
         assert!(c.repo.is_empty());
     }
 
     #[test]
     fn the_agent_section_defaults_and_overrides() {
-        let c: Config = toml::from_str("").unwrap();
+        let c = Config::parse("").unwrap();
         assert_eq!(c.agent.binary, "claude");
         assert_eq!(c.agent.model, "opus");
         assert_eq!(c.agent.effort, "high");
         assert_eq!(c.agent.models, vec!["fable", "opus", "sonnet", "haiku"]);
         assert_eq!(c.agent.max_concurrent_runs, 4);
-        let c: Config = toml::from_str(
+        let c = Config::parse(
             "[agent]\nbinary = \"/opt/claude\"\neffort = \"low\"\nmax_concurrent_runs = 7",
         )
         .unwrap();
@@ -3168,29 +3829,29 @@ network = ["index.crates.io"]
     #[test]
     fn the_code_font_is_unset_unless_named() {
         assert_eq!(Config::fallback().ui.code_font, None);
-        let c: Config = toml::from_str("[ui]\ncode_font = \"Fira Code\"").unwrap();
+        let c = Config::parse("[ui]\ncode_font = \"Fira Code\"").unwrap();
         assert_eq!(c.ui.code_font.as_deref(), Some("Fira Code"));
     }
 
     #[test]
     fn the_appearance_is_the_systems_unless_named() {
         assert_eq!(Config::fallback().ui.appearance, Appearance::System);
-        let c: Config = toml::from_str("[ui]\nappearance = \"dark\"").unwrap();
+        let c = Config::parse("[ui]\nappearance = \"dark\"").unwrap();
         assert_eq!(c.ui.appearance, Appearance::Dark);
-        let c: Config = toml::from_str("[ui]\nappearance = \"light\"").unwrap();
+        let c = Config::parse("[ui]\nappearance = \"light\"").unwrap();
         assert_eq!(c.ui.appearance, Appearance::Light);
-        assert!(toml::from_str::<Config>("[ui]\nappearance = \"dim\"").is_err());
+        assert!(Config::parse("[ui]\nappearance = \"dim\"").is_err());
     }
 
     #[test]
     fn keybindings_are_read_as_raw_values_whatever_they_hold() {
         assert!(Config::fallback().keybindings.is_empty());
         assert!(Config::parse("").unwrap().keybindings.is_empty());
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             "[keybindings]\ngo_to_file = \"super+t\"\nfocus_search = [\"super+1\", \"/\"]\npin = \"\"\nmystery = 3\n",
         )
         .unwrap();
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(c.keybindings.len(), 4);
         assert_eq!(c.keybindings["go_to_file"].as_str(), Some("super+t"));
         assert_eq!(
@@ -3202,10 +3863,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_lsp_memory_budget_defaults_and_overrides() {
-        let c: Config = toml::from_str("").unwrap();
+        let c = Config::parse("").unwrap();
         assert_eq!(c.lsp.max_memory_mb, 8192);
         assert_eq!(Config::fallback().lsp.max_memory_mb, 8192);
-        let c: Config = toml::from_str("[lsp]\nmax_memory_mb = 4096").unwrap();
+        let c = Config::parse("[lsp]\nmax_memory_mb = 4096").unwrap();
         assert_eq!(c.lsp.max_memory_mb, 4096);
     }
 
@@ -3214,29 +3875,32 @@ network = ["index.crates.io"]
         let c = Config::parse("").unwrap();
         assert_eq!(c.display, DisplayConfig::default());
         assert_eq!((c.display.zoom, c.display.code_font_size), (1.0, 12.0));
-        let c = Config::parse("[display]\nzoom = 1.25\ncode_font_size = 14").unwrap();
+        let LoadedConfig { config: c, warnings } =
+            Config::parse_loaded("[display]\nzoom = 1.25\ncode_font_size = 14").unwrap();
         assert_eq!((c.display.zoom, c.display.code_font_size), (1.25, 14.0));
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
     fn display_settings_out_of_range_are_held_to_it_with_a_warning() {
-        let c = Config::parse("[display]\nzoom = 5.0\ncode_font_size = 13.4").unwrap();
+        let LoadedConfig { config: c, warnings } =
+            Config::parse_loaded("[display]\nzoom = 5.0\ncode_font_size = 13.4").unwrap();
         assert_eq!((c.display.zoom, c.display.code_font_size), (2.0, 13.0));
-        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(
-            c.warnings[0].contains("zoom = 5 was read as 2"),
+            warnings[0].contains("zoom = 5 was read as 2"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
-        let c = Config::parse("[display]\ncode_font_size = 4").unwrap();
+        let LoadedConfig { config: c, warnings } =
+            Config::parse_loaded("[display]\ncode_font_size = 4").unwrap();
         assert_eq!(c.display.code_font_size, 8.0);
-        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]
     fn a_gemini_table_parses_and_picks_the_backend_by_model() {
-        let c: Config = toml::from_str(
+        let c = Config::parse(
             r#"
             [agent.gemini]
             binary = "/opt/agy"
@@ -3269,7 +3933,7 @@ network = ["index.crates.io"]
 
     #[test]
     fn an_agent_table_without_codex_offers_no_codex_models() {
-        let c: Config = toml::from_str("[agent]\nmodel = \"opus\"").unwrap();
+        let c = Config::parse("[agent]\nmodel = \"opus\"").unwrap();
         assert_eq!(c.agent.codex, CodexConfig::default());
         assert_eq!(c.agent.codex.binary, "codex");
         assert!(c.agent.codex_models().is_empty());
@@ -3278,7 +3942,7 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_codex_table_parses_and_picks_the_backend_by_model() {
-        let c: Config = toml::from_str(
+        let c = Config::parse(
             r#"
             [agent]
             effort = "ultra"
@@ -3342,7 +4006,7 @@ network = ["index.crates.io"]
         c.codex.efforts.insert("gpt-no-effort".into(), Vec::new());
         assert!(!c.has_efforts("gpt-no-effort"));
         assert!(c.has_efforts("provider/model"));
-        let parsed: Config = toml::from_str("[agent.codex]\nmodels = [\"x\"]").unwrap();
+        let parsed = Config::parse("[agent.codex]\nmodels = [\"x\"]").unwrap();
         assert!(
             parsed.agent.codex.efforts.is_empty(),
             "the file never fills it"
@@ -3369,15 +4033,15 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_model_listed_under_both_backends_stays_with_claude() {
-        let c: Config =
-            toml::from_str("[agent]\nmodels = [\"shared\"]\n[agent.codex]\nmodels = [\"shared\"]")
+        let c =
+            Config::parse("[agent]\nmodels = [\"shared\"]\n[agent.codex]\nmodels = [\"shared\"]")
                 .unwrap();
         assert_eq!(c.agent.backend_of("shared"), CLAUDE_CODE);
     }
 
     #[test]
     fn a_declared_repository_is_known_by_its_identity_whatever_the_case() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -3387,7 +4051,7 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(c.declared(), vec!["slatedb/slatedb", "slatedb/slatedb-go"]);
         assert!(c.is_declared("slatedb/slatedb-go"));
         assert!(
@@ -3407,7 +4071,7 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_repository_parses_with_and_without_a_root() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "criccomini/perch"
@@ -3420,7 +4084,7 @@ network = ["index.crates.io"]
         )
         .unwrap();
         assert_eq!(c.repo.len(), 2);
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(c.repo[0].root_path(), Some(home_dir().join("Code/perch")));
         assert_eq!(c.repo[0].base.as_deref(), Some("trunk"));
         assert_eq!(c.root_for("Criccomini/Perch"), c.repo[0].root_path());
@@ -3432,7 +4096,7 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_old_roots_list_reads_as_its_first_root() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             roots = ["~/Code/notes"]
@@ -3451,24 +4115,24 @@ network = ["index.crates.io"]
         assert_eq!(c.repo[0].root.as_deref(), Some("~/Code/notes"));
         assert_eq!(c.repo[1].root.as_deref(), Some("~/Code/perch"));
         assert_eq!(c.repo[2].root.as_deref(), Some("~/Code/slatedb"));
-        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(
-            c.warnings[0].contains(
+            warnings[0].contains(
                 "roots = [\"~/Code/perch\", \"/tmp/perch-2\"] was read as root = \"~/Code/perch\""
             ),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[1].contains("root = \"~/Code/slatedb\" also has roots = [\"/tmp/slatedb-2\"], which was not read"),
+            warnings[1].contains("root = \"~/Code/slatedb\" also has roots = [\"/tmp/slatedb-2\"], which was not read"),
             "{}",
-            c.warnings[1]
+            warnings[1]
         );
     }
 
     #[test]
     fn the_name_defaults_to_the_repo_half_of_github() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -3479,7 +4143,7 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(c.repo[0].display_name(), "slatedb");
         assert_eq!(
             c.repo[1].display_name(),
@@ -3503,7 +4167,7 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_root_only_entry_is_named_after_its_root() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             root = "~/Code/notes"
@@ -3514,7 +4178,7 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(c.repo[0].display_name(), "notes");
         assert_eq!(c.repo[1].display_name(), "Scratch");
         assert_eq!(c.repo[0].github, None);
@@ -3526,7 +4190,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_root_only_entry_is_declared_once_resolved() {
-        let mut c = Config::parse(
+        let LoadedConfig {
+            config: mut c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -3539,7 +4206,7 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(c.repo.len(), 3, "the entry is kept, waiting on the scan");
         assert!(!c.repo[1].is_resolved());
         assert_eq!(c.repo[1].identity(), None);
@@ -3591,7 +4258,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn drop_repeated_identities_drops_the_later_entry_with_a_warning_naming_both() {
-        let mut c = Config::parse(
+        let LoadedConfig {
+            config: mut c,
+            mut warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -3604,31 +4274,31 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         c.repo[1].resolve(Some("SlateDB/slatedb".into()));
         c.repo[2].resolve(None);
-        c.drop_repeated_identities();
+        c.drop_repeated_identities(&mut warnings);
         assert_eq!(c.declared(), vec!["slatedb/slatedb", "local/notes"]);
         assert_eq!(
             c.root_for("slatedb/slatedb"),
             None,
             "the first entry's root, which it has none of"
         );
-        assert_eq!(c.warnings.len(), 1);
+        assert_eq!(warnings.len(), 1);
         assert!(
-            c.warnings[0].contains("[[repo]] root = \"~/Code/slatedb-checkout\""),
+            warnings[0].contains("[[repo]] root = \"~/Code/slatedb-checkout\""),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].contains("[[repo]] github = \"slatedb/slatedb\""),
+            warnings[0].contains("[[repo]] github = \"slatedb/slatedb\""),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].ends_with("the later entry was skipped"),
+            warnings[0].ends_with("the later entry was skipped"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
     }
 
@@ -3730,7 +4400,7 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_old_project_key_refuses_the_file_and_names_the_new_one() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             poll_interval_secs = 5
 
@@ -3740,20 +4410,20 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert_eq!(c.warnings.len(), 1);
+        assert_eq!(warnings.len(), 1);
         assert!(
-            c.warnings[0].starts_with("config.toml: [[project]] is no longer read"),
+            warnings[0].starts_with("config.toml: [[project]] is no longer read"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].contains("[[repo]]"),
+            warnings[0].contains("[[repo]]"),
             "the message names the new key"
         );
         assert!(
-            c.warnings[0].contains("github = \"owner/repo\""),
+            warnings[0].contains("github = \"owner/repo\""),
             "and the key inside it: {}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(c.repo.is_empty());
         assert_eq!(
@@ -3764,7 +4434,7 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_github_that_is_not_owner_and_repo_is_skipped_with_a_warning() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb"
@@ -3786,27 +4456,27 @@ network = ["index.crates.io"]
             vec!["slatedb/slatedb"],
             "the rest of the file loads"
         );
-        assert_eq!(c.warnings.len(), 3);
+        assert_eq!(warnings.len(), 3);
         assert!(
-            c.warnings[0].contains("github = \"slatedb\" is not owner/repo"),
+            warnings[0].contains("github = \"slatedb\" is not owner/repo"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[1].contains("github = \"a/b/c\" is not owner/repo"),
+            warnings[1].contains("github = \"a/b/c\" is not owner/repo"),
             "{}",
-            c.warnings[1]
+            warnings[1]
         );
         assert!(
-            c.warnings[2].contains("github = \"/b\" is not owner/repo"),
+            warnings[2].contains("github = \"/b\" is not owner/repo"),
             "{}",
-            c.warnings[2]
+            warnings[2]
         );
     }
 
     #[test]
     fn a_repeated_github_is_skipped_with_a_warning_naming_both() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -3840,29 +4510,28 @@ network = ["index.crates.io"]
             c.root_for("SLATEDB/SLATEDB"),
             Some(home_dir().join("Code/slatedb"))
         );
-        assert_eq!(c.warnings.len(), 2);
+        assert_eq!(warnings.len(), 2);
         assert!(
-            c.warnings[0].contains("[[repo]] github = \"SlateDB/slatedb\" repeats [[repo]] github = \"slatedb/slatedb\""),
+            warnings[0].contains("[[repo]] github = \"SlateDB/slatedb\" repeats [[repo]] github = \"slatedb/slatedb\""),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[1].contains("[[repo]] github = \"slatedb/slatedb-go\" repeats [[repo]] github = \"slatedb/slatedb-go\""),
+            warnings[1].contains("[[repo]] github = \"slatedb/slatedb-go\" repeats [[repo]] github = \"slatedb/slatedb-go\""),
             "{}",
-            c.warnings[1]
+            warnings[1]
         );
         assert!(
-            c.warnings
+            warnings
                 .iter()
                 .all(|w| w.ends_with("the later entry was skipped")),
-            "{:?}",
-            c.warnings
+            "{warnings:?}"
         );
     }
 
     #[test]
     fn a_repeated_name_is_skipped_with_a_warning_naming_both() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -3894,42 +4563,42 @@ network = ["index.crates.io"]
             "the root-only entry went too, not just the GitHub ones"
         );
         assert_eq!(c.display_name("criccomini/slatedb"), "my slatedb");
-        assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(
-            c.warnings[0].contains("[[repo]] github = \"criccomini/slatedb\" and [[repo]] github = \"slatedb/slatedb\""),
+            warnings[0].contains("[[repo]] github = \"criccomini/slatedb\" and [[repo]] github = \"slatedb/slatedb\""),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].contains("would both show as \"slatedb\""),
+            warnings[0].contains("would both show as \"slatedb\""),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].contains("give one of them a name"),
+            warnings[0].contains("give one of them a name"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].ends_with("The later entry was skipped"),
+            warnings[0].ends_with("The later entry was skipped"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[1].contains("[[repo]] root = \"~/Code/SlateDB\""),
+            warnings[1].contains("[[repo]] root = \"~/Code/SlateDB\""),
             "case does not tell them apart: {}",
-            c.warnings[1]
+            warnings[1]
         );
         assert!(
-            c.warnings[2].contains("[[repo]] github = \"criccomini/perch\""),
+            warnings[2].contains("[[repo]] github = \"criccomini/perch\""),
             "a written name counts too: {}",
-            c.warnings[2]
+            warnings[2]
         );
     }
 
     #[test]
     fn the_local_owner_in_github_is_skipped_with_a_warning() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "local/notes"
@@ -3944,34 +4613,33 @@ network = ["index.crates.io"]
         )
         .unwrap();
         assert_eq!(c.declared(), vec!["slatedb/slatedb"]);
-        assert_eq!(c.warnings.len(), 2);
+        assert_eq!(warnings.len(), 2);
         assert!(
-            c.warnings[0].contains("[[repo]] github = \"local/notes\" has the owner local"),
+            warnings[0].contains("[[repo]] github = \"local/notes\" has the owner local"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].contains("reserved for repositories with no GitHub remote"),
+            warnings[0].contains("reserved for repositories with no GitHub remote"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[1].contains("[[repo]] github = \"Local/scratch\""),
+            warnings[1].contains("[[repo]] github = \"Local/scratch\""),
             "any case: {}",
-            c.warnings[1]
+            warnings[1]
         );
         assert!(
-            c.warnings
+            warnings
                 .iter()
                 .all(|w| w.ends_with("the entry was skipped")),
-            "{:?}",
-            c.warnings
+            "{warnings:?}"
         );
     }
 
     #[test]
     fn an_entry_with_neither_github_nor_root_is_skipped_with_a_warning() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             name = "notes"
@@ -3986,30 +4654,29 @@ network = ["index.crates.io"]
         .unwrap();
         assert_eq!(c.declared(), vec!["slatedb/slatedb"]);
         assert_eq!(c.repo.len(), 1);
-        assert_eq!(c.warnings.len(), 2);
+        assert_eq!(warnings.len(), 2);
         assert!(
-            c.warnings[0]
+            warnings[0]
                 .starts_with("config.toml: [[repo]] name = \"notes\" has neither github nor root"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[1].starts_with("config.toml: [[repo]] has neither github nor root"),
+            warnings[1].starts_with("config.toml: [[repo]] has neither github nor root"),
             "{}",
-            c.warnings[1]
+            warnings[1]
         );
         assert!(
-            c.warnings
+            warnings
                 .iter()
                 .all(|w| w.ends_with("the entry was skipped")),
-            "{:?}",
-            c.warnings
+            "{warnings:?}"
         );
     }
 
     #[test]
     fn an_old_name_with_a_slash_is_read_as_github_with_a_notice() {
-        let c = Config::parse(
+        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             name = "slatedb/slatedb"
@@ -4044,26 +4711,26 @@ network = ["index.crates.io"]
             Some("criccomini/perch"),
             "a name beside github is left as written"
         );
-        assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(
-            c.warnings[0].starts_with("config.toml: [[repo]] name = \"slatedb/slatedb\" was read as github = \"slatedb/slatedb\""),
+            warnings[0].starts_with("config.toml: [[repo]] name = \"slatedb/slatedb\" was read as github = \"slatedb/slatedb\""),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[0].contains("the key is now github, and name is what the sidebar shows"),
+            warnings[0].contains("the key is now github, and name is what the sidebar shows"),
             "{}",
-            c.warnings[0]
+            warnings[0]
         );
         assert!(
-            c.warnings[1].contains("name = \"a/b/c\" was read as github"),
+            warnings[1].contains("name = \"a/b/c\" was read as github"),
             "{}",
-            c.warnings[1]
+            warnings[1]
         );
         assert!(
-            c.warnings[2].contains("github = \"a/b/c\" is not owner/repo"),
+            warnings[2].contains("github = \"a/b/c\" is not owner/repo"),
             "and then judged as github: {}",
-            c.warnings[2]
+            warnings[2]
         );
     }
 
@@ -4074,9 +4741,11 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_file_cannot_set_what_discovery_fills_in() {
-        // These are fields serde reads so a window across the wire gets
-        // them, but only startup sets them.
+        // Derived fields live only on runtime/wire types, so unknown keys in the
+        // file schema are ignored by RawConfig and populated only after validation.
         let text = r#"
+warnings = ["injected"]
+
 [agent]
 binary_version = "9.9"
 
@@ -4094,7 +4763,8 @@ binary_version = "9.9"
 root = "/srv/notes"
 identity = "someone/else"
 "#;
-        let config = Config::parse(text).unwrap();
+        let LoadedConfig { config, warnings } = Config::parse_loaded(text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(config.agent.binary_version, None);
         assert_eq!(config.agent.codex.binary_version, None);
         assert!(config.agent.codex.efforts.is_empty());
@@ -4125,25 +4795,28 @@ identity = "someone/else"
         )
         .unwrap();
         let enterprise = config.forge_by_id("github-enterprise").unwrap();
-        assert!(enterprise.auth.token_env.is_empty());
-        assert!(enterprise.auth.token.is_none());
+        assert!(enterprise.connection.auth.token_env.is_empty());
+        assert!(enterprise.connection.auth.token.is_none());
         assert_eq!(
-            enterprise.auth.token_command,
+            enterprise.connection.auth.token_command,
             ["gh", "auth", "token", "--hostname", "ghe.example"]
         );
 
         let public = config.forge_by_id("github").unwrap();
-        assert_eq!(public.auth.token_env, ["GITHUB_TOKEN", "GH_TOKEN"]);
-        assert_eq!(public.auth.token.as_deref(), Some("public-only"));
         assert_eq!(
-            public.auth.token_command,
+            public.connection.auth.token_env,
+            ["GITHUB_TOKEN", "GH_TOKEN"]
+        );
+        assert_eq!(public.connection.auth.token.as_deref(), Some("public-only"));
+        assert_eq!(
+            public.connection.auth.token_command,
             ["gh", "auth", "token", "--hostname", "github.com"]
         );
     }
 
     #[test]
     fn multi_forge_entries_and_nested_gitlab_paths_parse_alongside_github() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             r#"
             [forge]
             default_provider = "work-gitlab"
@@ -4172,14 +4845,20 @@ identity = "someone/else"
         )
         .unwrap();
 
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
         let forges = config.resolved_forges();
         assert_eq!(forges.len(), 2);
-        assert_eq!(forges[0].host, "github.com");
-        assert_eq!(forges[1].host, "gitlab.internal.example");
-        assert_eq!(forges[1].kind, ForgeKind::GitLab);
+        assert_eq!(forges[0].connection.host, "github.com");
+        assert_eq!(forges[1].connection.host, "gitlab.internal.example");
+        assert_eq!(forges[1].connection.kind, ForgeKind::GitLab);
         assert_eq!(
-            forges[1].access.as_ref().unwrap().header_name.as_deref(),
+            forges[1]
+                .connection
+                .access
+                .as_ref()
+                .unwrap()
+                .header_name
+                .as_deref(),
             Some("cf-access-token")
         );
 
@@ -4207,7 +4886,7 @@ identity = "someone/else"
 
     #[test]
     fn unknown_forge_or_incomplete_forge_repo_entry_is_skipped_with_a_warning() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             r#"
             [[repo]]
             forge = "missing"
@@ -4220,7 +4899,7 @@ identity = "someone/else"
         .unwrap();
 
         assert!(config.repo.is_empty());
-        assert_eq!(config.warnings.len(), 2);
+        assert_eq!(warnings.len(), 2);
     }
 
     #[test]
@@ -4248,13 +4927,17 @@ identity = "someone/else"
             };
             discovered.resolve(Some("github.com/team/project".into()));
             config.repo.push(discovered);
-            config.drop_repeated_identities();
+            let mut warnings = Vec::new();
+            config.drop_repeated_identities(&mut warnings);
             assert_eq!(config.declared(), ["Team/Project"]);
         }
 
-        let repeated = Config::parse("[[repo]]\ngithub='Team/Project'\nname='First'\n[[repo]]\nforge='github'\npath='team/project'\nname='Second'").unwrap();
+        let LoadedConfig {
+            config: repeated,
+            warnings,
+        } = Config::parse_loaded("[[repo]]\ngithub='Team/Project'\nname='First'\n[[repo]]\nforge='github'\npath='team/project'\nname='Second'").unwrap();
         assert_eq!(repeated.repo.len(), 1);
-        assert!(repeated.warnings.iter().any(|w| w.contains("repeats")));
+        assert!(warnings.iter().any(|w| w.contains("repeats")));
 
         let old = ApprovalsTable {
             default: Approvals::Auto,
@@ -4282,7 +4965,8 @@ identity = "someone/else"
         for r in &mut config.repo {
             r.resolve(None);
         }
-        config.drop_repeated_identities();
+        let mut warnings = Vec::new();
+        config.drop_repeated_identities(&mut warnings);
         assert_eq!(
             config.declared(),
             ["local/My Repo.git", "local/My Repo", "local/Équipe #1"]
@@ -4303,14 +4987,16 @@ identity = "someone/else"
     #[test]
     fn invalid_local_names_warn_and_only_advertise_valid_resolved_repositories() {
         for bad in ["", ".", "..", "bad\\name", "bad\nname"] {
-            let mut config = Config::parse(&format!(
+            let LoadedConfig {
+                mut config,
+                warnings,
+            } = Config::parse_loaded(&format!(
                 "[[repo]]\nroot='/work/Notes'\nname={}",
                 toml::Value::String(bad.into())
             ))
             .unwrap();
             assert!(
-                config
-                    .warnings
+                warnings
                     .iter()
                     .any(|w| w.contains("using its directory basename")),
                 "{bad:?}"
@@ -4319,23 +5005,29 @@ identity = "someone/else"
             assert_eq!(config.declared(), ["local/Notes"]);
         }
 
-        let mut config = Config::parse("[[repo]]\nroot='/'").unwrap();
-        assert!(config.warnings.iter().any(|w| w.contains("set name")));
+        let LoadedConfig {
+            mut config,
+            warnings,
+        } = Config::parse_loaded("[[repo]]\nroot='/'").unwrap();
+        assert!(warnings.iter().any(|w| w.contains("set name")));
         config.repo[0].resolve(None);
         assert!(config.declared().is_empty());
         config.repo[0].resolve(Some("ghe.example/Team/Project".into()));
         assert_eq!(config.declared(), ["ghe.example/Team/Project"]);
         assert_eq!(config.repo[0].display_name(), "Project");
 
-        let mut named = Config::parse("[[repo]]\nroot='/'\nname='Filesystem root'").unwrap();
+        let LoadedConfig {
+            config: mut named,
+            warnings: named_warnings,
+        } = Config::parse_loaded("[[repo]]\nroot='/'\nname='Filesystem root'").unwrap();
         named.repo[0].resolve(None);
-        assert!(named.warnings.is_empty());
+        assert!(named_warnings.is_empty());
         assert_eq!(named.declared(), ["local/Filesystem root"]);
     }
 
     #[test]
     fn repeated_owners_and_defaults_are_skipped_on_their_own_host() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             r#"
             [forge.providers.Primary]
             kind = "gitlab"
@@ -4366,8 +5058,8 @@ identity = "someone/else"
         "#,
         )
         .unwrap();
-        assert_eq!(config.warnings.len(), 2, "{:?}", config.warnings);
-        assert_eq!(config.forge_by_id("PRIMARY").unwrap().owners, ["org"]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(config.forge_by_id("PRIMARY").unwrap().routing.owners, ["org"]);
         assert!(config.forge_by_id("second").is_some());
         assert!(config.forge_by_id("third").is_none());
         assert!(config.forge_by_id("zdefault").is_none());
@@ -4407,7 +5099,7 @@ identity = "someone/else"
 
     #[test]
     fn case_colliding_forge_ids_reserve_all_claims_and_install_no_account() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             r#"
             [forge.providers.Work]
             kind = "github"
@@ -4431,8 +5123,7 @@ identity = "someone/else"
         assert!(config.forge_by_id("work").is_none());
         assert!(config.forge_by_id("github").is_none());
         assert_eq!(
-            config
-                .warnings
+            warnings
                 .iter()
                 .filter(|w| w.contains("multiple spellings"))
                 .count(),
@@ -4463,7 +5154,7 @@ identity = "someone/else"
 
     #[test]
     fn explicit_providers_reserve_both_id_and_host_even_if_misconfigured() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             r#"
             github_host = "  ghe.Example "
             [forge.providers.GITHUB]
@@ -4475,13 +5166,16 @@ identity = "someone/else"
         "#,
         )
         .unwrap();
-        assert!(config.warnings.is_empty());
+        assert!(warnings.is_empty());
         assert_eq!(config.github_host.as_deref(), Some("ghe.example"));
         assert_eq!(config.resolved_forges().len(), 2);
         assert!(config.forge_for_host("github.com").is_none());
         assert!(config.forge_for_host("ghe.example").is_none());
 
-        let bad = Config::parse(
+        let LoadedConfig {
+            config: bad,
+            warnings: bad_warnings,
+        } = Config::parse_loaded(
             r#"
             github_host = "git@invalid"
             [forge.providers."!invalid"]
@@ -4493,13 +5187,16 @@ identity = "someone/else"
         "#,
         )
         .unwrap();
-        assert_eq!(bad.warnings.len(), 3);
+        assert_eq!(bad_warnings.len(), 3);
         assert!(bad.resolved_forges().is_empty());
         assert!(bad.github_host.is_none());
         let wire: Config = serde_json::from_value(serde_json::to_value(bad).unwrap()).unwrap();
         assert!(wire.forge_for_host("github.com").is_none());
 
-        let partial_tls = Config::parse(
+        let LoadedConfig {
+            config: partial_tls,
+            warnings: tls_warnings,
+        } = Config::parse_loaded(
             r#"
             [forge.providers.own]
             kind = "github"
@@ -4509,19 +5206,19 @@ identity = "someone/else"
         "#,
         )
         .unwrap();
-        assert_eq!(partial_tls.warnings.len(), 1);
-        assert!(partial_tls.warnings[0].contains("client_cert and client_key"));
+        assert_eq!(tls_warnings.len(), 1);
+        assert!(tls_warnings[0].contains("client_cert and client_key"));
         let owned = partial_tls.forge_for_host("github.com").unwrap();
         assert_eq!(owned.id.as_str(), "own");
         assert_eq!(
-            owned.tls.unwrap().client_key.unwrap(),
+            owned.connection.tls.unwrap().client_key.unwrap(),
             home_dir().join("work.key")
         );
     }
 
     #[test]
     fn self_hosted_connection_settings_normalize_and_static_credentials_are_redacted() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             r#"
             [forge.providers.work]
             kind = "gitlab"
@@ -4543,23 +5240,29 @@ identity = "someone/else"
         "#,
         )
         .unwrap();
-        assert!(config.warnings.is_empty());
+        assert!(warnings.is_empty());
         let work = config.forge_by_id("work").unwrap();
-        assert_eq!(work.ssh_port, Some(2222));
-        assert_eq!(work.ssh_user.as_deref(), Some("team-git"));
-        assert_eq!(work.web_base_path.as_deref(), Some("/engineering/git"));
+        assert_eq!(work.connection.ssh_port, Some(2222));
+        assert_eq!(work.connection.ssh_user.as_deref(), Some("team-git"));
+        assert_eq!(
+            work.connection.web_base_path.as_deref(),
+            Some("/engineering/git")
+        );
         assert!(!format!("{work:?}").contains("example-private-value"));
         assert!(!serde_json::to_string(&work)
             .unwrap()
             .contains("example-private-value"));
-        let tls = work.tls.unwrap();
+        let tls = work.connection.tls.unwrap();
         assert_eq!(tls.ca_cert.unwrap(), home_dir().join("root-ca.pem"));
         assert_eq!(tls.client_key.unwrap(), home_dir().join("key.pem"));
         assert_eq!(tls.client_cert.unwrap(), Path::new("/certs/cert.pem"));
         let public = config.forge_by_id("public").unwrap();
-        assert_eq!(public.auth.token_env, ["GITHUB_TOKEN", "GH_TOKEN"]);
         assert_eq!(
-            public.auth.token_command,
+            public.connection.auth.token_env,
+            ["GITHUB_TOKEN", "GH_TOKEN"]
+        );
+        assert_eq!(
+            public.connection.auth.token_command,
             ["gh", "auth", "token", "--hostname", "github.com"]
         );
         for setting in [
@@ -4568,12 +5271,15 @@ identity = "someone/else"
             "web_base_path = '/root/../elsewhere'",
             "owners = ['org/sub']",
         ] {
-            let bad = Config::parse(&format!(
+            let LoadedConfig {
+                config: bad,
+                warnings: bad_warnings,
+            } = Config::parse_loaded(&format!(
                 "[forge.providers.test]\nkind = 'gitlab'\nhost = 'git.example'\n{setting}"
             ))
             .unwrap();
             assert!(bad.forge_by_id("test").is_none(), "{setting}");
-            assert_eq!(bad.warnings.len(), 1);
+            assert_eq!(bad_warnings.len(), 1);
         }
     }
 
@@ -4589,9 +5295,10 @@ identity = "someone/else"
             "forge = 'github'\npath = 'a/.GIT'",
             "forge = 'github'\npath = 'a/repo.GIT.git'",
         ] {
-            let config = Config::parse(&format!("[[repo]]\nroot = '/tmp/root'\n{repo}")).unwrap();
+            let LoadedConfig { config, warnings } =
+                Config::parse_loaded(&format!("[[repo]]\nroot = '/tmp/root'\n{repo}")).unwrap();
             assert!(config.repo.is_empty(), "{repo}");
-            assert_eq!(config.warnings.len(), 1, "{repo}");
+            assert_eq!(warnings.len(), 1, "{repo}");
         }
         let config = Config::parse("[[repo]]\ngithub = 'Org/Repo.GIT'").unwrap();
         assert_eq!(config.repo[0].identity(), Some("Org/Repo"));
@@ -4599,7 +5306,7 @@ identity = "someone/else"
 
     #[test]
     fn agent_providers_and_gateway_env_passthrough_parse_cleanly() {
-        let config = Config::parse(
+        let LoadedConfig { config, warnings } = Config::parse_loaded(
             r#"
             [agent]
             default_provider = "claude-corp"
@@ -4628,11 +5335,10 @@ identity = "someone/else"
         )
         .unwrap();
 
-        assert_eq!(config.warnings.len(), 3);
-        assert!(config.warnings.iter().any(|s| s.contains("acp")));
-        assert!(config.warnings.iter().any(|s| s.contains("http_openai")));
-        assert!(config
-            .warnings
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings.iter().any(|s| s.contains("acp")));
+        assert!(warnings.iter().any(|s| s.contains("http_openai")));
+        assert!(warnings
             .iter()
             .any(|s| s.contains("summary_provider") && s.contains("corp-http")));
         assert_eq!(

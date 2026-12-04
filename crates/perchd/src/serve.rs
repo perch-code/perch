@@ -293,7 +293,7 @@ fn serve(idle: Option<Duration>) -> Result<(), Failed> {
     };
     link_for_agents();
     // perchd keeps no settings of its own beyond the engine's.
-    unstarted.start(|_| {});
+    unstarted.start(|_, _| {});
     tracing::info!(socket = %socket.display(), "listening");
     stay_awake();
     let _ = std::fs::remove_file(failed_path());

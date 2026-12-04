@@ -170,7 +170,7 @@ async fn enterprise_mtls_authenticates_the_viewer_and_keeps_its_identity_on_the_
     .unwrap()
     .forge_by_id("work")
     .unwrap();
-    config.tls = Some(ForgeTlsConfig {
+    config.connection.tls = Some(ForgeTlsConfig {
         ca_cert: Some(bundle.clone()),
         client_cert: Some(cert),
         client_key: Some(key),
@@ -195,7 +195,7 @@ async fn enterprise_mtls_authenticates_the_viewer_and_keeps_its_identity_on_the_
     assert!(!asset.client_certificate && !asset.bearer);
 
     let mut anonymous = config.clone();
-    anonymous.tls = Some(ForgeTlsConfig {
+    anonymous.connection.tls = Some(ForgeTlsConfig {
         ca_cert: Some(bundle.clone()),
         ..Default::default()
     });
@@ -231,18 +231,18 @@ async fn sibling_apps_on_one_tls_origin_do_not_receive_the_mounts_identity() {
     std::fs::write(&cert, identity.cert.pem()).unwrap();
     std::fs::write(&key, identity.key_pair.serialize_pem()).unwrap();
     let mut config = Config::default().resolved_forges().remove(0);
-    config.auth = perch_core::ForgeAuthConfig {
+    config.connection.auth = perch_core::ForgeAuthConfig {
         token: Some("private-token".into()),
         ..Default::default()
     };
-    config.access = Some(perch_core::ForgeAccessConfig {
+    config.connection.access = Some(perch_core::ForgeAccessConfig {
         header_name: Some("x-perch-access".into()),
         header_command: vec!["printf".into(), "private-access".into()],
         headers_json_command: vec![],
         ttl_secs: 60,
         remediation: None,
     });
-    config.tls = Some(ForgeTlsConfig {
+    config.connection.tls = Some(ForgeTlsConfig {
         ca_cert: Some(bundle),
         client_cert: Some(cert),
         client_key: Some(key),

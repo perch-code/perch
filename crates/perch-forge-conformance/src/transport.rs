@@ -6,7 +6,8 @@ use std::sync::{
 };
 
 use perch_core::{
-    ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GitProtocol,
+    ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeKind,
+    ForgeRouteConfig, GitProtocol,
 };
 use perch_forge::{Forge, ForgeError};
 use tokio::{
@@ -132,30 +133,31 @@ pub async fn assert_transport_contract<F: Forge>(
     });
     let cfg = ForgeConfig {
         id: ForgeId::new("transport-fixture").unwrap(),
-        kind,
-        host: "forge.example.test".into(),
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        api_url: Some(format!("http://{api_addr}/api")),
-        graphql_url: Some(format!("http://{api_addr}/graphql")),
-        connect_timeout_secs: Some(3),
-        request_timeout_secs: Some(5),
-        git_protocol: GitProtocol::Https,
-        auth: ForgeAuthConfig {
-            token: Some("fixture-secret-primary".into()),
-            ..Default::default()
+        connection: ForgeConnectionConfig {
+            kind,
+            host: "forge.example.test".into(),
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            api_url: Some(format!("http://{api_addr}/api")),
+            graphql_url: Some(format!("http://{api_addr}/graphql")),
+            connect_timeout_secs: Some(3),
+            request_timeout_secs: Some(5),
+            git_protocol: GitProtocol::Https,
+            auth: ForgeAuthConfig {
+                token: Some("fixture-secret-primary".into()),
+                ..Default::default()
+            },
+            access: Some(ForgeAccessConfig {
+                header_name: Some("x-perch-corp".into()),
+                header_command: vec!["printf".into(), "fixture-secret-access".into()],
+                headers_json_command: Vec::new(),
+                ttl_secs: 100,
+                remediation: Some("sign in again".into()),
+            }),
+            tls: None,
         },
-        access: Some(ForgeAccessConfig {
-            header_name: Some("x-perch-corp".into()),
-            header_command: vec!["printf".into(), "fixture-secret-access".into()],
-            headers_json_command: Vec::new(),
-            ttl_secs: 100,
-            remediation: Some("sign in again".into()),
-        }),
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     };
     let forge = build(&cfg).expect("construct adapter using the configured origin");
     // The rate-limit response activates a client-wide cooldown on GitHub.

@@ -4850,28 +4850,35 @@ async fn run(
     // at again.
     let config_file = perch_core::config::config_path();
     let config_stamp = config_file.as_deref().and_then(settings::stamp);
-    let (mut config, config_text, config_error) = match config_file.as_deref().map(settings::read) {
-        Some(Ok((text, config))) => (config, Some(text), None),
-        // The defaults, with the reason on the Settings page.
-        Some(Err(error)) => (Config::load(), None, Some(error)),
-        None => (Config::load(), None, None),
-    };
+    let (mut config, mut warnings, config_text, config_error) =
+        match config_file.as_deref().map(settings::read) {
+            Some(Ok((text, loaded))) => (loaded.config, loaded.warnings, Some(text), None),
+            // The defaults, with the reason on the Settings page.
+            Some(Err(error)) => {
+                let loaded = Config::load_loaded();
+                (loaded.config, loaded.warnings, None, Some(error))
+            }
+            None => {
+                let loaded = Config::load_loaded();
+                (loaded.config, loaded.warnings, None, None)
+            }
+        };
     // A `[[repo]]` with a root and no `github` is whatever its root
     // is, which takes a look at the directory before anything reads the
     // declared list. No token is needed: the scan reads the root's own
     // config and fetches nothing.
-    crate::repos::resolve(&mut config, &perch_git::cmd::Git::new(None)).await;
-    check(&mut config);
+    crate::repos::resolve(&mut config, &mut warnings, &perch_git::cmd::Git::new(None)).await;
+    check(&config, &mut warnings);
     tracing::info!(poll = config.poll_interval_secs, repos = ?config.declared(), "config loaded");
     let settings_file = match (&config_file, config_text, config_error) {
-        (Some(path), Some(text), _) => Some(SettingsFile::read(path, &text, &config)),
+        (Some(path), Some(text), _) => Some(SettingsFile::read(path, &text, &config, &warnings)),
         (Some(path), _, Some(error)) => Some(SettingsFile::broken(path, error)),
         _ => None,
     };
     let settings = Arc::new(settings::Held::new(
         config_stamp,
         config.agent.clone(),
-        &config.warnings,
+        &warnings,
         settings_file.clone(),
         check,
     ));
@@ -4913,7 +4920,7 @@ async fn run(
     // leave crashed work looking active indefinitely.
     let cache = open_cache_for_app(&events);
     tracing::info!(cache = cache.is_some(), "cache opened");
-    for warning in &config.warnings {
+    for warning in &warnings {
         let _ = events.send(Event::Notice(warning.clone()));
     }
     if let Some(cache) = cache.as_ref() {
@@ -7975,7 +7982,12 @@ impl Ctx {
         let spec = if let Some(forge) = state.registry.for_repo(&upstream) {
             forge.change_ref_for_pull(&upstream, pull)
         } else if state.config.forge_for_repo(&upstream).is_some_and(|f| {
-            crate::forges::uses_public_session(&state.config, f.kind, &f.host, &f.id)
+            crate::forges::uses_public_session(
+                &state.config,
+                f.connection.kind,
+                &f.connection.host,
+                &f.id,
+            )
         }) {
             // Public checkouts also work through Git without a GitHub API session.
             perch_core::ChangeRefSpec::github(pull.number, &pull.head_sha)
@@ -16568,6 +16580,7 @@ async fn add_routed_repository(
 
     let reloaded = take_up_config(ctx, path).await;
     let identity = reloaded
+        .config
         .repo
         .iter()
         .find(|entry| {
@@ -16695,14 +16708,13 @@ async fn remove_repository(ctx: &Ctx, identity: &str, path: &Path) -> Result<(),
 /// Take the whole file up again after Add or Remove repository changed
 /// its `[[repo]]` list (see `settings::take_up_whole_config`). A file that
 /// doesn't parse leaves the running config, its one warning saying why.
-async fn take_up_config(ctx: &Ctx, path: &Path) -> Config {
+async fn take_up_config(ctx: &Ctx, path: &Path) -> perch_core::LoadedConfig {
     match settings::take_up_whole_config(ctx, path).await {
-        Ok(config) => config,
-        Err(error) => {
-            let mut config = (*ctx.config()).clone();
-            config.warnings = vec![format!("{} doesn't parse: {error}", path.display())];
-            config
-        }
+        Ok(loaded) => loaded,
+        Err(error) => perch_core::LoadedConfig {
+            config: (*ctx.config()).clone(),
+            warnings: vec![format!("{} doesn't parse: {error}", path.display())],
+        },
     }
 }
 
@@ -17490,9 +17502,14 @@ struct NotificationRoutes {
 impl NotificationRoutes {
     fn new(config: &Config) -> Self {
         let providers = config.resolved_forges();
-        let mut public = providers
-            .iter()
-            .filter(|f| crate::forges::uses_public_session(config, f.kind, &f.host, &f.id));
+        let mut public = providers.iter().filter(|f| {
+            crate::forges::uses_public_session(
+                config,
+                f.connection.kind,
+                &f.connection.host,
+                &f.id,
+            )
+        });
         let ambient = public
             .next()
             .map(|f| f.id.clone())
@@ -17541,7 +17558,12 @@ impl NotificationRoutes {
             }
             None => (thread.id.as_str(), false),
         };
-        let kind = self.providers.iter().find(|p| &p.id == owner)?.kind;
+        let kind = self
+            .providers
+            .iter()
+            .find(|p| &p.id == owner)?
+            .connection
+            .kind;
         let valid = match kind {
             perch_core::ForgeKind::GitHub => {
                 !native.is_empty() && native.bytes().all(|b| b.is_ascii_digit())
@@ -17593,7 +17615,7 @@ impl NotificationRoutes {
                 if thread.is_some() {
                     return None;
                 }
-                let mut candidates = previous.providers.iter().filter(|p| match p.kind {
+                let mut candidates = previous.providers.iter().filter(|p| match p.connection.kind {
                     perch_core::ForgeKind::GitLab => id.starts_with("gl:todo:"),
                     perch_core::ForgeKind::GitHub => {
                         !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
@@ -26491,8 +26513,10 @@ mod tests {
         let mut cache = Cache::open(&dir.join("perch.db"), None).unwrap();
         let knowledge = knowledge::Archive::new(dir.join("store"), dir.join("perch.db"));
         knowledge.watch(&mut cache);
-        let mut config = Config::default();
-        config.repo = repos;
+        let config = Config {
+            repo: repos,
+            ..Default::default()
+        };
         let cache = Some(Arc::new(std::sync::Mutex::new(cache)));
         let events = EventSender::from(events);
         let runs = runs::RunManager::new(
@@ -32407,8 +32431,10 @@ while True:
         )
         .unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut config = Config::default();
-        config.repo = vec![entry];
+        let mut config = Config {
+            repo: vec![entry],
+            ..Default::default()
+        };
         config.agent.binary = agent.to_string_lossy().into_owned();
         ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
         assert!(scan_roots(&ctx).await);
@@ -32503,8 +32529,10 @@ while True:
         )
         .unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut config = Config::default();
-        config.repo = vec![entry];
+        let mut config = Config {
+            repo: vec![entry],
+            ..Default::default()
+        };
         config.agent.binary = agent.to_string_lossy().into_owned();
         ctx.config = Arc::new(std::sync::RwLock::new(Arc::new(config)));
         assert!(scan_roots(&ctx).await);
@@ -39459,9 +39487,9 @@ read eof || true
     fn serve_fixture_git(ctx: &Ctx, repo: &RepoKey, bare: &Path, remote: &Path) {
         let mut cfg = (*ctx.config()).clone();
         if let Some(route) = cfg.forge_for_repo(repo) {
-            if route.git_protocol != perch_core::GitProtocol::Ssh {
+            if route.connection.git_protocol != perch_core::GitProtocol::Ssh {
                 if let Some(provider) = cfg.forge.providers.get_mut(route.id.as_str()) {
-                    provider.git_protocol = perch_core::GitProtocol::Ssh;
+                    provider.connection.git_protocol = perch_core::GitProtocol::Ssh;
                 } else {
                     assert_eq!(repo.host(), "github.com");
                     let ssh = Config::parse(
@@ -40756,17 +40784,18 @@ esac
             perch_core::AgentConfig::default(),
             &[],
             None,
-            |config| config.warnings.push("checked by the app".into()),
+            |_, warnings| warnings.push("checked by the app".into()),
         ));
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "poll_interval_secs = 45\n").unwrap();
         assert!(settings::look_again(&ctx, &config).await);
 
-        assert!(ctx
-            .config()
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(settings_sent(&events)
+            .last()
+            .unwrap()
             .warnings
             .contains(&"checked by the app".to_string()));
-        let events: Vec<Event> = received.try_iter().collect();
         assert!(events
             .iter()
             .any(|e| matches!(e, Event::Notice(m) if m == "checked by the app")));
@@ -40854,7 +40883,7 @@ esac
                 ],
             );
 
-            let config = Config::parse(&format!(
+            let loaded = Config::parse_loaded(&format!(
                 r#"
                 [forge.providers.corp]
                 kind = "github"
@@ -40871,7 +40900,8 @@ esac
                 "#
             ))
             .unwrap();
-            assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            let config = loaded.config;
             let (ctx, received) = ctx_declaring(dir.path(), &nowhere(), vec![]);
             ctx.replace_config(config);
             let key = RepoKey::new(host, path).unwrap();
@@ -41422,7 +41452,14 @@ esac
             3
         );
         let mut replacement = (*ctx.config()).clone();
-        replacement.forge.providers.get_mut("a").unwrap().auth.token = Some("account-a2".into());
+        replacement
+            .forge
+            .providers
+            .get_mut("a")
+            .unwrap()
+            .connection
+            .auth
+            .token = Some("account-a2".into());
         ctx.replace_config(replacement);
         ctx.want_repo_avatars(Some(&"other/project".parse().unwrap()), [avatar_url]);
         let Event::Avatar { bytes, .. } = next_media().await else {
@@ -43787,7 +43824,13 @@ esac
         let token_path = dir.path().join("rotating-token");
         std::fs::write(&token_path, "author").unwrap();
         let mut dynamic = config("unused");
-        let auth = &mut dynamic.forge.providers.get_mut("work").unwrap().auth;
+        let auth = &mut dynamic
+            .forge
+            .providers
+            .get_mut("work")
+            .unwrap()
+            .connection
+            .auth;
         auth.token = None;
         auth.token_command = vec!["cat".into(), token_path.to_str().unwrap().into()];
         ctx.replace_config(dynamic);
@@ -43929,7 +43972,13 @@ esac
             .any(|p| p == "/repos/a/b/pulls/7"));
 
         let mut broken = config;
-        broken.forge.providers.get_mut("work").unwrap().api_url = Some("invalid-url".into());
+        broken
+            .forge
+            .providers
+            .get_mut("work")
+            .unwrap()
+            .connection
+            .api_url = Some("invalid-url".into());
         ctx.replace_config(broken);
         // A credential refresh begun before Settings changed may finish afterward.
         ctx.set_session(Some(ambient_session));

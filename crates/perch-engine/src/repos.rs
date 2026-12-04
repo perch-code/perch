@@ -18,7 +18,7 @@ use perch_git::cmd::Git;
 /// scan for a base branch. If its remotes cannot be read, keep the local
 /// entry in the sidebar and record a warning. Deduplicate entries after
 /// resolution so an explicit declaration and its checkout share one row.
-pub async fn resolve(config: &mut Config, git: &Git) {
+pub async fn resolve(config: &mut Config, warnings: &mut Vec<String>, git: &Git) {
     let (registry, _) = crate::forges::build_registry(config, None);
     for entry in config.repo.iter_mut().filter(|r| !r.is_resolved()) {
         // `parse` keeps no entry with neither `github` nor root, so an
@@ -36,7 +36,7 @@ pub async fn resolve(config: &mut Config, git: &Git) {
                 entry.resolve(resolved);
             }
             Err(e) => {
-                config.warnings.push(format!(
+                warnings.push(format!(
                     "config.toml: {} could not be read ({e}); {} is taken as a local repository",
                     root.display(),
                     entry.display_name()
@@ -45,7 +45,7 @@ pub async fn resolve(config: &mut Config, git: &Git) {
             }
         }
     }
-    config.drop_repeated_identities();
+    config.drop_repeated_identities(warnings);
 }
 
 /// Identify a checkout remote using the configured forge endpoints.
@@ -93,10 +93,10 @@ fn configured_repository(
     let mut matches = Vec::new();
     for provider in providers {
         let Some(endpoint) = perch_forge::GitRemoteUrls::new(
-            &provider.host,
-            provider.web_base_path.as_deref(),
-            provider.ssh_user.as_deref(),
-            provider.ssh_port,
+            &provider.connection.host,
+            provider.connection.web_base_path.as_deref(),
+            provider.connection.ssh_user.as_deref(),
+            provider.connection.ssh_port,
         ) else {
             continue;
         };
@@ -105,7 +105,7 @@ fn configured_repository(
                 matches.push((
                     path.len(),
                     provider,
-                    perch_forge::web::repository(&endpoint, provider.kind, url),
+                    perch_forge::web::repository(&endpoint, provider.connection.kind, url),
                 ));
             }
         } else if let Some(key) = endpoint.parse_remote_url(typed, "") {
@@ -152,7 +152,7 @@ pub fn repo_source_for(
     // Try canonical identities before interpreting remote URLs.
     let qualified = RepoKey::parse_canonical(typed)
         .ok()
-        .filter(|key| providers.iter().any(|provider| provider.host == key.host()));
+        .filter(|key| providers.iter().any(|provider| provider.connection.host == key.host()));
     let explicit = if qualified.is_some() || typed.contains("://") {
         None
     } else {
@@ -168,7 +168,7 @@ pub fn repo_source_for(
     };
     let (key, provider, id) = if let Some((provider, path)) = explicit {
         (
-            RepoKey::new(&provider.host, path).map_err(|e| e.to_string())?,
+            RepoKey::new(&provider.connection.host, path).map_err(|e| e.to_string())?,
             provider.clone(),
             Some(provider.id.clone()),
         )
@@ -183,12 +183,12 @@ pub fn repo_source_for(
             .ok_or_else(|| format!("No forge configured for {key}"))?;
         (key, provider, None)
     };
-    if provider.kind == ForgeKind::GitLab
+    if provider.connection.kind == ForgeKind::GitLab
         && !perch_forge::preview::is_gitlab_project_path(key.path())
     {
         return Err("Enter a GitLab project path or clone URL".into());
     }
-    if provider.kind == ForgeKind::GitHub {
+    if provider.connection.kind == ForgeKind::GitHub {
         let valid_owner = key.namespace().is_some_and(|owner| {
             !owner.starts_with('-')
                 && owner
@@ -206,7 +206,7 @@ pub fn repo_source_for(
         }
     }
     if matches!(
-        provider.kind,
+        provider.connection.kind,
         ForgeKind::BitbucketCloud | ForgeKind::BitbucketDataCenter
     ) && key.path().split('/').count() != 2
     {
@@ -214,7 +214,7 @@ pub fn repo_source_for(
             "A Bitbucket repository requires a workspace or project and a repository name".into(),
         );
     }
-    if provider.kind == ForgeKind::Local {
+    if provider.connection.kind == ForgeKind::Local {
         return Err("Enter the local checkout's folder path".into());
     }
     // Cloned to its name under clone_root, a dot-prefixed repository could
@@ -231,9 +231,15 @@ pub fn repo_source_for(
 /// `Config::load()` with every entry resolved, for a caller already on a
 /// runtime.
 pub async fn load_resolved_async() -> Config {
-    let mut config = Config::load();
-    resolve(&mut config, &Git::new(None)).await;
-    config
+    load_resolved_loaded_async().await.config
+}
+
+/// `Config::load_loaded()` with every entry resolved, preserving load and
+/// resolution warnings for callers such as `--scan`.
+pub async fn load_resolved_loaded_async() -> perch_core::LoadedConfig {
+    let mut loaded = Config::load_loaded();
+    resolve(&mut loaded.config, &mut loaded.warnings, &Git::new(None)).await;
+    loaded
 }
 
 #[cfg(test)]
@@ -524,8 +530,9 @@ web_base_path = "/dev"
         );
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
         config.repo = vec![roots_only(&plain), roots_only(&forked)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None)).await;
 
         assert_eq!(config.declared(), ["local/notes", "them/project"]);
         assert!(config.is_declared("LOCAL/notes"));
@@ -534,7 +541,7 @@ web_base_path = "/dev"
             "fork",
             "the name is still the root's, as it was before the scan"
         );
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[tokio::test]
@@ -544,16 +551,17 @@ web_base_path = "/dev"
         std::fs::create_dir_all(&not_git).unwrap();
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
         config.repo = vec![roots_only(&not_git)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None)).await;
 
         assert_eq!(
             config.declared(),
             ["local/plain-dir"],
             "still there, so the sidebar can name it"
         );
-        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
-        let warning = &config.warnings[0];
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
         assert!(warning.starts_with("config.toml: "), "{warning}");
         assert!(warning.contains("plain-dir"), "names the root: {warning}");
         assert!(warning.contains("local"), "{warning}");
@@ -581,11 +589,12 @@ web_base_path = "/dev"
         );
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
         config.repo = vec![roots_only(&repo)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None)).await;
 
         assert_eq!(config.declared(), ["acme/widgets"]);
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[tokio::test]
@@ -604,15 +613,16 @@ web_base_path = "/dev"
         );
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
         config.repo = vec![github("them/project"), roots_only(&clone)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None)).await;
 
         assert_eq!(config.declared(), ["them/project"]);
-        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            config.warnings[0].contains("already declares"),
+            warnings[0].contains("already declares"),
             "{}",
-            config.warnings[0]
+            warnings[0]
         );
     }
 }
