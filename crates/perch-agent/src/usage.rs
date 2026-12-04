@@ -1,6 +1,6 @@
 //! How much of their plan's limits the reader has used, per CLI.
 //!
-//! One board across CLIs. `claude -p /usage` and `agy -p /usage` print
+//! One board across CLIs. `claude -p /usage` and `agy usage --json` print
 //! Claude Code's and Gemini's limits as data without calling a model;
 //! `codex app-server` answers `account/rateLimits/read` without starting a
 //! thread. All are asked on a timer. And every run Perch starts for Claude
@@ -518,10 +518,15 @@ fn codex_window(minutes: Option<u64>) -> (String, String) {
     }
 }
 
-/// The `/usage` command's report from `agy -p /usage --output-format json`
-/// (or the `command_result` line of `--output-format stream-json`). Only
-/// the Gemini Models group is taken; third-party model groups are ignored.
+/// Read the Gemini Models group from the `agy usage --json` report.
 pub fn from_gemini_report(line: &Value) -> Option<Usage> {
+    if line
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| !status.eq_ignore_ascii_case("SUCCESS"))
+    {
+        return None;
+    }
     if line.pointer("/command/name").and_then(Value::as_str) != Some("usage") {
         return None;
     }
@@ -555,7 +560,9 @@ pub fn from_gemini_report(line: &Value) -> Option<Usage> {
                 resets_at: bucket
                     .get("reset_time")
                     .and_then(Value::as_str)
-                    .and_then(|at| at.parse().ok()),
+                    .and_then(|at| at.parse::<Timestamp>().ok())
+                    // Antigravity emits the Unix epoch when a bucket is untouched.
+                    .filter(|at| at.as_second() > 0),
             })
         })
         .collect();
@@ -787,8 +794,7 @@ async fn read_codex_with_env(
     answer
 }
 
-/// Ask Antigravity (`agy`) for `/usage`. A local command: no model is called
-/// and nothing is billed.
+/// Read Antigravity's plan limits with `agy usage --json`.
 pub async fn read_gemini(binary: &Path, cwd: &Path) -> Result<Usage, String> {
     read_gemini_with_env(binary, cwd, &crate::ResolvedAgentEnv::default()).await
 }
@@ -800,22 +806,71 @@ async fn read_gemini_with_env(
 ) -> Result<Usage, String> {
     let mut command = Command::new(binary);
     command
-        .args(["-p", "/usage", "--output-format", "json"])
+        .args(["usage", "--json"])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     env.apply_for(Backend::Gemini, &mut command);
     let output = tokio::time::timeout(POLL_TIMEOUT, command.output())
         .await
         .map_err(|_| "Gemini took too long to report usage".to_string())?
         .map_err(|e| format!("could not run {}: {e}", binary.display()))?;
-    String::from_utf8_lossy(&output.stdout)
+    if !output.status.success() {
+        return Err(gemini_usage_failure(output.status, &output.stderr));
+    }
+    parse_gemini_output(&output.stdout)
+}
+
+fn gemini_usage_failure(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let detail = text
         .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|line| from_gemini_report(&line))
-        .ok_or_else(|| "Gemini reported no plan usage".to_string())
+        .map(str::trim)
+        .find_map(|line| {
+            line.strip_prefix("Error:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            text.lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        });
+    match detail {
+        Some(detail) => format!("agy usage --json failed: {detail}"),
+        None => format!("agy usage --json failed with {status}"),
+    }
+}
+
+fn parse_gemini_output(stdout: &[u8]) -> Result<Usage, String> {
+    if stdout.trim_ascii().is_empty() {
+        return Err("Gemini reported no plan usage".to_string());
+    }
+    match serde_json::from_slice::<Value>(stdout) {
+        Ok(report) => {
+            from_gemini_report(&report).ok_or_else(|| "Gemini reported no plan usage".to_string())
+        }
+        Err(err) => {
+            let mut saw_json = false;
+            for line in String::from_utf8_lossy(stdout).lines() {
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                saw_json = true;
+                if let Some(usage) = from_gemini_report(&value) {
+                    return Ok(usage);
+                }
+            }
+            if saw_json {
+                Err("Gemini reported no plan usage".to_string())
+            } else {
+                Err(format!("could not parse agy usage --json output: {err}"))
+            }
+        }
+    }
 }
 
 // A run can outlive its gateway configuration. Each backend's watch version
@@ -1283,5 +1338,170 @@ mod tests {
         );
         assert!(from_gemini_report(&third_party_only).is_none());
         assert!(from_gemini_report(&v(r#"{"command":{"name":"credits","data":{}}}"#)).is_none());
+
+        // Antigravity reports the Unix epoch when a bucket has not been used yet.
+        let untouched = from_gemini_report(&v(
+            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(keys(&untouched), [("session", "5-hour", 0.0)]);
+        assert_eq!(untouched.windows[0].resets_at, None);
+
+        let failed_status = v(
+            r#"{"status":"ERROR","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5}]}]}}}"#,
+        );
+        assert!(from_gemini_report(&failed_status).is_none());
+    }
+
+    /// Writes a fake CLI script at `dir/name`, and returns once it can be run.
+    ///
+    /// On Linux a file open for writing can't be executed ("Text file busy"),
+    /// and a process another test forks while the script is being written
+    /// holds the write handle until it execs. So the script is run once with
+    /// `PERCH_FAKE_PROBE` set, which ends it at once, until that works.
+    fn fake_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nif [ -n \"$PERCH_FAKE_PROBE\" ]; then exit 0; fi\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&path)
+                .env("PERCH_FAKE_PROBE", "1")
+                .status()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => {
+                    assert!(result.unwrap().success());
+                    return path;
+                }
+            }
+        }
+        panic!("{} stayed busy", path.display());
+    }
+
+    #[tokio::test]
+    async fn read_gemini_runs_agy_usage_json_and_handles_output_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let good = fake_binary(
+            dir.path(),
+            "agy-good",
+            &format!(
+                r#"if [ "$#" -ne 2 ] || [ "$1" != "usage" ] || [ "$2" != "--json" ]; then
+    echo "wrong args: $*" >&2
+    exit 9
+fi
+cat <<'EOF'
+{GEMINI_REPORT}
+EOF"#
+            ),
+        );
+        let usage = read_gemini(&good, dir.path()).await.unwrap();
+        assert_eq!(
+            keys(&usage),
+            [("session", "5-hour", 3.0), ("weekly", "Weekly", 16.0)]
+        );
+
+        let pretty = serde_json::to_string_pretty(&v(GEMINI_REPORT)).unwrap();
+        let pretty_bin = fake_binary(
+            dir.path(),
+            "agy-pretty",
+            &format!("cat <<'EOF'\n{pretty}\nEOF"),
+        );
+        let usage = read_gemini(&pretty_bin, dir.path()).await.unwrap();
+        assert_eq!(
+            keys(&usage),
+            [("session", "5-hour", 3.0), ("weekly", "Weekly", 16.0)]
+        );
+
+        let noisy = fake_binary(
+            dir.path(),
+            "agy-noisy",
+            &format!("echo 'Checking quota...'\ncat <<'EOF'\n{GEMINI_REPORT}\nEOF"),
+        );
+        let usage = read_gemini(&noisy, dir.path()).await.unwrap();
+        assert_eq!(
+            keys(&usage),
+            [("session", "5-hour", 3.0), ("weekly", "Weekly", 16.0)]
+        );
+
+        let env_bin = fake_binary(
+            dir.path(),
+            "agy-env",
+            &format!(
+                r#"if [ "$PERCH_TEST_USAGE_ENV" != "present" ]; then
+    echo "Error: missing env" >&2
+    exit 1
+fi
+cat <<'EOF'
+{GEMINI_REPORT}
+EOF"#
+            ),
+        );
+        let mut env_cfg = crate::AgentEnvConfig::default();
+        env_cfg
+            .env
+            .insert("PERCH_TEST_USAGE_ENV".into(), "present".into());
+        let env = env_cfg.resolve_async().await.unwrap();
+        let usage = read_gemini_with_env(&env_bin, dir.path(), &env)
+            .await
+            .unwrap();
+        assert_eq!(
+            keys(&usage),
+            [("session", "5-hour", 3.0), ("weekly", "Weekly", 16.0)]
+        );
+
+        let signed_out = fake_binary(
+            dir.path(),
+            "agy-signed-out",
+            r#"echo 'Error: Please sign in to view account usage.' >&2
+echo 'Extra help line' >&2
+exit 1"#,
+        );
+        let err = read_gemini(&signed_out, dir.path()).await.unwrap_err();
+        assert_eq!(
+            err,
+            "agy usage --json failed: Please sign in to view account usage."
+        );
+
+        let plain_fail = fake_binary(
+            dir.path(),
+            "agy-plain-fail",
+            "echo 'unknown command usage' >&2\nexit 2",
+        );
+        let err = read_gemini(&plain_fail, dir.path()).await.unwrap_err();
+        assert_eq!(err, "agy usage --json failed: unknown command usage");
+
+        let silent_fail = fake_binary(dir.path(), "agy-silent-fail", "exit 2");
+        let err = read_gemini(&silent_fail, dir.path()).await.unwrap_err();
+        assert!(err.starts_with("agy usage --json failed with "), "{err}");
+
+        let empty = fake_binary(dir.path(), "agy-empty", "");
+        let err = read_gemini(&empty, dir.path()).await.unwrap_err();
+        assert_eq!(err, "Gemini reported no plan usage");
+
+        let noisy_other_json = fake_binary(
+            dir.path(),
+            "agy-noisy-other",
+            r#"echo 'Checking quota...'
+echo '{"command":{"name":"credits","data":{}}}'"#,
+        );
+        let err = read_gemini(&noisy_other_json, dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Gemini reported no plan usage");
+
+        let garbage = fake_binary(dir.path(), "agy-garbage", "echo 'not json'");
+        let err = read_gemini(&garbage, dir.path()).await.unwrap_err();
+        assert!(
+            err.starts_with("could not parse agy usage --json output: "),
+            "{err}"
+        );
     }
 }
