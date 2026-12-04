@@ -298,24 +298,6 @@ impl CommentMessage {
 /// no commit is anchored at `fallback_head_sha`. What GitHub says of the
 /// thread's state wins; without it, a root with no head line is outdated
 /// and nothing is resolved.
-fn review_comment_ref<'a>(
-    discussion: &'a Discussion,
-    c: &ReviewComment,
-) -> Option<&'a crate::CommentRef> {
-    (!c.node_id.is_empty())
-        .then(|| discussion.comment_refs.get(&c.node_id))
-        .flatten()
-        .or_else(|| {
-            discussion.comment_refs.values().find(|r| {
-                r.native_id == Some(c.id)
-                    && matches!(
-                        r.kind,
-                        crate::CommentKind::Line | crate::CommentKind::FileComment
-                    )
-            })
-        })
-}
-
 fn comment_row_id(item_id: &str, remote_id: Option<&crate::RemoteId>, fallback_id: u64) -> String {
     match remote_id {
         Some(id) => remote_row_id(item_id, id),
@@ -352,8 +334,7 @@ pub fn project_review_threads(
         .iter()
         .filter(|c| root_of(c) == c.id)
         .map(|root| {
-            let root_ref = review_comment_ref(discussion, root);
-            let root_remote_id = root_ref.map(|r| r.comment_id.clone());
+            let root_remote_id = root.remote_id.clone();
             let thread_id = comment_row_id(item_id, root_remote_id.as_ref(), root.id);
             root_row_ids.insert(root.id, (thread_id.clone(), root_remote_id.clone()));
 
@@ -390,32 +371,22 @@ pub fn project_review_threads(
                     },
                 }
             });
-            let mut message = remote_message(discussion, item_id, &thread_id, root);
+            let mut message = remote_message(item_id, &thread_id, root);
             if let Some((_, body)) = &on_file {
                 message.body = body.to_string();
             }
-            let reply_handle = root_ref
-                .and_then(|r| r.discussion.as_ref())
-                .and_then(|d| {
-                    d.handle.clone().or_else(|| {
-                        d.discussion_id
-                            .as_ref()
-                            .map(|id| crate::RemoteHandle::new(id.as_str()))
-                    })
-                })
-                .or_else(|| {
-                    root_remote_id
-                        .as_ref()
-                        .map(|id| crate::RemoteHandle::new(id.as_str()))
-                });
+            let reply_handle = state.and_then(|s| s.handle.clone()).or_else(|| {
+                root_remote_id
+                    .as_ref()
+                    .map(|id| crate::RemoteHandle::new(id.as_str()))
+            });
             let remote = match (root_remote_id, reply_handle) {
                 (Some(id), Some(reply_handle)) => Some(RemoteThread {
                     id: id.clone(),
                     root_comment_id: id,
                     reply_handle,
                     remote_state: state.map(|s| ThreadRemoteState {
-                        resolve_handle: (!s.node_id.is_empty())
-                            .then(|| crate::RemoteHandle::new(&s.node_id)),
+                        resolve_handle: s.handle.clone(),
                         outdated: s.outdated,
                         resolved: s.resolved,
                         can_resolve: s.can_resolve,
@@ -441,8 +412,7 @@ pub fn project_review_threads(
         let root = root_of(c);
         if let Some((thread_id, _)) = root_row_ids.get(&root) {
             if let Some(t) = threads.iter_mut().find(|t| &t.id == thread_id) {
-                t.messages
-                    .push(remote_message(discussion, item_id, thread_id, c));
+                t.messages.push(remote_message(item_id, thread_id, c));
             }
         }
     }
@@ -462,60 +432,29 @@ fn project_conversation_threads(
     item: &str,
     threads: &mut Vec<CommentThread>,
 ) {
-    let mut conversations = std::collections::BTreeMap::new();
-    for note in &discussion.comments {
-        let Some(target) = discussion.comment_refs.get(&note.node_id) else {
-            continue;
-        };
-        let Some(handle) = target.discussion.as_ref() else {
-            continue;
-        };
-        if target.kind != crate::CommentKind::Conversation
-            || target.subject != handle.subject
-            || target.native_id.is_some_and(|id| id != note.id)
-        {
-            continue;
-        }
-        if let Some(root) = handle.root_comment_id {
-            conversations
-                .entry(root)
-                .or_insert_with(Vec::new)
-                .push((note, target, handle));
-        }
-    }
     for state in &discussion.review_threads {
-        let Some(notes) = conversations.remove(&state.root_comment_id) else {
-            continue;
-        };
-        let Some(&(root, root_target, handle)) = notes
+        let Some(root) = discussion
+            .comments
             .iter()
-            .find(|(note, _, _)| note.id == state.root_comment_id)
+            .find(|note| note.id == state.root_comment_id)
         else {
             continue;
         };
-        let Some(remote_disc) = handle.discussion_id.as_ref() else {
+        let Some(root_remote_id) = root.remote_id.clone().or_else(|| state.remote_id.clone())
+        else {
             continue;
         };
-        let state_match = handle
-            .handle
-            .as_ref()
-            .map(crate::RemoteHandle::as_str)
-            .unwrap_or_else(|| remote_disc.as_str());
-        if !state.node_id.is_empty() && state.node_id != state_match {
-            continue;
-        }
-        let thread_id = remote_row_id(item, &root_target.comment_id);
-        let reply_handle = handle
+        let reply_handle = state
             .handle
             .clone()
-            .unwrap_or_else(|| crate::RemoteHandle::new(remote_disc.as_str()));
+            .unwrap_or_else(|| crate::RemoteHandle::new(root_remote_id.as_str()));
+        let thread_id = remote_row_id(item, &root_remote_id);
         let remote = RemoteThread {
-            id: root_target.comment_id.clone(),
-            root_comment_id: root_target.comment_id.clone(),
+            id: root_remote_id.clone(),
+            root_comment_id: root_remote_id.clone(),
             reply_handle,
             remote_state: Some(ThreadRemoteState {
-                resolve_handle: (!state.node_id.is_empty())
-                    .then(|| crate::RemoteHandle::new(&state.node_id)),
+                resolve_handle: state.handle.clone(),
                 outdated: false,
                 resolved: state.resolved,
                 can_resolve: state.can_resolve,
@@ -539,29 +478,34 @@ fn project_conversation_threads(
                 threads.last_mut().unwrap()
             }
         };
-        for (note, target, note_handle) in notes {
-            if note_handle != handle
-                || thread
-                    .messages
-                    .iter()
-                    .any(|m| m.remote_id.as_ref() == Some(&target.comment_id))
+        for note in discussion
+            .comments
+            .iter()
+            .filter(|note| note.id == state.root_comment_id || state.note_ids.contains(&note.id))
+        {
+            let Some(note_remote_id) = note.remote_id.clone() else {
+                continue;
+            };
+            if thread
+                .messages
+                .iter()
+                .any(|m| m.remote_id.as_ref() == Some(&note_remote_id))
             {
                 continue;
             }
-            let message_handle = if !note.node_id.is_empty() {
-                Some(crate::RemoteHandle::new(&note.node_id))
-            } else {
-                Some(crate::RemoteHandle::new(target.comment_id.as_str()))
-            };
+            let message_handle = note
+                .handle
+                .clone()
+                .or_else(|| Some(crate::RemoteHandle::new(note_remote_id.as_str())));
             let message = CommentMessage {
-                id: remote_row_id(item, &target.comment_id),
+                id: remote_row_id(item, &note_remote_id),
                 thread_id: thread_id.clone(),
                 origin: ThreadOrigin::Remote,
                 author: Author::RemoteUser(note.user.clone()),
                 body: note.body.clone(),
                 created_at: note.created_at,
                 run: None,
-                remote_id: Some(target.comment_id.clone()),
+                remote_id: Some(note_remote_id),
                 handle: message_handle,
                 html_url: Some(note.html_url.clone()).filter(|url| !url.is_empty()),
                 diff_hunk: None,
@@ -667,21 +611,13 @@ pub fn remote_row_id(item_id: &str, remote_id: &crate::RemoteId) -> String {
     }
 }
 
-fn remote_message(
-    discussion: &Discussion,
-    item_id: &str,
-    thread_id: &str,
-    c: &ReviewComment,
-) -> CommentMessage {
-    let comment_ref = review_comment_ref(discussion, c);
-    let remote_id = comment_ref.map(|r| r.comment_id.clone());
-    let handle = (!c.node_id.is_empty())
-        .then(|| crate::RemoteHandle::new(&c.node_id))
-        .or_else(|| {
-            remote_id
-                .as_ref()
-                .map(|id| crate::RemoteHandle::new(id.as_str()))
-        });
+fn remote_message(item_id: &str, thread_id: &str, c: &ReviewComment) -> CommentMessage {
+    let remote_id = c.remote_id.clone();
+    let handle = c.handle.clone().or_else(|| {
+        remote_id
+            .as_ref()
+            .map(|id| crate::RemoteHandle::new(id.as_str()))
+    });
     CommentMessage {
         id: comment_row_id(item_id, remote_id.as_ref(), c.id),
         thread_id: thread_id.to_string(),
@@ -1486,7 +1422,8 @@ mod tests {
     fn comment(id: u64, reply_to: Option<u64>, at_s: &str) -> ReviewComment {
         ReviewComment {
             id,
-            node_id: format!("PRRC_{id}"),
+            remote_id: Some(crate::RemoteId::new(format!("test:rc:{id}"))),
+            handle: Some(crate::RemoteHandle::new(format!("PRRC_{id}"))),
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
             user: format!("u{id}"),
@@ -1512,38 +1449,8 @@ mod tests {
     }
 
     fn discussion(comments: Vec<ReviewComment>) -> Discussion {
-        let subject = crate::SubjectKey::new(
-            crate::RepoKey::github("a/b").unwrap(),
-            crate::items::SubjectKind::PullRequest,
-            1,
-        );
-        let roots = crate::discussion::review_comment_roots(&comments);
-        let mut comment_refs = std::collections::BTreeMap::new();
-        for c in &comments {
-            let root = roots[&c.id];
-            comment_refs.insert(
-                c.node_id.clone(),
-                crate::CommentRef {
-                    subject: subject.clone(),
-                    kind: if c.line.or(c.original_line).is_some() {
-                        crate::CommentKind::Line
-                    } else {
-                        crate::CommentKind::FileComment
-                    },
-                    comment_id: crate::RemoteId::new(format!("test:rc:{}", c.id)),
-                    native_id: Some(c.id),
-                    discussion: Some(crate::DiscussionHandle {
-                        subject: subject.clone(),
-                        discussion_id: Some(crate::RemoteId::new(format!("test:rc:{root}"))),
-                        root_comment_id: Some(root),
-                        handle: Some(crate::RemoteHandle::new(format!("test:rc:{root}"))),
-                    }),
-                },
-            );
-        }
         Discussion {
             review_comments: comments,
-            comment_refs,
             ..Discussion::default()
         }
     }
@@ -1628,7 +1535,8 @@ mod tests {
         d.reviews = vec![crate::discussion::Review {
             viewer_can_update: false,
             id: 10,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "me".into(),
             user_avatar_url: String::new(),
             body: String::new(),
@@ -1692,15 +1600,19 @@ mod tests {
         let mut d = discussion(vec![root, comment(2, None, "2026-09-16T11:39:00Z")]);
         d.review_threads = vec![
             crate::discussion::ReviewThreadState {
-                node_id: "PRRT_1".into(),
+                remote_id: Some(crate::RemoteId::new("test:rc:1")),
+                handle: Some(crate::RemoteHandle::new("PRRT_1")),
                 root_comment_id: 1,
+                note_ids: Vec::new(),
                 resolved: true,
                 outdated: false,
                 can_resolve: true,
             },
             crate::discussion::ReviewThreadState {
-                node_id: "PRRT_2".into(),
+                remote_id: Some(crate::RemoteId::new("test:rc:2")),
+                handle: Some(crate::RemoteHandle::new("PRRT_2")),
                 root_comment_id: 2,
+                note_ids: Vec::new(),
                 resolved: false,
                 outdated: true,
                 can_resolve: false,

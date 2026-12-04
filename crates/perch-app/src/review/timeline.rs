@@ -335,16 +335,13 @@ fn cut(line: &str) -> String {
     line.chars().take(FIRST_LINE_CHARS).collect()
 }
 
-/// Older message rows store a GitHub node without its provider prefix. A
-/// bare database number or REST ID cannot distinguish the comment tables.
+/// A comment's opaque handle or qualified remote ID, excluding empty strings,
+/// REST fallback placeholders, and bare numeric database IDs.
 fn comment_node(identity: &str) -> Option<&str> {
-    let node = match identity.strip_prefix("gh:node:") {
-        Some(raw) if raw.contains(':') => return None,
-        Some(raw) => raw,
-        None => identity,
-    };
-    (!node.is_empty() && !node.starts_with("gh:rest:") && !node.bytes().all(|b| b.is_ascii_digit()))
-        .then_some(node)
+    (!identity.is_empty()
+        && !identity.starts_with("gh:rest:")
+        && !identity.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(identity)
 }
 
 /// The cards for one item, sorted. A pull request's description comes
@@ -366,13 +363,21 @@ pub fn timeline<'a>(
         (Some(_), _) => cards.push(Card::Description {
             at: discussion.and_then(|d| d.opened_at),
             body: discussion.map(|d| d.body.clone()).unwrap_or_default(),
-            node_id: discussion.map(|d| d.node_id.clone()).unwrap_or_default(),
+            node_id: discussion
+                .and_then(Discussion::target_key)
+                .map(str::to_owned)
+                .unwrap_or_default(),
             editable: discussion.is_some_and(|d| d.viewer_can_update),
         }),
         (None, Some((issue, _, _))) => cards.push(Card::Description {
             at: issue.created_at,
             body: issue.body.clone(),
-            node_id: issue.node_id.clone(),
+            node_id: issue
+                .handle
+                .as_ref()
+                .map(|h| h.as_str().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| issue.node_id.clone()),
             editable: issue.viewer_can_update,
         }),
         (None, None) => {}
@@ -399,7 +404,14 @@ pub fn timeline<'a>(
         cards.push(Card::Thread(thread.clone()));
     }
     let unthreaded = |c: &&IssueComment| {
-        comment_node(&c.node_id).is_none_or(|node| !threaded_nodes.contains(node))
+        ![
+            c.handle.as_ref().map(perch_core::RemoteHandle::as_str),
+            c.remote_id.as_ref().map(perch_core::RemoteId::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(comment_node)
+        .any(|node| threaded_nodes.contains(node))
     };
     if let Some(d) = discussion {
         cards.extend(
@@ -551,7 +563,8 @@ pub(crate) mod tests {
     fn discussion(reviews: Vec<Review>, review_comments: Vec<ReviewComment>) -> Discussion {
         Discussion {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             opened_at: Some(at("2026-09-14T14:02:00Z")),
             body: "The description.".into(),
@@ -560,13 +573,13 @@ pub(crate) mod tests {
             review_comments,
             events: vec![],
             review_threads: Vec::new(),
-            comment_refs: Default::default(),
         }
     }
 
     fn comment(id: u64, when: &str, body: &str) -> IssueComment {
         IssueComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id,
             user: "chris".into(),
@@ -583,7 +596,8 @@ pub(crate) mod tests {
     pub(crate) fn review(id: u64, state: &str, body: &str, when: Option<&str>) -> Review {
         Review {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id,
             user: "chris".into(),
@@ -603,7 +617,8 @@ pub(crate) mod tests {
         body: &str,
     ) -> ReviewComment {
         ReviewComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id,
             pull_request_review_id: review,
@@ -770,7 +785,7 @@ pub(crate) mod tests {
             (32, "", "legacy comment with no node"),
         ] {
             let mut note = comment(id, when, body);
-            note.node_id = node.into();
+            note.handle = (!node.is_empty()).then(|| perch_core::RemoteHandle::new(node));
             d.comments.push(note);
         }
         let threads = [thread];
@@ -801,18 +816,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_legacy_github_node_matches_its_qualified_spelling() {
+    fn remote_comment_matching_handle_or_id_deduplicates_without_stripping() {
         let when = "2026-09-16T11:00:00Z";
         let mut t = thread("legacy", when, when, "conversation");
         t.messages[0].origin = ThreadOrigin::Remote;
         t.messages[0].handle = Some(perch_core::RemoteHandle::new("IC_32"));
         let mut d = discussion(vec![], vec![]);
-        let mut note = comment(32, when, "conversation");
-        note.node_id = "gh:node:IC_32".into();
-        d.comments.push(note);
+        let mut unstripped = comment(32, when, "not stripped");
+        unstripped.handle = Some(perch_core::RemoteHandle::new("gh:node:IC_32"));
+        d.comments.push(unstripped);
+        let mut matched = comment(33, when, "conversation");
+        matched.handle = Some(perch_core::RemoteHandle::new("IC_32"));
+        d.comments.push(matched);
         assert_eq!(
             kinds(&timeline(Some(&pull()), Some(&d), None, &[], &[t])),
-            ["description", "thread"]
+            ["description", "comment", "thread"]
         );
     }
 

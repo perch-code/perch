@@ -2791,9 +2791,18 @@ impl ReviewState {
 
     /// An issue's reactions: the body's and each comment's.
     pub fn install_issue_reactions(&self, issue: &Issue, comments: &[IssueComment]) {
+        let body_key = issue
+            .handle
+            .as_ref()
+            .map(perch_core::RemoteHandle::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(issue.node_id.as_str());
         self.install_reactions(
-            std::iter::once((issue.node_id.as_str(), &issue.reactions))
-                .chain(comments.iter().map(|c| (c.node_id.as_str(), &c.reactions))),
+            std::iter::once((body_key, &issue.reactions)).chain(
+                comments
+                    .iter()
+                    .filter_map(|c| c.target_key().map(|k| (k, &c.reactions))),
+            ),
         );
     }
 
@@ -2851,7 +2860,7 @@ impl ReviewState {
         let note_rights = |notes: &[IssueComment]| {
             notes
                 .iter()
-                .find(|c| c.node_id == node_id)
+                .find(|c| c.matches_target(node_id))
                 .map(|c| (c.viewer_can_update, c.viewer_can_delete))
         };
         self.issue_comments
@@ -2862,7 +2871,7 @@ impl ReviewState {
                     note_rights(&d.comments).or_else(|| {
                         d.review_comments
                             .iter()
-                            .find(|c| c.node_id == node_id)
+                            .find(|c| c.matches_target(node_id))
                             .map(|c| (c.viewer_can_update, c.viewer_can_delete))
                     })
                 })
@@ -2876,32 +2885,28 @@ impl ReviewState {
         if node_id.is_empty() {
             return None;
         }
-        if self
-            .issue
-            .with_untracked(|i| i.as_ref().is_some_and(|i| i.node_id == node_id))
-        {
+        if self.issue.with_untracked(|i| {
+            i.as_ref().is_some_and(|i| {
+                i.handle.as_ref().is_some_and(|h| h.as_str() == node_id) || i.node_id == node_id
+            })
+        }) {
             return Some(CommentPlace::IssueBody);
         }
         if self
             .issue_comments
-            .with_untracked(|comments| comments.iter().any(|c| c.node_id == node_id))
+            .with_untracked(|comments| comments.iter().any(|c| c.matches_target(node_id)))
         {
             return Some(CommentPlace::Conversation);
         }
         self.discussion
-            .with_untracked(|d| {
-                let d = d.as_ref()?;
-                d.comment_refs
-                    .get(node_id)
-                    .map(|r| r.kind)
-                    .or_else(|| d.place_of(node_id))
-            })
+            .with_untracked(|d| d.as_ref()?.place_of(node_id))
             .or_else(|| {
                 self.comment_threads.with_untracked(|threads| {
                     let thread = threads.iter().find(|t| {
-                        t.messages
-                            .iter()
-                            .any(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
+                        t.messages.iter().any(|m| {
+                            m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
+                                || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
+                        })
                     })?;
                     // Before mutation targets were cached, all remote thread
                     // messages were GitHub review comments.
@@ -2917,10 +2922,11 @@ impl ReviewState {
         if node_id.is_empty() {
             return;
         }
-        if self
-            .issue
-            .with_untracked(|i| i.as_ref().is_some_and(|i| i.node_id == node_id))
-        {
+        if self.issue.with_untracked(|i| {
+            i.as_ref().is_some_and(|i| {
+                i.handle.as_ref().is_some_and(|h| h.as_str() == node_id) || i.node_id == node_id
+            })
+        }) {
             self.issue.update(|i| {
                 if let Some(i) = i {
                     Arc::make_mut(i).body = body.to_string();
@@ -2929,12 +2935,12 @@ impl ReviewState {
         }
         if self
             .issue_comments
-            .with_untracked(|comments| comments.iter().any(|c| c.node_id == node_id))
+            .with_untracked(|comments| comments.iter().any(|c| c.matches_target(node_id)))
         {
             self.issue_comments.update(|comments| {
                 for c in Arc::make_mut(comments)
                     .iter_mut()
-                    .filter(|c| c.node_id == node_id)
+                    .filter(|c| c.matches_target(node_id))
                 {
                     c.body = body.to_string();
                 }
@@ -2951,9 +2957,10 @@ impl ReviewState {
             });
         }
         let holds = |t: &CommentThread| {
-            t.messages
-                .iter()
-                .any(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
+            t.messages.iter().any(|m| {
+                m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
+                    || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
+            })
         };
         if self
             .comment_threads
@@ -2963,7 +2970,10 @@ impl ReviewState {
                 for m in Arc::make_mut(threads)
                     .iter_mut()
                     .flat_map(|t| t.messages.iter_mut())
-                    .filter(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
+                    .filter(|m| {
+                        m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
+                            || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
+                    })
                 {
                     m.body = body.to_string();
                 }
@@ -2995,12 +3005,12 @@ impl ReviewState {
         let issue_author = self.issue_comments.with_untracked(|comments| {
             comments
                 .iter()
-                .find(|c| c.node_id == node_id)
+                .find(|c| c.matches_target(node_id))
                 .map(|c| c.user.clone())
         });
         if let Some(author) = issue_author {
             self.issue_comments
-                .update(|comments| Arc::make_mut(comments).retain(|c| c.node_id != node_id));
+                .update(|comments| Arc::make_mut(comments).retain(|c| !c.matches_target(node_id)));
             self.issue_events
                 .update(|events| Arc::make_mut(events).push(deletion(author)));
         }
@@ -3009,9 +3019,9 @@ impl ReviewState {
                 let author = d
                     .comments
                     .iter()
-                    .find(|c| c.node_id == node_id)
+                    .find(|c| c.matches_target(node_id))
                     .map(|c| c.user.clone());
-                let line = d.review_comments.iter().any(|c| c.node_id == node_id);
+                let line = d.review_comments.iter().any(|c| c.matches_target(node_id));
                 (author.is_some() || line).then_some(author)
             })
         });
@@ -3019,9 +3029,8 @@ impl ReviewState {
             self.discussion.update(|d| {
                 if let Some(d) = d {
                     let d = Arc::make_mut(d);
-                    d.comment_refs.remove(node_id);
-                    d.comments.retain(|c| c.node_id != node_id);
-                    d.review_comments.retain(|c| c.node_id != node_id);
+                    d.comments.retain(|c| !c.matches_target(node_id));
+                    d.review_comments.retain(|c| !c.matches_target(node_id));
                     if let Some(author) = author {
                         d.events.push(deletion(author));
                     }
@@ -3029,9 +3038,10 @@ impl ReviewState {
             });
         }
         let holds = |t: &CommentThread| {
-            t.messages
-                .iter()
-                .any(|m| m.handle.as_ref().map(|h| h.as_str()) == Some(node_id))
+            t.messages.iter().any(|m| {
+                m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
+                    || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
+            })
         };
         if self
             .comment_threads
@@ -6504,7 +6514,8 @@ mod tests {
         state.comment_threads.set(Arc::new(vec![thread]));
         state.issue_comments.set(Arc::new(vec![IssueComment {
             id: 1,
-            node_id: "IC_1".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("IC_1")),
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "tpyo".into(),
@@ -6526,10 +6537,12 @@ mod tests {
         );
         assert_eq!(state.github_comment_place("PRRC_99"), None);
         state.discussion.set(Some(Arc::new(perch_core::Discussion {
-            node_id: "PR_1".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PR_1")),
             reviews: vec![Review {
                 id: 9,
-                node_id: "PRR_9".into(),
+                remote_id: None,
+                handle: Some(perch_core::RemoteHandle::new("PRR_9")),
                 user: "rohan".into(),
                 user_avatar_url: String::new(),
                 body: "lgtm".into(),
@@ -6571,7 +6584,8 @@ mod tests {
         let state = ReviewState::new();
         let comment = |id: u64, node: &str, user: &str| IssueComment {
             id,
-            node_id: node.into(),
+            remote_id: None,
+            handle: (!node.is_empty()).then(|| perch_core::RemoteHandle::new(node)),
             user: user.into(),
             user_avatar_url: String::new(),
             body: "spam".into(),

@@ -995,13 +995,17 @@ fn live_review_actions(
             _ => None,
         });
         assert_eq!(row.body, body);
-        assert!(row.id > 0 && !row.node_id.is_empty() && !row.user.is_empty());
+        let key = row
+            .target_key()
+            .unwrap_or_else(|| panic!("posted comment missing target key: {row:?}"));
+        assert!(row.id > 0 && !key.is_empty() && !row.user.is_empty());
         created.push(row);
     }
     assert_ne!(created[0].id, created[1].id);
     let first = &created[0];
+    let first_key = first.target_key().unwrap().to_owned();
     let edited = format!("{unique} edited");
-    window.update_remote_comment(id, &first.node_id, CommentPlace::Conversation, &edited);
+    window.update_remote_comment(id, &first_key, CommentPlace::Conversation, &edited);
     next(events, "editing a comment", |e| match e {
         Event::DiscussionReady { discussion, .. }
             if discussion
@@ -1015,11 +1019,11 @@ fn live_review_actions(
         _ => None,
     });
     for add in [true, false] {
-        window.set_reaction(id, &first.node_id, ReactionKind::Heart, add);
+        window.set_reaction(id, &first_key, ReactionKind::Heart, add);
         next(events, "changing a reaction", |e| match e {
             Event::ReactionsUpdated {
                 node_id, reactions, ..
-            } if node_id == first.node_id => {
+            } if node_id == first_key => {
                 assert_eq!(reactions.viewer_reacted(ReactionKind::Heart), add);
                 Some(())
             }
@@ -1103,7 +1107,7 @@ fn live_review_actions(
                 .review_comments
                 .iter()
                 .filter(|c| c.body == inline || c.body == reply)
-                .map(|c| c.node_id.clone())
+                .filter_map(|c| c.target_key().map(str::to_owned))
                 .collect::<Vec<_>>();
             (nodes.len() == 2).then_some(nodes)
         }
@@ -1113,11 +1117,10 @@ fn live_review_actions(
         .into_iter()
         .rev()
         .map(|n| (n, CommentPlace::Line))
-        .chain(
-            created
-                .into_iter()
-                .map(|c| (c.node_id.clone(), CommentPlace::Conversation)),
-        )
+        .chain(created.into_iter().filter_map(|c| {
+            c.target_key()
+                .map(|k| (k.to_owned(), CommentPlace::Conversation))
+        }))
     {
         window.delete_remote_comment(id, &node, kind);
         next(events, "deleting the fixture note", |e| match e {
@@ -1125,8 +1128,11 @@ fn live_review_actions(
                 discussion,
                 fetched_at: Some(_),
                 ..
-            } if discussion.comments.iter().all(|c| c.node_id != node)
-                && discussion.review_comments.iter().all(|c| c.node_id != node) =>
+            } if discussion.comments.iter().all(|c| !c.matches_target(&node))
+                && discussion
+                    .review_comments
+                    .iter()
+                    .all(|c| !c.matches_target(&node)) =>
             {
                 Some(())
             }

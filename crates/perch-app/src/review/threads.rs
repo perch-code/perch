@@ -5858,7 +5858,8 @@ mod tests {
         state.item.set(Some(Arc::new(item)));
         let comment = |id: u64, user: &str| perch_core::IssueComment {
             id,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: user.into(),
             user_avatar_url: String::new(),
             body: "hi".into(),
@@ -7182,7 +7183,8 @@ mod tests {
         thread.messages[0].handle = Some(perch_core::RemoteHandle::new("PRRC_31"));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let line = perch_core::ReviewComment {
-            node_id: "PRRC_31".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PRRC_31")),
             reactions: Default::default(),
             id: 31,
             pull_request_review_id: None,
@@ -7310,7 +7312,8 @@ mod tests {
             let set_rights = |edit, delete| {
                 let note = perch_core::IssueComment {
                     id: 31,
-                    node_id: node.into(),
+                    remote_id: Some(perch_core::RemoteId::new(node)),
+                    handle: Some(perch_core::RemoteHandle::new(node)),
                     user: "rohan".into(),
                     body: "epoch".into(),
                     created_at: thread.created_at,

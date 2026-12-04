@@ -192,6 +192,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         subject: subject.clone(),
         discussion: None,
         comment_id: perch_core::RemoteId::new("bb:pr:5"),
+        handle: None,
         native_id: None,
         kind: perch_core::CommentKind::PullRequestBody,
     };

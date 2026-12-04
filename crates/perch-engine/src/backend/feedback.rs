@@ -167,6 +167,7 @@ pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool)
             subject: key.clone(),
             discussion: None,
             comment_id: node.clone(),
+            handle: Some(perch_core::RemoteHandle::new(node_id)),
             native_id: None,
             kind: perch_core::CommentKind::IssueBody,
         };

@@ -72,7 +72,6 @@ impl BitbucketForge {
         let mut comments = Vec::new();
         let mut review_comments = Vec::new();
         let mut review_threads = Vec::new();
-        let mut comment_refs = std::collections::BTreeMap::new();
 
         let viewer_account = self.cloud_viewer_account().await;
         let pr: CloudPr = self.http.get_json(&pr_url).await?;
@@ -121,25 +120,12 @@ impl BitbucketForge {
                 let is_left = inline.to.is_none() && inline.from.is_some();
                 let side = if is_left { Side::Left } else { Side::Right };
                 let line = if is_left { inline.from } else { inline.to };
-                let kind = if line.is_some() {
-                    CommentKind::Line
-                } else {
-                    CommentKind::FileComment
-                };
-                comment_refs.insert(
-                    node.clone(),
-                    CommentRef {
-                        subject: key.clone(),
-                        discussion: Some(bb_thread(key, root)),
-                        comment_id: RemoteId::new(&node),
-                        native_id: Some(c.id),
-                        kind,
-                    },
-                );
                 if root == c.id {
                     review_threads.push(ReviewThreadState {
-                        node_id: format!("bb:comment:{}", c.id),
+                        remote_id: Some(RemoteId::new(&node)),
+                        handle: Some(perch_core::RemoteHandle::new(&node)),
                         root_comment_id: c.id,
+                        note_ids: Vec::new(),
                         resolved: c.resolution.is_some(),
                         outdated: false,
                         can_resolve: true,
@@ -147,7 +133,8 @@ impl BitbucketForge {
                 }
                 review_comments.push(ReviewComment {
                     id: c.id,
-                    node_id: format!("bb:comment:{}", c.id),
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     in_reply_to_id: (root != c.id).then_some(root),
                     pull_request_review_id: None,
                     path: inline.path,
@@ -171,19 +158,10 @@ impl BitbucketForge {
                     viewer_can_delete: viewer_can_edit,
                 });
             } else {
-                comment_refs.insert(
-                    node.clone(),
-                    CommentRef {
-                        subject: key.clone(),
-                        discussion: Some(bb_thread(key, root)),
-                        comment_id: RemoteId::new(&node),
-                        native_id: Some(c.id),
-                        kind: CommentKind::Conversation,
-                    },
-                );
                 comments.push(IssueComment {
                     id: c.id,
-                    node_id: format!("bb:comment:{}", c.id),
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     user: author,
                     user_avatar_url: String::new(),
                     body: text,
@@ -196,9 +174,10 @@ impl BitbucketForge {
                 });
             }
         }
+        let body_id = format!("bb:pr:{}", key.number);
         Ok(Discussion {
-            comment_refs,
-            node_id: format!("bb:pr:{}", key.number),
+            remote_id: Some(RemoteId::new(&body_id)),
+            handle: Some(perch_core::RemoteHandle::new(&body_id)),
             body: pr.description.unwrap_or_default(),
             opened_at: None,
             reactions: Default::default(),

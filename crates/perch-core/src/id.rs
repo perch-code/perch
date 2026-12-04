@@ -680,6 +680,8 @@ pub struct CommentRef {
     pub subject: SubjectKey,
     pub discussion: Option<DiscussionHandle>,
     pub comment_id: RemoteId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<RemoteHandle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_id: Option<u64>,
     #[serde(serialize_with = "serialize_comment_kind")]
@@ -708,6 +710,8 @@ struct RawCommentRef {
     native_id: Option<u64>,
     discussion_id: Option<RemoteId>,
     comment_id: RemoteId,
+    #[serde(default)]
+    handle: Option<RemoteHandle>,
     kind: String,
 }
 
@@ -745,6 +749,7 @@ impl TryFrom<RawCommentRef> for CommentRef {
             discussion,
             native_id: raw.native_id,
             comment_id: raw.comment_id,
+            handle: raw.handle,
             kind,
         })
     }
@@ -1291,6 +1296,7 @@ mod tests {
             }),
             native_id: Some(101),
             comment_id: RemoteId::new("opaque:note:101"),
+            handle: Some(RemoteHandle::new("opaque:note:101")),
             kind: CommentKind::Line,
         };
         let encoded = serde_json::to_string(&comment).unwrap();

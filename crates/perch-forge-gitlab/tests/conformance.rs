@@ -868,7 +868,7 @@ mod reads {
                 .await
                 .unwrap(),
         );
-        assert_eq!(discussion.node_id, "gl:issue:42");
+        assert_eq!(discussion.target_key(), Some("gl:issue:42"));
         assert_eq!(discussion.body, "Issue body");
         assert_eq!(discussion.comments.len(), 2);
         assert!(discussion.comments[1]
@@ -1318,6 +1318,7 @@ mod reads {
             subject: key,
             kind: perch_core::CommentKind::Conversation,
             comment_id: RemoteId::new("gl:note:11"),
+            handle: None,
             native_id: Some(11),
             discussion: None,
         };
@@ -1363,6 +1364,7 @@ mod reads {
                 native_id: None,
                 kind: CommentKind::Conversation,
                 comment_id: RemoteId::new(raw),
+                handle: None,
             };
             assert!(matches!(
                 forge.delete_comment(&target).await,
@@ -1387,6 +1389,7 @@ mod reads {
             native_id: None,
             kind: CommentKind::IssueBody,
             comment_id: RemoteId::new("gl:issue:42"),
+            handle: None,
         };
         assert!(matches!(
             forge.delete_comment(&target).await,
@@ -1496,6 +1499,7 @@ mod reads {
             subject: key(ItemKind::PullRequest, 42),
             discussion: None,
             comment_id: RemoteId::new("gl:note:11"),
+            handle: None,
             native_id: Some(11),
             kind: perch_core::CommentKind::Conversation,
         };

@@ -369,58 +369,44 @@ pub(crate) fn build_discussion(
     discussions: Vec<GitLabDiscussion>,
     metadata: &super::discussion::Metadata,
 ) -> Discussion {
-    use perch_core::{
-        CommentKind, CommentRef, DiscussionHandle, PullEvent, PullEventKind, RemoteId,
-    };
+    use perch_core::{PullEvent, PullEventKind, RemoteHandle, RemoteId};
+    let body_id = format!(
+        "gl:{}:{}",
+        if key.kind == ItemKind::Issue {
+            "issue"
+        } else {
+            "mr"
+        },
+        key.number
+    );
     let mut discussion = Discussion {
-        node_id: format!(
-            "gl:{}:{}",
-            if key.kind == ItemKind::Issue {
-                "issue"
-            } else {
-                "mr"
-            },
-            key.number
-        ),
+        remote_id: Some(RemoteId::new(&body_id)),
+        handle: Some(RemoteHandle::new(&body_id)),
         body: subject.description.unwrap_or_default(),
         opened_at: parse_ts(subject.created_at.as_deref()),
         viewer_can_update: metadata.update,
         reactions: metadata.reactions.clone(),
         ..Default::default()
     };
-    discussion.comment_refs.insert(
-        discussion.node_id.clone(),
-        CommentRef {
-            subject: key.clone(),
-            discussion: None,
-            native_id: None,
-            comment_id: RemoteId::new(&discussion.node_id),
-            kind: if key.kind == ItemKind::Issue {
-                CommentKind::IssueBody
-            } else {
-                CommentKind::PullRequestBody
-            },
-        },
-    );
     for disc in discussions {
         let root = disc.notes.iter().find(|n| !n.system);
         let root_id = root.map(|n| n.id);
         let root_position = root.and_then(|n| n.position.clone());
-        let handle = (!disc.individual_note).then(|| DiscussionHandle {
-            subject: key.clone(),
-            discussion_id: root_id
-                .map(|id| RemoteId::new(format!("gl:note:{id}")))
-                .or_else(|| Some(RemoteId::new(format!("gl:disc:{}", disc.id)))),
-            handle: Some(perch_core::RemoteHandle::new(format!(
-                "gl:disc:{}",
-                disc.id
-            ))),
-            root_comment_id: root_id,
-        });
         if let Some(root) = root.filter(|root| root.resolvable) {
+            let note_ids = if root_position.is_none() {
+                disc.notes
+                    .iter()
+                    .filter(|n| !n.system && n.position.is_none())
+                    .map(|n| n.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             discussion.review_threads.push(ReviewThreadState {
-                node_id: format!("gl:disc:{}", disc.id),
+                remote_id: Some(RemoteId::new(format!("gl:note:{}", root.id))),
+                handle: Some(RemoteHandle::new(format!("gl:disc:{}", disc.id))),
                 root_comment_id: root.id,
+                note_ids,
                 resolved: root.resolved,
                 outdated: false,
                 can_resolve: metadata.notes.get(&root.id).is_some_and(|m| m.resolve),
@@ -451,21 +437,6 @@ pub(crate) fn build_discussion(
             };
             let updated_at = parse_ts(note.updated_at.as_deref());
             let pos = note.position.or_else(|| root_position.clone());
-            let kind = match &pos {
-                Some(p) if p.old_line.is_none() && p.new_line.is_none() => CommentKind::FileComment,
-                Some(_) => CommentKind::Line,
-                None => CommentKind::Conversation,
-            };
-            discussion.comment_refs.insert(
-                node_id.clone(),
-                CommentRef {
-                    subject: key.clone(),
-                    discussion: handle.clone(),
-                    native_id: Some(note.id),
-                    comment_id: RemoteId::new(&node_id),
-                    kind,
-                },
-            );
             if let Some(pos) = pos {
                 let side = if pos.new_line.is_none() && pos.old_line.is_some() {
                     Side::Left
@@ -499,7 +470,8 @@ pub(crate) fn build_discussion(
                 let head_sha = pos.head_sha.unwrap_or_default();
                 discussion.review_comments.push(ReviewComment {
                     id: note.id,
-                    node_id,
+                    remote_id: Some(RemoteId::new(&node_id)),
+                    handle: Some(RemoteHandle::new(&node_id)),
                     in_reply_to_id: root_id.filter(|id| *id != note.id),
                     pull_request_review_id: None,
                     path,
@@ -525,7 +497,8 @@ pub(crate) fn build_discussion(
             } else {
                 discussion.comments.push(IssueComment {
                     id: note.id,
-                    node_id,
+                    remote_id: Some(RemoteId::new(&node_id)),
+                    handle: Some(RemoteHandle::new(&node_id)),
                     user,
                     user_avatar_url: avatar,
                     body: note.body,

@@ -392,24 +392,41 @@ impl GitLabForge {
                 "GitLab returned an invalid discussion or note id".into(),
             ));
         }
+        let thread_handle = (!disc.individual_note).then(|| {
+            let root_id = disc.notes.iter().find(|n| !n.system).map(|n| n.id);
+            DiscussionHandle {
+                subject: key.clone(),
+                discussion_id: root_id
+                    .map(|rid| perch_core::RemoteId::new(format!("gl:note:{rid}")))
+                    .or_else(|| Some(perch_core::RemoteId::new(format!("gl:disc:{}", disc.id)))),
+                handle: Some(perch_core::RemoteHandle::new(format!(
+                    "gl:disc:{}",
+                    disc.id
+                ))),
+                root_comment_id: root_id,
+            }
+        });
         let subject = GitLabDescription {
             iid: key.number,
             description: None,
             created_at: None,
             web_url: self.web_url(&WebUrlTarget::Subject(key.clone())),
         };
-        let mut view = types::build_discussion(key, subject, vec![disc], &Metadata::default());
-        let target = legacy
-            .cloned()
-            .or_else(|| view.comment_refs.remove(&format!("gl:note:{id}")))
-            .ok_or_else(|| ForgeError::Decode("missing GitLab posted comment".into()))?;
-        let (body, html_url, data) =
+        let view = types::build_discussion(key, subject, vec![disc], &Metadata::default());
+        let note_id = format!("gl:note:{id}");
+        let (body, html_url, kind, data) =
             if let Some(mut row) = view.review_comments.into_iter().find(|r| r.id == id) {
                 row.viewer_can_update = true;
                 row.viewer_can_delete = can_delete;
+                let kind = if row.line.or(row.original_line).is_some() {
+                    CommentKind::Line
+                } else {
+                    CommentKind::FileComment
+                };
                 (
                     row.body.clone(),
                     row.html_url.clone(),
+                    kind,
                     PostedCommentData::Inline(row),
                 )
             } else if let Some(mut row) = view.comments.into_iter().find(|r| r.id == id) {
@@ -418,11 +435,20 @@ impl GitLabForge {
                 (
                     row.body.clone(),
                     row.html_url.clone(),
+                    CommentKind::Conversation,
                     PostedCommentData::Conversation(row),
                 )
             } else {
                 return Err(ForgeError::Decode("invalid GitLab posted note".into()));
             };
+        let target = legacy.cloned().unwrap_or_else(|| CommentRef {
+            subject: key.clone(),
+            discussion: thread_handle,
+            native_id: Some(id),
+            comment_id: perch_core::RemoteId::new(&note_id),
+            handle: Some(perch_core::RemoteHandle::new(&note_id)),
+            kind,
+        });
         Ok(PostedComment {
             target,
             body,

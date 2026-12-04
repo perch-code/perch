@@ -4292,7 +4292,8 @@ mod tests {
             .unwrap();
         let comment = perch_core::discussion::ReviewComment {
             id: 500,
-            node_id: "PRRC_500".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PRRC_500")),
             pull_request_review_id: Some(9),
             in_reply_to_id: None,
             user: "chris".into(),
@@ -4318,30 +4319,8 @@ mod tests {
         cache
             .mark_draft_posted("message-o1", &comment, true)
             .unwrap();
-        let mut comment_refs = std::collections::BTreeMap::new();
-        let subj = perch_core::SubjectKey::new(
-            perch_core::RepoKey::github("acme/widgets").unwrap(),
-            perch_core::ItemKind::PullRequest,
-            7,
-        );
-        comment_refs.insert(
-            comment.node_id.clone(),
-            perch_core::CommentRef {
-                subject: subj.clone(),
-                kind: perch_core::CommentKind::Line,
-                comment_id: perch_core::RemoteId::new("test:rc:500"),
-                native_id: Some(500),
-                discussion: Some(perch_core::DiscussionHandle {
-                    subject: subj,
-                    discussion_id: Some(perch_core::RemoteId::new("test:rc:500")),
-                    root_comment_id: Some(500),
-                    handle: Some(perch_core::RemoteHandle::new("test:rc:500")),
-                }),
-            },
-        );
         let listed = perch_core::discussion::Discussion {
             review_comments: vec![comment],
-            comment_refs,
             ..Default::default()
         };
         cache.store_discussion("item", &listed).unwrap();

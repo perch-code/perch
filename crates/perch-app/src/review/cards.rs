@@ -2109,28 +2109,27 @@ pub fn comment_card(
         when: Some(comment.created_at),
     };
     let text = markdown::render_linked(&comment.body, state).into_any();
-    let deletable = comment.viewer_can_delete && !comment.node_id.is_empty();
+    let comment_key = comment.target_key().unwrap_or_default().to_owned();
+    let deletable = comment.viewer_can_delete && !comment_key.is_empty();
     let more = More {
         quote: Some(quote_reply_action(state, comment.body.clone(), text.id())),
         url: comment.html_url.clone(),
         edit: Some(edit_in_card_action(
             state,
-            comment.node_id.clone(),
+            comment_key.clone(),
             comment.body.clone(),
             comment.viewer_can_update,
         )),
-        delete: Some(delete_action(state, comment.node_id.clone(), move || {
-            deletable
-        })),
+        delete: Some(delete_action(state, comment_key.clone(), move || deletable)),
         ..More::default()
     };
-    let confirm = delete_comment_confirmation(app, state, backend.clone(), comment.node_id.clone());
-    let react = reactable(&comment.node_id);
+    let confirm = delete_comment_confirmation(app, state, backend.clone(), comment_key.clone());
+    let react = reactable(&comment_key);
     let reactions = reactions_under(app, state, backend.clone(), &react);
     let shown = Stack::vertical((text, reactions, confirm))
         .style(|s| s.flex_col().width_full())
         .into_any();
-    let body = edited_in_card(app, state, backend.clone(), comment.node_id.clone(), shown);
+    let body = edited_in_card(app, state, backend.clone(), comment_key, shown);
     track_hover(
         card(
             byline_strip(byline(
@@ -2248,23 +2247,19 @@ pub fn review_card(
         .clone()
         .zip(text.as_ref().map(|text| text.id()))
         .map(|(body, scope)| quote_reply_action(state, body, scope));
-    let edit = summary.clone().map(|body| {
-        edit_in_card_action(
-            state,
-            review.node_id.clone(),
-            body,
-            review.viewer_can_update,
-        )
-    });
+    let review_key = review.target_key().unwrap_or_default().to_owned();
+    let edit = summary
+        .clone()
+        .map(|body| edit_in_card_action(state, review_key.clone(), body, review.viewer_can_update));
     // A review with no summary has nothing to react to; GitHub allows it,
     // but there would be nothing to draw the pills under.
-    let react = summary.as_ref().and_then(|_| reactable(&review.node_id));
+    let react = summary.as_ref().and_then(|_| reactable(&review_key));
 
     let body = text.map(|text| {
         let shown = Stack::vertical((text, reactions_under(app, state, backend.clone(), &react)))
             .style(|s| s.flex_col().width_full())
             .into_any();
-        edited_in_card(app, state, backend.clone(), review.node_id.clone(), shown)
+        edited_in_card(app, state, backend.clone(), review_key, shown)
     });
 
     let more = More {
@@ -3867,7 +3862,8 @@ mod tests {
             .set(Some(std::sync::Arc::new(perch_core::Discussion {
                 reviews: vec![perch_core::Review {
                     id: 1,
-                    node_id: String::new(),
+                    remote_id: None,
+                    handle: None,
                     user: "nomiero".into(),
                     user_avatar_url: "https://avatars/nomiero".into(),
                     body: "Thanks, LGTM".into(),
@@ -4206,7 +4202,8 @@ mod tests {
         use crate::review::timeline::tests::at;
         let comment = |edited: Option<&str>| {
             Card::Comment(IssueComment {
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 7,
                 user: "chris".into(),

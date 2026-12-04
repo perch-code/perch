@@ -2855,11 +2855,22 @@ impl AppState {
                 if review.is_item(&item_id) {
                     let body = review
                         .issue
-                        .with_untracked(|i| i.as_ref().map(|i| i.node_id.clone()))
+                        .with_untracked(|i| {
+                            i.as_ref().map(|i| {
+                                i.handle
+                                    .as_ref()
+                                    .map(|h| h.as_str().to_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| i.node_id.clone())
+                            })
+                        })
                         .unwrap_or_default();
                     review.install_reactions(
-                        std::iter::once((body.as_str(), &body_reactions))
-                            .chain(comments.iter().map(|c| (c.node_id.as_str(), &c.reactions))),
+                        std::iter::once((body.as_str(), &body_reactions)).chain(
+                            comments
+                                .iter()
+                                .filter_map(|c| c.target_key().map(|k| (k, &c.reactions))),
+                        ),
                     );
                     review.issue_comments.set(comments);
                     review.issue_events.set(events);
@@ -7790,10 +7801,12 @@ mod tests {
     /// A discussion with one comment, `IC_1`, carrying `reactions`.
     fn discussion_with_reactions(reactions: perch_core::Reactions) -> perch_core::Discussion {
         perch_core::Discussion {
-            node_id: "PR_7".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PR_7")),
             comments: vec![perch_core::IssueComment {
                 id: 1,
-                node_id: "IC_1".into(),
+                remote_id: None,
+                handle: Some(perch_core::RemoteHandle::new("IC_1")),
                 user: "chris".into(),
                 user_avatar_url: String::new(),
                 body: "q".into(),
@@ -8153,7 +8166,8 @@ mod tests {
 
         let accepted = Review {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 99,
             user: "reviewer".into(),
@@ -8237,7 +8251,8 @@ mod tests {
 
         let accepted = Review {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 55,
             user: "reviewer".into(),
@@ -8428,7 +8443,8 @@ mod tests {
                 result: result.map(|()| {
                     Arc::new(perch_core::IssueComment {
                         id: 910,
-                        node_id: "IC_910".into(),
+                        remote_id: None,
+                        handle: Some(perch_core::RemoteHandle::new("IC_910")),
                         user: "reader".into(),
                         user_avatar_url: String::new(),
                         body: "Looks good".into(),
@@ -8554,7 +8570,8 @@ mod tests {
                 attempt_id: 12,
                 review: Some(Arc::new(Review {
                     viewer_can_update: false,
-                    node_id: String::new(),
+                    remote_id: None,
+                    handle: None,
                     reactions: Default::default(),
                     id: 101,
                     user: "reviewer".into(),

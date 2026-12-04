@@ -146,7 +146,12 @@ impl GitHub {
                     ))
                     .await?;
                 let discussion = Discussion {
-                    node_id: issue.node_id.clone(),
+                    remote_id: (!issue.node_id.is_empty())
+                        .then(|| perch_core::RemoteId::new("gh:body")),
+                    handle: issue.handle.clone().or_else(|| {
+                        (!issue.node_id.is_empty())
+                            .then(|| perch_core::RemoteHandle::new(&issue.node_id))
+                    }),
                     opened_at: issue.created_at,
                     body: issue.body.clone(),
                     comments: comments.into_iter().map(Into::into).collect(),

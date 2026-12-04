@@ -53,7 +53,8 @@ mod tests {
     fn comment(id: u64, reply_to: Option<u64>, at_s: &str) -> ReviewComment {
         ReviewComment {
             id,
-            node_id: format!("PRRC_{id}"),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
             user: format!("u{id}"),

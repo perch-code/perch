@@ -13501,7 +13501,7 @@ fn keep_posted_comment(
         .load_discussion(item_id)?
         .map(|(_, d)| d)
         .unwrap_or_default();
-    let node = match &posted.data {
+    match &posted.data {
         Some(perch_forge::PostedCommentData::Inline(comment)) => {
             if !discussion
                 .review_comments
@@ -13510,22 +13510,12 @@ fn keep_posted_comment(
             {
                 discussion.review_comments.push(comment.clone());
             }
-            &comment.node_id
         }
         Some(perch_forge::PostedCommentData::Conversation(comment)) => {
-            push_new_comment(&mut discussion, comment, Some(&posted.target));
-            &comment.node_id
+            push_new_comment(&mut discussion, comment);
         }
-        None => posted.target.comment_id.as_str(),
-    };
-    let key = if node.is_empty() {
-        posted.target.comment_id.as_str()
-    } else {
-        node
-    };
-    discussion
-        .comment_refs
-        .insert(key.to_owned(), posted.target.clone());
+        None => {}
+    }
     cache.rewrite_discussion(item_id, &discussion)
 }
 
@@ -14174,25 +14164,20 @@ fn comment_target(
     explicit: Option<CommentPlace>,
 ) -> Option<perch_core::CommentRef> {
     let discussion = kept_discussion(ctx, item_id).unwrap_or_default();
-    let raw = node_id.strip_prefix("gh:node:").unwrap_or(node_id);
-    let indexed = discussion.comment_refs.get(raw).or_else(|| {
-        discussion
-            .comment_refs
-            .values()
-            .find(|target| target.comment_id.as_str() == node_id)
-    });
     let issue_body = || {
         subject.kind == ItemKind::Issue
-            && !raw.is_empty()
-            && ctx
-                .item(item_id)
-                .is_some_and(|item| item.issue().is_some_and(|issue| issue.node_id == raw))
+            && !node_id.is_empty()
+            && ctx.item(item_id).is_some_and(|item| {
+                item.issue().is_some_and(|issue| {
+                    issue.handle.as_ref().is_some_and(|h| h.as_str() == node_id)
+                        || issue.node_id == node_id
+                })
+            })
     };
     let kind = explicit
-        .or_else(|| indexed.map(|target| target.kind))
         .or_else(|| {
             discussion
-                .place_of(raw)
+                .place_of(node_id)
                 .map(|place| match (place, subject.kind) {
                     (CommentPlace::PullRequestBody, ItemKind::Issue) => CommentPlace::IssueBody,
                     _ => place,
@@ -14202,11 +14187,20 @@ fn comment_target(
     if let Some(target) = discussion.comment_ref(&subject, node_id, kind) {
         return Some(target);
     }
-    (kind == CommentPlace::IssueBody && indexed.is_none() && issue_body()).then(|| {
+    (kind == CommentPlace::IssueBody && issue_body()).then(|| {
+        let handle = ctx.item(item_id).and_then(|item| {
+            item.issue().and_then(|issue| {
+                issue.handle.clone().or_else(|| {
+                    (!issue.node_id.is_empty())
+                        .then(|| perch_core::RemoteHandle::new(&issue.node_id))
+                })
+            })
+        });
         perch_core::CommentRef {
             subject,
             discussion: None,
             comment_id: perch_core::RemoteId::new(node_id),
+            handle: handle.or_else(|| Some(perch_core::RemoteHandle::new(node_id))),
             native_id: None,
             kind,
         }
@@ -14426,24 +14420,16 @@ fn edit_kept_discussion(
 fn push_new_comment(
     discussion: &mut perch_core::Discussion,
     comment: &perch_core::IssueComment,
-    target: Option<&perch_core::CommentRef>,
 ) -> bool {
-    let mut changed_ref = false;
-    if let Some(target) = target.filter(|_| !comment.node_id.is_empty()) {
-        changed_ref = discussion
-            .comment_refs
-            .insert(comment.node_id.clone(), target.clone())
-            .as_ref()
-            != Some(target);
-    }
     let new = !discussion.comments.iter().any(|c| {
-        (!c.node_id.is_empty() && c.node_id == comment.node_id)
+        (c.remote_id.is_some() && c.remote_id == comment.remote_id)
+            || (c.handle.is_some() && c.handle == comment.handle)
             || (comment.id != 0 && c.id == comment.id)
     });
     if new {
         discussion.comments.push(comment.clone());
     }
-    new || changed_ref
+    new
 }
 
 /// Read the open pull request's checks and merge status again, as an open
@@ -14530,9 +14516,8 @@ fn forget_cached_comment(ctx: &Ctx, item_id: &str, node_id: &str) {
     let _ = ctx.discussion_requests.fence_with(item_id, || {
         edit_kept_discussion(ctx, item_id, "could not forget the deleted comment", |d| {
             let before = d.comments.len() + d.review_comments.len();
-            d.comment_refs.remove(node_id);
-            d.comments.retain(|c| c.node_id != node_id);
-            d.review_comments.retain(|c| c.node_id != node_id);
+            d.comments.retain(|c| !c.matches_target(node_id));
+            d.review_comments.retain(|c| !c.matches_target(node_id));
             d.comments.len() + d.review_comments.len() != before
         })
     });
@@ -14782,7 +14767,7 @@ async fn post_conversation(
             ctx.forget_subject_reads(&reader.key);
             let row = reader.discussion().await.ok().and_then(|d| {
                 d.comments.into_iter().find(|c| {
-                    Some(c.id) == target.native_id || c.node_id == target.comment_id.as_str()
+                    Some(c.id) == target.native_id || c.matches_target(target.comment_id.as_str())
                 })
             });
             match (row, target.native_id) {
@@ -14792,7 +14777,8 @@ async fn post_conversation(
                     // receipt, even when the subsequent read is unavailable.
                     perch_core::IssueComment {
                         id,
-                        node_id: target.comment_id.as_str().to_owned(),
+                        remote_id: Some(target.comment_id.clone()),
+                        handle: target.handle.clone(),
                         body: posted.body,
                         created_at: Timestamp::now(),
                         html_url: posted.html_url.unwrap_or_default(),
@@ -15136,7 +15122,7 @@ async fn show_posted_issue_comment(
     ctx: &Ctx,
     item_id: &str,
     comment: &perch_core::IssueComment,
-    target: Option<&perch_core::CommentRef>,
+    _target: Option<&perch_core::CommentRef>,
 ) {
     // Whichever window has the issue open now, which the posting one may
     // have left.
@@ -15145,7 +15131,7 @@ async fn show_posted_issue_comment(
     ctx.forget_item_reads(item_id);
     let posted = ctx.discussion_requests.fence_if(item_id, || {
         edit_kept_discussion(ctx, item_id, "could not cache the posted comment", |d| {
-            push_new_comment(d, comment, target)
+            push_new_comment(d, comment)
         })
     });
     let Some((discussion, _)) = posted else {
@@ -15826,10 +15812,10 @@ fn append_cached_issue_comment(
     ctx: &Ctx,
     item_id: &str,
     comment: &perch_core::IssueComment,
-    target: Option<&perch_core::CommentRef>,
+    _target: Option<&perch_core::CommentRef>,
 ) -> bool {
     let posted = edit_kept_discussion(ctx, item_id, "could not cache the posted comment", |d| {
-        push_new_comment(d, comment, target)
+        push_new_comment(d, comment)
     });
     let Some((discussion, added)) = posted else {
         return false;
@@ -29818,13 +29804,15 @@ mod tests {
         let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
         let issue = store_editable_issue(&ctx, 8);
         let (_, subject) = ctx.forge_for_item(&issue.id).unwrap();
-        let target = comment_target(&ctx, &issue.id, subject.clone(), "gh:node:I_8", None).unwrap();
+        let target = comment_target(&ctx, &issue.id, subject.clone(), "I_8", None).unwrap();
         assert_eq!(target.kind, CommentPlace::IssueBody);
-        assert!(comment_target(&ctx, &issue.id, subject.clone(), "gh:node:I_9", None).is_none());
+        assert!(comment_target(&ctx, &issue.id, subject.clone(), "gh:node:I_8", None).is_none());
+        assert!(comment_target(&ctx, &issue.id, subject.clone(), "I_9", None).is_none());
         store_commented_discussion(&ctx, &issue);
-        let target = comment_target(&ctx, &issue.id, subject, "gh:node:IC_1", None).unwrap();
+        let target = comment_target(&ctx, &issue.id, subject.clone(), "IC_1", None).unwrap();
         assert_eq!(target.kind, CommentPlace::Conversation);
         assert_eq!(target.native_id, Some(1));
+        assert!(comment_target(&ctx, &issue.id, subject, "gh:node:IC_1", None).is_none());
     }
 
     /// What GitHub answers `GET /repos/a/b/issues/<number>` with for the
@@ -30106,7 +30094,11 @@ mod tests {
             .issue
             .clone()
             .unwrap();
-        assert!(open.1.iter().all(|c| c.node_id != "IC_1"), "{:?}", open.1);
+        assert!(
+            open.1.iter().all(|c| !c.matches_target("IC_1")),
+            "{:?}",
+            open.1
+        );
         let events: Vec<Event> = received.try_iter().collect();
         assert!(
             !events
@@ -30198,7 +30190,7 @@ mod tests {
         assert_eq!(shown()[0].body, "q");
 
         delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
-        assert_eq!(shown()[0].node_id, "IC_1");
+        assert_eq!(shown()[0].target_key(), Some("IC_1"));
     }
 
     /// An edit of a pull request's description, or the deletion of one of
@@ -30212,7 +30204,8 @@ mod tests {
         let item = store_pull(&ctx, 7);
         store_commented_discussion(&ctx, &item);
         edit_kept_discussion(&ctx, &item.id, "", |d| {
-            d.node_id = "PR_7".into();
+            d.remote_id = Some(perch_core::RemoteId::new("gh:body"));
+            d.handle = Some(perch_core::RemoteHandle::new("PR_7"));
             d.body = "As written".into();
             true
         });
@@ -30240,7 +30233,7 @@ mod tests {
         assert_eq!(shown().body, "As written");
 
         delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
-        assert_eq!(shown().comments[0].node_id, "IC_1");
+        assert_eq!(shown().comments[0].target_key(), Some("IC_1"));
     }
 
     /// A question is prompted with the open item's description as the open
@@ -30340,7 +30333,8 @@ mod tests {
         open_issue_in_slot(&ctx, &item);
         let mut posted = kept_discussion(&ctx, &item.id).unwrap().comments[0].clone();
         posted.id = 2;
-        posted.node_id = "IC_2".into();
+        posted.remote_id = Some(perch_core::RemoteId::new("gh:ic:2"));
+        posted.handle = Some(perch_core::RemoteHandle::new("IC_2"));
         posted.body = "And another thing".into();
 
         let older_read = ctx.discussion_requests.begin(&item.id);
@@ -30350,7 +30344,7 @@ mod tests {
         assert_eq!(read, Some(true));
         let kept = kept_discussion(&ctx, &item.id).unwrap();
         assert!(
-            kept.comments.iter().any(|c| c.node_id == "IC_2"),
+            kept.comments.iter().any(|c| c.matches_target("IC_2")),
             "{:?}",
             kept.comments
         );
@@ -30378,7 +30372,8 @@ mod tests {
         open_issue_in_slot(&ctx, &item);
         let posted = perch_core::IssueComment {
             id: 2,
-            node_id: "IC_2".into(),
+            remote_id: Some(perch_core::RemoteId::new("gh:ic:2")),
+            handle: Some(perch_core::RemoteHandle::new("IC_2")),
             user: "chris".into(),
             user_avatar_url: String::new(),
             body: "And another thing".into(),
@@ -30404,7 +30399,7 @@ mod tests {
             .is_current(&item.id, refresh_under_way));
         let kept = kept_discussion(&ctx, &item.id).unwrap();
         assert!(
-            kept.comments.iter().any(|c| c.node_id == "IC_2"),
+            kept.comments.iter().any(|c| c.matches_target("IC_2")),
             "{:?}",
             kept.comments
         );
@@ -30414,7 +30409,7 @@ mod tests {
             _ => None,
         });
         let shown = shown.unwrap_or_else(|| panic!("the view is not told: {events:?}"));
-        assert!(shown.iter().any(|c| c.node_id == "IC_2"), "{shown:?}");
+        assert!(shown.iter().any(|c| c.matches_target("IC_2")), "{shown:?}");
     }
 
     /// A comment posted on an issue with no conversation kept is read
@@ -30440,7 +30435,8 @@ mod tests {
         open_issue_in_slot(&ctx.for_window(2), &item);
         let posted = perch_core::IssueComment {
             id: 2,
-            node_id: "IC_2".into(),
+            remote_id: Some(perch_core::RemoteId::new("gh:ic:2")),
+            handle: Some(perch_core::RemoteHandle::new("IC_2")),
             user: "chris".into(),
             user_avatar_url: String::new(),
             body: "And another thing".into(),
@@ -30461,7 +30457,7 @@ mod tests {
         );
         let kept = kept_discussion(&ctx, &item.id).unwrap();
         assert!(
-            kept.comments.iter().any(|c| c.node_id == "IC_2"),
+            kept.comments.iter().any(|c| c.matches_target("IC_2")),
             "{:?}",
             kept.comments
         );
@@ -30493,7 +30489,7 @@ mod tests {
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let has_the_post = |item: &Item| {
             let kept = kept_discussion(&ctx, &item.id).unwrap();
-            kept.comments.iter().any(|c| c.node_id == "IC_2")
+            kept.comments.iter().any(|c| c.matches_target("IC_2"))
         };
 
         let pull = store_pull(&ctx, 7);
@@ -30518,7 +30514,7 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                Event::IssueComments { comments, .. } if comments.iter().any(|c| c.node_id == "IC_2")
+                Event::IssueComments { comments, .. } if comments.iter().any(|c| c.matches_target("IC_2"))
             )),
             "{events:?}"
         );
@@ -30636,7 +30632,8 @@ mod tests {
         .unwrap();
         let mut review = Review {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 9,
             user: "reviewer".into(),
@@ -31707,15 +31704,20 @@ while True:
 
     /// A kept discussion with one conversation comment, `IC_1`.
     fn store_commented_discussion(ctx: &Ctx, item: &Item) {
+        let handle = match &item.subject {
+            Some(ItemSubject::PullRequest(pr)) => Some(format!("PR_{}", pr.number)),
+            Some(ItemSubject::Issue(issue)) => {
+                (!issue.node_id.is_empty()).then(|| issue.node_id.clone())
+            }
+            _ => None,
+        };
         let discussion = perch_core::Discussion {
-            node_id: match &item.subject {
-                Some(ItemSubject::PullRequest(pr)) => format!("PR_{}", pr.number),
-                Some(ItemSubject::Issue(issue)) => issue.node_id.clone(),
-                _ => String::new(),
-            },
+            remote_id: Some(perch_core::RemoteId::new("gh:body")),
+            handle: handle.map(perch_core::RemoteHandle::new),
             comments: vec![perch_core::IssueComment {
                 id: 1,
-                node_id: "IC_1".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:ic:1")),
+                handle: Some(perch_core::RemoteHandle::new("IC_1")),
                 user: "chris".into(),
                 user_avatar_url: String::new(),
                 body: "q".into(),
@@ -33857,7 +33859,8 @@ read eof || true
             .unwrap();
         discussion.comments.push(perch_core::IssueComment {
             id: 5,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "carol".into(),
             user_avatar_url: String::new(),
             body: "Rebased.".into(),
@@ -33978,7 +33981,8 @@ read eof || true
         let discussion = perch_core::Discussion {
             review_comments: vec![perch_core::ReviewComment {
                 id: 31,
-                node_id: "PRRC_31".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:31")),
+                handle: Some(perch_core::RemoteHandle::new("PRRC_31")),
                 pull_request_review_id: Some(9),
                 in_reply_to_id: None,
                 user: "rohan".into(),
@@ -34001,31 +34005,6 @@ read eof || true
                 viewer_can_delete: false,
                 viewer_can_update: false,
             }],
-            comment_refs: [(
-                "PRRC_31".to_string(),
-                perch_core::CommentRef {
-                    subject: perch_core::SubjectKey::new(
-                        item.repo.clone(),
-                        perch_core::ItemKind::PullRequest,
-                        item.pull_request().map_or(1, |pr| pr.number),
-                    ),
-                    discussion: Some(perch_core::DiscussionHandle {
-                        subject: perch_core::SubjectKey::new(
-                            item.repo.clone(),
-                            perch_core::ItemKind::PullRequest,
-                            item.pull_request().map_or(1, |pr| pr.number),
-                        ),
-                        discussion_id: Some(perch_core::RemoteId::new("gh:rc:31")),
-                        handle: Some(perch_core::RemoteHandle::new("gh:rc:31")),
-                        root_comment_id: Some(31),
-                    }),
-                    comment_id: perch_core::RemoteId::new("gh:rc:31"),
-                    native_id: Some(31),
-                    kind: perch_core::CommentKind::Line,
-                },
-            )]
-            .into_iter()
-            .collect(),
             ..Default::default()
         };
         ctx.with_cache(|c| c.store_discussion(&item.id, &discussion))
@@ -34450,8 +34429,10 @@ read eof || true
         ctx.with_cache(|c| {
             let mut kept = c.load_discussion(&item.id).unwrap().unwrap().1;
             kept.review_threads = vec![perch_core::ReviewThreadState {
-                node_id: "PRRT_31".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:31")),
+                handle: Some(perch_core::RemoteHandle::new("PRRT_31")),
                 root_comment_id: 31,
+                note_ids: Vec::new(),
                 resolved,
                 outdated: false,
                 can_resolve,
@@ -36964,9 +36945,9 @@ read eof || true
         let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
         let item = store_pull(&ctx, 7);
         let discussion = perch_core::Discussion {
-            comment_refs: Default::default(),
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             opened_at: None,
             body: "kept locally".into(),

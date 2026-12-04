@@ -2422,7 +2422,8 @@ EOF"#,
             repo: "slatedb/slatedb".parse().unwrap(),
         };
         let comments = vec![perch_core::IssueComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 1,
             user: "chris".into(),
@@ -2501,7 +2502,8 @@ EOF"#,
             repo: "slatedb/slatedb".parse().unwrap(),
         };
         let comments = vec![perch_core::IssueComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 1,
             user: "chris".into(),

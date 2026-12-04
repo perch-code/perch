@@ -685,8 +685,10 @@ impl Forge for BitbucketForge {
                 Dialect::Cloud => self.cloud_discussion(key).await,
                 Dialect::DataCenter => {
                     let pr: DcPr = self.http.get_json(&self.subject_url(key)?).await?;
+                    let body_id = format!("bb:pr:{}", key.number);
                     Ok(Discussion {
-                        node_id: format!("bb:pr:{}", key.number),
+                        remote_id: Some(perch_core::RemoteId::new(&body_id)),
+                        handle: Some(perch_core::RemoteHandle::new(&body_id)),
                         body: pr.description.unwrap_or_default(),
                         ..Default::default()
                     })

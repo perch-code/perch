@@ -1673,7 +1673,8 @@ mod tests {
 
         let accepted = perch_core::Review {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 55,
             user: "reviewer".into(),

@@ -1857,7 +1857,10 @@ impl GitHub {
     ) -> Result<bool, Error> {
         let ids = discussion.reactable_ids();
         let nodes = self.read_nodes(&ids).await?;
-        let body_read = nodes.contains_key(&discussion.node_id);
+        let body_read = discussion
+            .handle
+            .as_ref()
+            .is_some_and(|h| nodes.contains_key(h.as_str()));
         for (id, node) in nodes {
             discussion.set_reactions(&id, &node.reactions);
             discussion.set_deletable(&id, node.viewer_can_delete);

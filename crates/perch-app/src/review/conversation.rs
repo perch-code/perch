@@ -165,8 +165,8 @@ impl Held {
     fn is(&self, card: &Card) -> bool {
         match (self, card) {
             (Held::Thread(id), Card::Thread(thread)) => thread.id == *id,
-            (Held::Edit(node), Card::Comment(comment)) => comment.node_id == *node,
-            (Held::Edit(node), Card::Review { review }) => review.node_id == *node,
+            (Held::Edit(node), Card::Comment(comment)) => comment.matches_target(node),
+            (Held::Edit(node), Card::Review { review }) => review.matches_target(node),
             _ => false,
         }
     }
@@ -947,7 +947,8 @@ mod tests {
     /// and the merge.
     fn discussion() -> Discussion {
         let line = |id: u64, reply_to: Option<u64>, when: &str, body: &str| ReviewComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id,
             pull_request_review_id: Some(9),
@@ -973,12 +974,14 @@ mod tests {
         };
         Discussion {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             opened_at: Some(at("2026-09-14T14:02:00Z")),
             body: "The description.".into(),
             comments: vec![IssueComment {
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 1,
                 user: "chris".into(),
@@ -992,7 +995,8 @@ mod tests {
             }],
             reviews: vec![Review {
                 viewer_can_update: false,
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 9,
                 user: "chris".into(),
@@ -1011,7 +1015,6 @@ mod tests {
                 PullEvent::new(PullEventKind::Merged, at("2026-09-17T15:00:00Z"), "rohan"),
             ],
             review_threads: Vec::new(),
-            comment_refs: Default::default(),
         }
     }
 
@@ -1195,7 +1198,7 @@ mod tests {
     #[test]
     fn an_open_comment_gains_and_loses_the_hover_reaction_picker_with_its_forge() {
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         let (mut harness, app, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
         let visible = |h: &HeadlessHarness| {
             find(h.root_id(), "card:comment")
@@ -1236,8 +1239,8 @@ mod tests {
         use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].reactions = Reactions {
             groups: vec![
                 ReactionGroup {
@@ -1368,7 +1371,7 @@ mod tests {
         use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].reactions = Reactions {
             groups: vec![
                 ReactionGroup {
@@ -2215,7 +2218,8 @@ mod tests {
         let mut discussion = discussion();
         for i in 0..n as u64 {
             discussion.comments.push(IssueComment {
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 100 + i,
                 user: "rohan".into(),
@@ -2389,7 +2393,8 @@ mod tests {
     fn one_more(mut discussion: Discussion) -> Discussion {
         discussion.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),
@@ -2610,7 +2615,7 @@ mod tests {
         }
         let id = long_comment_at(1);
         let edited = discussion.comments.iter_mut().find(|c| c.id == id).unwrap();
-        edited.node_id = "IC_EDIT".into();
+        edited.handle = Some(perch_core::RemoteHandle::new("IC_EDIT"));
         edited.viewer_can_update = true;
         let (mut harness, app, state) = short_harness(discussion.clone(), 600.0);
         settle(&mut harness);
@@ -2636,7 +2641,8 @@ mod tests {
         for i in 0..super::BATCH as u64 {
             discussion.comments.push(IssueComment {
                 id: 200 + i,
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 user: "rohan".into(),
                 user_avatar_url: String::new(),
                 body: "One more thing.".into(),
@@ -2818,7 +2824,8 @@ mod tests {
         let mut discussion = discussion();
         for i in 0..3 {
             discussion.comments.push(IssueComment {
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 100 + i,
                 user: "chris".into(),
@@ -3432,7 +3439,7 @@ mod tests {
     fn delete_asks_then_leaves_a_line_where_the_comment_was() {
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].user = "kvnloo".into();
         discussion.comments[0].viewer_can_delete = true;
         let (mut harness, app, state) = app_harness_on(backend, discussion);
@@ -3486,7 +3493,7 @@ mod tests {
         use crate::review::model::Destination;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
         let comment = find(harness.root_id(), "card:comment").unwrap();
@@ -3566,9 +3573,9 @@ mod tests {
         use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.reviews[0].node_id = "PRR_9".into();
+        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
 
@@ -3673,11 +3680,11 @@ mod tests {
         use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
-        discussion.reviews[0].node_id = "PRR_9".into();
+        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
         let mut update = |harness: &mut HeadlessHarness, name: &str, id: &str, words: &str| {
@@ -3768,11 +3775,11 @@ mod tests {
     fn an_emptied_edit_says_what_goes_in_it() {
         use crate::review::model::Destination;
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
-        discussion.reviews[0].node_id = "PRR_9".into();
+        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) =
             app_harness_on(crate::backend::Backend::detached(), discussion);
@@ -3811,7 +3818,7 @@ mod tests {
     #[test]
     fn a_comment_the_reader_may_not_edit_offers_no_edit() {
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         let (mut harness, _, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
         let comment = find(harness.root_id(), "card:comment").unwrap();
         comment.scroll_to(None);
@@ -4553,7 +4560,8 @@ mod tests {
         let mut discussion = discussion();
         discussion.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),
@@ -4619,7 +4627,8 @@ mod tests {
         let mut more = discussion();
         more.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),
@@ -4902,7 +4911,8 @@ mod tests {
         let mut discussion = discussion();
         discussion.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),

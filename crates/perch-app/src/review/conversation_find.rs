@@ -349,7 +349,8 @@ mod tests {
 
     fn comment(id: u64, when: &str, body: &str) -> IssueComment {
         IssueComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id,
             user: "chris".into(),
@@ -384,7 +385,8 @@ mod tests {
         ));
         Discussion {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             opened_at: Some(at("2026-09-14T14:02:00Z")),
             body: "Fence the manifest before the epoch check.".into(),
@@ -393,7 +395,6 @@ mod tests {
             review_comments: Vec::new(),
             events: Vec::new(),
             review_threads: Vec::new(),
-            comment_refs: Default::default(),
         }
     }
 

@@ -613,16 +613,17 @@ pub async fn assert_discussion_write_contract(
     key: &SubjectKey,
     anchor: perch_forge::DiffAnchor,
 ) {
-    use perch_core::{CommentKind, Discussion, RemoteId};
+    use perch_core::{CommentKind, Discussion, RemoteHandle, RemoteId};
     use perch_forge::{InlineCommentDraft, PostedCommentData, ReviewSubmission, ReviewVerdict};
-    let find_ref = |read: &Discussion, node: &str, id: &RemoteId, kind: CommentKind| {
-        if !node.is_empty() {
-            read.comment_ref(key, node, kind)
-        } else {
-            read.comment_ref(key, id.as_str(), kind)
-        }
-        .unwrap_or_else(|| panic!("missing fetched ref for {kind:?} {id} (node={node})"))
-    };
+    let find_ref =
+        |read: &Discussion, id: &RemoteId, handle: Option<&RemoteHandle>, kind: CommentKind| {
+            let key_str = handle
+                .map(RemoteHandle::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id.as_str());
+            read.comment_ref(key, key_str, kind)
+                .unwrap_or_else(|| panic!("missing fetched ref for {kind:?} {id} (key={key_str})"))
+        };
     let posted = forge
         .create_inline_comment(
             key,
@@ -642,8 +643,8 @@ pub async fn assert_discussion_write_contract(
     let read = forge.fetch_discussion(key).await.unwrap();
     let remote = find_ref(
         &read,
-        &root.node_id,
-        &posted.target.comment_id,
+        root.remote_id.as_ref().unwrap_or(&posted.target.comment_id),
+        root.handle.as_ref(),
         posted.target.kind,
     );
     assert_eq!(remote.comment_id, posted.target.comment_id);
@@ -655,15 +656,15 @@ pub async fn assert_discussion_write_contract(
         .unwrap();
     assert_eq!(reply.target.subject, *key);
     assert_ne!(reply.target.native_id, posted.target.native_id);
-    let reply_node = match &reply.data {
-        Some(PostedCommentData::Inline(c)) => c.node_id.as_str(),
-        _ => "",
+    let reply_handle = match &reply.data {
+        Some(PostedCommentData::Inline(c)) => c.handle.as_ref(),
+        _ => None,
     };
     let read = forge.fetch_discussion(key).await.unwrap();
     let reply_ref = find_ref(
         &read,
-        reply_node,
         &reply.target.comment_id,
+        reply_handle,
         reply.target.kind,
     );
     assert_eq!(reply_ref.comment_id, reply.target.comment_id);
@@ -689,15 +690,15 @@ pub async fn assert_discussion_write_contract(
         .await
         .unwrap();
     assert_eq!(conv.target.subject, *key);
-    let conv_node = match &conv.data {
-        Some(PostedCommentData::Conversation(c)) => c.node_id.as_str(),
-        _ => "",
+    let conv_handle = match &conv.data {
+        Some(PostedCommentData::Conversation(c)) => c.handle.as_ref(),
+        _ => None,
     };
     let read = forge.fetch_discussion(key).await.unwrap();
     let conv_ref = find_ref(
         &read,
-        conv_node,
         &conv.target.comment_id,
+        conv_handle,
         CommentKind::Conversation,
     );
     assert_eq!(conv_ref.comment_id, conv.target.comment_id);
@@ -719,29 +720,34 @@ pub async fn assert_discussion_write_contract(
         .unwrap();
     let read = forge.fetch_discussion(key).await.unwrap();
     if let Some(target) = &submitted.target {
-        let rev_node = submitted.review.as_ref().map_or("", |r| r.node_id.as_str());
-        let fetched = find_ref(&read, rev_node, &target.comment_id, CommentKind::Review);
+        let rev_handle = submitted.review.as_ref().and_then(|r| r.handle.as_ref());
+        let fetched = find_ref(&read, &target.comment_id, rev_handle, CommentKind::Review);
         assert_eq!(fetched.comment_id, target.comment_id);
     }
     if let Some(summary) = &submitted.summary {
-        let sum_node = match &summary.data {
-            Some(PostedCommentData::Conversation(c)) => c.node_id.as_str(),
-            _ => "",
+        let sum_handle = match &summary.data {
+            Some(PostedCommentData::Conversation(c)) => c.handle.as_ref(),
+            _ => None,
         };
         let fetched = find_ref(
             &read,
-            sum_node,
             &summary.target.comment_id,
+            sum_handle,
             CommentKind::Conversation,
         );
         assert_eq!(fetched.comment_id, summary.target.comment_id);
     }
     for comment in &submitted.comments {
-        let node = match &comment.data {
-            Some(PostedCommentData::Inline(c)) => c.node_id.as_str(),
-            _ => "",
+        let handle = match &comment.data {
+            Some(PostedCommentData::Inline(c)) => c.handle.as_ref(),
+            _ => None,
         };
-        let fetched = find_ref(&read, node, &comment.target.comment_id, comment.target.kind);
+        let fetched = find_ref(
+            &read,
+            &comment.target.comment_id,
+            handle,
+            comment.target.kind,
+        );
         assert_eq!(fetched.comment_id, comment.target.comment_id);
     }
 }

@@ -208,10 +208,6 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
     );
     let mut other = key();
     other.number += 1;
-    assert!(read
-        .comment_ref(&other, "PRRC_12", CommentKind::Line)
-        .is_none());
-    read.comment_refs.clear();
     assert_eq!(
         read.comment_ref(&key(), "PRRC_12", CommentKind::Line)
             .unwrap()
@@ -228,13 +224,11 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
             .kind,
         CommentKind::FileComment
     );
-    assert_eq!(
-        read.comment_ref(&key(), "PR_9", CommentKind::PullRequestBody)
-            .unwrap()
-            .comment_id
-            .as_str(),
-        "gh:node:PR_9"
-    );
+    let pr_body = read
+        .comment_ref(&key(), "PR_9", CommentKind::PullRequestBody)
+        .unwrap();
+    assert_eq!(pr_body.comment_id.as_str(), "gh:body");
+    assert_eq!(pr_body.handle, Some(RemoteHandle::new("PR_9")));
 }
 
 #[tokio::test]
@@ -294,6 +288,7 @@ async fn a_rest_only_comment_is_resolved_before_a_node_mutation() {
         subject: key(),
         discussion: None,
         comment_id: RemoteId::new("gh:rest:3"),
+        handle: None,
         native_id: Some(3),
         kind: CommentKind::Conversation,
     };
@@ -412,6 +407,7 @@ async fn a_rest_comment_must_belong_to_the_requested_repository_and_subject_befo
             subject: key(),
             discussion: None,
             comment_id: RemoteId::new("gh:rest:3"),
+            handle: None,
             native_id: Some(3),
             kind,
         };
@@ -434,6 +430,7 @@ async fn a_rest_comment_must_belong_to_the_requested_repository_and_subject_befo
         subject: key(),
         discussion: None,
         comment_id: RemoteId::new("gh:rest:3"),
+        handle: None,
         native_id: Some(3),
         kind: CommentKind::Line,
     };

@@ -238,7 +238,7 @@ async fn every_page_of_the_conversation_is_read() {
     // The reactions, on everything at once: the description, 150 comments,
     // the review and its two line comments are 154 ids, asked for a
     // hundred at a time.
-    assert_eq!(d.node_id, "PR_1");
+    assert_eq!(d.target_key(), Some("PR_1"));
     assert!(d.reactions.viewer_reacted(ReactionKind::ThumbsUp));
     assert_eq!(d.comments[0].reactions.count(ReactionKind::Heart), 2);
     assert!(!d.comments[0].reactions.viewer_reacted(ReactionKind::Heart));
@@ -249,7 +249,7 @@ async fn every_page_of_the_conversation_is_read() {
     );
     assert!(d.comments[1].reactions.is_empty());
     assert!(d.reviews[0].reactions.is_empty());
-    assert_eq!(d.review_comments[0].node_id, "PRRC_3");
+    assert_eq!(d.review_comments[0].target_key(), Some("PRRC_3"));
     let asked = asked.lock().unwrap();
     assert_eq!(
         asked.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -259,7 +259,13 @@ async fn every_page_of_the_conversation_is_read() {
     assert_eq!(asked[1][53], "PRRC_4");
     // The state of the one review thread, by its first comment.
     assert_eq!(d.review_threads.len(), 1);
-    assert_eq!(d.review_threads[0].node_id, "PRRT_1");
+    assert_eq!(
+        d.review_threads[0]
+            .handle
+            .as_ref()
+            .map(perch_core::RemoteHandle::as_str),
+        Some("PRRT_1")
+    );
     assert_eq!(d.review_threads[0].root_comment_id, 3);
     assert!(d.review_threads[0].resolved);
     assert!(!d.review_threads[0].outdated);

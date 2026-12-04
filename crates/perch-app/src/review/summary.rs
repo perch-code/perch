@@ -3577,7 +3577,8 @@ fn reviewers_view(
                     Some(state) => {
                         let review = perch_core::Review {
                             viewer_can_update: false,
-                            node_id: String::new(),
+                            remote_id: None,
+                            handle: None,
                             reactions: Default::default(),
                             id: 0,
                             user: String::new(),
@@ -6374,7 +6375,8 @@ pub(crate) mod tests {
         // standing: the Reviewers row draws both as approving.
         let review = |id: u64, user: &str, verdict: &str, at: &str| perch_core::Review {
             id,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: user.into(),
             user_avatar_url: String::new(),
             body: String::new(),

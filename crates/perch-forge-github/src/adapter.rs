@@ -126,12 +126,11 @@ impl GitHubForge {
         revalidate: bool,
     ) -> Result<(Discussion, bool), ForgeError> {
         if key.kind == ItemKind::PullRequest {
-            let (mut value, complete) = self
+            let (value, complete) = self
                 .client
                 .read_discussion(&key.repo, key.number, revalidate)
                 .await
                 .map_err(|e| self.map_err(e))?;
-            index_comments(key, &mut value);
             return Ok((value, complete));
         }
         let (_, conversation) = self.read_issue(key, revalidate).await?;
@@ -163,8 +162,12 @@ impl GitHubForge {
                     (Vec::new(), false)
                 }
             };
+            let body_handle = issue.handle.clone().or_else(|| {
+                (!issue.node_id.is_empty()).then(|| RemoteHandle::new(&issue.node_id))
+            });
             let mut value = Discussion {
-                node_id: issue.node_id.clone(),
+                remote_id: body_handle.is_some().then(|| RemoteId::new("gh:body")),
+                handle: body_handle,
                 opened_at: issue.created_at,
                 body: issue.body.clone(),
                 comments,
@@ -176,19 +179,18 @@ impl GitHubForge {
                 .fill_discussion_nodes(&mut value)
                 .await
             {
-                Ok(false) if revalidate && !value.node_id.is_empty() => {
+                Ok(false) if revalidate && value.handle.is_some() => {
                     return Err(ForgeError::Decode(
                         "GitHub omitted the issue body node".into(),
                     ));
                 }
-                Ok(body_read) => (body_read || value.node_id.is_empty(), body_read),
+                Ok(body_read) => (body_read || value.handle.is_none(), body_read),
                 Err(e) if revalidate => return Err(self.map_err(e)),
                 Err(e) => {
                     tracing::warn!(%repo, number = key.number, %e, "could not read issue reactions");
                     (false, false)
                 }
             };
-            index_comments(key, &mut value);
             Ok(IssueConversation {
                 value,
                 complete: timeline_complete && nodes_complete,
@@ -330,59 +332,19 @@ impl GitHubForge {
                 "comment belongs to another discussion".into(),
             ));
         }
-        let raw = target.comment_id.as_str();
-        if let Some(v0) = perch_core::decode_legacy_v0(&RemoteHandle::new(raw)) {
-            if let Some(node) = v0.node_id.filter(|n| !n.is_empty()) {
-                return Ok(graphql_id(&node)?.to_owned());
-            }
-            if let Some(id) = v0.github_id.as_deref().and_then(parse_positive_u64) {
-                return self
-                    .resolve_comment_node_by_id(&target.subject, target.kind, id)
-                    .await;
-            }
-            if let Some(remote) = v0.remote_id.as_deref() {
-                if let Some(id) = parse_prefixed_id(remote, "gh:ic:")
-                    .or_else(|| parse_prefixed_id(remote, "gh:rc:"))
-                    .or_else(|| parse_prefixed_id(remote, "gh:rev:"))
-                    .or_else(|| parse_prefixed_id(remote, "gh:rest:"))
-                {
-                    return self
-                        .resolve_comment_node_by_id(&target.subject, target.kind, id)
-                        .await;
-                }
+        let raw = target
+            .handle
+            .as_ref()
+            .map(RemoteHandle::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target.comment_id.as_str());
+        match decode_comment_target_raw(raw, target.kind, target.native_id)? {
+            DecodedCommentTarget::Graphql(node) => Ok(node),
+            DecodedCommentTarget::ById(id) => {
+                self.resolve_comment_node_by_id(&target.subject, target.kind, id)
+                    .await
             }
         }
-        if raw == "gh:body" {
-            if !matches!(
-                target.kind,
-                CommentKind::IssueBody | CommentKind::PullRequestBody
-            ) {
-                return Err(ForgeError::InvalidRequest(
-                    "gh:body target requires body comment kind".into(),
-                ));
-            }
-            return self
-                .resolve_comment_node_by_id(&target.subject, target.kind, 0)
-                .await;
-        }
-        if let Some((expected, id)) = parse_typed_rest_id(raw)? {
-            if let Some(allowed) = expected {
-                if allowed != target.kind {
-                    return Err(ForgeError::InvalidRequest(
-                        "GitHub comment ID kind does not match target".into(),
-                    ));
-                }
-            }
-            if target.native_id.is_some_and(|n| n != id) {
-                return Err(ForgeError::InvalidRequest(
-                    "invalid GitHub database ID".into(),
-                ));
-            }
-            return self
-                .resolve_comment_node_by_id(&target.subject, target.kind, id)
-                .await;
-        }
-        Ok(graphql_id(raw)?.to_owned())
     }
 
     fn strip_prefix<'a>(&self, id: &'a RemoteId) -> &'a str {
@@ -440,6 +402,59 @@ fn graphql_id(raw: &str) -> Result<&str, ForgeError> {
     Ok(id)
 }
 
+enum DecodedCommentTarget {
+    Graphql(String),
+    ById(u64),
+}
+
+fn decode_comment_target_raw(
+    raw: &str,
+    kind: CommentKind,
+    native_id: Option<u64>,
+) -> Result<DecodedCommentTarget, ForgeError> {
+    if let Some(v0) = perch_core::decode_legacy_v0(&RemoteHandle::new(raw)) {
+        if let Some(node) = v0.node_id.filter(|n| !n.is_empty()) {
+            return Ok(DecodedCommentTarget::Graphql(graphql_id(&node)?.to_owned()));
+        }
+        if let Some(id) = v0.github_id.as_deref().and_then(parse_positive_u64) {
+            return Ok(DecodedCommentTarget::ById(id));
+        }
+        if let Some(remote) = v0.remote_id.as_deref() {
+            if let Some(id) = parse_prefixed_id(remote, "gh:ic:")
+                .or_else(|| parse_prefixed_id(remote, "gh:rc:"))
+                .or_else(|| parse_prefixed_id(remote, "gh:rev:"))
+                .or_else(|| parse_prefixed_id(remote, "gh:rest:"))
+            {
+                return Ok(DecodedCommentTarget::ById(id));
+            }
+        }
+    }
+    if raw == "gh:body" {
+        if !matches!(kind, CommentKind::IssueBody | CommentKind::PullRequestBody) {
+            return Err(ForgeError::InvalidRequest(
+                "gh:body target requires body comment kind".into(),
+            ));
+        }
+        return Ok(DecodedCommentTarget::ById(0));
+    }
+    if let Some((expected, id)) = parse_typed_rest_id(raw)? {
+        if let Some(allowed) = expected {
+            if allowed != kind {
+                return Err(ForgeError::InvalidRequest(
+                    "GitHub comment ID kind does not match target".into(),
+                ));
+            }
+        }
+        if native_id.is_some_and(|n| n != id) {
+            return Err(ForgeError::InvalidRequest(
+                "invalid GitHub database ID".into(),
+            ));
+        }
+        return Ok(DecodedCommentTarget::ById(id));
+    }
+    Ok(DecodedCommentTarget::Graphql(graphql_id(raw)?.to_owned()))
+}
+
 fn comment_target(
     key: &SubjectKey,
     kind: CommentKind,
@@ -471,10 +486,12 @@ fn comment_target(
             None => return None,
         },
     };
+    let handle = (!node.is_empty()).then(|| RemoteHandle::new(node));
     Some(CommentRef {
         subject: key.clone(),
         kind,
         comment_id,
+        handle,
         native_id,
         discussion,
     })
@@ -490,51 +507,6 @@ fn thread_handle(key: &SubjectKey, root: u64, node: Option<&str>) -> DiscussionH
         handle: node
             .map(RemoteHandle::new)
             .or_else(|| root_id.map(|r| RemoteHandle::new(format!("gh:rc:{r}")))),
-    }
-}
-
-fn index_comments(key: &SubjectKey, read: &mut Discussion) {
-    let mut insert = |node: &str, kind, id, thread| {
-        if let Some(target) = comment_target(key, kind, node, id, thread) {
-            let id = if node.is_empty() {
-                target.comment_id.to_string()
-            } else {
-                node.to_owned()
-            };
-            read.comment_refs.insert(id, target);
-        }
-    };
-    let place = if key.kind == ItemKind::Issue {
-        CommentKind::IssueBody
-    } else {
-        CommentKind::PullRequestBody
-    };
-    insert(&read.node_id, place, None, None);
-    for c in &read.comments {
-        insert(&c.node_id, CommentKind::Conversation, Some(c.id), None);
-    }
-    for r in &read.reviews {
-        insert(&r.node_id, CommentKind::Review, Some(r.id), None);
-    }
-    let threads: std::collections::HashMap<_, _> = read
-        .review_threads
-        .iter()
-        .map(|t| (t.root_comment_id, t.node_id.as_str()))
-        .collect();
-    let roots = perch_core::discussion::review_comment_roots(&read.review_comments);
-    for c in &read.review_comments {
-        let root = roots[&c.id];
-        let kind = if c.line.or(c.original_line).is_some() {
-            CommentKind::Line
-        } else {
-            CommentKind::FileComment
-        };
-        insert(
-            &c.node_id,
-            kind,
-            Some(c.id),
-            Some(thread_handle(key, root, threads.get(&root).copied())),
-        );
     }
 }
 
@@ -562,8 +534,14 @@ fn posted_inline(
     thread: DiscussionHandle,
     place: CommentKind,
 ) -> Result<PostedComment, ForgeError> {
-    let target = comment_target(key, place, &comment.node_id, Some(comment.id), Some(thread))
-        .ok_or_else(|| ForgeError::Decode("created review comment has no ID".into()))?;
+    let target = comment_target(
+        key,
+        place,
+        comment.handle.as_ref().map_or("", RemoteHandle::as_str),
+        Some(comment.id),
+        Some(thread),
+    )
+    .ok_or_else(|| ForgeError::Decode("created review comment has no ID".into()))?;
     Ok(PostedComment {
         target,
         body: comment.body.clone(),
@@ -1270,7 +1248,7 @@ impl Forge for GitHubForge {
             let target = comment_target(
                 key,
                 CommentKind::Conversation,
-                &comment.node_id,
+                comment.handle.as_ref().map_or("", RemoteHandle::as_str),
                 Some(comment.id),
                 None,
             )
@@ -1365,7 +1343,10 @@ impl Forge for GitHubForge {
                         .map_err(|e| self.map_err(e))?;
                     states
                         .into_iter()
-                        .find(|s| s.node_id == node && s.root_comment_id > 0)
+                        .find(|s| {
+                            s.handle.as_ref().is_some_and(|h| h.as_str() == node)
+                                && s.root_comment_id > 0
+                        })
                         .map(|s| s.root_comment_id)
                         .ok_or_else(|| ForgeError::NotFound("GitHub review thread".into()))?
                 }
@@ -1463,7 +1444,7 @@ impl Forge for GitHubForge {
                     .iter()
                     .find(|s| s.root_comment_id == root)
                     .ok_or_else(|| ForgeError::NotFound("GitHub review thread".into()))?;
-                graphql_id(&state.node_id)?.to_owned()
+                graphql_id(state.handle.as_ref().map_or("", RemoteHandle::as_str))?.to_owned()
             };
             self.client
                 .check_read_credentials(version)
@@ -1511,7 +1492,7 @@ impl Forge for GitHubForge {
                     let target = comment_target(
                         key,
                         CommentKind::Review,
-                        &review.node_id,
+                        review.handle.as_ref().map_or("", RemoteHandle::as_str),
                         Some(review.id),
                         None,
                     );

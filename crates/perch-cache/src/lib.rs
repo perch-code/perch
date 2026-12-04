@@ -927,44 +927,27 @@ fn cached_review_threads(discussion: &Discussion, item_id: &str, head: &str) -> 
     #[cfg(test)]
     let discussion = {
         let mut copy = discussion.clone();
-        let roots = perch_core::discussion::review_comment_roots(&copy.review_comments);
-        for c in &copy.review_comments {
-            let key = if c.node_id.is_empty() {
-                format!("test:rc:{}", c.id)
-            } else {
-                c.node_id.clone()
-            };
-            copy.comment_refs.entry(key).or_insert_with(|| {
-                let subj = perch_core::SubjectKey::new(
-                    RepoKey::github("acme/widgets").unwrap(),
-                    SubjectKind::PullRequest,
-                    7,
-                );
-                let root = roots[&c.id];
-                let thread_node = copy
-                    .review_threads
-                    .iter()
-                    .find(|s| s.root_comment_id == root && !s.node_id.is_empty())
-                    .map(|s| s.node_id.clone());
-                perch_core::CommentRef {
-                    subject: subj.clone(),
-                    kind: perch_core::CommentKind::Line,
-                    comment_id: perch_core::RemoteId::new(format!("test:rc:{}", c.id)),
-                    native_id: Some(c.id),
-                    discussion: Some(perch_core::DiscussionHandle {
-                        subject: subj,
-                        discussion_id: Some(perch_core::RemoteId::new(format!("test:rc:{root}"))),
-                        root_comment_id: Some(root),
-                        handle: Some(
-                            thread_node
-                                .map(perch_core::RemoteHandle::new)
-                                .unwrap_or_else(|| {
-                                    perch_core::RemoteHandle::new(format!("test:rc:{root}"))
-                                }),
-                        ),
-                    }),
-                }
-            });
+        for c in &mut copy.review_comments {
+            if c.remote_id.is_none() {
+                c.remote_id = Some(perch_core::RemoteId::new(format!("test:rc:{}", c.id)));
+            }
+            if c.handle.is_none() {
+                c.handle = Some(perch_core::RemoteHandle::new(format!("test:rc:{}", c.id)));
+            }
+        }
+        for s in &mut copy.review_threads {
+            if s.remote_id.is_none() {
+                s.remote_id = Some(perch_core::RemoteId::new(format!(
+                    "test:rc:{}",
+                    s.root_comment_id
+                )));
+            }
+            if s.handle.is_none() {
+                s.handle = Some(perch_core::RemoteHandle::new(format!(
+                    "test:rc:{}",
+                    s.root_comment_id
+                )));
+            }
         }
         patched = copy;
         &patched
@@ -2869,8 +2852,9 @@ fn mark_draft_posted_on(
         |r| r.get(0),
     )?;
     let comment_id = perch_core::RemoteId::new(format!("test:rc:{}", comment.id));
-    let handle = (!comment.node_id.is_empty())
-        .then(|| perch_core::RemoteHandle::new(&comment.node_id))
+    let handle = comment
+        .handle
+        .clone()
         .or_else(|| Some(perch_core::RemoteHandle::new(comment_id.as_str())));
     mark_receipt(
         conn,
@@ -2879,7 +2863,8 @@ fn mark_draft_posted_on(
         Receipt {
             comment_id: &comment_id,
             handle,
-            discussion: None,
+            discussion_id: None,
+            discussion_handle: None,
             detail: Some(comment),
             url: Some(&comment.html_url),
         },
@@ -2924,7 +2909,8 @@ fn check_receipt_subject(
 struct Receipt<'a> {
     comment_id: &'a perch_core::RemoteId,
     handle: Option<perch_core::RemoteHandle>,
-    discussion: Option<&'a perch_core::DiscussionHandle>,
+    discussion_id: Option<&'a perch_core::RemoteId>,
+    discussion_handle: Option<&'a perch_core::RemoteHandle>,
     detail: Option<&'a perch_core::ReviewComment>,
     url: Option<&'a str>,
 }
@@ -2935,15 +2921,19 @@ impl<'a> Receipt<'a> {
         detail: Option<&'a perch_core::ReviewComment>,
         url: Option<&'a str>,
     ) -> Self {
-        let handle = detail
-            .map(|c| c.node_id.as_str())
-            .filter(|n| !n.is_empty())
-            .map(perch_core::RemoteHandle::new)
+        let handle = target
+            .handle
+            .clone()
+            .or_else(|| detail.and_then(|c| c.handle.clone()))
             .or_else(|| Some(perch_core::RemoteHandle::new(target.comment_id.as_str())));
         Self {
             comment_id: &target.comment_id,
             handle,
-            discussion: target.discussion.as_ref(),
+            discussion_id: target
+                .discussion
+                .as_ref()
+                .and_then(|d| d.discussion_id.as_ref()),
+            discussion_handle: target.discussion.as_ref().and_then(|d| d.handle.as_ref()),
             detail,
             url,
         }
@@ -2960,7 +2950,8 @@ fn mark_receipt(
     let Receipt {
         comment_id,
         handle,
-        discussion,
+        discussion_id,
+        discussion_handle,
         detail,
         url,
     } = receipt;
@@ -3052,17 +3043,13 @@ fn mark_receipt(
             detail.and_then(|c| reactions_json(&c.reactions))
         ],
     )?;
-    let disc_id = discussion
-        .and_then(|d| d.discussion_id.as_ref())
-        .map(perch_core::RemoteId::as_str);
+    let disc_id = discussion_id.map(perch_core::RemoteId::as_str);
     if opens && disc_id.is_some_and(|d| d != comment_id.as_str()) {
         return Err(CacheError::Corrupt(
             "posted root belongs to a different thread".into(),
         ));
     }
-    let reply_handle = discussion
-        .and_then(|d| d.handle.as_ref())
-        .map(perch_core::RemoteHandle::as_str);
+    let reply_handle = discussion_handle.map(perch_core::RemoteHandle::as_str);
     if opens || disc_id.is_some() || reply_handle.is_some() {
         let saved_remote: Option<String> = conn.query_row(
             "SELECT remote_id FROM comment_threads WHERE worktree_id=?1 AND id=?2",
@@ -4533,29 +4520,40 @@ impl Cache {
             match found {
                 Some(comment) => {
                     claimed.insert(comment.id);
-                    let target = (!comment.node_id.is_empty())
-                        .then(|| discussion.comment_refs.get(&comment.node_id))
-                        .flatten()
-                        .or_else(|| {
-                            discussion.comment_refs.values().find(|r| {
-                                r.native_id == Some(comment.id)
-                                    && matches!(
-                                        r.kind,
-                                        perch_core::CommentKind::Line
-                                            | perch_core::CommentKind::FileComment
-                                    )
-                            })
-                        });
-                    if let Some(target) = target {
+                    if let Some(comment_id) = &comment.remote_id {
+                        let roots = perch_core::discussion::review_comment_roots(
+                            &discussion.review_comments,
+                        );
+                        let root_id = roots.get(&comment.id).copied().unwrap_or(comment.id);
+                        let state = discussion
+                            .review_threads
+                            .iter()
+                            .find(|s| s.root_comment_id == root_id);
+                        let root_comment =
+                            discussion.review_comments.iter().find(|c| c.id == root_id);
+                        let discussion_id = state
+                            .and_then(|s| s.remote_id.as_ref())
+                            .or_else(|| root_comment.and_then(|c| c.remote_id.as_ref()));
+                        let discussion_handle = state
+                            .and_then(|s| s.handle.as_ref())
+                            .or_else(|| root_comment.and_then(|c| c.handle.as_ref()));
+                        let handle = comment
+                            .handle
+                            .clone()
+                            .or_else(|| Some(perch_core::RemoteHandle::new(comment_id.as_str())));
                         mark_receipt(
                             &tx,
                             item_id,
                             &draft.message_id,
-                            Receipt::new(
-                                target,
-                                Some(comment),
-                                (!comment.html_url.is_empty()).then_some(comment.html_url.as_str()),
-                            ),
+                            Receipt {
+                                comment_id,
+                                handle,
+                                discussion_id,
+                                discussion_handle,
+                                detail: Some(comment),
+                                url: (!comment.html_url.is_empty())
+                                    .then_some(comment.html_url.as_str()),
+                            },
                             true,
                         )?;
                     } else {
@@ -5468,22 +5466,9 @@ impl Cache {
         discussion: &Discussion,
     ) -> Result<(), CacheError> {
         let tx = self.conn.unchecked_transaction()?;
-        if let Some(first) = discussion.comment_refs.values().next() {
-            check_receipt_subject(&tx, item_id, first)?;
-            if discussion.comment_refs.values().any(|r| {
-                r.subject != first.subject
-                    || r.discussion
-                        .as_ref()
-                        .is_some_and(|d| d.subject != first.subject)
-            }) {
-                return Err(CacheError::Corrupt(
-                    "discussion contains a comment for another subject".into(),
-                ));
-            }
-        }
         // If a transient GraphQL error returned empty `review_threads` while
         // REST still returned review comments, retain previously cached thread
-        // state (resolved/node_id/can_resolve) for threads still present.
+        // state (resolved/handle/can_resolve) for threads still present.
         let preserved: Option<Discussion> =
             if !discussion.review_comments.is_empty() && discussion.review_threads.is_empty() {
                 tx.query_row(
@@ -9235,15 +9220,16 @@ mod tests {
         use perch_core::discussion::{IssueComment, Review};
         use perch_core::timeline::{PullEvent, PullEventKind};
         Discussion {
-            comment_refs: Default::default(),
             viewer_can_update: false,
-            node_id: "PR_7".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PR_7")),
             opened_at: Some(stamp_of("2026-09-14T14:02:00Z")),
             body: "The description.".into(),
             reactions: Default::default(),
             comments: vec![IssueComment {
                 id: 1,
-                node_id: "IC_1".into(),
+                remote_id: None,
+                handle: Some(perch_core::RemoteHandle::new("IC_1")),
                 user: "chris".into(),
                 user_avatar_url: "https://avatars/1".into(),
                 body: "q".into(),
@@ -9257,7 +9243,8 @@ mod tests {
             reviews: vec![Review {
                 viewer_can_update: false,
                 id: 9,
-                node_id: "PRR_9".into(),
+                remote_id: None,
+                handle: Some(perch_core::RemoteHandle::new("PRR_9")),
                 user: "rohan".into(),
                 user_avatar_url: String::new(),
                 body: "nice".into(),
@@ -9292,7 +9279,8 @@ mod tests {
         thumbs.toggle(perch_core::reactions::ReactionKind::ThumbsUp, true);
         perch_core::discussion::ReviewComment {
             id,
-            node_id: format!("PRRC_{id}"),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
             user: "rohan".into(),
@@ -9464,8 +9452,10 @@ mod tests {
         c.insert_item(&pr_item(7)).unwrap();
         let mut d = discussion();
         d.review_threads = vec![perch_core::discussion::ReviewThreadState {
-            node_id: "PRRT_3".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PRRT_3")),
             root_comment_id: 3,
+            note_ids: Vec::new(),
             resolved: false,
             outdated: false,
             can_resolve: true,
@@ -10345,8 +10335,10 @@ mod tests {
         let local = comment_thread("local-20", &item.id);
         let mut kept = discussion();
         kept.review_threads = vec![perch_core::discussion::ReviewThreadState {
-            node_id: "PRRT_3".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PRRT_3")),
             root_comment_id: 3,
+            note_ids: Vec::new(),
             resolved: true,
             outdated: false,
             can_resolve: false,
@@ -11634,7 +11626,8 @@ mod tests {
         let ts: Timestamp = "2026-01-01T10:00:00Z".parse().unwrap();
         let comment = perch_core::discussion::ReviewComment {
             id: 42,
-            node_id: "PRRC_42".into(),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new("PRRC_42")),
             pull_request_review_id: Some(7),
             in_reply_to_id: None,
             user: "bob".into(),
@@ -11660,8 +11653,10 @@ mod tests {
         let with_threads = Discussion {
             review_comments: vec![comment.clone()],
             review_threads: vec![perch_core::discussion::ReviewThreadState {
-                node_id: "PRRT_42".into(),
+                remote_id: None,
+                handle: Some(perch_core::RemoteHandle::new("PRRT_42")),
                 root_comment_id: 42,
+                note_ids: Vec::new(),
                 resolved: true,
                 outdated: false,
                 can_resolve: true,
@@ -11740,7 +11735,8 @@ mod tests {
             review_comments: vec![
                 perch_core::discussion::ReviewComment {
                     id: 101,
-                    node_id: "PRRC_101".into(),
+                    remote_id: None,
+                    handle: Some(perch_core::RemoteHandle::new("PRRC_101")),
                     pull_request_review_id: Some(9),
                     in_reply_to_id: None,
                     user: "alice".into(),
@@ -11765,7 +11761,8 @@ mod tests {
                 },
                 perch_core::discussion::ReviewComment {
                     id: 102,
-                    node_id: "PRRC_102".into(),
+                    remote_id: None,
+                    handle: Some(perch_core::RemoteHandle::new("PRRC_102")),
                     pull_request_review_id: Some(9),
                     in_reply_to_id: None,
                     user: "alice".into(),

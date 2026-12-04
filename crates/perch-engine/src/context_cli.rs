@@ -2615,6 +2615,8 @@ mod tests {
     fn review_comment(id: u64, path: &str, line: u64, body: &str) -> perch_core::ReviewComment {
         serde_json::from_value(serde_json::json!({
             "id": id,
+            "remote_id": format!("gh:rc:{id}"),
+            "handle": format!("PRRC_{id}"),
             "pull_request_review_id": 1,
             "in_reply_to_id": null,
             "user": "alice",
@@ -2661,26 +2663,6 @@ mod tests {
                 ),
                 review_comment(200, "src/other.rs", 5, "Rename this."),
             ],
-            comment_refs: [100_u64, 200]
-                .into_iter()
-                .map(|id| {
-                    let key = perch_core::SubjectKey::new(
-                        item.repo.clone(),
-                        perch_core::ItemKind::PullRequest,
-                        12,
-                    );
-                    (
-                        format!("PRRC_{id}"),
-                        perch_core::CommentRef {
-                            subject: key,
-                            discussion: None,
-                            comment_id: perch_core::RemoteId::new(format!("gh:rc:{id}")),
-                            native_id: Some(id),
-                            kind: perch_core::CommentKind::Line,
-                        },
-                    )
-                })
-                .collect(),
             comments: vec![serde_json::from_value(serde_json::json!({
                 "id": 500,
                 "user": "carol",

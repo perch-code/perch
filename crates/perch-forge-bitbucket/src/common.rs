@@ -71,6 +71,7 @@ impl BitbucketForge {
         let target = CommentRef {
             subject: key.clone(),
             comment_id: RemoteId::new(&node),
+            handle: Some(perch_core::RemoteHandle::new(&node)),
             native_id: Some(id),
             kind,
             discussion,
@@ -131,7 +132,8 @@ impl BitbucketForge {
                     .unwrap_or("");
                 PostedCommentData::Inline(ReviewComment {
                     id,
-                    node_id: node,
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     user,
                     user_avatar_url: avatar,
                     body: body.clone(),
@@ -157,7 +159,8 @@ impl BitbucketForge {
             } else {
                 PostedCommentData::Conversation(IssueComment {
                     id,
-                    node_id: node,
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     user,
                     user_avatar_url: avatar,
                     body: body.clone(),

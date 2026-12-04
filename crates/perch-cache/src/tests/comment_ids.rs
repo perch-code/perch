@@ -11,6 +11,7 @@ fn subject(item: &Item) -> SubjectKey {
 
 fn receipt(item: &Item, note: u64, root: u64) -> CommentRef {
     let subject = subject(item);
+    let id = format!("gl:note:{note}");
     CommentRef {
         discussion: Some(DiscussionHandle {
             subject: subject.clone(),
@@ -19,7 +20,8 @@ fn receipt(item: &Item, note: u64, root: u64) -> CommentRef {
             handle: Some(RemoteHandle::new("gl:disc:fixture")),
         }),
         subject,
-        comment_id: RemoteId::new(format!("gl:note:{note}")),
+        comment_id: RemoteId::new(&id),
+        handle: Some(RemoteHandle::new(&id)),
         native_id: Some(note),
         kind: CommentKind::Line,
     }
@@ -39,20 +41,21 @@ fn same_numbers(cache: &Cache) -> (Item, Item) {
     (gh, lab)
 }
 
-fn gitlab_discussion(item: &Item) -> Discussion {
+fn gitlab_discussion(_item: &Item) -> Discussion {
     let mut discussion = discussion();
     discussion
         .review_comments
         .push(review_comment(4, Some(3), "2026-09-17T10:00:00Z"));
     for note in &mut discussion.review_comments {
-        note.node_id = format!("gl:note:{}", note.id);
-        discussion
-            .comment_refs
-            .insert(note.node_id.clone(), receipt(item, note.id, 3));
+        let id = format!("gl:note:{}", note.id);
+        note.remote_id = Some(RemoteId::new(&id));
+        note.handle = Some(RemoteHandle::new(&id));
     }
     discussion.review_threads = vec![perch_core::ReviewThreadState {
-        node_id: "gl:disc:fixture".into(),
+        remote_id: Some(RemoteId::new("gl:note:3")),
+        handle: Some(RemoteHandle::new("gl:disc:fixture")),
         root_comment_id: 3,
+        note_ids: Vec::new(),
         resolved: false,
         outdated: false,
         can_resolve: true,
@@ -148,7 +151,6 @@ fn a_raced_posted_receipt_keeps_the_authored_rows_and_rejects_other_subjects() {
     assert!(cache
         .mark_remote_draft_posted(&lab.id, &message, &receipt(&gh, 3, 3), None, None, true)
         .is_err());
-    assert!(cache.store_discussion(&gh.id, &d).is_err());
     for _ in 0..2 {
         cache
             .mark_remote_draft_posted(
@@ -303,22 +305,19 @@ fn v43_upgrade_preserves_persisted_ids_private_drafts_run_links_and_a_protected_
     );
     assert!(dir.path().join("cache.db.v43.bak").is_file());
     let mut gh_disc = discussion();
-    let gh_subj = subject(&gh);
-    gh_disc.comment_refs.insert(
-        "PRRC_3".into(),
-        CommentRef {
-            subject: gh_subj.clone(),
-            kind: CommentKind::Line,
-            comment_id: RemoteId::new("gh:rc:3"),
-            native_id: Some(3),
-            discussion: Some(DiscussionHandle {
-                subject: gh_subj,
-                discussion_id: Some(RemoteId::new("gh:rc:3")),
-                root_comment_id: Some(3),
-                handle: Some(RemoteHandle::new("PRRT_3")),
-            }),
-        },
-    );
+    for note in &mut gh_disc.review_comments {
+        note.remote_id = Some(RemoteId::new(format!("gh:rc:{}", note.id)));
+        note.handle = Some(RemoteHandle::new(format!("PRRC_{}", note.id)));
+    }
+    gh_disc.review_threads = vec![perch_core::ReviewThreadState {
+        remote_id: Some(RemoteId::new("gh:rc:3")),
+        handle: Some(RemoteHandle::new("PRRT_3")),
+        root_comment_id: 3,
+        note_ids: Vec::new(),
+        resolved: false,
+        outdated: false,
+        can_resolve: true,
+    }];
     cache.store_discussion(&gh.id, &gh_disc).unwrap();
     cache
         .store_discussion(&lab.id, &gitlab_discussion(&lab))
@@ -479,7 +478,8 @@ fn general_resolvable_conversation_projects_root_and_replies_while_ordinary_note
         .drain(..)
         .map(|c| perch_core::IssueComment {
             id: c.id,
-            node_id: c.node_id,
+            remote_id: c.remote_id,
+            handle: c.handle,
             user: c.user,
             user_avatar_url: c.user_avatar_url,
             body: c.body,
@@ -491,14 +491,13 @@ fn general_resolvable_conversation_projects_root_and_replies_while_ordinary_note
             viewer_can_delete: c.viewer_can_delete,
         })
         .collect::<Vec<_>>();
-    for r in d.comment_refs.values_mut() {
-        r.kind = CommentKind::Conversation;
-    }
+    d.review_threads[0].note_ids = vec![3, 4];
     d.comments = notes;
     d.comments.reverse();
     let mut plain = d.comments[0].clone();
     plain.id = 100;
-    plain.node_id = "gl:note:100".into();
+    plain.remote_id = Some(RemoteId::new("gl:note:100"));
+    plain.handle = Some(RemoteHandle::new("gl:note:100"));
     d.comments.push(plain);
     cache.store_discussion(&item.id, &d).unwrap();
     let threads = cache.load_comment_threads(&item.id).unwrap();

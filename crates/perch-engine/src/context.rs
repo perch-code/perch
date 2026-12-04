@@ -828,7 +828,8 @@ mod tests {
     ) -> perch_core::ReviewComment {
         perch_core::ReviewComment {
             id,
-            node_id: String::new(),
+            remote_id: Some(perch_core::RemoteId::new(format!("gh:rc:{id}"))),
+            handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
             pull_request_review_id: Some(if user == "me" { 3 } else { 1 }),
             in_reply_to_id: reply_to,
             user: user.into(),
@@ -858,7 +859,8 @@ mod tests {
         let review = |id: u64, user: &str, state: &str| perch_core::Review {
             viewer_can_update: false,
             id,
-            node_id: String::new(),
+            remote_id: Some(perch_core::RemoteId::new(format!("gh:rev:{id}"))),
+            handle: None,
             user: user.into(),
             user_avatar_url: String::new(),
             body: String::new(),
@@ -880,26 +882,6 @@ mod tests {
                 review_comment(32, Some(31), "rohan", "Because."),
                 review_comment(33, None, "me", "Draft on GitHub"),
             ],
-            comment_refs: [31_u64, 32, 33]
-                .into_iter()
-                .map(|id| {
-                    let key = perch_core::SubjectKey::new(
-                        "a/b".parse().unwrap(),
-                        perch_core::ItemKind::PullRequest,
-                        1,
-                    );
-                    (
-                        format!("PRRC_{id}"),
-                        perch_core::CommentRef {
-                            subject: key,
-                            discussion: None,
-                            comment_id: perch_core::RemoteId::new(format!("gh:rc:{id}")),
-                            native_id: Some(id),
-                            kind: perch_core::CommentKind::Line,
-                        },
-                    )
-                })
-                .collect(),
             events: vec![PullEvent::new(
                 PullEventKind::Committed {
                     sha: "a1b2c3d4e5".into(),
