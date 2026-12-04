@@ -216,8 +216,9 @@ pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
     let Some((forge, subject)) = item_link(state, url) else {
         return false;
     };
-    let github_issue = forge == perch_core::ForgeKind::GitHub && subject.kind == ItemKind::Issue;
-    let kind = (!github_issue).then_some(subject.kind);
+    let shared_numbers =
+        forge.descriptor().shared_issue_pr_numbers && subject.kind == ItemKind::Issue;
+    let kind = (!shared_numbers).then_some(subject.kind);
     let navigation_id = backend.open_reference(&subject.repo, subject.number, kind);
     if let Some(kind) = kind {
         state.open_box.link.set(None);

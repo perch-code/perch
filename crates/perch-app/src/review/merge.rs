@@ -64,7 +64,6 @@ struct MergeSnapshot {
     selected_method: MergeMethod,
     can_bypass: bool,
     can_auto_merge: bool,
-    forge_kind: Option<perch_core::ForgeKind>,
     bypass_requirements: bool,
     confirmation: Option<MergeConfirmation>,
     /// Whether Push can bring the pull request to the worktree, which is
@@ -581,7 +580,6 @@ fn merge_section(
             selected_method: selected_method.get(),
             can_bypass: state.supports(perch_forge::ForgeCapabilities::MERGE_ADMIN_BYPASS),
             can_auto_merge: state.supports(perch_forge::ForgeCapabilities::AUTO_MERGE),
-            forge_kind: state.forge_kind(),
             bypass_requirements: bypass_requirements.get(),
             confirmation: confirmation.get(),
             can_push: can_push.get(),
@@ -1262,12 +1260,17 @@ fn conflict_controls(
     item_id: &str,
 ) -> AnyView {
     let on_forge = || {
-        let url = match snapshot.forge_kind {
-            Some(perch_core::ForgeKind::GitHub | perch_core::ForgeKind::GitLab) => {
-                conflicts_url(&pull.html_url)
-            }
-            _ => (!pull.html_url.is_empty()).then(|| pull.html_url.clone()),
-        };
+        let subject = perch_core::SubjectKey::new(
+            pull.repo.clone(),
+            perch_core::ItemKind::PullRequest,
+            pull.number,
+        );
+        let url = state
+            .target_web_url(
+                &pull.repo,
+                &perch_forge::WebUrlTarget::SubjectConflicts(subject),
+            )
+            .or_else(|| (!pull.html_url.is_empty()).then(|| pull.html_url.clone()));
         let open_url = url.clone();
         merge_button(
             format!("Resolve conflicts on {}", state.forge_name()),
@@ -1651,11 +1654,6 @@ fn push_label(ahead: Option<u32>) -> String {
     }
 }
 
-fn conflicts_url(html_url: &str) -> Option<String> {
-    let html_url = html_url.trim_end_matches('/');
-    (!html_url.is_empty()).then(|| format!("{html_url}/conflicts"))
-}
-
 fn effective_method(selected: MergeMethod, methods: MergeMethods) -> Option<MergeMethod> {
     if methods.allows(selected) {
         return Some(selected);
@@ -1864,8 +1862,12 @@ mod tests {
         facts.mergeable = Some(MergeableState::Conflicting);
         facts.merge_state = Some(MergeState::Dirty);
         assert_eq!(decide_merge(facts), MergeDecision::Conflicts);
+        let state = ReviewState::new();
+        let repo = perch_core::RepoKey::github("acme/repo").unwrap();
+        let subject =
+            perch_core::SubjectKey::new(repo.clone(), perch_core::ItemKind::PullRequest, 42);
         assert_eq!(
-            conflicts_url("https://github.com/acme/repo/pull/42/"),
+            state.target_web_url(&repo, &perch_forge::WebUrlTarget::SubjectConflicts(subject)),
             Some("https://github.com/acme/repo/pull/42/conflicts".to_string())
         );
     }

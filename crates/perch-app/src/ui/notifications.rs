@@ -711,14 +711,12 @@ fn notification_glyph(thread: &Thread) -> impl IntoView {
                 .map_or(open, |snapshot| snapshot.state);
             return state_glyph(state, move || icons::state_color(state)).into_any();
         }
-        SubjectKind::CheckSuite => {
-            match perch_engine::inbox::announced_check_verdict(&thread.subject.title) {
-                Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
-                Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
-                Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
-                _ => (SidebarIcon::Check, theme::nav_muted),
-            }
-        }
+        SubjectKind::CheckSuite => match thread.check_verdict {
+            Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
+            Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
+            Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
+            _ => (SidebarIcon::Check, theme::nav_muted),
+        },
         SubjectKind::Commit => (SidebarIcon::Branch, theme::nav_muted),
         SubjectKind::Discussion => (SidebarIcon::ThreadHollow, theme::nav_muted),
         SubjectKind::RepositoryVulnerabilityAlert => (SidebarIcon::Warning, theme::nav_muted),
@@ -1038,7 +1036,6 @@ pub(crate) fn web_url(state: AppState, thread: &Thread) -> Option<String> {
     }) {
         return Some(url.clone());
     }
-    let github = state.forge_kind_for_repo(repo) == Some(perch_core::ForgeKind::GitHub);
     let page = match &thread.subject.kind {
         SubjectKind::Issue | SubjectKind::PullRequest => {
             let kind = if thread.subject.kind == SubjectKind::Issue {
@@ -1050,26 +1047,45 @@ pub(crate) fn web_url(state: AppState, thread: &Thread) -> Option<String> {
                 .number_hint()
                 .and_then(|n| state.subject_web_url(repo, kind, n))
         }
-        SubjectKind::Discussion if github => thread
-            .number_hint()
-            .map(|n| format!("{base}/discussions/{n}")),
-        SubjectKind::Commit if github => thread
+        SubjectKind::Discussion => thread.number_hint().and_then(|number| {
+            state.forge_target_web_url(
+                repo,
+                &perch_forge::WebUrlTarget::Discussion {
+                    repo: repo.clone(),
+                    number,
+                },
+            )
+        }),
+        SubjectKind::Commit => thread
             .subject
             .url
             .as_deref()
             .and_then(|url| url.rsplit('/').next())
             .filter(|sha| !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|sha| format!("{base}/commit/{sha}")),
-        SubjectKind::Release if github => Some(format!("{base}/releases")),
+            .and_then(|sha| {
+                state.forge_target_web_url(
+                    repo,
+                    &perch_forge::WebUrlTarget::Commit {
+                        repo: repo.clone(),
+                        sha: sha.to_owned(),
+                    },
+                )
+            }),
+        SubjectKind::Release => {
+            state.forge_target_web_url(repo, &perch_forge::WebUrlTarget::Releases(repo.clone()))
+        }
         SubjectKind::CheckSuite => thread
             .run_snapshot
             .as_ref()
             .map(|run| run.html_url.clone())
-            .or_else(|| github.then(|| format!("{base}/actions"))),
-        SubjectKind::RepositoryVulnerabilityAlert if github => {
-            Some(format!("{base}/security/dependabot"))
-        }
-        _ => None,
+            .or_else(|| {
+                state.forge_target_web_url(repo, &perch_forge::WebUrlTarget::Actions(repo.clone()))
+            }),
+        SubjectKind::RepositoryVulnerabilityAlert => state.forge_target_web_url(
+            repo,
+            &perch_forge::WebUrlTarget::SecurityAlerts(repo.clone()),
+        ),
+        SubjectKind::Other(_) => None,
     };
     page.or(Some(base))
 }
@@ -1217,6 +1233,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -1272,6 +1289,7 @@ mod tests {
             labels: vec![],
             assignees: vec![],
             repo: "org/repo".parse().unwrap(),
+            html_url: None,
             comments: 0,
             created_at: Some(shown.updated_at),
             updated_at: shown.updated_at,

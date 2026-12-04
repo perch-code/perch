@@ -23,13 +23,14 @@ pub fn run(args: &[String]) {
 async fn scan(args: &[String]) {
     let git = Git::new(None);
 
+    let drivers = perch_forges::default_drivers();
     let (config, warnings) = if args.is_empty() {
-        let loaded = crate::repos::load_resolved_loaded_async().await;
+        let loaded = crate::repos::load_resolved_loaded_async(&drivers).await;
         (loaded.config, loaded.warnings)
     } else {
-        (perch_core::Config::load(), Vec::new())
+        (perch_core::Config::load_with(drivers.as_ref()), Vec::new())
     };
-    let (registry, _) = perch_engine::forges::build_registry(&config);
+    let (registry, _) = perch_engine::forges::build_registry(&config, &drivers);
     if !args.is_empty() {
         for root in args {
             print_root(&git, Path::new(root), None, &registry).await;

@@ -63,6 +63,9 @@ pub struct Issue {
     /// field existed has none.
     #[serde(default)]
     pub created_at: Option<Timestamp>,
+    /// Optional web URL supplied by the forge when fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
     pub updated_at: Timestamp,
     #[serde(alias = "repo_full_name")]
     pub repo: RepoKey,
@@ -484,6 +487,7 @@ mod tests {
             assignees: vec![],
             comments: 0,
             created_at: None,
+            html_url: None,
             updated_at: at("2026-09-18T10:00:00Z"),
             repo: RepoKey::parse_identity("criccomini/perch").unwrap(),
         }));
@@ -618,6 +622,7 @@ mod tests {
             assignees: vec![],
             comments: 0,
             created_at: None,
+            html_url: None,
             updated_at: at("2026-09-18T10:00:00Z"),
             repo: RepoKey::parse_identity("org/r").unwrap(),
         }));
@@ -663,6 +668,7 @@ mod tests {
             assignees: vec!["chris".into()],
             comments: 2,
             created_at: None,
+            html_url: None,
             updated_at: at("2026-09-18T10:00:00Z"),
             repo: RepoKey::parse_identity("org/r").unwrap(),
         });

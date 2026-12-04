@@ -3363,6 +3363,7 @@ dependencies = [
  "perch-core",
  "perch-engine",
  "perch-forge",
+ "perch-forges",
  "perch-git",
  "perch-knowledge",
  "perch-lsp",
@@ -3430,9 +3431,7 @@ dependencies = [
  "perch-cache",
  "perch-core",
  "perch-forge",
- "perch-forge-bitbucket",
- "perch-forge-github",
- "perch-forge-gitlab",
+ "perch-forges",
  "perch-git",
  "perch-http",
  "perch-knowledge",
@@ -3540,6 +3539,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "perch-forges"
+version = "0.13.0"
+dependencies = [
+ "perch-core",
+ "perch-forge",
+ "perch-forge-bitbucket",
+ "perch-forge-github",
+ "perch-forge-gitlab",
+ "tokio",
+]
+
+[[package]]
 name = "perch-git"
 version = "0.13.0"
 dependencies = [
@@ -3641,6 +3652,7 @@ dependencies = [
  "perch-cache",
  "perch-core",
  "perch-engine",
+ "perch-forges",
  "serde_json",
  "tempfile",
  "tokio",

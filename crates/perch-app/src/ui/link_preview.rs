@@ -616,7 +616,10 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
             (repo, *number, Some(perch_core::ItemKind::PullRequest))
         }
         GitHubLink::Subject { repo, number } => {
-            let issue_only = app.forge_kind_for_repo(repo)? == perch_core::ForgeKind::GitLab;
+            let issue_only = !app
+                .forge_kind_for_repo(repo)?
+                .descriptor()
+                .shared_issue_pr_numbers;
             (
                 repo,
                 *number,

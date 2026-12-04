@@ -84,21 +84,100 @@ pub enum ForgeKind {
     Local,
 }
 
+/// Static forge capabilities and presentation metadata that vary by protocol
+/// rather than configured instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgeDescriptor {
+    pub display_name: &'static str,
+    pub branch_slug: &'static str,
+    pub change_request_sigil: &'static str,
+    pub shared_issue_pr_numbers: bool,
+    pub request_changes_requires_body: bool,
+}
+
 impl ForgeKind {
-    pub fn experimental(self) -> bool {
+    pub const ALL: &'static [Self] = &[
+        Self::GitHub,
+        Self::GitLab,
+        Self::BitbucketCloud,
+        Self::BitbucketDataCenter,
+        Self::Local,
+    ];
+
+    pub const SELECTABLE: &'static [Self] = &[
+        Self::GitHub,
+        Self::GitLab,
+        Self::BitbucketCloud,
+        Self::BitbucketDataCenter,
+    ];
+
+    pub const fn is_selectable(self) -> bool {
+        !matches!(self, Self::Local)
+    }
+
+    pub const fn is_local(self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub const fn descriptor(self) -> ForgeDescriptor {
+        match self {
+            Self::GitHub => ForgeDescriptor {
+                display_name: "GitHub",
+                branch_slug: "pr",
+                change_request_sigil: "#",
+                shared_issue_pr_numbers: true,
+                request_changes_requires_body: true,
+            },
+            Self::GitLab => ForgeDescriptor {
+                display_name: "GitLab",
+                branch_slug: "mr",
+                change_request_sigil: "!",
+                shared_issue_pr_numbers: false,
+                request_changes_requires_body: false,
+            },
+            Self::BitbucketCloud => ForgeDescriptor {
+                display_name: "Bitbucket",
+                branch_slug: "pr",
+                change_request_sigil: "#",
+                shared_issue_pr_numbers: false,
+                request_changes_requires_body: false,
+            },
+            Self::BitbucketDataCenter => ForgeDescriptor {
+                display_name: "Bitbucket",
+                branch_slug: "pr",
+                change_request_sigil: "#",
+                shared_issue_pr_numbers: false,
+                request_changes_requires_body: false,
+            },
+            Self::Local => ForgeDescriptor {
+                display_name: "Local",
+                branch_slug: "pr",
+                change_request_sigil: "#",
+                shared_issue_pr_numbers: false,
+                request_changes_requires_body: false,
+            },
+        }
+    }
+
+    pub const fn experimental(self) -> bool {
         matches!(self, Self::BitbucketCloud | Self::BitbucketDataCenter)
     }
 
-    pub fn display_name(self) -> &'static str {
+    pub const fn display_name(self) -> &'static str {
+        self.descriptor().display_name
+    }
+
+    pub const fn settings_label(self) -> &'static str {
         match self {
-            Self::GitHub => "GitHub",
+            Self::GitHub => "GitHub / Enterprise",
             Self::GitLab => "GitLab",
-            Self::BitbucketCloud | Self::BitbucketDataCenter => "Bitbucket",
+            Self::BitbucketCloud => "Bitbucket Cloud (Experimental)",
+            Self::BitbucketDataCenter => "Bitbucket Data Center (Experimental)",
             Self::Local => "Local",
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::GitHub => "github",
             Self::GitLab => "gitlab",
@@ -338,6 +417,16 @@ impl RepoKey {
             self.path()
         } else {
             self.as_str()
+        }
+    }
+
+    /// Pre-multi-forge knowledge archive directory name (`github` on public
+    /// `github.com`, `history` on all other hosts).
+    pub fn archive_history_dir(&self) -> &'static str {
+        if self.host() == GITHUB_COM {
+            "github"
+        } else {
+            "history"
         }
     }
 

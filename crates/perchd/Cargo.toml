@@ -14,6 +14,7 @@ perch-cache = { path = "../perch-cache" }
 # The Perch home, and where agents are installed: both the engine's own
 # answers, from the crates it is built on.
 perch-core = { path = "../perch-core" }
+perch-forges = { path = "../perch-forges" }
 perch-agent = { path = "../perch-agent" }
 tokio = { workspace = true, features = ["net", "signal", "io-util"] }
 tracing.workspace = true

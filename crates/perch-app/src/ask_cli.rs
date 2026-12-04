@@ -50,14 +50,16 @@ async fn ask(
     let (full_name, number) = target.split_once('#').ok_or("expected owner/repo#number")?;
     let number: u64 = number.parse().map_err(|_| "bad number")?;
 
-    let mut config = perch_engine::repos::load_resolved_async().await;
+    let drivers = perch_forges::default_drivers();
+    let mut config = perch_engine::repos::load_resolved_async(&drivers).await;
     let id = perch_core::parse_user_repo_input(full_name, &config.host_specs())
         .map_err(|e| e.to_string())?;
     let hard_scrub = config.forge_token_env();
     for problem in discover_with_scrub(&mut config.agent, &hard_scrub).await {
         eprintln!("note: {problem}");
     }
-    let (forge, transport) = perch_engine::forges::cli_forge_for_repo(&config, &id).await?;
+    let (forge, transport) =
+        perch_engine::forges::cli_forge_for_repo(&config, &drivers, &id).await?;
     let root = data_dir().ok_or("no data dir")?;
     let worktrees_dir = config.worktrees_dir_in(&root, &home_dir());
     let store = Store::new(root.clone()).with_worktrees_dir(worktrees_dir);
@@ -196,7 +198,14 @@ async fn ask(
         .or(issue.as_ref().map(|v| v.issue.author_login.clone()))
         .unwrap_or_default();
     let archive = discussion.as_ref().map(|d| {
-        perch_engine::context::archive(d, target, &checkout.head_sha, &opener, checks.as_ref())
+        perch_engine::context::archive(
+            d,
+            target,
+            &checkout.head_sha,
+            &opener,
+            checks.as_ref(),
+            Some(forge.kind()),
+        )
     });
     let dir =
         perch_engine::context::root(&root).join(format!("ask-{}", perch_core::comments::new_id()));

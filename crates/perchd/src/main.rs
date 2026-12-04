@@ -76,7 +76,10 @@ fn main() -> ExitCode {
             }
         },
         Some("status") if args.len() == 1 => status::run(),
-        Some("context") => ExitCode::from(perch_engine::context_cli::main(&args[1..])),
+        Some("context") => ExitCode::from(perch_engine::context_cli::main(
+            &args[1..],
+            &perch_forges::default_drivers(),
+        )),
         Some("--version" | "-V" | "version") => {
             println!(
                 "perchd {} (protocol {})",

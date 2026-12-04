@@ -922,27 +922,17 @@ fn migrate_16_to_17(tx: &Transaction<'_>) -> Result<(), CacheError> {
     Ok(())
 }
 
-/// Project file comments using a permalink under the same repository as the
-/// comment itself. The forge's web base can include a self-hosted subpath.
-fn cached_review_threads(discussion: &Discussion, item_id: &str, head: &str) -> Vec<CommentThread> {
-    comments::project_review_threads(discussion, item_id, head, |comment, head| {
-        let (repo, browse) =
-            if let Some((repo, _)) = comment.html_url.rsplit_once("/-/merge_requests/") {
-                (repo, "/-/blob/")
-            } else if let Some((repo, _)) = comment.html_url.rsplit_once("/pull-requests/") {
-                (
-                    repo,
-                    if repo.contains("/projects/") && repo.contains("/repos/") {
-                        "/browse/"
-                    } else {
-                        "/src/"
-                    },
-                )
-            } else {
-                (comment.html_url.rsplit_once("/pull/")?.0, "/blob/")
-            };
-        comments::anchor_from_permalink(comment, head, &format!("{repo}{browse}"))
-    })
+/// Project file comments using the forge-supplied permalink anchor resolver.
+fn cached_review_threads(
+    discussion: &Discussion,
+    item_id: &str,
+    head: &str,
+    file_anchor: impl for<'a> Fn(
+        &'a perch_core::ReviewComment,
+        &str,
+    ) -> Option<(comments::Anchor, &'a str)>,
+) -> Vec<CommentThread> {
+    comments::project_review_threads(discussion, item_id, head, file_anchor)
 }
 
 /// GitHub's review threads become comment threads. The columns a comment
@@ -1010,7 +1000,11 @@ fn ingest_legacy_discussions(tx: &Transaction<'_>) -> Result<(), CacheError> {
             }
         }
         let head_sha = item_head_sha_on(tx, &item_id)?;
-        let mut threads = cached_review_threads(&discussion, &item_id, &head_sha);
+        let mut threads =
+            cached_review_threads(&discussion, &item_id, &head_sha, |comment, head| {
+                let (repo, _) = comment.html_url.rsplit_once("/pull/")?;
+                comments::anchor_from_permalink(comment, head, &format!("{repo}/blob/"))
+            });
         threads.retain(|t| t.remote.is_some());
         ingest_review_threads(tx, &item_id, &threads)?;
     }
@@ -5535,6 +5529,22 @@ impl Cache {
         item_id: &str,
         discussion: &Discussion,
     ) -> Result<(), CacheError> {
+        self.store_discussion_with(item_id, discussion, |_, _| None)
+    }
+
+    /// Keep the discussion, replacing whatever was kept before, and its
+    /// review threads as comment threads beside Perch's own, resolving
+    /// file-comment permalink anchors via `file_anchor`. One row per item, so
+    /// Conversation can paint before the network answers.
+    pub fn store_discussion_with(
+        &self,
+        item_id: &str,
+        discussion: &Discussion,
+        file_anchor: impl for<'a> Fn(
+            &'a perch_core::ReviewComment,
+            &str,
+        ) -> Option<(comments::Anchor, &'a str)>,
+    ) -> Result<(), CacheError> {
         let tx = self.conn.unchecked_transaction()?;
         // If a transient GraphQL error returned empty `review_threads` while
         // REST still returned review comments, retain previously cached thread
@@ -5573,7 +5583,7 @@ impl Cache {
             ],
         )?;
         let head_sha = item_head_sha_on(&tx, item_id)?;
-        let threads = cached_review_threads(to_store, item_id, &head_sha);
+        let threads = cached_review_threads(to_store, item_id, &head_sha, file_anchor);
         ingest_review_threads(&tx, item_id, &threads)?;
         tx.commit()?;
         Ok(())
@@ -6357,6 +6367,7 @@ mod tests {
                 )),
                 latest_comment_url: None,
             },
+            check_verdict: None,
             repository: Repository {
                 key: "acme/widgets".parse().unwrap(),
                 owner_avatar_url: "https://avatars/1".into(),

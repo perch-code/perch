@@ -476,6 +476,7 @@ mod tests {
                 url: number.map(|n| format!("https://api.github.com/repos/{repo}/issues/{n}")),
                 latest_comment_url: None,
             },
+            check_verdict: None,
             repository: Repository {
                 key: repo.parse::<perch_core::RepoKey>().unwrap(),
                 owner_avatar_url: String::new(),

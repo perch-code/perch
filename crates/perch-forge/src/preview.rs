@@ -171,18 +171,18 @@ fn is_reserved_owner(segment: &str) -> bool {
     )
 }
 
-fn is_sha(text: &str) -> bool {
+pub(crate) fn is_sha(text: &str) -> bool {
     (7..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn positive_u64(text: &str) -> Option<u64> {
+pub(crate) fn positive_u64(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     text.parse().ok().filter(|n| *n > 0)
 }
 
-fn positive_usize(text: &str) -> Option<usize> {
+pub(crate) fn positive_usize(text: &str) -> Option<usize> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -190,7 +190,7 @@ fn positive_usize(text: &str) -> Option<usize> {
 }
 
 /// Parse a GitHub blob line fragment like `L17`, `L17-L22`, `L17C5-L22C3`.
-fn parse_line_fragment(fragment: &str) -> (Option<usize>, Option<usize>) {
+pub(crate) fn parse_line_fragment(fragment: &str) -> (Option<usize>, Option<usize>) {
     let Some(rest) = fragment.strip_prefix('L') else {
         return (None, None);
     };
@@ -296,7 +296,7 @@ pub fn github_on_endpoint(endpoint: &crate::GitRemoteUrls, url: &url::Url) -> Op
 
 /// GitLab used both `project/-/issues/N` and `project/issues/N`. Work from
 /// the right so a subgroup named `issues` remains part of the project.
-fn gitlab_subject_path(path: &str) -> Option<(&str, perch_core::ItemKind, u64)> {
+pub(crate) fn gitlab_subject_path(path: &str) -> Option<(&str, perch_core::ItemKind, u64)> {
     use perch_core::ItemKind;
     let subject = |repo, route: &str| {
         let (kind, tail) = route.split_once('/')?;

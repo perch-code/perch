@@ -459,6 +459,7 @@ pub(crate) mod tests {
             created_at: None,
             updated_at: now,
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         };
         let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "issue".into();

@@ -155,13 +155,6 @@ impl BitbucketForge {
         account
     }
 
-    fn https_clone_prefix(&self) -> &'static str {
-        match self.dialect {
-            Dialect::Cloud => "",
-            Dialect::DataCenter => "scm/",
-        }
-    }
-
     fn repo_parts(&self, repo: &RepoKey) -> Result<(String, String), ForgeError> {
         if repo.host() != self.host {
             return Err(ForgeError::InvalidRequest(
@@ -236,70 +229,20 @@ impl Forge for BitbucketForge {
     }
 
     fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
-        let key = self.urls.parse_remote_url(raw, self.https_clone_prefix())?;
-        self.repo_parts(&key).ok()?;
-        Some(key)
+        perch_forge::web::dialect(self.kind()).parse_remote_url(&self.urls, raw)
     }
 
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
-        self.urls
-            .clone_url(repo, protocol, self.https_clone_prefix())
+        perch_forge::web::dialect(self.kind()).clone_url(&self.urls, repo, protocol)
     }
 
     fn web_url(&self, target: &WebUrlTarget) -> String {
-        let web = self.urls.web_base();
-        let repo_url = |r: &RepoKey| {
-            let (namespace, slug) = self.repo_parts(r).ok()?;
-            Some(match self.dialect {
-                Dialect::Cloud => format!("{web}/{namespace}/{slug}"),
-                Dialect::DataCenter => format!("{web}/projects/{namespace}/repos/{slug}"),
-            })
-        };
-        match target {
-            WebUrlTarget::Repo(repo) => repo_url(repo),
-            WebUrlTarget::Subject(key) => {
-                repo_url(&key.repo).map(|r| format!("{r}/pull-requests/{}", key.number))
-            }
-            WebUrlTarget::Commit { repo, sha } => {
-                repo_url(repo).map(|r| format!("{r}/commits/{}", perch_forge::encode_url_path(sha)))
-            }
-            WebUrlTarget::FileLines {
-                repo,
-                commit,
-                path,
-                start_line,
-                line,
-            } => repo_url(repo).map(|r| {
-                let path = perch_core::comments::encoded_file_path(path);
-                let range = if start_line == line {
-                    line.to_string()
-                } else {
-                    format!("{start_line}-{line}")
-                };
-                let commit = perch_forge::encode_url_path(commit);
-                match self.dialect {
-                    Dialect::Cloud => format!("{r}/src/{commit}/{path}#lines-{range}"),
-                    Dialect::DataCenter => format!("{r}/browse/{path}?at={commit}#{range}"),
-                }
-            }),
-            WebUrlTarget::User(login) => {
-                let user = perch_forge::encode_url_path(login);
-                Some(match self.dialect {
-                    Dialect::Cloud => format!("{web}/{user}"),
-                    Dialect::DataCenter => format!("{web}/users/{user}"),
-                })
-            }
-            WebUrlTarget::Pipeline { repo, id } => repo_url(repo).map(|r| match self.dialect {
-                Dialect::Cloud => format!("{r}/pipelines/results/{id}"),
-                Dialect::DataCenter => r,
-            }),
-        }
-        .unwrap_or_default()
+        perch_forge::web::dialect(self.kind()).web_url(&self.urls, false, target)
     }
 
     fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
         let url = perch_forge::web::browser_url(raw)?;
-        perch_forge::web::subject(&self.urls, self.kind(), &url)
+        perch_forge::web::dialect(self.kind()).parse_web_url(&self.urls, &url)
     }
 
     fn change_ref_spec(

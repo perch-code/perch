@@ -63,9 +63,9 @@ your drafts not yet posted. INDEX.md lists every entry and its file.
 /// Run `perch context` with the arguments after `context`, printing to
 /// stdout and stderr. The exit status: 0, 1 when it could not answer,
 /// 2 for arguments it does not take.
-pub fn main(args: &[String]) -> u8 {
-    let config = perch_core::Config::load();
-    let (registry, _) = crate::forges::build_registry(&config);
+pub fn main(args: &[String], drivers: &perch_forge::ForgeDriverRegistry) -> u8 {
+    let config = perch_core::Config::load_with(drivers);
+    let (registry, _) = crate::forges::build_registry(&config, drivers);
     let args = match parse_args_with(args, &registry) {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
@@ -128,7 +128,8 @@ impl Target {
 
 #[cfg(test)]
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default());
+    let drivers = perch_forges::default_drivers();
+    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default(), &drivers);
     parse_args_with(args, &registry)
 }
 fn parse_args_with(
@@ -201,7 +202,8 @@ fn set<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), String> {
 /// `owner/repo#N`, or a pull request's or issue's page on GitHub.
 #[cfg(test)]
 fn parse_target(arg: &str) -> Option<Target> {
-    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default());
+    let drivers = perch_forges::default_drivers();
+    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default(), &drivers);
     parse_target_with(arg, &registry)
 }
 
@@ -211,7 +213,7 @@ fn registry_host_specs(registry: &perch_forge::ForgeRegistry) -> Vec<perch_core:
         let nested = forge
             .capabilities()
             .contains(perch_forge::ForgeCapabilities::NESTED_REPO_PATHS)
-            || forge.kind() == perch_core::ForgeKind::GitLab;
+            || perch_forge::web::dialect(forge.kind()).allows_nested_repo_paths();
         if let Some(existing) = specs
             .iter_mut()
             .find(|s| s.host.eq_ignore_ascii_case(forge.host()))
@@ -229,7 +231,7 @@ fn registry_host_specs(registry: &perch_forge::ForgeRegistry) -> Vec<perch_core:
 
 fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option<Target> {
     if let Some((forge, link)) = registry.parse_web_url(arg) {
-        let kind = if forge.kind() == perch_core::ForgeKind::GitHub
+        let kind = if forge.kind().descriptor().shared_issue_pr_numbers
             && link.subject.kind == SubjectKind::Issue
         {
             None
@@ -284,7 +286,12 @@ fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option
     let kind = kind.or_else(|| {
         registry
             .for_repo(&repo)
-            .filter(|forge| forge.kind() == perch_core::ForgeKind::GitLab)
+            .filter(|forge| {
+                !forge.kind().descriptor().shared_issue_pr_numbers
+                    && forge
+                        .capabilities()
+                        .contains(perch_forge::ForgeCapabilities::ISSUES)
+            })
             .map(|_| SubjectKind::Issue)
     });
     Some(Target {
@@ -721,8 +728,9 @@ impl Gathered {
             .map(Subject::repo)
             .or_else(|| self.item.as_ref().map(|item| &item.repo));
         match repo {
-            Some(repo) if repo.host() == perch_core::GITHUB_COM => "GitHub",
-            Some(repo) if !repo.is_local() => repo.host(),
+            Some(repo) if !repo.is_local() => {
+                perch_forge::web::public_host_display_name(repo.host()).unwrap_or(repo.host())
+            }
             _ => "the forge",
         }
     }
@@ -768,7 +776,12 @@ fn run(
             .read_snapshot(|cache| {
                 let (item, elsewhere) = lookup(Some(cache), args, here.as_ref(), &dir, &db)?;
                 let gathered = match &item {
-                    Some(item) => gather(cache, item).map_err(|e| e.to_string())?,
+                    Some(item) => {
+                        let kind = registry.for_repo(&item.repo).map(|f| f.kind()).or_else(|| {
+                            config.forge_for_repo(&item.repo).map(|p| p.connection.kind)
+                        });
+                        gather_with_kind(cache, item, kind).map_err(|e| e.to_string())?
+                    }
                     None => Gathered::default(),
                 };
                 Ok::<_, String>((item, elsewhere, gathered))
@@ -809,7 +822,21 @@ fn run(
             };
         let item_id = item.as_ref().map_or("fetched", |item| item.id.as_str());
         let (subject, discussion, checks) = fetch(config, registry, &target)?;
-        gathered.discussion = Some(archive_of(item_id, &subject, &discussion, checks.as_ref()));
+        let kind = registry
+            .for_repo(subject.repo())
+            .map(|f| f.kind())
+            .or_else(|| {
+                config
+                    .forge_for_repo(subject.repo())
+                    .map(|p| p.connection.kind)
+            });
+        gathered.discussion = Some(archive_of(
+            item_id,
+            &subject,
+            &discussion,
+            checks.as_ref(),
+            kind,
+        ));
         gathered.subject = Some(subject);
         gathered.freshness = Some(Freshness::Fetched);
     }
@@ -924,15 +951,22 @@ fn lookup(
 }
 
 /// What Perch has of `item`.
-fn gather(cache: &Cache, item: &Item) -> Result<Gathered, perch_cache::CacheError> {
-    gather_item(cache, item, false)
+fn gather_with_kind(
+    cache: &Cache,
+    item: &Item,
+    forge_kind: Option<perch_core::ForgeKind>,
+) -> Result<Gathered, perch_cache::CacheError> {
+    gather_item(cache, item, false, forge_kind)
 }
 
 pub(crate) fn gather_archive(
     cache: &Cache,
     item: &Item,
 ) -> Result<Gathered, perch_cache::CacheError> {
-    gather_item(cache, item, true)
+    let forge_kind = perch_core::Config::default()
+        .forge_for_repo(&item.repo)
+        .map(|p| p.connection.kind);
+    gather_item(cache, item, true, forge_kind)
 }
 
 pub(crate) fn gather_history(
@@ -941,8 +975,11 @@ pub(crate) fn gather_history(
     discussion: &Discussion,
     subject_url: Option<String>,
 ) -> Gathered {
+    let forge_kind = perch_core::Config::default()
+        .forge_for_repo(subject.repo())
+        .map(|p| p.connection.kind);
     Gathered {
-        discussion: Some(archive_of(id, &subject, discussion, None)),
+        discussion: Some(archive_of(id, &subject, discussion, None, forge_kind)),
         subject_url,
         subject: Some(subject),
         ..Gathered::default()
@@ -953,6 +990,7 @@ fn gather_item(
     cache: &Cache,
     item: &Item,
     archive: bool,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> Result<Gathered, perch_cache::CacheError> {
     let mut gathered = Gathered {
         item: Some(item.clone()),
@@ -976,7 +1014,7 @@ fn gather_item(
             entries
         });
         if let Some((fetched_at, discussion)) = discussion {
-            let mut discussion = archive_of(&item.id, subject, &discussion, None);
+            let mut discussion = archive_of(&item.id, subject, &discussion, None, forge_kind);
             discussion.checks = checks;
             gathered.discussion = Some(discussion);
             gathered.freshness = Some(Freshness::Cached(fetched_at));
@@ -1099,12 +1137,13 @@ fn archive_of(
     subject: &Subject,
     discussion: &Discussion,
     checks: Option<&Checks>,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> DiscussionArchive {
     let (head, opener) = match subject {
         Subject::PullRequest(pr) => (pr.head_sha.as_str(), pr.author_login.as_str()),
         Subject::Issue(issue) => ("", issue.author_login.as_str()),
     };
-    crate::context::archive(discussion, item_id, head, opener, checks)
+    crate::context::archive(discussion, item_id, head, opener, checks, forge_kind)
 }
 
 /// Fetch the current discussion from the account selected for this repository.
@@ -1341,10 +1380,10 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
             let number = issue.number;
             let state = if issue.is_open() { "open" } else { "closed" };
             let url = if archive && gathered.item.is_none() {
-                gathered.subject_url.clone().or_else(|| {
-                    (issue.repo.host() == perch_core::GITHUB_COM)
-                        .then(|| format!("https://{}/issues/{number}", issue.repo))
-                })
+                gathered
+                    .subject_url
+                    .clone()
+                    .or_else(|| issue.html_url.clone())
             } else {
                 None
             };
@@ -1872,7 +1911,8 @@ mod tests {
     #[test]
     fn mounted_gitlab_targets_and_tracking_refs_preserve_subgroup_and_subject_kind() {
         let config=perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='code.example:8443'\nweb_base_path='/tools/lab'").unwrap();
-        let (registry, _) = crate::forges::build_registry(&config);
+        let drivers = perch_forges::default_drivers();
+        let (registry, _) = crate::forges::build_registry(&config, &drivers);
         let repo = RepoKey::new("code.example:8443", "Team/Group/Project").unwrap();
         let base = "https://code.example:8443/tools/lab/Team/Group/Project";
         for (input, kind) in [
@@ -1954,7 +1994,8 @@ mod tests {
         let gitlab_config =
             perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='gitlab.com'")
                 .unwrap();
-        let (gitlab_registry, _) = crate::forges::build_registry(&gitlab_config);
+        let drivers = perch_forges::default_drivers();
+        let (gitlab_registry, _) = crate::forges::build_registry(&gitlab_config, &drivers);
         assert_eq!(parse_target_with("a/b/c#1", &gitlab_registry), None);
         assert_eq!(parse_target_with("org/sub/repo!42", &gitlab_registry), None);
         assert_eq!(
@@ -2200,7 +2241,8 @@ mod tests {
             "[forge.providers.github]\nkind='github'\nhost='github.com'\n[forge.providers.ghe]\nkind='github'\nhost='ghe.example'",
         )
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&config);
+        let drivers = perch_forges::default_drivers();
+        let (registry, _) = crate::forges::build_registry(&config, &drivers);
         for (name, id) in [
             (
                 "https://ghe.example/slatedb/slatedb/pull/14",
@@ -2755,7 +2797,7 @@ mod tests {
         private: bool,
     ) -> BTreeMap<String, String> {
         let cache = Cache::open_read_only(&home.join("perch.db")).unwrap();
-        let gathered = gather(&cache, item).unwrap();
+        let gathered = gather_with_kind(&cache, item, Some(perch_core::ForgeKind::GitHub)).unwrap();
         render(
             &gathered,
             Mode::Cli {

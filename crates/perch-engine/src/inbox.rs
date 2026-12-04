@@ -5,9 +5,6 @@
 //! in by time, or the whole list turned over for Oldest first; filtering
 //! only removes rows from it.
 
-/// The outcome a GitHub check-suite notification announces before its run loads.
-pub use perch_forge_github::announced_verdict as announced_check_verdict;
-
 use std::collections::HashMap;
 
 use jiff::Timestamp;
@@ -416,6 +413,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 

@@ -48,7 +48,7 @@ impl ForgeRouting {
     }
 
     fn legacy_public(self, repo: &perch_core::RepoKey) -> bool {
-        repo.host() == perch_core::GITHUB_COM
+        perch_forge::web::is_unconfigured_public_host(repo.host())
             && !self.known.get()
             && self.summaries.with(Vec::is_empty)
     }
@@ -59,8 +59,23 @@ impl ForgeRouting {
         }
         self.summary(repo).map(|f| f.kind).or_else(|| {
             self.legacy_public(repo)
-                .then_some(perch_core::ForgeKind::GitHub)
+                .then(|| perch_forge::web::unconfigured_public_kind(repo.host()))
+                .flatten()
         })
+    }
+
+    pub(crate) fn target_web_url(
+        self,
+        repo: &perch_core::RepoKey,
+        target: &perch_forge::WebUrlTarget,
+    ) -> Option<String> {
+        let summary = self.summary(repo);
+        let kind = self.kind(repo)?;
+        let mount = summary.as_ref().and_then(|s| s.web_base_path.as_deref());
+        let plain_http = summary.as_ref().is_some_and(|s| s.plain_http);
+        let dialect = perch_forge::web::dialect(kind);
+        let endpoint = dialect.endpoint(repo.host(), mount, None, None)?;
+        dialect.try_web_url(&endpoint, plain_http, target)
     }
 
     pub(crate) fn capabilities(self, repo: &perch_core::RepoKey) -> perch_forge::ForgeCapabilities {
@@ -4728,32 +4743,16 @@ impl AppState {
         self.forge_capabilities_for(repo).contains(needed)
     }
 
-    pub(crate) fn forge_web_base(&self, repo: &perch_core::RepoKey) -> Option<String> {
-        let summary = self.forge_for_repo(repo);
-        let kind = self.forge_kind_for_repo(repo)?;
-        if kind == perch_core::ForgeKind::Local {
-            return None;
-        }
-        let mount = summary.as_ref().and_then(|s| s.web_base_path.as_deref());
-        let base = perch_forge::GitRemoteUrls::new(repo.host(), mount, None, None)?.web_base();
-        let http = summary.is_some_and(|s| s.plain_http);
-        Some(if http {
-            base.replacen("https://", "http://", 1)
-        } else {
-            base
-        })
+    pub(crate) fn forge_target_web_url(
+        &self,
+        repo: &perch_core::RepoKey,
+        target: &perch_forge::WebUrlTarget,
+    ) -> Option<String> {
+        self.forge_routing().target_web_url(repo, target)
     }
 
     pub(crate) fn repo_web_url(&self, repo: &perch_core::RepoKey) -> Option<String> {
-        let base = self.forge_web_base(repo)?;
-        let path = perch_forge::encode_url_path(repo.path());
-        Some(match self.forge_kind_for_repo(repo)? {
-            perch_core::ForgeKind::BitbucketDataCenter => {
-                let (project, slug) = path.split_once('/')?;
-                format!("{base}/projects/{project}/repos/{slug}")
-            }
-            _ => format!("{base}/{path}"),
-        })
+        self.forge_target_web_url(repo, &perch_forge::WebUrlTarget::Repo(repo.clone()))
     }
 
     pub(crate) fn subject_web_url(
@@ -4762,21 +4761,14 @@ impl AppState {
         kind: perch_core::ItemKind,
         number: u64,
     ) -> Option<String> {
-        use perch_core::{ForgeKind, ItemKind};
-        let base = self.repo_web_url(repo)?;
-        let path = match (self.forge_kind_for_repo(repo)?, kind) {
-            (ForgeKind::GitHub, ItemKind::PullRequest) => "pull",
-            (ForgeKind::GitHub, ItemKind::Issue) | (ForgeKind::BitbucketCloud, ItemKind::Issue) => {
-                "issues"
-            }
-            (ForgeKind::GitLab, ItemKind::PullRequest) => "-/merge_requests",
-            (ForgeKind::GitLab, ItemKind::Issue) => "-/issues",
-            (ForgeKind::BitbucketCloud | ForgeKind::BitbucketDataCenter, ItemKind::PullRequest) => {
-                "pull-requests"
-            }
-            _ => return None,
-        };
-        Some(format!("{base}/{path}/{number}"))
+        self.forge_target_web_url(
+            repo,
+            &perch_forge::WebUrlTarget::Subject(perch_core::SubjectKey::new(
+                repo.clone(),
+                kind,
+                number,
+            )),
+        )
     }
 
     /// Pick the same configured account as the engine. Before Settings arrives,
@@ -5479,6 +5471,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -5890,6 +5883,7 @@ mod tests {
                 labels: vec![],
                 assignees: vec![],
                 repo: repo.parse().unwrap(),
+                html_url: None,
                 comments: 0,
                 created_at: Some(now),
                 updated_at: now,
@@ -8046,6 +8040,7 @@ mod tests {
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         };
         review.issue.set(Some(Arc::new(issue("open"))));
         let closable = |item_id: &str, number: u64| Event::IssueClosable {
@@ -8100,6 +8095,7 @@ mod tests {
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         };
         let comments = discussion_with_reactions(thumbs.clone()).comments;
         let item = review.item.get_untracked().unwrap();

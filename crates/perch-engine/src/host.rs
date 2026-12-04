@@ -583,7 +583,11 @@ pub(crate) async fn ask_logind(loginctl: &OsStr, user: &str) -> Option<Logind> {
 /// needs of it. `token` says where the token came from, or that there is
 /// none, as the engine resolves it: it may run `gh`, so it runs off the
 /// runtime's threads.
-pub async fn look<F, Fut>(config: &Config, token: F) -> Vec<HostCheck>
+pub async fn look<F, Fut>(
+    config: &Config,
+    drivers: &perch_forge::ForgeDriverRegistry,
+    token: F,
+) -> Vec<HostCheck>
 where
     F: FnOnce() -> Fut + Send,
     Fut: std::future::Future<Output = Option<String>> + Send,
@@ -594,15 +598,10 @@ where
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
     let providers = config.resolved_forges();
-    let is_ambient_public = |p: &perch_core::ForgeConfig| {
-        p.connection.kind == perch_core::ForgeKind::GitHub
-            && p.connection.host == perch_core::GITHUB_COM
-            && p.connection.ambient_discovery
-    };
-    let has_ambient_public = providers.iter().any(is_ambient_public);
+    let has_ambient_public = providers.iter().any(|p| drivers.is_ambient_public(p));
     let has_other_remote = providers
         .iter()
-        .any(|p| p.connection.kind != perch_core::ForgeKind::Local && !is_ambient_public(p));
+        .any(|p| !p.connection.kind.is_local() && !drivers.is_ambient_public(p));
     let provider_handles_auth = !has_ambient_public || has_other_remote;
     let token = async {
         if provider_handles_auth {
@@ -623,7 +622,8 @@ where
     let on_disk = {
         let config = config.clone();
         let path = path.clone();
-        tokio::task::spawn_blocking(move || on_disk(&config, path.as_deref(), linux))
+        let drivers = drivers.clone();
+        tokio::task::spawn_blocking(move || on_disk(&config, &drivers, path.as_deref(), linux))
     };
     let (token, git, logind, on_disk) = tokio::join!(
         token,
@@ -643,9 +643,14 @@ where
 
 /// What a look finds on disk: the roots, the agents, the sandbox's tools
 /// and the package manager. Directory lookups only, run off the runtime.
-fn on_disk(config: &Config, path: Option<&OsStr>, linux: bool) -> Found {
+fn on_disk(
+    config: &Config,
+    drivers: &perch_forge::ForgeDriverRegistry,
+    path: Option<&OsStr>,
+    linux: bool,
+) -> Found {
     let dirs: Vec<PathBuf> = path.into_iter().flat_map(std::env::split_paths).collect();
-    let (registry, _) = crate::forges::build_registry(config);
+    let (registry, _) = crate::forges::build_registry(config, drivers);
     let repos = config
         .repo
         .iter()
@@ -664,16 +669,17 @@ fn on_disk(config: &Config, path: Option<&OsStr>, linux: bool) -> Found {
                     if let Some(forge) = registry.for_repo(&key) {
                         return Some(forge.clone_url(&key, settings.connection.git_protocol));
                     }
-                    if settings.connection.kind != perch_core::ForgeKind::GitHub {
+                    if settings.connection.kind.is_local() {
                         return None;
                     }
-                    let urls = perch_forge::GitRemoteUrls::new(
+                    let dialect = perch_forge::web::dialect(settings.connection.kind);
+                    let endpoint = dialect.endpoint(
                         key.host(),
                         settings.connection.web_base_path.as_deref(),
                         settings.connection.ssh_user.as_deref(),
                         settings.connection.ssh_port,
                     )?;
-                    Some(urls.clone_url(&key, settings.connection.git_protocol, ""))
+                    Some(dialect.clone_url(&endpoint, &key, settings.connection.git_protocol))
                 }),
                 root,
                 exists,
@@ -838,7 +844,7 @@ mod tests {
         let config=Config::parse(&format!("[forge.providers.lab]\nkind='gitlab'\nhost='code.example:8443'\nweb_base_path='/tools/lab'\ngit_protocol='https'\n[[repo]]\nforge='lab'\npath='Team/Sub/Project'\nroot={root:?}")).unwrap();
         let invoked = Arc::new(AtomicBool::new(false));
         let seen = invoked.clone();
-        let checks = look(&config, move || {
+        let checks = look(&config, &perch_forges::default_drivers(), move || {
             seen.store(true, Ordering::Relaxed);
             async { None }
         })
@@ -1000,17 +1006,18 @@ mod tests {
 
     #[test]
     fn on_disk_reads_the_sandbox_setting() {
+        let drivers = perch_forges::default_drivers();
         let mut config = Config::parse_text("").unwrap();
-        assert!(!on_disk(&config, None, true).sandbox_off);
-        assert!(!on_disk(&config, None, true).gemini_sandbox_off);
+        assert!(!on_disk(&config, &drivers, None, true).sandbox_off);
+        assert!(!on_disk(&config, &drivers, None, true).gemini_sandbox_off);
         config = Config::parse_text("[agent]\nsandbox = false\n").unwrap();
-        let found = on_disk(&config, None, true);
+        let found = on_disk(&config, &drivers, None, true);
         assert!(found.sandbox_off);
         assert!(!found.gemini_sandbox_off);
         // Still looked for, so turning it back on says what is missing.
         assert_eq!(found.sandbox_missing, Some(vec!["bwrap", "socat"]));
         config = Config::parse_text("[agent.gemini]\nsandbox = false\n").unwrap();
-        let found = on_disk(&config, None, true);
+        let found = on_disk(&config, &drivers, None, true);
         assert!(!found.sandbox_off);
         assert!(found.gemini_sandbox_off);
     }
@@ -1316,7 +1323,8 @@ printf 'KillUserProcesses=yes\nKillOnlyUsers=\nKillExcludeUsers=root\n'"#,
         // Not found by discovery: still the name, never looked for again.
         config.agent.codex.binary = "codex".into();
         config.agent.gemini.binary = "agy".into();
-        let found = on_disk(&config, Some(&path_of(&[dir.path()])), true);
+        let drivers = perch_forges::default_drivers();
+        let found = on_disk(&config, &drivers, Some(&path_of(&[dir.path()])), true);
         assert_eq!(
             found.agents[0].found,
             Some((claude.clone(), Some("2.0.0 (Claude Code)".into())))
@@ -1328,6 +1336,9 @@ printf 'KillUserProcesses=yes\nKillOnlyUsers=\nKillExcludeUsers=root\n'"#,
             [true, false]
         );
         assert_eq!(found.sandbox_missing, Some(vec!["bwrap", "socat"]));
-        assert_eq!(on_disk(&config, None, false).sandbox_missing, None);
+        assert_eq!(
+            on_disk(&config, &drivers, None, false).sandbox_missing,
+            None
+        );
     }
 }

@@ -383,7 +383,12 @@ impl GitLabForge {
                 "GitLab did not confirm the requested issue state".into(),
             ));
         }
-        Ok(updated.into_issue(&key.repo))
+        let mut issue = updated.into_issue(&key.repo);
+        if issue.html_url.is_none() {
+            use perch_forge::Forge;
+            issue.html_url = Some(self.web_url(&perch_forge::WebUrlTarget::Subject(key.clone())));
+        }
+        Ok(issue)
     }
 
     pub(super) async fn draft(&self, key: &SubjectKey, draft: bool) -> Result<(), ForgeError> {

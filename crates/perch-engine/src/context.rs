@@ -10,8 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use perch_core::{Anchor, Author, Checks, Discussion, PullEvent, PullEventKind, RemoteId};
-use perch_forge_github::comments::review_threads_of;
+use perch_core::{
+    Anchor, Author, Checks, Discussion, ForgeKind, PullEvent, PullEventKind, RemoteId,
+};
 use perch_knowledge::discussion::{
     self as files, CheckEntry, CheckOutcome, DiscussionArchive, EntryKey, EventLine, Manifest,
     Post, ReviewEntry, ThreadEntry, Verdict,
@@ -43,6 +44,7 @@ pub fn archive(
     head_sha: &str,
     opener: &str,
     checks: Option<&Checks>,
+    forge_kind: Option<ForgeKind>,
 ) -> DiscussionArchive {
     let description = (!discussion.body.trim().is_empty()).then(|| Post {
         id: RemoteId::new("0"),
@@ -90,55 +92,62 @@ pub fn archive(
             .map(RemoteId::new)
             .or_else(|| handle.map(|h| RemoteId::new(h.as_str())))
     };
-    let threads = review_threads_of(discussion, item_id, head_sha)
-        .into_iter()
-        .filter_map(|thread| {
-            let root_id = thread
-                .remote
-                .as_ref()
-                .map(|r| r.root_comment_id.clone())
-                .or_else(|| {
-                    thread.messages.iter().find_map(|m| {
-                        m.remote_id
-                            .clone()
-                            .or_else(|| message_id_fallback(&m.id, m.handle.as_ref()))
+    let threads = perch_core::comments::project_review_threads(
+        discussion,
+        item_id,
+        head_sha,
+        |comment, head| {
+            forge_kind.and_then(|kind| perch_forge::web::dialect(kind).file_anchor(comment, head))
+        },
+    )
+    .into_iter()
+    .filter_map(|thread| {
+        let root_id = thread
+            .remote
+            .as_ref()
+            .map(|r| r.root_comment_id.clone())
+            .or_else(|| {
+                thread.messages.iter().find_map(|m| {
+                    m.remote_id
+                        .clone()
+                        .or_else(|| message_id_fallback(&m.id, m.handle.as_ref()))
+                })
+            })
+            .or_else(|| message_id_fallback(&thread.id, None))?;
+        let anchor = thread.anchor.as_ref()?;
+        Some(ThreadEntry {
+            root_id,
+            path: anchor.path.clone(),
+            start_line: anchor.start_line,
+            line: anchor.line,
+            side: anchor.side.name().to_string(),
+            resolved: thread.resolved,
+            outdated: thread.outdated,
+            diff_hunk: thread
+                .messages
+                .first()
+                .and_then(|m| m.diff_hunk.clone())
+                .unwrap_or_default(),
+            messages: thread
+                .messages
+                .iter()
+                .filter_map(|message| {
+                    let Author::RemoteUser(login) = &message.author else {
+                        return None;
+                    };
+                    Some(Post {
+                        id: message.remote_id.clone().or_else(|| {
+                            message_id_fallback(&message.id, message.handle.as_ref())
+                        })?,
+                        author: login.clone(),
+                        body: message.body.clone(),
+                        created_at: message.created_at,
                     })
                 })
-                .or_else(|| message_id_fallback(&thread.id, None))?;
-            let anchor = thread.anchor.as_ref()?;
-            Some(ThreadEntry {
-                root_id,
-                path: anchor.path.clone(),
-                start_line: anchor.start_line,
-                line: anchor.line,
-                side: anchor.side.name().to_string(),
-                resolved: thread.resolved,
-                outdated: thread.outdated,
-                diff_hunk: thread
-                    .messages
-                    .first()
-                    .and_then(|m| m.diff_hunk.clone())
-                    .unwrap_or_default(),
-                messages: thread
-                    .messages
-                    .iter()
-                    .filter_map(|message| {
-                        let Author::RemoteUser(login) = &message.author else {
-                            return None;
-                        };
-                        Some(Post {
-                            id: message.remote_id.clone().or_else(|| {
-                                message_id_fallback(&message.id, message.handle.as_ref())
-                            })?,
-                            author: login.clone(),
-                            body: message.body.clone(),
-                            created_at: message.created_at,
-                        })
-                    })
-                    .collect(),
-            })
+                .collect(),
         })
-        .collect();
+    })
+    .collect();
     let events = discussion.events.iter().filter_map(event_line).collect();
     DiscussionArchive {
         description,
@@ -939,7 +948,14 @@ mod tests {
                 kind: perch_core::CheckKind::CheckRun,
             }],
         };
-        let archive = archive(&discussion, "item", "h", "rohan", Some(&checks));
+        let archive = archive(
+            &discussion,
+            "item",
+            "h",
+            "rohan",
+            Some(&checks),
+            Some(ForgeKind::GitHub),
+        );
         assert_eq!(archive.description.as_ref().unwrap().author, "rohan");
         assert_eq!(archive.reviews.len(), 1);
         assert_eq!(archive.reviews[0].verdict, Verdict::ChangesRequested);

@@ -8454,6 +8454,7 @@ mod tests {
             created_at: None,
             updated_at: "2026-09-16T11:40:00Z".parse().unwrap(),
             repo: "acme/repo".parse().unwrap(),
+            html_url: None,
         }
     }
 

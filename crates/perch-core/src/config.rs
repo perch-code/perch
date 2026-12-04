@@ -3270,18 +3270,27 @@ impl RawConfig {
 
 impl Config {
     pub fn load() -> Self {
-        Self::load_loaded().config
+        Self::load_with(&BuiltinForgeValidationRules)
+    }
+
+    pub fn load_with(rules: &dyn ForgeValidationRules) -> Self {
+        Self::load_loaded_with(rules).config
     }
 
     /// Load the default config file alongside any load warnings.
     pub fn load_loaded() -> LoadedConfig {
+        Self::load_loaded_with(&BuiltinForgeValidationRules)
+    }
+
+    /// Load the default config file alongside any load warnings using `rules`.
+    pub fn load_loaded_with(rules: &dyn ForgeValidationRules) -> LoadedConfig {
         let Some(path) = config_path() else {
             return LoadedConfig {
                 config: Self::fallback(),
                 warnings: Vec::new(),
             };
         };
-        Self::load_loaded_from(&path)
+        Self::load_loaded_from_with(&path, rules)
     }
 
     /// The config in `path`, or the defaults when it cannot be read.
@@ -3291,13 +3300,18 @@ impl Config {
 
     /// Read and validate `path`, returning fallback defaults if missing or malformed.
     pub fn load_loaded_from(path: &Path) -> LoadedConfig {
+        Self::load_loaded_from_with(path, &BuiltinForgeValidationRules)
+    }
+
+    /// Read and validate `path` using `rules`, returning fallback defaults if missing or malformed.
+    pub fn load_loaded_from_with(path: &Path, rules: &dyn ForgeValidationRules) -> LoadedConfig {
         let Ok(text) = std::fs::read_to_string(path) else {
             return LoadedConfig {
                 config: Self::fallback(),
                 warnings: Vec::new(),
             };
         };
-        match Self::parse_loaded(&text) {
+        match Self::parse_loaded_with(&text, rules) {
             Ok(loaded) => loaded,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "ignoring malformed config");
@@ -3317,8 +3331,16 @@ impl Config {
     /// Read and validate the config in `path`, returning both the runtime config
     /// and all load warnings.
     pub fn read_loaded(path: &Path) -> Result<LoadedConfig, String> {
+        Self::read_loaded_with(path, &BuiltinForgeValidationRules)
+    }
+
+    /// Read and validate the config in `path` using `rules`.
+    pub fn read_loaded_with(
+        path: &Path,
+        rules: &dyn ForgeValidationRules,
+    ) -> Result<LoadedConfig, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse_text_loaded(&text),
+            Ok(text) => Self::parse_text_loaded_with(&text, rules),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoadedConfig {
                 config: Self::fallback(),
                 warnings: Vec::new(),
@@ -3329,14 +3351,19 @@ impl Config {
 
     /// Load one repository declaration using the forge definitions from its file.
     pub(crate) fn parse_repo_block(&self, text: &str) -> Option<RepoConfig> {
+        self.parse_repo_block_with_rules(text, &BuiltinForgeValidationRules)
+    }
+
+    /// Load one repository declaration using the forge definitions from this
+    /// config and caller-supplied `rules`.
+    pub fn parse_repo_block_with_rules(
+        &self,
+        text: &str,
+        rules: &dyn ForgeValidationRules,
+    ) -> Option<RepoConfig> {
         let forges = self.resolved_forges();
-        Self::parse_repo_block_with_skipped(
-            text,
-            &forges,
-            &self.forge.skipped_providers,
-            &BuiltinForgeValidationRules,
-        )
-        .ok()
+        Self::parse_repo_block_with_skipped(text, &forges, &self.forge.skipped_providers, rules)
+            .ok()
     }
 
     /// Load one repository declaration against explicit forge definitions and validation rules.
@@ -3387,7 +3414,16 @@ impl Config {
 
     /// Parse and validate `text`, formatting any TOML syntax/type error on one line.
     pub fn parse_text_loaded(text: &str) -> Result<LoadedConfig, String> {
-        Self::parse_loaded(text).map_err(|e| toml_error_line(text, e.span(), e.message()))
+        Self::parse_text_loaded_with(text, &BuiltinForgeValidationRules)
+    }
+
+    /// Parse and validate `text` using `rules`, formatting any TOML syntax/type error on one line.
+    pub fn parse_text_loaded_with(
+        text: &str,
+        rules: &dyn ForgeValidationRules,
+    ) -> Result<LoadedConfig, String> {
+        Self::parse_loaded_with(text, rules)
+            .map_err(|e| toml_error_line(text, e.span(), e.message()))
     }
 
     /// Parse and validate `text` into runtime config, ignoring load warnings.

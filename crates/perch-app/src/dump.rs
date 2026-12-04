@@ -70,10 +70,12 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
         .ok_or_else(|| "expected owner/repo#number".to_string())?;
     let number: u64 = number.parse().map_err(|_| "bad number".to_string())?;
 
-    let config = crate::repos::load_resolved_async().await;
+    let drivers = perch_forges::default_drivers();
+    let config = crate::repos::load_resolved_async(&drivers).await;
     let id = perch_core::parse_user_repo_input(full_name, &config.host_specs())
         .map_err(|e| e.to_string())?;
-    let (forge, transport) = perch_engine::forges::cli_forge_for_repo(&config, &id).await?;
+    let (forge, transport) =
+        perch_engine::forges::cli_forge_for_repo(&config, &drivers, &id).await?;
     let key = perch_core::SubjectKey::new(id.clone(), ItemKind::PullRequest, number);
     let pr = forge
         .fetch_change_request(&key)

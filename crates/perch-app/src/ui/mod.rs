@@ -2943,6 +2943,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -2966,6 +2967,7 @@ mod tests {
             labels: vec![],
             assignees: vec![],
             repo: "org/repo".parse().unwrap(),
+            html_url: None,
             comments: 0,
             created_at: Some(at),
             updated_at: at,

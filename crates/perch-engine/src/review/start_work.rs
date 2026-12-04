@@ -34,13 +34,10 @@ pub fn work_prompt(issue: &Issue, issue_url: Option<&str>) -> String {
 /// The issue by number, title and link, and its body quoted: what every
 /// prompt to work on it opens with.
 fn issue_head(issue: &Issue, issue_url: Option<&str>) -> String {
-    let reference = issue_url.map(str::to_owned).unwrap_or_else(|| {
-        if issue.repo.host() == perch_core::GITHUB_COM {
-            format!("https://{}/issues/{}", issue.repo, issue.number)
-        } else {
-            format!("{}#{}", issue.repo, issue.number)
-        }
-    });
+    let reference = issue_url
+        .map(str::to_owned)
+        .or_else(|| issue.html_url.clone())
+        .unwrap_or_else(|| format!("{}#{}", issue.repo, issue.number));
     let mut prompt = format!(
         "Work on #{}: {}\n{reference}\n\n",
         issue.number, issue.title
@@ -138,6 +135,36 @@ mod tests {
             draft(&item, Some(" "), None),
             Some(work_prompt(&issue("Fence them."), None)),
             "nothing written is the usual prompt"
+        );
+    }
+
+    #[test]
+    fn the_work_prompt_uses_issue_html_url_and_falls_back_to_repo_ref() {
+        let mut custom = issue("");
+        custom.html_url = Some("https://gitlab.example/team/repo/-/issues/7".into());
+        assert_eq!(
+            work_prompt(&custom, None),
+            "Work on #7: Fence the manifest\n\
+             https://gitlab.example/team/repo/-/issues/7\n\n\
+             Read the issue and its comments, make the change on this branch, and add tests where they fit."
+        );
+        assert_eq!(
+            work_prompt(
+                &custom,
+                Some("https://gitlab.example/team/repo/-/issues/7?override=1")
+            ),
+            "Work on #7: Fence the manifest\n\
+             https://gitlab.example/team/repo/-/issues/7?override=1\n\n\
+             Read the issue and its comments, make the change on this branch, and add tests where they fit."
+        );
+
+        let mut bare = issue("");
+        bare.html_url = None;
+        assert_eq!(
+            work_prompt(&bare, None),
+            "Work on #7: Fence the manifest\n\
+             github.com/slatedb/slatedb#7\n\n\
+             Read the issue and its comments, make the change on this branch, and add tests where they fit."
         );
     }
 }

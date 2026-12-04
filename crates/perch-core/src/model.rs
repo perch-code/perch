@@ -72,6 +72,10 @@ pub struct Thread {
     /// found it. `None` until then, and for every other kind of subject.
     #[serde(default)]
     pub run_snapshot: Option<RunSnapshot>,
+    /// Verdict announced in a check-suite notification title when it could
+    /// be parsed from the thread metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_verdict: Option<crate::CheckRunState>,
     /// When a thread snoozed in Perch comes back to the inbox. Set only on
     /// the threads of Show › Snoozed; the mark itself is kept beside the
     /// Done marks, not in the thread.
@@ -697,6 +701,7 @@ mod tests {
             },
             subject_snapshot: None,
             run_snapshot: None,
+            check_verdict: None,
             snoozed_until: None,
         }
     }

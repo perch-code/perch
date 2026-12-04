@@ -85,6 +85,17 @@ impl GitHubForge {
         &self.client
     }
 
+    fn with_issue_url(&self, mut issue: Issue) -> Issue {
+        if issue.html_url.is_none() {
+            let key = SubjectKey::new(issue.repo.clone(), ItemKind::Issue, issue.number);
+            let url = self.web_url(&WebUrlTarget::Subject(key));
+            if !url.is_empty() {
+                issue.html_url = Some(url);
+            }
+        }
+        issue
+    }
+
     fn map_err(&self, err: GitHubError) -> ForgeError {
         match err {
             GitHubError::Unconfigured => ForgeError::Unconfigured {
@@ -151,7 +162,7 @@ impl GitHubForge {
             self.client.fetch_issue_comments(repo, key.number),
             self.client.read_timeline(repo, key.number, &[], revalidate),
         );
-        let issue = issue.map_err(|e| self.map_err(e))?;
+        let issue = self.with_issue_url(issue.map_err(|e| self.map_err(e))?);
         let conversation = async {
             let comments = comments.map_err(|e| self.map_err(e))?;
             let (events, timeline_complete) = match events {
@@ -617,76 +628,31 @@ impl Forge for GitHubForge {
     }
 
     fn parse_remote_url(&self, url: &str) -> Option<RepoKey> {
-        let key = self.urls.as_ref()?.parse_remote_url(url, "")?;
-        (key.path().split('/').count() == 2).then_some(key)
+        perch_forge::web::dialect(self.kind()).parse_remote_url(self.urls.as_ref()?, url)
     }
 
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
         self.urls
             .as_ref()
-            .map(|urls| urls.clone_url(repo, protocol, ""))
+            .map(|urls| perch_forge::web::dialect(self.kind()).clone_url(urls, repo, protocol))
             .unwrap_or_default()
     }
 
     fn web_url(&self, target: &WebUrlTarget) -> String {
-        let Some(base) = self.urls.as_ref().map(|urls| urls.web_base()) else {
-            return String::new();
-        };
-        match target {
-            WebUrlTarget::Repo(r) => format!("{base}/{}", perch_forge::encode_url_path(r.path())),
-            WebUrlTarget::Subject(s) => match s.kind {
-                ItemKind::PullRequest => {
-                    format!(
-                        "{base}/{}/pull/{}",
-                        perch_forge::encode_url_path(s.repo.path()),
-                        s.number
-                    )
-                }
-                ItemKind::Issue => {
-                    format!(
-                        "{base}/{}/issues/{}",
-                        perch_forge::encode_url_path(s.repo.path()),
-                        s.number
-                    )
-                }
-            },
-            WebUrlTarget::Commit { repo, sha } => {
-                format!(
-                    "{base}/{}/commit/{sha}",
-                    perch_forge::encode_url_path(repo.path())
-                )
-            }
-            WebUrlTarget::FileLines {
-                repo,
-                commit,
-                path,
-                start_line,
-                line,
-            } => {
-                let path = perch_core::comments::encoded_file_path(path);
-                let lines = if start_line == line {
-                    format!("L{line}")
-                } else {
-                    format!("L{start_line}-L{line}")
-                };
-                format!(
-                    "{base}/{}/blob/{commit}/{path}#{lines}",
-                    perch_forge::encode_url_path(repo.path())
-                )
-            }
-            WebUrlTarget::User(login) => format!("{base}/{login}"),
-            WebUrlTarget::Pipeline { repo, id } => {
-                format!(
-                    "{base}/{}/actions/runs/{id}",
-                    perch_forge::encode_url_path(repo.path())
-                )
-            }
-        }
+        self.urls
+            .as_ref()
+            .map(|urls| perch_forge::web::dialect(self.kind()).web_url(urls, false, target))
+            .unwrap_or_default()
     }
 
     fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
         let url = perch_forge::web::browser_url(raw)?;
-        perch_forge::web::subject(self.urls.as_ref()?, self.kind(), &url)
+        perch_forge::web::dialect(self.kind()).parse_web_url(self.urls.as_ref()?, &url)
+    }
+
+    fn legacy_history_prefix(&self) -> Option<&'static str> {
+        (self.id.as_str() == "github" && self.host == perch_core::GITHUB_COM)
+            .then_some("github.history")
     }
 
     fn change_ref_spec(
@@ -1978,6 +1944,7 @@ impl IssueForge for GitHubForge {
             self.client
                 .fetch_issue(&key.repo, key.number)
                 .await
+                .map(|i| self.with_issue_url(i))
                 .map_err(|e| self.map_err(e))
         })
     }
@@ -1988,12 +1955,14 @@ impl IssueForge for GitHubForge {
                 self.client
                     .create_issue(&req.repo, &req.title, &req.body)
                     .await
+                    .map(|i| self.with_issue_url(i))
                     .map_err(|e| self.map_err(e))
             } else {
                 let labels: Vec<&str> = req.labels.iter().map(String::as_str).collect();
                 self.client
                     .create_issue_labeled(&req.repo, &req.title, &req.body, &labels)
                     .await
+                    .map(|i| self.with_issue_url(i))
                     .map_err(|e| self.map_err(e))
             }
         })
@@ -2027,6 +1996,7 @@ impl IssueForge for GitHubForge {
                     reason.unwrap_or(IssueCloseReason::Completed),
                 )
                 .await
+                .map(|i| self.with_issue_url(i))
                 .map_err(|e| self.map_err(e))
         })
     }
@@ -2037,6 +2007,7 @@ impl IssueForge for GitHubForge {
             self.client
                 .reopen_issue(&key.repo, key.number)
                 .await
+                .map(|i| self.with_issue_url(i))
                 .map_err(|e| self.map_err(e))
         })
     }

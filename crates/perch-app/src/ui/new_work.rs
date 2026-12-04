@@ -20,7 +20,6 @@ use crate::icons::SidebarIcon;
 use crate::review::cards::tip_with;
 use crate::review::model::AgentChoice;
 use crate::review::review_launch::{action_button, menu_button};
-use crate::review::timeline::short_sha;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::Menu;
@@ -230,10 +229,9 @@ fn slug_words(word: &str) -> Vec<String> {
 /// last part of its path, or its host when it has none.
 fn link_words(url: &str, hosts: &crate::reference::ForgeHosts) -> Vec<String> {
     if let Some((kind, key)) = hosts.subject(url) {
-        let label = match (kind, key.kind) {
-            (_, perch_core::ItemKind::Issue) => "issue",
-            (perch_core::ForgeKind::GitLab, _) => "mr",
-            _ => "pr",
+        let label = match key.kind {
+            perch_core::ItemKind::Issue => "issue",
+            perch_core::ItemKind::PullRequest => kind.descriptor().branch_slug,
         };
         return vec![label.into(), key.number.to_string()];
     }
@@ -243,22 +241,8 @@ fn link_words(url: &str, hosts: &crate::reference::ForgeHosts) -> Vec<String> {
     let host = parts.next().unwrap_or_default().to_ascii_lowercase();
     let path: Vec<&str> = parts.collect();
     if let Ok(parsed) = url::Url::parse(url) {
-        if let Some((kind, relative)) = hosts.web_path(&parsed) {
-            let segments: Vec<_> = relative.trim_matches('/').split('/').collect();
-            let named = match (kind, segments.as_slice()) {
-                (perch_core::ForgeKind::GitHub, [_, _, "actions", "runs", n, ..])
-                | (perch_core::ForgeKind::GitLab, [.., "-", "pipelines", n]) => {
-                    Some(format!("ci {n}"))
-                }
-                (perch_core::ForgeKind::GitLab, [.., "-", "commit", sha])
-                | (perch_core::ForgeKind::GitHub, [_, _, "commit", sha]) => {
-                    Some(format!("commit {}", short_sha(sha)))
-                }
-                _ => None,
-            };
-            if let Some(named) = named {
-                return slug_words(&named);
-            }
+        if let Some(words) = hosts.work_ref(&parsed) {
+            return words;
         }
     }
     if let Some(perch_forge::preview::Target::Repository { repo }) = hosts.preview(url) {

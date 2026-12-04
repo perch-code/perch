@@ -3060,19 +3060,24 @@ fn commit_url(state: ReviewState, sha: &str) -> Option<String> {
     if sha.is_empty() || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    let pull = pull_url(state)?;
-    let pull = pull.trim_end_matches('/');
-    match state.forge_kind()? {
-        perch_core::ForgeKind::GitHub => Some(format!("{pull}/commits/{sha}")),
-        perch_core::ForgeKind::GitLab => Some(format!(
-            "{}/-/commit/{sha}",
-            pull.rsplit_once("/-/merge_requests/")?.0
-        )),
-        perch_core::ForgeKind::BitbucketCloud | perch_core::ForgeKind::BitbucketDataCenter => Some(
-            format!("{}/commits/{sha}", pull.rsplit_once("/pull-requests/")?.0),
-        ),
-        perch_core::ForgeKind::Local => None,
-    }
+    let (repo, number, fallback) = state.pull_request.with(|p| {
+        p.as_ref()
+            .map(|p| (p.repo.clone(), p.number, p.html_url.clone()))
+    })?;
+    let subject =
+        perch_core::SubjectKey::new(repo.clone(), perch_core::ItemKind::PullRequest, number);
+    state
+        .target_web_url(
+            &repo,
+            &perch_forge::WebUrlTarget::PullCommit {
+                subject,
+                sha: sha.to_owned(),
+            },
+        )
+        .or_else(|| {
+            let pull = fallback.trim_end_matches('/');
+            (!pull.is_empty()).then(|| pull.to_owned())
+        })
 }
 
 /// Open a head commit: on Files, as the one commit's changes, when the

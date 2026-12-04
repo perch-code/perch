@@ -158,7 +158,8 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     let config = loaded.config;
 
-    let (registry, mut summaries) = build_registry(&config);
+    let drivers = perch_forges::default_drivers();
+    let (registry, mut summaries) = build_registry(&config, &drivers);
     assert_eq!(registry.len(), 4);
     assert_eq!(summaries.len(), 4);
 
@@ -512,7 +513,7 @@ path = {}
         return;
     }
     let key = RepoKey::new(&std::env::var("PERCH_TEST_LIVE_HOST").unwrap(), &project).unwrap();
-    let unstarted = Engine::build(Lifetime::Service).unwrap();
+    let unstarted = Engine::build(Lifetime::Service, perch_forges::default_drivers()).unwrap();
     let (backend, events) = Backend::in_process(unstarted.engine());
     let engine = unstarted.start(|_, _| {});
     let window = backend.open_window();

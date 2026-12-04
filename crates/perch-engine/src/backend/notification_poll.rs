@@ -134,7 +134,7 @@ pub(super) async fn poll(ctx: &Ctx, mode: NotificationPollMode, manual: bool) ->
     {
         return PollAfter::superseded();
     }
-    let routes = NotificationRoutes::new(&connections.config);
+    let routes = NotificationRoutes::new(&connections.config, ctx.drivers.as_ref());
     let mut pending = tokio::task::JoinSet::new();
     let schedule = {
         let mut state = ctx.forges.write().unwrap_or_else(|p| p.into_inner());

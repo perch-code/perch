@@ -108,14 +108,22 @@ pub(super) fn stamp(path: &Path) -> Option<Stamp> {
 
 /// The file's text, empty when there is no file, and the config it loads
 /// as with its warnings, or why it can't be read or loaded.
-pub(super) fn read(path: &Path) -> Result<(String, LoadedConfig), String> {
+pub(super) fn read_with(
+    path: &Path,
+    rules: &dyn perch_core::ForgeValidationRules,
+) -> Result<(String, LoadedConfig), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("can't read {}: {e}", path.display())),
     };
-    let loaded = Config::parse_text_loaded(&text)?;
+    let loaded = Config::parse_text_loaded_with(&text, rules)?;
     Ok((text, loaded))
+}
+
+#[cfg(test)]
+pub(super) fn read(path: &Path) -> Result<(String, LoadedConfig), String> {
+    read_with(path, &perch_core::BuiltinForgeValidationRules)
 }
 
 /// What the backend keeps of config.toml between reads.
@@ -433,14 +441,20 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Loade
     let _turn = held.turn.lock().await;
     // Before the read, so an edit landing during it is looked at again.
     held.set_stamp(stamp(path));
-    let (text, mut loaded) = match read(path) {
+    let (text, mut loaded) = match read_with(path, ctx.drivers.as_ref()) {
         Ok(read) => read,
         Err(error) => {
             held.send(ctx, SettingsFile::broken(path, error.clone()));
             return Err(error);
         }
     };
-    crate::repos::resolve(&mut loaded.config, &mut loaded.warnings, &Git::new(None)).await;
+    crate::repos::resolve(
+        &mut loaded.config,
+        &mut loaded.warnings,
+        &Git::new(None),
+        ctx.drivers.as_ref(),
+    )
+    .await;
     (held.check)(&loaded.config, &mut loaded.warnings);
     let file = loaded.config;
     let warnings = loaded.warnings;

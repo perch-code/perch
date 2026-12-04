@@ -198,20 +198,7 @@ pub(crate) fn profile_url_for(
     let Some((app, repo)) = app.zip(repo) else {
         return profile_url(login);
     };
-    let base = app.forge_web_base(repo)?;
-    Some(match app.forge_kind_for_repo(repo)? {
-        perch_core::ForgeKind::GitHub => format!(
-            "{base}{}",
-            profile_url(login)?.strip_prefix("https://github.com")?
-        ),
-        perch_core::ForgeKind::GitLab | perch_core::ForgeKind::BitbucketCloud => {
-            format!("{base}/{}", perch_forge::encode_url_path(login))
-        }
-        perch_core::ForgeKind::BitbucketDataCenter => {
-            format!("{base}/users/{}", perch_forge::encode_url_path(login))
-        }
-        perch_core::ForgeKind::Local => return None,
-    })
+    app.forge_target_web_url(repo, &perch_forge::WebUrlTarget::User(login.to_owned()))
 }
 
 /// What a row calls someone: a login, which leads to their page on

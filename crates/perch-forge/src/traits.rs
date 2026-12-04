@@ -39,6 +39,12 @@ pub enum WebUrlTarget {
         repo: RepoKey,
         sha: String,
     },
+    PullCommit {
+        subject: SubjectKey,
+        sha: String,
+    },
+    SubjectChecks(SubjectKey),
+    SubjectConflicts(SubjectKey),
     FileLines {
         repo: RepoKey,
         commit: String,
@@ -51,6 +57,13 @@ pub enum WebUrlTarget {
         repo: RepoKey,
         id: String,
     },
+    Discussion {
+        repo: RepoKey,
+        number: u64,
+    },
+    Releases(RepoKey),
+    Actions(RepoKey),
+    SecurityAlerts(RepoKey),
 }
 
 /// What `Forge::parse_web_url` recognized from a pasted link.
@@ -290,6 +303,11 @@ pub trait Forge: Send + Sync {
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String;
     fn web_url(&self, target: &WebUrlTarget) -> String;
     fn parse_web_url(&self, url: &str) -> Option<ParsedForgeUrl>;
+    /// Prefix of legacy per-account history filenames on disk, if any
+    /// (e.g. `"github.history."` for the legacy implicit `github.com` account).
+    fn legacy_history_prefix(&self) -> Option<&'static str> {
+        None
+    }
     fn change_ref_spec(
         &self,
         number: u64,

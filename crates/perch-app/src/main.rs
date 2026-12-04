@@ -65,7 +65,10 @@ fn main() {
     // What Perch knows about the item a worktree is for, for an agent
     // working in it: read from the cache alone, beside a running engine.
     if args.get(1).map(String::as_str) == Some("context") {
-        std::process::exit(i32::from(perch_engine::context_cli::main(&args[2..])));
+        std::process::exit(i32::from(perch_engine::context_cli::main(
+            &args[2..],
+            &perch_forges::default_drivers(),
+        )));
     }
     if args.get(1).map(String::as_str) == Some("--dump-file") {
         dump::run(&args[2..]);
@@ -275,15 +278,16 @@ fn start_engine(
         tracing::info!(host, ?bridge, "engine on a host");
         return perch_engine::wire::remote::over_ssh(host, bridge);
     }
+    let drivers = perch_forges::default_drivers();
     if std::env::var("PERCH_WIRE_LOOPBACK").is_ok_and(|v| v == "1") {
-        match perch_engine::wire::loopback(keymap::add_warnings) {
+        match perch_engine::wire::loopback(keymap::add_warnings, drivers.clone()) {
             Ok(started) => return started,
             Err(error) => {
                 tracing::error!(%error, "could not start the loopback wire; in process instead")
             }
         }
     }
-    backend::spawn(keymap::add_warnings)
+    backend::spawn(keymap::add_warnings, drivers)
 }
 
 /// What ssh runs on the host: `[remote] command` as given, or else the

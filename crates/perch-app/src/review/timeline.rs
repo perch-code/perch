@@ -554,6 +554,7 @@ pub(crate) mod tests {
             created_at: Some(at("2026-09-14T14:02:00Z")),
             updated_at: at("2026-09-16T11:40:00Z"),
             repo: "criccomini/perch".parse().unwrap(),
+            html_url: None,
         }
     }
 

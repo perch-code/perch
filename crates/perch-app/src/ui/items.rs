@@ -861,6 +861,7 @@ mod tests {
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             repo: "org/r".parse().unwrap(),
+            html_url: None,
         }));
         assert_eq!(state_of(&i), Some(SubjectState::IssueNotPlanned));
     }

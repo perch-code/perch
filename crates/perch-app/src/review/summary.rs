@@ -1894,9 +1894,12 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         let reading = state.pull_request_overview_loading.get()
             && state.pull_request_overview.with(Option::is_none);
         let kept = |pick: fn(&(bool, bool)) -> bool| {
-            pull.as_ref()
-                .is_some_and(|(repo, _)| repo.host() == perch_core::GITHUB_COM)
-                && prev.is_some_and(|(was, may)| pick(may) && reading && *was == pull)
+            pull.as_ref().is_some_and(|(repo, _)| {
+                app.repo_supports(
+                    repo,
+                    perch_forge::ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE,
+                )
+            }) && prev.is_some_and(|(was, may)| pick(may) && reading && *was == pull)
         };
         let may_draft = state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE)
             && (kept(|may| may.0) || may_set_draft(app, state));
@@ -2486,13 +2489,20 @@ fn checks_page(state: ReviewState, checks: Option<&Checks>) -> Option<String> {
         .filter(|url| !url.is_empty())
         .or_else(|| {
             state.pull_request.with_untracked(|pull| {
-                pull.as_ref()
-                    .map(|pull| pull.html_url.trim_end_matches('/'))
-                    .filter(|url| !url.is_empty())
-                    .and_then(|url| match state.forge_kind()? {
-                        perch_core::ForgeKind::GitHub => Some(format!("{url}/checks")),
-                        perch_core::ForgeKind::GitLab => Some(format!("{url}/pipelines")),
-                        _ => Some(url.to_owned()),
+                let pull = pull.as_ref()?;
+                let subject = perch_core::SubjectKey::new(
+                    pull.repo.clone(),
+                    perch_core::ItemKind::PullRequest,
+                    pull.number,
+                );
+                state
+                    .target_web_url(
+                        &pull.repo,
+                        &perch_forge::WebUrlTarget::SubjectChecks(subject),
+                    )
+                    .or_else(|| {
+                        let url = pull.html_url.trim_end_matches('/');
+                        (!url.is_empty()).then(|| url.to_owned())
                     })
             })
         })
@@ -4688,6 +4698,7 @@ pub(crate) mod tests {
             created_at: None,
             updated_at: now,
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         }));
         state.item.set(Some(Arc::new(item)));
         state.ready.set(true);
@@ -5085,6 +5096,7 @@ pub(crate) mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -6857,6 +6869,7 @@ pub(crate) mod tests {
             created_at: None,
             updated_at: "2026-10-01T00:00:00Z".parse().unwrap(),
             repo: perch_core::RepoKey::new("gitlab.example", "team/repo").unwrap(),
+            html_url: None,
         };
         state.issue.set(Some(Arc::new(issue)));
         let backend = Rc::new(Backend::detached());

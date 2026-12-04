@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod error;
 mod http;
+pub mod releases;
 mod tls;
 
 pub use auth::{

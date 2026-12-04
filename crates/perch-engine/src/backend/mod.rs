@@ -4727,8 +4727,11 @@ async fn detect_review_capabilities(
 /// for what the app knows and the engine does not (see [`CheckConfig`]).
 /// The engine lives while the app's connection does: dropping the last
 /// handle shuts it down as quitting always has.
-pub fn spawn(check: CheckConfig) -> (Backend, std::sync::mpsc::Receiver<(WindowId, Event)>) {
-    match Engine::build(Lifetime::WhileConnected) {
+pub fn spawn(
+    check: CheckConfig,
+    drivers: Arc<perch_forge::ForgeDriverRegistry>,
+) -> (Backend, std::sync::mpsc::Receiver<(WindowId, Event)>) {
+    match Engine::build(Lifetime::WhileConnected, drivers) {
         Ok(unstarted) => {
             // Connected before the engine runs, so the client hears what
             // it says at startup.
@@ -4764,6 +4767,8 @@ pub struct Unstarted {
     fencing: Fencing,
     /// The Perch home, this engine's alone until it stops.
     lock: crate::lock::EngineLock,
+    /// Pluggable forge driver implementations registered at startup.
+    drivers: Arc<perch_forge::ForgeDriverRegistry>,
 }
 
 /// How long a stopped engine's tasks get to go once its command loop has
@@ -4775,7 +4780,10 @@ impl Engine {
     /// The engine's runtime and its connection layer, with the Perch
     /// home locked to it. `start` runs it. Fails when another engine has
     /// the home, saying which.
-    pub fn build(lifetime: Lifetime) -> std::io::Result<Unstarted> {
+    pub fn build(
+        lifetime: Lifetime,
+        drivers: Arc<perch_forge::ForgeDriverRegistry>,
+    ) -> std::io::Result<Unstarted> {
         let lock = crate::lock::EngineLock::take(&perch_core::config::perch_home())
             .map_err(std::io::Error::other)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -4794,14 +4802,19 @@ impl Engine {
             commands,
             fencing,
             lock,
+            drivers,
         })
     }
 
     /// Build and start an engine at once. What it says at startup reaches
     /// only those connected by then; a client that comes later asks with
     /// `Command::Resync`.
-    pub fn start(check: CheckConfig, lifetime: Lifetime) -> std::io::Result<Engine> {
-        Ok(Self::build(lifetime)?.start(check))
+    pub fn start(
+        check: CheckConfig,
+        lifetime: Lifetime,
+        drivers: Arc<perch_forge::ForgeDriverRegistry>,
+    ) -> std::io::Result<Engine> {
+        Ok(Self::build(lifetime, drivers)?.start(check))
     }
 }
 
@@ -4818,6 +4831,7 @@ impl Unstarted {
             commands,
             fencing,
             lock,
+            drivers,
         } = self;
         let hub = engine.hub.clone();
         let router = hub.clone();
@@ -4826,7 +4840,7 @@ impl Unstarted {
             .name("perch-backend".into())
             .spawn(move || {
                 let stopped = connections::StopGuard(hub.clone());
-                runtime.block_on(run(commands, events, check, fencing, hub));
+                runtime.block_on(run(commands, events, check, fencing, hub, drivers));
                 // The tasks left go, and with them the children they hold,
                 // before the home is let go and waiters hear it stopped.
                 runtime.shutdown_timeout(STOPPING);
@@ -4844,6 +4858,7 @@ async fn run(
     check: CheckConfig,
     fencing: Fencing,
     hub: Arc<connections::Hub>,
+    drivers: Arc<perch_forge::ForgeDriverRegistry>,
 ) {
     tracing::info!("backend started");
     // The file is read once, for the running config and the Settings page
@@ -4851,24 +4866,32 @@ async fn run(
     // at again.
     let config_file = perch_core::config::config_path();
     let config_stamp = config_file.as_deref().and_then(settings::stamp);
-    let (mut config, mut warnings, config_text, config_error) =
-        match config_file.as_deref().map(settings::read) {
-            Some(Ok((text, loaded))) => (loaded.config, loaded.warnings, Some(text), None),
-            // The defaults, with the reason on the Settings page.
-            Some(Err(error)) => {
-                let loaded = Config::load_loaded();
-                (loaded.config, loaded.warnings, None, Some(error))
-            }
-            None => {
-                let loaded = Config::load_loaded();
-                (loaded.config, loaded.warnings, None, None)
-            }
-        };
+    let (mut config, mut warnings, config_text, config_error) = match config_file
+        .as_deref()
+        .map(|p| settings::read_with(p, drivers.as_ref()))
+    {
+        Some(Ok((text, loaded))) => (loaded.config, loaded.warnings, Some(text), None),
+        // The defaults, with the reason on the Settings page.
+        Some(Err(error)) => {
+            let loaded = Config::load_loaded_with(drivers.as_ref());
+            (loaded.config, loaded.warnings, None, Some(error))
+        }
+        None => {
+            let loaded = Config::load_loaded_with(drivers.as_ref());
+            (loaded.config, loaded.warnings, None, None)
+        }
+    };
     // A `[[repo]]` with a root and no `github` is whatever its root
     // is, which takes a look at the directory before anything reads the
     // declared list. No token is needed: the scan reads the root's own
     // config and fetches nothing.
-    crate::repos::resolve(&mut config, &mut warnings, &perch_git::cmd::Git::new(None)).await;
+    crate::repos::resolve(
+        &mut config,
+        &mut warnings,
+        &perch_git::cmd::Git::new(None),
+        drivers.as_ref(),
+    )
+    .await;
     check(&config, &mut warnings);
     tracing::info!(poll = config.poll_interval_secs, repos = ?config.declared(), "config loaded");
     let has_file_config = config_text.is_some();
@@ -4945,6 +4968,7 @@ async fn run(
     } = send_standing_state(
         Standing {
             config: &config,
+            drivers: drivers.as_ref(),
             settings: settings_file,
             approvals: WorkApprovals {
                 config: config.approvals_table(),
@@ -5000,6 +5024,7 @@ async fn run(
             description_rewrite::RewriteState::default(),
         )),
         forges: Default::default(),
+        drivers,
         #[cfg(test)]
         test_public_github: Default::default(),
         preparer: preparer.clone(),
@@ -5354,7 +5379,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 navigation_id,
             } => {
                 ctx.clear_notice();
-                if NotificationRoutes::new(&ctx.config())
+                if NotificationRoutes::new(&ctx.config(), ctx.drivers.as_ref())
                     .origin(&thread)
                     .is_none()
                 {
@@ -7494,6 +7519,8 @@ struct Ctx {
     rewrites: Arc<std::sync::Mutex<description_rewrite::RewriteState>>,
     /// Multi-forge registry covering GitHub, GitLab, and Bitbucket providers.
     forges: Arc<std::sync::RwLock<ForgeState>>,
+    /// Pluggable forge drivers registered by the embedding binary or tests.
+    pub(super) drivers: Arc<perch_forge::ForgeDriverRegistry>,
     /// Test-only override pointing ambient `github.com` at a local mock server
     /// without mutating `Config`.
     #[cfg(test)]
@@ -7672,11 +7699,12 @@ enum TestPublicAuth {
 #[cfg(test)]
 fn apply_test_public_github(
     config: &Config,
+    drivers: &perch_forge::ForgeDriverRegistry,
     forge_cfg: &mut perch_core::ForgeConfig,
     override_cfg: &TestPublicGitHub,
 ) {
     if forge_cfg.connection.ambient_discovery
-        && forge_cfg.connection.host == perch_core::GITHUB_COM
+        && drivers.is_ambient_public(forge_cfg)
         && forge_cfg.connection.api_url.is_none()
     {
         forge_cfg.connection.api_url = Some(override_cfg.base_url.clone());
@@ -7926,11 +7954,17 @@ impl Ctx {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        crate::forges::rebuild_registry_with(config, &Default::default(), false, |forge_cfg| {
-            if let Some(ov) = &override_cfg {
-                apply_test_public_github(config, forge_cfg, ov);
-            }
-        })
+        crate::forges::rebuild_registry_with(
+            config,
+            &self.drivers,
+            &Default::default(),
+            false,
+            |forge_cfg| {
+                if let Some(ov) = &override_cfg {
+                    apply_test_public_github(config, &self.drivers, forge_cfg, ov);
+                }
+            },
+        )
     }
 
     #[cfg(test)]
@@ -8003,6 +8037,30 @@ impl Ctx {
         Some((forge, perch_core::SubjectKey::new(key, kind, number)))
     }
 
+    fn forge_kind_for_item(&self, item_id: &str) -> Option<perch_core::ForgeKind> {
+        let item = self.item(item_id)?;
+        self.forge_for_repo(&item.repo)
+            .map(|(forge, _)| forge.kind())
+            .or_else(|| {
+                self.config()
+                    .forge_for_repo(&item.repo)
+                    .map(|provider| provider.connection.kind)
+            })
+    }
+
+    fn store_item_discussion(
+        &self,
+        item_id: &str,
+        discussion: &perch_core::Discussion,
+    ) -> Option<Result<(), CacheError>> {
+        let kind = self.forge_kind_for_item(item_id);
+        self.with_cache(|c| {
+            c.store_discussion_with(item_id, discussion, |comment, head| {
+                kind.and_then(|kind| perch_forge::web::dialect(kind).file_anchor(comment, head))
+            })
+        })
+    }
+
     fn forget_subject_reads(&self, key: &perch_core::SubjectKey) {
         self.forges
             .read()
@@ -8051,8 +8109,12 @@ impl Ctx {
         // repository-scoped preparer receives network credentials.
         self.preparer.set_token(None);
         #[cfg(not(test))]
-        let (registry, _) =
-            crate::forges::rebuild_registry(config, &state.registry, reload_external_inputs);
+        let (registry, _) = crate::forges::rebuild_registry(
+            config,
+            &self.drivers,
+            &state.registry,
+            reload_external_inputs,
+        );
         #[cfg(test)]
         let (registry, _) = {
             let override_cfg = self
@@ -8062,11 +8124,12 @@ impl Ctx {
                 .clone();
             crate::forges::rebuild_registry_with(
                 config,
+                &self.drivers,
                 &state.registry,
                 reload_external_inputs,
                 |forge_cfg| {
                     if let Some(ov) = &override_cfg {
-                        apply_test_public_github(config, forge_cfg, ov);
+                        apply_test_public_github(config, &self.drivers, forge_cfg, ov);
                     }
                 },
             )
@@ -8270,10 +8333,7 @@ impl Ctx {
             let state = self.forges.read().unwrap_or_else(|p| p.into_inner());
             let resolved = config.resolved_forges();
             resolved.into_iter().find_map(|f| {
-                if f.connection.kind == perch_core::ForgeKind::GitHub
-                    && f.connection.host == perch_core::GITHUB_COM
-                    && f.connection.ambient_discovery
-                {
+                if self.drivers.is_ambient_public(&f) {
                     state.registry.by_id(&f.id)
                 } else {
                     None
@@ -8281,6 +8341,7 @@ impl Ctx {
             })
         };
         let events = self.events.clone();
+        let drivers = self.drivers.clone();
         tokio::spawn(async move {
             let token = move || {
                 let forge = ambient_forge.clone();
@@ -8291,7 +8352,7 @@ impl Ctx {
                     forge.credential_source()
                 }
             };
-            let checks = crate::host::look(&config, token).await;
+            let checks = crate::host::look(&config, &drivers, token).await;
             if let Some(checks) = watch.land(generation, checks) {
                 let missing: Vec<&str> = checks
                     .iter()
@@ -8504,7 +8565,7 @@ impl Ctx {
     }
 
     fn want_notification_avatars(&self, connections: ForgeConnections, threads: &[Thread]) {
-        let routes = NotificationRoutes::new(&connections.config);
+        let routes = NotificationRoutes::new(&connections.config, &self.drivers);
         self.want_avatars_with(connections, notification_avatars(threads, &routes));
     }
 
@@ -8995,7 +9056,7 @@ impl Ctx {
         threads: Vec<Thread>,
         changed: &notification_poll::ChangedInboxes,
     ) -> Option<Vec<Thread>> {
-        let routes = NotificationRoutes::new(&connections.config);
+        let routes = NotificationRoutes::new(&connections.config, self.drivers.as_ref());
         let visible = self.with_current_inbox(connections, || {
             self.replace_notification_rows(
                 threads,
@@ -9017,13 +9078,17 @@ impl Ctx {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         // Another reload can finish before this caller acquires the publication lock.
-        let routes = NotificationRoutes::new(&self.config());
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
         let mut live = self.notifications.lock().unwrap_or_else(|p| p.into_inner());
         live.retain(|t| routes.origin(t).is_some());
         if let Some(Ok(stored)) = self.with_cache(Cache::load_threads) {
-            for row in stored.into_iter().filter(|t| routes.origin(t).is_some()) {
+            for mut row in stored.into_iter().filter(|t| routes.origin(t).is_some()) {
+                routes.populate_verdict(&mut row);
                 insert_by_activity(&mut live, row);
             }
+        }
+        for row in live.iter_mut() {
+            routes.populate_verdict(row);
         }
         let _ = self.events.send(Event::Notifications(live.clone()));
         self.send_marked_notifications();
@@ -9142,6 +9207,13 @@ impl Ctx {
                     .collect::<std::collections::HashMap<_, _>>(),
             )
         };
+        let local_routes = poll
+            .is_none()
+            .then(|| NotificationRoutes::new(&self.config(), self.drivers.as_ref()));
+        let routes = poll.as_ref().map_or_else(
+            || local_routes.as_ref().expect("routes initialized"),
+            |p| p.routes,
+        );
         for thread in &mut threads {
             if !thread.unread && local_unread.contains(&thread.id) {
                 thread.unread = true;
@@ -9161,6 +9233,7 @@ impl Ctx {
             if thread.run_snapshot.is_none() {
                 thread.run_snapshot = runs.get(&thread.id).cloned();
             }
+            routes.populate_verdict(thread);
         }
         let kept = self.with_cache(|c| {
             // A write that fails changes no mark, and the marks still say
@@ -9360,7 +9433,7 @@ impl Ctx {
     /// Hide each thread as Done, and hand back what was hidden, for
     /// [`Ctx::undo_dismissal`] should GitHub refuse it.
     fn dismiss_notifications(&self, thread_ids: &[String]) -> Vec<Thread> {
-        let routes = NotificationRoutes::new(&self.config());
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
         let held: Vec<Thread> = {
             let threads = self.notifications.lock().unwrap_or_else(|p| p.into_inner());
             thread_ids
@@ -9447,8 +9520,11 @@ impl Ctx {
             .inbox_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let routes = NotificationRoutes::new(&self.config());
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
         held.retain(|t| routes.origin(t).is_some());
+        for t in &mut held {
+            routes.populate_verdict(t);
+        }
         for t in &held {
             if let Some(Err(error)) = self.with_cache(|c| {
                 c.restore_notification_if(&t.id, |row| {
@@ -9481,7 +9557,7 @@ impl Ctx {
             .inbox_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let routes = NotificationRoutes::new(&self.config());
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
         let restored = match self.with_cache(|cache| {
             cache.restore_notification_if(thread_id, |t| {
                 t.is_some_and(|t| routes.origin(t).is_some())
@@ -9499,6 +9575,7 @@ impl Ctx {
         };
         if let Some(mut thread) = restored {
             thread.restored_at = Some(Timestamp::now());
+            routes.populate_verdict(&mut thread);
             self.edit_notifications(|threads| insert_by_activity(threads, thread));
         }
         self.send_marked_notifications();
@@ -9513,7 +9590,7 @@ impl Ctx {
             .inbox_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let routes = NotificationRoutes::new(&self.config());
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
         let thread = self.notifications.lock().ok().and_then(|threads| {
             threads
                 .iter()
@@ -9549,7 +9626,7 @@ impl Ctx {
             .inbox_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let routes = NotificationRoutes::new(&self.config());
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
         let woken = match self.with_cache(|cache| {
             cache.wake_snoozed_notifications_if(now, |t| {
                 t.is_some_and(|t| routes.origin(t).is_some())
@@ -9566,7 +9643,8 @@ impl Ctx {
             return;
         }
         self.edit_polled_notifications(|threads| {
-            for thread in woken {
+            for mut thread in woken {
+                routes.populate_verdict(&mut thread);
                 insert_by_activity(threads, thread);
             }
         });
@@ -9575,10 +9653,13 @@ impl Ctx {
 
     /// View › Done and View › Snoozed, as the marks now stand.
     fn send_marked_notifications(&self) {
-        let routes = NotificationRoutes::new(&self.config());
+        let routes = NotificationRoutes::new(&self.config(), self.drivers.as_ref());
         match self.with_cache(|cache| cache.load_done_threads()) {
             Some(Ok(mut threads)) => {
                 threads.retain(|t| routes.origin(t).is_some());
+                for t in &mut threads {
+                    routes.populate_verdict(t);
+                }
                 let _ = self.events.send(Event::DoneNotifications(threads));
             }
             Some(Err(error)) => {
@@ -9589,6 +9670,9 @@ impl Ctx {
         match self.with_cache(|cache| cache.load_snoozed_threads()) {
             Some(Ok(mut threads)) => {
                 threads.retain(|t| routes.origin(t).is_some());
+                for t in &mut threads {
+                    routes.populate_verdict(t);
+                }
                 let _ = self.events.send(Event::SnoozedNotifications(threads));
             }
             Some(Err(error)) => {
@@ -9875,6 +9959,7 @@ type ParticipantsFound = std::collections::HashMap<(RepoKey, u64), Vec<perch_cor
 /// What every window starts from, and where to read it.
 struct Standing<'a> {
     config: &'a Config,
+    drivers: &'a perch_forge::ForgeDriverRegistry,
     settings: Option<SettingsFile>,
     approvals: WorkApprovals,
     cache: &'a SharedCache,
@@ -9893,6 +9978,7 @@ struct Seeded {
 fn send_standing_state(standing: Standing, events: &EventSender<Event>) -> Seeded {
     let Standing {
         config,
+        drivers,
         settings,
         approvals,
         cache,
@@ -9905,7 +9991,7 @@ fn send_standing_state(standing: Standing, events: &EventSender<Event>) -> Seede
         let _ = events.send(Event::Settings(file));
     }
     send_trusted_servers(cache, events);
-    let routes = NotificationRoutes::new(config);
+    let routes = NotificationRoutes::new(config, drivers);
     let mut seeded = Seeded {
         faces: RowFaces::default(),
         notifications: Vec::new(),
@@ -9922,6 +10008,9 @@ fn send_standing_state(standing: Standing, events: &EventSender<Event>) -> Seede
             match guard.load_threads() {
                 Ok(mut threads) => {
                     threads.retain(|t| routes.origin(t).is_some());
+                    for t in &mut threads {
+                        routes.populate_verdict(t);
+                    }
                     seeded.notifications = threads.clone();
                     let _ = events.send(Event::Notifications(threads));
                 }
@@ -9930,6 +10019,9 @@ fn send_standing_state(standing: Standing, events: &EventSender<Event>) -> Seede
             match guard.load_done_threads() {
                 Ok(mut threads) => {
                     threads.retain(|t| routes.origin(t).is_some());
+                    for t in &mut threads {
+                        routes.populate_verdict(t);
+                    }
                     let _ = events.send(Event::DoneNotifications(threads));
                 }
                 Err(e) => tracing::warn!(error = %e, "could not load Done notifications"),
@@ -9937,6 +10029,9 @@ fn send_standing_state(standing: Standing, events: &EventSender<Event>) -> Seede
             match guard.load_snoozed_threads() {
                 Ok(mut threads) => {
                     threads.retain(|t| routes.origin(t).is_some());
+                    for t in &mut threads {
+                        routes.populate_verdict(t);
+                    }
                     let _ = events.send(Event::SnoozedNotifications(threads));
                 }
                 Err(e) => tracing::warn!(error = %e, "could not load snoozed notifications"),
@@ -9978,6 +10073,7 @@ fn send_standing(ctx: &Ctx) {
         send_standing_state(
             Standing {
                 config: &config,
+                drivers: ctx.drivers.as_ref(),
                 settings,
                 approvals: ctx.work_approvals(),
                 cache: &ctx.cache,
@@ -10086,7 +10182,7 @@ fn item_subjects(items: &[Item]) -> Vec<(RepoKey, u64, Timestamp)> {
 /// opened.
 fn notification_avatars<'a>(
     threads: &'a [Thread],
-    routes: &'a NotificationRoutes,
+    routes: &'a NotificationRoutes<'_>,
 ) -> impl Iterator<Item = (Option<RepoKey>, String)> + 'a {
     threads
         .iter()
@@ -13307,7 +13403,7 @@ async fn submit_open_pull_request_review(
                     }),
                     _ => None,
                 };
-                if let Some(Err(e)) = ctx.with_cache(|c| c.store_discussion(item_id, &discussion)) {
+                if let Some(Err(e)) = ctx.store_item_discussion(item_id, &discussion) {
                     tracing::warn!(
                         item = item_id, %e,
                         "could not cache the discussion after the review"
@@ -13850,7 +13946,7 @@ fn validate_pull_request_review_attempt(
     }
     let summary_optional = (event == PullReviewEvent::Comment && has_drafts)
         || (event == PullReviewEvent::RequestChanges
-            && forge_kind != perch_core::ForgeKind::GitHub);
+            && !forge_kind.descriptor().request_changes_requires_body);
     if event.requires_body() && body.trim().is_empty() && !summary_optional {
         return Err("Comment and request-changes reviews need a summary".into());
     }
@@ -16589,7 +16685,12 @@ async fn add_repository_from(
     path: &Path,
 ) -> Result<RepoKey, String> {
     let registry = ctx.forges();
-    let (id, explicit) = match crate::repos::repo_source_for(source, &ctx.config(), &registry)? {
+    let (id, explicit) = match crate::repos::repo_source_for(
+        source,
+        &ctx.config(),
+        &registry,
+        ctx.drivers.as_ref(),
+    )? {
         crate::repos::RepoSource::Path(typed) => {
             let folder = perch_core::config::expand_home_in(&typed, home);
             if !folder.is_dir() {
@@ -17393,30 +17494,69 @@ fn revised(mut now: Thread, held: &Thread) -> Thread {
     now
 }
 
+fn populate_check_verdict(
+    thread: &mut Thread,
+    kind: Option<perch_core::ForgeKind>,
+    drivers: &perch_forge::ForgeDriverRegistry,
+) {
+    if thread.check_verdict.is_some() || thread.subject.kind != SubjectKind::CheckSuite {
+        return;
+    }
+    let info = match kind {
+        Some(kind) => drivers.parse_check_thread_for(kind, thread),
+        None => drivers.parse_check_thread(thread),
+    };
+    if let Some(info) = info {
+        thread.check_verdict = info.verdict;
+    }
+}
+
 /// Keep an account's native notification ids distinct in legacy caches and
 /// commands. Forge ids cannot contain a colon; native ids may contain any.
 struct NotificationPollSnapshot<'a> {
     connections: &'a ForgeConnections,
-    routes: &'a NotificationRoutes,
+    routes: &'a NotificationRoutes<'a>,
     changed: &'a notification_poll::ChangedInboxes,
 }
 
-struct NotificationRoutes {
+struct NotificationRoutes<'a> {
     routes: perch_core::ForgeRoutes,
     providers: Vec<perch_core::ForgeConfig>,
+    drivers: &'a perch_forge::ForgeDriverRegistry,
 }
 
-impl NotificationRoutes {
-    fn new(config: &Config) -> Self {
+impl<'a> NotificationRoutes<'a> {
+    fn new(config: &Config, drivers: &'a perch_forge::ForgeDriverRegistry) -> Self {
         let providers = config.resolved_forges();
         Self {
             routes: perch_core::ForgeRoutes::new(&providers, config),
             providers,
+            drivers,
         }
     }
 
     fn single_provider(&self, host: &str) -> bool {
         self.routes.single_provider(host)
+    }
+
+    fn kind_for(&self, id: &perch_core::ForgeId) -> Option<perch_core::ForgeKind> {
+        self.providers
+            .iter()
+            .find(|p| &p.id == id)
+            .map(|p| p.connection.kind)
+    }
+
+    fn populate_verdict(&self, thread: &mut Thread) {
+        let kind = thread
+            .forge
+            .as_ref()
+            .and_then(|id| self.kind_for(id))
+            .or_else(|| {
+                self.routes
+                    .for_repo(&thread.repository.key)
+                    .and_then(|id| self.kind_for(id))
+            });
+        populate_check_verdict(thread, kind, self.drivers);
     }
 
     /// Only the account that owns the repository can contribute its row.
@@ -17430,13 +17570,14 @@ impl NotificationRoutes {
         if !thread.id.starts_with(&prefix) {
             thread.id = format!("{prefix}{}", thread.id);
         }
+        self.populate_verdict(&mut thread);
         Some(thread)
     }
 
     /// Validate both the owning forge and the current route before dispatch.
     /// Legacy in-memory fixtures with an absent `forge` resolve only on an
     /// unambiguous single-account host.
-    fn origin<'a>(&self, thread: &'a Thread) -> Option<(&perch_core::ForgeId, &'a str)> {
+    fn origin<'b>(&self, thread: &'b Thread) -> Option<(&perch_core::ForgeId, &'b str)> {
         let repo = &thread.repository.key;
         let owner = self.routes.for_repo(repo)?;
         let scoped_prefix = format!("forge:{owner}:");
@@ -17455,13 +17596,10 @@ impl NotificationRoutes {
         } else {
             return None;
         };
-        let kind = self
-            .providers
-            .iter()
-            .find(|p| &p.id == owner)?
-            .connection
-            .kind;
-        crate::forges::is_valid_notification_id(kind, native).then_some((owner, native))
+        let kind = self.kind_for(owner)?;
+        self.drivers
+            .is_valid_notification_id(kind, native)
+            .then_some((owner, native))
     }
 }
 
@@ -17545,7 +17683,7 @@ const SUBJECT_RECHECK: Duration = Duration::from_secs(5 * 60);
 /// batch is left for the next poll.
 async fn look_at_subjects(ctx: &Ctx) {
     let connections = ctx.forge_connections();
-    let routes = NotificationRoutes::new(&connections.config);
+    let routes = NotificationRoutes::new(&connections.config, ctx.drivers.as_ref());
     let wanting: Vec<Thread> = {
         let asked = ctx
             .asked_subjects
@@ -17687,7 +17825,7 @@ const RUN_LOOKS: u32 = 10;
 /// that fails is left for the next poll, and is not a miss.
 async fn look_for_runs(ctx: &Ctx) {
     let connections = ctx.forge_connections();
-    let routes = NotificationRoutes::new(&connections.config);
+    let routes = NotificationRoutes::new(&connections.config, ctx.drivers.as_ref());
     let asked = ctx
         .asked_subjects
         .lock()
@@ -18050,7 +18188,7 @@ impl<'a> IssueSource<'a> {
 /// in the same table, so the next open paints them before the network
 /// answers and the harness can print them.
 fn keep_issue_discussion(ctx: &Ctx, item_id: &str, discussion: &perch_core::Discussion) {
-    ctx.with_cache(|c| c.store_discussion(item_id, discussion));
+    ctx.store_item_discussion(item_id, discussion);
     if ctx.is_open(item_id) {
         ctx.send_threads(item_id);
     }
@@ -18060,7 +18198,14 @@ fn keep_issue_discussion(ctx: &Ctx, item_id: &str, discussion: &perch_core::Disc
 /// request's repository and head branch. A run on any other branch waits
 /// until the reader opens it.
 async fn refresh_open_checks(ctx: &Ctx, thread: &Thread) {
-    let Some(query) = perch_forge_github::WorkflowRunQuery::from_thread(thread) else {
+    let routes = NotificationRoutes::new(&ctx.config(), ctx.drivers.as_ref());
+    let kind = routes
+        .origin(thread)
+        .and_then(|(owner, _)| routes.kind_for(owner));
+    let Some(query) = kind.map_or_else(
+        || ctx.drivers.parse_check_thread(thread),
+        |kind| ctx.drivers.parse_check_thread_for(kind, thread),
+    ) else {
         return;
     };
     let open = ctx.slot.lock().ok().and_then(|g| {
@@ -18913,7 +19058,7 @@ fn notification_forge(
     thread: &Thread,
 ) -> Result<(Arc<dyn perch_forge::Forge>, perch_core::RemoteId), perch_forge::ForgeError> {
     let connections = ctx.forge_connections();
-    let routes = NotificationRoutes::new(&connections.config);
+    let routes = NotificationRoutes::new(&connections.config, ctx.drivers.as_ref());
     let origin = routes.origin(thread).and_then(|(source, id)| {
         let forge = connections.registry.by_id(source)?;
         Some((forge, perch_core::RemoteId::new(id)))
@@ -19079,7 +19224,7 @@ fn kept_since_closing(thread: &Thread) -> bool {
 /// out of reach or out of requests the rest wait for the next poll.
 async fn done_closed_notifications(ctx: &Ctx, now: Timestamp) {
     let connections = ctx.forge_connections();
-    let routes = NotificationRoutes::new(&connections.config);
+    let routes = NotificationRoutes::new(&connections.config, ctx.drivers.as_ref());
     let refused = ctx
         .closed_done_refused
         .lock()
@@ -20675,7 +20820,7 @@ async fn fetch_discussion(
                     // Kept whole, so the next open paints it before the network
                     // answers. The generation check and this cache write share one
                     // lock with review-submission fences.
-                    ctx.with_cache(|c| c.store_discussion(item_id, &discussion))
+                    ctx.store_item_discussion(item_id, &discussion)
                 });
         if committed.is_some() {
             publish_discussion(ctx, item_id, discussion, Some(Timestamp::now()));
@@ -22427,6 +22572,10 @@ fn discussion_archive(
         .map(|pr| pr.author_login.as_str())
         .or(issue.map(|i| i.author_login.as_str()))
         .unwrap_or_default();
+    let forge_kind = pull_request
+        .map(|pr| &pr.repo)
+        .or(issue.map(|i| &i.repo))
+        .and_then(|repo| ctx.forge_for_repo(repo).map(|(f, _)| f.kind()));
     let head = pull_request.map_or(head_sha, |pr| pr.head_sha.as_str());
     Some(crate::context::archive(
         &discussion,
@@ -22434,6 +22583,7 @@ fn discussion_archive(
         head,
         opener,
         checks.as_ref(),
+        forge_kind,
     ))
 }
 
@@ -26181,6 +26331,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -26332,16 +26483,18 @@ mod tests {
             cache.clone(),
             events.clone(),
         );
+        let drivers = perch_forges::default_drivers();
         let test_override = TestPublicGitHub {
             base_url: base.to_owned(),
             auth: TestPublicAuth::DefaultToken("token".into()),
         };
         let (test_registry, _) = crate::forges::rebuild_registry_with(
             &config,
+            &drivers,
             &Default::default(),
             false,
             |forge_cfg| {
-                apply_test_public_github(&config, forge_cfg, &test_override);
+                apply_test_public_github(&config, &drivers, forge_cfg, &test_override);
             },
         );
         let ctx = Ctx {
@@ -26352,6 +26505,7 @@ mod tests {
                 registry: Arc::new(test_registry),
                 ..Default::default()
             })),
+            drivers,
             test_public_github: Arc::new(std::sync::RwLock::new(Some(test_override))),
             preparer: Arc::new(Preparer::new(Store::new(dir.join("store")), None)),
             cache,
@@ -26793,7 +26947,8 @@ mod tests {
         "#,
         )
         .unwrap();
-        let routes = NotificationRoutes::new(&config);
+        let drivers = perch_forges::default_drivers();
+        let routes = NotificationRoutes::new(&config, &drivers);
         let mut notification = thread("forge:work:gl:todo:17", "item");
         notification.repository.key = "internal/group/app".parse().unwrap();
         assert_eq!(routes.origin(&notification).unwrap().1, "gl:todo:17");
@@ -26811,6 +26966,7 @@ mod tests {
 
     #[test]
     fn a_notification_polled_before_an_account_replacement_keeps_its_original_account() {
+        let drivers = perch_forges::default_drivers();
         let account = |id: &str| {
             let config = Config::parse(&format!(
                 r#"
@@ -26822,7 +26978,7 @@ mod tests {
             "#
             ))
             .unwrap();
-            NotificationRoutes::new(&config)
+            NotificationRoutes::new(&config, &drivers)
         };
         let old = account("previous");
         let new = account("replacement");
@@ -26837,11 +26993,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_check_suite_threads_get_their_verdict_backfilled_through_the_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let mut live = run_thread(
+            "1",
+            "CI workflow run failed for main branch",
+            "2026-09-15T23:45:10Z",
+        );
+        live.check_verdict = None;
+        let mut done = run_thread(
+            "2",
+            "Lint workflow run succeeded for main branch",
+            "2026-09-15T23:44:00Z",
+        );
+        done.check_verdict = None;
+        let mut snoozed = run_thread(
+            "3",
+            "Deploy workflow run cancelled for main branch",
+            "2026-09-15T23:43:00Z",
+        );
+        snoozed.check_verdict = None;
+
+        ctx.with_cache(|cache| {
+            cache
+                .store_threads(&[live, done.clone(), snoozed.clone()], None)
+                .unwrap();
+            cache.dismiss_notification(&done).unwrap();
+            cache
+                .snooze_notification(&snoozed, "2099-01-01T00:00:00Z".parse().unwrap())
+                .unwrap();
+        });
+        while events.try_recv().is_ok() {}
+
+        send_standing(&ctx);
+
+        let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let inbox = emitted
+            .iter()
+            .find_map(|event| match event {
+                Event::Notifications(rows) => Some(rows),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(
+            inbox[0].check_verdict,
+            Some(perch_core::CheckRunState::Failure)
+        );
+
+        let done_rows = emitted
+            .iter()
+            .find_map(|event| match event {
+                Event::DoneNotifications(rows) => Some(rows),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(done_rows.len(), 1);
+        assert_eq!(
+            done_rows[0].check_verdict,
+            Some(perch_core::CheckRunState::Success)
+        );
+
+        let snoozed_rows = emitted
+            .iter()
+            .find_map(|event| match event {
+                Event::SnoozedNotifications(rows) => Some(rows),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(snoozed_rows.len(), 1);
+        assert_eq!(
+            snoozed_rows[0].check_verdict,
+            Some(perch_core::CheckRunState::Cancelled)
+        );
+    }
+
+    #[tokio::test]
     async fn notification_marks_follow_the_account_across_single_and_shared_polling() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
         let public = perch_core::ForgeId::new("github").unwrap();
-        let initial_routes = NotificationRoutes::new(&ctx.config());
+        let initial_routes = NotificationRoutes::new(&ctx.config(), &ctx.drivers);
         let done = initial_routes.polled(thread("7", "done"), &public).unwrap();
         let snoozed = initial_routes
             .polled(thread("8", "snoozed"), &public)
@@ -26897,7 +27130,7 @@ mod tests {
 
         let public = perch_core::ForgeId::new("github").unwrap();
         let work = perch_core::ForgeId::new("work").unwrap();
-        let routes = NotificationRoutes::new(&shared);
+        let routes = NotificationRoutes::new(&shared, &ctx.drivers);
         let mut different = thread("7", "done");
         different.repository.key = "company/app".parse().unwrap();
         let work_row = routes.polled(different, &work).unwrap();
@@ -27032,8 +27265,9 @@ mod tests {
                 .unwrap()
             };
             let first_id = perch_core::ForgeId::new("first").unwrap();
-            let first = NotificationRoutes::new(&config("first"));
-            let second = NotificationRoutes::new(&config("second"));
+            let drivers = perch_forges::default_drivers();
+            let first = NotificationRoutes::new(&config("first"), &drivers);
+            let second = NotificationRoutes::new(&config("second"), &drivers);
             let cache = Cache::open_in_memory().unwrap();
             let mut notice = thread(id, "kept");
             notice.repository.key = "enterprise/Team/App".parse().unwrap();
@@ -27256,7 +27490,7 @@ mod tests {
         "#
         ))
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&cfg);
+        let (registry, _) = crate::forges::build_registry(&cfg, &ctx.drivers);
         let account = perch_core::ForgeId::new("work").unwrap();
         let forge = registry.by_id(&account).unwrap();
         *ctx.config.write().unwrap() = Arc::new(cfg);
@@ -29669,6 +29903,7 @@ mod tests {
             created_at: None,
             updated_at: "2026-09-16T11:40:00Z".parse().unwrap(),
             repo: "a/b".parse().unwrap(),
+            html_url: None,
         }));
         ctx.with_cache(|c| c.insert_item(&item)).unwrap().unwrap();
         item
@@ -36535,7 +36770,7 @@ read eof || true
         .unwrap();
         let (ctx, _) = ctx(dir.path(), &api, &[]);
         let item = store_issue(&ctx, 8);
-        let (registry, _) = crate::forges::build_registry(&config);
+        let (registry, _) = crate::forges::build_registry(&config, &ctx.drivers);
         *ctx.config.write().unwrap() = Arc::new(config);
         ctx.forges.write().unwrap().registry = Arc::new(registry);
         let (forge, _) = ctx.forge_for_repo(&item.repo).unwrap();
@@ -38183,7 +38418,8 @@ read eof || true
                 .map(|run| run.html_url.as_str()),
             Some("https://github.com/a/b/actions/runs/2")
         );
-        assert!(perch_forge_github::wire::workflow_runs::wants_run(&carried));
+        let (forge, _) = ctx.forge_for_repo(&carried.repository.key).unwrap();
+        assert!(forge.notifications().unwrap().wants_run(&carried));
         look_for_runs(&ctx).await;
         assert_eq!(paths.lock().unwrap().len(), asked + 2);
         assert_eq!(
@@ -45924,6 +46160,7 @@ esac
                 created_at: None,
                 updated_at: at(0),
                 repo: "a/b".parse().unwrap(),
+                html_url: None,
             }));
             item
         };

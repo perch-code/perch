@@ -1234,6 +1234,7 @@ mod tests {
             created_at: None,
             updated_at: at(updated),
             repo: "criccomini/perch".parse().unwrap(),
+            html_url: None,
         })
     }
 

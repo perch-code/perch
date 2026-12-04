@@ -428,43 +428,52 @@ fn v43_protects_independently_authored_rows_in_an_ambiguous_migration() {
 }
 
 #[test]
-fn file_anchor_permalink_roundtrips_forge_ranges_and_validates_the_note_repository() {
-    for (page, link) in [
-        (
-            "https://gh/o/r/pull/3",
-            "https://gh/o/r/blob/head/a%20b#L4-L9",
-        ),
-        (
-            "https://gl/site/o/r/-/merge_requests/3",
-            "https://gl/site/o/r/-/blob/head/a%20b#L4-9",
-        ),
-        (
-            "https://bb/o/r/pull-requests/3",
-            "https://bb/o/r/src/head/a%20b#lines-4-9",
-        ),
-        (
-            "https://dc/site/projects/ABC/repos/r/pull-requests/3",
-            "https://dc/site/projects/ABC/repos/r/browse/a%20b?at=head#4-9",
-        ),
-    ] {
-        let mut d = discussion();
-        let note = &mut d.review_comments[0];
-        note.line = None;
-        note.original_line = None;
-        note.path = "a b".into();
-        note.commit_id = "head".into();
-        note.original_commit_id = "head".into();
-        note.html_url = format!("{page}#note_3");
-        note.body = format!("{link}\n\nreview");
-        let threads = cached_review_threads(&d, "item", "head");
-        let anchor = threads[0].anchor.as_ref().unwrap();
-        assert_eq!((anchor.start_line, anchor.line), (4, 9));
-        assert_eq!(threads[0].messages[0].body, "review");
-        d.review_comments[0].body = link.replace("/r/", "/other/");
-        assert!(cached_review_threads(&d, "item", "head")[0]
-            .anchor
-            .is_none());
+fn store_discussion_with_delegates_file_anchor_resolution_and_strips_permalink_header() {
+    fn resolver<'a>(
+        comment: &'a perch_core::ReviewComment,
+        head: &str,
+    ) -> Option<(comments::Anchor, &'a str)> {
+        let (repo, _) = comment.html_url.rsplit_once("/pull/")?;
+        comments::anchor_from_permalink(comment, head, &format!("{repo}/blob/"))
     }
+
+    let mut d = discussion();
+    let note = &mut d.review_comments[0];
+    note.line = None;
+    note.original_line = None;
+    note.path = "a b".into();
+    note.commit_id = "head".into();
+    note.original_commit_id = "head".into();
+    note.html_url = "https://forge.example/o/r/pull/3#note_3".into();
+    note.body = "https://forge.example/o/r/blob/head/a%20b#L4-L9\n\nreview".into();
+    let threads = cached_review_threads(&d, "item", "head", resolver);
+    let anchor = threads[0].anchor.as_ref().unwrap();
+    assert_eq!((anchor.start_line, anchor.line), (4, 9));
+    assert_eq!(threads[0].messages[0].body, "review");
+    d.review_comments[0].body =
+        "https://forge.example/o/other/blob/head/a%20b#L4-L9\n\nreview".into();
+    assert!(cached_review_threads(&d, "item", "head", resolver)[0]
+        .anchor
+        .is_none());
+
+    let cache = Cache::open_in_memory().unwrap();
+    let (_, item) = same_numbers(&cache);
+    let mut persisted = discussion();
+    persisted.review_comments[0].line = None;
+    persisted.review_comments[0].original_line = None;
+    persisted.review_comments[0].path = "a b".into();
+    persisted.review_comments[0].commit_id = "head".into();
+    persisted.review_comments[0].original_commit_id = "head".into();
+    persisted.review_comments[0].html_url = "https://forge.example/o/r/pull/3#note_3".into();
+    persisted.review_comments[0].body =
+        "https://forge.example/o/r/blob/head/a%20b#L4-L9\n\nreview".into();
+    cache
+        .store_discussion_with(&item.id, &persisted, resolver)
+        .unwrap();
+    let stored = cache.load_comment_threads(&item.id).unwrap();
+    let stored_anchor = stored[0].anchor.as_ref().unwrap();
+    assert_eq!((stored_anchor.start_line, stored_anchor.line), (4, 9));
+    assert_eq!(stored[0].messages[0].body, "review");
 }
 
 #[test]

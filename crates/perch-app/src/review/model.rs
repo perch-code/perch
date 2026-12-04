@@ -1803,9 +1803,7 @@ impl ReviewState {
         let repo = self.subject_repo()?;
         match self.forge_routing {
             Some(routes) => routes.kind(&repo),
-            None => {
-                (repo.host() == perch_core::GITHUB_COM).then_some(perch_core::ForgeKind::GitHub)
-            }
+            None => perch_forge::web::unconfigured_public_kind(repo.host()),
         }
     }
 
@@ -1816,8 +1814,24 @@ impl ReviewState {
                 .is_some_and(|r| routes.capabilities(&r).contains(capability)),
             None => {
                 self.subject_repo()
-                    .is_none_or(|r| r.host() == perch_core::GITHUB_COM)
+                    .is_none_or(|r| perch_forge::web::is_unconfigured_public_host(r.host()))
                     && perch_forge::ForgeCapabilities::github_defaults().contains(capability)
+            }
+        }
+    }
+
+    pub(crate) fn target_web_url(
+        self,
+        repo: &perch_core::RepoKey,
+        target: &perch_forge::WebUrlTarget,
+    ) -> Option<String> {
+        match self.forge_routing {
+            Some(routes) => routes.target_web_url(repo, target),
+            None => {
+                let kind = perch_forge::web::unconfigured_public_kind(repo.host())?;
+                let dialect = perch_forge::web::dialect(kind);
+                let endpoint = dialect.endpoint(repo.host(), None, None, None)?;
+                dialect.try_web_url(&endpoint, false, target)
             }
         }
     }

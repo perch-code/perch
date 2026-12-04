@@ -98,11 +98,7 @@ fn history_place(key: &RepoKey, repo: PathBuf, kind: ItemKind, number: u64) -> P
         ItemKind::PullRequest => "pulls",
         ItemKind::Issue => "issues",
     };
-    let prefix = if key.host() == perch_core::GITHUB_COM {
-        "github"
-    } else {
-        "history"
-    };
+    let prefix = key.archive_history_dir();
     let item = Path::new(prefix).join(kind).join(number.to_string());
     Place {
         key: key.clone(),

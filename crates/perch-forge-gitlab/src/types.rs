@@ -659,6 +659,7 @@ impl GitLabTodo {
                 latest_comment_url: None,
                 kind,
             },
+            check_verdict: None,
             repository: Repository {
                 key,
                 owner_avatar_url: String::new(),
@@ -852,6 +853,7 @@ impl GitLabIssue {
             number: self.iid,
             node_id: format!("gl:issue:{}", self.iid),
             handle: None,
+            html_url: (!self.web_url.trim().is_empty()).then_some(self.web_url),
             title: self.title,
             body: self.description.unwrap_or_default(),
             author_login,

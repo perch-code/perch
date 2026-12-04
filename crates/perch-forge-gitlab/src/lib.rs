@@ -1188,6 +1188,9 @@ impl IssueForge for GitLabForge {
                 self.metadata(key, false)
             );
             let mut issue = raw?.into_issue(&key.repo);
+            if issue.html_url.is_none() {
+                issue.html_url = Some(self.web_url(&WebUrlTarget::Subject(key.clone())));
+            }
             let meta = meta?;
             issue.viewer_can_update = meta.update;
             issue.reactions = meta.reactions;
@@ -1221,6 +1224,9 @@ impl IssueForge for GitLabForge {
                 Err(error) => return Err(error),
             };
             let mut issue = issue.into_issue(&key.repo);
+            if issue.html_url.is_none() {
+                issue.html_url = Some(self.web_url(&WebUrlTarget::Subject(key.clone())));
+            }
             issue.viewer_can_update = meta.update;
             issue.reactions = meta.reactions;
             Ok(perch_forge::IssueRead {
@@ -1240,7 +1246,12 @@ impl IssueForge for GitLabForge {
                 "labels": req.labels.join(","),
             });
             let issue: GitLabIssue = self.http.post_json(&url, &payload).await?;
-            Ok(issue.into_issue(&req.repo))
+            let mut issue = issue.into_issue(&req.repo);
+            if issue.html_url.is_none() {
+                let key = SubjectKey::new(req.repo.clone(), ItemKind::Issue, issue.number);
+                issue.html_url = Some(self.web_url(&WebUrlTarget::Subject(key)));
+            }
+            Ok(issue)
         })
     }
 

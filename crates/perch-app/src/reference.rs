@@ -19,7 +19,7 @@ impl ForgeHosts {
             let allows_nested = forge
                 .capabilities
                 .contains(ForgeCapabilities::NESTED_REPO_PATHS)
-                || forge.kind == ForgeKind::GitLab;
+                || perch_forge::web::dialect(forge.kind).allows_nested_repo_paths();
             sites.add_site(
                 forge.kind,
                 &forge.host,
@@ -27,14 +27,24 @@ impl ForgeHosts {
                 allows_nested,
             );
         }
-        for host in std::iter::once(perch_core::GITHUB_COM).chain(github.iter().map(String::as_str))
+        for host in perch_forge::web::UNCONFIGURED_PUBLIC_HOSTS
+            .iter()
+            .copied()
+            .chain(github.iter().map(String::as_str))
         {
             if !sites
                 .0
                 .iter()
                 .any(|(_, endpoint, _)| endpoint.host().eq_ignore_ascii_case(host))
             {
-                sites.add_site(ForgeKind::GitHub, host, None, false);
+                let kind =
+                    perch_forge::web::unconfigured_public_kind(host).unwrap_or(ForgeKind::GitHub);
+                sites.add_site(
+                    kind,
+                    host,
+                    None,
+                    perch_forge::web::dialect(kind).allows_nested_repo_paths(),
+                );
             }
         }
         sites
@@ -42,7 +52,12 @@ impl ForgeHosts {
 
     #[cfg(test)]
     fn add(&mut self, kind: ForgeKind, host: &str, mount: Option<&str>) {
-        self.add_site(kind, host, mount, matches!(kind, ForgeKind::GitLab));
+        self.add_site(
+            kind,
+            host,
+            mount,
+            perch_forge::web::dialect(kind).allows_nested_repo_paths(),
+        );
     }
 
     fn add_site(
@@ -89,7 +104,7 @@ impl ForgeHosts {
             .then_some((kind, endpoint))
     }
 
-    /// A project!N reference can omit its host when one GitLab host is configured.
+    /// A project!N reference can omit its host when one merge-request forge is configured.
     fn merge_repo(&self, path: &str) -> Option<RepoKey> {
         let path = path.trim();
         let lab_hosts: Vec<HostSpec> = self
@@ -97,7 +112,8 @@ impl ForgeHosts {
             .into_iter()
             .filter(|spec| {
                 self.0.iter().any(|(kind, endpoint, _)| {
-                    *kind == ForgeKind::GitLab && endpoint.host().eq_ignore_ascii_case(&spec.host)
+                    kind.descriptor().change_request_sigil == "!"
+                        && endpoint.host().eq_ignore_ascii_case(&spec.host)
                 })
             })
             .collect();
@@ -121,14 +137,6 @@ impl ForgeHosts {
         }
     }
 
-    pub fn web_path<'a>(&self, url: &'a url::Url) -> Option<(ForgeKind, &'a str)> {
-        if !url.username().is_empty() || url.password().is_some() {
-            return None;
-        }
-        let (kind, endpoint) = self.endpoint(url)?;
-        Some((kind, endpoint.web_path(url)?))
-    }
-
     pub fn subject(&self, text: &str) -> Option<(ForgeKind, SubjectKey)> {
         let url = perch_forge::web::browser_url(text)?;
         let (kind, endpoint) = self.endpoint(&url)?;
@@ -141,16 +149,15 @@ impl ForgeHosts {
     pub fn preview(&self, text: &str) -> Option<Target> {
         let url = perch_forge::web::browser_url(text)?;
         let (kind, endpoint) = self.endpoint(&url)?;
-        if kind == ForgeKind::GitHub {
-            return perch_forge::preview::github_on_endpoint(endpoint, &url);
+        perch_forge::web::dialect(kind).parse_preview_target(endpoint, &url)
+    }
+
+    pub fn work_ref(&self, url: &url::Url) -> Option<Vec<String>> {
+        if !url.username().is_empty() || url.password().is_some() {
+            return None;
         }
-        let subject = perch_forge::web::subject(endpoint, kind, &url)?.subject;
-        let repo = subject.repo;
-        let number = subject.number;
-        Some(match subject.kind {
-            ItemKind::Issue => Target::Subject { repo, number },
-            ItemKind::PullRequest => Target::ChangeRequest { repo, number },
-        })
+        let (kind, endpoint) = self.endpoint(url)?;
+        perch_forge::web::dialect(kind).parse_work_ref(endpoint, url)
     }
 }
 

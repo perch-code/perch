@@ -3908,6 +3908,7 @@ mod tests {
                     created_at: None,
                     updated_at: at("2026-09-16T11:40:00Z"),
                     repo: "criccomini/perch".parse().unwrap(),
+                    html_url: None,
                 })));
             });
         let comment = find(harness.root_id(), "card:comment").unwrap();
@@ -4903,6 +4904,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
