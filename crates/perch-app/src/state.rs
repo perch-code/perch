@@ -4551,7 +4551,7 @@ impl AppState {
 
     /// The search Browse is showing, if it is the tab and has one.
     pub fn browse_query(&self) -> Option<String> {
-        let query = self.item_filters.with(|f| {
+        self.item_filters.with(|f| {
             let effective = self.effective_browse_view(f);
             let github = self
                 .repos
@@ -4563,8 +4563,7 @@ impl AppState {
             } else {
                 f.browse_query(&github)
             }
-        });
-        query
+        })
     }
 
     /// What the drawer's pill says while a poll is held back for the list
