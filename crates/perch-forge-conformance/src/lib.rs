@@ -788,3 +788,59 @@ pub async fn assert_browse_pagination(
     assert!(!visited.is_empty(), "fixture must exercise continuation");
     assert_eq!(actual, expected);
 }
+
+/// Verify `NotificationForge::ignore` unsubscribes and marks `thread_id` done
+/// so it leaves the inbox when `NOTIFICATION_UNSUBSCRIBE` is advertised, and
+/// returns `Err(ForgeError::Unsupported(_))` otherwise.
+pub async fn assert_notification_ignore_contract(forge: &dyn Forge, thread_id: &RemoteId) {
+    let Some(notifs) = forge.notifications() else {
+        assert!(!forge
+            .capabilities()
+            .contains(ForgeCapabilities::NOTIFICATIONS));
+        return;
+    };
+    if !forge
+        .capabilities()
+        .contains(ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE)
+    {
+        assert!(
+            matches!(
+                notifs.ignore(thread_id).await,
+                Err(ForgeError::Unsupported(_))
+            ),
+            "forges without NOTIFICATION_UNSUBSCRIBE must reject ignore() with Unsupported"
+        );
+        return;
+    }
+
+    let before = notifs
+        .poll_notifications(None)
+        .await
+        .expect("poll_notifications() before ignore() should succeed");
+    let perch_forge::Conditional::Changed { value, .. } = before.threads else {
+        panic!("expected changed notification poll before ignore()");
+    };
+    assert!(
+        value.iter().any(|t| t.id == thread_id.as_str()),
+        "thread {} must be present in inbox before ignore()",
+        thread_id
+    );
+
+    notifs
+        .ignore(thread_id)
+        .await
+        .expect("ignore() should unsubscribe and mark notification done");
+
+    let after = notifs
+        .poll_notifications(None)
+        .await
+        .expect("poll_notifications() after ignore() should succeed");
+    let perch_forge::Conditional::Changed { value, .. } = after.threads else {
+        panic!("expected changed notification poll after ignore()");
+    };
+    assert!(
+        value.iter().all(|t| t.id != thread_id.as_str()),
+        "ignored thread {} must be marked done and absent from inbox after ignore()",
+        thread_id
+    );
+}

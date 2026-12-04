@@ -670,6 +670,10 @@ impl Forge for GitHubForge {
         self.client.authenticates_media(url)
     }
 
+    fn is_app_avatar_url(&self, url: &str) -> bool {
+        crate::wire::model::is_app_avatar(url)
+    }
+
     fn fetch_media<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
         Box::pin(async move {
             self.client
@@ -1699,8 +1703,13 @@ impl NotificationForge for GitHubForge {
 
     fn ignore<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
+            let native_id = self.strip_prefix(thread_id);
             self.client
-                .ignore_thread(self.strip_prefix(thread_id))
+                .ignore_thread(native_id)
+                .await
+                .map_err(|e| self.map_err(e))?;
+            self.client
+                .mark_thread_done(native_id)
                 .await
                 .map_err(|e| self.map_err(e))
         })

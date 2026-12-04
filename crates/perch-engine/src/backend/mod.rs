@@ -1141,6 +1141,8 @@ pub enum Event {
         account: Option<perch_core::ForgeId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_app_avatar: bool,
         #[serde(with = "crate::wire::bytes")]
         bytes: Vec<u8>,
     },
@@ -7360,6 +7362,7 @@ struct PrivateAvatar {
     provider: perch_core::ForgeId,
     version: perch_forge::CredentialVersion,
     url: String,
+    is_app_avatar: bool,
     bytes: Vec<u8>,
 }
 
@@ -14317,10 +14320,6 @@ async fn update_github_comment(
                     }
                 }),
             }
-            .map(|edited| perch_forge_github::EditedComment {
-                body: edited.body,
-                updated_at: edited.updated_at,
-            })
             .map_err(|error| {
                 format!(
                     "{} could not edit the comment: {error}",
@@ -14469,7 +14468,7 @@ fn rewrite_cached_comment(
     item_id: &str,
     node_id: &str,
     place: CommentPlace,
-    edited: &perch_forge_github::EditedComment,
+    edited: &perch_forge::UpdatedDescription,
 ) {
     let body = edited.body.as_str();
     ctx.forget_item_reads(item_id);
@@ -19069,16 +19068,7 @@ async fn ignore_notification(ctx: &Ctx, thread_id: &str) -> Result<(), perch_for
     let notifications = forge
         .notifications()
         .ok_or(perch_forge::ForgeError::Unsupported("notifications"))?;
-    let result = async {
-        notifications.ignore(&id).await?;
-        // GitHub's subscription and inbox are independent. Ignoring a GitLab
-        // To-Do already completes it.
-        if forge.kind() == perch_core::ForgeKind::GitHub {
-            notifications.mark_done(&id).await?;
-        }
-        Ok(())
-    }
-    .await;
+    let result = notifications.ignore(&id).await;
     if let Err(e) = result {
         notification_poll::defer_account(ctx, &forge, &e);
         return Err(e);
@@ -25942,6 +25932,7 @@ fn spawn_forge_avatar(
     forge: Option<Arc<dyn perch_forge::Forge>>,
 ) {
     let account = forge.as_ref().map(|f| f.id().clone());
+    let is_app_avatar = forge.as_deref().is_some_and(|f| f.is_app_avatar_url(&url));
     let private = forge
         .as_ref()
         .filter(|f| f.authenticates_media(&url))
@@ -25958,13 +25949,18 @@ fn spawn_forge_avatar(
                 .lock()
                 .ok()?
                 .iter()
-                .find(|a| &a.provider == forge.id() && a.version == version && a.url == url)
+                .find(|a| {
+                    &a.provider == forge.id()
+                        && a.version == version
+                        && a.url == url
+                        && a.is_app_avatar == is_app_avatar
+                })
                 .map(|a| a.bytes.clone())
         }),
         None => ctx
             .with_cache(|cache| cache.load_avatar(&public_key))
             .flatten()
-            .map(|raw| avatar::drawn(raw, &url)),
+            .map(|raw| avatar::drawn(raw, is_app_avatar)),
     };
     if let Some(bytes) = kept {
         ctx.with_current_forges(&connections, || {
@@ -25973,6 +25969,7 @@ fn spawn_forge_avatar(
                     url,
                     repo,
                     account,
+                    is_app_avatar,
                     bytes,
                 });
             }
@@ -25995,7 +25992,7 @@ fn spawn_forge_avatar(
         };
         match fetched {
             Ok(raw) => {
-                let bytes = avatar::drawn(raw.clone(), &url);
+                let bytes = avatar::drawn(raw.clone(), is_app_avatar);
                 if private.is_none() {
                     ctx.with_cache(|cache| cache.store_avatar(&public_key, &raw));
                 }
@@ -26018,6 +26015,7 @@ fn spawn_forge_avatar(
                                     provider: forge.id().clone(),
                                     version,
                                     url: url.clone(),
+                                    is_app_avatar,
                                     bytes: bytes.clone(),
                                 });
                             }
@@ -26027,6 +26025,7 @@ fn spawn_forge_avatar(
                         url,
                         repo,
                         account,
+                        is_app_avatar,
                         bytes,
                     });
                 });
@@ -30020,7 +30019,7 @@ mod tests {
         };
 
         let older_read = ctx.discussion_requests.begin(&item.id);
-        let fixed = perch_forge_github::EditedComment {
+        let fixed = perch_forge::UpdatedDescription {
             body: "fixed".into(),
             updated_at: None,
         };
@@ -30578,7 +30577,7 @@ mod tests {
             .await
             .unwrap();
         edited.store(true, std::sync::atomic::Ordering::SeqCst);
-        let fixed = perch_forge_github::EditedComment {
+        let fixed = perch_forge::UpdatedDescription {
             body: "fixed".into(),
             updated_at: None,
         };
@@ -41623,6 +41622,107 @@ esac
         assert_eq!(face.get_pixel(0, 0)[3], 0, "the corner was not cut");
         assert_eq!(face.get_pixel(32, 32)[3], 255);
         assert_eq!(cache.lock().unwrap().load_avatar(&key), Some(sent));
+    }
+
+    #[tokio::test]
+    async fn bot_avatar_flag_comes_from_forge_not_url_sniffing() {
+        let picture = avatar::tests::picture(64, 64);
+        let picture_reply = picture.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = picture_reply.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse(
+            r#"
+            [forge.providers.gh]
+            kind = "github"
+            host = "github.com"
+            owners = ["acme"]
+            [forge.providers.gh.auth]
+            token = "gh-tok"
+
+            [forge.providers.gl]
+            kind = "gitlab"
+            host = "gitlab.example"
+            owners = ["group"]
+            [forge.providers.gl.auth]
+            token = "gl-tok"
+            "#,
+        )
+        .unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        ctx.install_test_config(config);
+
+        let gh_repo: RepoKey = "github.com/acme/app".parse().unwrap();
+        let gl_repo: RepoKey = "gitlab.example/group/app".parse().unwrap();
+        let bot_like_url = format!("http://{addr}/avatars.githubusercontent.com/in/15368?v=4");
+        let user_url = format!("http://{addr}/u/1?v=4");
+
+        let next_avatar = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(Event::Avatar {
+                        url,
+                        is_app_avatar,
+                        bytes,
+                        ..
+                    }) = events
+                        .try_iter()
+                        .find(|e| matches!(e, Event::Avatar { .. }))
+                    {
+                        return (url, is_app_avatar, bytes);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+
+        ctx.want_repo_avatars(Some(&gh_repo), [bot_like_url.clone()]);
+        let (url, is_app, bytes) = next_avatar().await;
+        assert_eq!(url, bot_like_url);
+        assert!(is_app, "GitHub forge must flag /in/ avatar as app avatar");
+        let face = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(face.get_pixel(5, 5)[3], 255, "rounded square keeps (5, 5)");
+
+        ctx.want_repo_avatars(Some(&gh_repo), [user_url.clone()]);
+        let (url, is_app, bytes) = next_avatar().await;
+        assert_eq!(url, user_url);
+        assert!(!is_app, "regular GitHub user avatar must not be flagged");
+        let face = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(face.get_pixel(5, 5)[3], 0, "circle cuts (5, 5)");
+
+        ctx.want_repo_avatars(Some(&gl_repo), [bot_like_url.clone()]);
+        let (url, is_app, bytes) = next_avatar().await;
+        assert_eq!(url, bot_like_url);
+        assert!(
+            !is_app,
+            "GitLab forge must not inherit GitHub /in/ URL heuristic"
+        );
+        let face = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(face.get_pixel(5, 5)[3], 0, "circle cuts (5, 5)");
+
+        server.abort();
     }
 
     /// A review's findings go on the pull request as drafts only when its

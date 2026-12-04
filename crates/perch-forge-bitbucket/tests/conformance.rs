@@ -767,3 +767,98 @@ async fn cloud_viewer_failure_is_cached_per_credential_version() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn bitbucket_cloud_and_datacenter_populate_checks_url() {
+    use perch_core::{CheckState, Config};
+
+    for is_dc in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (status, body) = if !is_dc
+                        && path
+                            == format!(
+                                "/2.0/repositories/my-ws/service/commit/{sha}/statuses?pagelen=100"
+                            ) {
+                        (
+                            "200 OK",
+                            r#"{"values":[
+                                {"key":"lint","name":"lint","state":"SUCCESSFUL","url":"https://ci.example/cloud/lint"},
+                                {"key":"test","name":"test","state":"FAILED","url":"https://ci.example/cloud/test"}
+                            ]}"#,
+                        )
+                    } else if is_dc
+                        && path == format!("/rest/build-status/1.0/commits/{sha}?limit=100&start=0")
+                    {
+                        (
+                            "200 OK",
+                            r#"{"values":[
+                                {"key":"build","name":"build","state":"INPROGRESS","url":"https://ci.example/dc/build"}
+                            ],"isLastPage":true}"#,
+                        )
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = if is_dc {
+            Config::parse(&format!(
+                "[forge.providers.bb]\nkind='bitbucket_data_center'\nhost='bb.internal.example'\napi_url='http://{addr}/rest/api/1.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+            ))
+            .unwrap()
+        } else {
+            Config::parse(&format!(
+                "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+            ))
+            .unwrap()
+        };
+        let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+        assert!(!forge.is_app_avatar_url("https://avatars.githubusercontent.com/in/15368"));
+        let key = if is_dc {
+            SubjectKey::new(
+                RepoKey::new("bb.internal.example", "PROJ/service").unwrap(),
+                ItemKind::PullRequest,
+                9,
+            )
+        } else {
+            SubjectKey::new(
+                RepoKey::new("bitbucket.org", "my-ws/service").unwrap(),
+                ItemKind::PullRequest,
+                5,
+            )
+        };
+        let checks = forge.ci().unwrap().fetch_checks(&key, sha).await.unwrap();
+        if is_dc {
+            assert_eq!(checks.state, CheckState::Running);
+            assert_eq!(checks.url.as_deref(), Some("https://ci.example/dc/build"));
+        } else {
+            assert!(matches!(checks.state, CheckState::Failing { .. }));
+            assert_eq!(checks.url.as_deref(), Some("https://ci.example/cloud/test"));
+        }
+        server.abort();
+    }
+}

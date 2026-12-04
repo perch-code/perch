@@ -202,16 +202,6 @@ impl CheckProbe {
     }
 }
 
-/// What GitHub kept of an edit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditedComment {
-    pub body: String,
-    /// For a description, when its pull request or issue last changed by
-    /// GitHub's clock, which the edit moved. None for anything else, or
-    /// when GitHub did not say.
-    pub updated_at: Option<Timestamp>,
-}
-
 /// Outcome of a notifications poll.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListResult {
@@ -2041,7 +2031,7 @@ impl GitHub {
         node_id: &str,
         place: CommentPlace,
         body: &str,
-    ) -> Result<EditedComment, Error> {
+    ) -> Result<perch_forge::UpdatedDescription, Error> {
         if node_id.is_empty() {
             return Err(Error::Decode("the comment has no node id".into()));
         }
@@ -2103,7 +2093,7 @@ impl GitHub {
                     .remove_any_case(&format!("/repos/{repo}/{read_at}/{number}"));
             }
         }
-        Ok(EditedComment {
+        Ok(perch_forge::UpdatedDescription {
             body: kept,
             updated_at,
         })

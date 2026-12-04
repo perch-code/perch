@@ -704,7 +704,9 @@ fn checks_from_contexts(
         RollupSeverity::Unknown => CheckState::Unknown,
     };
     let preferred = match state {
-        CheckState::Failing { .. } => runs.iter().find(|check| check.state.is_failing()),
+        CheckState::Failing { .. } => runs
+            .iter()
+            .find(|check| check.state.is_failing() && check.url.is_some()),
         CheckState::Running => runs
             .iter()
             .find(|check| check.state.is_pending() && check.url.is_some()),
@@ -1710,6 +1712,55 @@ mod tests {
         // A listing cut at its page says nothing.
         let cut = r#"{"total_count":101,"check_runs":[]}"#;
         assert_eq!(rest_check_sighting(cut, statuses), None);
+    }
+
+    #[test]
+    fn checks_from_contexts_populates_preferred_url() {
+        let failing = serde_json::from_value::<Option<CheckContextPayload>>(serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "no-url-fail",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "details_url": null,
+            "check_suite": null
+        }))
+        .unwrap();
+        let failing_with_url =
+            serde_json::from_value::<Option<CheckContextPayload>>(serde_json::json!({
+                "__typename": "CheckRun",
+                "name": "lint",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "details_url": "https://github.com/acme/widgets/actions/runs/99",
+                "check_suite": null
+            }))
+            .unwrap();
+        let passing_with_url = || {
+            serde_json::from_value::<Option<CheckContextPayload>>(serde_json::json!({
+                "__typename": "CheckRun",
+                "name": "test",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "details_url": "https://github.com/acme/widgets/actions/runs/50",
+                "check_suite": null
+            }))
+            .unwrap()
+        };
+
+        let checks = checks_from_contexts(
+            Some("FAILURE".into()),
+            vec![passing_with_url(), failing, failing_with_url],
+        );
+        assert_eq!(
+            checks.url.as_deref(),
+            Some("https://github.com/acme/widgets/actions/runs/99")
+        );
+
+        let passing = checks_from_contexts(Some("SUCCESS".into()), vec![passing_with_url()]);
+        assert_eq!(
+            passing.url.as_deref(),
+            Some("https://github.com/acme/widgets/actions/runs/50")
+        );
     }
 }
 

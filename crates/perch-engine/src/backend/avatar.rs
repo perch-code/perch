@@ -35,19 +35,25 @@ pub const APP_AVATAR_CORNER: f64 = 0.25;
 /// for, and more than the largest face drawn (24 pt) needs at 2x.
 const SIDE: u32 = 64;
 
-/// The face as the window draws it, from what GitHub sent to `url`: its
-/// `cut`, round or, for an app, a rounded square; or the bytes as they
-/// came when they are not a picture.
-pub(crate) fn drawn(bytes: Vec<u8>, url: &str) -> Vec<u8> {
-    let app = perch_forge_github::wire::model::is_app_avatar(url);
+/// The face as the window draws it, from what the forge sent: its `cut`,
+/// round or, when `is_app_avatar` is true, a rounded square; or the bytes
+/// as they came when they are not a picture.
+pub(crate) fn drawn(bytes: Vec<u8>, is_app_avatar: bool) -> Vec<u8> {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
-    app.hash(&mut hasher);
+    is_app_avatar.hash(&mut hasher);
     let key = hasher.finish();
     if let Some(cut) = CUT.lock().ok().and_then(|cut| cut.get(&key).cloned()) {
         return cut;
     }
-    match cut(&bytes, if app { APP_AVATAR_CORNER as f32 } else { 0.5 }) {
+    match cut(
+        &bytes,
+        if is_app_avatar {
+            APP_AVATAR_CORNER as f32
+        } else {
+            0.5
+        },
+    ) {
         Some(cut) => {
             if let Ok(mut memo) = CUT.lock() {
                 memo.insert(key, cut.clone());
@@ -114,7 +120,7 @@ pub(crate) mod tests {
     /// all over.
     #[test]
     fn a_face_is_cropped_square_and_cut_to_a_soft_circle() {
-        let cut = image::load_from_memory(&drawn(picture(40, 32), "https://avatars/u/1"))
+        let cut = image::load_from_memory(&drawn(picture(40, 32), false))
             .unwrap()
             .into_rgba8();
         assert_eq!(cut.dimensions(), (32, 32));
@@ -134,7 +140,7 @@ pub(crate) mod tests {
     /// asked for, so it takes no more of vger's atlas than any other face.
     #[test]
     fn a_big_face_is_shrunk_to_the_size_asked_for() {
-        let cut = image::load_from_memory(&drawn(picture(420, 420), "https://avatars/u/1"))
+        let cut = image::load_from_memory(&drawn(picture(420, 420), false))
             .unwrap()
             .into_rgba8();
         assert_eq!(cut.dimensions(), (SIDE, SIDE));
@@ -151,13 +157,13 @@ pub(crate) mod tests {
     #[test]
     fn a_face_sent_again_is_not_cut_again() {
         let sent = picture(24, 24);
-        let first = drawn(sent.clone(), "https://avatars/u/1");
+        let first = drawn(sent.clone(), false);
         let mut hasher = DefaultHasher::new();
         sent.hash(&mut hasher);
         false.hash(&mut hasher);
         let key = hasher.finish();
         assert_eq!(CUT.lock().unwrap().get(&key), Some(&first));
-        assert_eq!(drawn(sent, "https://avatars/u/1"), first);
+        assert_eq!(drawn(sent, false), first);
     }
 
     /// Bytes that are not a picture go through as they came, for the
@@ -166,12 +172,9 @@ pub(crate) mod tests {
     /// only in the rounding, solid where a circle would have cut it.
     #[test]
     fn an_apps_face_is_cut_to_a_rounded_square() {
-        let cut = image::load_from_memory(&drawn(
-            picture(32, 32),
-            "https://avatars.githubusercontent.com/in/15368?v=4",
-        ))
-        .unwrap()
-        .into_rgba8();
+        let cut = image::load_from_memory(&drawn(picture(32, 32), true))
+            .unwrap()
+            .into_rgba8();
         let alpha = |x, y| cut.get_pixel(x, y)[3];
         assert_eq!(alpha(0, 0), 0, "the very corner is rounded off");
         assert_eq!(
@@ -185,6 +188,6 @@ pub(crate) mod tests {
     #[test]
     fn what_is_not_a_picture_goes_through_as_it_came() {
         let bytes = b"<html>not found</html>".to_vec();
-        assert_eq!(drawn(bytes.clone(), "https://avatars/u/1"), bytes);
+        assert_eq!(drawn(bytes.clone(), false), bytes);
     }
 }

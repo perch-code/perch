@@ -112,10 +112,20 @@ fn github_host(page: &Page) -> Row {
     Row::new(
         "github-host",
         "GitHub Enterprise host",
-        || "Add repositories from this server alongside those on github.com.".to_string(),
+        || {
+            "Legacy shorthand for a GitHub Enterprise Server host alongside github.com. Configure multiple accounts, GitLab, or Bitbucket under Source forges (Providers) below."
+                .to_string()
+        },
         control,
     )
-    .keywords(&["ghe", "enterprise", "server", "github_host"])
+    .keywords(&[
+        "ghe",
+        "enterprise",
+        "server",
+        "github_host",
+        "legacy",
+        "providers",
+    ])
     .reset("github_host", Setting::GithubHost(None))
 }
 

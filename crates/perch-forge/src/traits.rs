@@ -743,6 +743,12 @@ pub trait Forge: Send + Sync {
 
     // --- Optional Capability Sub-Traits ---
 
+    /// Whether `url` identifies a bot or app avatar that should be drawn with
+    /// rounded-square geometry instead of a circle.
+    fn is_app_avatar_url(&self, _url: &str) -> bool {
+        false
+    }
+
     /// Whether [`Self::participants`] is supported by this forge.
     fn supports_participants(&self) -> bool {
         false
@@ -820,6 +826,13 @@ pub trait NotificationForge: Send + Sync {
 
     fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
 
+    /// Unsubscribe from future activity on `thread_id` and mark the
+    /// notification done so it leaves the inbox.
+    ///
+    /// Implementations that perform these as separate provider requests must
+    /// return an error if either step fails; if unsubscribing succeeds and
+    /// marking done fails, `ignore` returns the error so callers know the
+    /// dismissal did not complete and can keep or restore the row.
     fn ignore<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
 }
 

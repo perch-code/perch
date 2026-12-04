@@ -720,7 +720,10 @@ pub struct GitLabJob {
 }
 
 pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> Checks {
-    let url = pipeline.as_ref().and_then(|p| p.web_url.clone());
+    let pipeline_url = pipeline
+        .as_ref()
+        .and_then(|p| p.web_url.clone())
+        .filter(|u| !u.is_empty());
     let runs: Vec<Check> = jobs
         .into_iter()
         .map(|j| {
@@ -750,7 +753,10 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
                 kind: CheckKind::CheckRun,
                 description: (j.allow_failure && state == CheckRunState::Neutral)
                     .then(|| "Allowed to fail".to_owned()),
-                url: child.and_then(|p| p.web_url).or(j.web_url),
+                url: child
+                    .and_then(|p| p.web_url)
+                    .or(j.web_url)
+                    .filter(|u| !u.is_empty()),
                 started_at: parse_ts(j.started_at.as_deref()),
                 completed_at: parse_ts(j.finished_at.as_deref()),
             }
@@ -774,6 +780,20 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
         }
         _ => CheckState::Unknown,
     };
+
+    let preferred_run_url = match &state {
+        CheckState::Failing { .. } => runs
+            .iter()
+            .find(|check| check.state.is_failing() && check.url.is_some()),
+        CheckState::Running => runs
+            .iter()
+            .find(|check| check.state.is_pending() && check.url.is_some()),
+        _ => None,
+    }
+    .or_else(|| runs.iter().find(|check| check.url.is_some()))
+    .and_then(|check| check.url.clone());
+
+    let url = pipeline_url.or(preferred_run_url);
 
     Checks { state, url, runs }
 }
@@ -963,4 +983,50 @@ fn normalize_state(state: &str) -> String {
 
 fn parse_ts(raw: Option<&str>) -> Option<Timestamp> {
     raw.and_then(|s| s.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_checks_populates_url_from_pipeline_or_preferred_job() {
+        let make_jobs = || {
+            vec![GitLabJob {
+                name: "test".into(),
+                allow_failure: false,
+                downstream_pipeline: None,
+                stage: Some("test".into()),
+                status: "failed".into(),
+                web_url: Some("https://gitlab.example/group/repo/-/jobs/55".into()),
+                started_at: None,
+                finished_at: None,
+            }]
+        };
+        let pipeline = GitLabPipeline {
+            id: 10,
+            project_id: Some(1),
+            sha: None,
+            status: "failed".into(),
+            web_url: Some("https://gitlab.example/group/repo/-/pipelines/10".into()),
+        };
+        let checks = build_checks(Some(pipeline), make_jobs());
+        assert_eq!(
+            checks.url.as_deref(),
+            Some("https://gitlab.example/group/repo/-/pipelines/10")
+        );
+
+        let pipeline_without_url = GitLabPipeline {
+            id: 11,
+            project_id: Some(1),
+            sha: None,
+            status: "failed".into(),
+            web_url: None,
+        };
+        let fallback = build_checks(Some(pipeline_without_url), make_jobs());
+        assert_eq!(
+            fallback.url.as_deref(),
+            Some("https://gitlab.example/group/repo/-/jobs/55")
+        );
+    }
 }

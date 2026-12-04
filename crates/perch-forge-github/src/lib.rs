@@ -24,8 +24,8 @@ pub use wire::{
 };
 
 pub use client::{
-    CheckProbe, CheckTags, EditedComment, Error, GitHub, HistoryPage, HistoryStream,
-    HistorySubject, ListResult, PullLookup,
+    CheckProbe, CheckTags, Error, GitHub, HistoryPage, HistoryStream, HistorySubject, ListResult,
+    PullLookup,
 };
 pub use commits::Unreadable;
 pub use link_preview::{GitHubLink, GitHubPreview};

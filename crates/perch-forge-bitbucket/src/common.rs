@@ -242,7 +242,7 @@ impl CiForge for BitbucketForge {
                         state,
                         kind: CheckKind::StatusContext,
                         description: s.description,
-                        url: s.url,
+                        url: s.url.filter(|u| !u.is_empty()),
                         started_at: None,
                         completed_at: None,
                     }
@@ -263,11 +263,19 @@ impl CiForge for BitbucketForge {
             } else {
                 CheckState::Unknown
             };
-            Ok(Checks {
-                state,
-                url: None,
-                runs,
-            })
+            let preferred = match state {
+                CheckState::Failing { .. } => runs
+                    .iter()
+                    .find(|check| check.state.is_failing() && check.url.is_some()),
+                CheckState::Running => runs
+                    .iter()
+                    .find(|check| check.state.is_pending() && check.url.is_some()),
+                _ => None,
+            };
+            let url = preferred
+                .or_else(|| runs.iter().find(|check| check.url.is_some()))
+                .and_then(|check| check.url.clone());
+            Ok(Checks { state, url, runs })
         })
     }
 }

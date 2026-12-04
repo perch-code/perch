@@ -313,12 +313,20 @@ pub enum ToastOpen {
 
 pub use perch_engine::feedback::Tone;
 
+/// Cached avatar image bytes together with whether the owning forge flagged
+/// the face as a bot/app avatar (rounded-square instead of circular).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedAvatar {
+    pub bytes: Arc<Vec<u8>>,
+    pub is_app_avatar: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub place: RwSignal<crate::remote::Place>,
-    /// Each face as a PNG already cut to its circle (`backend::avatar`),
+    /// Each face as a PNG already cut to its shape (`backend::avatar`),
     /// shared so a clone is a refcount bump.
-    pub avatars: RwSignal<HashMap<String, Arc<Vec<u8>>>>,
+    pub avatars: RwSignal<HashMap<String, CachedAvatar>>,
     avatar_generation: RwSignal<Option<String>>,
     /// Who acted last on each pull request and issue a look has found,
     /// most recent first, by repository and number: the faces an item's
@@ -3658,15 +3666,19 @@ impl AppState {
                 url,
                 repo,
                 account,
+                is_app_avatar,
                 bytes,
             } => {
-                let bytes = Arc::new(bytes);
+                let entry = CachedAvatar {
+                    bytes: Arc::new(bytes),
+                    is_app_avatar,
+                };
                 self.avatars.update(|m| {
                     if repo.is_some() || account.is_none() {
-                        m.insert(avatar_key(repo.as_deref(), &url), bytes.clone());
+                        m.insert(avatar_key(repo.as_deref(), &url), entry.clone());
                     }
                     if let Some(account) = account {
-                        m.insert(format!("account:{account}\0{url}"), bytes);
+                        m.insert(format!("account:{account}\0{url}"), entry);
                     }
                 });
             }
@@ -4852,7 +4864,7 @@ impl AppState {
         })
     }
 
-    pub fn avatar_for(&self, url: &str) -> Option<Arc<Vec<u8>>> {
+    pub fn avatar_for(&self, url: &str) -> Option<CachedAvatar> {
         self.avatar_for_repo(
             self.current_repo()
                 .as_ref()
@@ -4861,7 +4873,7 @@ impl AppState {
         )
     }
 
-    pub fn avatar_for_repo(&self, repo: Option<&str>, url: &str) -> Option<Arc<Vec<u8>>> {
+    pub fn avatar_for_repo(&self, repo: Option<&str>, url: &str) -> Option<CachedAvatar> {
         if url.is_empty() {
             return None;
         }
@@ -5405,6 +5417,7 @@ mod tests {
             state.apply(Event::Avatar {
                 repo: None,
                 account: Some(account.id),
+                is_app_avatar: false,
                 url: "https://avatar/me".into(),
                 bytes: bytes.clone(),
             });
@@ -5416,6 +5429,7 @@ mod tests {
                 state
                     .avatar_for_repo(Some(repo), "https://avatar/me")
                     .unwrap()
+                    .bytes
                     .as_ref(),
                 &bytes
             );
@@ -5424,6 +5438,7 @@ mod tests {
             state
                 .avatar_for_repo(Some("mars/app"), "https://avatar/me")
                 .unwrap()
+                .bytes
                 .as_slice(),
             &[1]
         );

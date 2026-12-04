@@ -1059,8 +1059,8 @@ pub(crate) fn error_line(message: Option<String>, debug: &'static str) -> floem:
 
 /// How round a face of `size` is: a circle, or for an app's face the
 /// rounded square GitHub draws a bot with.
-pub fn avatar_radius(size: f64, url: &str) -> f64 {
-    if url.contains("githubusercontent.com/in/") {
+pub fn avatar_radius(size: f64, is_app_avatar: bool) -> f64 {
+    if is_app_avatar {
         size * theme::APP_AVATAR_CORNER
     } else {
         size / 2.0
@@ -1093,11 +1093,12 @@ pub fn avatar_for_repo(
     // memo lets a face through only when its own picture changes.
     let face = floem::reactive::Memo::new(move |_| {
         let url = url();
-        let bytes = match &repo {
+        let entry = match &repo {
             Some(repo) => state.avatar_for_repo(Some(repo), &url),
             None => state.avatar_for(&url),
         };
-        (avatar_radius(size, &url), bytes)
+        let is_app = entry.as_ref().is_some_and(|entry| entry.is_app_avatar);
+        (avatar_radius(size, is_app), entry.map(|entry| entry.bytes))
     });
     dyn_container(
         move || face.get(),
@@ -1418,6 +1419,7 @@ mod tests {
         app.apply(crate::backend::Event::Avatar {
             account: None,
             repo: None,
+            is_app_avatar: false,
             url: "face".into(),
             bytes: png,
         });
@@ -1454,20 +1456,23 @@ mod tests {
             app.apply(crate::backend::Event::Avatar {
                 account: None,
                 repo: Some(repo.into()),
+                is_app_avatar: false,
                 url: "same".into(),
                 bytes: vec![byte],
             });
         }
         assert_eq!(
             app.avatar_for_repo(Some("github.com/Team/App"), "same")
-                .as_deref()
-                .unwrap(),
+                .unwrap()
+                .bytes
+                .as_slice(),
             &[1]
         );
         assert_eq!(
             app.avatar_for_repo(Some("other/app"), "same")
-                .as_deref()
-                .unwrap(),
+                .unwrap()
+                .bytes
+                .as_slice(),
             &[2]
         );
         assert!(app.avatar_for_repo(None, "same").is_none());
@@ -1508,6 +1513,7 @@ mod tests {
         app.apply(crate::backend::Event::Avatar {
             account: None,
             repo: None,
+            is_app_avatar: false,
             url: "someone-else".into(),
             bytes: png(),
         });
@@ -1518,6 +1524,7 @@ mod tests {
         app.apply(crate::backend::Event::Avatar {
             account: None,
             repo: None,
+            is_app_avatar: false,
             url: "face".into(),
             bytes: png(),
         });
@@ -1534,6 +1541,7 @@ mod tests {
             app.apply(crate::backend::Event::Avatar {
                 account: None,
                 repo: None,
+                is_app_avatar: false,
                 url: format!("other-{n}"),
                 bytes: png(),
             });
@@ -1683,5 +1691,44 @@ mod tests {
         let (start, end) = selection();
         assert!(start < end, "the next drag selected nothing");
         harness.dispatch_event(button(80.0, y(0.0), false));
+    }
+
+    #[test]
+    fn avatar_radius_uses_explicit_flag_not_url_sniffing() {
+        let _root = floem::headless::TestRoot::new();
+        assert_eq!(
+            super::avatar_radius(22.0, true),
+            22.0 * crate::theme::APP_AVATAR_CORNER
+        );
+        assert_eq!(super::avatar_radius(22.0, false), 11.0);
+
+        let app = crate::state::AppState::new();
+        // A non-GitHub URL flagged as an app avatar preserves the app flag in cache.
+        app.apply(crate::backend::Event::Avatar {
+            account: None,
+            repo: None,
+            is_app_avatar: true,
+            url: "https://gitlab.example/uploads/bot.png".into(),
+            bytes: vec![1, 2, 3],
+        });
+        assert!(
+            app.avatar_for("https://gitlab.example/uploads/bot.png")
+                .unwrap()
+                .is_app_avatar
+        );
+
+        // A URL containing GitHub's /in/ path is NOT flagged when is_app_avatar is false.
+        app.apply(crate::backend::Event::Avatar {
+            account: None,
+            repo: None,
+            is_app_avatar: false,
+            url: "https://avatars.githubusercontent.com/in/15368?v=4".into(),
+            bytes: vec![4, 5, 6],
+        });
+        assert!(
+            !app.avatar_for("https://avatars.githubusercontent.com/in/15368?v=4")
+                .unwrap()
+                .is_app_avatar
+        );
     }
 }

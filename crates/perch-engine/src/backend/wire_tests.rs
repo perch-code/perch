@@ -182,15 +182,33 @@ fn events_cross_the_wire_whole() {
     let avatar = Event::Avatar {
         account: None,
         repo: None,
+        is_app_avatar: false,
         url: "u".into(),
         bytes: vec![0, 255, 7],
     };
     let json = serde_json::to_string(&avatar).unwrap();
     assert!(json.contains("\"AP8H\""), "{json}");
-    let Event::Avatar { bytes, .. } = round_trip(&avatar) else {
+    let Event::Avatar {
+        bytes,
+        is_app_avatar,
+        ..
+    } = round_trip(&avatar)
+    else {
         panic!("not an avatar");
     };
+    assert!(!is_app_avatar);
     assert_eq!(bytes, vec![0, 255, 7]);
+    let app_avatar = Event::Avatar {
+        account: None,
+        repo: None,
+        is_app_avatar: true,
+        url: "u".into(),
+        bytes: vec![1, 2],
+    };
+    let Event::Avatar { is_app_avatar, .. } = round_trip(&app_avatar) else {
+        panic!("not an app avatar");
+    };
+    assert!(is_app_avatar);
     let Event::Picture {
         downloaded: Some(crate::review::images::Downloaded(picture)),
         ..

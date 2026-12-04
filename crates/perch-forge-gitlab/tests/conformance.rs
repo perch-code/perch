@@ -11,7 +11,8 @@ use perch_core::{
 };
 use perch_forge::{DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
 use perch_forge_conformance::{
-    assert_capability_consistency, assert_core_read_contract, assert_url_and_identity_contract,
+    assert_capability_consistency, assert_core_read_contract, assert_notification_ignore_contract,
+    assert_url_and_identity_contract,
 };
 use perch_forge_gitlab::GitLabForge;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -367,10 +368,15 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
         .await
         .unwrap();
     assert_eq!(checks.state, perch_core::CheckState::Passing);
+    assert_eq!(
+        checks.url.as_deref(),
+        Some("https://gitlab.internal.example/org/storage/r2/worker/-/pipelines/9001")
+    );
     assert_eq!(checks.runs.len(), 1);
     assert_eq!(checks.runs[0].name, "cargo-test");
+    assert!(!forge.is_app_avatar_url("https://avatars.githubusercontent.com/in/15368?v=4"));
 
-    // Poll To-Dos and mark done.
+    // Poll To-Dos, verify ignore() contract, and mark done.
     let notifs = forge.notifications().unwrap();
     let poll = notifs.poll_notifications(None).await.unwrap();
     let perch_forge::Conditional::Changed { value, .. } = poll.threads else {
@@ -378,6 +384,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     };
     assert_eq!(value.len(), 1);
     assert_eq!(value[0].id, "gl:todo:12:mr:42");
+    assert_notification_ignore_contract(&forge, &RemoteId::new("gl:todo:12:mr:42")).await;
     assert!(matches!(
         notifs.mark_done(&RemoteId::new("gl:todo:bad/id")).await,
         Err(perch_forge::ForgeError::InvalidRequest(_))

@@ -4627,8 +4627,20 @@ pub(crate) mod tests {
             .unwrap();
         let png = Arc::new(png);
         app.avatars.update(|m| {
-            m.insert("https://avatars/sgbalogh".into(), png.clone());
-            m.insert("https://avatars/rohan".into(), png.clone());
+            m.insert(
+                "https://avatars/sgbalogh".into(),
+                crate::state::CachedAvatar {
+                    bytes: png.clone(),
+                    is_app_avatar: false,
+                },
+            );
+            m.insert(
+                "https://avatars/rohan".into(),
+                crate::state::CachedAvatar {
+                    bytes: png.clone(),
+                    is_app_avatar: false,
+                },
+            );
         });
         // Rohan's face is known only from the Assign menu.
         let mut rohan = user("rohan", None);
