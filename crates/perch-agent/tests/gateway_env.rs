@@ -85,46 +85,71 @@ async fn apply_agent_env_injects_non_secret_gateway_url_and_blocks_forge_tokens(
 }
 
 #[tokio::test]
-async fn resolve_env_with_commands_async_resolves_headers_and_kills_hanging_helper() {
-    let mut env = BTreeMap::new();
-    env.insert(
-        "ANTHROPIC_BASE_URL".into(),
-        "https://gateway.internal.example/anthropic".into(),
-    );
-    let mut env_commands = BTreeMap::new();
-    env_commands.insert(
-        "ANTHROPIC_CUSTOM_HEADERS".into(),
-        vec![
-            "sh".into(),
-            "-c".into(),
-            "printf 'cf-access-token: ok'".into(),
-        ],
-    );
-    env_commands.insert(
-        "GITLAB_TOKEN".into(),
-        vec!["sh".into(), "-c".into(), "printf 'blocked'".into()],
-    );
-    env_commands.insert(
-        "SLOW_HEADER".into(),
-        vec!["sh".into(), "-c".into(), "sleep 30".into()],
-    );
+async fn hard_scrub_applies_to_literals_commands_passthrough_and_prepared_children() {
+    use perch_agent::{AgentEnvConfig, Backend};
+    let cfg = AgentEnvConfig {
+        env_passthrough: vec!["CORP_LOGIN".into(), "OPENCODE_API_KEY".into()],
+        env: BTreeMap::from([
+            ("Corp_Login".into(), "secret".into()),
+            ("NODE_OPTIONS".into(), "from config".into()),
+        ]),
+        env_commands: BTreeMap::from([("corp_login".into(), vec!["never-execute-this".into()])]),
+        hard_scrub: vec!["CORP_LOGIN".into(), "OPENCODE_API_KEY".into()],
+        ..Default::default()
+    };
+    let resolved = cfg.resolve_async().await.unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.env("Corp_Login", "existing")
+        .env("OPENCODE_API_KEY", "existing")
+        .args([
+            "-c",
+            r#"printf '%s|%s|%s' "$Corp_Login" "$OPENCODE_API_KEY" "$NODE_OPTIONS""#,
+        ]);
+    resolved.apply_for(Backend::OpenCode, &mut cmd);
+    assert!(resolved.var_os("Corp_Login").is_none());
+    assert_eq!(cmd.output().await.unwrap().stdout, b"||from config");
+}
 
-    let start = std::time::Instant::now();
-    let merged = perch_agent::resolve_env_with_commands_async(
-        &env,
-        &env_commands,
-        std::time::Duration::from_millis(120),
+#[tokio::test]
+async fn an_opencode_catalog_receives_the_explicit_gateway_key() {
+    use perch_agent::{opencode_catalog_with_env, AgentEnvConfig};
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    const FIXTURE: &str = "PERCH_TEST_OPENCODE_CONFIG_PRECEDENCE";
+    if std::env::var_os(FIXTURE).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "an_opencode_catalog_receives_the_explicit_gateway_key",
+            ])
+            .env(FIXTURE, "1")
+            .env("PERCH_HOME", temp.path())
+            .env("OPENCODE_API_KEY", "inherited")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let binary = temp.path().join("mock-opencode");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\n[ \"$OPENCODE_API_KEY\" = injected ] && echo gateway/model\n",
     )
-    .await;
-    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = AgentEnvConfig {
+        env: BTreeMap::from([("OPENCODE_API_KEY".into(), "injected".into())]),
+        ..Default::default()
+    };
     assert_eq!(
-        merged.get("ANTHROPIC_BASE_URL").map(String::as_str),
-        Some("https://gateway.internal.example/anthropic")
+        opencode_catalog_with_env(&binary, &cfg.resolve_async().await.unwrap())
+            .await
+            .unwrap(),
+        ["gateway/model"]
     );
-    assert_eq!(
-        merged.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str),
-        Some("cf-access-token: ok")
-    );
-    assert!(!merged.contains_key("GITLAB_TOKEN"));
-    assert!(!merged.contains_key("SLOW_HEADER"));
 }

@@ -85,7 +85,6 @@ struct Inner {
     gemini: Pool,
     opencode: Pool,
     /// Dynamic concurrency pools for custom `[agent.providers.<id>]` entries.
-    #[allow(dead_code)]
     custom_pools: Mutex<HashMap<String, Arc<Pool>>>,
     /// One Work run at a time in a worktree, in the order they came. A
     /// Work run takes its worktree's lock before a slot, so one waiting
@@ -239,18 +238,21 @@ impl RunManager {
 
     /// Register or update the concurrency limit for a custom
     /// `[agent.providers.<id>]` provider.
-    #[allow(dead_code)]
     pub(crate) fn set_provider_limit(&self, provider_id: &str, limit: usize) {
         let mut pools = self
             .inner
             .custom_pools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = provider_id.to_ascii_lowercase();
-        if let Some(pool) = pools.get(&key) {
+        // Shutdown closes built-in semaphores before taking this lock to
+        // close custom pools. A new provider can never reopen admission.
+        if self.inner.claude.limit.is_closed() {
+            return;
+        }
+        if let Some(pool) = pools.get(provider_id) {
             pool.set_limit(limit);
         } else {
-            pools.insert(key, Arc::new(Pool::new(limit)));
+            pools.insert(provider_id.to_owned(), Arc::new(Pool::new(limit)));
         }
     }
 
@@ -305,12 +307,61 @@ impl RunManager {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub(super) fn fail_queued(&self, admission: Admission, error: String) {
+        self.complete_entry(
+            &admission.entry,
+            RunStatus::Failed,
+            TerminalReason::UnavailableConfiguration,
+            error,
+        );
+    }
+
+    /// A failed credential helper finishes the queued run without occupying a slot.
+    pub(super) async fn start_cli(
+        &self,
+        admission: Admission,
+        env: &perch_agent::AgentEnvConfig,
+        current: impl FnOnce() -> bool,
+    ) -> Option<RunLease> {
+        let entry = &admission.entry;
+        if entry.cancelled.load(Ordering::Acquire) {
+            self.finish_cancelled_queue(entry);
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = entry.cancel.notified() => {
+                self.finish_cancelled_queue(entry);
+                return None;
+            }
+            result = env.resolve_async() => match result {
+                Ok(_) => (),
+                Err(error) => {
+                    self.complete_entry(entry, RunStatus::Failed, TerminalReason::UnavailableConfiguration, error);
+                    return None;
+                }
+            }
+        };
+        let lease = self.start(admission).await?;
+        if !current() {
+            self.complete_entry(
+                &lease.entry,
+                RunStatus::Failed,
+                TerminalReason::UnavailableConfiguration,
+                "The agent environment changed while the run was queued. Start it again.".into(),
+            );
+            return None;
+        }
+        Some(lease)
+    }
+
     /// Wait in FIFO order, behind queued runs, for a slot from `backend`'s
     /// pool for an auxiliary process that has no durable record, so it
     /// keeps to the same per-backend limit. `None` once Perch is shutting
     /// down.
     pub(crate) async fn background_slot(&self, backend: &str) -> Option<BackgroundSlot> {
-        let pool = self.pool(backend);
+        let custom = self.inner.custom_pools.lock().ok()?.get(backend).cloned();
+        let pool = custom.as_deref().unwrap_or_else(|| self.pool(backend));
         let permit = pool.limit.clone().acquire_owned().await.ok()?;
         Some(BackgroundSlot {
             _slot: Slot {
@@ -803,6 +854,15 @@ impl RunManager {
             self.inner.codex.limit.close();
             self.inner.gemini.limit.close();
             self.inner.opencode.limit.close();
+            for pool in self
+                .inner
+                .custom_pools
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+            {
+                pool.limit.close();
+            }
         }
         let entries: Vec<_> = self
             .inner
@@ -1196,6 +1256,62 @@ mod tests {
             queued_at: Timestamp::now(),
             ..RunRecord::default()
         }
+    }
+
+    #[tokio::test]
+    async fn unavailable_gateway_fails_the_queued_run_even_when_every_slot_is_busy() {
+        let manager = manager(1);
+        let busy = admit(&manager, run("one", "thread-one", "request-one"));
+        let busy = manager.start(busy).await.unwrap();
+        let next = admit(&manager, run("two", "thread-two", "request-two"));
+        let mut env = perch_agent::AgentEnvConfig::default();
+        env.env_commands.insert(
+            "GATEWAY_HEADER".into(),
+            vec!["/missing-perch-test-helper".into()],
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.start_cli(next, &env, || true),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        let failed = manager.load("two").unwrap();
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert_eq!(
+            failed.terminal_reason,
+            Some(TerminalReason::UnavailableConfiguration)
+        );
+        assert!(failed.error.unwrap().contains("GATEWAY_HEADER"));
+        manager.finish(busy);
+    }
+
+    #[tokio::test]
+    async fn a_queued_cli_run_releases_its_slot_if_the_environment_changes() {
+        let manager = manager(1);
+        let busy = admit(&manager, run("one", "thread-one", "request-one"));
+        let busy = manager.start(busy).await.unwrap();
+        let next = admit(&manager, run("two", "thread-two", "request-two"));
+        let env = perch_agent::AgentEnvConfig::default();
+        let current = AtomicBool::new(true);
+        let pending = manager.start_cli(next, &env, || current.load(Ordering::Acquire));
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
+        current.store(false, Ordering::Release);
+        end(&manager, busy);
+        assert!(pending.await.is_none());
+        let failed = manager.load("two").unwrap();
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert_eq!(
+            failed.terminal_reason,
+            Some(TerminalReason::UnavailableConfiguration)
+        );
+        assert!(failed.error.unwrap().contains("environment changed"));
+        assert_eq!(manager.free_slots_for(perch_github::CODEX), 1);
     }
 
     #[tokio::test]

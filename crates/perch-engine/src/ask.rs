@@ -259,7 +259,14 @@ pub fn backend_for(agent: &perch_github::AgentConfig, model: &str) -> perch_agen
 /// offers it, and with only agy, agy's first model. Returns what went
 /// wrong, for the log; a missing Codex is not wrong, so it is not reported.
 pub async fn discover(agent: &mut perch_github::AgentConfig) -> Vec<String> {
-    let problems = find_agents(agent).await;
+    discover_with_scrub(agent, &[]).await
+}
+
+pub async fn discover_with_scrub(
+    agent: &mut perch_core::AgentConfig,
+    hard_scrub: &[String],
+) -> Vec<String> {
+    let problems = find_agents(agent, hard_scrub).await;
     settle_model(agent);
     problems
 }
@@ -293,12 +300,44 @@ pub fn settle_model(agent: &mut perch_github::AgentConfig) {
     }
 }
 
-async fn find_agents(agent: &mut perch_github::AgentConfig) -> Vec<String> {
-    let mut problems = find_gemini(agent).await;
+async fn discovery_env(
+    agent: &perch_core::AgentConfig,
+    backend: perch_agent::Backend,
+    hard_scrub: &[String],
+) -> Result<perch_agent::ResolvedAgentEnv, String> {
+    crate::providers::agent_env_with_scrub(agent, backend, hard_scrub)
+        .resolve_async()
+        .await
+        .map_err(|error| format!("{} discovery: {error}", backend.label()))
+}
+
+async fn find_agents(agent: &mut perch_core::AgentConfig, hard_scrub: &[String]) -> Vec<String> {
+    let mut problems = find_gemini(agent, hard_scrub).await;
+    find_opencode(agent, hard_scrub, &mut problems).await;
+    find_claude(agent, hard_scrub, &mut problems).await;
+    find_codex(agent, hard_scrub, &mut problems).await;
+    problems
+}
+
+async fn find_opencode(
+    agent: &mut perch_core::AgentConfig,
+    hard_scrub: &[String],
+    problems: &mut Vec<String>,
+) {
     if let Some(binary) = perch_agent::find_binary(&agent.opencode.binary) {
+        let env = match discovery_env(agent, perch_agent::Backend::OpenCode, hard_scrub).await {
+            Ok(env) => env,
+            Err(error) => {
+                agent.opencode.models.clear();
+                agent.opencode.binary_version = None;
+                problems.push(error);
+                return;
+            }
+        };
         let binary = std::path::absolute(&binary).unwrap_or(binary);
         agent.opencode.binary = binary.to_string_lossy().into_owned();
-        agent.opencode.binary_version = executable_version(&agent.opencode.binary).await;
+        agent.opencode.binary_version =
+            executable_version(&agent.opencode.binary, perch_agent::Backend::OpenCode, &env).await;
         if agent
             .opencode
             .binary_version
@@ -309,8 +348,7 @@ async fn find_agents(agent: &mut perch_github::AgentConfig) -> Vec<String> {
             problems.push("Perch requires OpenCode 2.3.0 or newer".into());
             agent.opencode.models.clear();
         } else if agent.opencode.models.is_empty() {
-            let oc_env = crate::providers::agent_env_config(agent, perch_agent::Backend::OpenCode);
-            match perch_agent::opencode_catalog_with_env(&binary, &oc_env).await {
+            match perch_agent::opencode_catalog_with_env(&binary, &env).await {
                 Ok(models) => agent.opencode.models = models,
                 Err(error) => problems.push(error),
             }
@@ -319,18 +357,35 @@ async fn find_agents(agent: &mut perch_github::AgentConfig) -> Vec<String> {
         agent.opencode.models.clear();
         agent.opencode.binary_version = None;
     }
+}
 
+async fn find_claude(
+    agent: &mut perch_core::AgentConfig,
+    hard_scrub: &[String],
+    problems: &mut Vec<String>,
+) {
     match perch_agent::find_binary(&agent.binary) {
         Some(path) => {
+            let env = match discovery_env(agent, perch_agent::Backend::ClaudeCode, hard_scrub).await
+            {
+                Ok(env) => env,
+                Err(error) => {
+                    agent.models.clear();
+                    agent.binary_version = None;
+                    problems.push(error);
+                    return;
+                }
+            };
             agent.binary = path.to_string_lossy().into_owned();
-            agent.binary_version = executable_version(&agent.binary).await;
+            agent.binary_version =
+                executable_version(&agent.binary, perch_agent::Backend::ClaudeCode, &env).await;
             if agent
                 .binary_version
                 .as_deref()
                 .and_then(perch_agent::CliVersion::parse)
                 >= Some(perch_agent::MIN_CLAUDE_VERSION)
             {
-                let supported = perch_agent::claude_fast_models(&path).await;
+                let supported = perch_agent::claude_fast_models_with_env(&path, &env).await;
                 let existing = std::mem::take(&mut agent.models);
                 for model in existing {
                     let supports_fast = supported
@@ -353,15 +408,31 @@ async fn find_agents(agent: &mut perch_github::AgentConfig) -> Vec<String> {
             agent.models.clear();
         }
     }
+}
 
+async fn find_codex(
+    agent: &mut perch_core::AgentConfig,
+    hard_scrub: &[String],
+    problems: &mut Vec<String>,
+) {
     let Some(codex) = perch_agent::find_binary(&agent.codex.binary) else {
         agent.codex.models.clear();
-        return problems;
+        return;
+    };
+    let env = match discovery_env(agent, perch_agent::Backend::Codex, hard_scrub).await {
+        Ok(env) => env,
+        Err(error) => {
+            agent.codex.models.clear();
+            agent.codex.binary_version = None;
+            problems.push(error);
+            return;
+        }
     };
     agent.codex.binary = codex.to_string_lossy().into_owned();
-    agent.codex.binary_version = executable_version(&agent.codex.binary).await;
+    agent.codex.binary_version =
+        executable_version(&agent.codex.binary, perch_agent::Backend::Codex, &env).await;
     let pinned = !agent.codex.models.is_empty();
-    match perch_agent::codex_catalog(&codex).await {
+    match perch_agent::codex_catalog_with_env(&codex, &env).await {
         Ok(models) => {
             let base_models: Vec<String> = if pinned {
                 std::mem::take(&mut agent.codex.models)
@@ -396,27 +467,39 @@ async fn find_agents(agent: &mut perch_github::AgentConfig) -> Vec<String> {
         Err(_) if pinned => {}
         Err(e) => {
             problems.push(e);
-            agent.codex.models = perch_agent::codex_default_model().into_iter().collect();
+            agent.codex.models = env
+                .codex_home()
+                .and_then(|home| perch_agent::codex_default_model_in(&home))
+                .into_iter()
+                .collect();
         }
     }
-    problems
 }
 
 /// agy, the Antigravity CLI, for Gemini: found like Codex, its models from
 /// `agy models` unless the file pinned them. A missing agy is not wrong;
 /// an unreadable catalog leaves Gemini unoffered, since agy has no default
 /// model of its own to stand in.
-async fn find_gemini(agent: &mut perch_github::AgentConfig) -> Vec<String> {
+async fn find_gemini(agent: &mut perch_github::AgentConfig, hard_scrub: &[String]) -> Vec<String> {
     let Some(agy) = perch_agent::find_binary(&agent.gemini.binary) else {
         agent.gemini.models.clear();
         return Vec::new();
     };
+    let env = match discovery_env(agent, perch_agent::Backend::Gemini, hard_scrub).await {
+        Ok(env) => env,
+        Err(error) => {
+            agent.gemini.models.clear();
+            agent.gemini.binary_version = None;
+            return vec![error];
+        }
+    };
     agent.gemini.binary = agy.to_string_lossy().into_owned();
-    agent.gemini.binary_version = executable_version(&agent.gemini.binary).await;
+    agent.gemini.binary_version =
+        executable_version(&agent.gemini.binary, perch_agent::Backend::Gemini, &env).await;
     if !agent.gemini.models.is_empty() {
         return Vec::new();
     }
-    match perch_agent::gemini_catalog(&agy).await {
+    match perch_agent::gemini_catalog_with_env(&agy, &env).await {
         Ok(models) => {
             agent.gemini.models = models.iter().map(|m| m.slug.clone()).collect();
             agent.gemini.efforts = models
@@ -429,12 +512,16 @@ async fn find_gemini(agent: &mut perch_github::AgentConfig) -> Vec<String> {
     }
 }
 
-async fn executable_version(binary: &str) -> Option<String> {
+async fn executable_version(
+    binary: &str,
+    backend: perch_agent::Backend,
+    env: &perch_agent::ResolvedAgentEnv,
+) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(binary);
+    env.apply_for(backend, &mut cmd);
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        tokio::process::Command::new(binary)
-            .arg("--version")
-            .output(),
+        cmd.kill_on_drop(true).arg("--version").output(),
     )
     .await
     .ok()?
@@ -1906,6 +1993,56 @@ This replaces what you were told about commits when the session began."
     }
 
     const CATALOG: &str = r#"{"models":[{"slug":"gpt-6-astra","service_tiers":[{"id":"priority"}],"display_name":"GPT-6-Astra","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"}]},{"slug":"gpt-5.5","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
+
+    #[tokio::test]
+    async fn gateway_discovery_uses_the_same_environment_for_version_catalog_and_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"test "$GATEWAY" = ready || exit 3
+test -z "${PRIVATE_FORGE+x}" || exit 4
+case "$1" in
+    --version) echo '0.156.0' ;;
+    debug) echo '{"models":[{"slug":"gateway-model","visibility":"list"}]}' ;;
+    exec) echo '--base --json --output-schema --model --disable --strict-config --ephemeral --ignore-user-config --ignore-rules' ;;
+esac"#;
+        let binary = fake(dir.path(), "codex", script);
+        let mut config = perch_core::Config::parse(
+            r#"
+            [agent.codex.env]
+            GATEWAY = "ready"
+            PRIVATE_FORGE = "must be removed"
+            [forge.providers.work]
+            host = "internal.example"
+            kind = "gitlab"
+            [forge.providers.work.auth]
+            token_env = ["PRIVATE_FORGE"]
+        "#,
+        )
+        .unwrap();
+        config.agent.codex.binary = binary.clone();
+        let scrub = config.forge_token_env();
+        let mut problems = vec![];
+        find_codex(&mut config.agent, &scrub, &mut problems).await;
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            config.agent.codex.binary_version.as_deref(),
+            Some("0.156.0")
+        );
+        assert!(config
+            .agent
+            .codex
+            .models
+            .iter()
+            .any(|m| m == "gateway-model"));
+        let backend = perch_agent::Backend::Codex;
+        let env = crate::providers::agent_env_config(&config, backend);
+        let capability =
+            perch_agent::detect_review_capability_with_env(backend, Path::new(&binary), &env).await;
+        assert!(capability.available, "{:?}", capability.reason);
+        assert_eq!(
+            capability.version,
+            perch_agent::CliVersion::parse("0.156.0")
+        );
+    }
 
     #[tokio::test]
     async fn discovery_asks_codex_for_its_models_and_keeps_a_pinned_list() {

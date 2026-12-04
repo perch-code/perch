@@ -1347,6 +1347,7 @@ const COMMAND_ENDED: &str = "The command you left running has finished. Carry on
 /// any command agy still runs. So a turn agy ends with a command going
 /// in the background leaves the session open until the command is done.
 pub(crate) struct AcpClient {
+    home: Option<PathBuf>,
     session: AcpSession,
     session_id: String,
     next_prompt: u64,
@@ -1391,6 +1392,7 @@ impl AcpClient {
     pub fn new(session: AcpSession) -> Self {
         Self {
             session,
+            home: None,
             session_id: String::new(),
             next_prompt: PROMPTS,
             open_prompts: HashSet::new(),
@@ -1411,6 +1413,10 @@ impl AcpClient {
             refused: false,
             done: false,
         }
+    }
+
+    pub(crate) fn set_home(&mut self, home: Option<PathBuf>) {
+        self.home = home;
     }
 
     pub fn opencode_work(&self) -> bool {
@@ -2081,7 +2087,7 @@ impl AcpClient {
                 ..Reply::default()
             };
         }
-        if let Some(paths) = edit_paths(&call, &self.session.cwd) {
+        if let Some(paths) = edit_paths(&call, &self.session.cwd, self.home.as_deref()) {
             if paths.as_ref().map_or(true, |paths| {
                 paths.iter().any(|path| {
                     self.session
@@ -2116,7 +2122,12 @@ impl AcpClient {
             }
         }
         if self.session.backend == crate::Backend::Gemini
-            && may_read(&call, &self.session.cwd, &self.session.read_only)
+            && may_read(
+                &call,
+                &self.session.cwd,
+                self.home.as_deref(),
+                &self.session.read_only,
+            )
         {
             return Reply {
                 writes: answer_line(&id, &options, true).into_iter().collect(),
@@ -2129,7 +2140,12 @@ impl AcpClient {
             other => other.to_string(),
         };
         self.pending.insert(key.clone(), (id, options));
-        let mut request = approval(&call, &self.session.cwd, &self.session.writable);
+        let mut request = approval(
+            &call,
+            &self.session.cwd,
+            self.home.as_deref(),
+            &self.session.writable,
+        );
         if self.session.backend == crate::Backend::OpenCode {
             let input = tool_args(&call);
             match &request.kind {
@@ -2244,7 +2260,7 @@ const EDIT_PATH_KEYS: &[&str] = &[
 
 /// Auto-allow only named file reads and searches with explicit paths in
 /// the granted directories. The CLI still asks about other tool calls.
-fn may_read(call: &Value, cwd: &Path, dirs: &[PathBuf]) -> bool {
+fn may_read(call: &Value, cwd: &Path, home: Option<&Path>, dirs: &[PathBuf]) -> bool {
     if dirs.is_empty()
         || is_edit_call(call)
         || !matches!(
@@ -2285,7 +2301,7 @@ fn may_read(call: &Value, cwd: &Path, dirs: &[PathBuf]) -> bool {
         .peekable();
     paths.peek().is_some()
         && paths.all(|path| {
-            resolve_tool_path(cwd, path)
+            resolve_tool_path(cwd, home, path)
                 .is_some_and(|real| dirs.iter().any(|dir| real.starts_with(dir)))
         })
 }
@@ -2312,7 +2328,7 @@ fn is_edit_call(call: &Value) -> bool {
 /// The files an edit request writes, when it is one: ACP's `edit` kind,
 /// with its locations, the paths in its input, or an `apply_patch` body,
 /// each resolved against `cwd`.
-fn edit_paths(call: &Value, cwd: &Path) -> Option<Result<Vec<PathBuf>, ()>> {
+fn edit_paths(call: &Value, cwd: &Path, home: Option<&Path>) -> Option<Result<Vec<PathBuf>, ()>> {
     if !is_edit_call(call) {
         return None;
     }
@@ -2322,7 +2338,7 @@ fn edit_paths(call: &Value, cwd: &Path) -> Option<Result<Vec<PathBuf>, ()>> {
         if raw.is_empty() {
             return;
         }
-        let Some(norm) = resolve_tool_path(cwd, raw) else {
+        let Some(norm) = resolve_tool_path(cwd, home, raw) else {
             unresolved = true;
             return;
         };
@@ -2378,9 +2394,9 @@ fn edit_paths(call: &Value, cwd: &Path) -> Option<Result<Vec<PathBuf>, ()>> {
     Some(if unresolved { Err(()) } else { Ok(paths) })
 }
 
-fn resolve_tool_path(cwd: &Path, raw: &str) -> Option<PathBuf> {
+fn resolve_tool_path(cwd: &Path, home: Option<&Path>, raw: &str) -> Option<PathBuf> {
     let path = if raw == "~" || raw.starts_with("~/") {
-        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let home = home?;
         if !home.is_absolute() {
             return None;
         }
@@ -2481,7 +2497,12 @@ fn is_protected(path: &Path, cwd: &Path, writable: &[PathBuf]) -> bool {
 }
 
 /// A permission request as the card shows it.
-fn approval(call: &Value, cwd: &Path, writable: &[PathBuf]) -> ApprovalRequest {
+fn approval(
+    call: &Value,
+    cwd: &Path,
+    home: Option<&Path>,
+    writable: &[PathBuf],
+) -> ApprovalRequest {
     let name = tool_name(call);
     let args = tool_args(call);
     let title = str_of(call, "title");
@@ -2504,7 +2525,7 @@ fn approval(call: &Value, cwd: &Path, writable: &[PathBuf]) -> ApprovalRequest {
         kind if kind == "edit" || is_edit_call(call) => {
             // Every path that needs asking, so none hides behind one that
             // would have gone anyway, and "Always" keeps exactly that set.
-            let asked: Vec<PathBuf> = edit_paths(call, cwd)
+            let asked: Vec<PathBuf> = edit_paths(call, cwd, home)
                 .and_then(Result::ok)
                 .unwrap_or_default()
                 .into_iter()
@@ -3278,16 +3299,8 @@ mod tests {
             assert!(reply.events.is_empty());
             assert_eq!(written(&reply)["result"]["outcome"]["optionId"], "allow");
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .canonicalize()
-            .unwrap();
-        let relative_to_home = "../".repeat(home.components().count() - 1);
-        let tilde = |path: &Path| {
-            format!(
-                "~/{relative_to_home}{}",
-                path.strip_prefix("/").unwrap().display()
-            )
-        };
+        acp.set_home(Some(archive.clone()));
+        let tilde = |path: &Path| format!("~/{}", path.strip_prefix(&archive).unwrap().display());
         let missing_file = archive.join("missing/checks.md");
         let mut read = permission(
             "missing",
@@ -3678,7 +3691,7 @@ mod tests {
                 {"path": wt.join(".claude/settings.json")},
             ],
         });
-        let request = approval(&call, &wt, &writable);
+        let request = approval(&call, &wt, None, &writable);
         assert_eq!(
             request.subject,
             format!("/etc/hosts, {}", wt.join(".claude/settings.json").display())
@@ -3687,6 +3700,7 @@ mod tests {
         let bare = approval(
             &json!({"kind": "edit", "name": "write_file", "rawInput": {"x": 1}}),
             &wt,
+            None,
             &writable,
         );
         assert_ne!(bare.subject, "files");

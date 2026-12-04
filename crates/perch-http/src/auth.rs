@@ -1,12 +1,13 @@
 //! Non-interactive credentials for API requests and corporate access proxies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use perch_core::{ForgeAccessConfig, ForgeAuthConfig, ForgeId};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -37,6 +38,47 @@ impl fmt::Debug for SecretString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
     }
+}
+
+// Retain previous rotations for diagnostic redaction, without rerunning a
+// credential helper while the user is previewing or submitting feedback.
+const MAX_RECENT_SECRETS: usize = 256;
+const MAX_SECRET_BYTES: usize = 64 * 1024;
+static RECENT_SECRETS: std::sync::Mutex<VecDeque<SecretString>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+/// Bounded, process-local credential history for feedback redaction. Reading it
+/// never refreshes a credential or invokes a helper.
+pub fn recent_auth_secrets() -> Vec<SecretString> {
+    RECENT_SECRETS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn remember_secret(value: &SecretString, explicit_credential: bool) -> Result<(), HttpError> {
+    // An access helper may supply routing flags and environment names. Short
+    // ones would redact ordinary words throughout feedback and diagnostics.
+    if value.expose().is_empty() || (!explicit_credential && value.expose().len() < 6) {
+        return Ok(());
+    }
+    if value.expose().len() > MAX_SECRET_BYTES {
+        return Err(HttpError::InvalidRequest(
+            "credential exceeds 64 KiB".into(),
+        ));
+    }
+    let mut recent = RECENT_SECRETS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(position) = recent.iter().position(|secret| secret == value) {
+        recent.remove(position);
+    } else if recent.len() == MAX_RECENT_SECRETS {
+        recent.pop_front();
+    }
+    recent.push_back(value.clone());
+    Ok(())
 }
 
 struct Cache<T> {
@@ -80,23 +122,38 @@ impl<T> Cache<T> {
 }
 
 /// Resolves a token from environment variables, a command, or a static fallback.
-pub struct TokenProvider {
-    id: ForgeId,
+pub struct TokenProvider<I = ForgeId> {
+    id: I,
     config: ForgeAuthConfig,
+    require_token: bool,
     timeout: Duration,
     cache: Mutex<Cache<Option<SecretString>>>,
     revision: AtomicU64,
 }
 
-impl TokenProvider {
-    pub fn new(id: ForgeId, config: ForgeAuthConfig) -> Self {
+impl TokenProvider<ForgeId> {
+    pub fn forge_id(&self) -> &ForgeId {
+        &self.id
+    }
+}
+
+impl<I: fmt::Display> TokenProvider<I> {
+    pub fn new(id: I, config: ForgeAuthConfig) -> Self {
         Self {
             id,
             config,
+            require_token: false,
             timeout: DEFAULT_COMMAND_TIMEOUT,
             cache: Mutex::default(),
             revision: AtomicU64::default(),
         }
+    }
+
+    /// A configured credential source must produce a token on initial resolution
+    /// and after authentication is invalidated. Failed resolutions are retried.
+    pub fn require_token(mut self) -> Self {
+        self.require_token = true;
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -104,8 +161,15 @@ impl TokenProvider {
         self
     }
 
-    pub fn forge_id(&self) -> &ForgeId {
-        &self.id
+    pub(crate) fn into_service(self) -> TokenProvider<String> {
+        TokenProvider {
+            id: self.id.to_string(),
+            config: self.config,
+            require_token: self.require_token,
+            timeout: self.timeout,
+            cache: self.cache,
+            revision: self.revision,
+        }
     }
 
     /// Discard only the credential used by the request that received a 401.
@@ -134,6 +198,9 @@ impl TokenProvider {
             .fetch()
             .await
             .inspect_err(|_| cache.failed(&self.revision))?;
+        if let Some(token) = &token {
+            remember_secret(token, true).inspect_err(|_| cache.failed(&self.revision))?;
+        }
         let generation = cache.install(token.clone(), false, &self.revision);
         Ok((generation, token))
     }
@@ -160,6 +227,11 @@ impl TokenProvider {
                 Err(CommandError::Config(message)) if fallback.is_none() => {
                     return Err(HttpError::InvalidRequest(message));
                 }
+                Ok(_) | Err(_) if self.require_token && fallback.is_none() => {
+                    return Err(HttpError::InvalidRequest(
+                        "configured token_command failed to produce a token".into(),
+                    ));
+                }
                 Ok(_) | Err(_) if fallback.is_none() => {
                     return Err(HttpError::Unauthorized {
                         provider: self.id.to_string(),
@@ -167,6 +239,12 @@ impl TokenProvider {
                 }
                 _ => {}
             }
+        }
+        if self.require_token && fallback.is_none() {
+            return Err(HttpError::InvalidRequest(format!(
+                "no token available from token_env ({})",
+                self.config.token_env.join(", ")
+            )));
         }
         Ok(fallback.map(SecretString::new))
     }
@@ -191,7 +269,7 @@ pub(crate) fn same_access_headers(left: &AccessHeaders, right: &AccessHeaders) -
 
 /// Resolves and caches the additional headers required by an access proxy.
 pub struct AccessHeaderProvider {
-    id: ForgeId,
+    id: String,
     host: String,
     config: ForgeAccessConfig,
     timeout: Duration,
@@ -200,9 +278,9 @@ pub struct AccessHeaderProvider {
 }
 
 impl AccessHeaderProvider {
-    pub fn new(id: ForgeId, host: impl Into<String>, config: ForgeAccessConfig) -> Self {
+    pub fn new(id: impl fmt::Display, host: impl Into<String>, config: ForgeAccessConfig) -> Self {
         Self {
-            id,
+            id: id.to_string(),
             host: host.into(),
             config,
             timeout: DEFAULT_COMMAND_TIMEOUT,
@@ -261,6 +339,22 @@ impl AccessHeaderProvider {
             .fetch()
             .await
             .inspect_err(|_| cache.failed(&self.revision))?;
+        for (name, value) in &headers {
+            let name = name.to_ascii_lowercase();
+            let credential = name == "authorization"
+                || name.ends_with("-authorization")
+                || name.ends_with("-token")
+                || name.ends_with("-key")
+                || name.ends_with("-secret");
+            remember_secret(value, credential).inspect_err(|_| cache.failed(&self.revision))?;
+            if let Some((scheme, payload)) = value.expose().split_once(' ') {
+                if (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+                    && !payload.is_empty()
+                {
+                    remember_secret(&SecretString::new(payload), true)?;
+                }
+            }
+        }
         // A zero TTL reruns the command for each request. Only a new value
         // (or an explicit invalidation) revokes an existing verified viewer.
         let changed = cache
@@ -372,22 +466,41 @@ async fn run_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| CommandError::Config(format!("start credential command {program}: {e}")))?;
     #[cfg(unix)]
     let mut group = CommandGroup(child.id());
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
+    // Keep ownership of the leader until its pipes reach EOF. Its PID cannot be
+    // recycled while the group guard is armed, even if a descendant holds a pipe
+    // open after the leader exits. On cancellation the guard drops before child.
+    let mut stdout = child.stdout.take().expect("piped credential stdout");
+    let mut stderr = child.stderr.take().expect("piped credential stderr");
+    let capture = async {
+        let mut output = Vec::new();
+        let mut diagnostic = Vec::new();
+        tokio::try_join!(
+            stdout.read_to_end(&mut output),
+            stderr.read_to_end(&mut diagnostic)
+        )?;
+        let status = child.wait().await?;
+        #[cfg(unix)]
+        {
+            group.0 = None;
+        }
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout: output,
+            stderr: diagnostic,
+        })
+    };
+    let output = tokio::time::timeout(timeout, capture)
         .await
         .map_err(|_| {
             tracing::warn!(%program, ?timeout, "credential command timed out");
             CommandError::Unavailable
         })?
         .map_err(|e| CommandError::Config(format!("wait for credential command {program}: {e}")))?;
-    #[cfg(unix)]
-    {
-        group.0 = None;
-    }
     if !output.status.success() || !output.stderr.is_empty() {
         // Helpers sometimes echo credentials in diagnostics. Only surface known
         // diagnostic phrases; stdout and arbitrary stderr must stay private.
@@ -426,8 +539,55 @@ mod tests {
     }
 
     #[test]
+    fn feedback_secret_history_distinguishes_short_credentials_from_routing_flags() {
+        remember_secret(&SecretString::new("~"), false).unwrap();
+        remember_secret(&SecretString::new("s-42"), true).unwrap();
+        let history = recent_auth_secrets();
+        assert!(!history.iter().any(|s| s.expose() == "~"));
+        assert!(history.iter().any(|s| s.expose() == "s-42"));
+    }
+
+    #[test]
     fn secrets_are_redacted() {
         assert_eq!(format!("{:?}", SecretString::new("private")), "[REDACTED]");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn feedback_can_redact_resolved_tokens_and_individual_proxy_headers() {
+        let id = ForgeId::new("redaction").unwrap();
+        let token = TokenProvider::new(
+            id.clone(),
+            ForgeAuthConfig {
+                token_command: vec!["printf".into(), "rotated-secret-236".into()],
+                ..Default::default()
+            },
+        );
+        token.resolve().await.unwrap();
+        let access = AccessHeaderProvider::new(
+            id,
+            "local",
+            ForgeAccessConfig {
+                header_name: None,
+                header_command: vec![],
+                headers_json_command: vec![
+                    "printf".into(),
+                    r#"{"Authorization":"Bearer temporary-236","Other":"private-236"}"#.into(),
+                ],
+                ttl_secs: 0,
+                remediation: None,
+            },
+        );
+        access.headers().await.unwrap();
+        let secrets = recent_auth_secrets();
+        for value in [
+            "rotated-secret-236",
+            "Bearer temporary-236",
+            "temporary-236",
+            "private-236",
+        ] {
+            assert!(secrets.iter().any(|secret| secret.expose() == value));
+        }
     }
 
     #[tokio::test]
@@ -519,6 +679,55 @@ mod tests {
         assert_eq!(headers[0].0, "X-Access");
         assert_eq!(headers[0].1.expose(), "1:0:1");
         assert_ne!(first, provider.headers_versioned().await.unwrap().0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_terminates_a_descendant_after_the_helper_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let survived = dir.path().join("survived");
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"(sleep 0.5; touch "$2") & touch "$1"; exit 0"#.into(),
+            "sh".into(),
+            started.display().to_string(),
+            survived.display().to_string(),
+        ];
+        let command =
+            tokio::spawn(async move { run_command(&argv, Duration::from_secs(10)).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        command.abort();
+        assert!(command.await.is_err());
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert!(!survived.exists());
+    }
+
+    #[tokio::test]
+    async fn normal_exit_disarms_the_group_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let survived = dir.path().join("done");
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"(sleep 0.2; touch "$1") >/dev/null 2>&1 & printf token"#.into(),
+            "sh".into(),
+            survived.display().to_string(),
+        ];
+        assert!(run_command(&argv, Duration::from_secs(3)).await.is_ok());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !survived.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

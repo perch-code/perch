@@ -3327,16 +3327,22 @@ name = "perch-agent"
 version = "0.13.0"
 dependencies = [
  "bitflags 2.13.2",
+ "futures-util",
+ "http",
  "jiff",
  "libc",
- "reqwest",
+ "perch-core",
+ "perch-http",
+ "rcgen",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3400,6 +3406,7 @@ version = "0.13.0"
 dependencies = [
  "anyhow",
  "directories",
+ "http",
  "jiff",
  "libc",
  "percent-encoding",
@@ -3412,6 +3419,7 @@ dependencies = [
  "toml_edit 0.25.15+spec-1.1.0",
  "tracing",
  "unicase",
+ "url",
 ]
 
 [[package]]
@@ -3432,6 +3440,7 @@ dependencies = [
  "perch-forge-gitlab",
  "perch-git",
  "perch-github",
+ "perch-http",
  "perch-knowledge",
  "perch-lsp",
  "perch-syntax",

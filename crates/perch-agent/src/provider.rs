@@ -72,7 +72,7 @@ pub enum ProviderError {
         provider: ProviderId,
         operation: &'static str,
     },
-    #[error("provider `{provider}` is missing required configuration: {detail}")]
+    #[error("provider `{provider}` has invalid configuration: {detail}")]
     InvalidConfig {
         provider: ProviderId,
         detail: String,
@@ -121,6 +121,10 @@ pub trait AgentProvider: Send + Sync {
     fn display_name(&self) -> &str;
     fn capabilities(&self) -> AgentCapabilities;
 
+    fn default_model(&self) -> Option<&str> {
+        None
+    }
+
     fn discover(&self) -> ProviderFuture<'_, Result<ProviderDiscovery, ProviderError>>;
 
     fn run_single_shot<'a>(
@@ -158,10 +162,15 @@ impl ProviderRegistry {
     }
 
     pub fn get_by_str(&self, id: &str) -> Option<Arc<dyn AgentProvider>> {
-        self.providers
+        if let Some(exact) = self.providers.get(&ProviderId::new(id)) {
+            return Some(Arc::clone(exact));
+        }
+        let mut matches = self
+            .providers
             .iter()
-            .find(|(k, _)| k.as_str().eq_ignore_ascii_case(id))
-            .map(|(_, v)| Arc::clone(v))
+            .filter(|(key, _)| key.as_str().eq_ignore_ascii_case(id));
+        let (_, candidate) = matches.next()?;
+        matches.next().is_none().then(|| Arc::clone(candidate))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&ProviderId, &Arc<dyn AgentProvider>)> {
@@ -217,6 +226,19 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn registry_never_routes_ambiguous_case_aliases_to_another_gateway() {
+        let mut registry = ProviderRegistry::new();
+        for name in ["Cloud", "cloud"] {
+            registry.register(Arc::new(StubProvider {
+                id: ProviderId::new(name),
+                caps: AgentCapabilities::SINGLE_SHOT_TEXT,
+            }));
+        }
+        assert_eq!(registry.get_by_str("cloud").unwrap().id().as_str(), "cloud");
+        assert!(registry.get_by_str("CLOUD").is_none());
     }
 
     #[test]

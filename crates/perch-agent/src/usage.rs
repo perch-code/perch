@@ -262,7 +262,7 @@ fn merge(old: Usage, new: Usage) -> Usage {
 }
 
 /// A line of a run's output, in case it reports limits or names the plan.
-pub(crate) fn observe(backend: Backend, line: &Value) {
+fn observe(backend: Backend, line: &Value) {
     if backend == Backend::Gemini {
         if let Some(plan) = gemini_plan(line) {
             record_plan(backend, plan);
@@ -619,9 +619,17 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Ask Claude Code for `/usage`, and beside it for the plan it is signed
 /// in with, which the report leaves out.
 pub async fn read_claude(binary: &Path, cwd: &Path) -> Result<Usage, String> {
+    read_claude_with_env(binary, cwd, &crate::ResolvedAgentEnv::default()).await
+}
+
+async fn read_claude_with_env(
+    binary: &Path,
+    cwd: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Result<Usage, String> {
     let (usage, plan) = tokio::join!(
-        read_claude_usage(binary, cwd),
-        read_claude_plan(binary, cwd)
+        read_claude_usage(binary, cwd, env),
+        read_claude_plan(binary, cwd, env)
     );
     let mut usage = usage?;
     usage.plan = plan;
@@ -631,7 +639,11 @@ pub async fn read_claude(binary: &Path, cwd: &Path) -> Result<Usage, String> {
 /// `/usage`. A local command: no model is called and nothing is billed.
 /// Run with no settings, hooks or MCP servers, since none of them bear
 /// on the answer and some would slow it down.
-async fn read_claude_usage(binary: &Path, cwd: &Path) -> Result<Usage, String> {
+async fn read_claude_usage(
+    binary: &Path,
+    cwd: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Result<Usage, String> {
     let mut command = Command::new(binary);
     command
         .args([
@@ -652,7 +664,7 @@ async fn read_claude_usage(binary: &Path, cwd: &Path) -> Result<Usage, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    crate::scrub_env(&mut command);
+    env.apply_for(Backend::ClaudeCode, &mut command);
     let output = tokio::time::timeout(POLL_TIMEOUT, command.output())
         .await
         .map_err(|_| "Claude Code took too long to report usage".to_string())?
@@ -667,7 +679,11 @@ async fn read_claude_usage(binary: &Path, cwd: &Path) -> Result<Usage, String> {
 /// `claude auth status`: the subscription, which bills nothing either.
 /// Nothing when it cannot say, as an older Claude Code or an API key
 /// cannot; the usage stands without it.
-async fn read_claude_plan(binary: &Path, cwd: &Path) -> Option<String> {
+async fn read_claude_plan(
+    binary: &Path,
+    cwd: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Option<String> {
     let mut command = Command::new(binary);
     command
         .args(["auth", "status", "--json"])
@@ -676,7 +692,7 @@ async fn read_claude_plan(binary: &Path, cwd: &Path) -> Option<String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    crate::scrub_env(&mut command);
+    env.apply_for(Backend::ClaudeCode, &mut command);
     let output = tokio::time::timeout(POLL_TIMEOUT, command.output())
         .await
         .ok()?
@@ -690,6 +706,14 @@ async fn read_claude_plan(binary: &Path, cwd: &Path) -> Option<String> {
 /// Ask Codex's app-server for the account's limits: initialize, one
 /// read, and close stdin, which ends the server.
 pub async fn read_codex(binary: &Path, cwd: &Path) -> Result<Usage, String> {
+    read_codex_with_env(binary, cwd, &crate::ResolvedAgentEnv::default()).await
+}
+
+async fn read_codex_with_env(
+    binary: &Path,
+    cwd: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Result<Usage, String> {
     let mut command = Command::new(binary);
     command
         .arg("app-server")
@@ -698,7 +722,7 @@ pub async fn read_codex(binary: &Path, cwd: &Path) -> Result<Usage, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    crate::scrub_env(&mut command);
+    env.apply_for(Backend::Codex, &mut command);
     let mut child = command
         .spawn()
         .map_err(|e| format!("could not run {}: {e}", binary.display()))?;
@@ -766,6 +790,14 @@ pub async fn read_codex(binary: &Path, cwd: &Path) -> Result<Usage, String> {
 /// Ask Antigravity (`agy`) for `/usage`. A local command: no model is called
 /// and nothing is billed.
 pub async fn read_gemini(binary: &Path, cwd: &Path) -> Result<Usage, String> {
+    read_gemini_with_env(binary, cwd, &crate::ResolvedAgentEnv::default()).await
+}
+
+async fn read_gemini_with_env(
+    binary: &Path,
+    cwd: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Result<Usage, String> {
     let mut command = Command::new(binary);
     command
         .args(["-p", "/usage", "--output-format", "json"])
@@ -774,7 +806,7 @@ pub async fn read_gemini(binary: &Path, cwd: &Path) -> Result<Usage, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    crate::scrub_env(&mut command);
+    env.apply_for(Backend::Gemini, &mut command);
     let output = tokio::time::timeout(POLL_TIMEOUT, command.output())
         .await
         .map_err(|_| "Gemini took too long to report usage".to_string())?
@@ -786,12 +818,57 @@ pub async fn read_gemini(binary: &Path, cwd: &Path) -> Result<Usage, String> {
         .ok_or_else(|| "Gemini reported no plan usage".to_string())
 }
 
+// A run can outlive its gateway configuration. Each backend's watch version
+// stays valid until that backend's executable or environment changes.
+#[derive(Clone, Default, PartialEq, Eq)]
+enum AccountSource {
+    #[default]
+    Standalone,
+    Monitored(Option<(PathBuf, crate::AgentEnvConfig)>),
+}
+
+fn account_source(backend: Backend) -> &'static watch::Sender<AccountSource> {
+    static SOURCES: OnceLock<[watch::Sender<AccountSource>; 4]> = OnceLock::new();
+    &SOURCES.get_or_init(|| std::array::from_fn(|_| watch::channel(AccountSource::Standalone).0))
+        [backend as usize]
+}
+
+pub(crate) struct RunAccount {
+    backend: Backend,
+    revision: watch::Receiver<AccountSource>,
+    matches: bool,
+}
+
+impl RunAccount {
+    pub(crate) fn new(backend: Backend, binary: &Path, env: &crate::AgentEnvConfig) -> Self {
+        let revision = account_source(backend).subscribe();
+        let matches = match &*revision.borrow() {
+            AccountSource::Standalone => true,
+            AccountSource::Monitored(target) => target
+                .as_ref()
+                .is_some_and(|(path, configured)| path == binary && configured == env),
+        };
+        Self {
+            backend,
+            revision,
+            matches,
+        }
+    }
+
+    pub(crate) fn observe(&self, line: &Value) {
+        let current = self.revision.borrow();
+        if self.matches && !current.has_changed() {
+            observe(self.backend, line);
+        }
+    }
+}
+
 /// The CLIs to poll, and where to run them.
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Poll {
-    pub claude: Option<PathBuf>,
-    pub codex: Option<PathBuf>,
-    pub gemini: Option<PathBuf>,
+    pub claude: Option<(PathBuf, crate::AgentEnvConfig)>,
+    pub codex: Option<(PathBuf, crate::AgentEnvConfig)>,
+    pub gemini: Option<(PathBuf, crate::AgentEnvConfig)>,
     pub cwd: PathBuf,
     pub every: Duration,
     /// Where the plans the CLIs name are kept from one engine to the
@@ -807,49 +884,128 @@ fn wake() -> &'static Arc<Notify> {
     WAKE.get_or_init(|| Arc::new(Notify::new()))
 }
 
+/// The daemon's polling configuration. Publishing the account change here
+/// also binds runs launched immediately after a Settings update.
+pub struct UsagePoller(watch::Sender<Poll>);
+
+impl UsagePoller {
+    pub fn refresh(&self) {
+        self.0.send_modify(|_| {});
+    }
+
+    pub fn reconfigure(&self, next: Poll) {
+        self.0.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            next.publish_sources();
+            *current = next;
+            true
+        });
+    }
+}
+
 /// Poll every CLI in `poll` now and then every `poll.every`, until the
 /// runtime ends. Must be called on a tokio runtime.
-pub fn keep_fresh(poll: Poll) {
+pub fn keep_fresh(poll: Poll) -> UsagePoller {
     if let Some(path) = &poll.plans {
         load_plans(path);
     }
-    let last = Arc::new(Mutex::new(None::<Instant>));
+    poll.publish_sources();
+    let (configure, mut settings) = watch::channel(poll);
     tokio::spawn(async move {
         loop {
-            *last.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-            let claude = async {
-                if let Some(binary) = &poll.claude {
-                    report(Backend::ClaudeCode, read_claude(binary, &poll.cwd).await);
+            let poll = settings.borrow_and_update().clone();
+            let started = Instant::now();
+            let revision = settings.clone();
+            tokio::select! {
+                biased;
+                changed = settings.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
                 }
-            };
-            let codex = async {
-                if let Some(binary) = &poll.codex {
-                    report(Backend::Codex, read_codex(binary, &poll.cwd).await);
-                }
-            };
-            let gemini = async {
-                if let Some(binary) = &poll.gemini {
-                    report(Backend::Gemini, read_gemini(binary, &poll.cwd).await);
-                }
-            };
-            tokio::join!(claude, codex, gemini);
-            // A wake while the poll ran is not lost: `Notify` keeps one.
+                _ = poll.read_accounts(&revision) => {}
+            }
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(poll.every) => break,
+                    changed = settings.changed() => {
+                        if changed.is_err() { return; }
+                        break;
+                    }
+                    _ = tokio::time::sleep_until((started + poll.every).into()) => break,
                     _ = wake().notified() => {
-                        let recent = last
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .is_some_and(|at| at.elapsed() < REFRESH_SPACING);
-                        if !recent {
-                            break;
-                        }
+                        if started.elapsed() >= REFRESH_SPACING { break; }
                     }
                 }
             }
         }
     });
+    UsagePoller(configure)
+}
+
+impl Poll {
+    fn publish_sources(&self) {
+        for (backend, target) in [
+            (Backend::ClaudeCode, &self.claude),
+            (Backend::Codex, &self.codex),
+            (Backend::Gemini, &self.gemini),
+        ] {
+            let next = AccountSource::Monitored(target.clone());
+            account_source(backend).send_if_modified(|source| {
+                if *source == next {
+                    return false;
+                }
+                if *source != AccountSource::Standalone {
+                    board().send_if_modified(|board| {
+                        let mut plans = plans().lock().unwrap_or_else(|p| p.into_inner());
+                        if plans.slot(backend).take().is_some() {
+                            if let Some(path) = plans_file().get() {
+                                save_plans(path, &plans);
+                            }
+                        }
+                        std::mem::take(board.account_mut(backend)) != Account::default()
+                    });
+                }
+                *source = next;
+                true
+            });
+        }
+    }
+
+    async fn read_accounts(&self, revision: &watch::Receiver<Poll>) {
+        tokio::join!(
+            self.read(Backend::ClaudeCode, &self.claude, revision),
+            self.read(Backend::Codex, &self.codex, revision),
+            self.read(Backend::Gemini, &self.gemini, revision),
+        );
+    }
+
+    async fn read(
+        &self,
+        backend: Backend,
+        target: &Option<(PathBuf, crate::AgentEnvConfig)>,
+        revision: &watch::Receiver<Poll>,
+    ) {
+        let Some((binary, config)) = target else {
+            return;
+        };
+        let result = match config.resolve_async().await {
+            Err(error) => Err(error),
+            Ok(env) => match backend {
+                Backend::ClaudeCode => read_claude_with_env(binary, &self.cwd, &env).await,
+                Backend::Codex => read_codex_with_env(binary, &self.cwd, &env).await,
+                Backend::Gemini => read_gemini_with_env(binary, &self.cwd, &env).await,
+                Backend::OpenCode => return,
+            },
+        };
+        // A config change can race the final process read on another runtime
+        // worker. Hold this watch version through publication so an earlier
+        // account cannot land a result after the settings change, even on ABA.
+        let current = revision.borrow();
+        if !current.has_changed() {
+            report(backend, result);
+        }
+    }
 }
 
 /// Poll again now, unless a poll started in the last minute.

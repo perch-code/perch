@@ -213,9 +213,6 @@ pub(crate) fn configure_in_with_user_config(
         .map_err(|e| format!("could not create {}: {e}", config_dir.display()))?;
 
     let config = config_value(work, external_reads, read_only);
-    if let Some(key) = std::env::var_os("OPENCODE_API_KEY") {
-        command.env("OPENCODE_API_KEY", key);
-    }
     command
         .current_dir("/")
         .env("OPENCODE_DB", opencode_dir.join("opencode.db"))
@@ -405,19 +402,24 @@ fn vet_dir_instructions(
 
 /// OpenCode lists one provider-qualified model ID on each line.
 pub async fn opencode_catalog(binary: &Path) -> Result<Vec<String>, String> {
-    opencode_catalog_with_env(binary, &crate::AgentEnvConfig::default()).await
+    opencode_catalog_with_env(binary, &crate::ResolvedAgentEnv::default()).await
 }
 
 /// Like [`opencode_catalog`] honoring `[agent.opencode]` gateway environment
 /// settings and `respect_user_config`.
 pub async fn opencode_catalog_with_env(
     binary: &Path,
-    env_cfg: &crate::AgentEnvConfig,
+    resolved: &crate::ResolvedAgentEnv,
 ) -> Result<Vec<String>, String> {
-    let resolved = env_cfg.resolve_async().await;
     let mut cmd = Command::new(binary);
-    crate::apply_agent_env(&mut cmd, &resolved.env_passthrough, &resolved.env);
-    configure_with_user_config(&mut cmd, false, &[], &[], resolved.respect_user_config)?;
+    resolved.apply_for(crate::Backend::OpenCode, &mut cmd);
+    configure_with_user_config(
+        &mut cmd,
+        false,
+        &[],
+        &[],
+        resolved.config.respect_user_config,
+    )?;
     cmd.args(["models", "--standalone"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);

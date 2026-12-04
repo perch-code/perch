@@ -285,23 +285,40 @@ pub fn assess_review_capability(
 
 /// Inspect one installed CLI without making a model call.
 pub async fn detect_review_capability(backend: Backend, binary: &Path) -> ReviewCapability {
-    let version = run_probe(binary, &["--version"]).await;
+    detect_review_capability_with_env(backend, binary, &crate::AgentEnvConfig::default()).await
+}
+
+pub async fn detect_review_capability_with_env(
+    backend: Backend,
+    binary: &Path,
+    config: &crate::AgentEnvConfig,
+) -> ReviewCapability {
+    let env = match config.resolve_async().await {
+        Ok(env) => env,
+        Err(reason) => return ReviewCapability::unavailable(backend, None, reason),
+    };
+    let version = run_probe(backend, binary, &["--version"], &env).await;
     let help_args: &[&str] = match backend {
         Backend::Codex => &["exec", "review", "--help"],
         Backend::OpenCode => &["acp", "--help"],
         Backend::ClaudeCode | Backend::Gemini => &["--help"],
     };
-    let help = run_probe(binary, help_args).await;
+    let help = run_probe(backend, binary, help_args, &env).await;
     match (version, help) {
         (Ok(version), Ok(help)) => assess_review_capability(backend, &version, &help),
         (Err(reason), _) | (_, Err(reason)) => ReviewCapability::unavailable(backend, None, reason),
     }
 }
 
-async fn run_probe(binary: &Path, args: &[&str]) -> Result<String, String> {
+async fn run_probe(
+    backend: Backend,
+    binary: &Path,
+    args: &[&str],
+    env: &crate::ResolvedAgentEnv,
+) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new(binary);
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-    crate::scrub_env(&mut cmd);
+    env.apply_for(backend, &mut cmd);
     let output = tokio::time::timeout(CAPABILITY_TIMEOUT, cmd.output())
         .await
         .map_err(|_| format!("{} did not answer within ten seconds", binary.display()))?
@@ -474,9 +491,13 @@ impl ReviewSpec {
 
     /// Exact argv used by `Run::spawn_review` and fixture tests.
     pub fn args(&self) -> Vec<String> {
+        self.args_with_env(&crate::ResolvedAgentEnv::default())
+    }
+
+    pub fn args_with_env(&self, env: &crate::ResolvedAgentEnv) -> Vec<String> {
         match self.backend {
             Backend::Codex => self.codex_args(),
-            Backend::ClaudeCode => self.claude_args(),
+            Backend::ClaudeCode => self.claude_args(env),
             Backend::Gemini => self.gemini_args(),
             Backend::OpenCode => vec!["acp".into()],
         }
@@ -583,7 +604,7 @@ impl ReviewSpec {
         })
     }
 
-    fn claude_args(&self) -> Vec<String> {
+    fn claude_args(&self, env: &crate::ResolvedAgentEnv) -> Vec<String> {
         let target = format!("{}...{}", self.merge_base_sha, self.head_sha);
         let mut prompt = match self.effort {
             Some(effort) => format!("/code-review {} {target}", effort.name()),
@@ -596,6 +617,7 @@ impl ReviewSpec {
         // took the `git diff` chained before it down too.
         let dirs = self.read_dirs();
         claude_isolation_args(
+            env,
             &self.cwd,
             &dirs,
             self.sandbox,
@@ -697,9 +719,13 @@ impl ReviewVerificationSpec {
     /// Exact argv used by `Run::spawn_review_verification` and isolation
     /// contract tests.
     pub fn args(&self) -> Vec<String> {
+        self.args_with_env(&crate::ResolvedAgentEnv::default())
+    }
+
+    pub fn args_with_env(&self, env: &crate::ResolvedAgentEnv) -> Vec<String> {
         match self.backend {
             Backend::Codex => self.codex_args(),
-            Backend::ClaudeCode => self.claude_args(),
+            Backend::ClaudeCode => self.claude_args(env),
             Backend::Gemini => self.gemini_args(),
             Backend::OpenCode => vec!["acp".into()],
         }
@@ -746,8 +772,9 @@ impl ReviewVerificationSpec {
         args
     }
 
-    fn claude_args(&self) -> Vec<String> {
+    fn claude_args(&self, env: &crate::ResolvedAgentEnv) -> Vec<String> {
         claude_isolation_args(
+            env,
             &self.cwd,
             &[],
             self.sandbox,
@@ -854,6 +881,7 @@ fn codex_isolation_args(
 /// instead (see [`crate::UNSANDBOXED_READ_DENIED`]).
 #[allow(clippy::too_many_arguments)]
 fn claude_isolation_args(
+    env: &crate::ResolvedAgentEnv,
     cwd: &Path,
     dirs: &[PathBuf],
     sandbox: bool,
@@ -887,7 +915,7 @@ fn claude_isolation_args(
                 // unasked; as `ask` rules they are refused, as `dontAsk`
                 // refuses what it would ask about.
                 claude_unsandboxed_settings_for(
-                    &crate::claude_user_settings_file()
+                    &env.claude_user_settings_file(cwd)
                         .into_iter()
                         .collect::<Vec<_>>(),
                     &READ_ONLY_BASH_RULES

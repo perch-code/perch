@@ -6,6 +6,7 @@
 
 mod codex;
 mod discover;
+mod env;
 mod gemini;
 pub mod http_completion;
 mod interactive;
@@ -32,9 +33,14 @@ use tokio::sync::Notify;
 
 pub use codex::CodexParser;
 pub use discover::{
-    claude_fast_models, codex_catalog, codex_default_model, find_binary, gemini_catalog,
-    install_dirs, parse_codex_catalog, parse_gemini_catalog, path_with_install_dirs, CodexModel,
-    ModelSpeed,
+    claude_fast_models, claude_fast_models_with_env, codex_catalog, codex_catalog_with_env,
+    codex_default_model, codex_default_model_in, find_binary, gemini_catalog,
+    gemini_catalog_with_env, install_dirs, parse_codex_catalog, parse_gemini_catalog,
+    path_with_install_dirs, CodexModel, ModelSpeed,
+};
+pub use env::{
+    apply_agent_env, credential_matches, credential_values, is_sensitive_env,
+    recent_env_command_secrets, AgentEnvConfig, ResolvedAgentEnv,
 };
 pub use gemini::{
     read_only_settings as gemini_read_only_settings, GeminiParser,
@@ -50,11 +56,12 @@ pub use provider::{
     ProviderRegistry, SingleShotSpec,
 };
 pub use review::{
-    assess_review_capability, detect_review_capability, extract_review, preserve_native_response,
-    review_output_schema, review_verification_schema, CliVersion, EvidenceSpan, ReviewCapability,
-    ReviewEffort, ReviewExtraction, ReviewFinding, ReviewLocation, ReviewManifest,
-    ReviewManifestEntry, ReviewSeverity, ReviewSide, ReviewSpec, ReviewVerificationSpec,
-    MIN_CLAUDE_VERSION, REPORT_DELIMITER, REVIEW_ADAPTER_VERSION, REVIEW_OUTPUT_FORMAT_VERSION,
+    assess_review_capability, detect_review_capability, detect_review_capability_with_env,
+    extract_review, preserve_native_response, review_output_schema, review_verification_schema,
+    CliVersion, EvidenceSpan, ReviewCapability, ReviewEffort, ReviewExtraction, ReviewFinding,
+    ReviewLocation, ReviewManifest, ReviewManifestEntry, ReviewSeverity, ReviewSide, ReviewSpec,
+    ReviewVerificationSpec, MIN_CLAUDE_VERSION, REPORT_DELIMITER, REVIEW_ADAPTER_VERSION,
+    REVIEW_OUTPUT_FORMAT_VERSION,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -323,12 +330,7 @@ pub fn claude_unsandboxed_settings(ask: &[String]) -> String {
 /// (`--setting-sources user`): `$CLAUDE_CONFIG_DIR/settings.json`, else
 /// `~/.claude/settings.json`.
 pub fn claude_user_settings_file() -> Option<PathBuf> {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => Some(PathBuf::from(dir).join("settings.json")),
-        None => {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude/settings.json"))
-        }
-    }
+    ResolvedAgentEnv::default().claude_user_settings_file(std::path::Path::new("."))
 }
 
 /// The settings files a Claude Code run reads: the user's, and for a
@@ -336,8 +338,12 @@ pub fn claude_user_settings_file() -> Option<PathBuf> {
 /// (including the main checkout's `.claude/settings.local.json` when `cwd`
 /// is a linked worktree, which Claude Code canonicalizes `localSettings`
 /// to).
-fn claude_settings_files(cwd: &std::path::Path, trusted: bool) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = claude_user_settings_file().into_iter().collect();
+fn claude_settings_files(
+    cwd: &std::path::Path,
+    trusted: bool,
+    env: &ResolvedAgentEnv,
+) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = env.claude_user_settings_file(cwd).into_iter().collect();
     if trusted {
         files.push(cwd.join(".claude/settings.json"));
         files.push(cwd.join(".claude/settings.local.json"));
@@ -994,9 +1000,11 @@ fn codex_private_entries(
 /// run turns off: `codex app-server` has no `--ignore-user-config`, and
 /// those servers run outside any sandbox.
 pub fn codex_user_mcp_servers() -> Vec<String> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+    codex_user_mcp_servers_in(std::path::Path::new("."), &ResolvedAgentEnv::default())
+}
+
+fn codex_user_mcp_servers_in(cwd: &std::path::Path, env: &ResolvedAgentEnv) -> Vec<String> {
+    let home = env.codex_home().map(|home| cwd.join(home));
     let Some(text) = home.and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok()) else {
         return Vec::new();
     };
@@ -1178,104 +1186,6 @@ pub fn is_scrubbed_env_with_passthrough(name: &str, passthrough: &[String]) -> b
     SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
 }
 
-/// Drop every scrubbed variable from a command's inherited environment.
-fn scrub_env(command: &mut Command) {
-    apply_agent_env(command, &[], &std::collections::BTreeMap::new());
-}
-
-/// Per-backend environment overrides applied whenever Perch spawns an agent
-/// CLI subprocess (for corporate AI gateways, custom base URLs, and dynamic
-/// header commands). Forge tokens remain unconditionally scrubbed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentEnvConfig {
-    pub env_passthrough: Vec<String>,
-    pub env: std::collections::BTreeMap<String, String>,
-    pub env_commands: std::collections::BTreeMap<String, Vec<String>>,
-    pub respect_user_config: bool,
-}
-
-impl AgentEnvConfig {
-    /// Resolve all `env_commands` asynchronously on the Tokio runtime with a
-    /// bounded timeout, returning a pre-resolved `AgentEnvConfig` with empty
-    /// `env_commands` so synchronous `Run::spawn_with_env` never blocks a
-    /// Tokio worker thread.
-    pub async fn resolve_async(&self) -> Self {
-        if self.env_commands.is_empty() {
-            return self.clone();
-        }
-        let merged =
-            resolve_env_with_commands_async(&self.env, &self.env_commands, ENV_COMMAND_TIMEOUT)
-                .await;
-        Self {
-            env_passthrough: self.env_passthrough.clone(),
-            env: merged,
-            env_commands: std::collections::BTreeMap::new(),
-            respect_user_config: self.respect_user_config,
-        }
-    }
-}
-
-const ENV_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Resolve `env_commands` asynchronously using `tokio::process::Command` and
-/// `tokio::time::timeout` (matching `perch-forge/src/auth.rs`), skipping
-/// hard-scrubbed forge tokens.
-pub async fn resolve_env_with_commands_async(
-    env: &std::collections::BTreeMap<String, String>,
-    env_commands: &std::collections::BTreeMap<String, Vec<String>>,
-    timeout: std::time::Duration,
-) -> std::collections::BTreeMap<String, String> {
-    let mut merged = env.clone();
-    for (var, argv) in env_commands {
-        if is_hard_scrubbed_env(var) {
-            continue;
-        }
-        let Some((program, args)) = argv.split_first() else {
-            continue;
-        };
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let Ok(child) = cmd.spawn() else {
-            continue;
-        };
-        if let Ok(Ok(out)) = tokio::time::timeout(timeout, child.wait_with_output()).await {
-            if out.status.success() {
-                let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !value.is_empty() {
-                    merged.insert(var.clone(), value);
-                }
-            }
-        }
-    }
-    merged
-}
-
-/// Scrub sensitive variables while honoring explicit `passthrough` names and
-/// applying non-secret `extra_env` overrides (never allowing forge tokens).
-pub fn apply_agent_env(
-    command: &mut Command,
-    passthrough: &[String],
-    extra_env: &std::collections::BTreeMap<String, String>,
-) {
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_str()
-            .is_some_and(|n| is_scrubbed_env_with_passthrough(n, passthrough))
-        {
-            command.env_remove(name);
-        }
-    }
-    for (key, value) in extra_env {
-        if !is_hard_scrubbed_env(key) {
-            command.env(key, value);
-        }
-    }
-}
-
 /// Why Claude Code cannot run sandboxed on Linux, with `path` for `PATH`,
 /// when it cannot: its sandbox is bubblewrap with socat carrying the
 /// network proxy, and without them Claude Code exits with an error of its
@@ -1427,9 +1337,13 @@ pub struct RunSpec {
 impl RunSpec {
     /// The command line, for the log and for tests.
     pub fn args(&self) -> Vec<String> {
+        self.args_with_env(&ResolvedAgentEnv::default())
+    }
+
+    pub fn args_with_env(&self, env: &ResolvedAgentEnv) -> Vec<String> {
         match self.backend {
-            Backend::ClaudeCode => self.claude_args(),
-            Backend::Codex => self.codex_args(),
+            Backend::ClaudeCode => self.claude_args(env),
+            Backend::Codex => self.codex_args(env),
             Backend::Gemini => self.gemini_args(),
             Backend::OpenCode => vec!["acp".into()],
         }
@@ -1490,7 +1404,7 @@ impl RunSpec {
 
     /// The prompt goes last, after `--`, so a question that begins with a
     /// dash is not read as an option. Both CLIs reject one otherwise.
-    fn claude_args(&self) -> Vec<String> {
+    fn claude_args(&self, env: &ResolvedAgentEnv) -> Vec<String> {
         let (model, speed) = ModelSpeed::split(&self.model);
         let work = matches!(self.mode, Mode::Work(_));
         let mut args = vec![
@@ -1528,7 +1442,7 @@ impl RunSpec {
                     claude_settings_with_dirs(&self.cwd, &self.read_dirs)
                 } else {
                     claude_unsandboxed_settings_for(
-                        &claude_settings_files(&self.cwd, false),
+                        &claude_settings_files(&self.cwd, false, env),
                         READ_ONLY_BASH_RULES,
                     )
                 };
@@ -1553,7 +1467,7 @@ impl RunSpec {
                     claude_work_settings_with_dirs(&self.cwd, grant, &self.read_dirs, GLOBS_HOLD)
                 } else {
                     claude_unsandboxed_settings_for(
-                        &claude_settings_files(&self.cwd, grant.trust),
+                        &claude_settings_files(&self.cwd, grant.trust, env),
                         &[],
                     )
                 };
@@ -1612,10 +1526,17 @@ impl RunSpec {
     }
 
     /// The conversation the run holds with its CLI over stdin.
-    pub(crate) fn conversation(&self) -> Conversation {
+    #[cfg(test)]
+    fn conversation(&self) -> Conversation {
+        self.conversation_with_env(&ResolvedAgentEnv::default())
+    }
+
+    fn conversation_with_env(&self, env: &ResolvedAgentEnv) -> Conversation {
         match self.backend {
             Backend::ClaudeCode => Conversation::Claude(ClaudeHost::new(self.prompt.clone())),
-            Backend::Codex => Conversation::Codex(Box::new(CodexServer::new(self.codex_thread()))),
+            Backend::Codex => {
+                Conversation::Codex(Box::new(CodexServer::new(self.codex_thread_with_env(env))))
+            }
             Backend::OpenCode => {
                 let writable = match &self.mode {
                     Mode::Ask => Vec::new(),
@@ -1670,7 +1591,12 @@ impl RunSpec {
     /// effort, the worktree's trust, and the user's MCP servers turned
     /// off. A Work thread has the Work profile and asks; a question's is
     /// read-only and never asks.
+    #[cfg(test)]
     fn codex_thread(&self) -> CodexThread {
+        self.codex_thread_with_env(&ResolvedAgentEnv::default())
+    }
+
+    fn codex_thread_with_env(&self, env: &ResolvedAgentEnv) -> CodexThread {
         let grant = match &self.mode {
             Mode::Work(grant) => Some(grant),
             Mode::Ask => None,
@@ -1689,10 +1615,11 @@ impl RunSpec {
             real_path(&self.cwd).to_string_lossy().into_owned(),
             serde_json::json!({"trust_level": trust}),
         );
-        let mcp: serde_json::Map<String, serde_json::Value> = codex_user_mcp_servers()
-            .into_iter()
-            .map(|name| (name, serde_json::json!({"enabled": false})))
-            .collect();
+        let mcp: serde_json::Map<String, serde_json::Value> =
+            codex_user_mcp_servers_in(&self.cwd, env)
+                .into_iter()
+                .map(|name| (name, serde_json::json!({"enabled": false})))
+                .collect();
         let mut config = serde_json::json!({
             "projects": projects,
             "mcp_servers": mcp,
@@ -1746,7 +1673,7 @@ impl RunSpec {
     /// user's MCP servers off, by name, where the name can be a `-c` key;
     /// the thread's config turns them all off as well. The MCP servers
     /// would run outside the sandbox, and a prompt could call them.
-    fn codex_args(&self) -> Vec<String> {
+    fn codex_args(&self, env: &ResolvedAgentEnv) -> Vec<String> {
         let mut args: Vec<String> = [
             "app-server",
             "--disable",
@@ -1759,7 +1686,7 @@ impl RunSpec {
         .iter()
         .map(|a| a.to_string())
         .collect();
-        for name in codex_user_mcp_servers() {
+        for name in codex_user_mcp_servers_in(&self.cwd, env) {
             if name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -1886,6 +1813,7 @@ impl LineLog {
 
 struct Parser {
     kind: ParserKind,
+    usage_account: Option<usage::RunAccount>,
     /// Every stdout line, copied before it is parsed, when asked for.
     transcript: Option<LineLog>,
     /// For a run on stdin: what to write back, and when to stop.
@@ -1912,6 +1840,7 @@ impl Parser {
         };
         Self {
             kind,
+            usage_account: None,
             transcript: None,
             conversation: None,
             outbox: Vec::new(),
@@ -1937,7 +1866,9 @@ impl Parser {
         }
         let value = serde_json::from_str::<serde_json::Value>(line)
             .map_err(|error| format!("The agent emitted malformed JSON: {error}"))?;
-        usage::observe(self.backend(), &value);
+        if let Some(account) = &self.usage_account {
+            account.observe(&value);
+        }
         if let Some(conversation) = self.conversation.as_mut() {
             let reply = conversation.after_line(&value);
             self.outbox.extend(reply.writes);
@@ -2016,15 +1947,6 @@ impl Parser {
                 }
                 events
             }
-        }
-    }
-
-    fn backend(&self) -> Backend {
-        match self.kind {
-            ParserKind::Claude { .. } => Backend::ClaudeCode,
-            ParserKind::Codex(_) => Backend::Codex,
-            ParserKind::Gemini(_) => Backend::Gemini,
-            ParserKind::OpenCode => Backend::OpenCode,
         }
     }
 
@@ -2420,14 +2342,14 @@ impl Run {
     /// Must be called on a tokio runtime. Exactly one of `Finished`,
     /// `Failed`, and `Stopped` is the last event sent.
     pub fn spawn(spec: RunSpec, events: UnboundedSender<RunEvent>) -> Result<Run, Error> {
-        Self::spawn_with_env(spec, &AgentEnvConfig::default(), events)
+        Self::spawn_with_env(spec, &ResolvedAgentEnv::default(), events)
     }
 
     /// Like [`spawn`](Self::spawn) with explicit per-backend gateway
     /// environment configuration (no global mutable state).
     pub fn spawn_with_env(
         spec: RunSpec,
-        env_cfg: &AgentEnvConfig,
+        env_cfg: &ResolvedAgentEnv,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
         if let Some(why) = spec.refusal() {
@@ -2442,8 +2364,8 @@ impl Run {
         } else {
             Vec::new()
         };
-        let args = spec.args();
-        let conversation = Some(spec.conversation());
+        let args = spec.args_with_env(env_cfg);
+        let conversation = Some(spec.conversation_with_env(env_cfg));
         Self::spawn_process(
             spec.backend,
             spec.binary,
@@ -2483,18 +2405,18 @@ impl Run {
     /// the same process-tree lifetime, cancellation, event parsing, and
     /// watchdog guarantees as an ordinary question.
     pub fn spawn_review(spec: ReviewSpec, events: UnboundedSender<RunEvent>) -> Result<Run, Error> {
-        Self::spawn_review_with_env(spec, &AgentEnvConfig::default(), events)
+        Self::spawn_review_with_env(spec, &ResolvedAgentEnv::default(), events)
     }
 
     /// Like [`spawn_review`](Self::spawn_review) with explicit per-backend
     /// gateway environment configuration.
     pub fn spawn_review_with_env(
         spec: ReviewSpec,
-        env_cfg: &AgentEnvConfig,
+        env_cfg: &ResolvedAgentEnv,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
         spec.validate().map_err(Error::InvalidReview)?;
-        let args = spec.args();
+        let args = spec.args_with_env(env_cfg);
         let transcript = spec.transcript.clone();
         let external_reads = if spec.backend == Backend::OpenCode {
             std::iter::once(spec.diff_path.clone())
@@ -2536,18 +2458,18 @@ impl Run {
         spec: ReviewVerificationSpec,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
-        Self::spawn_review_verification_with_env(spec, &AgentEnvConfig::default(), events)
+        Self::spawn_review_verification_with_env(spec, &ResolvedAgentEnv::default(), events)
     }
 
     /// Like [`spawn_review_verification`](Self::spawn_review_verification) with
     /// explicit per-backend gateway environment configuration.
     pub fn spawn_review_verification_with_env(
         spec: ReviewVerificationSpec,
-        env_cfg: &AgentEnvConfig,
+        env_cfg: &ResolvedAgentEnv,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
         spec.validate().map_err(Error::InvalidReview)?;
-        let args = spec.args();
+        let args = spec.args_with_env(env_cfg);
         let transcript = spec.transcript.clone();
         let external_reads = if spec.backend == Backend::OpenCode {
             spec.diff_path.iter().cloned().collect()
@@ -2590,7 +2512,7 @@ impl Run {
         transcript: Option<Transcript>,
         mut conversation: Option<Conversation>,
         external_reads: Vec<PathBuf>,
-        env_cfg: &AgentEnvConfig,
+        env_cfg: &ResolvedAgentEnv,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
         let started_at = Instant::now();
@@ -2608,14 +2530,17 @@ impl Run {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        apply_agent_env(&mut command, &env_cfg.env_passthrough, &env_cfg.env);
+        env_cfg.apply_for(backend, &mut command);
+        if let Some(Conversation::Acp(client)) = &mut conversation {
+            client.set_home(env_cfg.home());
+        }
         if let (Backend::OpenCode, Some(Conversation::Acp(client))) = (backend, &conversation) {
             opencode::configure_with_user_config(
                 &mut command,
                 client.opencode_work(),
                 &external_reads,
                 client.read_only_dirs(),
-                env_cfg.respect_user_config,
+                env_cfg.config.respect_user_config,
             )
             .map_err(Error::Refused)?;
         }
@@ -2624,6 +2549,7 @@ impl Run {
         // the group keeps those descendants under the same lifetime.
         #[cfg(unix)]
         command.process_group(0);
+        let usage_account = usage::RunAccount::new(backend, &binary, &env_cfg.config);
         let mut child = command.spawn().map_err(|source| Error::Spawn {
             binary: binary.clone(),
             source,
@@ -2677,6 +2603,7 @@ impl Run {
             };
             let mut stderr_task = tokio::spawn(read_stderr_tail(stderr, stderr_log));
             let mut parser = Parser::for_backend(backend);
+            parser.usage_account = Some(usage_account);
             parser.transcript = stdout_log;
             parser.conversation = conversation;
             parser.outbox = opening;
@@ -3345,6 +3272,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn agent_audits_the_same_gateway_configuration_paths_the_child_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_home = dir.path().join("gateway-claude");
+        let codex_home = dir.path().join("gateway-codex");
+        std::fs::create_dir_all(&claude_home).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            claude_home.join("settings.json"),
+            r#"{"permissions":{"allow":["Bash(gateway-tool:*)"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[mcp_servers.enterprise]
+command = 'gateway-tool'",
+        )
+        .unwrap();
+        let env = AgentEnvConfig {
+            env: std::collections::BTreeMap::from([
+                ("CLAUDE_CONFIG_DIR".into(), "gateway-claude".into()),
+                ("CODEX_HOME".into(), "gateway-codex".into()),
+            ]),
+            ..Default::default()
+        }
+        .resolve_async()
+        .await
+        .unwrap();
+        let mut spec = work(Backend::ClaudeCode, WorkGrant::default(), None);
+        spec.sandbox = false;
+        spec.cwd = dir.path().to_owned();
+        assert!(spec
+            .args_with_env(&env)
+            .iter()
+            .any(|arg| arg.contains("Bash(gateway-tool:*)")));
+        spec.backend = Backend::Codex;
+        assert!(spec
+            .args_with_env(&env)
+            .iter()
+            .any(|arg| arg == "mcp_servers.enterprise.enabled=false"));
+        assert_eq!(
+            spec.codex_thread_with_env(&env).config["mcp_servers"]["enterprise"]["enabled"],
+            false
+        );
+        let fallback = AgentEnvConfig {
+            env: std::collections::BTreeMap::from([
+                ("HOME".into(), dir.path().to_string_lossy().to_string()),
+                ("CLAUDE_CONFIG_DIR".into(), String::new()),
+            ]),
+            ..Default::default()
+        }
+        .resolve_async()
+        .await
+        .unwrap();
+        assert_eq!(
+            fallback.claude_user_settings_file(&spec.cwd).unwrap(),
+            spec.cwd.join(".claude/settings.json")
+        );
+    }
+
     fn full_grant() -> WorkGrant {
         WorkGrant {
             write: vec!["/opt/cache".into()],
@@ -3543,14 +3530,16 @@ mod tests {
             r#"{"permissions": {"allow": ["Bash(cargo test:*)"]}}"#,
         )
         .unwrap();
-        let files = claude_settings_files(&wt, true);
+        let files = claude_settings_files(&wt, true, &ResolvedAgentEnv::default());
         let main_local = real_path(&main).join(".claude/settings.local.json");
         assert!(files.contains(&main_local), "{files:?}");
         assert!(
             settings_bash_allows(&files, &[]).contains(&"Bash(cargo test:*)".to_string()),
             "{files:?}"
         );
-        assert!(!claude_settings_files(&wt, false).contains(&main_local));
+        assert!(
+            !claude_settings_files(&wt, false, &ResolvedAgentEnv::default()).contains(&main_local)
+        );
     }
 
     fn settings_of(args: &[String]) -> serde_json::Value {

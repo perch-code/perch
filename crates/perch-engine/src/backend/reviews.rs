@@ -1087,7 +1087,20 @@ async fn execute_attempt(
     mut run: RunRecord,
     admission: super::runs::Admission,
 ) {
-    let Some(lease) = ctx.runs.start(admission).await else {
+    let Some(env_backend) = AgentBackend::parse(&run.backend) else {
+        ctx.runs
+            .fail_queued(admission, "The saved review backend is unsupported".into());
+        finish_cancelled_attempt(ctx, &attempt_id);
+        return;
+    };
+    let env_config = crate::providers::agent_env_config(&ctx.config(), env_backend);
+    let Some(lease) = ctx
+        .runs
+        .start_cli(admission, &env_config, || {
+            crate::providers::agent_env_config(&ctx.config(), env_backend) == env_config
+        })
+        .await
+    else {
         finish_cancelled_attempt(ctx, &attempt_id);
         send_agent_runs(ctx, 50);
         return;
@@ -1291,29 +1304,34 @@ async fn execute_attempt(
     transition_attempt(ctx, &attempt_id, ReviewerPhase::Reviewing);
     send_group(ctx, &group_id);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let spawned = if let Some(why) = crate::ask::host_refusal(backend, spec.sandbox, false) {
-        Err(perch_agent::Error::Refused(why))
-    } else if matches!(backend, AgentBackend::Gemini | AgentBackend::OpenCode)
-        && (spec.knowledge_dir.is_some() || !spec.external_knowledge_dirs.is_empty())
-    {
-        let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
+    let spawned = async {
+        let env_cfg = env_config
             .resolve_async()
-            .await;
-        match perch_agent::Run::spawn_review_with_env(spec.clone(), &env_cfg, tx.clone()) {
-            Err(perch_agent::Error::InvalidReview(_)) => {
-                let mut spec = spec;
-                spec.knowledge_dir = None;
-                spec.external_knowledge_dirs.clear();
-                perch_agent::Run::spawn_review_with_env(spec, &env_cfg, tx)
+            .await
+            .map_err(perch_agent::Error::Refused)?;
+        if crate::providers::agent_env_config(&ctx.config(), backend) != env_config {
+            Err(perch_agent::Error::Refused(
+                "The review environment changed while the run was queued. Start it again.".into(),
+            ))
+        } else if let Some(why) = crate::ask::host_refusal(backend, spec.sandbox, false) {
+            Err(perch_agent::Error::Refused(why))
+        } else if matches!(backend, AgentBackend::Gemini | AgentBackend::OpenCode)
+            && (spec.knowledge_dir.is_some() || !spec.external_knowledge_dirs.is_empty())
+        {
+            match perch_agent::Run::spawn_review_with_env(spec.clone(), &env_cfg, tx.clone()) {
+                Err(perch_agent::Error::InvalidReview(_)) => {
+                    let mut spec = spec;
+                    spec.knowledge_dir = None;
+                    spec.external_knowledge_dirs.clear();
+                    perch_agent::Run::spawn_review_with_env(spec, &env_cfg, tx)
+                }
+                spawned => spawned,
             }
-            spawned => spawned,
+        } else {
+            perch_agent::Run::spawn_review_with_env(spec, &env_cfg, tx)
         }
-    } else {
-        let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
-            .resolve_async()
-            .await;
-        perch_agent::Run::spawn_review_with_env(spec, &env_cfg, tx)
-    };
+    }
+    .await;
     let handle = match spawned {
         Ok(handle) => handle,
         Err(error) => {
@@ -1467,6 +1485,7 @@ async fn execute_attempt(
                     prior: &verification_prior,
                     input: &verification_input,
                     lease: &lease,
+                    env_config: &env_config,
                 },
                 run.clone(),
             )
@@ -2122,6 +2141,7 @@ struct VerificationRun<'a> {
     prior: &'a [Finding],
     input: &'a ReviewVerificationInput,
     lease: &'a super::runs::RunLease,
+    env_config: &'a perch_agent::AgentEnvConfig,
 }
 
 async fn run_verification(
@@ -2136,6 +2156,7 @@ async fn run_verification(
         prior,
         input,
         lease,
+        env_config,
     } = verification;
     // Stop can arrive after native discovery exits while manifest extraction
     // is still reading retained blobs. Never turn that cancellation into a
@@ -2235,13 +2256,22 @@ async fn run_verification(
         sandbox: ctx.config().agent.sandbox_for(backend.name()),
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
-        .resolve_async()
-        .await;
-    let spawned = match crate::ask::host_refusal(backend, spec.sandbox, false) {
-        Some(why) => Err(perch_agent::Error::Refused(why)),
-        None => perch_agent::Run::spawn_review_verification_with_env(spec, &env_cfg, tx),
-    };
+    let spawned = async {
+        let env = env_config
+            .resolve_async()
+            .await
+            .map_err(perch_agent::Error::Refused)?;
+        match crate::ask::host_refusal(backend, spec.sandbox, false) {
+            Some(why) => Err(perch_agent::Error::Refused(why)),
+            None if crate::providers::agent_env_config(&ctx.config(), backend) == *env_config => {
+                perch_agent::Run::spawn_review_verification_with_env(spec, &env, tx)
+            }
+            None => Err(perch_agent::Error::Refused(
+                "The agent environment changed before verification.".into(),
+            )),
+        }
+    }
+    .await;
     let handle = match spawned {
         Ok(handle) => handle,
         Err(error) => {
@@ -3696,13 +3726,20 @@ fn finish_cancelled_attempt(ctx: &Ctx, attempt_id: &str) {
     let Ok(Some(attempt)) = cache(ctx, |cache| cache.load_reviewer_attempt(attempt_id)) else {
         return;
     };
-    let phase = match attempt.run_id.as_deref().and_then(|id| ctx.runs.load(id)) {
-        Some(run) if run.status == RunStatus::Interrupted => ReviewerPhase::Interrupted,
-        Some(run) if run.status == RunStatus::Failed => ReviewerPhase::Failed,
-        _ => ReviewerPhase::Stopped,
-    };
+    match attempt.run_id.as_deref().and_then(|id| ctx.runs.load(id)) {
+        Some(run) if run.status == RunStatus::Interrupted => {
+            transition_attempt(ctx, attempt_id, ReviewerPhase::Interrupted)
+        }
+        Some(run) if run.status == RunStatus::Failed => fail_attempt(
+            ctx,
+            attempt_id,
+            run.error
+                .as_deref()
+                .unwrap_or("Review failed before starting"),
+        ),
+        _ => transition_attempt(ctx, attempt_id, ReviewerPhase::Stopped),
+    }
     let group_id = attempt.group_id;
-    transition_attempt(ctx, attempt_id, phase);
     settle_group(ctx, &group_id);
     send_group(ctx, &group_id);
 }

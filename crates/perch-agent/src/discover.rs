@@ -222,6 +222,13 @@ pub fn parse_codex_catalog(json: &str) -> Vec<CodexModel> {
 /// Ask Claude Code for its model capabilities without sending a user turn.
 /// Selecting the Fable alias makes the catalog identify its resolved model too.
 pub async fn claude_fast_models(binary: &Path) -> Vec<String> {
+    claude_fast_models_with_env(binary, &crate::ResolvedAgentEnv::default()).await
+}
+
+pub async fn claude_fast_models_with_env(
+    binary: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Vec<String> {
     use tokio::io::AsyncWriteExt;
     let probe = async {
         let mut command = tokio::process::Command::new(binary);
@@ -246,7 +253,7 @@ pub async fn claude_fast_models(binary: &Path) -> Vec<String> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        crate::scrub_env(&mut command);
+        env.apply_for(crate::Backend::ClaudeCode, &mut command);
         let mut child = command.spawn().ok()?;
         let initialize =
             br#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}
@@ -285,11 +292,18 @@ pub async fn claude_fast_models(binary: &Path) -> Vec<String> {
 /// Ask the binary for its catalog. Half a second on a warm cache, and
 /// bounded so a stuck CLI cannot hold the window's startup.
 pub async fn codex_catalog(binary: &Path) -> Result<Vec<CodexModel>, String> {
+    codex_catalog_with_env(binary, &crate::ResolvedAgentEnv::default()).await
+}
+
+pub async fn codex_catalog_with_env(
+    binary: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Result<Vec<CodexModel>, String> {
     let mut cmd = tokio::process::Command::new(binary);
     cmd.args(["debug", "models"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    crate::scrub_env(&mut cmd);
+    env.apply_for(crate::Backend::Codex, &mut cmd);
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
         .await
         .map_err(|_| "codex debug models took more than ten seconds".to_string())?
@@ -372,11 +386,18 @@ pub fn parse_gemini_catalog(text: &str) -> Vec<CodexModel> {
 /// Ask agy for its models: `agy models`, which asks the account's
 /// service, so it is bounded like Codex's.
 pub async fn gemini_catalog(binary: &Path) -> Result<Vec<CodexModel>, String> {
+    gemini_catalog_with_env(binary, &crate::ResolvedAgentEnv::default()).await
+}
+
+pub async fn gemini_catalog_with_env(
+    binary: &Path,
+    env: &crate::ResolvedAgentEnv,
+) -> Result<Vec<CodexModel>, String> {
     let mut cmd = tokio::process::Command::new(binary);
     cmd.arg("models")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    crate::scrub_env(&mut cmd);
+    env.apply_for(crate::Backend::Gemini, &mut cmd);
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
         .await
         .map_err(|_| "agy models took more than ten seconds".to_string())?
@@ -400,10 +421,7 @@ pub async fn gemini_catalog(binary: &Path) -> Result<Vec<CodexModel>, String> {
 /// fallback when the catalog cannot be read: one entry the CLI is known
 /// to accept.
 pub fn codex_default_model() -> Option<String> {
-    let home = match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".codex"),
-    };
+    let home = crate::ResolvedAgentEnv::default().codex_home()?;
     codex_default_model_in(&home)
 }
 

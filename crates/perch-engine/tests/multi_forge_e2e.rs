@@ -329,6 +329,7 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
+    let exercise_summary = test_name == "gitlab_ce_engine_opens_and_refreshes_a_merge_request";
     let project = std::env::var("GITLAB_TEST_PROJECT").expect("set GITLAB_TEST_PROJECT");
     if std::env::var_os("PERCH_TEST_LIVE_ENGINE_CHILD").is_none() {
         let home = tempfile::tempdir().unwrap();
@@ -353,6 +354,31 @@ fn with_live_merge_request(test_name: &str, exercise_comments: bool) {
             std::env::var("GITLAB_TEST_TOKEN_FILE").expect("set GITLAB_TEST_TOKEN_FILE");
         let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
         let tls_path = |file| quote(home.path().join(file).to_str().unwrap());
+        let summary_config = if exercise_summary {
+            format!(
+                r#"
+[agent]
+summary_provider = "live-summary"
+[agent.providers.live-summary]
+adapter = "http_openai"
+base_url = "https://{host}/summary/v1"
+model = "ce-summary"
+token_command = ["printf", "completion-fixture"]
+[agent.providers.live-summary.access]
+header_name = "X-Gateway-Access"
+header_command = ["printf", "fixture-summary"]
+[agent.providers.live-summary.tls]
+ca_cert = {}
+client_cert = {}
+client_key = {}
+"#,
+                tls_path("ca.pem"),
+                tls_path("client.pem"),
+                tls_path("client.key")
+            )
+        } else {
+            "[agent]\nsummary_model = \"off\"\n".into()
+        };
         std::fs::write(
             home.path().join("config.toml"),
             format!(
@@ -375,6 +401,7 @@ header_command = ["printf", "fixture-access"]
 [[repo]]
 forge = "live"
 path = {}
+{summary_config}
 "#,
                 quote(host),
                 quote(&format!("{url}/api/v4")),
@@ -430,6 +457,10 @@ path = {}
         drop(proxy.stdin.take());
         assert!(proxy.wait().unwrap().success());
         assert!(status.success());
+        if exercise_summary {
+            assert!(home.path().join("completion-requested").is_file());
+            assert!(!home.path().join("duplicate-completion").exists());
+        }
         return;
     }
     let key = RepoKey::new(&std::env::var("PERCH_TEST_LIVE_HOST").unwrap(), &project).unwrap();
@@ -451,6 +482,8 @@ path = {}
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut subject = None;
     let mut opened_diff = false;
+    let mut checked_summary = !exercise_summary;
+    let mut checked_cached_summary = !exercise_summary;
     let mut discussion_at = None;
     let mut checks_generation = None;
     let mut refresh = None;
@@ -523,6 +556,33 @@ path = {}
                         && job.state == perch_core::CheckRunState::Neutral));
                 checks_generation = Some(status_generation);
             }
+            Event::DescriptionRewrite { item_id, state }
+                if exercise_summary && subject.as_ref().is_some_and(|(id, _)| *id == item_id) =>
+            {
+                match state {
+                    perch_engine::backend::DescriptionRewrite::Ready {
+                        model, body, fresh, ..
+                    } => {
+                        assert_eq!(model, "ce-summary");
+                        assert_eq!(body, "Reviewed the CE fixture diff.");
+                        if fresh {
+                            assert!(
+                                !checked_summary,
+                                "only the first rewrite may be freshly generated"
+                            );
+                            checked_summary = true;
+                        } else if let Some((initial_discussion, _)) = refresh {
+                            if discussion_at > Some(initial_discussion) {
+                                checked_cached_summary = true;
+                            }
+                        }
+                    }
+                    perch_engine::backend::DescriptionRewrite::Failed { message } => {
+                        panic!("gateway rewrite failed: {message}")
+                    }
+                    _ => {}
+                }
+            }
             Event::ReviewFailed {
                 message,
                 navigation_id,
@@ -562,12 +622,16 @@ path = {}
                         checks_generation > Some(initial_generation),
                         "explicit refresh did not publish checks"
                     );
+                    assert!(
+                        checked_cached_summary,
+                        "the refreshed discussion did not publish its SQLite rewrite"
+                    );
                     break;
                 }
             }
             _ => {}
         }
-        if opened_diff && refresh.is_none() {
+        if opened_diff && checked_summary && refresh.is_none() {
             if let (Some((id, _)), Some(at), Some(generation)) =
                 (&subject, discussion_at, checks_generation)
             {

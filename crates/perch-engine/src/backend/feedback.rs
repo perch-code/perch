@@ -328,9 +328,9 @@ async fn diagnose(
     // agy's sandbox reads only what it is given; the logs are the point.
     spec.read_dirs.push(crate::log_file::dir());
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
+    let env_cfg = crate::providers::agent_env_config(&ctx.config(), spec.backend)
         .resolve_async()
-        .await;
+        .await?;
     let run = match perch_agent::Run::spawn_with_env(spec, &env_cfg, events) {
         Ok(run) => Arc::new(run),
         Err(e) => return Err(crate::ask::spawn_failure(&e, backend)),
@@ -378,22 +378,16 @@ async fn diagnose(
 
 /// What redaction takes out on this machine.
 fn secrets(ctx: &Ctx) -> Secrets {
-    let mut exact: Vec<String> = std::env::vars()
-        .filter(|(name, value)| perch_agent::is_scrubbed_env(name) && value.len() >= 6)
-        .map(|(_, value)| value)
-        .collect();
+    let config = ctx.config();
+    let mut exact = configured_secrets(&config, std::env::vars_os());
+    exact.extend(perch_agent::recent_env_command_secrets());
+    exact.extend(
+        perch_http::recent_auth_secrets()
+            .iter()
+            .map(|secret| secret.expose().to_owned()),
+    );
     if let Some(session) = ctx.session() {
         exact.push(session.token);
-    }
-    let config = ctx.config();
-    exact.extend(
-        config
-            .resolved_forges()
-            .into_iter()
-            .filter_map(|p| p.auth.token),
-    );
-    if let Some(token) = config.token.clone() {
-        exact.push(token);
     }
     let home = home();
     let user = std::env::var("USER")
@@ -439,6 +433,60 @@ fn secrets(ctx: &Ctx) -> Secrets {
         repos,
         repo_paths,
     }
+}
+
+fn configured_secrets(
+    config: &perch_core::Config,
+    environ: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<String> {
+    let names = config
+        .forge_token_env()
+        .into_iter()
+        .chain(
+            config
+                .agent
+                .providers
+                .values()
+                .flat_map(|provider| provider.token_env.iter().cloned()),
+        )
+        .collect::<Vec<_>>();
+    let mut exact = Vec::new();
+    for (name, value) in environ {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            continue;
+        };
+        if names
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+            || perch_agent::is_sensitive_env(name)
+        {
+            exact.extend(
+                perch_agent::credential_values(value, true)
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+        }
+    }
+    exact.extend(
+        config
+            .resolved_forges()
+            .into_iter()
+            .filter_map(|forge| forge.auth.token),
+    );
+    exact.extend(config.token.iter().cloned());
+    for backend in perch_agent::Backend::ALL {
+        let env = crate::providers::agent_env_config(config, backend);
+        for (name, value) in &env.env {
+            if perch_agent::is_sensitive_env(name) {
+                exact.extend(
+                    perch_agent::credential_values(value, true)
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+    exact
 }
 
 fn add_repo_spellings(repos: &mut Vec<String>, key: &perch_core::RepoKey) {
@@ -998,6 +1046,20 @@ fn config_summary(path: &Path) -> Vec<String> {
 
 fn flatten(prefix: &str, value: &toml::Value, lines: &mut Vec<String>) {
     match value {
+        _ if prefix.split('.').any(|part| {
+            matches!(
+                part,
+                "token"
+                    | "token_command"
+                    | "header_command"
+                    | "headers_json_command"
+                    | "env"
+                    | "env_commands"
+            )
+        }) =>
+        {
+            lines.push(format!("{prefix}: set (not shown)"));
+        }
         toml::Value::Table(table) => {
             for (key, value) in table {
                 flatten(&format!("{prefix}.{key}"), value, lines);
@@ -1107,6 +1169,87 @@ mod tests {
             Some("1.97.0")
         );
         assert_eq!(version_number("none"), None);
+    }
+
+    #[test]
+    fn configured_gateway_credentials_are_scrubbed_without_corrupting_the_report() {
+        let config = perch_core::Config::parse(
+            r#"
+            [agent]
+            env_passthrough = ["CORP_HEADERS"]
+            [agent.env]
+            ANTHROPIC_CUSTOM_HEADERS = "Authorization: Bearer static-opaque\nX-Other: other-opaque"
+            NO_COLOR = "1"
+        "#,
+        )
+        .unwrap();
+        let environ = [
+            ("OPENAI_API_KEY".into(), "ambient-opaque".into()),
+            ("AnThRoPiC_Auth_ToKeN".into(), "claude-opaque".into()),
+            (
+                "corp_headers".into(),
+                "Authorization: Basic passthrough-opaque".into(),
+            ),
+        ];
+        let secrets = Secrets {
+            exact: configured_secrets(&config, environ.into_iter()),
+            home: Some("/home/fixture".into()),
+            ..Default::default()
+        };
+        let (clean, count) = feedback::redact("HTTP 401: exit 1 /home/fixture/log dev on: ambient-opaque claude-opaque static-opaque other-opaque passthrough-opaque", &secrets);
+        assert_eq!(count, 5);
+        assert_eq!(
+            clean,
+            "HTTP 401: exit 1 ~/log dev on: ‹redacted› ‹redacted› ‹redacted› ‹redacted› ‹redacted›"
+        );
+        assert_eq!(feedback::redact(&clean, &secrets), (clean, 0));
+    }
+
+    #[tokio::test]
+    async fn feedback_scrubs_custom_forge_and_gateway_secrets_and_omits_helper_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"
+            [forge.providers.lab]
+            kind = "gitlab"
+            host = "internal.example"
+            [forge.providers.lab.auth]
+            token = "private-static-value"
+            token_command = ["my-login", "private-helper-argument"]
+            token_env = ["PERCH_FEEDBACK_TEST_CUSTOM_NAME"]
+            [[repo]]
+            forge = "lab"
+            path = "team/private"
+            [agent.env_commands]
+            GATEWAY = ["printf", "private-dynamic-value"]
+        "#;
+        let config = perch_core::Config::parse(text).unwrap();
+        let named = [(
+            "PERCH_FEEDBACK_TEST_CUSTOM_NAME".into(),
+            "rotating-opaque-value".into(),
+        )];
+        let exact = configured_secrets(&config, named.into_iter());
+        assert!(exact.iter().any(|value| value == "rotating-opaque-value"));
+        let path = dir.path().join("test.toml");
+        std::fs::write(&path, text).unwrap();
+        let summary = config_summary(&path).join("\n");
+        for value in [
+            "private-helper-argument",
+            "private-static-value",
+            "private-dynamic-value",
+            "team/private",
+        ] {
+            assert!(!summary.contains(value));
+        }
+        let (ctx, _) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
+        ctx.replace_config(config);
+        let env =
+            crate::providers::agent_env_config(&ctx.config(), perch_agent::Backend::ClaudeCode);
+        env.resolve_async().await.unwrap();
+        let (clean, _) = feedback::redact(
+            "private-static-value private-dynamic-value internal.example/team/private",
+            &secrets(&ctx),
+        );
+        assert!(!clean.contains("private"));
     }
 
     #[test]

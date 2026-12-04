@@ -984,9 +984,13 @@ pub(super) async fn write_title_and_body(
         perch_agent::Mode::Ask,
     );
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
+    let env_cfg = match crate::providers::agent_env_config(&ctx.config(), spec.backend)
         .resolve_async()
-        .await;
+        .await
+    {
+        Ok(env) => env,
+        Err(error) => return DescriptionOutcome::Failed(error),
+    };
     let run = match perch_agent::Run::spawn_with_env(spec, &env_cfg, events) {
         Ok(run) => std::sync::Arc::new(run),
         Err(e) => return DescriptionOutcome::Failed(crate::ask::spawn_failure(&e, backend)),

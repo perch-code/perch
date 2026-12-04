@@ -3,7 +3,9 @@
 //! a window.
 
 use perch_core::Anchor;
-use perch_engine::ask::{backend_for, discover, first_prompt, load_display, run_spec, PromptInput};
+use perch_engine::ask::{
+    backend_for, discover_with_scrub, first_prompt, load_display, run_spec, PromptInput,
+};
 
 /// `perch --ask [--print-prompt] owner/repo#N [path:start-end] "question"`.
 ///
@@ -51,7 +53,8 @@ async fn ask(
     let id = RepoKey::parse_identity(full_name).map_err(|e| e.to_string())?;
 
     let mut config = perch_engine::repos::load_resolved_async().await;
-    for problem in discover(&mut config.agent).await {
+    let hard_scrub = config.forge_token_env();
+    for problem in discover_with_scrub(&mut config.agent, &hard_scrub).await {
         eprintln!("note: {problem}");
     }
     let (gh, git_token) = perch_engine::forges::github_for_cli(&config, &id)?;
@@ -278,7 +281,10 @@ async fn ask(
     read_dirs.extend(external_knowledge_dirs);
     spec.read_dirs = read_dirs;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let run = perch_agent::Run::spawn(spec, tx).map_err(|e| e.to_string())?;
+    let env = perch_engine::providers::agent_env_config(&config, backend)
+        .resolve_async()
+        .await?;
+    let run = perch_agent::Run::spawn_with_env(spec, &env, tx).map_err(|e| e.to_string())?;
 
     let mut answer = Vec::new();
     while let Some(event) = rx.recv().await {

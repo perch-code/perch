@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::Error;
@@ -206,6 +206,53 @@ impl Git {
         S: AsRef<OsStr>,
     {
         stdout(self.command_for_run(cwd, args).await, timeout).await
+    }
+
+    /// Read the start of a potentially large textual result. Stop and reap git
+    /// as soon as the byte budget is exhausted, even for a single long line.
+    pub async fn run_preview<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<String, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.command_for_run(Some(cwd), args).await;
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|e| Error::Spawn(e.to_string()))?;
+        tokio::time::timeout(timeout, async {
+            let stdout = child.stdout.take().expect("git stdout piped");
+            let mut bytes = Vec::new();
+            stdout
+                .take(max_bytes.saturating_add(1) as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| Error::Spawn(e.to_string()))?;
+            if bytes.len() > max_bytes {
+                let _ = child.kill().await;
+                return Ok(format!(
+                    "{}\n… (truncated)",
+                    String::from_utf8_lossy(&bytes[..max_bytes])
+                ));
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| Error::Spawn(e.to_string()))?;
+            if !status.success() {
+                return Err(Error::Git {
+                    status: status.code().unwrap_or(-1),
+                    stderr: "could not read repository history".into(),
+                });
+            }
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     /// Run git with a bounded stdin payload. This is used by `pack-objects`

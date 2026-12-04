@@ -350,14 +350,73 @@ token_command = ["gh", "auth", "token", "--hostname", "git.example.com"]
 
 ## Agent providers and corporate AI gateways
 
-Symmetric with `[forge.providers.<id>]`, you can pass gateway environment
-variables and dynamic header commands to built-in CLIs, or declare custom
-`[agent.providers.<id>]` entries (for single-shot OpenAI/Anthropic-compatible
-HTTP gateways used by `summary_provider`).
+Perch can send pull-request description rewrites to an OpenAI- or
+Anthropic-compatible HTTP gateway. Set `summary_provider` to the name of
+a gateway entry. Its `model` (or the first non-empty entry in `models`) is the default.
+Use `summary_model` to override it or `summary_model = "off"` to disable
+rewrites. Interactive Ask, Work, and Review sessions use their configured
+CLI backends. Custom adapter names other than `http_openai` and
+`http_anthropic` produce a configuration warning.
 
 ```toml
 [agent]
 summary_provider = "corp-http"
+
+[agent.providers.corp-http]
+adapter = "http_openai"
+base_url = "https://gateway.internal.example/openai/v1"
+model = "gpt-5"
+token_env = ["MY_GATEWAY_TOKEN"]
+token_command = ["company-auth", "token", "--service", "completion"]
+connect_timeout_secs = 10
+request_timeout_secs = 60
+```
+
+Perch checks the listed environment variables in order, then runs
+`token_command` if it still needs a token. The helper must be non-interactive
+and print the token to stdout. Configuring a token source makes authentication
+mandatory. Leave both fields out for a gateway that accepts anonymous requests
+or authenticates through mTLS. Connect and total request timeouts default to
+10 and 60 seconds. Prompt requests stay on the configured endpoint. A completion
+response can contain up to 2 MiB of decompressed JSON.
+
+OpenAI-compatible gateways receive `POST {base_url}/chat/completions` with
+`Authorization: Bearer`. Anthropic-compatible gateways receive `POST
+{base_url}/v1/messages` with `x-api-key`. A trailing `/v1` in an Anthropic
+base URL is used once. Either adapter accepts `auth_scheme = "bearer"` or
+`auth_scheme = "x-api-key"`. This example uses Bearer auth and a separate
+access header for a mounted Anthropic gateway. The TLS settings add private
+CA certificates to the normal trust store and present a client identity.
+
+```toml
+[agent.providers.corp-anthropic]
+adapter = "http_anthropic"
+base_url = "https://gateway.internal.example/anthropic"
+model = "claude-sonnet-4-6"
+auth_scheme = "bearer"
+token_env = ["MY_GATEWAY_TOKEN"]
+
+[agent.providers.corp-anthropic.access]
+header_name = "X-Gateway-Access"
+header_command = ["company-access", "session-token"]
+ttl_secs = 300
+
+[agent.providers.corp-anthropic.tls]
+ca_cert = "~/certs/company-ca.pem"
+client_cert = "~/certs/gateway-client.pem"
+client_key = "~/certs/gateway-client.key"
+```
+
+For multiple access headers, use `headers_json_command` with a helper that
+prints a JSON object mapping header names to values. Configure `client_cert`
+and `client_key` together. Configured gateways become available when Perch
+reloads Settings.
+
+For a Claude Code gateway connection, configure the backend environment
+variables and header commands in its own settings.
+
+```toml
+[agent]
 env_passthrough = ["MY_GATEWAY_TOKEN"]
 
 [agent.env]
@@ -365,14 +424,15 @@ ANTHROPIC_BASE_URL = "https://gateway.internal.example/anthropic"
 
 [agent.env_commands]
 ANTHROPIC_CUSTOM_HEADERS = ["my-access-helper", "--format", "headers"]
-
-[agent.providers.corp-http]
-adapter = "http_openai"             # http_openai | http_anthropic
-base_url = "https://gateway.internal.example/v1"
-model = "claude-sonnet-4-6"
-token_env = ["MY_GATEWAY_TOKEN"]
 ```
 
-Forge credentials (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, and
-`PERCH_GIT_TOKEN`) remain unconditionally scrubbed from every agent subprocess,
-even if listed in `env_passthrough` or `env_commands`.
+Perch runs the environment helpers concurrently, with a five-second timeout
+per helper, and caches successful results for up to one minute. A failed
+helper stops the run and reports which variable could not be resolved.
+After signing in again, reload the configuration to refresh the cached
+credentials, agent discovery, and usage information.
+
+Perch removes forge tokens from every agent subprocess, including names
+listed in a forge provider’s `auth.token_env` and built-in names such as
+`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, and `PERCH_GIT_TOKEN`.
+This also applies when a name appears in `env_passthrough` or `env_commands`.

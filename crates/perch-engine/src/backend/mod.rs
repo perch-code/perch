@@ -4643,17 +4643,34 @@ const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Ask every installed CLI for plan usage now and on a timer, and send the
 /// board on whenever it changes, by a poll or by a run.
-fn watch_usage(agent: &perch_github::AgentConfig, data_root: &Path, events: &EventSender<Event>) {
-    let installed =
-        |binary: &str, models: &[String]| (!models.is_empty()).then(|| PathBuf::from(binary));
-    perch_agent::usage::keep_fresh(perch_agent::usage::Poll {
-        claude: installed(&agent.binary, &agent.models),
-        codex: installed(&agent.codex.binary, &agent.codex.models),
-        gemini: installed(&agent.gemini.binary, &agent.gemini.models),
+fn usage_poll(config: &Config, data_root: &Path) -> perch_agent::usage::Poll {
+    let agent = &config.agent;
+    let installed = |backend: perch_agent::Backend, models: &[String]| {
+        (!models.is_empty()).then(|| {
+            (
+                PathBuf::from(agent.binary_for(backend.name())),
+                crate::providers::agent_env_config(config, backend),
+            )
+        })
+    };
+    perch_agent::usage::Poll {
+        claude: installed(perch_agent::Backend::ClaudeCode, &agent.models),
+        codex: installed(perch_agent::Backend::Codex, &agent.codex.models),
+        gemini: installed(perch_agent::Backend::Gemini, &agent.gemini.models),
         cwd: data_root.to_path_buf(),
         every: USAGE_POLL_INTERVAL,
         plans: Some(data_root.join("agent-plans.json")),
-    });
+    }
+}
+
+fn watch_usage(
+    config: &Config,
+    data_root: &Path,
+    events: &EventSender<Event>,
+    settings: &settings::Held,
+) {
+    let poll = perch_agent::usage::keep_fresh(usage_poll(config, data_root));
+    let _ = settings.usage.set(poll);
     let mut board = perch_agent::usage::subscribe();
     let events = events.clone();
     tokio::spawn(async move {
@@ -4672,24 +4689,23 @@ fn watch_usage(agent: &perch_github::AgentConfig, data_root: &Path, events: &Eve
 /// What each agent's CLI says it can do as a native reviewer.
 async fn detect_review_capabilities(
     agent: &perch_github::AgentConfig,
+    hard_scrub: &[String],
 ) -> Vec<perch_agent::ReviewCapability> {
+    let detect = |backend: perch_agent::Backend| async move {
+        let config = crate::providers::agent_env_with_scrub(agent, backend, hard_scrub);
+        perch_agent::detect_review_capability_with_env(
+            backend,
+            Path::new(agent.binary_for(backend.name())),
+            &config,
+        )
+        .await
+    };
+    let [claude, codex, gemini, opencode] = perch_agent::Backend::ALL;
     let (claude, codex, gemini, opencode) = tokio::join!(
-        perch_agent::detect_review_capability(
-            perch_agent::Backend::ClaudeCode,
-            Path::new(&agent.binary),
-        ),
-        perch_agent::detect_review_capability(
-            perch_agent::Backend::Codex,
-            Path::new(&agent.codex.binary),
-        ),
-        perch_agent::detect_review_capability(
-            perch_agent::Backend::Gemini,
-            Path::new(&agent.gemini.binary),
-        ),
-        perch_agent::detect_review_capability(
-            perch_agent::Backend::OpenCode,
-            Path::new(&agent.opencode.binary)
-        ),
+        detect(claude),
+        detect(codex),
+        detect(gemini),
+        detect(opencode)
     );
     vec![claude, codex, gemini, opencode]
 }
@@ -4855,9 +4871,10 @@ async fn run(
     // cache, and the sidebar should not wait for a picker.
     let agents = {
         let mut agent = config.agent.clone();
+        let hard_scrub = config.forge_token_env();
         let events = events.clone();
         tokio::spawn(async move {
-            for problem in crate::ask::discover(&mut agent).await {
+            for problem in crate::ask::discover_with_scrub(&mut agent, &hard_scrub).await {
                 tracing::warn!(%problem, "agent discovery");
             }
             tracing::info!(
@@ -4992,9 +5009,9 @@ async fn run(
     if let Ok(agent) = agents.await {
         config.agent = agent;
     }
-    watch_usage(&config.agent, &data_root, &events);
+    watch_usage(&config, &data_root, &events, &settings);
     let review_capabilities = Arc::new(std::sync::RwLock::new(Arc::new(
-        detect_review_capabilities(&config.agent).await,
+        detect_review_capabilities(&config.agent, &config.forge_token_env()).await,
     )));
     let review_snapshots = Arc::new(ReviewSnapshotStore::new(data_root.clone()));
     let config = Arc::new(config);
@@ -5005,6 +5022,9 @@ async fn run(
     );
     let _ = hub.runs.set(run_manager.clone());
     let ctx = Ctx {
+        rewrites: Arc::new(std::sync::Mutex::new(
+            description_rewrite::RewriteState::new(&config.agent, &run_manager),
+        )),
         session: Arc::new(std::sync::RwLock::new(session)),
         forges: Default::default(),
         credentials: Arc::new(Credentials {
@@ -7501,6 +7521,7 @@ struct Ctx {
     /// Behind a lock because a poll that finds the token rotated swaps in
     /// a new client, and every task holding a `Ctx` should see it.
     session: Arc<std::sync::RwLock<Option<Session>>>,
+    rewrites: Arc<std::sync::Mutex<description_rewrite::RewriteState>>,
     /// Multi-forge registry covering GitHub, GitLab, and Bitbucket providers.
     forges: Arc<std::sync::RwLock<ForgeState>>,
     /// How a token is looked for again and a client made from it.
@@ -7753,7 +7774,7 @@ impl Ctx {
 
     /// Replace config and any clients whose credentials or endpoints changed.
     /// Returns whether the registry and its auth probes were refreshed.
-    fn replace_config(&self, config: Config) -> bool {
+    fn take_up_config(&self, config: Config, explicit_reload: bool) -> bool {
         let mut state = self.forges.write().unwrap_or_else(|p| p.into_inner());
         let mut current = self.config.write().unwrap_or_else(|p| p.into_inner());
         let changed_forges = current.repo != config.repo
@@ -7768,6 +7789,11 @@ impl Ctx {
             // The same account can now own a different set of inbox rows.
             state.invalidate_validator();
         }
+        let interrupted_rewrites = self
+            .rewrites
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reload(&previous, &next, explicit_reload, &self.runs);
         *current = next.clone();
         if changed_forges {
             self.rebuild_forges(&mut state, &next, false);
@@ -7775,11 +7801,17 @@ impl Ctx {
         let validator = state.validator_pending.clone();
         drop(current);
         drop(state);
+        description_rewrite::restart(self, interrupted_rewrites);
         if changed_forges {
             self.reconcile_notification_routes(&previous, &next);
             self.clear_poll_validator(&validator);
         }
         changed_forges
+    }
+
+    #[cfg(test)]
+    fn replace_config(&self, config: Config) -> bool {
+        self.take_up_config(config, false)
     }
 
     fn public_credentials_changed(previous: &Config, next: &Config) -> bool {
@@ -7798,7 +7830,14 @@ impl Ctx {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut config = (**guard).clone();
         config.agent = agent;
+        let interrupted = self
+            .rewrites
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reload(&guard, &config, false, &self.runs);
         *guard = Arc::new(config);
+        drop(guard);
+        description_rewrite::restart(self, interrupted);
     }
 
     fn review_capabilities(&self) -> Arc<Vec<perch_agent::ReviewCapability>> {
@@ -22810,7 +22849,14 @@ async fn execute_question(
     mut spec: perch_agent::RunSpec,
     admission: runs::Admission,
 ) {
-    let Some(lease) = ctx.runs.start(admission).await else {
+    let env_config = crate::providers::agent_env_config(&ctx.config(), spec.backend);
+    let Some(lease) = ctx
+        .runs
+        .start_cli(admission, &env_config, || {
+            crate::providers::agent_env_config(&ctx.config(), spec.backend) == env_config
+        })
+        .await
+    else {
         ctx.send_threads(&item_id);
         send_agent_runs(ctx, 50);
         return;
@@ -22835,58 +22881,64 @@ async fn execute_question(
         None
     };
     let sandboxed = spec.sandbox;
-    let spawned = match crate::ask::host_refusal(
-        spec.backend,
-        spec.sandbox,
-        matches!(spec.mode, perch_agent::Mode::Work(_)),
-    ) {
-        Some(why) => Err(perch_agent::Error::Refused(why)),
-        None => {
-            let external_dirs = recheck_external_knowledge_dirs(ctx, &run, &mut spec).await;
-            let archive = (spec.backend == perch_agent::Backend::OpenCode)
-                .then(|| recorded_knowledge_dir(ctx, &run.id))
-                .flatten()
-                .filter(|dir| spec.read_dirs.contains(dir));
-            if archive.is_some()
-                || (!external_dirs.is_empty()
-                    && matches!(
-                        spec.backend,
-                        perch_agent::Backend::OpenCode | perch_agent::Backend::Gemini
+    let spawned = async {
+        let env_cfg = env_config
+            .resolve_async()
+            .await
+            .map_err(perch_agent::Error::Refused)?;
+        match crate::ask::host_refusal(
+            spec.backend,
+            spec.sandbox,
+            matches!(spec.mode, perch_agent::Mode::Work(_)),
+        ) {
+            Some(why) => Err(perch_agent::Error::Refused(why)),
+            None => {
+                let external_dirs = recheck_external_knowledge_dirs(ctx, &run, &mut spec).await;
+                let archive = (spec.backend == perch_agent::Backend::OpenCode)
+                    .then(|| recorded_knowledge_dir(ctx, &run.id))
+                    .flatten()
+                    .filter(|dir| spec.read_dirs.contains(dir));
+                if crate::providers::agent_env_config(&ctx.config(), spec.backend) != env_config {
+                    Err(perch_agent::Error::Refused(
+                        "The agent environment changed while the run was queued. Start it again."
+                            .into(),
                     ))
-            {
-                let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
-                    .resolve_async()
-                    .await;
-                match perch_agent::Run::spawn_with_env(spec.clone(), &env_cfg, tx.clone()) {
-                    Err(perch_agent::Error::Refused(_)) => {
-                        // A source may have changed since preflight.
-                        spec.read_dirs.retain(|path| {
-                            archive.as_ref() != Some(path) && !external_dirs.contains(path)
-                        });
-                        if let Some(system) = spec.system.as_mut() {
-                            if let Some(dir) = &archive {
-                                crate::ask::omit_knowledge_framing(system, dir);
+                } else if archive.is_some()
+                    || (!external_dirs.is_empty()
+                        && matches!(
+                            spec.backend,
+                            perch_agent::Backend::OpenCode | perch_agent::Backend::Gemini
+                        ))
+                {
+                    match perch_agent::Run::spawn_with_env(spec.clone(), &env_cfg, tx.clone()) {
+                        Err(perch_agent::Error::Refused(_)) => {
+                            // A source may have changed since preflight.
+                            spec.read_dirs.retain(|path| {
+                                archive.as_ref() != Some(path) && !external_dirs.contains(path)
+                            });
+                            if let Some(system) = spec.system.as_mut() {
+                                if let Some(dir) = &archive {
+                                    crate::ask::omit_knowledge_framing(system, dir);
+                                }
+                                crate::ask::omit_external_knowledge_framing(system, &external_dirs);
                             }
-                            crate::ask::omit_external_knowledge_framing(system, &external_dirs);
+                            trim_run_knowledge_grants(
+                                ctx,
+                                &run.id,
+                                archive.is_some() && spec.resume.is_none(),
+                                &[],
+                            );
+                            perch_agent::Run::spawn_with_env(spec, &env_cfg, tx)
                         }
-                        trim_run_knowledge_grants(
-                            ctx,
-                            &run.id,
-                            archive.is_some() && spec.resume.is_none(),
-                            &[],
-                        );
-                        perch_agent::Run::spawn_with_env(spec, &env_cfg, tx)
+                        spawned => spawned,
                     }
-                    spawned => spawned,
+                } else {
+                    perch_agent::Run::spawn_with_env(spec, &env_cfg, tx)
                 }
-            } else {
-                let env_cfg = crate::providers::agent_env_config(&ctx.config().agent, spec.backend)
-                    .resolve_async()
-                    .await;
-                perch_agent::Run::spawn_with_env(spec, &env_cfg, tx)
             }
         }
-    };
+    }
+    .await;
     let handle = match spawned {
         Ok(handle) => handle,
         Err(error) => {
@@ -26282,7 +26334,7 @@ mod tests {
     }
 
     /// `serve_by_method`, told what each request sent as well.
-    fn serve_by_body(
+    pub(super) fn serve_by_body(
         answer: impl Fn(&str, &str, &[String], &str) -> (&'static str, String) + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -26396,6 +26448,9 @@ mod tests {
         let test_github = Arc::new(GitHub::with_base_uri("token", base).unwrap());
         let (test_registry, _) = crate::forges::build_registry(&config, Some(test_github.clone()));
         let ctx = Ctx {
+            rewrites: Arc::new(std::sync::Mutex::new(
+                description_rewrite::RewriteState::new(&config.agent, &runs),
+            )),
             session: Arc::new(std::sync::RwLock::new(Some(Session {
                 github: test_github,
                 token: "token".into(),
@@ -35395,7 +35450,7 @@ read eof || true
         feedback::file(
             &ctx,
             "RA failed",
-            &format!("my token is {token}"),
+            &format!("found {token}"),
             crate::feedback::FeedbackKind::Bug,
             None,
         )
@@ -35405,7 +35460,7 @@ read eof || true
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                Event::FeedbackCaught { preview, count: 1, .. } if preview == "my token is ‹redacted›"
+                Event::FeedbackCaught { preview, count: 1, .. } if preview == "found ‹redacted›"
             )),
             "{events:?}"
         );

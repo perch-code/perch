@@ -124,6 +124,7 @@ pub(super) struct Held {
     /// Counts the discoveries started, so a slow one doesn't land over one
     /// started after it.
     discovery: AtomicU64,
+    pub(super) usage: std::sync::OnceLock<perch_agent::usage::UsagePoller>,
     /// Wake the command loop when an account or the polling interval changes.
     poll_schedule: tokio::sync::Notify,
     /// The app's check of each read, as startup ran it.
@@ -154,6 +155,7 @@ impl Held {
             warnings: std::sync::Mutex::new(warnings.iter().cloned().collect()),
             last: std::sync::Mutex::new(sent),
             discovery: AtomicU64::new(0),
+            usage: Default::default(),
             poll_schedule: tokio::sync::Notify::new(),
             check,
         }
@@ -162,6 +164,12 @@ impl Held {
     /// Ready when the current account schedules need a new deadline.
     pub(super) fn poll_schedule_changed(&self) -> tokio::sync::futures::Notified<'_> {
         self.poll_schedule.notified()
+    }
+
+    fn refresh_usage(&self, config: &Config, data_root: &Path) {
+        if let Some(usage) = self.usage.get() {
+            usage.reconfigure(super::usage_poll(config, data_root));
+        }
     }
 
     fn stamp(&self) -> Option<Stamp> {
@@ -185,16 +193,13 @@ impl Held {
             .clone()
     }
 
-    /// Put the file's new `[agent]` in place. Says whether a binary or a
-    /// model list changed, which discovery has to look at again.
-    fn swap_file_agent(&self, agent: &AgentConfig) -> bool {
+    /// Replace the source settings, retaining the binary names the last discovery used.
+    fn swap_file_agent(&self, agent: &AgentConfig) -> AgentConfig {
         let mut held = self
             .file_agent
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = needs_discovery(&held, agent);
-        *held = agent.clone();
-        changed
+        std::mem::replace(&mut *held, agent.clone())
     }
 
     /// The warnings in `all` the last read didn't give. They become the
@@ -266,7 +271,12 @@ impl Held {
 /// tables: a binary or a model list changed. The model, effort, run
 /// limit and sandbox are patched onto what discovery found instead.
 fn needs_discovery(before: &AgentConfig, after: &AgentConfig) -> bool {
-    before.binary != after.binary
+    let env_changed = perch_agent::Backend::ALL.into_iter().any(|backend| {
+        crate::providers::agent_env_with_scrub(before, backend, &[])
+            != crate::providers::agent_env_with_scrub(after, backend, &[])
+    });
+    env_changed
+        || before.binary != after.binary
         || before.models != after.models
         || before.codex.binary != after.codex.binary
         || before.codex.models != after.codex.models
@@ -274,45 +284,66 @@ fn needs_discovery(before: &AgentConfig, after: &AgentConfig) -> bool {
         || before.gemini.models != after.gemini.models
         || before.opencode.binary != after.opencode.binary
         || before.opencode.models != after.opencode.models
-        || before.opencode.respect_user_config != after.opencode.respect_user_config
-        || before.opencode.env != after.opencode.env
-        || before.opencode.env_passthrough != after.opencode.env_passthrough
-        || before.opencode.env_commands != after.opencode.env_commands
 }
 
 /// What discovery found, with the file's own model, per-agent effort, run
 /// limits and sandbox switches.
-fn patched(discovered: &AgentConfig, file: &AgentConfig) -> AgentConfig {
+fn patched(discovered: &AgentConfig, file: &AgentConfig, previous: &AgentConfig) -> AgentConfig {
     let mut agent = file.clone();
-    agent.binary.clone_from(&discovered.binary);
-    agent.binary_version.clone_from(&discovered.binary_version);
-    agent.models.clone_from(&discovered.models);
-    agent.codex.binary.clone_from(&discovered.codex.binary);
-    agent
-        .codex
-        .binary_version
-        .clone_from(&discovered.codex.binary_version);
-    agent.codex.models.clone_from(&discovered.codex.models);
-    agent.codex.efforts.clone_from(&discovered.codex.efforts);
-    agent.gemini.binary.clone_from(&discovered.gemini.binary);
-    agent
-        .gemini
-        .binary_version
-        .clone_from(&discovered.gemini.binary_version);
-    agent.gemini.models.clone_from(&discovered.gemini.models);
-    agent.gemini.efforts.clone_from(&discovered.gemini.efforts);
-    agent
-        .opencode
-        .binary
-        .clone_from(&discovered.opencode.binary);
-    agent
-        .opencode
-        .binary_version
-        .clone_from(&discovered.opencode.binary_version);
-    agent
-        .opencode
-        .models
-        .clone_from(&discovered.opencode.models);
+    // Discovery may have resolved a command name to an absolute path. Keep
+    // that result only as long as the file still requests the same binary.
+    // A replacement may have different credentials, models and capabilities.
+    if file.binary == previous.binary {
+        agent.binary.clone_from(&discovered.binary);
+        agent.binary_version.clone_from(&discovered.binary_version);
+        agent.models.clone_from(&discovered.models);
+    } else {
+        agent.binary_version = None;
+        agent.models.clear();
+    }
+    if file.codex.binary == previous.codex.binary {
+        agent.codex.binary.clone_from(&discovered.codex.binary);
+        agent
+            .codex
+            .binary_version
+            .clone_from(&discovered.codex.binary_version);
+        agent.codex.models.clone_from(&discovered.codex.models);
+        agent.codex.efforts.clone_from(&discovered.codex.efforts);
+    } else {
+        agent.codex.binary_version = None;
+        agent.codex.models.clear();
+        agent.codex.efforts.clear();
+    }
+    if file.gemini.binary == previous.gemini.binary {
+        agent.gemini.binary.clone_from(&discovered.gemini.binary);
+        agent
+            .gemini
+            .binary_version
+            .clone_from(&discovered.gemini.binary_version);
+        agent.gemini.models.clone_from(&discovered.gemini.models);
+        agent.gemini.efforts.clone_from(&discovered.gemini.efforts);
+    } else {
+        agent.gemini.binary_version = None;
+        agent.gemini.models.clear();
+        agent.gemini.efforts.clear();
+    }
+    if file.opencode.binary == previous.opencode.binary {
+        agent
+            .opencode
+            .binary
+            .clone_from(&discovered.opencode.binary);
+        agent
+            .opencode
+            .binary_version
+            .clone_from(&discovered.opencode.binary_version);
+        agent
+            .opencode
+            .models
+            .clone_from(&discovered.opencode.models);
+    } else {
+        agent.opencode.binary_version = None;
+        agent.opencode.models.clear();
+    }
     crate::ask::settle_model(&mut agent);
     agent
 }
@@ -394,9 +425,11 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
     (held.check)(&mut file);
 
     let before = ctx.config();
-    let rediscover = held.swap_file_agent(&file.agent);
+    let previous_agent = held.swap_file_agent(&file.agent);
+    let rediscover = needs_discovery(&previous_agent, &file.agent)
+        || before.forge_token_env() != file.forge_token_env();
     let mut running = file.clone();
-    running.agent = patched(&before.agent, &file.agent);
+    running.agent = patched(&before.agent, &file.agent, &previous_agent);
     // Compare the source configuration, independent of agent binaries and
     // models discovered since launch. A touch also reloads external files.
     let explicit_reload = held
@@ -410,7 +443,14 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
                 .map(|previous| **previous == file)
         })
         .unwrap_or(*before == running);
-    let forges_changed = ctx.replace_config(running.clone());
+    if explicit_reload {
+        perch_agent::AgentEnvConfig::clear_command_cache();
+        if let Some(usage) = held.usage.get() {
+            usage.refresh();
+        }
+    }
+    held.refresh_usage(&running, ctx.preparer.store().root());
+    let forges_changed = ctx.take_up_config(running.clone(), explicit_reload);
     if explicit_reload || (forges_changed && Ctx::public_credentials_changed(&before, &running)) {
         super::resolve_public_session(ctx, true).await;
     }
@@ -467,8 +507,8 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
             }
         });
     }
-    if rediscover {
-        discover_again(ctx, file.agent.clone());
+    if rediscover || explicit_reload {
+        discover_again(ctx, file.agent.clone(), file.forge_token_env());
     } else {
         ctx.look_at_host();
     }
@@ -495,20 +535,21 @@ fn scanned(config: &Config) -> BTreeSet<(Option<String>, Option<PathBuf>, Option
 /// found in place unless a newer discovery has started meanwhile. The
 /// file's model, effort and run limit are read when it lands, since they
 /// may have changed while it ran.
-fn discover_again(ctx: &Ctx, mut agent: AgentConfig) {
+fn discover_again(ctx: &Ctx, mut agent: AgentConfig, hard_scrub: Vec<String>) {
     let generation = ctx.settings.discovery.fetch_add(1, Ordering::SeqCst) + 1;
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        for problem in crate::ask::discover(&mut agent).await {
+        for problem in crate::ask::discover_with_scrub(&mut agent, &hard_scrub).await {
             tracing::warn!(%problem, "agent discovery");
         }
-        let capabilities = detect_review_capabilities(&agent).await;
+        let capabilities = detect_review_capabilities(&agent, &hard_scrub).await;
         let held = ctx.settings.clone();
         let _turn = held.turn.lock().await;
         if held.discovery.load(Ordering::SeqCst) != generation {
             return;
         }
-        let agent = patched(&agent, &held.file_agent());
+        let file_agent = held.file_agent();
+        let agent = patched(&agent, &file_agent, &file_agent);
         tracing::info!(
             claude = %agent.binary,
             codex = ?agent.codex.models,
@@ -526,6 +567,7 @@ fn discover_again(ctx: &Ctx, mut agent: AgentConfig) {
             );
         }
         ctx.replace_agent(agent.clone());
+        held.refresh_usage(&ctx.config(), ctx.preparer.store().root());
         ctx.set_review_capabilities(capabilities);
         let _ = ctx.events.send(Event::AgentConfig(agent));
         ctx.look_at_host();
@@ -535,6 +577,240 @@ fn discover_again(ctx: &Ctx, mut agent: AgentConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reloading_unchanged_settings_recovers_an_agent_after_gateway_login() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
+        let binary = dir.path().join("claude");
+        let login = dir.path().join("login");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+echo "$GATEWAY"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            format!(
+                r#"
+            [agent]
+            binary = {binary:?}
+            models = ["summary"]
+            [agent.env_commands]
+            GATEWAY = ["cat", {login:?}]
+            [agent.codex]
+            binary = "/missing-codex"
+            [agent.opencode]
+            binary = "/missing-opencode"
+            [agent.gemini]
+            binary = "/missing-agy"
+        "#
+            ),
+        )
+        .unwrap();
+        for expected in [None, Some("first"), Some("rotated")] {
+            if let Some(token) = expected {
+                std::fs::write(&login, token).unwrap();
+            }
+            take_up_whole_config(&ctx, &file).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let discovered = events.try_iter().any(|event| match event {
+                        Event::AgentConfig(agent) => {
+                            agent.binary_version.as_deref() == expected
+                                && agent.models.is_empty() == expected.is_none()
+                        }
+                        _ => false,
+                    });
+                    if discovered {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn usage_reload_replaces_the_running_cli_and_its_gateway() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Usage and saved plan names are process-wide, as they are in the daemon.
+        // Isolate this daemon's board from other backend tests polling their fakes.
+        const FIXTURE: &str = "PERCH_TEST_ISOLATED_USAGE_RELOAD";
+        if std::env::var_os(FIXTURE).is_none() {
+            let test = std::thread::current().name().unwrap().to_owned();
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(FIXTURE, "1")
+                .output()
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = |account: &str| {
+            let binary = root.join(account);
+            let script = r#"#!/bin/sh
+if test "$1" = auth; then
+    echo '{}'
+    exit
+fi
+if test "$2" != /usage; then
+    touch run-started
+    while ! test -f release; do sleep 0.02; done
+    echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.11}}}}'
+    echo '{"type":"result","subtype":"success","result":"done"}'
+    exit
+fi
+printf '%s %s\n' "$GATEWAY_ENDPOINT" "$GATEWAY_ACCOUNT" >> "${0}.seen"
+if test "${0##*/}" = old; then
+    while ! test -f release; do sleep 0.02; done
+    percent=11
+else
+    while ! test -f release-new; do sleep 0.02; done
+    percent=88
+fi
+printf '{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":%s}]}}}\n' "$percent"
+"#;
+            std::fs::write(&binary, script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut cfg = Config::default();
+            cfg.agent.binary = binary.to_str().unwrap().to_owned();
+            cfg.agent.models = vec!["model".into()];
+            cfg.agent.codex.models.clear();
+            cfg.agent.gemini.models.clear();
+            cfg.agent
+                .env
+                .insert("GATEWAY_ENDPOINT".into(), format!("{account}.example"));
+            cfg.agent.env_commands.insert(
+                "GATEWAY_ACCOUNT".into(),
+                vec!["printf".into(), account.into()],
+            );
+            cfg
+        };
+        let old = config("old");
+        let new = config("new");
+        let held = Held::new(None, old.agent.clone(), &[], None, |_| {});
+        let (events, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let sender = super::super::EventSender::to_sink(move |_, event| {
+            if let Event::Usage(board) = event {
+                let _ = events.send(board);
+            }
+        });
+        super::super::watch_usage(&old, root, &sender, &held);
+        let backend = perch_agent::Backend::ClaudeCode;
+        let env = crate::providers::agent_env_config(&old, backend)
+            .resolve_async()
+            .await
+            .unwrap();
+        let (run_events, _run_events) = tokio::sync::mpsc::unbounded_channel();
+        let old_run = perch_agent::Run::spawn_with_env(
+            perch_agent::RunSpec {
+                backend,
+                binary: old.agent.binary.clone().into(),
+                model: "model".into(),
+                effort: None,
+                cwd: root.into(),
+                prompt: "fixture".into(),
+                system: None,
+                resume: None,
+                mode: perch_agent::Mode::Ask,
+                read_dirs: vec![],
+                sandbox: true,
+            },
+            &env,
+            run_events,
+        )
+        .unwrap();
+        let started = root.join("old.seen");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.exists() || !root.join("run-started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut old_usage = perch_agent::usage::from_claude_report(&serde_json::json!({
+            "usage_report": {"rate_limits": {"limits": []}}
+        }))
+        .unwrap();
+        old_usage.plan = Some("Old".into());
+        perch_agent::usage::record(perch_agent::Backend::ClaudeCode, old_usage, true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !reports
+                .recv()
+                .await
+                .unwrap()
+                .claude
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.plan.as_deref() == Some("Old"))
+            {}
+        })
+        .await
+        .unwrap();
+        let mut pending = new.clone();
+        pending.agent = patched(&old.agent, &new.agent, &held.swap_file_agent(&new.agent));
+        assert_eq!(pending.agent.binary, new.agent.binary);
+        assert!(pending.agent.models.is_empty());
+        held.refresh_usage(&pending, root);
+        held.refresh_usage(&new, root);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reports.recv().await.unwrap().claude != Default::default() {}
+        })
+        .await
+        .unwrap();
+        let plans: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("agent-plans.json")).unwrap()).unwrap();
+        assert!(plans["claude"].is_null());
+        std::fs::write(root.join("release-new"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let board = reports.recv().await.unwrap();
+                if let Some(usage) = board.claude.usage {
+                    assert_eq!(usage.plan, None);
+                    assert_eq!(usage.windows[0].used_percent, 88.0);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(root.join("release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), old_run.wait())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), reports.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(started).unwrap(),
+            "old.example old\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("new.seen")).unwrap(),
+            "new.example new\n"
+        );
+    }
 
     #[test]
     fn reload_keeps_discovery_and_applies_provider_and_gateway_settings() {
@@ -573,7 +849,7 @@ mod tests {
                 "{option}"
             );
         }
-        let actual = patched(&discovered, &file);
+        let actual = patched(&discovered, &file, &file);
         file.codex.binary = discovered.codex.binary;
         file.codex.models = discovered.codex.models;
         assert_eq!(actual, file);

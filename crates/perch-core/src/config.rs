@@ -99,6 +99,9 @@ pub struct ForgeSection {
     /// Keep credential ownership when sending a config with its static tokens redacted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     private_auth: BTreeSet<String>,
+    /// Secret variable names still belong to a forge even when its declaration is invalid.
+    #[serde(skip)]
+    rejected_token_env: BTreeSet<String>,
     /// A rejected account still occupies its host and the routes it claimed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) rejected_routes: BTreeMap<String, RejectedRoutes>,
@@ -537,9 +540,95 @@ pub struct AgentProviderConfig {
     pub sandbox: Option<bool>,
     pub respect_user_config: bool,
     pub token_env: Vec<String>,
+    pub token_command: Vec<String>,
+    /// "bearer" or "x-api-key"; defaults to the dialect's native header.
+    pub auth_scheme: Option<String>,
+    pub access: Option<ForgeAccessConfig>,
+    pub tls: Option<ForgeTlsConfig>,
+    pub connect_timeout_secs: Option<u64>,
+    pub request_timeout_secs: Option<u64>,
     pub env_passthrough: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_commands: BTreeMap<String, Vec<String>>,
+}
+
+impl AgentProviderConfig {
+    pub fn gateway_models(&self) -> impl Iterator<Item = &str> {
+        self.model
+            .iter()
+            .chain(&self.models)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn gateway_model(&self) -> Option<&str> {
+        self.gateway_models().next()
+    }
+
+    /// Validate the gateway before enabling the provider or sending a prompt.
+    pub fn gateway_base_url(&self) -> Result<url::Url, &'static str> {
+        let base = self.base_url.as_deref().unwrap_or_default().trim();
+        let url = url::Url::parse(base).map_err(|_| "base_url must be an absolute HTTP(S) URL")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("base_url must be an HTTP(S) URL without credentials, query, or fragment");
+        }
+        if self.gateway_model().is_none() {
+            return Err("a non-empty model or models entry is required");
+        }
+        if self
+            .auth_scheme
+            .as_deref()
+            .is_some_and(|scheme| !matches!(scheme, "bearer" | "x-api-key"))
+        {
+            return Err("auth_scheme must be bearer or x-api-key");
+        }
+        if self.connect_timeout_secs == Some(0) || self.request_timeout_secs == Some(0) {
+            return Err("HTTP timeouts must be positive");
+        }
+        if self
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_cert.is_some() != tls.client_key.is_some())
+        {
+            return Err("client_cert and client_key must be configured together");
+        }
+        if self
+            .token_env
+            .iter()
+            .any(|name| name.is_empty() || name.contains(['=', '\0']))
+        {
+            return Err("token_env must contain valid environment variable names");
+        }
+        let invalid_command = |args: &[String]| {
+            args.first()
+                .is_some_and(|program| program.trim().is_empty() || program.contains('\0'))
+        };
+        if invalid_command(&self.token_command) {
+            return Err("token_command requires a non-empty executable");
+        }
+        if let Some(access) = &self.access {
+            if invalid_command(&access.header_command)
+                || invalid_command(&access.headers_json_command)
+            {
+                return Err("access header commands require a non-empty executable");
+            }
+            if let Some(name) = &access.header_name {
+                http::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| "invalid access.header_name")?;
+            }
+            match (access.header_name.is_some(), access.header_command.is_empty(), access.headers_json_command.is_empty()) {
+                (true, false, true) | (false, true, false) => (),
+                _ => return Err("access requires either header_name and header_command, or headers_json_command"),
+            }
+        }
+        Ok(url)
+    }
 }
 
 /// The second backend. Absent from an old file is the usual case: the
@@ -1868,6 +1957,19 @@ pub struct DeclaredRepo {
 }
 
 impl Config {
+    /// Environment variables reserved for forge credentials in child processes.
+    pub fn forge_token_env(&self) -> Vec<String> {
+        self.forge
+            .providers
+            .values()
+            .flat_map(|provider| &provider.auth.token_env)
+            .chain(&self.forge.rejected_token_env)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// The hosts whose remotes name a GitHub repository: github.com, and
     /// the enterprise host when the file names one.
     /// Where a repository added by its name is cloned, with `~` read as
@@ -2298,6 +2400,10 @@ impl Config {
                 "http_openai" | "http_anthropic"
             ) {
                 c.warnings.push(format!("config.toml: [agent.providers.{id}] adapter {:?} is not implemented for custom providers", entry.adapter));
+            } else if let Err(problem) = entry.gateway_base_url() {
+                c.warnings.push(format!(
+                    "config.toml: [agent.providers.{id}] is unavailable: {problem}"
+                ));
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -2434,6 +2540,9 @@ impl Config {
                                 .map(|owner| owner.to_ascii_lowercase()),
                         );
                     }
+                    self.forge
+                        .rejected_token_env
+                        .extend(provider.auth.token_env);
                     self.forge.skipped_providers.push((raw_id, host));
                     continue;
                 }

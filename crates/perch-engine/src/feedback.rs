@@ -420,7 +420,7 @@ pub fn title_from(text: &str) -> String {
 }
 
 /// What the redaction takes out, beside the patterns it always looks for.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Secrets {
     /// Values never to publish: the token, and every secret-looking
     /// variable in Perch's environment.
@@ -472,36 +472,7 @@ fn email_pattern() -> &'static Regex {
 /// how many values were replaced; `$HOME` turning into `~` isn't counted,
 /// since nothing is hidden by it.
 pub fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
-    let mut out = text.to_string();
-    let mut count = 0;
-
-    let mut exact: Vec<&String> = secrets.exact.iter().filter(|v| v.len() >= 6).collect();
-    // The longest first, so a value holding another goes whole.
-    exact.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    for value in exact {
-        count += replace_all(&mut out, value, REDACTED);
-    }
-
-    for pattern in token_patterns() {
-        let found = pattern.find_iter(&out).count();
-        if found > 0 {
-            out = pattern.replace_all(&out, REDACTED).into_owned();
-            count += found;
-        }
-    }
-    let found = header_pattern().captures_iter(&out).count();
-    if found > 0 {
-        out = header_pattern()
-            .replace_all(&out, |caps: &regex::Captures| {
-                if caps[2].contains(REDACTED) {
-                    caps[0].to_string()
-                } else {
-                    format!("{}{REDACTED}", &caps[1])
-                }
-            })
-            .into_owned();
-        count += found;
-    }
+    let (mut out, mut count) = redact_credentials_and_emails(text, &secrets.exact);
 
     let mut paths: Vec<&String> = secrets.repo_paths.iter().filter(|p| p.len() > 1).collect();
     paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
@@ -524,21 +495,6 @@ pub fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
         }
     }
 
-    let mut emails = 0;
-    out = email_pattern()
-        .replace_all(&out, |caps: &regex::Captures| {
-            let email = &caps[0];
-            let lower = email.to_ascii_lowercase();
-            if lower.ends_with("noreply.github.com") || lower.starts_with("git@") {
-                email.to_string()
-            } else {
-                emails += 1;
-                "‹email›".to_string()
-            }
-        })
-        .into_owned();
-    count += emails;
-
     let mut repos: Vec<&String> = secrets
         .repos
         .iter()
@@ -558,6 +514,66 @@ pub fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
         }
     }
 
+    (out, count)
+}
+
+/// Find credentials and addresses in the original text. One may contain part
+/// of the other, so replacing either before matching the rest can leave a
+/// fragment visible (for example, a domain that is also an access header).
+fn redact_credentials_and_emails(text: &str, exact: &[String]) -> (String, usize) {
+    let mut matches = Vec::new();
+    for value in exact.iter().filter(|v| !v.is_empty()) {
+        matches.extend(
+            perch_agent::credential_matches(text, value).map(|(start, end)| (start, end, REDACTED)),
+        );
+    }
+    for pattern in token_patterns() {
+        matches.extend(
+            pattern
+                .find_iter(text)
+                .map(|m| (m.start(), m.end(), REDACTED)),
+        );
+    }
+    for capture in header_pattern().captures_iter(text) {
+        let value = capture.get(2).expect("header value capture");
+        matches.push((value.start(), value.end(), REDACTED));
+    }
+    for email in email_pattern().find_iter(text) {
+        let lower = email.as_str().to_ascii_lowercase();
+        if !lower.ends_with("noreply.github.com") && !lower.starts_with("git@") {
+            matches.push((email.start(), email.end(), "‹email›"));
+        }
+    }
+
+    // A previously prepared report can be submitted for another redaction pass.
+    // A short configured secret may appear inside the placeholder itself.
+    static MARKERS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new("‹(?:redacted|email|repo|user)›").expect("redaction placeholders")
+    });
+    let markers: Vec<_> = MARKERS.find_iter(text).collect();
+    matches.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+    let mut out = String::with_capacity(text.len());
+    let mut matches = matches
+        .into_iter()
+        .filter(|&(start, end, _)| {
+            let index = markers.partition_point(|marker| marker.end() <= start);
+            !markers
+                .get(index)
+                .is_some_and(|marker| marker.start() <= start && marker.end() >= end)
+        })
+        .peekable();
+    let mut cursor = 0;
+    let mut count = 0;
+    while let Some((start, mut end, replacement)) = matches.next() {
+        while let Some((_, overlap_end, _)) = matches.next_if(|next| next.0 < end) {
+            end = end.max(overlap_end);
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+        count += 1;
+    }
+    out.push_str(&text[cursor..]);
     (out, count)
 }
 
@@ -821,6 +837,18 @@ repo ACME/rocket and perch-code/perch";
         assert!(out.contains("repo ‹repo› and perch-code/perch"), "{out}");
         // token, ghp, pat, sk-ant, bearer, root path, user, email, two repos
         assert_eq!(count, 10, "{out}");
+    }
+
+    #[test]
+    fn an_access_value_inside_an_address_cannot_leave_the_local_part_visible() {
+        let secrets = Secrets {
+            exact: vec!["example".into(), "red".into()],
+            ..Default::default()
+        };
+        let (text, count) = redact("somebody@example.com sent red", &secrets);
+        assert_eq!(text, "‹email› sent ‹redacted›");
+        assert_eq!(count, 2);
+        assert_eq!(redact(&text, &secrets), (text, 0));
     }
 
     #[test]
