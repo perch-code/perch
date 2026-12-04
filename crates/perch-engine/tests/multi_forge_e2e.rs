@@ -787,8 +787,9 @@ fn live_issue_inbox(
     let mut todo = None;
     while viewer.is_none() || todo.is_none() {
         match next("To-Do and authenticated viewer") {
-            Event::Forges(summaries) => {
-                viewer = summaries
+            Event::Forges(snapshot) => {
+                viewer = snapshot
+                    .summaries
                     .into_iter()
                     .find(|s| s.id.as_str() == "live")
                     .and_then(|s| s.viewer_identity)

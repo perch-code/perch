@@ -30,7 +30,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             let mut rows = vec![name(page, repo, &identity)];
             rows.extend([root(page, &identity), base(page, &identity)]);
             if page
-                .with_config(|config| repo.repo_key(config))
+                .with_config(|config| config.repo_key(repo))
                 .is_some_and(|r| {
                     page.state
                         .repo_supports(&r, perch_forge::ForgeCapabilities::HISTORY_SYNC)

@@ -1206,22 +1206,25 @@ mod tests {
                 .is_some()
         };
         assert!(visible(&harness));
-        app.apply(crate::backend::Event::Forges(vec![]));
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
         harness.rebuild();
         harness.paint();
         assert!(!visible(&harness));
-        app.apply(crate::backend::Event::Forges(vec![
-            perch_forge::ForgeSummary {
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
                 id: perch_core::ForgeId::new("github").unwrap(),
                 kind: perch_core::ForgeKind::GitHub,
                 host: "github.com".into(),
                 web_base_path: None,
+                plain_http: false,
                 capabilities: perch_forge::ForgeCapabilities::REACTIONS,
                 experimental: false,
                 auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
                 viewer_identity: None,
-            },
-        ]));
+            }]),
+        ));
         harness.rebuild();
         harness.paint();
         assert!(visible(&harness));

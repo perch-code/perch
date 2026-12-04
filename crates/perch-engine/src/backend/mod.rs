@@ -1185,9 +1185,9 @@ pub enum Event {
     /// The hosts a pull request's or an issue's URL is read on, for
     /// Open… and the Browse search box.
     GithubHosts(Vec<String>),
-    /// Configured source forges (GitHub, GitLab, Bitbucket) and their
-    /// capabilities and auth status.
-    Forges(Vec<perch_forge::ForgeSummary>),
+    /// Configured source forges (GitHub, GitLab, Bitbucket), their
+    /// capabilities and auth status, plus engine-computed routing state.
+    Forges(perch_forge::ForgeSnapshot),
     /// Open… named a pull request or an issue GitHub has: the box goes
     /// and the open goes ahead under `navigation_id`.
     OpenReferenceResolved {
@@ -4870,6 +4870,7 @@ async fn run(
     crate::repos::resolve(&mut config, &mut warnings, &perch_git::cmd::Git::new(None)).await;
     check(&config, &mut warnings);
     tracing::info!(poll = config.poll_interval_secs, repos = ?config.declared(), "config loaded");
+    let has_file_config = config_text.is_some();
     let settings_file = match (&config_file, config_text, config_error) {
         (Some(path), Some(text), _) => Some(SettingsFile::read(path, &text, &config, &warnings)),
         (Some(path), _, Some(error)) => Some(SettingsFile::broken(path, error)),
@@ -4880,6 +4881,7 @@ async fn run(
         config.agent.clone(),
         &warnings,
         settings_file.clone(),
+        has_file_config.then(|| config.clone()),
         check,
     ));
 
@@ -4910,7 +4912,7 @@ async fn run(
                     "No coding agent found. Install Claude Code, Codex, agy (Gemini) or OpenCode, or set agent.binary in config.toml.".into(),
                 ));
             }
-            let _ = events.send(Event::AgentConfig(agent.clone()));
+            let _ = events.send(Event::AgentConfig(agent.redacted_for_wire()));
             agent
         })
     };
@@ -7460,7 +7462,11 @@ impl ForgeState {
     }
 
     fn publish(&self, events: &EventSender<Event>) {
-        let _ = events.send(Event::Forges(self.registry.summaries().to_vec()));
+        let _ = events.send(Event::Forges(perch_forge::ForgeSnapshot::new(
+            self.registry.summaries().to_vec(),
+            self.registry.routes().cloned(),
+            false,
+        )));
     }
 
     fn finish_probe(
@@ -9999,7 +10005,9 @@ fn send_standing(ctx: &Ctx) {
         )
     });
     drop(publishing);
-    let _ = ctx.events.send(Event::AgentConfig(config.agent.clone()));
+    let _ = ctx
+        .events
+        .send(Event::AgentConfig(config.agent.redacted_for_wire()));
     // Each subject is asked after once, so a client that connects after
     // the look hears what it found only from here.
     let participants: Vec<_> = ctx
@@ -36155,7 +36163,7 @@ read eof || true
         let initial = received
             .try_iter()
             .find_map(|event| match event {
-                Event::Forges(summaries) => Some(summaries),
+                Event::Forges(snapshot) => Some(snapshot.summaries),
                 _ => None,
             })
             .expect("expected initial forge summaries");
@@ -36173,7 +36181,7 @@ read eof || true
             panic!("expected live viewer probe");
         };
         assert_eq!(
-            probed[0].auth_status,
+            probed.summaries[0].auth_status,
             ForgeAuthStatus::Connected {
                 viewer: Some("reader".into())
             }
@@ -36194,11 +36202,11 @@ read eof || true
         let summaries: Vec<_> = received
             .try_iter()
             .filter_map(|event| match event {
-                Event::Forges(summaries) => Some(summaries),
+                Event::Forges(snapshot) => Some(snapshot.summaries),
                 _ => None,
             })
             .collect();
-        assert_eq!(summaries, vec![probed]);
+        assert_eq!(summaries, vec![probed.summaries]);
 
         let (old, _) = ctx.forge_for_repo(&"a/b".parse().unwrap()).unwrap();
         let mut config = (*ctx.config()).clone();
@@ -40783,6 +40791,7 @@ esac
             None,
             perch_core::AgentConfig::default(),
             &[],
+            None,
             None,
             |_, warnings| warnings.push("checked by the app".into()),
         ));

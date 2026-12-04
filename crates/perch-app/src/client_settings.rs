@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use perch_core::config::Theme;
-use perch_core::{is_client_key, Config, Setting};
+use perch_core::{is_client_key, ClientConfig, Config, Setting};
 
 use crate::backend::SettingsFile;
 
@@ -46,8 +46,8 @@ pub fn route(changes: Vec<Setting>, remote: bool) -> (Vec<Setting>, Vec<Setting>
 pub struct Local {
     /// The file's text, empty with no file.
     pub text: String,
-    /// What it loads as; the defaults when it does not parse.
-    pub config: Config,
+    /// What it loads as (redacted); the defaults when it does not parse.
+    pub config: ClientConfig,
     /// What is wrong with its `[keybindings]`.
     pub warnings: Vec<String>,
     /// Why it does not parse.
@@ -106,14 +106,14 @@ impl Local {
                 crate::keymap::add_warnings(&config, &mut warnings);
                 Local {
                     text,
-                    config,
+                    config: config.to_client_config(),
                     warnings,
                     error: None,
                 }
             }
             Err(error) => Local {
                 text,
-                config: Config::parse_text("").unwrap_or_default(),
+                config: ClientConfig::default(),
                 warnings: Vec::new(),
                 error: Some(error),
             },
@@ -156,8 +156,8 @@ pub fn alone(path: std::path::PathBuf, local: &Local) -> SettingsFile {
 pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
     let client_overlay_only = engine.engine_config().is_none();
     let mut config = match engine.config {
-        Some(config) => Config::clone(&config),
-        None => Config::parse_text("").unwrap_or_default(),
+        Some(config) => ClientConfig::clone(&config),
+        None => ClientConfig::default(),
     };
     config.ui = local.config.ui.clone();
     config.display = local.config.display.clone();
@@ -319,7 +319,7 @@ mod tests {
     fn the_page_shows_the_engine_s_file_with_this_machine_s_tables() {
         let engine_text =
             "poll_interval_secs = 120\n[display]\nzoom = 2.0\n[ui]\nappearance = \"dark\"\n";
-        let engine_config = Config::parse_text(engine_text).unwrap();
+        let engine_config = Config::parse_text(engine_text).unwrap().to_client_config();
         let engine = SettingsFile {
             path: "/home/chris/.perch/config.toml".into(),
             present: perch_core::present_keys(engine_text, &[]),
@@ -337,10 +337,7 @@ mod tests {
         let merged = merge(engine, &local);
         let config = merged.config.unwrap();
         assert_eq!(config.poll_interval_secs, 120);
-        assert_eq!(
-            config.display.zoom,
-            Config::parse_text("").unwrap().display.zoom
-        );
+        assert_eq!(config.display.zoom, ClientConfig::default().display.zoom);
         assert_eq!(config.ui.appearance, perch_core::config::Appearance::System);
         assert_eq!(config.remote.host(), Some("halo"));
         assert_eq!(

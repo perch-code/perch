@@ -1689,7 +1689,9 @@ mod tests {
         let mut window = HeadlessHarness::new_with_size(root, row, 400.0, 100.0);
         repaint(&mut window);
         assert!(find(window.root_id(), "checks passed").is_some());
-        state.apply(crate::backend::Event::Forges(vec![]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
         repaint(&mut window);
         assert!(find(window.root_id(), "checks passed").is_none());
         assert!(find(window.root_id(), "approved").is_some());

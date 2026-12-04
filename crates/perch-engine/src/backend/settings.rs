@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use perch_core::{AgentConfig, Config, LoadedConfig};
+use perch_core::{AgentConfig, ClientConfig, Config, LoadedConfig};
 use perch_git::cmd::Git;
 
 use super::{
@@ -29,11 +29,11 @@ pub type CheckConfig = fn(&Config, &mut Vec<String>);
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SettingsFile {
     pub path: PathBuf,
-    /// The file's settings as written: the agents' binaries as typed, not
+    /// Redacted file settings as written: the agents' binaries as typed, not
     /// as discovery found them. Each `[[repo]]` carries the identity its
     /// root resolved to, which is how a setting names it. `None` when the
     /// file doesn't parse.
-    pub config: Option<Arc<Config>>,
+    pub config: Option<Arc<ClientConfig>>,
     /// Why the file can't be read or doesn't parse. Perch goes on with the
     /// settings it read last.
     pub error: Option<String>,
@@ -56,7 +56,7 @@ pub struct SettingsFile {
 }
 
 impl SettingsFile {
-    pub fn engine_config(&self) -> Option<&Config> {
+    pub fn engine_config(&self) -> Option<&ClientConfig> {
         self.config.as_deref().filter(|_| !self.client_overlay_only)
     }
 
@@ -65,7 +65,7 @@ impl SettingsFile {
             path: path.to_path_buf(),
             present: perch_core::present_keys(text, &config.repo),
             warnings: warnings.to_vec(),
-            config: Some(Arc::new(config.clone())),
+            config: Some(Arc::new(config.to_client_config())),
             error: None,
             knowledge_problems: BTreeMap::new(),
             client_overlay_only: false,
@@ -133,8 +133,11 @@ pub(super) struct Held {
     file_agent: std::sync::RwLock<AgentConfig>,
     /// The warnings the last read gave, so a take-up shows only new ones.
     warnings: std::sync::Mutex<HashSet<String>>,
-    /// The last Settings sent, sent again when a write is refused.
+    /// The last redacted Settings sent, sent again when a write is refused.
     last: std::sync::Mutex<Option<SettingsFile>>,
+    /// The last unredacted pre-discovery file config, so secret-only edits
+    /// are detected rather than treated as unchanged explicit touches.
+    last_file_config: std::sync::Mutex<Option<Config>>,
     /// Counts the discoveries started, so a slow one doesn't land over one
     /// started after it.
     discovery: AtomicU64,
@@ -147,19 +150,20 @@ pub(super) struct Held {
 
 impl Default for Held {
     fn default() -> Self {
-        Held::new(None, AgentConfig::default(), &[], None, |_, _| {})
+        Held::new(None, AgentConfig::default(), &[], None, None, |_, _| {})
     }
 }
 
 impl Held {
     /// What startup read: the file's stamp from before the read, its
-    /// `[agent]`, the warnings already shown, and the Settings sent; and
-    /// the app's check, for every read after it.
+    /// `[agent]`, the warnings already shown, the Settings sent, and the
+    /// unredacted pre-discovery file config; and the app's check.
     pub(super) fn new(
         stamp: Option<Stamp>,
         file_agent: AgentConfig,
         warnings: &[String],
         sent: Option<SettingsFile>,
+        file_config: Option<Config>,
         check: CheckConfig,
     ) -> Self {
         Held {
@@ -168,6 +172,7 @@ impl Held {
             file_agent: std::sync::RwLock::new(file_agent),
             warnings: std::sync::Mutex::new(warnings.iter().cloned().collect()),
             last: std::sync::Mutex::new(sent),
+            last_file_config: std::sync::Mutex::new(file_config),
             discovery: AtomicU64::new(0),
             usage: Default::default(),
             poll_schedule: tokio::sync::Notify::new(),
@@ -449,19 +454,21 @@ pub(super) async fn take_up_whole_config(
         || before.forge_token_env() != file.forge_token_env();
     let mut running = file.clone();
     running.agent = patched(&before.agent, &file.agent, &previous_agent);
-    // Compare the source configuration, independent of agent binaries and
-    // models discovered since launch. A touch also reloads external files.
-    let explicit_reload = held
-        .last
-        .lock()
-        .ok()
-        .and_then(|last| {
-            last.as_ref()?
-                .config
-                .as_ref()
-                .map(|previous| **previous == file)
-        })
-        .unwrap_or(*before == running);
+    // Compare the unredacted pre-discovery file config, independent of agent
+    // binaries and models discovered since launch. A touch reloads externals;
+    // changing only a token or `[agent.env]` secret does not look unchanged.
+    let explicit_reload = {
+        let mut last_file = held
+            .last_file_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unchanged = last_file
+            .as_ref()
+            .map(|previous| *previous == file)
+            .unwrap_or(*before == running);
+        *last_file = Some(file.clone());
+        unchanged
+    };
     if explicit_reload {
         perch_agent::AgentEnvConfig::clear_command_cache();
         if let Some(usage) = held.usage.get() {
@@ -491,7 +498,9 @@ pub(super) async fn take_up_whole_config(
     let _ = ctx.events.send(Event::WorkDefaults(running.work.clone()));
     let _ = ctx.events.send(Event::GithubHosts(running.github_hosts()));
     if running.agent != before.agent {
-        let _ = ctx.events.send(Event::AgentConfig(running.agent.clone()));
+        let _ = ctx
+            .events
+            .send(Event::AgentConfig(running.agent.redacted_for_wire()));
     }
     for warning in held.new_warnings(&warnings) {
         ctx.notice(warning);
@@ -591,7 +600,9 @@ fn discover_again(ctx: &Ctx, mut agent: AgentConfig, hard_scrub: Vec<String>) {
         ctx.replace_agent(agent.clone());
         held.refresh_usage(&ctx.config(), ctx.preparer.store().root());
         ctx.set_review_capabilities(capabilities);
-        let _ = ctx.events.send(Event::AgentConfig(agent));
+        let _ = ctx
+            .events
+            .send(Event::AgentConfig(agent.redacted_for_wire()));
         ctx.look_at_host();
     });
 }
@@ -782,7 +793,7 @@ printf '{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":%s
         };
         let old = config("old");
         let new = config("new");
-        let held = Held::new(None, old.agent.clone(), &[], None, |_, _| {});
+        let held = Held::new(None, old.agent.clone(), &[], None, None, |_, _| {});
         let (events, mut reports) = tokio::sync::mpsc::unbounded_channel();
         let sender = super::super::EventSender::to_sink(move |_, event| {
             if let Event::Usage(board) = event {
@@ -928,5 +939,53 @@ printf '{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":%s
         file.codex.binary = discovered.codex.binary;
         file.codex.models = discovered.codex.models;
         assert_eq!(actual, file);
+    }
+
+    #[tokio::test]
+    async fn secret_only_config_reload_is_not_treated_as_an_unchanged_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let render = |token: &str, env_secret: &str| {
+            format!(
+                r#"
+                token = "{token}"
+                [agent.env]
+                GATEWAY_KEY = "{env_secret}"
+                "#
+            )
+        };
+        std::fs::write(&path, render("ghp_first", "env_first")).unwrap();
+        let (ctx, _) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
+        let first = take_up_whole_config(&ctx, &path).await.unwrap();
+        assert_eq!(first.config.token.as_deref(), Some("ghp_first"));
+
+        // Changing only top-level `token` and `[agent.env]` produces the same redacted
+        // `ClientConfig`, yet Held's unredacted `last_file_config` must see the change.
+        std::fs::write(&path, render("ghp_second", "env_second")).unwrap();
+        let (_, second_file) = read(&path).unwrap();
+        assert_eq!(
+            first.config.to_client_config(),
+            second_file.config.to_client_config()
+        );
+        assert_ne!(
+            *ctx.settings.last_file_config.lock().unwrap(),
+            Some(second_file.config.clone())
+        );
+
+        let second = take_up_whole_config(&ctx, &path).await.unwrap();
+        assert_eq!(second.config.token.as_deref(), Some("ghp_second"));
+        assert_eq!(
+            second
+                .config
+                .agent
+                .env
+                .get("GATEWAY_KEY")
+                .map(String::as_str),
+            Some("env_second")
+        );
+        assert_eq!(
+            *ctx.settings.last_file_config.lock().unwrap(),
+            Some(second_file.config)
+        );
     }
 }

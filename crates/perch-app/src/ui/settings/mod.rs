@@ -36,7 +36,7 @@ use floem::views::{
     TextInput,
 };
 use floem::AnyView;
-use perch_core::{Config, Setting};
+use perch_core::{ClientConfig, Setting};
 
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
@@ -261,7 +261,7 @@ fn writable(
 thread_local! {
     /// What a file with nothing in it reads as, for the page to show before
     /// the backend has said what the file holds.
-    static DEFAULTS: Config = Config::parse_text("").unwrap_or_default();
+    static DEFAULTS: ClientConfig = ClientConfig::default();
 }
 
 impl Page {
@@ -284,7 +284,7 @@ impl Page {
 
     /// Read the file's settings, tracked. Before the backend has said,
     /// the defaults.
-    pub(crate) fn with_config<T>(&self, read: impl FnOnce(&Config) -> T) -> T {
+    pub(crate) fn with_config<T>(&self, read: impl FnOnce(&ClientConfig) -> T) -> T {
         let config = self
             .state
             .settings_file
@@ -1324,7 +1324,7 @@ mod tests {
     fn the_client_s_rows_go_by_this_machine_s_file() {
         let file = |error: Option<&str>| SettingsFile {
             path: "/x".into(),
-            config: Some(Arc::new(perch_core::Config::parse_text("").unwrap())),
+            config: Some(Arc::new(ClientConfig::default())),
             error: error.map(str::to_string),
             present: Default::default(),
             warnings: Vec::new(),
@@ -1428,12 +1428,12 @@ mod tests {
 
     /// config.toml holding `text`, as the backend sends it.
     pub(super) fn file(text: &str) -> SettingsFile {
-        let loaded = Config::parse_text_loaded(text).unwrap();
+        let loaded = perch_core::Config::parse_text_loaded(text).unwrap();
         SettingsFile {
             path: PathBuf::from("/srv/perch/config.toml"),
             present: perch_core::present_keys(text, &loaded.config.repo),
             warnings: loaded.warnings,
-            config: Some(Arc::new(loaded.config)),
+            config: Some(Arc::new(loaded.config.to_client_config())),
             error: None,
             knowledge_problems: Default::default(),
             client_overlay_only: false,
@@ -1458,6 +1458,7 @@ mod tests {
             kind: perch_core::ForgeKind::GitHub,
             host: "github.com".into(),
             web_base_path: None,
+            plain_http: false,
             capabilities: perch_forge::ForgeCapabilities::HISTORY_SYNC,
             experimental: false,
             auth_status: perch_forge::ForgeAuthStatus::Unconfigured,

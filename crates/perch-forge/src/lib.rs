@@ -10,7 +10,7 @@ pub mod registry;
 pub mod traits;
 pub mod web;
 
-pub use capabilities::{ForgeAuthStatus, ForgeCapabilities, ForgeSummary};
+pub use capabilities::{ForgeAuthStatus, ForgeCapabilities, ForgeSnapshot, ForgeSummary};
 pub use error::ForgeError;
 pub use git_remote::{decode_url_path, encode_url_path, GitRemoteUrls};
 pub use perch_http::{

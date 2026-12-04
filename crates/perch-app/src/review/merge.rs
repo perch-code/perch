@@ -2007,16 +2007,19 @@ mod tests {
         let app = AppState::new();
         let state = review_state(MergeState::Blocked, true).with_forges(app);
         let set_caps = |capabilities| {
-            app.apply(Event::Forges(vec![perch_forge::ForgeSummary {
-                id: perch_core::ForgeId::new("selected").unwrap(),
-                kind: perch_core::ForgeKind::GitHub,
-                host: "github.com".into(),
-                web_base_path: None,
-                capabilities,
-                experimental: false,
-                auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
-                viewer_identity: None,
-            }]))
+            app.apply(Event::Forges(perch_forge::ForgeSnapshot::from_summaries(
+                vec![perch_forge::ForgeSummary {
+                    id: perch_core::ForgeId::new("selected").unwrap(),
+                    kind: perch_core::ForgeKind::GitHub,
+                    host: "github.com".into(),
+                    web_base_path: None,
+                    plain_http: false,
+                    capabilities,
+                    experimental: false,
+                    auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                    viewer_identity: None,
+                }],
+            )))
         };
         set_caps(Cap::AUTO_MERGE);
         let (backend, mut commands) = Backend::recording();

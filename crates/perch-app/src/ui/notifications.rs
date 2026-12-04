@@ -1160,7 +1160,9 @@ mod tests {
             matches!(&sent[..], [Command::MarkNotificationUnread { thread_id }] if thread_id == "7"),
             "{sent:?}"
         );
-        state.apply(crate::backend::Event::Forges(vec![]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
         assert!(standing(state, &item).is_none());
         assert!(snooze_menu_of(state, backend, &item).outline().is_empty());
         assert!(matches!(
@@ -1422,13 +1424,16 @@ mod tests {
             kind: perch_core::ForgeKind::GitLab,
             host: "code.example:8443".into(),
             web_base_path: Some("/engineering".into()),
+            plain_http: false,
             capabilities: ForgeCapabilities::ISSUES | ForgeCapabilities::NOTIFICATIONS,
             experimental: false,
             auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
             viewer_identity: None,
         };
         let menu = || notification_menu(state, backend.clone(), &thread, false).outline();
-        state.apply(crate::backend::Event::Forges(vec![forge.clone()]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![forge.clone()]),
+        ));
         assert!(opens_inside(state, &thread));
         assert_eq!(
             web_url(state, &thread).as_deref(),
@@ -1437,7 +1442,9 @@ mod tests {
         assert!(menu().contains(&"Done".into()));
         assert!(menu().contains(&"(Mark Unread)".into()));
         forge.capabilities = ForgeCapabilities::empty();
-        state.apply(crate::backend::Event::Forges(vec![forge]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![forge]),
+        ));
         assert!(!opens_inside(state, &thread));
         assert!(menu().contains(&"(Done)".into()));
         done_all(state, &backend, &[InboxRow::Thread(thread)]);

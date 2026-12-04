@@ -100,6 +100,7 @@ pub(crate) fn rebuild_registry(
         let viewer_identity = previous.summaries().iter()
             .find(|s| s.id == forge_cfg.id && reusable && matches!(&auth_status, ForgeAuthStatus::Connected { viewer: Some(login) } if s.viewer_identity.as_ref().is_some_and(|v| &v.login == login)))
             .and_then(|s| s.viewer_identity.clone());
+        let plain_http = forge_cfg.connection.uses_plain_http();
         summaries.push(ForgeSummary {
             viewer_identity,
             id: forge_cfg.id,
@@ -107,6 +108,7 @@ pub(crate) fn rebuild_registry(
             kind: forge_cfg.connection.kind,
             host: forge_cfg.connection.host,
             web_base_path: forge_cfg.connection.web_base_path,
+            plain_http,
             capabilities,
             auth_status,
         });
@@ -392,9 +394,14 @@ mod tests {
         "#,
         )
         .unwrap();
-        let wire: Config = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
         assert_eq!(cfg.public_auth_provider(), Some("public"));
-        assert_eq!(wire.public_auth_provider(), Some("public"));
+        let client = cfg.to_client_config();
+        assert!(client.forge.providers["work"].connection.auth.token.is_none());
+        let providers = cfg.resolved_forges();
+        let routes = perch_core::ForgeRoutes::new(&providers, &cfg);
+        let wire_routes: perch_core::ForgeRoutes =
+            serde_json::from_value(serde_json::to_value(&routes).unwrap()).unwrap();
+        assert_eq!(wire_routes, routes);
     }
 
     fn two_accounts() -> Config {

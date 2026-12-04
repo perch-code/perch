@@ -844,6 +844,7 @@ mod tests {
             id: perch_core::ForgeId::new("work").unwrap(),
             host: "code.example:8443".into(),
             web_base_path: Some("/engineering".into()),
+            plain_http: false,
             kind: perch_core::ForgeKind::GitLab,
             auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
             viewer_identity: None,

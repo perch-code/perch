@@ -163,15 +163,15 @@ mod tests {
         assert!(config.forge_by_id("invalid").is_none());
         let blocked = RepoKey::parse_identity("team/SECRET").unwrap();
         let sibling = RepoKey::github("Team/another").unwrap();
-        let persisted: Config =
-            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-        for cfg in [config, persisted] {
-            let providers = cfg.resolved_forges();
-            let routes = ForgeRoutes::new(&providers, &cfg);
+        let providers = config.resolved_forges();
+        let routes = ForgeRoutes::new(&providers, &config);
+        let persisted: ForgeRoutes =
+            serde_json::from_value(serde_json::to_value(&routes).unwrap()).unwrap();
+        for routes in [routes, persisted] {
             assert!(routes.for_repo(&blocked).is_none());
-            assert!(cfg.forge_for_repo(&blocked).is_none());
             assert_eq!(routes.for_repo(&sibling).unwrap().as_str(), "good");
         }
+        assert!(config.forge_for_repo(&blocked).is_none());
     }
 
     #[test]
@@ -195,12 +195,12 @@ mod tests {
             "#
             ))
             .unwrap();
-            let on_wire: Config =
-                serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-            for cfg in [config, on_wire] {
-                assert!(cfg.forge_for_host("git.example").is_none());
-                let providers = cfg.resolved_forges();
-                let routes = ForgeRoutes::new(&providers, &cfg);
+            assert!(config.forge_for_host("git.example").is_none());
+            let providers = config.resolved_forges();
+            let routes = ForgeRoutes::new(&providers, &config);
+            let on_wire: ForgeRoutes =
+                serde_json::from_value(serde_json::to_value(&routes).unwrap()).unwrap();
+            for routes in [routes, on_wire] {
                 assert!(!routes.single_provider("git.example"));
                 for slug in ["other/project", "secret/project", "SHARED/project"] {
                     assert!(routes

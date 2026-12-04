@@ -137,70 +137,145 @@ impl std::fmt::Debug for RawConfig {
     }
 }
 
-/// Validated runtime configuration owned by the engine.
-#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
+/// Validated runtime configuration owned by the engine (never sent directly over the wire).
+#[derive(Clone, PartialEq)]
 pub struct Config {
     /// Last-resort token, used only when env vars and `gh` come up empty.
-    #[serde(default, skip_serializing)]
     pub token: Option<String>,
     /// Floor for the poll interval. `X-Poll-Interval` may raise it, never lower it.
-    #[serde(default = "default_poll_secs")]
     pub poll_interval_secs: u64,
-    #[serde(default)]
     pub agent: AgentConfig,
     /// A GitHub Enterprise host whose remotes count as GitHub, beside
     /// github.com.
-    #[serde(default)]
     pub github_host: Option<String>,
     /// `[forge]` and `[forge.providers.<id>]` entries: configured source forges
     /// (GitHub, GitHub Enterprise, GitLab, Bitbucket Cloud/Data Center),
     /// symmetric with `[agent.providers.<id>]`. When absent, `github.com` (and
     /// `github_host` if set) are synthesized automatically.
-    #[serde(default)]
     pub forge: ForgeSection,
     /// The folder a repository added by its name is cloned into, where
     /// the engine is: the home directory with none.
-    #[serde(default)]
     pub clone_root: Option<String>,
     /// Base directory for Perch's branch worktrees, on the engine's machine.
-    #[serde(default)]
     pub worktrees_dir: Option<String>,
     /// `[[repo]]` entries: the repositories Perch knows about.
-    #[serde(default)]
     pub repo: Vec<RepoConfig>,
     /// `[[knowledge]]` entries: external directories to share with agent runs.
-    #[serde(default)]
     pub knowledge: Vec<KnowledgeSource>,
     /// `[work]`: how new work is set up in every repository.
-    #[serde(default)]
     pub work: WorkDefaults,
     /// `[prompts]`: optional prompt customizations. Ask, Work, and Code Review
     /// are appended as user preferences; summary and draft prompts replace
     /// the editorial body while Perch keeps its read-only, untrusted-data,
     /// and output-format boundaries.
-    #[serde(default)]
     pub prompts: PromptsConfig,
     /// `[lsp]`: the language servers Perch runs.
-    #[serde(default)]
     pub lsp: LspConfig,
     /// `[display]`: how big Perch draws. Read when Perch starts; a change
     /// made while it runs waits for a restart.
-    #[serde(default)]
     pub display: DisplayConfig,
     /// `[ui]`: how the window looks.
-    #[serde(default)]
     pub ui: UiConfig,
     /// `[keybindings]`: an action's id to the keys that run it, a string or
     /// a list of strings, `""` or `[]` for none. Kept as raw values and read
     /// by the app, which knows the actions and how keys are written, so one
     /// bad entry is a warning there rather than a refused file here.
-    #[serde(default)]
     pub keybindings: BTreeMap<String, toml::Value>,
     /// `[remote]`: the engine on another machine the app connects to. The
     /// client's own, as `[ui]`, `[display]` and `[keybindings]` are: read
     /// from the file on the machine the window is on, whatever the engine.
+    pub remote: RemoteConfig,
+}
+
+/// Wire-safe `[forge]` section carried by [`ClientConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct ClientForgeSection {
+    #[serde(default)]
+    pub providers: BTreeMap<String, ForgeProviderConfig>,
+}
+
+/// Redacted, settings-safe configuration snapshot sent over the wire to windows.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+pub struct ClientConfig {
+    #[serde(default = "default_poll_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default)]
+    pub agent: AgentConfig,
+    #[serde(default)]
+    pub github_host: Option<String>,
+    #[serde(default)]
+    pub forge: ClientForgeSection,
+    #[serde(default)]
+    pub clone_root: Option<String>,
+    #[serde(default)]
+    pub worktrees_dir: Option<String>,
+    #[serde(default)]
+    pub repo: Vec<RepoConfig>,
+    #[serde(default)]
+    pub knowledge: Vec<KnowledgeSource>,
+    #[serde(default)]
+    pub work: WorkDefaults,
+    #[serde(default)]
+    pub prompts: PromptsConfig,
+    #[serde(default)]
+    pub lsp: LspConfig,
+    #[serde(default)]
+    pub display: DisplayConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, toml::Value>,
     #[serde(default)]
     pub remote: RemoteConfig,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Config::fallback().to_client_config()
+    }
+}
+
+impl ClientConfig {
+    /// Canonical `RepoKey` for a repository entry under this client snapshot.
+    pub fn repo_key(&self, entry: &RepoConfig) -> Option<RepoKey> {
+        if let (Some(forge_id), Some(path)) = (&entry.forge, &entry.path) {
+            if let Some((_, provider)) = self
+                .forge
+                .providers
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(forge_id))
+            {
+                return RepoKey::new(&provider.connection.host, path).ok();
+            }
+            let host_declared = |id: &str, host: &str| {
+                self.forge.providers.iter().any(|(key, p)| {
+                    key.eq_ignore_ascii_case(id) || p.connection.host.eq_ignore_ascii_case(host)
+                })
+            };
+            if forge_id.eq_ignore_ascii_case("github") && !host_declared("github", GITHUB_COM) {
+                return RepoKey::new(GITHUB_COM, path).ok();
+            }
+            if forge_id.eq_ignore_ascii_case("github-enterprise") {
+                if let Some(host) = self
+                    .github_host
+                    .as_deref()
+                    .and_then(|h| RepoKey::normalize_host(h.trim()).ok())
+                    .filter(|h| {
+                        h != GITHUB_COM
+                            && h != crate::id::LOCAL_HOST
+                            && !host_declared("github-enterprise", h)
+                    })
+                {
+                    return RepoKey::new(&host, path).ok();
+                }
+            }
+            return None;
+        }
+        if let Some(github) = &entry.github {
+            return RepoKey::github(github).ok();
+        }
+        RepoKey::parse_identity(entry.identity.as_deref()?).ok()
+    }
 }
 
 impl Default for Config {
@@ -242,30 +317,23 @@ pub struct RawForgeSection {
 }
 
 /// `[forge]` configuration table, mirroring `[agent]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForgeSection {
     /// Optional default forge provider id when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
     /// Keyed `[forge.providers.<id>]` entries, e.g. `[forge.providers.work-gitlab]`.
-    #[serde(default)]
     pub providers: BTreeMap<String, ForgeProviderConfig>,
     /// Invalid explicit declarations still reserve their identity and host.
     /// Otherwise skipping one could silently install a different account.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skipped_providers: Vec<(String, String)>,
     /// Keep credential ownership when sending a config with its static tokens redacted.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     private_auth: BTreeSet<String>,
     /// Secret variable names still belong to a forge even when its declaration is invalid.
-    #[serde(skip)]
     rejected_token_env: BTreeSet<String>,
     /// A rejected account still occupies its host and the routes it claimed.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) rejected_routes: BTreeMap<String, RejectedRoutes>,
     /// A cached item or pasted URL can revisit an explicitly declared repo
     /// even after its rejected provider and sidebar entry have been skipped.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) unavailable_repos: BTreeSet<RepoKey>,
 }
 
@@ -315,6 +383,17 @@ pub struct ForgeConnectionConfig {
     /// Optional custom CA bundle or mTLS client certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ForgeTlsConfig>,
+}
+
+impl ForgeConnectionConfig {
+    /// Whether this forge speaks plain HTTP directly to its host.
+    pub fn uses_plain_http(&self) -> bool {
+        self.api_url
+            .as_deref()
+            .and_then(|api| api.strip_prefix("http://"))
+            .and_then(|s| s.split('/').next())
+            .is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
+    }
 }
 
 /// Host-level routing claims for one forge provider.
@@ -3196,6 +3275,37 @@ impl Config {
             remote: RemoteConfig::default(),
         }
     }
+
+    /// Build a redacted, settings-safe snapshot for wire transport and client UI views.
+    pub fn to_client_config(&self) -> ClientConfig {
+        let providers = self
+            .forge
+            .providers
+            .iter()
+            .map(|(id, provider)| {
+                let mut redacted = provider.clone();
+                redacted.connection.auth.token = None;
+                (id.clone(), redacted)
+            })
+            .collect();
+        ClientConfig {
+            poll_interval_secs: self.poll_interval_secs,
+            agent: self.agent.redacted_for_wire(),
+            github_host: self.github_host.clone(),
+            forge: ClientForgeSection { providers },
+            clone_root: self.clone_root.clone(),
+            worktrees_dir: self.worktrees_dir.clone(),
+            repo: self.repo.clone(),
+            knowledge: self.knowledge.clone(),
+            work: self.work.clone(),
+            prompts: self.prompts.clone(),
+            lsp: self.lsp.clone(),
+            display: self.display.clone(),
+            ui: self.ui.clone(),
+            keybindings: self.keybindings.clone(),
+            remote: self.remote.clone(),
+        }
+    }
 }
 
 fn validate_repo_entry(
@@ -4772,7 +4882,7 @@ identity = "someone/else"
         assert_eq!(config.agent.opencode.binary_version, None);
         assert_eq!(config.repo[0].identity(), None);
 
-        // What discovery filled in does survive a trip through serde.
+        // What discovery filled in survives a client wire round-trip (while keeping secrets out).
         let mut found = config.clone();
         found
             .agent
@@ -4780,7 +4890,9 @@ identity = "someone/else"
             .efforts
             .insert("gpt".into(), vec!["low".into()]);
         found.repo[0].resolve(Some("me/notes".into()));
-        let back: Config = serde_json::from_value(serde_json::to_value(&found).unwrap()).unwrap();
+        let wire = found.to_client_config();
+        let back: ClientConfig =
+            serde_json::from_value(serde_json::to_value(&wire).unwrap()).unwrap();
         assert_eq!(back.agent.codex.efforts, found.agent.codex.efforts);
         assert_eq!(back.repo[0].identity(), Some("me/notes"));
     }
@@ -5190,8 +5302,13 @@ identity = "someone/else"
         assert_eq!(bad_warnings.len(), 3);
         assert!(bad.resolved_forges().is_empty());
         assert!(bad.github_host.is_none());
-        let wire: Config = serde_json::from_value(serde_json::to_value(bad).unwrap()).unwrap();
-        assert!(wire.forge_for_host("github.com").is_none());
+        let providers = bad.resolved_forges();
+        let routes: crate::ForgeRoutes = serde_json::from_value(
+            serde_json::to_value(crate::ForgeRoutes::new(&providers, &bad)).unwrap(),
+        )
+        .unwrap();
+        assert!(routes.for_host("github.com").is_none());
+        assert!(bad.to_client_config().forge.providers.is_empty());
 
         let LoadedConfig {
             config: partial_tls,
@@ -5359,5 +5476,90 @@ identity = "someone/else"
         assert_eq!(config.agent.providers.len(), 2);
         assert_eq!(config.agent.providers["pi"].adapter, "acp");
         assert_eq!(config.agent.providers["corp-http"].adapter, "http_openai");
+    }
+
+    #[test]
+    fn debug_and_client_config_redact_tokens_and_secret_agent_env() {
+        let raw_toml = r#"
+            token = "ghp_top_level_secret"
+
+            [agent.env]
+            SECRET_API_KEY = "agent-secret-value"
+
+            [agent.env_commands]
+            CORP_HEADER = ["echo", "cmd-secret"]
+
+            [agent.codex.env]
+            OPENAI_API_KEY = "codex-secret-value"
+
+            [agent.gemini.env]
+            GEMINI_API_KEY = "gemini-secret-value"
+
+            [agent.opencode.env]
+            OPENCODE_API_KEY = "opencode-secret-value"
+
+            [agent.providers.corp.env]
+            PROVIDER_KEY = "provider-secret-value"
+
+            [forge.providers.lab]
+            kind = "gitlab"
+            host = "gitlab.example"
+
+            [forge.providers.lab.auth]
+            token = "glpat-forge-secret"
+            token_env = ["LAB_TOKEN"]
+            token_command = ["glab", "auth", "token"]
+
+            [forge.providers.lab.access]
+            header_name = "cf-access"
+            header_command = ["cloudflared", "access", "token"]
+        "#;
+        let raw = RawConfig::parse(raw_toml).unwrap();
+        let config = Config::parse(raw_toml).unwrap();
+        let secrets = [
+            "ghp_top_level_secret",
+            "agent-secret-value",
+            "codex-secret-value",
+            "gemini-secret-value",
+            "opencode-secret-value",
+            "provider-secret-value",
+            "glpat-forge-secret",
+        ];
+        let raw_debug = format!("{raw:?}");
+        let cfg_debug = format!("{config:?}");
+        let agent_debug = format!("{:?}", config.agent);
+        let auth_debug = format!(
+            "{:?}",
+            config.forge.providers["lab"].connection.auth
+        );
+        for secret in secrets {
+            assert!(!raw_debug.contains(secret), "raw leaked {secret}");
+            assert!(!cfg_debug.contains(secret), "config leaked {secret}");
+            assert!(!agent_debug.contains(secret), "agent leaked {secret}");
+            assert!(!auth_debug.contains(secret), "auth leaked {secret}");
+        }
+
+        let client = config.to_client_config();
+        let json = serde_json::to_string(&client).unwrap();
+        for secret in [
+            "ghp_top_level_secret",
+            "agent-secret-value",
+            "codex-secret-value",
+            "gemini-secret-value",
+            "opencode-secret-value",
+            "provider-secret-value",
+            "glpat-forge-secret",
+            "cmd-secret",
+        ] {
+            assert!(!json.contains(secret), "client JSON leaked {secret}");
+        }
+        let lab = &client.forge.providers["lab"];
+        assert!(lab.connection.auth.token.is_none());
+        assert_eq!(lab.connection.auth.token_env, ["LAB_TOKEN"]);
+        assert_eq!(lab.connection.auth.token_command, ["glab", "auth", "token"]);
+        assert_eq!(
+            lab.connection.access.as_ref().unwrap().header_name.as_deref(),
+            Some("cf-access")
+        );
     }
 }

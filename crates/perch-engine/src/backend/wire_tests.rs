@@ -246,17 +246,41 @@ fn events_cross_the_wire_whole() {
 
 #[test]
 fn what_discovery_found_reaches_a_window_across_the_wire() {
-    let mut config = Config::parse_text("[[repo]]\nroot = \"/srv/notes\"\n").unwrap();
+    let mut config = Config::parse_text(
+        r#"
+        [agent.env]
+        SECRET_AGENT_VAR = "hidden-agent-secret"
+        [agent.env_commands]
+        SECRET_CMD = ["echo", "hidden-cmd-secret"]
+        [agent.codex.env]
+        CODEX_SECRET = "hidden-codex-secret"
+        [[repo]]
+        root = "/srv/notes"
+        "#,
+    )
+    .unwrap();
     config
         .agent
         .codex
         .efforts
         .insert("gpt".into(), vec!["low".into(), "high".into()]);
     config.repo[0].resolve(Some("me/notes".into()));
-    let Event::AgentConfig(agent) = round_trip(&Event::AgentConfig(config.agent.clone())) else {
+    let event = Event::AgentConfig(config.agent.redacted_for_wire());
+    let wire_json = serde_json::to_string(&event).unwrap();
+    for secret in [
+        "hidden-agent-secret",
+        "hidden-cmd-secret",
+        "hidden-codex-secret",
+    ] {
+        assert!(!wire_json.contains(secret), "wire leaked {secret}: {wire_json}");
+    }
+    let Event::AgentConfig(agent) = round_trip(&event) else {
         panic!("not agent config");
     };
     assert_eq!(agent.codex.efforts, config.agent.codex.efforts);
+    assert!(agent.env.is_empty());
+    assert!(agent.env_commands.is_empty());
+    assert!(agent.codex.env.is_empty());
     let Event::Repos(repos) = round_trip(&Event::Repos(config.declared_repos())) else {
         panic!("not repos");
     };
@@ -265,11 +289,25 @@ fn what_discovery_found_reaches_a_window_across_the_wire() {
 
 #[test]
 fn the_token_stays_with_the_engine() {
-    let config = Config::parse_text("token = \"ghp_secret\"\npoll_interval_secs = 90\n").unwrap();
+    let config = Config::parse_text(
+        r#"
+        token = "ghp_secret"
+        poll_interval_secs = 90
+        [agent.env]
+        AGENT_SECRET = "agent-secret-value"
+        [forge.providers.lab]
+        kind = "gitlab"
+        host = "gitlab.example"
+        [forge.providers.lab.auth]
+        token = "glpat_provider_secret"
+        token_env = ["LAB_TOKEN"]
+        "#,
+    )
+    .unwrap();
     assert_eq!(config.token.as_deref(), Some("ghp_secret"));
     let settings = Event::Settings(SettingsFile {
         path: "/home/me/.config/perch/config.toml".into(),
-        config: Some(Arc::new(config)),
+        config: Some(Arc::new(config.to_client_config())),
         error: None,
         present: ["token".to_string()].into(),
         warnings: Vec::new(),
@@ -278,14 +316,55 @@ fn the_token_stays_with_the_engine() {
         editable_providers: Default::default(),
     });
     let json = serde_json::to_string(&settings).unwrap();
-    assert!(!json.contains("ghp_secret"), "{json}");
+    for secret in ["ghp_secret", "agent-secret-value", "glpat_provider_secret"] {
+        assert!(!json.contains(secret), "settings wire leaked {secret}: {json}");
+    }
     let Event::Settings(SettingsFile {
         config: Some(back), ..
     }) = serde_json::from_str(&json).unwrap()
     else {
         panic!("not settings");
     };
-    assert_eq!((back.token.as_deref(), back.poll_interval_secs), (None, 90));
+    assert_eq!(back.poll_interval_secs, 90);
+    let lab = &back.forge.providers["lab"];
+    assert!(lab.connection.auth.token.is_none());
+    assert_eq!(lab.connection.auth.token_env, ["LAB_TOKEN"]);
+
+    // ForgeSnapshot carries routes and plain_http cleanly over the wire.
+    let mut http_config = config.clone();
+    http_config.forge.providers.get_mut("lab").unwrap().connection.api_url =
+        Some("http://gitlab.example/api/v4".into());
+    let providers = http_config.resolved_forges();
+    let routes = perch_core::ForgeRoutes::new(&providers, &http_config);
+    let summary = perch_forge::ForgeSummary {
+        id: perch_core::ForgeId::new("lab").unwrap(),
+        kind: perch_core::ForgeKind::GitLab,
+        host: "gitlab.example".into(),
+        web_base_path: None,
+        plain_http: providers
+            .iter()
+            .find(|p| p.id.as_str() == "lab")
+            .unwrap()
+            .connection
+            .uses_plain_http(),
+        capabilities: perch_forge::ForgeCapabilities::ISSUES,
+        experimental: false,
+        auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
+        viewer_identity: None,
+    };
+    assert!(summary.plain_http);
+    let Event::Forges(round_tripped_forges) =
+        round_trip(&Event::Forges(perch_forge::ForgeSnapshot::new(
+            vec![summary.clone()],
+            Some(routes.clone()),
+            true,
+        )))
+    else {
+        panic!("not forges snapshot");
+    };
+    assert_eq!(round_tripped_forges.summaries, vec![summary]);
+    assert_eq!(round_tripped_forges.routes, Some(routes));
+    assert!(round_tripped_forges.legacy_public);
 
     // A file that doesn't parse because of its token line is said by line
     // number and toml's message, which never quotes the line, so its

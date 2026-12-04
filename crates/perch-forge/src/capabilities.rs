@@ -91,12 +91,47 @@ pub struct ForgeSummary {
     pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_http: bool,
     pub capabilities: ForgeCapabilities,
     #[serde(default)]
     pub experimental: bool,
     pub auth_status: ForgeAuthStatus,
     #[serde(default)]
     pub viewer_identity: Option<crate::ViewerIdentity>,
+}
+
+/// Authoritative forge status and repository routing state pushed by the engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeSnapshot {
+    #[serde(default)]
+    pub summaries: Vec<ForgeSummary>,
+    #[serde(default)]
+    pub routes: Option<perch_core::ForgeRoutes>,
+    #[serde(default)]
+    pub legacy_public: bool,
+}
+
+impl ForgeSnapshot {
+    pub fn new(
+        summaries: Vec<ForgeSummary>,
+        routes: Option<perch_core::ForgeRoutes>,
+        legacy_public: bool,
+    ) -> Self {
+        Self {
+            summaries,
+            routes,
+            legacy_public,
+        }
+    }
+
+    pub fn from_summaries(summaries: Vec<ForgeSummary>) -> Self {
+        Self::new(summaries, None, false)
+    }
+
+    pub fn empty() -> Self {
+        Self::default()
+    }
 }
 
 #[cfg(test)]

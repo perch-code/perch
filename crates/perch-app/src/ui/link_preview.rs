@@ -2655,18 +2655,19 @@ mod tests {
     fn gitlab_hover_routes_the_mounted_nested_project_and_seeds_the_requested_kind() {
         let app = AppState::new();
         let repo: perch_core::RepoKey = "lab.example:8443/Team/Sub/Widget".parse().unwrap();
-        app.forges.set(vec![perch_forge::ForgeSummary {
+        let first = perch_forge::ForgeSummary {
             id: perch_core::ForgeId::new("company").unwrap(),
             kind: perch_core::ForgeKind::GitLab,
             host: repo.host().into(),
             web_base_path: Some("/apps/git".into()),
+            plain_http: false,
             experimental: false,
             capabilities: perch_forge::ForgeCapabilities::empty(),
             auth_status: perch_forge::ForgeAuthStatus::Connected {
                 viewer: Some("reader".into()),
             },
             viewer_identity: None,
-        }]);
+        };
         let config = perch_core::Config::parse(
             r#"
             [forge.providers.company]
@@ -2682,9 +2683,10 @@ mod tests {
         "#,
         )
         .unwrap();
+        let routes = perch_core::ForgeRoutes::new(&config.resolved_forges(), &config);
         app.settings_file.set(Some(crate::backend::SettingsFile {
             path: Default::default(),
-            config: Some(std::sync::Arc::new(config)),
+            config: Some(std::sync::Arc::new(config.to_client_config())),
             error: None,
             present: Default::default(),
             warnings: vec![],
@@ -2692,15 +2694,16 @@ mod tests {
             client_overlay_only: false,
             editable_providers: Default::default(),
         }));
-        app.forges.update(|forges| {
-            forges.push(perch_forge::ForgeSummary {
-                id: perch_core::ForgeId::new("enterprise").unwrap(),
-                kind: perch_core::ForgeKind::GitHub,
-                web_base_path: Some("/ghe".into()),
-                capabilities: perch_forge::ForgeCapabilities::ISSUES,
-                ..forges[0].clone()
-            })
-        });
+        let second = perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("enterprise").unwrap(),
+            kind: perch_core::ForgeKind::GitHub,
+            web_base_path: Some("/ghe".into()),
+            capabilities: perch_forge::ForgeCapabilities::ISSUES,
+            ..first.clone()
+        };
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::new(vec![first, second], Some(routes), false),
+        ));
         let issue = ItemSubject::Issue(serde_json::from_value(serde_json::json!({
             "repo":repo,"number":7,"title":"Issue seven","state":"open","updated_at":"2026-10-01T00:00:00Z"
         })).unwrap());

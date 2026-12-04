@@ -5635,18 +5635,19 @@ pub(crate) mod tests {
         let _root = floem::headless::TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new().with_forges(app);
-        app.apply(crate::backend::Event::Forges(vec![
-            perch_forge::ForgeSummary {
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
                 id: perch_core::ForgeId::new("team").unwrap(),
                 kind: perch_core::ForgeKind::GitLab,
                 host: "gitlab.example".into(),
                 web_base_path: None,
+                plain_http: false,
                 capabilities: perch_forge::ForgeCapabilities::DRAFT_TOGGLE,
                 experimental: false,
                 auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
                 viewer_identity: None,
-            },
-        ]));
+            }]),
+        ));
         let mut pull = pull_request(7);
         pull.repo = perch_core::RepoKey::new("gitlab.example", "team/one").unwrap();
         app.viewer
