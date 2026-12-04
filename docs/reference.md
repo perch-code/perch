@@ -132,7 +132,7 @@ when you want to reply.
 | Conversation, Code | `Cmd-Shift-1`, `Cmd-Shift-2` |
 | Next, previous file tab | `Cmd-}`, `Cmd-{` |
 | Close the file | `Cmd-W` |
-| The file tree | `Cmd-/` or `Cmd-Shift-E` |
+| The file tree | `Cmd-Shift-B` or `Cmd-Shift-E` |
 | Agents | `Cmd-Shift-A` |
 
 See [Keyboard shortcuts](#keyboard-shortcuts) for the full list and how to
@@ -636,7 +636,7 @@ The tables use the same groups and action IDs as Settings.
 | Action | Default | What it does |
 |---|---|---|
 | `go_to_file` | `super+p` | Opens Go to File. Press again to select the next result. |
-| `toggle_files` | `super+/`, `super+shift+e` | Shows or hides the file tree |
+| `toggle_files` | `super+shift+b`, `super+shift+e` | Shows or hides the file tree |
 | `next_change` | `]` | Goes to the next change in the file |
 | `previous_change` | `[` | Goes to the change before |
 | `toggle_viewed` | `v` | Marks the active file viewed or unviewed |
@@ -1411,8 +1411,8 @@ In Code, the file tree opens beside the editor on the right. In a narrow window
 it slides over the editor. Opening and closing it keeps your file, scroll
 position, and draft comment in place.
 
-Open or close the tree with the folder button above the editor, `Cmd-/`, or
-`Cmd-Shift-E`. From Conversation, the shortcut also switches to Code. The tree
+Open or close the tree with the folder button above the editor, `Cmd-Shift-B`,
+or `Cmd-Shift-E`. From Conversation, the shortcut also switches to Code. The tree
 opens on your first visit to an item’s Code view. Perch remembers its width and
 whether you left it open between launches.
 

@@ -831,14 +831,14 @@ mod tests {
         assert_eq!(Format::of_key(&press("super+b")), Some(Format::Bold));
 
         let _keymap = keymap::install(keymap::with_bindings(
-            "bold = \"super+shift+b\"\nitalic = []",
+            "bold = \"super+shift+u\"\nitalic = []",
         ));
         assert_eq!(
             Format::Bold.tip(),
-            format!("Bold ({})", label("super+shift+b"))
+            format!("Bold ({})", label("super+shift+u"))
         );
         assert_eq!(Format::Italic.tip(), "Italic");
-        assert_eq!(Format::of_key(&press("super+shift+b")), Some(Format::Bold));
+        assert_eq!(Format::of_key(&press("super+shift+u")), Some(Format::Bold));
         assert_eq!(Format::of_key(&press("super+b")), None);
         assert_eq!(Format::of_key(&press("super+i")), None);
         assert_eq!(Format::of_key(&press("super+k")), Some(Format::Link));

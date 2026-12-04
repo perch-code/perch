@@ -658,7 +658,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     agents::dropdown::toggle(review, key_backend, opener);
                     return EventPropagation::Stop;
                 }
-                // Cmd-/ is the tree in the drawer on the right, from
+                // Cmd-Shift-B is the tree in the drawer on the right, from
                 // the editor or a composer too. On Code it opens and shuts;
                 // from Conversation it goes to Code with the tree open. An
                 // item without files has none. Whatever had the keyboard
@@ -2375,7 +2375,7 @@ mod tests {
         key(Code::KeyW, Key::Character("w".into()), OS_MOD)
     }
 
-    /// Cmd-/ opens the tree in the drawer on the right and shuts it,
+    /// Cmd-Shift-B opens the tree in the drawer on the right and shuts it,
     /// and Cmd-Shift-A opens the Agents dropdown and shuts it, both from
     /// the editor. The pane keeps the open file and its editor through all
     /// of it, and the editor gets the keyboard back each time.
@@ -2399,7 +2399,11 @@ mod tests {
             "shut, it takes no room"
         );
 
-        let files = key(Code::Slash, Key::Character("/".into()), OS_MOD);
+        let files = key(
+            Code::KeyB,
+            Key::Character("b".into()),
+            OS_MOD | Modifiers::SHIFT,
+        );
         let agents = key(
             Code::KeyA,
             Key::Character("a".into()),
@@ -2410,7 +2414,7 @@ mod tests {
         harness.paint();
         assert!(
             named(harness.root_id(), "files-panel").is_some(),
-            "Cmd-/ did not open the drawer on the files"
+            "Cmd-Shift-B did not open the drawer on the files"
         );
         let drawer = named(harness.root_id(), "right-drawer")
             .unwrap()
@@ -2431,7 +2435,7 @@ mod tests {
         harness.paint();
         assert!(
             named(harness.root_id(), "files-panel").is_none(),
-            "Cmd-/ did not shut it"
+            "Cmd-Shift-B did not shut it"
         );
         assert_eq!(
             named(harness.root_id(), "right-drawer")
