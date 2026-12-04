@@ -272,7 +272,7 @@ fn link_words(url: &str, hosts: &crate::reference::ForgeHosts) -> Vec<String> {
         }
     }
     if let Some(perch_forge::preview::Target::Repository { repo }) = hosts.preview(url) {
-        return slug_words(repo.rsplit('/').next().unwrap_or(&repo));
+        return slug_words(repo.leaf_name());
     }
     let site = host.trim_start_matches("www.");
     match path.last() {

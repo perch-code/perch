@@ -8448,11 +8448,8 @@ impl Ctx {
     /// author's avatar when one is returned.
     fn want_github_preview(&self, key: String, target: perch_forge::preview::Target) {
         let connections = self.forge_connections();
-        let repo = RepoKey::parse_identity(target.repo()).ok();
-        let Some(forge) = repo
-            .as_ref()
-            .and_then(|repo| connections.registry.for_repo(repo))
-        else {
+        let repo = target.repo().clone();
+        let Some(forge) = connections.registry.for_repo(&repo) else {
             let _ = self.events.send(Event::GitHubPreview {
                 key,
                 answer: LinkPreviewAnswer::Failed,
@@ -8507,7 +8504,7 @@ impl Ctx {
             if published != Some(true) {
                 let _ = ctx.events.send(fallback());
             } else if let Some(url) = avatar {
-                ctx.want_avatars_with(connections, [(repo, url)])
+                ctx.want_avatars_with(connections, [(Some(repo), url)])
             }
         });
     }
@@ -37750,12 +37747,17 @@ read eof || true
 
         let ghe = "ghe.example/team/private";
         let github = ctx.session().unwrap().github;
-        assert!(github.fetch_pull_request(ghe, 7).await.is_err());
+        assert!(github
+            .fetch_pull_request(&ghe.parse().unwrap(), 7)
+            .await
+            .is_err());
         assert!(browse(&ctx, &format!("repo:{ghe} is:pr"), None)
             .await
             .is_err());
         assert!(paths.lock().unwrap().is_empty());
-        let _ = github.fetch_pull_request("github.com/team/public", 7).await;
+        let _ = github
+            .fetch_pull_request(&"github.com/team/public".parse().unwrap(), 7)
+            .await;
         assert_eq!(*paths.lock().unwrap(), ["/repos/team/public/pulls/7"]);
     }
 

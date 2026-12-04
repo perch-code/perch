@@ -345,8 +345,6 @@ impl Forge for BitbucketForge {
             let Target::ChangeRequest { repo, number } = target else {
                 return Ok(None);
             };
-            let repo = RepoKey::parse_identity(repo)
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
             let key = SubjectKey::new(repo.clone(), ItemKind::PullRequest, *number);
             let url = self.subject_url(&key)?;
             let web = self.web_url(&WebUrlTarget::Subject(key));
@@ -357,7 +355,7 @@ impl Forge for BitbucketForge {
                         let body = pr.description.take().unwrap_or_default();
                         let created = parse_ts(pr.created_on.as_deref());
                         let comments = pr.comment_count;
-                        (pr.into_pull_request(&repo, web)?, body, created, comments)
+                        (pr.into_pull_request(repo, web)?, body, created, comments)
                     }
                     Dialect::DataCenter => {
                         let mut pr: DcPr = self.http.get_json(&url).await?;
@@ -365,7 +363,7 @@ impl Forge for BitbucketForge {
                         let created = pr
                             .created_date
                             .and_then(|t| Timestamp::from_millisecond(t).ok());
-                        (pr.into_pull_request(&repo, web)?, body, created, 0)
+                        (pr.into_pull_request(repo, web)?, body, created, 0)
                     }
                 };
                 if pull.number != *number {

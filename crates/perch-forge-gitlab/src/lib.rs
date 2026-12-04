@@ -482,9 +482,8 @@ impl Forge for GitLabForge {
     ) -> BoxFuture<'a, Result<Option<perch_forge::preview::Preview>, ForgeError>> {
         use perch_forge::preview::{excerpt, Preview, Target, EXCERPT_CHARS};
         Box::pin(async move {
-            let repo = RepoKey::parse_identity(target.repo())
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.validate_repo(&repo)?;
+            let repo = target.repo();
+            self.validate_repo(repo)?;
             let found = async {
                 match target {
                     Target::ChangeRequest { number, .. } => {
@@ -498,7 +497,7 @@ impl Forge for GitLabForge {
                         let created_at = mr.created_at.as_ref().and_then(|s| s.parse().ok());
                         let comments = mr.user_notes_count;
                         let description = mr.description.take().unwrap_or_default();
-                        let pull = mr.into_pull_request(&repo, None);
+                        let pull = mr.into_pull_request(repo, None);
                         Ok(Some(Preview::pull_request(
                             pull,
                             &description,

@@ -34,9 +34,10 @@ async fn all_final_review_events_post_the_exact_commit_and_decode_the_review() {
             "CHANGES_REQUESTED",
         ),
     ];
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     for (event, body, state) in cases {
         let submitted = github
-            .submit_pull_request_review("a/b", 42, "abc123", body, event, &[])
+            .submit_pull_request_review(&repo, 42, "abc123", body, event, &[])
             .await
             .unwrap();
         assert_eq!(submitted.user, "reviewer");
@@ -71,17 +72,18 @@ async fn required_bodies_and_commit_ids_are_validated_before_the_request() {
     // call reached the server, the valid approval would have no response.
     let (base, requests) = spawn(vec![Response::new("200 OK", review(7, "APPROVED", ""))]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(matches!(
         github
-            .submit_pull_request_review("a/b", 42, "abc123", "  ", PullReviewEvent::Comment, &[])
+            .submit_pull_request_review(&repo, 42, "abc123", "  ", PullReviewEvent::Comment, &[])
             .await,
         Err(Error::Decode(message)) if message.contains("requires a body")
     ));
     assert!(matches!(
         github
             .submit_pull_request_review(
-                "a/b",
+                &repo,
                 42,
                 "abc123",
                 "\n",
@@ -93,13 +95,13 @@ async fn required_bodies_and_commit_ids_are_validated_before_the_request() {
     ));
     assert!(matches!(
         github
-            .submit_pull_request_review("a/b", 42, " bad ", "", PullReviewEvent::Approve, &[])
+            .submit_pull_request_review(&repo, 42, " bad ", "", PullReviewEvent::Approve, &[])
             .await,
         Err(Error::Decode(message)) if message.contains("commit SHA")
     ));
 
     github
-        .submit_pull_request_review("a/b", 42, "abc123", "", PullReviewEvent::Approve, &[])
+        .submit_pull_request_review(&repo, 42, "abc123", "", PullReviewEvent::Approve, &[])
         .await
         .unwrap();
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -112,10 +114,11 @@ async fn github_validation_failures_keep_their_status_and_body() {
         r#"{"message":"Can not approve your own pull request"}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(matches!(
         github
-            .submit_pull_request_review("a/b", 42, "abc123", "", PullReviewEvent::Approve, &[])
+            .submit_pull_request_review(&repo, 42, "abc123", "", PullReviewEvent::Approve, &[])
             .await,
         Err(Error::Status { status: 422, body })
             if body.contains("Can not approve your own pull request")
@@ -157,13 +160,14 @@ fn draft(path: &str, start_line: Option<u64>, line: u64, body: &str) -> ReviewCo
 async fn a_review_carries_its_comments_on_lines_and_needs_no_summary_with_them() {
     let (base, requests) = spawn(vec![Response::new("200 OK", review(4, "COMMENTED", ""))]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let comments = [
         draft("src/x.rs", None, 41, "One line"),
         draft("src/y.rs", Some(7), 9, "Three lines"),
     ];
     let submitted = github
-        .submit_pull_request_review("a/b", 42, "abc123", "", PullReviewEvent::Comment, &comments)
+        .submit_pull_request_review(&repo, 42, "abc123", "", PullReviewEvent::Comment, &comments)
         .await
         .unwrap();
     assert_eq!(submitted.id, 4);
@@ -192,11 +196,12 @@ async fn a_review_carries_its_comments_on_lines_and_needs_no_summary_with_them()
 async fn a_request_for_changes_needs_a_summary_even_with_comments() {
     let (base, requests) = spawn(vec![]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     let comments = [draft("src/x.rs", None, 41, "One line")];
     assert!(matches!(
         github
             .submit_pull_request_review(
-                "a/b",
+                &repo,
                 42,
                 "abc123",
                 "",
@@ -216,9 +221,10 @@ async fn a_reply_posts_under_the_threads_root_and_decodes_the_comment() {
         review_comment(77, Some(31), "I will fix it"),
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let posted = github
-        .reply_to_review_comment("a/b", 42, 31, "I will fix it")
+        .reply_to_review_comment(&repo, 42, 31, "I will fix it")
         .await
         .unwrap();
     assert_eq!(posted.id, 77);
@@ -246,10 +252,11 @@ async fn a_comment_on_its_own_names_the_commit_it_was_written_against() {
         review_comment(78, None, "Older"),
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let posted = github
         .create_review_comment(
-            "a/b",
+            &repo,
             42,
             "0ld5ha",
             &draft("src/x.rs", Some(40), 41, "Older"),
@@ -282,7 +289,7 @@ async fn a_comment_on_its_own_names_the_commit_it_was_written_against() {
     let github = GitHub::with_base_uri("token", &base).unwrap();
     assert!(matches!(
         github
-            .create_review_comment("a/b", 42, "0ld5ha", &draft("src/x.rs", None, 41, "x"))
+            .create_review_comment(&repo, 42, "0ld5ha", &draft("src/x.rs", None, 41, "x"))
             .await,
         Err(Error::Status { status: 422, body }) if body.contains("could not be resolved")
     ));
@@ -313,9 +320,10 @@ async fn a_comment_on_a_file_names_no_lines_and_reads_back_with_none() {
         .to_string(),
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let posted = github
-        .create_file_comment("a/b", 42, "abc123", "src/x.rs", "Off the diff")
+        .create_file_comment(&repo, 42, "abc123", "src/x.rs", "Off the diff")
         .await
         .unwrap();
     assert_eq!(posted.id, 79);
@@ -348,9 +356,10 @@ async fn an_issue_comment_posts_to_the_conversation_and_decodes_the_comment() {
         .to_string(),
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let posted = github
-        .create_issue_comment("a/b", 42, "Looks good from here.")
+        .create_issue_comment(&repo, 42, "Looks good from here.")
         .await
         .unwrap();
     assert_eq!(posted.id, 910);
@@ -389,9 +398,10 @@ async fn an_issue_opens_with_its_title_and_body_and_decodes_the_issue() {
         .to_string(),
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let issue = github
-        .create_issue("a/b", "The manifest races", "Two writers.")
+        .create_issue(&repo, "The manifest races", "Two writers.")
         .await
         .unwrap();
     assert_eq!(issue.number, 58);
@@ -427,9 +437,10 @@ async fn an_issue_on_a_moved_repository_follows_it_with_its_body() {
         Response::new("201 Created", issue.to_string()),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("old/perch").unwrap();
 
     let issue = github
-        .create_issue("old/perch", "Update the URL", "Moved.")
+        .create_issue(&repo, "Update the URL", "Moved.")
         .await
         .unwrap();
     assert_eq!(issue.number, 19);
@@ -446,8 +457,9 @@ async fn an_issue_on_a_moved_repository_follows_it_with_its_body() {
 async fn an_issue_without_a_title_is_refused_before_the_request() {
     let (base, requests) = spawn(vec![]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     assert!(matches!(
-        github.create_issue("a/b", "  ", "body").await,
+        github.create_issue(&repo, "  ", "body").await,
         Err(Error::Decode(_))
     ));
     assert!(requests.lock().unwrap().is_empty());
@@ -457,8 +469,9 @@ async fn an_issue_without_a_title_is_refused_before_the_request() {
 async fn an_empty_issue_comment_is_refused_before_the_request() {
     let (base, requests) = spawn(vec![]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     assert!(matches!(
-        github.create_issue_comment("a/b", 42, "  \n").await,
+        github.create_issue_comment(&repo, 42, "  \n").await,
         Err(Error::Decode(_))
     ));
     assert!(requests.lock().unwrap().is_empty());
@@ -568,22 +581,24 @@ async fn a_file_is_read_at_a_commit_and_a_change_to_it_committed_over_the_head()
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let fork = perch_forge_github::RepoKey::github("fork/b").unwrap();
 
     assert_eq!(
-        github.file_text("a/b", "h1", "src/x.rs").await.unwrap(),
+        github.file_text(&repo, "h1", "src/x.rs").await.unwrap(),
         Ok("a\nb\n".into())
     );
     assert_eq!(
-        github.file_text("a/b", "h1", "logo.png").await.unwrap(),
+        github.file_text(&repo, "h1", "logo.png").await.unwrap(),
         Err(perch_forge_github::Unreadable::Binary)
     );
     assert_eq!(
-        github.file_text("a/b", "h1", "gone.rs").await.unwrap(),
+        github.file_text(&repo, "h1", "gone.rs").await.unwrap(),
         Err(perch_forge_github::Unreadable::Missing)
     );
     let oid = github
         .commit_file(
-            "fork/b",
+            &fork,
             "feature",
             "h1",
             "src/x.rs",
@@ -596,7 +611,7 @@ async fn a_file_is_read_at_a_commit_and_a_change_to_it_committed_over_the_head()
     assert_eq!(oid, "c2");
     let moved = github
         .commit_file(
-            "fork/b",
+            &fork,
             "feature",
             "h1",
             "src/x.rs",
@@ -612,7 +627,7 @@ async fn a_file_is_read_at_a_commit_and_a_change_to_it_committed_over_the_head()
     );
     assert!(
         github
-            .commit_file("fork/b", "feature", "h1", "src/x.rs", "", " ", "")
+            .commit_file(&fork, "feature", "h1", "src/x.rs", "", " ", "")
             .await
             .is_err(),
         "no message, no request"

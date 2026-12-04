@@ -160,7 +160,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
 
     assert_url_and_identity_contract(&forge, &repo, 5);
     let target = perch_forge::preview::Target::ChangeRequest {
-        repo: repo.as_str().into(),
+        repo: repo.clone(),
         number: 5,
     };
     assert!(
@@ -328,7 +328,7 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
 
     assert_url_and_identity_contract(&forge, &repo, 9);
     let target = perch_forge::preview::Target::ChangeRequest {
-        repo: repo.as_str().into(),
+        repo: repo.clone(),
         number: 9,
     };
     assert!(

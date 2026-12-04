@@ -693,9 +693,12 @@ async fn a_hosted_github_owner_named_local_is_distinct_from_a_local_only_reposit
     let body = r#"{"number":7,"title":"Issue","state":"open","updated_at":"2026-08-01T00:00:00Z"}"#;
     let (rest, requests) = spawn(vec![Response::new("200 OK", body)]);
     let github = GitHub::with_base_uri("test", &rest).unwrap();
-    assert!(github.fetch_issue("local/Notes", 7).await.is_err());
+    assert!(github
+        .fetch_issue(&RepoKey::local("Notes").unwrap(), 7)
+        .await
+        .is_err());
     let issue = github
-        .fetch_issue("github.com/local/Notes", 7)
+        .fetch_issue(&RepoKey::github("local/Notes").unwrap(), 7)
         .await
         .unwrap();
     assert_eq!(issue.repo.as_str(), "github.com/local/Notes");
@@ -707,7 +710,7 @@ async fn a_hosted_github_owner_named_local_is_distinct_from_a_local_only_reposit
 
 #[tokio::test]
 async fn enterprise_notifications_search_timeline_and_history_keep_the_configured_host() {
-    use perch_core::{Config, HistorySubject, ItemKind, PullEventKind};
+    use perch_core::{Config, HistorySubject, ItemKind, PullEventKind, RepoKey};
     use perch_forge_github::GitHubForge;
 
     let (rest, requests) = spawn(vec![
@@ -744,17 +747,18 @@ async fn enterprise_notifications_search_timeline_and_history_keep_the_configure
     let search = api.search_issues("test", 1, 5).await.unwrap();
     assert_eq!(search.hits[0].repo, thread.repository.key);
     let timeline = api
-        .fetch_timeline(thread.repository.key.as_str(), 7, &[])
+        .fetch_timeline(&thread.repository.key, 7, &[])
         .await
         .unwrap();
     let PullEventKind::CrossReferenced { reference } = &timeline[0].kind else {
         panic!("expected reference")
     };
     assert_eq!(reference.repo.as_str(), "ghe.example/Team/Widget");
+    let renamed = RepoKey::new("ghe.example", "Renamed/Widget").unwrap();
     let (archived, _) = api
         .fetch_history_subject(
-            thread.repository.key.as_str(),
-            "ghe.example/Renamed/Widget",
+            &thread.repository.key,
+            &renamed,
             HistorySubject {
                 kind: ItemKind::Issue,
                 number: 7,

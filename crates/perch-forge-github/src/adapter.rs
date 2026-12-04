@@ -125,7 +125,7 @@ impl GitHubForge {
         if key.kind == ItemKind::PullRequest {
             let (mut value, complete) = self
                 .client
-                .read_discussion(key.repo.as_str(), key.number, revalidate)
+                .read_discussion(&key.repo, key.number, revalidate)
                 .await
                 .map_err(|e| self.map_err(e))?;
             index_comments(key, &mut value);
@@ -143,7 +143,7 @@ impl GitHubForge {
         revalidate: bool,
     ) -> Result<(Issue, Result<IssueConversation, ForgeError>), ForgeError> {
         let version = self.credential_version();
-        let repo = key.repo.as_str();
+        let repo = &key.repo;
         let (issue, comments, events) = tokio::join!(
             self.client.fetch_issue(repo, key.number),
             self.client.fetch_issue_comments(repo, key.number),
@@ -156,7 +156,7 @@ impl GitHubForge {
                 Ok(answer) => answer,
                 Err(e) if revalidate => return Err(self.map_err(e)),
                 Err(e) => {
-                    tracing::warn!(repo, number = key.number, %e, "could not read issue timeline");
+                    tracing::warn!(%repo, number = key.number, %e, "could not read issue timeline");
                     (Vec::new(), false)
                 }
             };
@@ -181,7 +181,7 @@ impl GitHubForge {
                 Ok(body_read) => (body_read || value.node_id.is_empty(), body_read),
                 Err(e) if revalidate => return Err(self.map_err(e)),
                 Err(e) => {
-                    tracing::warn!(repo, number = key.number, %e, "could not read issue reactions");
+                    tracing::warn!(%repo, number = key.number, %e, "could not read issue reactions");
                     (false, false)
                 }
             };
@@ -569,13 +569,11 @@ impl Forge for GitHubForge {
 
     fn fork_root<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
         Box::pin(async move {
-            let id = self
+            let root = self
                 .client
-                .fork_root(repo.as_str())
+                .fork_root(repo)
                 .await
                 .map_err(|e| self.map_err(e))?;
-            let root =
-                RepoKey::parse_identity(&id).map_err(|e| ForgeError::Decode(e.to_string()))?;
             if root.host() != self.host {
                 return Err(ForgeError::Decode(
                     "GitHub returned a foreign fork root".into(),
@@ -590,7 +588,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<u64, ForgeError>> {
         Box::pin(async move {
             self.client
-                .repository_size_kb(repo.as_str())
+                .repository_size_kb(repo)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -666,7 +664,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<PullRequest, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_pull_request(key.repo.as_str(), key.number)
+                .fetch_pull_request(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -674,8 +672,7 @@ impl Forge for GitHubForge {
 
     fn forget_change_request(&self, key: &SubjectKey) {
         if self.check_kind(key, ItemKind::PullRequest).is_ok() {
-            self.client
-                .forget_pull_request(key.repo.as_str(), key.number);
+            self.client.forget_pull_request(&key.repo, key.number);
         }
     }
 
@@ -686,7 +683,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Conditional<PullRequest>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_pull_request_conditional(key.repo.as_str(), key.number, validator)
+                .fetch_pull_request_conditional(&key.repo, key.number, validator)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -699,7 +696,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<ItemKind, ForgeError>> {
         Box::pin(async move {
             self.client
-                .subject_kind(repo.as_str(), number)
+                .subject_kind(repo, number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -761,7 +758,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<PullRequestOverview, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_pull_request_overview(key.repo.as_str(), key.number)
+                .fetch_pull_request_overview(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -783,7 +780,7 @@ impl Forge for GitHubForge {
             let head_owner = head_repo.namespace().unwrap_or(head_repo.path());
             match self
                 .client
-                .find_pull_for_branch(repo.as_str(), head_owner, branch, etag)
+                .find_pull_for_branch(repo, head_owner, branch, etag)
                 .await
                 .map_err(|e| self.map_err(e))?
             {
@@ -815,7 +812,7 @@ impl Forge for GitHubForge {
             };
             self.client
                 .create_pull_request(
-                    req.repo.as_str(),
+                    &req.repo,
                     &head,
                     &req.base_branch,
                     &req.title,
@@ -900,7 +897,7 @@ impl Forge for GitHubForge {
                 .pin_writes(version)
                 .map_err(|e| self.map_err(e))?
                 .merge_pull_request(
-                    key.repo.as_str(),
+                    &key.repo,
                     key.number,
                     &opts.head_sha,
                     opts.method,
@@ -920,14 +917,10 @@ impl Forge for GitHubForge {
             self.check_kind(key, ItemKind::PullRequest)?;
             let answer = match action {
                 ChangeStateAction::Close => {
-                    self.client
-                        .close_pull_request(key.repo.as_str(), key.number)
-                        .await
+                    self.client.close_pull_request(&key.repo, key.number).await
                 }
                 ChangeStateAction::Reopen => {
-                    self.client
-                        .reopen_pull_request(key.repo.as_str(), key.number)
-                        .await
+                    self.client.reopen_pull_request(&key.repo, key.number).await
                 }
             }
             .map_err(|e| self.map_err(e))?;
@@ -953,7 +946,7 @@ impl Forge for GitHubForge {
             self.check_kind(key, ItemKind::PullRequest)?;
             let changed = self
                 .client
-                .set_pull_request_draft(key.repo.as_str(), key.number, draft)
+                .set_pull_request_draft(&key.repo, key.number, draft)
                 .await
                 .map_err(|e| self.map_err(e))?;
             if changed != draft {
@@ -1002,7 +995,7 @@ impl Forge for GitHubForge {
                         .client
                         .pin_writes(version)
                         .map_err(|e| self.map_err(e))?
-                        .set_requested_reviewers(key.repo.as_str(), key.number, &users, request)
+                        .set_requested_reviewers(&key.repo, key.number, &users, request)
                         .await
                         .map_err(|e| self.map_err(e))?
                         .requested_reviewers
@@ -1029,12 +1022,7 @@ impl Forge for GitHubForge {
         Box::pin(async move {
             self.check_kind(key, ItemKind::PullRequest)?;
             self.client
-                .set_requested_reviewers(
-                    key.repo.as_str(),
-                    key.number,
-                    &[login.to_owned()],
-                    request,
-                )
+                .set_requested_reviewers(&key.repo, key.number, &[login.to_owned()], request)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1047,7 +1035,7 @@ impl Forge for GitHubForge {
         Box::pin(async move {
             self.check_kind(key, ItemKind::PullRequest)?;
             self.client
-                .requestable_reviewers(key.repo.as_str(), key.number, limit)
+                .requestable_reviewers(&key.repo, key.number, limit)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1085,7 +1073,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_timeline(key.repo.as_str(), key.number, reviews)
+                .fetch_timeline(&key.repo, key.number, reviews)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1100,7 +1088,7 @@ impl Forge for GitHubForge {
             self.check_subject(key)?;
             let comment = self
                 .client
-                .create_issue_comment_receipt(key.repo.as_str(), key.number, body)
+                .create_issue_comment_receipt(&key.repo, key.number, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
             let comment = match comment {
@@ -1149,7 +1137,7 @@ impl Forge for GitHubForge {
                     CommentKind::FileComment,
                     self.client
                         .create_file_comment_receipt(
-                            key.repo.as_str(),
+                            &key.repo,
                             key.number,
                             &draft.anchor.commit_sha,
                             &draft.anchor.path,
@@ -1163,7 +1151,7 @@ impl Forge for GitHubForge {
                     CommentKind::Line,
                     self.client
                         .create_review_comment_receipt(
-                            key.repo.as_str(),
+                            &key.repo,
                             key.number,
                             &draft.anchor.commit_sha,
                             &gh_draft,
@@ -1199,7 +1187,7 @@ impl Forge for GitHubForge {
                     let version = self.credential_version();
                     let states = self
                         .client
-                        .fetch_review_thread_states(key.repo.as_str(), key.number)
+                        .fetch_review_thread_states(&key.repo, key.number)
                         .await
                         .map_err(|e| self.map_err(e))?;
                     self.client
@@ -1219,7 +1207,7 @@ impl Forge for GitHubForge {
             };
             let comment = self
                 .client
-                .reply_to_review_comment_receipt(key.repo.as_str(), key.number, root, body)
+                .reply_to_review_comment_receipt(&key.repo, key.number, root, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
             let thread = thread_handle(key, root, node);
@@ -1298,7 +1286,7 @@ impl Forge for GitHubForge {
                 })?;
                 let states = self
                     .client
-                    .fetch_review_thread_states(key.repo.as_str(), key.number)
+                    .fetch_review_thread_states(&key.repo, key.number)
                     .await
                     .map_err(|e| self.map_err(e))?;
                 let state = states
@@ -1341,7 +1329,7 @@ impl Forge for GitHubForge {
                 .collect::<Result<_, _>>()?;
             self.client
                 .submit_pull_request_review(
-                    key.repo.as_str(),
+                    &key.repo,
                     key.number,
                     &review.commit_sha,
                     review.body.as_deref().unwrap_or(""),
@@ -1430,7 +1418,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .assignable_users(key.repo.as_str(), key.number, limit)
+                .assignable_users(&key.repo, key.number, limit)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1444,7 +1432,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>> {
         Box::pin(async move {
             self.client
-                .set_assignees(key.repo.as_str(), key.number, &[login.to_owned()], assign)
+                .set_assignees(&key.repo, key.number, &[login.to_owned()], assign)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1458,7 +1446,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_issue_references(repo.as_str(), text, limit)
+                .fetch_issue_references(repo, text, limit)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1471,7 +1459,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Vec<MentionableUser>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_mentionable_users(repo.as_str(), prefix, 25)
+                .fetch_mentionable_users(repo, prefix, 25)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1561,7 +1549,7 @@ impl crate::GitHubForge {
             if !listings.contains_key(&key) {
                 match self
                     .client()
-                    .list_workflow_runs_for_branch(query.repo.as_str(), &query.branch, &created)
+                    .list_workflow_runs_for_branch(&query.repo, &query.branch, &created)
                     .await
                 {
                     Ok(runs) => {
@@ -1583,7 +1571,7 @@ impl crate::GitHubForge {
                 // Without it the branch's listing is all there is to go on.
                 let runs = self
                     .client()
-                    .list_recent_workflow_runs(query.repo.as_str())
+                    .list_recent_workflow_runs(&query.repo)
                     .await
                     .unwrap_or_else(|e| {
                         tracing::info!(
@@ -1746,7 +1734,7 @@ impl IssueForge for GitHubForge {
                 ));
             }
             self.client
-                .issue_viewer_states(repo.as_str(), numbers)
+                .issue_viewer_states(repo, numbers)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1798,7 +1786,7 @@ impl IssueForge for GitHubForge {
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_issue(key.repo.as_str(), key.number)
+                .fetch_issue(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1808,13 +1796,13 @@ impl IssueForge for GitHubForge {
         Box::pin(async move {
             if req.labels.is_empty() {
                 self.client
-                    .create_issue(req.repo.as_str(), &req.title, &req.body)
+                    .create_issue(&req.repo, &req.title, &req.body)
                     .await
                     .map_err(|e| self.map_err(e))
             } else {
                 let labels: Vec<&str> = req.labels.iter().map(String::as_str).collect();
                 self.client
-                    .create_issue_labeled(req.repo.as_str(), &req.title, &req.body, &labels)
+                    .create_issue_labeled(&req.repo, &req.title, &req.body, &labels)
                     .await
                     .map_err(|e| self.map_err(e))
             }
@@ -1844,7 +1832,7 @@ impl IssueForge for GitHubForge {
             self.check_kind(key, ItemKind::Issue)?;
             self.client
                 .close_issue(
-                    key.repo.as_str(),
+                    &key.repo,
                     key.number,
                     reason.unwrap_or(IssueCloseReason::Completed),
                 )
@@ -1857,7 +1845,7 @@ impl IssueForge for GitHubForge {
         Box::pin(async move {
             self.check_kind(key, ItemKind::Issue)?;
             self.client
-                .reopen_issue(key.repo.as_str(), key.number)
+                .reopen_issue(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1869,7 +1857,7 @@ impl IssueForge for GitHubForge {
     ) -> BoxFuture<'a, Result<IssueRights, ForgeError>> {
         Box::pin(async move {
             self.client
-                .viewer_can_close_issue(key.repo.as_str(), key.number)
+                .viewer_can_close_issue(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1884,7 +1872,7 @@ impl CiForge for GitHubForge {
     ) -> BoxFuture<'a, Result<Checks, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_commit_checks(key.repo.as_str(), head_sha)
+                .fetch_commit_checks(&key.repo, head_sha)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1911,11 +1899,7 @@ impl CiForge for GitHubForge {
                 let empty = crate::CheckTags::default();
                 let probe = self
                     .client
-                    .probe_checks(
-                        key.repo.as_str(),
-                        head_sha,
-                        previous.as_ref().unwrap_or(&empty),
-                    )
+                    .probe_checks(&key.repo, head_sha, previous.as_ref().unwrap_or(&empty))
                     .await
                     .map_err(|e| self.map_err(e))?;
                 if probe.needs_full_rollup {
@@ -1964,12 +1948,10 @@ impl HistoryForge for GitHubForge {
         repo: &'a RepoKey,
     ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
         Box::pin(async move {
-            let identity = self
-                .client
-                .history_repo_name(repo.as_str())
+            self.client
+                .history_repo_name(repo)
                 .await
-                .map_err(|e| self.map_err(e))?;
-            RepoKey::parse_identity(&identity).map_err(|e| ForgeError::Decode(e.to_string()))
+                .map_err(|e| self.map_err(e))
         })
     }
     fn history_page<'a>(
@@ -1981,7 +1963,7 @@ impl HistoryForge for GitHubForge {
     ) -> BoxFuture<'a, Result<HistoryPage, ForgeError>> {
         Box::pin(async move {
             self.client
-                .history_page(repo.as_str(), stream, since, next_path)
+                .history_page(repo, stream, since, next_path)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1995,7 +1977,7 @@ impl HistoryForge for GitHubForge {
     ) -> BoxFuture<'a, Result<Option<(ItemSubject, Discussion)>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_history_subject(repo.as_str(), canonical.as_str(), subject)
+                .fetch_history_subject(repo, canonical, subject)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -2010,7 +1992,7 @@ impl RemoteFileForge for GitHubForge {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, ForgeError>> {
         Box::pin(async move {
-            match self.client.file_text(repo.as_str(), git_ref, path).await {
+            match self.client.file_text(repo, git_ref, path).await {
                 Ok(Ok(text)) => Ok(Some(text)),
                 Ok(Err(crate::Unreadable::Missing))
                 | Err(GitHubError::Status { status: 404, .. }) => Ok(None),
@@ -2033,7 +2015,7 @@ impl RemoteFileForge for GitHubForge {
             let (headline, body) = message.split_once('\n').unwrap_or((message, ""));
             self.client
                 .commit_file(
-                    repo.as_str(),
+                    repo,
                     branch,
                     expected_head_sha,
                     path,
@@ -2052,7 +2034,7 @@ impl StarForge for GitHubForge {
         Box::pin(async move {
             let (_, starred) = self
                 .client
-                .fetch_star(repo.as_str())
+                .fetch_star(repo)
                 .await
                 .map_err(|e| self.map_err(e))?;
             Ok(starred)
@@ -2063,7 +2045,7 @@ impl StarForge for GitHubForge {
         Box::pin(async move {
             let (node_id, starred) = self
                 .client
-                .fetch_star(repo.as_str())
+                .fetch_star(repo)
                 .await
                 .map_err(|e| self.map_err(e))?;
             if starred {
@@ -2089,7 +2071,7 @@ impl perch_forge::ReleaseForge for GitHubForge {
                 ));
             }
             self.client
-                .latest_release(repo.as_str())
+                .latest_release(repo)
                 .await
                 .map_err(|e| self.map_err(e))
         })

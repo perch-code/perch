@@ -103,7 +103,9 @@ async fn a_spent_search_window_waits_and_holds_up_nothing_else() {
         "the second search waited for the reset"
     );
 
-    gh.fetch_issue("a/b", 42).await.unwrap();
+    gh.fetch_issue(&perch_forge_github::RepoKey::github("a/b").unwrap(), 42)
+        .await
+        .unwrap();
     assert_eq!(
         paths.lock().unwrap().len(),
         2,

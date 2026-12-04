@@ -594,14 +594,14 @@ mod tests {
         assert_eq!(
             parse("https://github.com/slatedb/slatedb/issues/2245", none),
             Some(GitHubLink::Subject {
-                repo: "slatedb/slatedb".into(),
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
                 number: 2245
             })
         );
         assert_eq!(
             parse("https://github.com/slatedb/slatedb/pull/57/files?w=1", none),
             Some(GitHubLink::Subject {
-                repo: "slatedb/slatedb".into(),
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
                 number: 57
             })
         );
@@ -611,14 +611,14 @@ mod tests {
                 none
             ),
             Some(GitHubLink::Commit {
-                repo: "slatedb/slatedb".into(),
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
                 sha: "a1b2c3d4e5".into()
             })
         );
         assert_eq!(
             parse("https://github.com/slatedb/slatedb/commit/ABCDEF1", none),
             Some(GitHubLink::Commit {
-                repo: "slatedb/slatedb".into(),
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
                 sha: "abcdef1".into()
             })
         );
@@ -628,7 +628,7 @@ mod tests {
                 none
             ),
             Some(GitHubLink::Discussion {
-                repo: "slatedb/slatedb".into(),
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
                 number: 99
             })
         );
@@ -638,7 +638,7 @@ mod tests {
                 none
             ),
             Some(GitHubLink::Release {
-                repo: "slatedb/slatedb".into(),
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
                 tag: "v0.13.0".into()
             })
         );
@@ -648,7 +648,7 @@ mod tests {
                 none
             ),
             Some(GitHubLink::Blob {
-                repo: "slatedb/slatedb".into(),
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap(),
                 rev: "main".into(),
                 path: "slatedb/src/mem_table.rs".into(),
                 line: Some(260),
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(
             parse("https://github.com/slatedb/slatedb", none),
             Some(GitHubLink::Repository {
-                repo: "slatedb/slatedb".into()
+                repo: perch_core::RepoKey::github("slatedb/slatedb").unwrap()
             })
         );
         // Reserved routes and non-GitHub hosts are ignored.
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(
             parse("https://git.corp.example/team/app/pull/12", &hosts),
             Some(GitHubLink::Subject {
-                repo: "git.corp.example/team/app".into(),
+                repo: perch_core::RepoKey::new("git.corp.example", "team/app").unwrap(),
                 number: 12
             })
         );

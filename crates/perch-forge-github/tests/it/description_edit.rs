@@ -178,9 +178,10 @@ fn pull_reads(requests: &Mutex<Vec<Request>>) -> usize {
 async fn a_discussion_read_right_after_the_pull_request_takes_that_read_as_current() {
     let (base, requests) = serve_an_edit();
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("octo/perch").unwrap();
 
-    github.fetch_pull_request("octo/perch", 7).await.unwrap();
-    let discussion = github.fetch_discussion("octo/perch", 7).await.unwrap();
+    github.fetch_pull_request(&repo, 7).await.unwrap();
+    let discussion = github.fetch_discussion(&repo, 7).await.unwrap();
 
     assert_eq!(discussion.body, "Before.");
     assert_eq!(pull_reads(&requests), 1, "the read of a moment ago stood");
@@ -190,8 +191,9 @@ async fn a_discussion_read_right_after_the_pull_request_takes_that_read_as_curre
 async fn a_discussion_read_right_after_a_description_edit_asks_github_for_the_new_one() {
     let (base, requests) = serve_an_edit();
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("octo/perch").unwrap();
 
-    github.fetch_pull_request("octo/perch", 7).await.unwrap();
+    github.fetch_pull_request(&repo, 7).await.unwrap();
     let kept = github
         .update_comment("PR_7", CommentPlace::PullRequestBody, "After.")
         .await
@@ -201,7 +203,7 @@ async fn a_discussion_read_right_after_a_description_edit_asks_github_for_the_ne
         kept.updated_at,
         Some("2026-10-04T12:00:00Z".parse().unwrap())
     );
-    let discussion = github.fetch_discussion("octo/perch", 7).await.unwrap();
+    let discussion = github.fetch_discussion(&repo, 7).await.unwrap();
 
     assert_eq!(discussion.body, "After.");
     assert_eq!(
@@ -226,10 +228,12 @@ async fn a_pull_request_read_asked_before_a_description_edit_is_not_kept_as_curr
     let (answer, to_answer) = std::sync::mpsc::channel();
     let (base, requests) = serve_an_edit_holding(Some((asked, to_answer)));
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("octo/perch").unwrap();
 
     let early = tokio::spawn({
         let github = github.clone();
-        async move { github.fetch_pull_request("octo/perch", 7).await }
+        let repo = repo.clone();
+        async move { github.fetch_pull_request(&repo, 7).await }
     });
     tokio::task::spawn_blocking(move || was_asked.recv().unwrap())
         .await
@@ -240,7 +244,7 @@ async fn a_pull_request_read_asked_before_a_description_edit_is_not_kept_as_curr
         .unwrap();
     answer.send(()).unwrap();
     early.await.unwrap().unwrap();
-    let discussion = github.fetch_discussion("octo/perch", 7).await.unwrap();
+    let discussion = github.fetch_discussion(&repo, 7).await.unwrap();
 
     assert_eq!(discussion.body, "After.");
     assert_eq!(
@@ -283,17 +287,19 @@ async fn a_discussion_read_right_after_a_close_or_a_merge_asks_github_again() {
     for merge in [false, true] {
         let (base, requests) = serve_a_close();
         let github = GitHub::with_base_uri("token", &base).unwrap();
+        let lower = perch_forge_github::RepoKey::github("octo/perch").unwrap();
+        let mixed = perch_forge_github::RepoKey::github("Octo/Perch").unwrap();
 
-        github.fetch_pull_request("octo/perch", 7).await.unwrap();
+        github.fetch_pull_request(&lower, 7).await.unwrap();
         if merge {
             github
-                .merge_pull_request("Octo/Perch", 7, "h", MergeMethod::Squash, None)
+                .merge_pull_request(&mixed, 7, "h", MergeMethod::Squash, None)
                 .await
                 .unwrap();
         } else {
-            github.close_pull_request("Octo/Perch", 7).await.unwrap();
+            github.close_pull_request(&mixed, 7).await.unwrap();
         }
-        let discussion = github.fetch_discussion("octo/perch", 7).await.unwrap();
+        let discussion = github.fetch_discussion(&lower, 7).await.unwrap();
 
         assert_eq!(discussion.body, "Done.", "merge: {merge}");
         assert_eq!(pull_reads(&requests), 2, "merge: {merge}");

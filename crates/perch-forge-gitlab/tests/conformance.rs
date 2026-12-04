@@ -708,11 +708,11 @@ mod reads {
         assert!(page.hits.iter().any(|hit| hit.merged));
         for target in [
             Target::ChangeRequest {
-                repo: repo.to_string(),
+                repo: repo.clone(),
                 number: 99,
             },
             Target::Subject {
-                repo: repo.to_string(),
+                repo: repo.clone(),
                 number: 99,
             },
         ] {

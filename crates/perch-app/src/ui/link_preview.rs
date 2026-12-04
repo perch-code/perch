@@ -616,8 +616,7 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
             (repo, *number, Some(perch_core::ItemKind::PullRequest))
         }
         GitHubLink::Subject { repo, number } => {
-            let key = perch_core::RepoKey::parse_identity(repo).ok()?;
-            let issue_only = app.forge_kind_for_repo(&key)? == perch_core::ForgeKind::GitLab;
+            let issue_only = app.forge_kind_for_repo(repo)? == perch_core::ForgeKind::GitLab;
             (
                 repo,
                 *number,
@@ -626,12 +625,11 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
         }
         _ => return None,
     };
-    let repo = perch_core::RepoKey::parse_identity(repo).ok()?;
     app.items.with_untracked(|items| {
         items.iter().find_map(|item| {
             let subject = item.subject.as_ref()?;
             if subject.number() != number
-                || subject.repo() != &repo
+                || subject.repo() != repo
                 || kind.is_some_and(|kind| kind != subject.kind())
             {
                 return None;
@@ -910,10 +908,12 @@ fn resolve_initial(
                 let link = url
                     .as_deref()
                     .and_then(|u| parse_forge_url(state, u))
-                    .unwrap_or_else(|| GitHubLink::Commit {
-                        repo: repo.clone(),
-                        sha: sha.to_ascii_lowercase(),
-                    });
+                    .or_else(|| {
+                        Some(GitHubLink::Commit {
+                            repo: perch_core::RepoKey::parse_identity(repo).ok()?,
+                            sha: sha.to_ascii_lowercase(),
+                        })
+                    })?;
                 Some(resolve_github(store, link, target, state))
             }
         },
@@ -2808,7 +2808,7 @@ mod tests {
         drain_waits(&mut harness);
         assert_eq!(
             WANTED_GITHUB.with(|w| std::mem::take(&mut *w.borrow_mut())),
-            vec!["subject:slatedb/slatedb#2245".to_string()]
+            vec!["subject:github.com/slatedb/slatedb#2245".to_string()]
         );
         assert!(
             named(harness.root_id(), "link-preview-loading").is_some(),
@@ -2816,7 +2816,7 @@ mod tests {
         );
 
         github_arrived(
-            "subject:slatedb/slatedb#2245".into(),
+            "subject:github.com/slatedb/slatedb#2245".into(),
             LinkPreviewAnswer::Found(Box::new(GitHubPreview::PullRequest {
                 repo: "slatedb/slatedb".into(),
                 number: 2245,
@@ -3024,11 +3024,11 @@ mod tests {
         drain_waits(&mut harness);
         assert_eq!(
             WANTED_GITHUB.with(|w| std::mem::take(&mut *w.borrow_mut())),
-            vec!["subject:slatedb/slatedb#999".to_string()]
+            vec!["subject:github.com/slatedb/slatedb#999".to_string()]
         );
 
         github_arrived(
-            "subject:slatedb/slatedb#999".into(),
+            "subject:github.com/slatedb/slatedb#999".into(),
             LinkPreviewAnswer::Failed,
         );
         settle(&mut harness);
@@ -3041,7 +3041,7 @@ mod tests {
         drain_waits(&mut harness);
         assert_eq!(
             WANTED_GITHUB.with(|w| std::mem::take(&mut *w.borrow_mut())),
-            vec!["subject:slatedb/slatedb#999".to_string()]
+            vec!["subject:github.com/slatedb/slatedb#999".to_string()]
         );
         close_active();
     }

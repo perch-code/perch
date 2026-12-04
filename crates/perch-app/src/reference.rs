@@ -108,7 +108,7 @@ impl ForgeHosts {
             return perch_forge::preview::github_on_endpoint(endpoint, &url);
         }
         let subject = perch_forge::web::subject(endpoint, *kind, &url)?.subject;
-        let repo = subject.repo.as_str().to_owned();
+        let repo = subject.repo;
         let number = subject.number;
         Some(match subject.kind {
             ItemKind::Issue => Target::Subject { repo, number },
@@ -331,8 +331,8 @@ mod tests {
         ] {
             let key = RepoKey::parse_canonical(identity).unwrap();
             assert_eq!(parse(input, &hosts), named(identity, 42, Some(kind)), "{input}");
-            assert_eq!(launch_hook(input, &hosts), Some((key, 42)));
-            assert_eq!(hosts.preview(input).unwrap().repo(), identity);
+            assert_eq!(launch_hook(input, &hosts), Some((key.clone(), 42)));
+            assert_eq!(hosts.preview(input).unwrap().repo(), &key);
         }
         assert!(parse("other.example/Team/Project!42", &hosts).is_none());
         for url in [

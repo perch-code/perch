@@ -95,7 +95,7 @@ async fn the_latest_release_lists_its_downloads() {
     let gh = GitHub::with_base_uri("t", &base).unwrap();
 
     let release = gh
-        .latest_release("perch-code/perch")
+        .latest_release(&perch_forge_github::RepoKey::github("perch-code/perch").unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -156,7 +156,12 @@ async fn a_repository_with_no_release_has_no_latest() {
     let (base, _) = spawn(None, b"");
     let gh = GitHub::with_base_uri("t", &base).unwrap();
 
-    assert_eq!(gh.latest_release("perch-code/perch").await.unwrap(), None);
+    assert_eq!(
+        gh.latest_release(&perch_forge_github::RepoKey::github("perch-code/perch").unwrap())
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

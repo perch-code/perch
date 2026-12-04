@@ -65,7 +65,7 @@ async fn ask(
 
     // A number is a pull request or an issue; GitHub says which. An issue
     // is asked about from the repository's home checkout, with no anchor.
-    let (pr, issue, checkout) = match gh.fetch_pull_request(id.path(), number).await {
+    let (pr, issue, checkout) = match gh.fetch_pull_request(&id, number).await {
         Ok(pr) => {
             let checkout = preparer
                 .prepare(
@@ -82,11 +82,11 @@ async fn ask(
         }
         Err(_) => {
             let issue = gh
-                .fetch_issue(id.path(), number)
+                .fetch_issue(&id, number)
                 .await
                 .map_err(|e| e.to_string())?;
             let comments = gh
-                .fetch_issue_comments(id.path(), number)
+                .fetch_issue_comments(&id, number)
                 .await
                 .unwrap_or_default();
             let bare = preparer
@@ -125,7 +125,7 @@ async fn ask(
     // The discussion, as the app keeps it: a pull request's in full with
     // its checks, an issue's from its comments.
     let discussion = match (&pr, &issue) {
-        (Some(_), _) => gh.fetch_discussion(id.path(), number).await.ok(),
+        (Some(_), _) => gh.fetch_discussion(&id, number).await.ok(),
         (None, Some((issue, comments))) => Some(perch_core::Discussion {
             opened_at: issue.created_at,
             body: issue.body.clone(),
@@ -143,7 +143,7 @@ async fn ask(
     };
     let checks = match &pr {
         Some(_) => gh
-            .fetch_pull_request_overview(id.path(), number)
+            .fetch_pull_request_overview(&id, number)
             .await
             .ok()
             .map(|overview| overview.checks),

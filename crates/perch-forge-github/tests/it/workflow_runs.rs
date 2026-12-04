@@ -53,7 +53,11 @@ async fn the_runs_for_a_branch_are_asked_for_by_branch_and_days() {
     let gh = GitHub::with_base_uri("t", &base).unwrap();
 
     let runs = gh
-        .list_workflow_runs_for_branch("slatedb/slatedb", "feature/dst", "2026-09-08..2026-09-15")
+        .list_workflow_runs_for_branch(
+            &perch_forge_github::RepoKey::github("slatedb/slatedb").unwrap(),
+            "feature/dst",
+            "2026-09-08..2026-09-15",
+        )
         .await
         .unwrap();
     assert_eq!(runs.len(), 2);
@@ -72,7 +76,7 @@ async fn the_newest_runs_are_asked_for_with_no_filter() {
     let gh = GitHub::with_base_uri("t", &base).unwrap();
 
     let runs = gh
-        .list_recent_workflow_runs("slatedb/slatedb")
+        .list_recent_workflow_runs(&perch_forge_github::RepoKey::github("slatedb/slatedb").unwrap())
         .await
         .unwrap();
     assert_eq!(runs.len(), 2);

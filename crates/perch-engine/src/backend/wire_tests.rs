@@ -44,7 +44,7 @@ fn open_subject_sends_a_host_qualified_repository() {
         navigation_id: 1,
     };
     let mut wire = serde_json::to_value(&command).unwrap();
-    assert_eq!(wire["OpenSubject"]["repo"], "ghe.example/team/tools");
+    assert_eq!(wire["OpenSubject"]["repo"], "ghe.example/Team/Tools");
     let Command::OpenSubject { repo, .. } = round_trip(&command) else {
         panic!("expected OpenSubject");
     };
@@ -80,7 +80,7 @@ fn commands_cross_the_wire_whole() {
         Command::WantGitHubPreview {
             key: "subject:a/b#7".into(),
             target: perch_forge::preview::Target::Subject {
-                repo: "a/b".into(),
+                repo: "a/b".parse().unwrap(),
                 number: 7,
             },
         },

@@ -56,9 +56,9 @@ pub use discussion::{
 };
 pub use history::{HistoryPage, HistoryStream, HistorySubject};
 pub use id::{
-    ChangeRefError, ChangeRefSpec, CommentKind, CommentRef, DiffRefs, DiscussionHandle,
-    DiscussionRef, ForgeId, ForgeIdError, ForgeKind, GitProtocol, RemoteId, RepoKey, RepoKeyError,
-    SubjectKey, GITHUB_COM, LOCAL_HOST,
+    parse_user_repo_input, ChangeRefError, ChangeRefSpec, CommentKind, CommentRef, DiffRefs,
+    DiscussionHandle, DiscussionRef, ForgeId, ForgeIdError, ForgeKind, GitProtocol, HostSpec,
+    RemoteId, RepoInputError, RepoKey, RepoKeyError, SubjectKey, GITHUB_COM, LOCAL_HOST,
 };
 pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,

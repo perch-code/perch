@@ -237,11 +237,28 @@ struct Fetched {
     body: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GitHubRepo<'a>(&'a perch_core::RepoKey);
+
+impl<'a> GitHubRepo<'a> {
+    fn key(self) -> &'a perch_core::RepoKey {
+        self.0
+    }
+
+    fn slug(self) -> &'a str {
+        self.0.path()
+    }
+
+    fn parts(self) -> (&'a str, &'a str) {
+        self.0
+            .path()
+            .split_once('/')
+            .expect("validated GitHub repository key")
+    }
+}
+
 #[derive(Clone)]
 pub struct GitHub {
-    // Forge adapters pass validated repository paths; legacy callers pass
-    // identities, where an unqualified local/name is a local-only repository.
-    provider_paths: bool,
     write_credentials: Option<perch_http::CredentialVersion>,
     identity_host: String,
     http: Arc<HttpClient>,
@@ -364,7 +381,6 @@ impl GitHub {
         let api_url = url::Url::parse(rest.trim_end_matches('/'))
             .map_err(|e| Error::Decode(format!("invalid GitHub REST base: {e}")))?;
         Ok(Self {
-            provider_paths: false,
             write_credentials: None,
             identity_host: config.connection.host.clone(),
             http: Arc::new(http),
@@ -390,35 +406,59 @@ impl GitHub {
     /// named local is an ordinary owner on that connection.
     pub(crate) fn for_provider(&self, host: &str) -> Self {
         Self {
-            provider_paths: true,
             identity_host: host.to_owned(),
             ..self.clone()
         }
     }
 
-    fn repo_slug<'a>(&self, identity: &'a str) -> Result<&'a str, Error> {
-        repo_slug_for(&self.identity_host, identity, self.provider_paths)
-            .ok_or_else(|| Error::Decode(format!("repository name is not owner/repo: {identity}")))
+    fn github_repo<'a>(&self, repo: &'a perch_core::RepoKey) -> Result<GitHubRepo<'a>, Error> {
+        if repo.is_local() || !repo.host().eq_ignore_ascii_case(&self.identity_host) {
+            return Err(Error::Decode(format!(
+                "repository {repo} does not belong to GitHub host {}",
+                self.identity_host
+            )));
+        }
+        let Some((owner, name)) = repo.path().split_once('/') else {
+            return Err(Error::Decode(format!(
+                "repository name is not owner/repo: {repo}"
+            )));
+        };
+        if owner.is_empty() || name.is_empty() || name.contains('/') {
+            return Err(Error::Decode(format!(
+                "repository name is not owner/repo: {repo}"
+            )));
+        }
+        Ok(GitHubRepo(repo))
     }
 
-    fn repo_parts<'a>(&self, identity: &'a str) -> Result<(&'a str, &'a str), Error> {
-        self.repo_slug(identity)?
-            .split_once('/')
-            .ok_or_else(|| Error::Decode(format!("repository name is not owner/repo: {identity}")))
+    fn repo_slug<'a>(&self, repo: &'a perch_core::RepoKey) -> Result<&'a str, Error> {
+        Ok(self.github_repo(repo)?.slug())
+    }
+
+    fn repo_parts<'a>(&self, repo: &'a perch_core::RepoKey) -> Result<(&'a str, &'a str), Error> {
+        Ok(self.github_repo(repo)?.parts())
     }
 
     fn key_from_slug(&self, slug: &str) -> Result<perch_core::RepoKey, Error> {
         crate::wire::repo_key(&self.identity_host, slug).map_err(|e| Error::Decode(e.to_string()))
     }
 
-    fn pull_from_wire(&self, payload: PullPayload, base_slug: &str) -> Result<PullRequest, Error> {
+    fn pull_from_wire(
+        &self,
+        payload: PullPayload,
+        base_repo: &perch_core::RepoKey,
+    ) -> Result<PullRequest, Error> {
         payload
-            .into_pull_request(&self.key_from_slug(base_slug)?)
+            .into_pull_request(base_repo)
             .map_err(|e| Error::Decode(e.to_string()))
     }
 
-    fn issue_from_wire(&self, payload: IssuePayload, slug: &str) -> Result<Issue, Error> {
-        Ok(payload.into_issue(&self.key_from_slug(slug)?))
+    fn issue_from_wire(
+        &self,
+        payload: IssuePayload,
+        repo: &perch_core::RepoKey,
+    ) -> Result<Issue, Error> {
+        Ok(payload.into_issue(repo))
     }
 
     /// Fetch the complete notifications result unconditionally.
@@ -581,7 +621,7 @@ impl GitHub {
 
     /// How big a repository is, in kilobytes, as GitHub counts it: about
     /// what a full clone downloads.
-    pub async fn repository_size_kb(&self, repo: &str) -> Result<u64, Error> {
+    pub async fn repository_size_kb(&self, repo: &perch_core::RepoKey) -> Result<u64, Error> {
         let repo = self.repo_slug(repo)?;
         #[derive(serde::Deserialize)]
         struct Repository {
@@ -598,7 +638,11 @@ impl GitHub {
     ///
     /// `repo` is the repository it was asked for under, used only
     /// when the payload omits its own base repository.
-    pub async fn fetch_pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, Error> {
+    pub async fn fetch_pull_request(
+        &self,
+        repo: &perch_core::RepoKey,
+        number: u64,
+    ) -> Result<PullRequest, Error> {
         match self
             .fetch_pull_request_conditional(repo, number, None)
             .await?
@@ -612,12 +656,12 @@ impl GitHub {
 
     pub(crate) async fn fetch_pull_request_conditional(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         previous: Option<&str>,
     ) -> Result<Conditional<PullRequest>, Error> {
-        let repo = self.repo_slug(repo)?;
-        let path = format!("/repos/{repo}/pulls/{number}");
+        let slug = self.repo_slug(repo)?;
+        let path = format!("/repos/{slug}/pulls/{number}");
         match self.get_linked_conditional(&path, previous).await? {
             Conditional::Unchanged => Ok(Conditional::Unchanged),
             Conditional::Changed {
@@ -637,7 +681,7 @@ impl GitHub {
     /// drained, with every page fenced to the first page's head SHA.
     pub async fn fetch_pull_request_overview(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
     ) -> Result<PullRequestOverview, Error> {
         let (owner, name) = self.repo_parts(repo)?;
@@ -698,7 +742,7 @@ impl GitHub {
             match self.viewer_can_bypass_rulesets(repo, &base).await {
                 Ok(can_bypass) => overview.viewer_can_merge_as_admin = can_bypass,
                 Err(e) => {
-                    tracing::warn!(repo = repo, number, error = %e, "could not read the base branch's rulesets");
+                    tracing::warn!(%repo, number, error = %e, "could not read the base branch's rulesets");
                 }
             }
         }
@@ -706,7 +750,11 @@ impl GitHub {
     }
 
     /// Read the status rollup attached to this commit, even if the pull request moved.
-    pub(crate) async fn fetch_commit_checks(&self, repo: &str, sha: &str) -> Result<Checks, Error> {
+    pub(crate) async fn fetch_commit_checks(
+        &self,
+        repo: &perch_core::RepoKey,
+        sha: &str,
+    ) -> Result<Checks, Error> {
         use crate::wire::pulls::{
             CommitCheckPages, CommitChecksData, GitObjectChecks, COMMIT_CHECKS_QUERY,
         };
@@ -753,7 +801,11 @@ impl GitHub {
     /// Whether the viewer may bypass every ruleset that has a rule on
     /// `branch`. False when no ruleset applies: whatever blocks the merge
     /// then is not something a ruleset bypass gets past.
-    async fn viewer_can_bypass_rulesets(&self, repo: &str, branch: &str) -> Result<bool, Error> {
+    async fn viewer_can_bypass_rulesets(
+        &self,
+        repo: &perch_core::RepoKey,
+        branch: &str,
+    ) -> Result<bool, Error> {
         let repo = self.repo_slug(repo)?;
         let encoded =
             percent_encoding::utf8_percent_encode(branch, percent_encoding::NON_ALPHANUMERIC);
@@ -789,7 +841,7 @@ impl GitHub {
     /// A merge forgets the kept read of the pull request, as a close does.
     pub async fn merge_pull_request(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         expected_head_sha: &str,
         method: MergeMethod,
@@ -822,7 +874,7 @@ impl GitHub {
         opts: &perch_forge::MergeOptions,
     ) -> Result<MergeResult, Error> {
         let version = self.credential_version();
-        let (owner, name) = self.repo_parts(key.repo.as_str())?;
+        let (owner, name) = self.repo_parts(&key.repo)?;
         let query = serde_json::json!({
             "query":"query($owner: String!, $name: String!, $number: Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$number) { id } } }",
             "variables":{"owner":owner,"name":name,"number":key.number}
@@ -847,7 +899,7 @@ impl GitHub {
                 "GitHub did not confirm the expected pull request".into(),
             ));
         }
-        self.forget_pull_request(key.repo.as_str(), key.number);
+        self.forget_pull_request(&key.repo, key.number);
         if pull["merged"] == true {
             return Ok(MergeResult {
                 merged: true,
@@ -873,7 +925,7 @@ impl GitHub {
         key: &perch_core::SubjectKey,
         body: &str,
     ) -> Result<perch_forge::UpdatedDescription, Error> {
-        let repo = self.repo_slug(key.repo.as_str())?;
+        let repo = self.repo_slug(&key.repo)?;
         let resource = match key.kind {
             perch_core::ItemKind::PullRequest => "pulls",
             perch_core::ItemKind::Issue => "issues",
@@ -912,19 +964,27 @@ impl GitHub {
     /// now stands. The kept read of it is forgotten, so the discussion
     /// read after the close asks GitHub rather than taking a read from
     /// moments before it as current.
-    pub async fn close_pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, Error> {
+    pub async fn close_pull_request(
+        &self,
+        repo: &perch_core::RepoKey,
+        number: u64,
+    ) -> Result<PullRequest, Error> {
         self.set_pull_request_state(repo, number, "closed").await
     }
 
     /// Reopen a closed pull request, as `close_pull_request` closes one.
     /// GitHub refuses one whose head branch is gone.
-    pub async fn reopen_pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, Error> {
+    pub async fn reopen_pull_request(
+        &self,
+        repo: &perch_core::RepoKey,
+        number: u64,
+    ) -> Result<PullRequest, Error> {
         self.set_pull_request_state(repo, number, "open").await
     }
 
     async fn set_pull_request_state(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         state: &'static str,
     ) -> Result<PullRequest, Error> {
@@ -945,7 +1005,7 @@ impl GitHub {
         self.forget_pull_request(repo, number);
         let payload: PullPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        self.pull_from_wire(payload, slug)
+        self.pull_from_wire(payload, repo)
     }
 
     /// Convert a pull request to a draft, or mark it ready for review, and
@@ -955,7 +1015,7 @@ impl GitHub {
     /// pull request is forgotten, as a close does.
     pub async fn set_pull_request_draft(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         draft: bool,
     ) -> Result<bool, Error> {
@@ -1035,7 +1095,7 @@ impl GitHub {
     /// Forget the kept read of a pull request that just changed, under any
     /// casing of its repository's name, and keep no answer to a read of it
     /// asked before.
-    pub fn forget_pull_request(&self, repo: &str, number: u64) {
+    pub fn forget_pull_request(&self, repo: &perch_core::RepoKey, number: u64) {
         let Ok(repo) = self.repo_slug(repo) else {
             return;
         };
@@ -1058,7 +1118,7 @@ impl GitHub {
     /// changes without a summary is.
     pub async fn submit_pull_request_review(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         commit_id: &str,
         body: &str,
@@ -1112,7 +1172,7 @@ impl GitHub {
     /// diff.
     pub async fn create_review_comment(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         commit_id: &str,
         comment: &ReviewCommentDraft,
@@ -1124,7 +1184,7 @@ impl GitHub {
 
     pub(crate) async fn create_review_comment_receipt(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         commit_id: &str,
         comment: &ReviewCommentDraft,
@@ -1152,7 +1212,7 @@ impl GitHub {
     /// (`comments::file_comment_body`).
     pub async fn create_file_comment(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         commit_id: &str,
         path: &str,
@@ -1165,7 +1225,7 @@ impl GitHub {
 
     pub(crate) async fn create_file_comment_receipt(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         commit_id: &str,
         path: &str,
@@ -1202,7 +1262,7 @@ impl GitHub {
     /// as `in_reply_to`, and the reply is not part of any review.
     pub async fn reply_to_review_comment(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         comment_id: u64,
         body: &str,
@@ -1214,7 +1274,7 @@ impl GitHub {
 
     pub(crate) async fn reply_to_review_comment_receipt(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         comment_id: u64,
         body: &str,
@@ -1244,7 +1304,7 @@ impl GitHub {
     /// the comment it made.
     async fn post_review_comment<R: serde::Serialize>(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         request: &R,
     ) -> Result<CreatedComment<ReviewComment>, Error> {
@@ -1268,7 +1328,7 @@ impl GitHub {
     /// there, so a reply is a new comment like any other.
     pub async fn create_issue_comment(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         body: &str,
     ) -> Result<IssueComment, Error> {
@@ -1279,7 +1339,7 @@ impl GitHub {
 
     pub(crate) async fn create_issue_comment_receipt(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         body: &str,
     ) -> Result<CreatedComment<IssueComment>, Error> {
@@ -1310,7 +1370,12 @@ impl GitHub {
 
     /// Open an issue on `repo`, `POST /issues`, which answers
     /// `201 Created` with the issue it made.
-    pub async fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue, Error> {
+    pub async fn create_issue(
+        &self,
+        repo: &perch_core::RepoKey,
+        title: &str,
+        body: &str,
+    ) -> Result<Issue, Error> {
         self.create_issue_labeled(repo, title, body, &[]).await
     }
 
@@ -1318,7 +1383,7 @@ impl GitHub {
     /// and still makes the issue, for someone without push access.
     pub async fn create_issue_labeled(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         title: &str,
         body: &str,
         labels: &[&str],
@@ -1326,7 +1391,7 @@ impl GitHub {
         if title.trim().is_empty() {
             return Err(Error::Decode("an issue requires a title".into()));
         }
-        let repo = self.repo_slug(repo)?;
+        let slug = self.repo_slug(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -1336,7 +1401,7 @@ impl GitHub {
             labels: &'a [&'a str],
         }
 
-        let path = format!("/repos/{repo}/issues");
+        let path = format!("/repos/{slug}/issues");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
         let response = self
@@ -1366,7 +1431,7 @@ impl GitHub {
     /// ran a hundred more since.
     pub async fn list_recent_workflow_runs(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
     ) -> Result<Vec<WorkflowRunPayload>, Error> {
         let repo = self.repo_slug(repo)?;
         let body = self
@@ -1385,7 +1450,7 @@ impl GitHub {
     /// is waiting on.
     pub async fn list_workflow_runs_for_branch(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         branch: &str,
         created: &str,
     ) -> Result<Vec<WorkflowRunPayload>, Error> {
@@ -1410,7 +1475,11 @@ impl GitHub {
     /// a discussion whose lists came is returned without them rather than
     /// not at all, and a missing timeline leaves the opening and ending
     /// the pull request's own payload carries.
-    pub async fn fetch_discussion(&self, repo: &str, number: u64) -> Result<Discussion, Error> {
+    pub async fn fetch_discussion(
+        &self,
+        repo: &perch_core::RepoKey,
+        number: u64,
+    ) -> Result<Discussion, Error> {
         self.read_discussion(repo, number, false)
             .await
             .map(|(discussion, _)| discussion)
@@ -1418,12 +1487,12 @@ impl GitHub {
 
     pub(crate) async fn read_discussion(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         revalidate: bool,
     ) -> Result<(Discussion, bool), Error> {
-        let repo = self.repo_slug(repo)?;
-        let base = format!("/repos/{repo}");
+        let slug = self.repo_slug(repo)?;
+        let base = format!("/repos/{slug}");
         let pull_path = format!("{base}/pulls/{number}");
         let comments_path = format!("{base}/issues/{number}/comments");
         let reviews_path = format!("{base}/pulls/{number}/reviews");
@@ -1486,7 +1555,7 @@ impl GitHub {
                         Err(e) if revalidate => return Err(e),
                         Err(e) => {
                             complete = false;
-                            tracing::warn!(repo = repo, number, error = %e, "could not read the commits' authors");
+                            tracing::warn!(%repo, number, error = %e, "could not read the commits' authors");
                         }
                     }
                 }
@@ -1494,7 +1563,7 @@ impl GitHub {
             Err(e) if revalidate => return Err(e),
             Err(e) => {
                 complete = false;
-                tracing::warn!(repo = repo, number, error = %e, "could not read the timeline");
+                tracing::warn!(%repo, number, error = %e, "could not read the timeline");
             }
         }
         match thread_states {
@@ -1505,7 +1574,7 @@ impl GitHub {
             Some(Err(e)) if revalidate => return Err(e),
             Some(Err(e)) => {
                 complete = false;
-                tracing::warn!(repo = repo, number, error = %e, "could not read the review threads");
+                tracing::warn!(%repo, number, error = %e, "could not read the review threads");
             }
             None => {}
         }
@@ -1514,7 +1583,7 @@ impl GitHub {
                 return Err(e);
             }
             complete = false;
-            tracing::warn!(repo = repo, number, error = %e, "could not read the reactions");
+            tracing::warn!(%repo, number, error = %e, "could not read the reactions");
         }
         Ok((discussion, complete))
     }
@@ -1539,7 +1608,7 @@ impl GitHub {
     /// there, and the pages between are what goes unread.
     pub async fn fetch_timeline(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         reviews: &[Review],
     ) -> Result<Vec<PullEvent>, Error> {
@@ -1548,15 +1617,15 @@ impl GitHub {
 
     pub(crate) async fn read_timeline(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         reviews: &[Review],
         revalidate: bool,
     ) -> Result<(Vec<PullEvent>, bool), Error> {
-        let repo = self.repo_slug(repo)?;
+        let slug = self.repo_slug(repo)?;
         let raw: Vec<serde_json::Value> = self
             .list_first_and_newest_pages(
-                &format!("/repos/{repo}/issues/{number}/timeline"),
+                &format!("/repos/{slug}/issues/{number}/timeline"),
                 TIMELINE_MAX_PAGES,
             )
             .await?;
@@ -1575,7 +1644,7 @@ impl GitHub {
             let payload = match serde_json::from_value::<TimelineEventPayload>(value) {
                 Ok(payload) => payload,
                 Err(e) => {
-                    tracing::debug!(repo = repo, number, error = %e, "skipping a timeline event that did not read");
+                    tracing::debug!(%repo, number, error = %e, "skipping a timeline event that did not read");
                     continue;
                 }
             };
@@ -1592,7 +1661,7 @@ impl GitHub {
             Ok(()) => true,
             Err(e) if revalidate => return Err(e),
             Err(e) => {
-                tracing::info!(repo = repo, number, error = %e, "could not read whose comments were deleted");
+                tracing::info!(%repo, number, error = %e, "could not read whose comments were deleted");
                 false
             }
         };
@@ -1632,7 +1701,7 @@ impl GitHub {
     /// at most.
     pub async fn fetch_review_thread_states(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
     ) -> Result<Vec<ReviewThreadState>, Error> {
         Ok(self.read_review_thread_states(repo, number, false).await?.0)
@@ -1640,7 +1709,7 @@ impl GitHub {
 
     async fn read_review_thread_states(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         revalidate: bool,
     ) -> Result<(Vec<ReviewThreadState>, bool), Error> {
@@ -1698,7 +1767,7 @@ impl GitHub {
             cursor = Some(next);
         }
         tracing::warn!(
-            repo = repo,
+            %repo,
             number,
             "more review threads than {REVIEW_THREADS_MAX_PAGES} pages hold; the rest go unread"
         );
@@ -1729,7 +1798,7 @@ impl GitHub {
     /// has none: not there, binary, or too big for GitHub to send whole.
     pub async fn file_text(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         sha: &str,
         path: &str,
     ) -> Result<Result<String, Unreadable>, Error> {
@@ -1749,7 +1818,7 @@ impl GitHub {
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_file(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         branch: &str,
         expected_head: &str,
         path: &str,
@@ -1860,7 +1929,7 @@ impl GitHub {
         place: CommentPlace,
         id: u64,
     ) -> Result<String, Error> {
-        let repo = self.repo_slug(key.repo.as_str())?;
+        let repo = self.repo_slug(&key.repo)?;
         let path = match place {
             CommentPlace::Conversation => format!("issues/comments/{id}"),
             CommentPlace::Line | CommentPlace::FileComment => format!("pulls/comments/{id}"),
@@ -2036,7 +2105,7 @@ impl GitHub {
     /// can't find is left out.
     pub async fn issue_viewer_states(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         numbers: &[u64],
     ) -> Result<Vec<crate::subscription::IssueViewerState>, Error> {
         if numbers.is_empty() {
@@ -2072,7 +2141,7 @@ impl GitHub {
     }
 
     /// A repository's node id, and whether the reader has starred it.
-    pub async fn fetch_star(&self, repo: &str) -> Result<(String, bool), Error> {
+    pub async fn fetch_star(&self, repo: &perch_core::RepoKey) -> Result<(String, bool), Error> {
         let (owner, name) = self.repo_parts(repo)?;
         let payload = serde_json::json!({
             "query": "query($owner: String!, $name: String!) { \
@@ -2118,7 +2187,7 @@ impl GitHub {
     /// its own comment box suggests.
     pub async fn fetch_mentionable_users(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         query: &str,
         first: usize,
     ) -> Result<Vec<crate::MentionableUser>, Error> {
@@ -2143,7 +2212,7 @@ impl GitHub {
     /// suggests.
     pub async fn fetch_issue_references(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         query: &str,
         first: usize,
     ) -> Result<Vec<crate::IssueReference>, Error> {
@@ -2178,10 +2247,14 @@ impl GitHub {
     /// The issues endpoint answers for pull requests too, because GitHub
     /// numbers the two together. One is refused here, so nothing that calls
     /// this can store a pull request as an issue.
-    pub async fn fetch_issue(&self, repo: &str, number: u64) -> Result<Issue, Error> {
-        let repo = self.repo_slug(repo)?;
+    pub async fn fetch_issue(
+        &self,
+        repo: &perch_core::RepoKey,
+        number: u64,
+    ) -> Result<Issue, Error> {
+        let slug = self.repo_slug(repo)?;
         let body = self
-            .get_text(&format!("/repos/{repo}/issues/{number}"))
+            .get_text(&format!("/repos/{slug}/issues/{number}"))
             .await?;
         let payload: IssuePayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -2197,18 +2270,18 @@ impl GitHub {
     /// its number.
     pub async fn close_issue(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         reason: IssueCloseReason,
     ) -> Result<Issue, Error> {
-        let repo = self.repo_slug(repo)?;
+        let slug = self.repo_slug(repo)?;
         let duplicate_issue_id = match reason {
             IssueCloseReason::Duplicate(original) if original == number => {
                 return Err(Error::Decode("an issue cannot duplicate itself".into()));
             }
             IssueCloseReason::Duplicate(original) => {
                 let body = self
-                    .get_text(&format!("/repos/{repo}/issues/{original}"))
+                    .get_text(&format!("/repos/{slug}/issues/{original}"))
                     .await?;
                 let payload: IssuePayload =
                     serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -2228,7 +2301,7 @@ impl GitHub {
             duplicate_issue_id: Option<u64>,
         }
 
-        let path = format!("/repos/{repo}/issues/{number}");
+        let path = format!("/repos/{slug}/issues/{number}");
         let request = Request {
             state: "closed",
             state_reason: reason.as_str(),
@@ -2245,15 +2318,19 @@ impl GitHub {
 
     /// Reopen a closed issue: `PATCH /issues/{number}` with `state:
     /// open`, which answers with the issue as it now stands.
-    pub async fn reopen_issue(&self, repo: &str, number: u64) -> Result<Issue, Error> {
-        let repo = self.repo_slug(repo)?;
+    pub async fn reopen_issue(
+        &self,
+        repo: &perch_core::RepoKey,
+        number: u64,
+    ) -> Result<Issue, Error> {
+        let slug = self.repo_slug(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request {
             state: &'static str,
         }
 
-        let path = format!("/repos/{repo}/issues/{number}");
+        let path = format!("/repos/{slug}/issues/{number}");
         let _request_guard = self.api_permit().await;
         self.check_rate_limit()?;
         let response = self
@@ -2272,7 +2349,7 @@ impl GitHub {
     /// issue is already that way.
     pub async fn viewer_can_close_issue(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
     ) -> Result<IssueRights, Error> {
         let (owner, name) = self.repo_parts(repo)?;
@@ -2320,7 +2397,7 @@ impl GitHub {
     /// the issue.
     pub async fn assignable_users(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         first: usize,
     ) -> Result<Option<Vec<crate::MentionableUser>>, Error> {
@@ -2346,7 +2423,7 @@ impl GitHub {
     /// the answer is the one to believe.
     pub async fn set_assignees(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         logins: &[String],
         assign: bool,
@@ -2391,7 +2468,7 @@ impl GitHub {
     /// more, or the pull request's author, request reviewers.
     pub async fn requestable_reviewers(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         first: usize,
     ) -> Result<Option<Vec<crate::MentionableUser>>, Error> {
@@ -2426,7 +2503,7 @@ impl GitHub {
     /// reviewers as they were and answer with the pull request.
     pub async fn set_requested_reviewers(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
         logins: &[String],
         request: bool,
@@ -2466,7 +2543,7 @@ impl GitHub {
     /// for both, with a `pull_request` key on a pull request.
     pub async fn subject_kind(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
     ) -> Result<crate::items::SubjectKind, Error> {
         let repo = self.repo_slug(repo)?;
@@ -2612,7 +2689,7 @@ impl GitHub {
     /// The conversation on an issue, read to the end.
     pub async fn fetch_issue_comments(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         number: u64,
     ) -> Result<Vec<IssueComment>, Error> {
         let repo = self.repo_slug(repo)?;
@@ -2714,16 +2791,16 @@ impl GitHub {
     /// costs a 304 and returns `Unchanged`.
     pub async fn find_pull_for_branch(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         head_owner: &str,
         branch: &str,
         etag: Option<&str>,
     ) -> Result<PullLookup, Error> {
-        let repo = self.repo_slug(repo)?;
+        let slug = self.repo_slug(repo)?;
         let head_raw = format!("{head_owner}:{branch}");
         let head =
             percent_encoding::utf8_percent_encode(&head_raw, percent_encoding::NON_ALPHANUMERIC);
-        let path = format!("/repos/{repo}/pulls?head={head}&state=all&per_page=5");
+        let path = format!("/repos/{slug}/pulls?head={head}&state=all&per_page=5");
 
         let fetched = self.get(&path, conditional(etag)).await?;
         if fetched.status == StatusCode::NOT_MODIFIED {
@@ -2754,7 +2831,10 @@ impl GitHub {
     /// was forked from, all the way up, or itself when it is not a fork.
     /// A pull request only goes between two repositories with the same
     /// top.
-    pub async fn fork_root(&self, repo: &str) -> Result<String, Error> {
+    pub async fn fork_root(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> Result<perch_core::RepoKey, Error> {
         let repo = self.repo_slug(repo)?;
         #[derive(serde::Deserialize)]
         struct Repository {
@@ -2770,7 +2850,6 @@ impl GitHub {
         let repo: Repository =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
         self.key_from_slug(&repo.source.map_or(repo.full_name, |s| s.full_name))
-            .map(|key| key.legacy_full_name())
     }
 
     /// Whether a commit's check runs or commit statuses may have changed
@@ -2782,7 +2861,7 @@ impl GitHub {
     /// until something on the first page moves.
     pub async fn probe_checks(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         sha: &str,
         tags: &CheckTags,
     ) -> Result<CheckProbe, Error> {
@@ -2855,14 +2934,14 @@ impl GitHub {
     /// `owner:branch`, into `base`. The branch must be pushed already.
     pub async fn create_pull_request(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         head: &str,
         base: &str,
         title: &str,
         body: &str,
         draft: bool,
     ) -> Result<PullRequest, Error> {
-        let repo = self.repo_slug(repo)?;
+        let slug = self.repo_slug(repo)?;
 
         #[derive(serde::Serialize)]
         struct Request<'a> {
@@ -2873,7 +2952,7 @@ impl GitHub {
             draft: bool,
         }
 
-        let path = format!("/repos/{repo}/pulls");
+        let path = format!("/repos/{slug}/pulls");
         let request = Request {
             title,
             body,
@@ -3422,7 +3501,10 @@ impl GitHub {
     /// The repository's latest release: its newest that is neither a
     /// draft nor a prerelease. `None` when it has none, or when the token
     /// can't see the repository, since GitHub answers both with a 404.
-    pub async fn latest_release(&self, repo: &str) -> Result<Option<Release>, Error> {
+    pub async fn latest_release(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> Result<Option<Release>, Error> {
         let repo = self.repo_slug(repo)?;
         let body = match self
             .get_text(&format!("/repos/{repo}/releases/latest"))
@@ -3463,8 +3545,9 @@ impl GitHub {
             REPOSITORY_QUERY, SUBJECT_QUERY,
         };
         let repo = target.repo();
-        let key = self.key_from_slug(self.repo_slug(repo)?)?;
-        let (owner, name) = self.repo_parts(repo)?;
+        let gh_repo = self.github_repo(repo)?;
+        let key = gh_repo.key();
+        let (owner, name) = gh_repo.parts();
         match target {
             GitHubLink::Subject { number, .. } | GitHubLink::ChangeRequest { number, .. } => {
                 let Ok(num) = i64::try_from(*number) else {
@@ -3477,7 +3560,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<SubjectData>(&payload, "link_preview:subject")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(&key)))
+                Ok(data.and_then(|d| d.into_preview(key)))
             }
             GitHubLink::Commit { sha, .. } => {
                 let payload = serde_json::json!({
@@ -3487,7 +3570,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<CommitData>(&payload, "link_preview:commit")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(&key)))
+                Ok(data.and_then(|d| d.into_preview(key)))
             }
             GitHubLink::Discussion { number, .. } => {
                 let Ok(num) = i64::try_from(*number) else {
@@ -3500,7 +3583,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<DiscussionData>(&payload, "link_preview:discussion")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(&key)))
+                Ok(data.and_then(|d| d.into_preview(key)))
             }
             GitHubLink::Release { tag, .. } => {
                 let payload = serde_json::json!({
@@ -3510,7 +3593,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<ReleaseData>(&payload, "link_preview:release")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(&key)))
+                Ok(data.and_then(|d| d.into_preview(key)))
             }
             GitHubLink::Repository { .. } => {
                 let payload = serde_json::json!({
@@ -3520,7 +3603,7 @@ impl GitHub {
                 let (data, _) = self
                     .graphql_partial::<RepositoryData>(&payload, "link_preview:repo")
                     .await?;
-                Ok(data.and_then(|d| d.into_preview(&key)))
+                Ok(data.and_then(|d| d.into_preview(key)))
             }
             GitHubLink::Blob {
                 rev,
@@ -3538,7 +3621,7 @@ impl GitHub {
                             PREVIEW_CODE_LINES,
                         );
                     Ok(Some(GitHubPreview::Blob {
-                        repo: repo.to_string(),
+                        repo: repo.legacy_full_name(),
                         rev: rev.clone(),
                         path: path.clone(),
                         start_line,
@@ -3550,7 +3633,7 @@ impl GitHub {
                     }))
                 }
                 Err(crate::commits::Unreadable::Binary) => Ok(Some(GitHubPreview::Blob {
-                    repo: repo.to_string(),
+                    repo: repo.legacy_full_name(),
                     rev: rev.clone(),
                     path: path.clone(),
                     start_line: 1,
@@ -4075,5 +4158,60 @@ mod tests {
             .await
             .expect("list_threads_if_changed should fail on socket timeout rather than hang");
         assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
+    }
+
+    #[test]
+    fn github_repo_guards_against_local_and_cross_account_host_mismatches() {
+        let public = GitHub::new("token").unwrap();
+        let ghe_cfg = perch_core::Config::parse(
+            r#"
+            [forge.providers.work]
+            kind = "github"
+            host = "GHE.Example"
+        "#,
+        )
+        .unwrap()
+        .forge_by_id("work")
+        .unwrap();
+        let enterprise = GitHub::from_config(&ghe_cfg).unwrap();
+
+        let gh_key = perch_core::RepoKey::github("Org/Repo").unwrap();
+        let gh_local_org = perch_core::RepoKey::github("local/Notes").unwrap();
+        let ghe_key = perch_core::RepoKey::new("ghe.example", "Team/App").unwrap();
+        let ghe_nested = perch_core::RepoKey::new("ghe.example", "Team/Sub/App").unwrap();
+        let local_key = perch_core::RepoKey::local("Notes").unwrap();
+
+        // Matching hosts succeed and preserve path casing.
+        let validated = public.github_repo(&gh_key).unwrap();
+        assert_eq!(validated.slug(), "Org/Repo");
+        assert_eq!(validated.parts(), ("Org", "Repo"));
+        assert_eq!(
+            public.github_repo(&gh_local_org).unwrap().slug(),
+            "local/Notes"
+        );
+        assert_eq!(enterprise.github_repo(&ghe_key).unwrap().slug(), "Team/App");
+
+        // Local repositories and host mismatches are rejected.
+        assert!(matches!(
+            public.github_repo(&local_key),
+            Err(Error::Decode(_))
+        ));
+        assert!(matches!(
+            enterprise.github_repo(&local_key),
+            Err(Error::Decode(_))
+        ));
+        assert!(matches!(
+            public.github_repo(&ghe_key),
+            Err(Error::Decode(_))
+        ));
+        assert!(matches!(
+            enterprise.github_repo(&gh_key),
+            Err(Error::Decode(_))
+        ));
+        // Nested (>2 segment) paths are rejected on GitHub Enterprise.
+        assert!(matches!(
+            enterprise.github_repo(&ghe_nested),
+            Err(Error::Decode(_))
+        ));
     }
 }

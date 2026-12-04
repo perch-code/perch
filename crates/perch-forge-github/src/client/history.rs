@@ -43,7 +43,7 @@ impl GitHub {
     /// independently of the parent item's `updated_at`.
     pub async fn history_page(
         &self,
-        repo: &str,
+        repo: &perch_core::RepoKey,
         stream: HistoryStream,
         since: Option<Timestamp>,
         next_path: Option<&str>,
@@ -97,13 +97,13 @@ impl GitHub {
 
     /// Resolve a configured name before importing. GitHub may redirect a
     /// renamed repository even while Perch still grants its configured name.
-    pub async fn history_repo_name(&self, repo: &str) -> Result<String, Error> {
+    pub async fn history_repo_name(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> Result<perch_core::RepoKey, Error> {
         let repo = self.repo_slug(repo)?;
         let _read = self.history_read.lock().await;
-        self.for_history()
-            .read_history_repo_name(repo)
-            .await
-            .map(|key| key.legacy_full_name())
+        self.for_history().read_history_repo_name(repo).await
     }
 
     /// Read the description and submitted conversation for an archive entry.
@@ -111,12 +111,13 @@ impl GitHub {
     /// An ambiguous 404 never authorizes deleting a cached conversation.
     pub async fn fetch_history_subject(
         &self,
-        repo: &str,
-        canonical_repo: &str,
+        repo: &perch_core::RepoKey,
+        canonical_repo: &perch_core::RepoKey,
         subject: HistorySubject,
     ) -> Result<Option<(Subject, Discussion)>, Error> {
-        let slug = self.repo_slug(repo)?;
-        let canonical = self.key_from_slug(self.repo_slug(canonical_repo)?)?;
+        let gh_repo = self.github_repo(repo)?;
+        let slug = gh_repo.slug();
+        let canonical = self.github_repo(canonical_repo)?.key();
         let _read = self.history_read.lock().await;
         let github = self.for_history();
         let number = subject.number;
@@ -132,13 +133,13 @@ impl GitHub {
             if let Some(url) = &payload.repository_url {
                 let origin =
                     repository_name_from_url(&self.identity_host, self.api_url.path(), url)?;
-                if origin != canonical && origin != github.read_history_repo_name(slug).await? {
+                if &origin != canonical && origin != github.read_history_repo_name(slug).await? {
                     return Ok(None);
                 }
             }
             // The listing or a deferred checkpoint can have an older kind.
             if !payload.is_pull_request() {
-                let issue = self.issue_from_wire(payload, slug)?;
+                let issue = self.issue_from_wire(payload, gh_repo.key())?;
                 let comments = github
                     .history_list::<IssueCommentPayload>(&format!(
                         "{base}/issues/{number}/comments"
@@ -158,13 +159,13 @@ impl GitHub {
         let Some(body) = github.history_item_body(slug, "pulls", number).await? else {
             return Ok(None);
         };
-        let mut pull = self.pull_from_wire(decode::<PullPayload>(&body)?, slug)?;
+        let mut pull = self.pull_from_wire(decode::<PullPayload>(&body)?, gh_repo.key())?;
         if pull.number != number {
             return Ok(None);
         }
         // GitHub returns the base repository's current name after a rename.
         // Keep the configured identity for both kinds of archive entry.
-        pull.repo = self.key_from_slug(slug)?;
+        pull.repo = gh_repo.key().clone();
         let summary: PullSummary = decode(&body)?;
         let comments = github
             .history_list(&format!("{base}/issues/{number}/comments"))
@@ -190,14 +191,11 @@ impl GitHub {
 
         let mut discussion = summary.into_discussion(comments, reviews, review_comments);
         if !discussion.review_comments.is_empty() {
-            match github
-                .fetch_review_thread_states(canonical_repo, number)
-                .await
-            {
+            match github.fetch_review_thread_states(canonical, number).await {
                 Ok(states) => discussion.review_threads = states,
                 Err(error @ Error::RateLimited { .. }) => return Err(error),
                 Err(error) => {
-                    tracing::debug!(repo, number, %error, "could not read review thread states for history")
+                    tracing::debug!(%repo, number, %error, "could not read review thread states for history")
                 }
             }
         }

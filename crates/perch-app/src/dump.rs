@@ -74,7 +74,7 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
     let config = crate::repos::load_resolved_async().await;
     let (gh, git_token) = perch_engine::forges::github_for_cli(&config, &id)?;
     let pr = gh
-        .fetch_pull_request(id.path(), number)
+        .fetch_pull_request(&id, number)
         .await
         .map_err(|e| e.to_string())?;
 

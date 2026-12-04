@@ -13,25 +13,40 @@ pub const EXCERPT_CHARS: usize = 180;
 pub enum Target {
     /// An issue or pull request (`owner/repo#number`). GitHub numbers
     /// both in one space, so `/issues/N` may resolve to a pull request.
-    Subject { repo: String, number: u64 },
+    Subject {
+        repo: perch_core::RepoKey,
+        number: u64,
+    },
     /// A change request on a forge with separate issue and change request numbers.
-    ChangeRequest { repo: String, number: u64 },
+    ChangeRequest {
+        repo: perch_core::RepoKey,
+        number: u64,
+    },
     /// A commit on GitHub (`/commit/<sha>` or `/pull/N/commits/<sha>`).
-    Commit { repo: String, sha: String },
+    Commit {
+        repo: perch_core::RepoKey,
+        sha: String,
+    },
     /// A GitHub Discussion (`/discussions/<number>`).
-    Discussion { repo: String, number: u64 },
+    Discussion {
+        repo: perch_core::RepoKey,
+        number: u64,
+    },
     /// A tagged release (`/releases/tag/<tag>`).
-    Release { repo: String, tag: String },
+    Release {
+        repo: perch_core::RepoKey,
+        tag: String,
+    },
     /// A file blob (`/blob/<rev>/<path>` with optional `#L10` / `#L10-L20`).
     Blob {
-        repo: String,
+        repo: perch_core::RepoKey,
         rev: String,
         path: String,
         line: Option<usize>,
         end_line: Option<usize>,
     },
     /// A repository root (`/owner/repo`).
-    Repository { repo: String },
+    Repository { repo: perch_core::RepoKey },
 }
 
 impl Target {
@@ -39,23 +54,19 @@ impl Target {
     pub fn cache_key(&self) -> String {
         match self {
             Target::Subject { repo, number } => {
-                format!("subject:{}#{number}", repo.to_ascii_lowercase())
+                format!("subject:{}#{number}", repo.canonical())
             }
             Target::ChangeRequest { repo, number } => {
-                format!("change:{}!{number}", repo.to_ascii_lowercase())
+                format!("change:{}!{number}", repo.canonical())
             }
             Target::Commit { repo, sha } => {
-                format!(
-                    "commit:{}@{}",
-                    repo.to_ascii_lowercase(),
-                    sha.to_ascii_lowercase()
-                )
+                format!("commit:{}@{}", repo.canonical(), sha.to_ascii_lowercase())
             }
             Target::Discussion { repo, number } => {
-                format!("discussion:{}#{number}", repo.to_ascii_lowercase())
+                format!("discussion:{}#{number}", repo.canonical())
             }
             Target::Release { repo, tag } => {
-                format!("release:{}@{tag}", repo.to_ascii_lowercase())
+                format!("release:{}@{tag}", repo.canonical())
             }
             Target::Blob {
                 repo,
@@ -65,18 +76,18 @@ impl Target {
                 end_line,
             } => format!(
                 "blob:{}@{rev}:{path}:{:?}:{:?}",
-                repo.to_ascii_lowercase(),
+                repo.canonical(),
                 line,
                 end_line
             ),
             Target::Repository { repo } => {
-                format!("repo:{}", repo.to_ascii_lowercase())
+                format!("repo:{}", repo.canonical())
             }
         }
     }
 
-    /// The `owner/repo` string for this link.
-    pub fn repo(&self) -> &str {
+    /// The canonical repository key for this link.
+    pub fn repo(&self) -> &perch_core::RepoKey {
         match self {
             Target::ChangeRequest { repo, .. }
             | Target::Subject { repo, .. }
@@ -90,18 +101,18 @@ impl Target {
 
     /// Short header label shown while loading (e.g. `slatedb/slatedb #2245`).
     pub fn header_label(&self) -> String {
+        let repo = self.repo().display_name();
         match self {
-            Target::ChangeRequest { repo, number } => format!("{repo} !{number}"),
-            Target::Subject { repo, number } | Target::Discussion { repo, number } => {
+            Target::ChangeRequest { number, .. } => format!("{repo} !{number}"),
+            Target::Subject { number, .. } | Target::Discussion { number, .. } => {
                 format!("{repo} #{number}")
             }
-            Target::Commit { repo, sha } => {
+            Target::Commit { sha, .. } => {
                 let short: String = sha.chars().take(7).collect();
                 format!("{repo}@{short}")
             }
-            Target::Release { repo, tag } => format!("{repo} · {tag}"),
+            Target::Release { tag, .. } => format!("{repo} · {tag}"),
             Target::Blob {
-                repo,
                 path,
                 line,
                 end_line,
@@ -111,7 +122,7 @@ impl Target {
                 (Some(s), _) => format!("{repo} · {path}:{s}"),
                 (None, _) => format!("{repo} · {path}"),
             },
-            Target::Repository { repo } => repo.clone(),
+            Target::Repository { .. } => repo.to_owned(),
         }
     }
 }
@@ -231,9 +242,7 @@ pub fn github_on_endpoint(endpoint: &crate::GitRemoteUrls, url: &url::Url) -> Op
         return None;
     }
     let path = crate::decode_url_path(&format!("{owner}/{name}"))?;
-    let repo = perch_core::RepoKey::new(host, &path)
-        .ok()?
-        .legacy_full_name();
+    let repo = perch_core::RepoKey::new(host, &path).ok()?;
 
     match parts.as_slice() {
         [_, _] if !is_reserved_owner(owner) => Some(Target::Repository { repo }),
@@ -604,4 +613,39 @@ pub fn excerpt(text: &str, max_chars: usize) -> String {
     };
     let cut = cut.trim_end_matches(['.', ',', ';', ':', '-', ' ']);
     format!("{cut}\u{2026}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perch_core::RepoKey;
+
+    #[test]
+    fn target_uses_canonical_cache_key_and_display_name_header() {
+        let gh = Target::Subject {
+            repo: RepoKey::github("SlateDB/SlateDB").unwrap(),
+            number: 2245,
+        };
+        assert_eq!(gh.cache_key(), "subject:github.com/slatedb/slatedb#2245");
+        assert_eq!(gh.header_label(), "SlateDB/SlateDB #2245");
+
+        let gl = Target::ChangeRequest {
+            repo: RepoKey::new("GitLab.Example.Com", "Org/Sub/App").unwrap(),
+            number: 42,
+        };
+        assert_eq!(gl.cache_key(), "change:gitlab.example.com/org/sub/app!42");
+        assert_eq!(gl.header_label(), "gitlab.example.com/Org/Sub/App !42");
+
+        let repo_root = Target::Repository {
+            repo: RepoKey::github("Octo/Perch").unwrap(),
+        };
+        assert_eq!(repo_root.cache_key(), "repo:github.com/octo/perch");
+        assert_eq!(repo_root.header_label(), "Octo/Perch");
+
+        let encoded = serde_json::to_string(&gh).unwrap();
+        assert_eq!(serde_json::from_str::<Target>(&encoded).unwrap(), gh);
+        // Legacy bare owner/repo strings still deserialize into Target.
+        let legacy = r#"{"Subject":{"repo":"SlateDB/SlateDB","number":2245}}"#;
+        assert_eq!(serde_json::from_str::<Target>(legacy).unwrap(), gh);
+    }
 }

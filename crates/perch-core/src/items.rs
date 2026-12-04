@@ -545,9 +545,9 @@ mod tests {
         );
         assert_ne!(restored.repo, pull.repo);
         let encoded = serde_json::to_value(&restored).unwrap();
-        assert_eq!(encoded["repo"], "ghe.example/fork/project");
-        assert_eq!(encoded["subject"]["repo"], "ghe.example/upstream/project");
-        assert_eq!(encoded["subject"]["head_repo"], "ghe.example/fork/project");
+        assert_eq!(encoded["repo"], "ghe.example/Fork/Project");
+        assert_eq!(encoded["subject"]["repo"], "ghe.example/Upstream/Project");
+        assert_eq!(encoded["subject"]["head_repo"], "ghe.example/Fork/Project");
     }
 
     #[test]
