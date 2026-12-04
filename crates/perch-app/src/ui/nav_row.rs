@@ -26,7 +26,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::timefmt;
 use crate::ui::menu::{Menu, MenuExt};
-use crate::ui::widgets::{avatar_radius, clickable, sidebar_glyph};
+use crate::ui::widgets::{clickable, sidebar_glyph};
 
 /// The first line is as tall as a control, so the controls that stand in
 /// for the age on hover do not move the byline under them.
@@ -177,14 +177,12 @@ pub fn title_label(
     })
 }
 
-/// Someone in a byline's stack: where their picture comes from, the name
-/// whose initial stands in until it arrives, and whether the forge flagged it
-/// as a bot/app avatar.
+/// Someone in a byline's stack: where their picture comes from and the name
+/// whose initial stands in until it arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Face {
     pub url: String,
     pub seed: String,
-    pub is_app_avatar: bool,
 }
 
 impl Face {
@@ -192,7 +190,6 @@ impl Face {
         Face {
             url: url.into(),
             seed: seed.into(),
-            is_app_avatar: false,
         }
     }
 }
@@ -224,27 +221,19 @@ fn face_stack(
             Stack::horizontal_from_iter(faces.into_iter().rev().enumerate().map(
                 move |(i, face)| {
                     let url = face.url;
-                    let url_for_flag = url.clone();
-                    let url_for_avatar = url.clone();
-                    let repo_for_flag = repo.clone();
-                    let face_is_app = face.is_app_avatar;
-                    let is_app = Memo::new(move |_| {
-                        face_is_app
-                            || state
-                                .avatar_for_repo(Some(&repo_for_flag), &url_for_flag)
-                                .is_some_and(|entry| entry.is_app_avatar)
-                    });
-                    Container::new(super::widgets::avatar_for_repo(
+                    let face_memo = super::widgets::avatar_memo(
                         state,
-                        move || url_for_avatar.clone(),
+                        move || url.clone(),
                         AVATAR,
-                        face.seed,
                         Some(repo.clone()),
+                    );
+                    Container::new(super::widgets::avatar_from_memo(
+                        face_memo, AVATAR, face.seed,
                     ))
                     .debug_name(format!("row face:{i}"))
                     .class(FaceRing)
                     .style(move |s| {
-                        let radius = avatar_radius(AVATAR, is_app.get()) + FACE_RING;
+                        let radius = face_memo.with(|(radius, _)| *radius) + FACE_RING;
                         s.padding(FACE_RING)
                             .margin(-FACE_RING)
                             .border_radius(radius)

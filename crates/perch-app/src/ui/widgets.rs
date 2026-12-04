@@ -1067,9 +1067,9 @@ pub fn avatar_radius(size: f64, is_app_avatar: bool) -> f64 {
     }
 }
 
-/// A circular avatar, or an app's rounded square, that falls back to a
-/// tinted initial until the image arrives, so a row never reflows when
-/// the download lands.
+/// An avatar view that starts as a tinted circular initial (keeping fixed
+/// dimensions so a row never reflows) and adopts the forge-reported shape
+/// once the image loads.
 pub fn avatar(
     state: AppState,
     url: impl Fn() -> String + 'static,
@@ -1079,19 +1079,18 @@ pub fn avatar(
     avatar_for_repo(state, url, size, seed, None)
 }
 
-pub fn avatar_for_repo(
+pub(crate) fn avatar_memo(
     state: AppState,
     url: impl Fn() -> String + 'static,
     size: f64,
-    seed: String,
     repo: Option<String>,
-) -> impl IntoView {
+) -> floem::reactive::Memo<(f64, Option<std::sync::Arc<Vec<u8>>>)> {
     // Every face reads the one map of avatars, and a dyn_container rebuilds
     // on every write to what it reads. Keyed on the map itself, each face
     // arriving rebuilt every face on screen, decoding its picture again: at
     // launch, with a full inbox, that held the main thread for seconds. The
     // memo lets a face through only when its own picture changes.
-    let face = floem::reactive::Memo::new(move |_| {
+    floem::reactive::Memo::new(move |_| {
         let url = url();
         let entry = match &repo {
             Some(repo) => state.avatar_for_repo(Some(repo), &url),
@@ -1099,7 +1098,14 @@ pub fn avatar_for_repo(
         };
         let is_app = entry.as_ref().is_some_and(|entry| entry.is_app_avatar);
         (avatar_radius(size, is_app), entry.map(|entry| entry.bytes))
-    });
+    })
+}
+
+pub(crate) fn avatar_from_memo(
+    face: floem::reactive::Memo<(f64, Option<std::sync::Arc<Vec<u8>>>)>,
+    size: f64,
+    seed: String,
+) -> impl IntoView {
     dyn_container(
         move || face.get(),
         move |(radius, bytes)| match bytes {
@@ -1133,6 +1139,17 @@ pub fn avatar_for_repo(
         },
     )
     .style(move |s| s.size(size, size))
+}
+
+pub fn avatar_for_repo(
+    state: AppState,
+    url: impl Fn() -> String + 'static,
+    size: f64,
+    seed: String,
+    repo: Option<String>,
+) -> impl IntoView {
+    let face = avatar_memo(state, url, size, repo);
+    avatar_from_memo(face, size, seed)
 }
 
 /// A centred message for empty and error states.

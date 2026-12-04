@@ -7362,7 +7362,6 @@ struct PrivateAvatar {
     provider: perch_core::ForgeId,
     version: perch_forge::CredentialVersion,
     url: String,
-    is_app_avatar: bool,
     bytes: Vec<u8>,
 }
 
@@ -25932,7 +25931,13 @@ fn spawn_forge_avatar(
     forge: Option<Arc<dyn perch_forge::Forge>>,
 ) {
     let account = forge.as_ref().map(|f| f.id().clone());
-    let is_app_avatar = forge.as_deref().is_some_and(|f| f.is_app_avatar_url(&url));
+    let is_app_avatar = match forge.as_deref() {
+        Some(forge) => forge.is_app_avatar_url(&url),
+        None => connections
+            .registry
+            .iter()
+            .any(|forge| forge.is_app_avatar_url(&url)),
+    };
     let private = forge
         .as_ref()
         .filter(|f| f.authenticates_media(&url))
@@ -25949,12 +25954,7 @@ fn spawn_forge_avatar(
                 .lock()
                 .ok()?
                 .iter()
-                .find(|a| {
-                    &a.provider == forge.id()
-                        && a.version == version
-                        && a.url == url
-                        && a.is_app_avatar == is_app_avatar
-                })
+                .find(|a| &a.provider == forge.id() && a.version == version && a.url == url)
                 .map(|a| a.bytes.clone())
         }),
         None => ctx
@@ -26015,7 +26015,6 @@ fn spawn_forge_avatar(
                                     provider: forge.id().clone(),
                                     version,
                                     url: url.clone(),
-                                    is_app_avatar,
                                     bytes: bytes.clone(),
                                 });
                             }
@@ -41721,6 +41720,18 @@ esac
         );
         let face = image::load_from_memory(&bytes).unwrap().into_rgba8();
         assert_eq!(face.get_pixel(5, 5)[3], 0, "circle cuts (5, 5)");
+
+        // Unscoped requests (repo: None) still query registered forges for app avatars.
+        let second_bot_url = format!("http://{addr}/avatars.githubusercontent.com/in/99999?v=4");
+        ctx.want_repo_avatars(None, [second_bot_url.clone()]);
+        let (url, is_app, bytes) = next_avatar().await;
+        assert_eq!(url, second_bot_url);
+        assert!(
+            is_app,
+            "unscoped /in/ avatar must still consult registered forges"
+        );
+        let face = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(face.get_pixel(5, 5)[3], 255, "rounded square keeps (5, 5)");
 
         server.abort();
     }

@@ -691,30 +691,28 @@ fn checks_from_contexts(
     let raw = fold_severity(parsed.iter().map(|p| p.check.state));
     let selected = fold_severity(runs.iter().map(|check| check.state));
     let effective = if aggregate > raw { aggregate } else { selected };
+    let selected_failing = runs
+        .iter()
+        .find(|check| check.state.is_failing() && check.url.is_some())
+        .or_else(|| runs.iter().find(|check| check.state.is_failing()));
     let state = match effective {
         RollupSeverity::Passing => CheckState::Passing,
         RollupSeverity::Running => CheckState::Running,
         RollupSeverity::Failing => CheckState::Failing {
-            workflow: runs
-                .iter()
-                .find(|check| check.state.is_failing())
+            workflow: selected_failing
                 .and_then(|check| check.workflow.clone().or_else(|| Some(check.name.clone())))
                 .unwrap_or_else(|| "checks".into()),
         },
         RollupSeverity::Unknown => CheckState::Unknown,
     };
-    let preferred = match state {
-        CheckState::Failing { .. } => runs
-            .iter()
-            .find(|check| check.state.is_failing() && check.url.is_some()),
+    let url = match state {
+        CheckState::Failing { .. } => selected_failing.and_then(|check| check.url.clone()),
         CheckState::Running => runs
             .iter()
-            .find(|check| check.state.is_pending() && check.url.is_some()),
-        _ => None,
+            .find(|check| check.state.is_pending() && check.url.is_some())
+            .and_then(|check| check.url.clone()),
+        CheckState::Passing | CheckState::Unknown => None,
     };
-    let url = preferred
-        .or_else(|| runs.iter().find(|check| check.url.is_some()))
-        .and_then(|check| check.url.clone());
     Checks { state, url, runs }
 }
 
@@ -1716,15 +1714,17 @@ mod tests {
 
     #[test]
     fn checks_from_contexts_populates_preferred_url() {
-        let failing = serde_json::from_value::<Option<CheckContextPayload>>(serde_json::json!({
-            "__typename": "CheckRun",
-            "name": "no-url-fail",
-            "status": "COMPLETED",
-            "conclusion": "FAILURE",
-            "details_url": null,
-            "check_suite": null
-        }))
-        .unwrap();
+        let failing = || {
+            serde_json::from_value::<Option<CheckContextPayload>>(serde_json::json!({
+                "__typename": "CheckRun",
+                "name": "no-url-fail",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "details_url": null,
+                "check_suite": null
+            }))
+            .unwrap()
+        };
         let failing_with_url =
             serde_json::from_value::<Option<CheckContextPayload>>(serde_json::json!({
                 "__typename": "CheckRun",
@@ -1749,18 +1749,32 @@ mod tests {
 
         let checks = checks_from_contexts(
             Some("FAILURE".into()),
-            vec![passing_with_url(), failing, failing_with_url],
+            vec![passing_with_url(), failing(), failing_with_url],
+        );
+        assert_eq!(
+            checks.state,
+            CheckState::Failing {
+                workflow: "lint".into()
+            }
         );
         assert_eq!(
             checks.url.as_deref(),
             Some("https://github.com/acme/widgets/actions/runs/99")
         );
 
-        let passing = checks_from_contexts(Some("SUCCESS".into()), vec![passing_with_url()]);
+        let url_less_failing =
+            checks_from_contexts(Some("FAILURE".into()), vec![passing_with_url(), failing()]);
         assert_eq!(
-            passing.url.as_deref(),
-            Some("https://github.com/acme/widgets/actions/runs/50")
+            url_less_failing.state,
+            CheckState::Failing {
+                workflow: "no-url-fail".into()
+            }
         );
+        assert!(url_less_failing.url.is_none());
+
+        let passing = checks_from_contexts(Some("SUCCESS".into()), vec![passing_with_url()]);
+        assert_eq!(passing.state, CheckState::Passing);
+        assert!(passing.url.is_none());
     }
 }
 

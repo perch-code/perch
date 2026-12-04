@@ -197,10 +197,8 @@ async fn github_forge_passes_conformance_contract() {
         .fetch_checks(&subject, &"0".repeat(40))
         .await
         .unwrap();
-    assert_eq!(
-        checks.url.as_deref(),
-        Some("https://github.com/acme/widgets/actions/runs/100")
-    );
+    assert_eq!(checks.state, perch_core::CheckState::Passing);
+    assert!(checks.url.is_none());
 
     assert_notification_ignore_contract(&forge, &RemoteId::new("42")).await;
     assert!(state.ignored.load(Ordering::SeqCst));
@@ -259,6 +257,60 @@ async fn github_ignore_returns_error_when_mark_done_fails() {
     assert!(
         matches!(err, perch_forge::ForgeError::Status { status: 500, .. }),
         "expected 500 status error when mark_done fails, got {err:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn github_ignore_skips_mark_done_when_unsubscribe_fails() {
+    use perch_forge::Forge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mark_done_called = Arc::new(AtomicBool::new(false));
+    let mark_done_task = mark_done_called.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mark_done_called = mark_done_task.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) =
+                    if method == "PUT" && path == "/notifications/threads/42/subscription" {
+                        ("500 Internal Server Error", r#"{"message":"boom"}"#)
+                    } else if method == "DELETE" && path == "/notifications/threads/42" {
+                        mark_done_called.store(true, Ordering::SeqCst);
+                        ("204 No Content", "")
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let client = Arc::new(GitHub::with_base_uri("test-token", &format!("http://{addr}")).unwrap());
+    let forge = GitHubForge::new(ForgeId::new("github").unwrap(), "github.com", client);
+    let err = forge
+        .notifications()
+        .unwrap()
+        .ignore(&RemoteId::new("42"))
+        .await
+        .unwrap_err();
+    assert!(!mark_done_called.load(Ordering::SeqCst));
+    assert!(
+        matches!(err, perch_forge::ForgeError::Status { status: 500, .. }),
+        "expected 500 status error when unsubscribe fails, got {err:?}"
     );
     server.abort();
 }

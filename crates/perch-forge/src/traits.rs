@@ -829,6 +829,8 @@ pub trait NotificationForge: Send + Sync {
     /// Unsubscribe from future activity on `thread_id` and mark the
     /// notification done so it leaves the inbox.
     ///
+    /// Forges without `ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE` must return
+    /// `Err(ForgeError::Unsupported(_))` without mutating notification state.
     /// Implementations that perform these as separate provider requests must
     /// return an error if either step fails; if unsubscribing succeeds and
     /// marking done fails, `ignore` returns the error so callers know the

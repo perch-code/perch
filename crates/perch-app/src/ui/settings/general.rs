@@ -113,7 +113,7 @@ fn github_host(page: &Page) -> Row {
         "github-host",
         "GitHub Enterprise host",
         || {
-            "Legacy shorthand for a GitHub Enterprise Server host alongside github.com. Configure multiple accounts, GitLab, or Bitbucket under Source forges (Providers) below."
+            "Legacy shorthand for a GitHub Enterprise Server host. Add multiple accounts, GitLab, or Bitbucket under Source forges below."
                 .to_string()
         },
         control,
@@ -124,7 +124,7 @@ fn github_host(page: &Page) -> Row {
         "server",
         "github_host",
         "legacy",
-        "providers",
+        "source forges",
     ])
     .reset("github_host", Setting::GithubHost(None))
 }

@@ -242,19 +242,19 @@ impl CiForge for BitbucketForge {
                         state,
                         kind: CheckKind::StatusContext,
                         description: s.description,
-                        url: s.url.filter(|u| !u.is_empty()),
+                        url: s.url.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()),
                         started_at: None,
                         completed_at: None,
                     }
                 })
                 .collect();
-            let state = if runs.iter().any(|r| r.state == CheckRunState::Failure) {
+            let selected_failing = runs
+                .iter()
+                .find(|r| r.state == CheckRunState::Failure && r.url.is_some())
+                .or_else(|| runs.iter().find(|r| r.state == CheckRunState::Failure));
+            let state = if let Some(failing) = selected_failing {
                 CheckState::Failing {
-                    workflow: runs
-                        .iter()
-                        .find(|r| r.state == CheckRunState::Failure)
-                        .map(|r| r.name.clone())
-                        .unwrap_or_else(|| "build".into()),
+                    workflow: failing.name.clone(),
                 }
             } else if runs.iter().any(|r| r.state == CheckRunState::Pending) {
                 CheckState::Running
@@ -263,18 +263,14 @@ impl CiForge for BitbucketForge {
             } else {
                 CheckState::Unknown
             };
-            let preferred = match state {
-                CheckState::Failing { .. } => runs
-                    .iter()
-                    .find(|check| check.state.is_failing() && check.url.is_some()),
+            let url = match state {
+                CheckState::Failing { .. } => selected_failing.and_then(|check| check.url.clone()),
                 CheckState::Running => runs
                     .iter()
-                    .find(|check| check.state.is_pending() && check.url.is_some()),
-                _ => None,
+                    .find(|check| check.state == CheckRunState::Pending && check.url.is_some())
+                    .and_then(|check| check.url.clone()),
+                CheckState::Passing | CheckState::Unknown => None,
             };
-            let url = preferred
-                .or_else(|| runs.iter().find(|check| check.url.is_some()))
-                .and_then(|check| check.url.clone());
             Ok(Checks { state, url, runs })
         })
     }

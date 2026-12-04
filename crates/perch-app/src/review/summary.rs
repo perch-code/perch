@@ -2478,8 +2478,8 @@ fn check_rank(state: perch_core::CheckRunState) -> u8 {
     }
 }
 
-/// The page on github.com with every check of the head: the rollup's own
-/// link, else the pull request's Checks tab.
+/// The forge's checks page for the head: the rollup's own link, else the
+/// change request's checks or pipelines page.
 fn checks_page(state: ReviewState, checks: Option<&Checks>) -> Option<String> {
     checks
         .and_then(|checks| checks.url.clone())

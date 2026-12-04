@@ -722,8 +722,10 @@ pub struct GitLabJob {
 pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> Checks {
     let pipeline_url = pipeline
         .as_ref()
-        .and_then(|p| p.web_url.clone())
-        .filter(|u| !u.is_empty());
+        .and_then(|p| p.web_url.as_deref())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
     let runs: Vec<Check> = jobs
         .into_iter()
         .map(|j| {
@@ -756,6 +758,7 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
                 url: child
                     .and_then(|p| p.web_url)
                     .or(j.web_url)
+                    .map(|u| u.trim().to_owned())
                     .filter(|u| !u.is_empty()),
                 started_at: parse_ts(j.started_at.as_deref()),
                 completed_at: parse_ts(j.finished_at.as_deref()),
@@ -763,18 +766,17 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
         })
         .collect();
 
+    let selected_failing = runs
+        .iter()
+        .find(|r| r.state.is_failing() && r.url.is_some())
+        .or_else(|| runs.iter().find(|r| r.state.is_failing()));
     let state = match pipeline.as_ref().map(|p| p.status.as_str()) {
         Some("success") => CheckState::Passing,
-        Some("failed") => {
-            let failed_name = runs
-                .iter()
-                .find(|r| r.state.is_failing())
+        Some("failed") => CheckState::Failing {
+            workflow: selected_failing
                 .map(|r| r.name.clone())
-                .unwrap_or_else(|| "pipeline".into());
-            CheckState::Failing {
-                workflow: failed_name,
-            }
-        }
+                .unwrap_or_else(|| "pipeline".into()),
+        },
         Some("running" | "pending" | "created" | "preparing" | "waiting_for_resource") => {
             CheckState::Running
         }
@@ -782,16 +784,13 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
     };
 
     let preferred_run_url = match &state {
-        CheckState::Failing { .. } => runs
-            .iter()
-            .find(|check| check.state.is_failing() && check.url.is_some()),
+        CheckState::Failing { .. } => selected_failing.and_then(|check| check.url.clone()),
         CheckState::Running => runs
             .iter()
-            .find(|check| check.state.is_pending() && check.url.is_some()),
-        _ => None,
-    }
-    .or_else(|| runs.iter().find(|check| check.url.is_some()))
-    .and_then(|check| check.url.clone());
+            .find(|check| check.state.is_pending() && check.url.is_some())
+            .and_then(|check| check.url.clone()),
+        CheckState::Passing | CheckState::Unknown => None,
+    };
 
     let url = pipeline_url.or(preferred_run_url);
 
@@ -992,16 +991,28 @@ mod tests {
     #[test]
     fn build_checks_populates_url_from_pipeline_or_preferred_job() {
         let make_jobs = || {
-            vec![GitLabJob {
-                name: "test".into(),
-                allow_failure: false,
-                downstream_pipeline: None,
-                stage: Some("test".into()),
-                status: "failed".into(),
-                web_url: Some("https://gitlab.example/group/repo/-/jobs/55".into()),
-                started_at: None,
-                finished_at: None,
-            }]
+            vec![
+                GitLabJob {
+                    name: "no-url-fail".into(),
+                    allow_failure: false,
+                    downstream_pipeline: None,
+                    stage: Some("lint".into()),
+                    status: "failed".into(),
+                    web_url: Some("   ".into()),
+                    started_at: None,
+                    finished_at: None,
+                },
+                GitLabJob {
+                    name: "test".into(),
+                    allow_failure: false,
+                    downstream_pipeline: None,
+                    stage: Some("test".into()),
+                    status: "failed".into(),
+                    web_url: Some("https://gitlab.example/group/repo/-/jobs/55".into()),
+                    started_at: None,
+                    finished_at: None,
+                },
+            ]
         };
         let pipeline = GitLabPipeline {
             id: 10,
@@ -1012,6 +1023,12 @@ mod tests {
         };
         let checks = build_checks(Some(pipeline), make_jobs());
         assert_eq!(
+            checks.state,
+            CheckState::Failing {
+                workflow: "test".into()
+            }
+        );
+        assert_eq!(
             checks.url.as_deref(),
             Some("https://gitlab.example/group/repo/-/pipelines/10")
         );
@@ -1021,12 +1038,41 @@ mod tests {
             project_id: Some(1),
             sha: None,
             status: "failed".into(),
-            web_url: None,
+            web_url: Some("  ".into()),
         };
         let fallback = build_checks(Some(pipeline_without_url), make_jobs());
+        assert_eq!(
+            fallback.state,
+            CheckState::Failing {
+                workflow: "test".into()
+            }
+        );
         assert_eq!(
             fallback.url.as_deref(),
             Some("https://gitlab.example/group/repo/-/jobs/55")
         );
+
+        let passing_without_url = GitLabPipeline {
+            id: 12,
+            project_id: Some(1),
+            sha: None,
+            status: "success".into(),
+            web_url: None,
+        };
+        let passing = build_checks(
+            Some(passing_without_url),
+            vec![GitLabJob {
+                name: "ok".into(),
+                allow_failure: false,
+                downstream_pipeline: None,
+                stage: Some("test".into()),
+                status: "success".into(),
+                web_url: Some("https://gitlab.example/group/repo/-/jobs/77".into()),
+                started_at: None,
+                finished_at: None,
+            }],
+        );
+        assert_eq!(passing.state, CheckState::Passing);
+        assert!(passing.url.is_none());
     }
 }

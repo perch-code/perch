@@ -800,6 +800,8 @@ async fn bitbucket_cloud_and_datacenter_populate_checks_url() {
                         (
                             "200 OK",
                             r#"{"values":[
+                                {"key":"stopped","name":"stopped","state":"STOPPED","url":"https://ci.example/cloud/stopped"},
+                                {"key":"blank","name":"blank","state":"FAILED","url":"   "},
                                 {"key":"lint","name":"lint","state":"SUCCESSFUL","url":"https://ci.example/cloud/lint"},
                                 {"key":"test","name":"test","state":"FAILED","url":"https://ci.example/cloud/test"}
                             ]}"#,
@@ -812,6 +814,15 @@ async fn bitbucket_cloud_and_datacenter_populate_checks_url() {
                             r#"{"values":[
                                 {"key":"build","name":"build","state":"INPROGRESS","url":"https://ci.example/dc/build"}
                             ],"isLastPage":true}"#,
+                        )
+                    } else if !is_dc
+                        && path == "/2.0/repositories/my-ws/service/commit/0000000000000000000000000000000000000000/statuses?pagelen=100"
+                    {
+                        (
+                            "200 OK",
+                            r#"{"values":[
+                                {"key":"lint","name":"lint","state":"SUCCESSFUL","url":"https://ci.example/cloud/lint"}
+                            ]}"#,
                         )
                     } else {
                         ("404 Not Found", "{}")
@@ -856,8 +867,21 @@ async fn bitbucket_cloud_and_datacenter_populate_checks_url() {
             assert_eq!(checks.state, CheckState::Running);
             assert_eq!(checks.url.as_deref(), Some("https://ci.example/dc/build"));
         } else {
-            assert!(matches!(checks.state, CheckState::Failing { .. }));
+            assert_eq!(
+                checks.state,
+                CheckState::Failing {
+                    workflow: "test".into()
+                }
+            );
             assert_eq!(checks.url.as_deref(), Some("https://ci.example/cloud/test"));
+            let passing = forge
+                .ci()
+                .unwrap()
+                .fetch_checks(&key, "0000000000000000000000000000000000000000")
+                .await
+                .unwrap();
+            assert_eq!(passing.state, CheckState::Passing);
+            assert!(passing.url.is_none());
         }
         server.abort();
     }
