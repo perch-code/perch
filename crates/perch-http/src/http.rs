@@ -164,6 +164,7 @@ pub struct HttpClient {
     host: String,
     trusted: Vec<Url>,
     restrict_paths: bool,
+    require_auth: bool,
     connect_timeout: Duration,
     request_timeout: Duration,
     scheme: AuthScheme,
@@ -180,26 +181,31 @@ impl HttpClient {
         scheme: AuthScheme,
         trusted_urls: &[&str],
     ) -> Result<Self, HttpError> {
-        let tokens = TokenProvider::new(config.id.clone(), config.auth.clone());
-        let access = config
-            .access
-            .clone()
-            .map(|access| AccessHeaderProvider::new(config.id.clone(), &config.host, access));
+        let tokens = TokenProvider::new(config.id.clone(), config.connection.auth.clone())
+            .with_ambient_discovery(
+                config.connection.ambient_discovery,
+                config.connection.login_shell_fallback,
+            );
+        let access = config.connection.access.clone().map(|access| {
+            AccessHeaderProvider::new(config.id.clone(), &config.connection.host, access)
+        });
         Self::with_providers(
             config.id.as_str(),
-            &config.host,
+            &config.connection.host,
             tokens,
             access,
-            config.tls.clone(),
+            config.connection.tls.clone(),
             scheme,
             trusted_urls,
         )?
         .with_timeouts(
             config
+                .connection
                 .connect_timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(CONNECT_TIMEOUT),
             config
+                .connection
                 .request_timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(REQUEST_TIMEOUT),
@@ -238,6 +244,7 @@ impl HttpClient {
             host: host.into(),
             trusted,
             restrict_paths: false,
+            require_auth: false,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme,
@@ -269,6 +276,18 @@ impl HttpClient {
             token: self.tokens.version(),
             access: self.access.as_ref().map(|access| access.version()),
         })
+    }
+
+    /// Human-readable description of where the active token was resolved from.
+    pub fn credential_source(&self) -> Option<String> {
+        self.tokens.credential_source()
+    }
+
+    /// Refuse non-media API requests before sending HTTP when `TokenProvider`
+    /// resolves to `Ok(None)`.
+    pub fn require_auth(mut self) -> Self {
+        self.require_auth = true;
+        self
     }
 
     pub fn with_timeouts(
@@ -500,6 +519,7 @@ impl HttpClient {
             host: String::new(),
             trusted: Vec::new(),
             restrict_paths: false,
+            require_auth: false,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme: AuthScheme::Bearer,
@@ -628,6 +648,10 @@ impl HttpClient {
                     let (name, value) = self.scheme.header(&token)?;
                     headers.insert(name, value);
                     sent_token = Some((generation, token));
+                } else if self.require_auth && !req.media {
+                    return Err(HttpError::Unconfigured {
+                        provider: self.provider.clone(),
+                    });
                 }
                 if let Some(access) = &self.access {
                     let (generation, values) = access.headers_versioned().await?;

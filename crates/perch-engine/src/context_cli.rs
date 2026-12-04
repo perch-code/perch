@@ -63,9 +63,9 @@ your drafts not yet posted. INDEX.md lists every entry and its file.
 /// Run `perch context` with the arguments after `context`, printing to
 /// stdout and stderr. The exit status: 0, 1 when it could not answer,
 /// 2 for arguments it does not take.
-pub fn main(args: &[String]) -> u8 {
-    let config = perch_core::Config::load();
-    let (registry, _) = crate::forges::build_registry(&config, None);
+pub fn main(args: &[String], drivers: &perch_forge::ForgeDriverRegistry) -> u8 {
+    let config = perch_core::Config::load_with(drivers);
+    let (registry, _) = crate::forges::build_registry(&config, drivers);
     let args = match parse_args_with(args, &registry) {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
@@ -128,7 +128,9 @@ impl Target {
 
 #[cfg(test)]
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    parse_args_with(args, &perch_forge::ForgeRegistry::new())
+    let drivers = perch_forges::default_drivers();
+    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default(), &drivers);
+    parse_args_with(args, &registry)
 }
 fn parse_args_with(
     args: &[String],
@@ -200,11 +202,36 @@ fn set<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), String> {
 /// `owner/repo#N`, or a pull request's or issue's page on GitHub.
 #[cfg(test)]
 fn parse_target(arg: &str) -> Option<Target> {
-    parse_target_with(arg, &perch_forge::ForgeRegistry::new())
+    let drivers = perch_forges::default_drivers();
+    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default(), &drivers);
+    parse_target_with(arg, &registry)
 }
+
+fn registry_host_specs(registry: &perch_forge::ForgeRegistry) -> Vec<perch_core::HostSpec> {
+    let mut specs: Vec<perch_core::HostSpec> = Vec::new();
+    for forge in registry.iter() {
+        let nested = forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::NESTED_REPO_PATHS)
+            || perch_forge::web::dialect(forge.kind()).allows_nested_repo_paths();
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|s| s.host.eq_ignore_ascii_case(forge.host()))
+        {
+            existing.allows_nested_paths |= nested;
+        } else {
+            specs.push(perch_core::HostSpec {
+                host: forge.host().to_owned(),
+                allows_nested_paths: nested,
+            });
+        }
+    }
+    specs
+}
+
 fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option<Target> {
     if let Some((forge, link)) = registry.parse_web_url(arg) {
-        let kind = if forge.kind() == perch_core::ForgeKind::GitHub
+        let kind = if forge.kind().descriptor().shared_issue_pr_numbers
             && link.subject.kind == SubjectKind::Issue
         {
             None
@@ -254,11 +281,17 @@ fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option
         let (r, n) = arg.split_once('#')?;
         (r, n, None)
     };
-    let repo = RepoKey::parse_identity(repo).ok()?;
+    let specs = registry_host_specs(registry);
+    let repo = perch_core::parse_user_repo_input(repo, &specs).ok()?;
     let kind = kind.or_else(|| {
         registry
             .for_repo(&repo)
-            .filter(|forge| forge.kind() == perch_core::ForgeKind::GitLab)
+            .filter(|forge| {
+                !forge.kind().descriptor().shared_issue_pr_numbers
+                    && forge
+                        .capabilities()
+                        .contains(perch_forge::ForgeCapabilities::ISSUES)
+            })
             .map(|_| SubjectKind::Issue)
     });
     Some(Target {
@@ -651,8 +684,8 @@ enum Freshness {
 struct PrivateThread {
     id: String,
     anchor: Option<Anchor>,
-    /// The GitHub thread it is under, by its first comment's id.
-    under: Option<u64>,
+    /// The remote thread it is under, by its first comment's id.
+    under: Option<perch_core::RemoteId>,
     messages: Vec<CommentMessage>,
 }
 
@@ -695,8 +728,9 @@ impl Gathered {
             .map(Subject::repo)
             .or_else(|| self.item.as_ref().map(|item| &item.repo));
         match repo {
-            Some(repo) if repo.host() == perch_core::GITHUB_COM => "GitHub",
-            Some(repo) if !repo.is_local() => repo.host(),
+            Some(repo) if !repo.is_local() => {
+                perch_forge::web::public_host_display_name(repo.host()).unwrap_or(repo.host())
+            }
             _ => "the forge",
         }
     }
@@ -742,7 +776,12 @@ fn run(
             .read_snapshot(|cache| {
                 let (item, elsewhere) = lookup(Some(cache), args, here.as_ref(), &dir, &db)?;
                 let gathered = match &item {
-                    Some(item) => gather(cache, item).map_err(|e| e.to_string())?,
+                    Some(item) => {
+                        let kind = registry.for_repo(&item.repo).map(|f| f.kind()).or_else(|| {
+                            config.forge_for_repo(&item.repo).map(|p| p.connection.kind)
+                        });
+                        gather_with_kind(cache, item, kind).map_err(|e| e.to_string())?
+                    }
                     None => Gathered::default(),
                 };
                 Ok::<_, String>((item, elsewhere, gathered))
@@ -783,7 +822,21 @@ fn run(
             };
         let item_id = item.as_ref().map_or("fetched", |item| item.id.as_str());
         let (subject, discussion, checks) = fetch(config, registry, &target)?;
-        gathered.discussion = Some(archive_of(item_id, &subject, &discussion, checks.as_ref()));
+        let kind = registry
+            .for_repo(subject.repo())
+            .map(|f| f.kind())
+            .or_else(|| {
+                config
+                    .forge_for_repo(subject.repo())
+                    .map(|p| p.connection.kind)
+            });
+        gathered.discussion = Some(archive_of(
+            item_id,
+            &subject,
+            &discussion,
+            checks.as_ref(),
+            kind,
+        ));
         gathered.subject = Some(subject);
         gathered.freshness = Some(Freshness::Fetched);
     }
@@ -898,15 +951,20 @@ fn lookup(
 }
 
 /// What Perch has of `item`.
-fn gather(cache: &Cache, item: &Item) -> Result<Gathered, perch_cache::CacheError> {
-    gather_item(cache, item, false)
+fn gather_with_kind(
+    cache: &Cache,
+    item: &Item,
+    forge_kind: Option<perch_core::ForgeKind>,
+) -> Result<Gathered, perch_cache::CacheError> {
+    gather_item(cache, item, false, forge_kind)
 }
 
 pub(crate) fn gather_archive(
     cache: &Cache,
     item: &Item,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> Result<Gathered, perch_cache::CacheError> {
-    gather_item(cache, item, true)
+    gather_item(cache, item, true, forge_kind)
 }
 
 pub(crate) fn gather_history(
@@ -914,9 +972,10 @@ pub(crate) fn gather_history(
     subject: Subject,
     discussion: &Discussion,
     subject_url: Option<String>,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> Gathered {
     Gathered {
-        discussion: Some(archive_of(id, &subject, discussion, None)),
+        discussion: Some(archive_of(id, &subject, discussion, None, forge_kind)),
         subject_url,
         subject: Some(subject),
         ..Gathered::default()
@@ -927,6 +986,7 @@ fn gather_item(
     cache: &Cache,
     item: &Item,
     archive: bool,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> Result<Gathered, perch_cache::CacheError> {
     let mut gathered = Gathered {
         item: Some(item.clone()),
@@ -950,7 +1010,7 @@ fn gather_item(
             entries
         });
         if let Some((fetched_at, discussion)) = discussion {
-            let mut discussion = archive_of(&item.id, subject, &discussion, None);
+            let mut discussion = archive_of(&item.id, subject, &discussion, None, forge_kind);
             discussion.checks = checks;
             gathered.discussion = Some(discussion);
             gathered.freshness = Some(Freshness::Cached(fetched_at));
@@ -988,7 +1048,9 @@ fn gather_item(
             id: thread.id.clone(),
             anchor: thread.anchor.clone(),
             under: thread
-                .github_id
+                .remote
+                .as_ref()
+                .map(|r| r.root_comment_id.clone())
                 .filter(|_| thread.origin == ThreadOrigin::Remote),
             messages: thread.messages,
         });
@@ -1057,7 +1119,7 @@ fn private_followups(
             private_threads.push(PrivateThread {
                 id: thread.id.clone(),
                 anchor: thread.anchor.clone(),
-                under: thread.github_id,
+                under: thread.remote.as_ref().map(|r| r.root_comment_id.clone()),
                 messages,
             });
         }
@@ -1071,12 +1133,13 @@ fn archive_of(
     subject: &Subject,
     discussion: &Discussion,
     checks: Option<&Checks>,
+    forge_kind: Option<perch_core::ForgeKind>,
 ) -> DiscussionArchive {
     let (head, opener) = match subject {
         Subject::PullRequest(pr) => (pr.head_sha.as_str(), pr.author_login.as_str()),
         Subject::Issue(issue) => ("", issue.author_login.as_str()),
     };
-    crate::context::archive(discussion, item_id, head, opener, checks)
+    crate::context::archive(discussion, item_id, head, opener, checks, forge_kind)
 }
 
 /// Fetch the current discussion from the account selected for this repository.
@@ -1085,30 +1148,15 @@ fn fetch(
     registry: &perch_forge::ForgeRegistry,
     target: &Target,
 ) -> Result<(Subject, Discussion, Option<Checks>), String> {
-    let forge = match registry.for_repo(&target.repo) {
-        Some(forge) => forge,
-        None => {
-            let provider = config
-                .forge_for_repo(&target.repo)
-                .ok_or_else(|| format!("No forge account for {}", target.repo))?;
-            if !crate::forges::uses_public_session(
-                config,
-                provider.kind,
-                &provider.host,
-                &provider.id,
-            ) {
-                return Err(format!(
-                    "Forge account {} is unavailable for {}",
-                    provider.id, target.repo
-                ));
-            }
-            let (client, _) = crate::forges::github_for_cli(config, &target.repo)?;
-            let (signed_in, _) = crate::forges::build_registry(config, Some(client));
-            signed_in
-                .for_repo(&target.repo)
-                .ok_or_else(|| format!("No forge account for {}", target.repo))?
+    let forge = registry.for_repo(&target.repo).ok_or_else(|| {
+        match config.forge_for_repo(&target.repo) {
+            Some(provider) => format!(
+                "Forge account {} is unavailable for {}",
+                provider.id, target.repo
+            ),
+            None => format!("No forge account for {}", target.repo),
         }
-    };
+    })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1170,10 +1218,10 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
             .filter(|t| {
                 filter.is_none_or(|f| f.matches(&t.path, t.start_line, t.line, t.side == "left"))
             })
-            .map(|t| EntryKey::Thread(t.root_id))
+            .map(|t| EntryKey::Thread(t.root_id.clone()))
             .collect();
         if filter.is_some() {
-            let keep: HashSet<String> = threads.iter().map(|key| key.file()).collect();
+            let keep: HashSet<String> = threads.iter().map(EntryKey::file).collect();
             discussion.retain(|name, _| keep.contains(name));
         }
         let mut sections = vec![("Threads on the diff", threads)];
@@ -1185,7 +1233,7 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
                     archive
                         .reviews
                         .iter()
-                        .map(|r| EntryKey::Review(r.post.id))
+                        .map(|r| EntryKey::Review(r.post.id.clone()))
                         .collect(),
                 ),
             );
@@ -1194,7 +1242,7 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
                 archive
                     .comments
                     .iter()
-                    .map(|c| EntryKey::Comment(c.id))
+                    .map(|c| EntryKey::Comment(c.id.clone()))
                     .collect(),
             ));
         }
@@ -1205,7 +1253,7 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
                 writeln!(index, "None.").unwrap();
             }
             for key in keys {
-                if let Some(line) = files::index_line(archive, key) {
+                if let Some(line) = files::index_line(archive, &key) {
                     writeln!(index, "- {line}").unwrap();
                 }
             }
@@ -1328,10 +1376,13 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
             let number = issue.number;
             let state = if issue.is_open() { "open" } else { "closed" };
             let url = if archive && gathered.item.is_none() {
-                gathered.subject_url.clone().or_else(|| {
-                    (issue.repo.host() == perch_core::GITHUB_COM)
-                        .then(|| format!("https://{}/issues/{number}", issue.repo))
-                })
+                gathered
+                    .subject_url
+                    .clone()
+                    .or_else(|| issue.html_url.clone())
+                    .or_else(|| {
+                        perch_forge::web::fallback_public_issue_url(&issue.repo, issue.number)
+                    })
             } else {
                 None
             };
@@ -1615,7 +1666,7 @@ fn draft_place(draft: &DraftRow) -> String {
         .as_ref()
         .map(|a| format!(" on `{}`", text_line(&a.label())))
         .unwrap_or_default();
-    match draft.thread_github_id {
+    match &draft.thread_remote_id {
         Some(root) => format!("reply in {}{lines}", files::thread_file(root)),
         None if lines.is_empty() => "a comment".to_string(),
         None => format!("new thread{lines}"),
@@ -1734,7 +1785,7 @@ fn private_place(thread: &PrivateThread) -> String {
         .anchor
         .as_ref()
         .map(|a| format!("on `{}`", text_line(&a.label())));
-    match (thread.under, lines) {
+    match (&thread.under, lines) {
         (Some(root), Some(lines)) => format!("{lines}, under {}", files::thread_file(root)),
         (Some(root), None) => format!("under {}", files::thread_file(root)),
         (None, Some(lines)) => lines,
@@ -1859,7 +1910,8 @@ mod tests {
     #[test]
     fn mounted_gitlab_targets_and_tracking_refs_preserve_subgroup_and_subject_kind() {
         let config=perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='code.example:8443'\nweb_base_path='/tools/lab'").unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, None);
+        let drivers = perch_forges::default_drivers();
+        let (registry, _) = crate::forges::build_registry(&config, &drivers);
         let repo = RepoKey::new("code.example:8443", "Team/Group/Project").unwrap();
         let base = "https://code.example:8443/tools/lab/Team/Group/Project";
         for (input, kind) in [
@@ -1936,20 +1988,29 @@ mod tests {
         assert_eq!(parse_target("https://github.com/a/b/tree/main"), None);
         assert_eq!(parse_target("a/b#0"), None);
         assert_eq!(parse_target("src/lib.rs"), None);
+        assert_eq!(parse_target("a/b/c#1"), None);
+        assert_eq!(parse_target("org/sub/repo!42"), None);
+        let gitlab_config =
+            perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='gitlab.com'")
+                .unwrap();
+        let drivers = perch_forges::default_drivers();
+        let (gitlab_registry, _) = crate::forges::build_registry(&gitlab_config, &drivers);
+        assert_eq!(parse_target_with("a/b/c#1", &gitlab_registry), None);
+        assert_eq!(parse_target_with("org/sub/repo!42", &gitlab_registry), None);
         assert_eq!(
-            parse_target("a/b/c#1"),
+            parse_target_with("gitlab.com/a/b/c#1", &gitlab_registry),
             Some(Target {
-                repo: "a/b/c".parse().unwrap(),
+                repo: RepoKey::new("gitlab.com", "a/b/c").unwrap(),
                 number: 1,
-                kind: None
+                kind: Some(SubjectKind::Issue),
             })
         );
         assert_eq!(
-            parse_target("org/sub/repo!42"),
+            parse_target_with("gitlab.com/org/sub/repo!42", &gitlab_registry),
             Some(Target {
-                repo: "org/sub/repo".parse().unwrap(),
+                repo: RepoKey::new("gitlab.com", "org/sub/repo").unwrap(),
                 number: 42,
-                kind: Some(SubjectKind::PullRequest)
+                kind: Some(SubjectKind::PullRequest),
             })
         );
     }
@@ -2175,6 +2236,12 @@ mod tests {
         pr.repo = enterprise_key.clone();
         let (_home, db) = cache_with(&[&public, &enterprise]);
         let cache = Cache::open_read_only(&db).unwrap();
+        let config = perch_core::Config::parse(
+            "[forge.providers.github]\nkind='github'\nhost='github.com'\n[forge.providers.ghe]\nkind='github'\nhost='ghe.example'",
+        )
+        .unwrap();
+        let drivers = perch_forges::default_drivers();
+        let (registry, _) = crate::forges::build_registry(&config, &drivers);
         for (name, id) in [
             (
                 "https://ghe.example/slatedb/slatedb/pull/14",
@@ -2185,7 +2252,7 @@ mod tests {
             ("github.com/SlateDB/SlateDB#14", &public.id),
         ] {
             assert_eq!(
-                item_for_target(&cache, &parse_target(name).unwrap())
+                item_for_target(&cache, &parse_target_with(name, &registry).unwrap())
                     .unwrap()
                     .unwrap()
                     .id,
@@ -2440,8 +2507,7 @@ mod tests {
                 ..perch_core::RunRecord::default()
             }),
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -2454,12 +2520,10 @@ mod tests {
             id: id.into(),
             worktree_id: "i".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-17T10:00:00Z"),
             messages,
@@ -2585,6 +2649,8 @@ mod tests {
     fn review_comment(id: u64, path: &str, line: u64, body: &str) -> perch_core::ReviewComment {
         serde_json::from_value(serde_json::json!({
             "id": id,
+            "remote_id": format!("gh:rc:{id}"),
+            "handle": format!("PRRC_{id}"),
             "pull_request_review_id": 1,
             "in_reply_to_id": null,
             "user": "alice",
@@ -2654,8 +2720,7 @@ mod tests {
             id: id.into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: path.into(),
                 start_line: line,
@@ -2665,7 +2730,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-17T10:00:00Z"),
             messages: Vec::new(),
@@ -2679,8 +2743,7 @@ mod tests {
             created_at: at("2026-09-17T10:00:00Z"),
             run: None,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -2733,7 +2796,7 @@ mod tests {
         private: bool,
     ) -> BTreeMap<String, String> {
         let cache = Cache::open_read_only(&home.join("perch.db")).unwrap();
-        let gathered = gather(&cache, item).unwrap();
+        let gathered = gather_with_kind(&cache, item, Some(perch_core::ForgeKind::GitHub)).unwrap();
         render(
             &gathered,
             Mode::Cli {
@@ -2876,8 +2939,7 @@ mod tests {
             created_at: at(time),
             run,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -2954,7 +3016,9 @@ mod tests {
         let mut golden = String::new();
         for (kind, item) in [("pull", pull), ("issue", issue), ("worktree", worktree)] {
             let mut gathered = cache
-                .read_snapshot(|cache| gather_archive(cache, &item))
+                .read_snapshot(|cache| {
+                    gather_archive(cache, &item, Some(perch_core::ForgeKind::GitHub))
+                })
                 .unwrap()
                 .unwrap();
             gathered.freshness = Some(Freshness::Cached(stamp));
@@ -3017,7 +3081,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let files = render(&gather_archive(&cache, &item).unwrap(), Mode::Archive);
+        let files = render(
+            &gather_archive(&cache, &item, Some(perch_core::ForgeKind::GitHub)).unwrap(),
+            Mode::Archive,
+        );
         assert!(files["INDEX.md"].contains("checks.md"));
         assert!(files["checks.md"].contains("clippy"));
         assert!(!files.contains_key("conversation.md"));
@@ -3033,7 +3100,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let files = render(&gather_archive(&cache, &item).unwrap(), Mode::Archive);
+        let files = render(
+            &gather_archive(&cache, &item, Some(perch_core::ForgeKind::GitHub)).unwrap(),
+            Mode::Archive,
+        );
         assert!(files["checks.md"].contains("GitHub check rollup: running"));
     }
 
@@ -3150,5 +3220,117 @@ mod tests {
         assert_eq!(ago(at("2026-09-17T12:59:00Z"), now), "1 minute ago");
         assert_eq!(ago(at("2026-09-17T10:00:00Z"), now), "3 hours ago");
         assert_eq!(ago(at("2026-09-15T13:00:00Z"), now), "2 days ago");
+    }
+
+    #[test]
+    fn gather_archive_and_history_preserve_file_comment_anchors_on_ghe_and_gitlab() {
+        use perch_core::{
+            discussion::ReviewComment, RemoteHandle, RemoteId, Side, Subject, SubjectKind,
+        };
+
+        let make_file_discussion = |html_url: &str, body_link: &str, id: &str| {
+            let mut d = Discussion::default();
+            d.review_comments.push(ReviewComment {
+                id: 77,
+                remote_id: Some(RemoteId::new(id)),
+                handle: Some(RemoteHandle::new(id)),
+                pull_request_review_id: Some(1),
+                in_reply_to_id: None,
+                user: "alice".into(),
+                user_avatar_url: String::new(),
+                body: format!("{body_link}\n\nFile-level note"),
+                path: "src/lib.rs".into(),
+                line: None,
+                original_line: None,
+                start_line: None,
+                original_start_line: None,
+                diff_hunk: String::new(),
+                side: Side::Right,
+                start_side: None,
+                commit_id: String::new(),
+                original_commit_id: String::new(),
+                created_at: at("2026-09-17T10:00:00Z"),
+                updated_at: None,
+                html_url: html_url.into(),
+                reactions: Default::default(),
+                viewer_can_delete: false,
+                viewer_can_update: false,
+            });
+            d
+        };
+
+        // GHE file-level comment archive + history
+        let ghe_repo: RepoKey = "ghe.example/org/app".parse().unwrap();
+        let ghe_disc = make_file_discussion(
+            "https://ghe.example/org/app/pull/12#discussion_r77",
+            "https://ghe.example/org/app/blob/headsha/src/lib.rs#L10-L15",
+            "gh:rc:77",
+        );
+        let cache = Cache::open_in_memory().unwrap();
+        let mut ghe_item = item(Path::new("/worktrees/ghe"));
+        ghe_item.id = "ghe-12".into();
+        ghe_item.repo = ghe_repo.clone();
+        if let Some(perch_core::ItemSubject::PullRequest(pr)) = &mut ghe_item.subject {
+            pr.repo = ghe_repo.clone();
+            pr.head_repo = Some(ghe_repo.clone());
+            pr.head_sha = "headsha".into();
+            pr.html_url = "https://ghe.example/org/app/pull/12".into();
+            pr.number = 12;
+        }
+        cache.insert_item(&ghe_item).unwrap();
+        cache.store_discussion(&ghe_item.id, &ghe_disc).unwrap();
+        let ghe_files = render(
+            &gather_archive(&cache, &ghe_item, Some(perch_core::ForgeKind::GitHub)).unwrap(),
+            Mode::Archive,
+        );
+        assert!(ghe_files["INDEX.md"].contains("threads/r77.md"));
+        assert!(ghe_files["threads/r77.md"].contains("File-level note"));
+        let ghe_hist = render(
+            &gather_history(
+                "history:ghe",
+                ghe_item.subject.clone().unwrap(),
+                &ghe_disc,
+                None,
+                Some(perch_core::ForgeKind::GitHub),
+            ),
+            Mode::Archive,
+        );
+        assert!(ghe_hist["INDEX.md"].contains("threads/r77.md"));
+
+        // GitLab file-level comment archive + history
+        let gl_repo: RepoKey = "gitlab.example/team/sub/app".parse().unwrap();
+        let gl_disc = make_file_discussion(
+            "https://gitlab.example/team/sub/app/-/merge_requests/9#note_77",
+            "https://gitlab.example/team/sub/app/-/blob/headsha/src/lib.rs#L3-7",
+            "gl:note:77",
+        );
+        let mut gl_pr = crate::test_support::pull_request(9);
+        gl_pr.repo = gl_repo.clone();
+        gl_pr.head_repo = Some(gl_repo.clone());
+        gl_pr.head_sha = "headsha".into();
+        gl_pr.html_url = "https://gitlab.example/team/sub/app/-/merge_requests/9".into();
+        let mut gl_item = item(Path::new("/worktrees/gl"));
+        gl_item.id = "gl-9".into();
+        gl_item.repo = gl_repo;
+        gl_item.subject = Some(perch_core::ItemSubject::PullRequest(gl_pr.clone()));
+        cache.insert_item(&gl_item).unwrap();
+        cache.store_discussion(&gl_item.id, &gl_disc).unwrap();
+        let gl_files = render(
+            &gather_archive(&cache, &gl_item, Some(perch_core::ForgeKind::GitLab)).unwrap(),
+            Mode::Archive,
+        );
+        assert!(gl_files["INDEX.md"].contains("threads/r77.md"));
+        let gl_hist = render(
+            &gather_history(
+                "history:gl",
+                perch_core::ItemSubject::PullRequest(gl_pr),
+                &gl_disc,
+                None,
+                Some(perch_core::ForgeKind::GitLab),
+            ),
+            Mode::Archive,
+        );
+        assert!(gl_hist["INDEX.md"].contains("threads/r77.md"));
+        let _ = (SubjectKind::PullRequest, std::mem::size_of::<Subject>());
     }
 }

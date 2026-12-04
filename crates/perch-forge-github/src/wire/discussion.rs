@@ -72,9 +72,17 @@ pub struct IssueCommentPayload {
 impl From<IssueCommentPayload> for IssueComment {
     fn from(p: IssueCommentPayload) -> Self {
         let (user, user_avatar_url) = p.user.map(|u| (u.login, u.avatar_url)).unwrap_or_default();
+        let remote_id = (p.id > 0)
+            .then(|| perch_core::RemoteId::new(format!("gh:ic:{}", p.id)))
+            .or_else(|| {
+                (!p.node_id.is_empty())
+                    .then(|| perch_core::RemoteId::new(format!("gh:node:{}", p.node_id)))
+            });
+        let handle = (!p.node_id.is_empty()).then(|| perch_core::RemoteHandle::new(p.node_id));
         IssueComment {
             id: p.id,
-            node_id: p.node_id,
+            remote_id,
+            handle,
             user,
             user_avatar_url,
             body: p.body.unwrap_or_default(),
@@ -107,10 +115,18 @@ pub struct ReviewPayload {
 
 impl From<ReviewPayload> for Review {
     fn from(p: ReviewPayload) -> Self {
+        let remote_id = (p.id > 0)
+            .then(|| perch_core::RemoteId::new(format!("gh:rev:{}", p.id)))
+            .or_else(|| {
+                (!p.node_id.is_empty())
+                    .then(|| perch_core::RemoteId::new(format!("gh:node:{}", p.node_id)))
+            });
+        let handle = (!p.node_id.is_empty()).then(|| perch_core::RemoteHandle::new(p.node_id));
         Review {
             viewer_can_update: false,
             id: p.id,
-            node_id: p.node_id,
+            remote_id,
+            handle,
             user_avatar_url: p
                 .user
                 .as_ref()
@@ -172,9 +188,17 @@ impl From<ReviewCommentPayload> for ReviewComment {
         let side = p.side.as_deref().map(parse_side).unwrap_or(Side::Right);
         let start_side = p.start_side.as_deref().map(parse_side);
         let (user, user_avatar_url) = p.user.map(|u| (u.login, u.avatar_url)).unwrap_or_default();
+        let remote_id = (p.id > 0)
+            .then(|| perch_core::RemoteId::new(format!("gh:rc:{}", p.id)))
+            .or_else(|| {
+                (!p.node_id.is_empty())
+                    .then(|| perch_core::RemoteId::new(format!("gh:node:{}", p.node_id)))
+            });
+        let handle = (!p.node_id.is_empty()).then(|| perch_core::RemoteHandle::new(p.node_id));
         ReviewComment {
             id: p.id,
-            node_id: p.node_id,
+            remote_id,
+            handle,
             pull_request_review_id: p.pull_request_review_id,
             in_reply_to_id: p.in_reply_to_id,
             user,
@@ -326,8 +350,11 @@ impl ReviewThreadsData {
             .filter_map(|t| {
                 let root_comment_id = t.comments.nodes.into_iter().flatten().next()?.database_id?;
                 Some(ReviewThreadState {
-                    node_id: t.id,
+                    remote_id: (root_comment_id > 0)
+                        .then(|| perch_core::RemoteId::new(format!("gh:rc:{root_comment_id}"))),
+                    handle: (!t.id.is_empty()).then(|| perch_core::RemoteHandle::new(t.id)),
                     root_comment_id,
+                    note_ids: Vec::new(),
                     resolved: t.is_resolved,
                     outdated: t.is_outdated,
                     // GitHub may answer only for the way the thread can
@@ -418,9 +445,11 @@ impl PullSummary {
         reviews: Vec<ReviewPayload>,
         review_comments: Vec<ReviewCommentPayload>,
     ) -> Discussion {
+        let has_handle = !self.node_id.is_empty();
         Discussion {
             events: self.events(),
-            node_id: self.node_id,
+            remote_id: has_handle.then(|| perch_core::RemoteId::new("gh:body")),
+            handle: has_handle.then(|| perch_core::RemoteHandle::new(self.node_id)),
             opened_at: self.created_at,
             body: self.body.unwrap_or_default(),
             comments: comments.into_iter().map(IssueComment::from).collect(),
@@ -549,7 +578,7 @@ mod tests {
         assert_eq!(c.user, "chris");
         assert_eq!(c.user_avatar_url, "https://avatars/1");
         assert_eq!(c.updated_at, None);
-        assert_eq!(c.node_id, "", "a payload without one is not an error");
+        assert_eq!(c.handle, None, "a payload without one is not an error");
         assert!(c.reactions.is_empty(), "the lists do not say; GraphQL does");
     }
 
@@ -655,8 +684,10 @@ mod tests {
         assert_eq!(
             threads,
             vec![ReviewThreadState {
-                node_id: "PRRT_1".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:3")),
+                handle: Some(perch_core::RemoteHandle::new("PRRT_1")),
                 root_comment_id: 3,
+                note_ids: Vec::new(),
                 resolved: true,
                 outdated: false,
                 can_resolve: false,
@@ -738,15 +769,16 @@ mod tests {
         let mut thumbs = Reactions::default();
         thumbs.toggle(crate::wire::reactions::ReactionKind::ThumbsUp, true);
         let d = Discussion {
-            comment_refs: Default::default(),
             viewer_can_update: false,
-            node_id: "PR_1".into(),
+            remote_id: Some(perch_core::RemoteId::new("gh:body")),
+            handle: Some(perch_core::RemoteHandle::new("PR_1")),
             opened_at: Some(at("2026-09-14T14:02:00Z")),
             body: "The description.".into(),
             reactions: thumbs.clone(),
             comments: vec![IssueComment {
                 id: 1,
-                node_id: "IC_1".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:ic:1")),
+                handle: Some(perch_core::RemoteHandle::new("IC_1")),
                 user: "chris".into(),
                 user_avatar_url: "https://avatars/1".into(),
                 body: "q".into(),
@@ -760,7 +792,8 @@ mod tests {
             reviews: vec![Review {
                 viewer_can_update: false,
                 id: 9,
-                node_id: "PRR_9".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:rev:9")),
+                handle: Some(perch_core::RemoteHandle::new("PRR_9")),
                 user: "chris".into(),
                 user_avatar_url: String::new(),
                 body: "nice".into(),
@@ -771,7 +804,8 @@ mod tests {
             }],
             review_comments: vec![ReviewComment {
                 id: 3,
-                node_id: "PRRC_3".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:3")),
+                handle: Some(perch_core::RemoteHandle::new("PRRC_3")),
                 pull_request_review_id: Some(9),
                 in_reply_to_id: None,
                 user: "chris".into(),
@@ -800,8 +834,10 @@ mod tests {
                 PullEvent::new(PullEventKind::Ready, at("2026-09-15T15:00:00Z"), ""),
             ],
             review_threads: vec![ReviewThreadState {
-                node_id: "PRRT_1".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:3")),
+                handle: Some(perch_core::RemoteHandle::new("PRRT_1")),
                 root_comment_id: 3,
+                note_ids: Vec::new(),
                 resolved: true,
                 outdated: false,
                 can_resolve: true,
@@ -827,9 +863,9 @@ mod tests {
               "events":[]}"#,
         )
         .unwrap();
-        assert_eq!(d.node_id, "");
+        assert_eq!(d.handle, None);
         assert!(d.reactions.is_empty());
-        assert_eq!(d.comments[0].node_id, "");
+        assert_eq!(d.comments[0].handle, None);
         assert!(d.comments[0].reactions.is_empty());
         assert!(d.reactable_ids().is_empty());
         assert!(d.review_threads.is_empty());
@@ -849,10 +885,11 @@ mod tests {
     #[test]
     fn what_the_reader_may_edit_is_marked_on_the_description_reviews_and_comments() {
         let mut d = Discussion {
-            node_id: "PR_1".into(),
+            handle: Some(perch_core::RemoteHandle::new("PR_1")),
             reviews: vec![Review {
                 id: 9,
-                node_id: "PRR_9".into(),
+                remote_id: Some(perch_core::RemoteId::new("gh:rev:9")),
+                handle: Some(perch_core::RemoteHandle::new("PRR_9")),
                 user: "rohan".into(),
                 user_avatar_url: String::new(),
                 body: "lgtm".into(),

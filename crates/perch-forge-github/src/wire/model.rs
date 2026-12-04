@@ -36,8 +36,14 @@ impl NotificationPayload {
     pub fn into_thread(self, host: &str) -> Result<Thread, perch_core::RepoKeyError> {
         let thread = self;
         let repository = thread.repository.into_repository(host)?;
+        let check_verdict = if thread.subject.kind == crate::model::SubjectKind::CheckSuite {
+            crate::wire::workflow_runs::announced_verdict(&thread.subject.title)
+        } else {
+            None
+        };
         Ok(Thread {
             id: thread.id,
+            forge: None,
             unread: thread.unread,
             local_unread: false,
             local_read: false,
@@ -46,6 +52,7 @@ impl NotificationPayload {
             updated_at: thread.updated_at,
             last_read_at: thread.last_read_at,
             subject: thread.subject,
+            check_verdict,
             repository,
             subject_snapshot: None,
             run_snapshot: None,
@@ -188,6 +195,7 @@ mod tests {
     fn thread_with_url(url: Option<&str>) -> Thread {
         Thread {
             id: "1".into(),
+            forge: None,
             unread: true,
             local_unread: false,
             local_read: false,
@@ -201,6 +209,7 @@ mod tests {
                 url: url.map(String::from),
                 latest_comment_url: None,
             },
+            check_verdict: None,
             repository: Repository {
                 key: perch_core::RepoKey::github("a/b").unwrap(),
                 owner_avatar_url: String::new(),

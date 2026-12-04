@@ -85,16 +85,15 @@ const TRANSPORT: &[Field] = &[
 ];
 
 fn choices(key: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    static KIND_CHOICES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> =
+        std::sync::OnceLock::new();
     Some(match key {
-        "kind" => &[
-            ("GitHub / Enterprise", "github"),
-            ("GitLab", "gitlab"),
-            ("Bitbucket Cloud (Experimental)", "bitbucket_cloud"),
-            (
-                "Bitbucket Data Center (Experimental)",
-                "bitbucket_data_center",
-            ),
-        ],
+        "kind" => KIND_CHOICES.get_or_init(|| {
+            perch_core::ForgeKind::SELECTABLE
+                .iter()
+                .map(|kind| (kind.settings_label(), kind.as_str()))
+                .collect()
+        }),
         "git_protocol" => &[("Forge default", ""), ("SSH", "ssh"), ("HTTPS", "https")],
         _ => return None,
     })

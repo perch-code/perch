@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::ForgeSummary;
-use perch_core::{ForgeConfig, ForgeId, ForgeRoutes, RepoKey};
+use perch_core::{ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeRoutes, RepoKey};
 
 use crate::traits::{Forge, ParsedForgeUrl};
 
@@ -14,7 +14,7 @@ use crate::traits::{Forge, ParsedForgeUrl};
 pub struct ForgeRegistry {
     forges: Vec<Arc<dyn Forge>>,
     routes: Option<ForgeRoutes>,
-    connection_configs: BTreeMap<ForgeId, ForgeConfig>,
+    connection_configs: BTreeMap<ForgeId, ForgeConnectionConfig>,
     summaries: Vec<ForgeSummary>,
     verified: BTreeMap<ForgeId, (perch_http::CredentialVersion, String)>,
 }
@@ -29,6 +29,10 @@ impl ForgeRegistry {
             routes: Some(routes),
             ..Self::default()
         }
+    }
+
+    pub fn routes(&self) -> Option<&ForgeRoutes> {
+        self.routes.as_ref()
     }
 
     pub fn summaries(&self) -> &[ForgeSummary] {
@@ -70,12 +74,12 @@ impl ForgeRegistry {
     pub fn register_configured(&mut self, config: &ForgeConfig, forge: Arc<dyn Forge>) {
         self.register(forge);
         self.connection_configs
-            .insert(config.id.clone(), connection_config(config));
+            .insert(config.id.clone(), config.connection.clone());
     }
 
     pub fn reusable(&self, config: &ForgeConfig) -> Option<Arc<dyn Forge>> {
         let previous = self.connection_configs.get(&config.id)?;
-        (previous == &connection_config(config))
+        (previous == &config.connection)
             .then(|| self.by_id(&config.id))
             .flatten()
     }
@@ -161,14 +165,6 @@ impl ForgeRegistry {
             (owner.id() == f.id()).then_some((owner, parsed))
         })
     }
-}
-
-// Changing only repository routing keeps the provider's transport and credentials.
-fn connection_config(config: &ForgeConfig) -> ForgeConfig {
-    let mut settings = config.clone();
-    settings.owners.clear();
-    settings.default = false;
-    settings
 }
 
 #[cfg(test)]

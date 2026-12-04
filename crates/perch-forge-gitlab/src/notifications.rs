@@ -95,6 +95,7 @@ impl GitLabForge {
             let target = todo.item_kind().zip(todo.target_iid());
             let mut thread = todo.into_thread(self.host())?;
             thread.id = id.clone();
+            thread.forge = Some(self.id().clone());
             if let Some((kind, iid)) = target {
                 let key = SubjectKey::new(thread.repository.key.clone(), kind, iid);
                 thread.subject.url = Some(self.web_url(&WebUrlTarget::Subject(key)));
@@ -170,8 +171,12 @@ impl NotificationForge for GitLabForge {
     fn mark_read<'a>(&'a self, _id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async { Err(ForgeError::Unsupported("mark a GitLab To-Do read")) })
     }
-    fn ignore<'a>(&'a self, id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
-        self.mark_done(id)
+    fn ignore<'a>(&'a self, _id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
+        Box::pin(async {
+            Err(ForgeError::Unsupported(
+                "unsubscribe from GitLab notification threads",
+            ))
+        })
     }
 
     fn mark_done<'a>(&'a self, id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {

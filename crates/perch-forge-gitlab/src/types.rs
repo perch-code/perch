@@ -369,52 +369,44 @@ pub(crate) fn build_discussion(
     discussions: Vec<GitLabDiscussion>,
     metadata: &super::discussion::Metadata,
 ) -> Discussion {
-    use perch_core::{
-        CommentKind, CommentRef, DiscussionHandle, PullEvent, PullEventKind, RemoteId,
-    };
+    use perch_core::{PullEvent, PullEventKind, RemoteHandle, RemoteId};
+    let body_id = format!(
+        "gl:{}:{}",
+        if key.kind == ItemKind::Issue {
+            "issue"
+        } else {
+            "mr"
+        },
+        key.number
+    );
     let mut discussion = Discussion {
-        node_id: format!(
-            "gl:{}:{}",
-            if key.kind == ItemKind::Issue {
-                "issue"
-            } else {
-                "mr"
-            },
-            key.number
-        ),
+        remote_id: Some(RemoteId::new(&body_id)),
+        handle: Some(RemoteHandle::new(&body_id)),
         body: subject.description.unwrap_or_default(),
         opened_at: parse_ts(subject.created_at.as_deref()),
         viewer_can_update: metadata.update,
         reactions: metadata.reactions.clone(),
         ..Default::default()
     };
-    discussion.comment_refs.insert(
-        discussion.node_id.clone(),
-        CommentRef {
-            subject: key.clone(),
-            discussion: None,
-            native_id: None,
-            comment_id: RemoteId::new(&discussion.node_id),
-            kind: if key.kind == ItemKind::Issue {
-                CommentKind::IssueBody
-            } else {
-                CommentKind::PullRequestBody
-            },
-        },
-    );
     for disc in discussions {
         let root = disc.notes.iter().find(|n| !n.system);
         let root_id = root.map(|n| n.id);
         let root_position = root.and_then(|n| n.position.clone());
-        let handle = (!disc.individual_note).then(|| DiscussionHandle {
-            subject: key.clone(),
-            discussion_id: Some(RemoteId::new(format!("gl:disc:{}", disc.id))),
-            root_comment_id: root_id,
-        });
         if let Some(root) = root.filter(|root| root.resolvable) {
+            let note_ids = if root_position.is_none() {
+                disc.notes
+                    .iter()
+                    .filter(|n| !n.system && n.position.is_none())
+                    .map(|n| n.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             discussion.review_threads.push(ReviewThreadState {
-                node_id: format!("gl:disc:{}", disc.id),
+                remote_id: Some(RemoteId::new(format!("gl:note:{}", root.id))),
+                handle: Some(RemoteHandle::new(format!("gl:disc:{}", disc.id))),
                 root_comment_id: root.id,
+                note_ids,
                 resolved: root.resolved,
                 outdated: false,
                 can_resolve: metadata.notes.get(&root.id).is_some_and(|m| m.resolve),
@@ -445,21 +437,6 @@ pub(crate) fn build_discussion(
             };
             let updated_at = parse_ts(note.updated_at.as_deref());
             let pos = note.position.or_else(|| root_position.clone());
-            let kind = match &pos {
-                Some(p) if p.old_line.is_none() && p.new_line.is_none() => CommentKind::FileComment,
-                Some(_) => CommentKind::Line,
-                None => CommentKind::Conversation,
-            };
-            discussion.comment_refs.insert(
-                node_id.clone(),
-                CommentRef {
-                    subject: key.clone(),
-                    discussion: handle.clone(),
-                    native_id: Some(note.id),
-                    comment_id: RemoteId::new(&node_id),
-                    kind,
-                },
-            );
             if let Some(pos) = pos {
                 let side = if pos.new_line.is_none() && pos.old_line.is_some() {
                     Side::Left
@@ -493,7 +470,8 @@ pub(crate) fn build_discussion(
                 let head_sha = pos.head_sha.unwrap_or_default();
                 discussion.review_comments.push(ReviewComment {
                     id: note.id,
-                    node_id,
+                    remote_id: Some(RemoteId::new(&node_id)),
+                    handle: Some(RemoteHandle::new(&node_id)),
                     in_reply_to_id: root_id.filter(|id| *id != note.id),
                     pull_request_review_id: None,
                     path,
@@ -519,7 +497,8 @@ pub(crate) fn build_discussion(
             } else {
                 discussion.comments.push(IssueComment {
                     id: note.id,
-                    node_id,
+                    remote_id: Some(RemoteId::new(&node_id)),
+                    handle: Some(RemoteHandle::new(&node_id)),
                     user,
                     user_avatar_url: avatar,
                     body: note.body,
@@ -666,6 +645,7 @@ impl GitLabTodo {
 
         Ok(Thread {
             id: format!("gl:todo:{}", self.id),
+            forge: None,
             unread: self.state.eq_ignore_ascii_case("pending"),
             local_unread: false,
             local_read: false,
@@ -679,6 +659,7 @@ impl GitLabTodo {
                 latest_comment_url: None,
                 kind,
             },
+            check_verdict: None,
             repository: Repository {
                 key,
                 owner_avatar_url: String::new(),
@@ -720,7 +701,12 @@ pub struct GitLabJob {
 }
 
 pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> Checks {
-    let url = pipeline.as_ref().and_then(|p| p.web_url.clone());
+    let pipeline_url = pipeline
+        .as_ref()
+        .and_then(|p| p.web_url.as_deref())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
     let runs: Vec<Check> = jobs
         .into_iter()
         .map(|j| {
@@ -750,30 +736,44 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
                 kind: CheckKind::CheckRun,
                 description: (j.allow_failure && state == CheckRunState::Neutral)
                     .then(|| "Allowed to fail".to_owned()),
-                url: child.and_then(|p| p.web_url).or(j.web_url),
+                url: child
+                    .and_then(|p| p.web_url)
+                    .or(j.web_url)
+                    .map(|u| u.trim().to_owned())
+                    .filter(|u| !u.is_empty()),
                 started_at: parse_ts(j.started_at.as_deref()),
                 completed_at: parse_ts(j.finished_at.as_deref()),
             }
         })
         .collect();
 
+    let selected_failing = runs
+        .iter()
+        .find(|r| r.state.is_failing() && r.url.is_some())
+        .or_else(|| runs.iter().find(|r| r.state.is_failing()));
     let state = match pipeline.as_ref().map(|p| p.status.as_str()) {
         Some("success") => CheckState::Passing,
-        Some("failed") => {
-            let failed_name = runs
-                .iter()
-                .find(|r| r.state.is_failing())
+        Some("failed") => CheckState::Failing {
+            workflow: selected_failing
                 .map(|r| r.name.clone())
-                .unwrap_or_else(|| "pipeline".into());
-            CheckState::Failing {
-                workflow: failed_name,
-            }
-        }
+                .unwrap_or_else(|| "pipeline".into()),
+        },
         Some("running" | "pending" | "created" | "preparing" | "waiting_for_resource") => {
             CheckState::Running
         }
         _ => CheckState::Unknown,
     };
+
+    let preferred_run_url = match &state {
+        CheckState::Failing { .. } => selected_failing.and_then(|check| check.url.clone()),
+        CheckState::Running => runs
+            .iter()
+            .find(|check| check.state.is_pending() && check.url.is_some())
+            .and_then(|check| check.url.clone()),
+        CheckState::Passing | CheckState::Unknown => None,
+    };
+
+    let url = pipeline_url.or(preferred_run_url);
 
     Checks { state, url, runs }
 }
@@ -852,6 +852,8 @@ impl GitLabIssue {
         Issue {
             number: self.iid,
             node_id: format!("gl:issue:{}", self.iid),
+            handle: None,
+            html_url: (!self.web_url.trim().is_empty()).then_some(self.web_url),
             title: self.title,
             body: self.description.unwrap_or_default(),
             author_login,
@@ -963,4 +965,97 @@ fn normalize_state(state: &str) -> String {
 
 fn parse_ts(raw: Option<&str>) -> Option<Timestamp> {
     raw.and_then(|s| s.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_checks_populates_url_from_pipeline_or_preferred_job() {
+        let make_jobs = || {
+            vec![
+                GitLabJob {
+                    name: "no-url-fail".into(),
+                    allow_failure: false,
+                    downstream_pipeline: None,
+                    stage: Some("lint".into()),
+                    status: "failed".into(),
+                    web_url: Some("   ".into()),
+                    started_at: None,
+                    finished_at: None,
+                },
+                GitLabJob {
+                    name: "test".into(),
+                    allow_failure: false,
+                    downstream_pipeline: None,
+                    stage: Some("test".into()),
+                    status: "failed".into(),
+                    web_url: Some("https://gitlab.example/group/repo/-/jobs/55".into()),
+                    started_at: None,
+                    finished_at: None,
+                },
+            ]
+        };
+        let pipeline = GitLabPipeline {
+            id: 10,
+            project_id: Some(1),
+            sha: None,
+            status: "failed".into(),
+            web_url: Some("https://gitlab.example/group/repo/-/pipelines/10".into()),
+        };
+        let checks = build_checks(Some(pipeline), make_jobs());
+        assert_eq!(
+            checks.state,
+            CheckState::Failing {
+                workflow: "test".into()
+            }
+        );
+        assert_eq!(
+            checks.url.as_deref(),
+            Some("https://gitlab.example/group/repo/-/pipelines/10")
+        );
+
+        let pipeline_without_url = GitLabPipeline {
+            id: 11,
+            project_id: Some(1),
+            sha: None,
+            status: "failed".into(),
+            web_url: Some("  ".into()),
+        };
+        let fallback = build_checks(Some(pipeline_without_url), make_jobs());
+        assert_eq!(
+            fallback.state,
+            CheckState::Failing {
+                workflow: "test".into()
+            }
+        );
+        assert_eq!(
+            fallback.url.as_deref(),
+            Some("https://gitlab.example/group/repo/-/jobs/55")
+        );
+
+        let passing_without_url = GitLabPipeline {
+            id: 12,
+            project_id: Some(1),
+            sha: None,
+            status: "success".into(),
+            web_url: None,
+        };
+        let passing = build_checks(
+            Some(passing_without_url),
+            vec![GitLabJob {
+                name: "ok".into(),
+                allow_failure: false,
+                downstream_pipeline: None,
+                stage: Some("test".into()),
+                status: "success".into(),
+                web_url: Some("https://gitlab.example/group/repo/-/jobs/77".into()),
+                started_at: None,
+                finished_at: None,
+            }],
+        );
+        assert_eq!(passing.state, CheckState::Passing);
+        assert!(passing.url.is_none());
+    }
 }

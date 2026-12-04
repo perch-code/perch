@@ -44,6 +44,7 @@ pub fn issue(body: &str) -> Issue {
     serde_json::from_value(serde_json::json!({
         "number": 7,
         "title": "Fence the manifest",
+        "html_url": "https://github.com/slatedb/slatedb/issues/7",
         "body": body,
         "state": "open",
         "updated_at": "2026-09-18T09:59:00Z",

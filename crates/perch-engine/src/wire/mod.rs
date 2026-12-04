@@ -60,7 +60,18 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// carry account-specific continuation cursors and typed subject links. 23: Settings
 /// can edit forge accounts, completion providers, and the summary provider.
 /// 24: the summary provider setting selects a coding-agent CLI.
-pub const PROTOCOL: u32 = 24;
+/// 25: `SettingsFile` carries redacted `ClientConfig`, `Event::Forges` ships `ForgeSnapshot`
+/// (with `ForgeRoutes`, `plain_http`, widened `u64` `ForgeCapabilities` bits, and the completed
+/// discussion/review/change-request/browse capability flags), `Event::AgentConfig` redacts secrets,
+/// and wire repository identities (`Event::Repos`, `Event::RepositoryAdded`, `Event::Grants`,
+/// `Event::Bases`, `Event::TrustedServers`, `Command::{RemoveRepository,ListGrants,RevokeGrants,ListBases,TrustServerInRepo}`,
+/// `NewWork`, `ApprovalsTable`, `KnowledgeSource`, `Setting::Repo`) carry typed `RepoKey`,
+/// `Event::Avatar` carries `is_app_avatar: bool`, comment mutations use `UpdateRemoteComment` and
+/// `DeleteRemoteComment`, comment threads carry `RemoteThread`/`RemoteHandle`/`ThreadRemoteState`,
+/// `Draft.in_reply_to` is `Option<RemoteId>`, `Thread.forge` is `ForgeId`, `RawCommentRef`
+/// carries an opaque `handle`, and `Issue.html_url` / `Thread.check_verdict` are additive
+/// optional fields.
+pub const PROTOCOL: u32 = 25;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1109,8 +1120,9 @@ where
 /// engine lives while the app's connection does.
 pub fn loopback(
     check: CheckConfig,
+    drivers: Arc<perch_forge::ForgeDriverRegistry>,
 ) -> std::io::Result<(Backend, std::sync::mpsc::Receiver<(WindowId, Event)>)> {
-    let unstarted = Engine::build(Lifetime::WhileConnected)?;
+    let unstarted = Engine::build(Lifetime::WhileConnected, drivers)?;
     let engine = unstarted.engine().clone();
     let runtime = engine.runtime().clone();
     let (near, far) = tokio::io::duplex(1 << 16);

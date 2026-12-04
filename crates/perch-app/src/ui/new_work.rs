@@ -20,7 +20,6 @@ use crate::icons::SidebarIcon;
 use crate::review::cards::tip_with;
 use crate::review::model::AgentChoice;
 use crate::review::review_launch::{action_button, menu_button};
-use crate::review::timeline::short_sha;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::Menu;
@@ -80,10 +79,7 @@ impl NewWorkState {
     /// The branches `repo` has, from the backend. Anything for a
     /// repository no longer chosen is dropped; the base picks the first,
     /// which is the repository's base branch, unless one is chosen.
-    pub fn take_bases(&self, repo: String, bases: Result<Vec<BaseBranch>, String>) {
-        let Ok(repo) = RepoKey::parse_identity(&repo) else {
-            return;
-        };
+    pub fn take_bases(&self, repo: RepoKey, bases: Result<Vec<BaseBranch>, String>) {
         if self.repo.get_untracked().as_ref() != Some(&repo) {
             return;
         }
@@ -121,12 +117,9 @@ pub fn open(state: AppState, backend: &Backend) {
             .item
             .with_untracked(|item| item.as_ref().map(|item| item.repo.clone()))
     });
-    let declared = state.repos.with_untracked(|repos| {
-        repos
-            .iter()
-            .filter_map(|r| RepoKey::parse_identity(&r.identity).ok())
-            .collect::<Vec<_>>()
-    });
+    let declared = state
+        .repos
+        .with_untracked(|repos| repos.iter().map(|r| r.identity.clone()).collect::<Vec<_>>());
     let repo = open_repo
         .filter(|repo| declared.contains(repo))
         .or_else(|| {
@@ -156,29 +149,25 @@ pub fn choose_repo(state: AppState, backend: &Backend, repo: RepoKey) {
     }
     nw.repo.set(Some(repo.clone()));
     nw.bases.set(BaseList::Loading { repo: repo.clone() });
-    backend.list_bases(repo.as_str());
+    backend.list_bases(&repo);
 }
 
 /// Take a repository out of the config. The list loses it now rather
 /// than when the backend says, so taking out several in a row chooses
 /// from what is left; when it was the one chosen, the first left is.
-pub(crate) fn remove_repo(state: AppState, backend: &Backend, identity: &str) {
-    let Ok(key) = RepoKey::parse_identity(identity) else {
-        return;
-    };
-    backend.remove_repository(identity);
-    state.repos.update(|repos| {
-        repos.retain(|r| RepoKey::parse_identity(&r.identity).as_ref() != Ok(&key))
-    });
+pub(crate) fn remove_repo(state: AppState, backend: &Backend, key: &RepoKey) {
+    backend.remove_repository(key);
+    state
+        .repos
+        .update(|repos| repos.retain(|r| &r.identity != key));
     let nw = state.new_work;
-    if !nw.repo.get_untracked().is_some_and(|r| r == key) {
+    if !nw.repo.get_untracked().is_some_and(|r| &r == key) {
         return;
     }
-    match state.repos.with_untracked(|repos| {
-        repos
-            .iter()
-            .find_map(|r| RepoKey::parse_identity(&r.identity).ok())
-    }) {
+    match state
+        .repos
+        .with_untracked(|repos| repos.first().map(|r| r.identity.clone()))
+    {
         Some(next) => choose_repo(state, backend, next),
         None => {
             nw.repo.set(None);
@@ -240,10 +229,9 @@ fn slug_words(word: &str) -> Vec<String> {
 /// last part of its path, or its host when it has none.
 fn link_words(url: &str, hosts: &crate::reference::ForgeHosts) -> Vec<String> {
     if let Some((kind, key)) = hosts.subject(url) {
-        let label = match (kind, key.kind) {
-            (_, perch_core::ItemKind::Issue) => "issue",
-            (perch_core::ForgeKind::GitLab, _) => "mr",
-            _ => "pr",
+        let label = match key.kind {
+            perch_core::ItemKind::Issue => "issue",
+            perch_core::ItemKind::PullRequest => kind.descriptor().branch_slug,
         };
         return vec![label.into(), key.number.to_string()];
     }
@@ -253,26 +241,12 @@ fn link_words(url: &str, hosts: &crate::reference::ForgeHosts) -> Vec<String> {
     let host = parts.next().unwrap_or_default().to_ascii_lowercase();
     let path: Vec<&str> = parts.collect();
     if let Ok(parsed) = url::Url::parse(url) {
-        if let Some((kind, relative)) = hosts.web_path(&parsed) {
-            let segments: Vec<_> = relative.trim_matches('/').split('/').collect();
-            let named = match (kind, segments.as_slice()) {
-                (perch_core::ForgeKind::GitHub, [_, _, "actions", "runs", n, ..])
-                | (perch_core::ForgeKind::GitLab, [.., "-", "pipelines", n]) => {
-                    Some(format!("ci {n}"))
-                }
-                (perch_core::ForgeKind::GitLab, [.., "-", "commit", sha])
-                | (perch_core::ForgeKind::GitHub, [_, _, "commit", sha]) => {
-                    Some(format!("commit {}", short_sha(sha)))
-                }
-                _ => None,
-            };
-            if let Some(named) = named {
-                return slug_words(&named);
-            }
+        if let Some(words) = hosts.work_ref(&parsed) {
+            return words;
         }
     }
     if let Some(perch_forge::preview::Target::Repository { repo }) = hosts.preview(url) {
-        return slug_words(repo.rsplit('/').next().unwrap_or(&repo));
+        return slug_words(repo.leaf_name());
     }
     let site = host.trim_start_matches("www.");
     match path.last() {
@@ -307,7 +281,7 @@ fn request(state: AppState) -> Result<NewWork, String> {
         }
     });
     Ok(NewWork {
-        repo: repo.canonical(),
+        repo,
         base,
         branch,
         run,
@@ -561,7 +535,7 @@ fn repo_chip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     .and_then(|identity| {
                         repos
                             .iter()
-                            .find(|r| RepoKey::parse_identity(&r.identity).as_ref() == Ok(identity))
+                            .find(|r| &r.identity == identity)
                             .map(|r| r.name.clone())
                     })
                     .unwrap_or_else(|| "Choose a repository".to_string())
@@ -572,9 +546,7 @@ fn repo_chip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             let mut menu = Menu::new();
             let repos = state.repos.get_untracked();
             for repo in repos {
-                let Ok(identity) = RepoKey::parse_identity(&repo.identity) else {
-                    continue;
-                };
+                let identity = repo.identity;
                 let label = if identity.is_local() {
                     format!("{}  (local)", repo.name)
                 } else {
@@ -587,7 +559,7 @@ fn repo_chip(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     let (picked, removed) = (identity.clone(), identity.clone());
                     item.checked(checked)
                         .action(move || choose_repo(state, &pick, picked.clone()))
-                        .removable(move || remove_repo(state, &remove, removed.as_str()))
+                        .removable(move || remove_repo(state, &remove, &removed))
                 });
             }
             menu = menu.separator();
@@ -697,11 +669,11 @@ mod tests {
         let app = AppState::new();
         app.repos.set(vec![
             perch_core::DeclaredRepo {
-                identity: "local/notes".into(),
+                identity: "local/notes".parse().unwrap(),
                 name: "notes".into(),
             },
             perch_core::DeclaredRepo {
-                identity: "acme/widgets".into(),
+                identity: "acme/widgets".parse().unwrap(),
                 name: "widgets".into(),
             },
         ]);
@@ -730,13 +702,13 @@ mod tests {
 
         // An answer for a repository no longer chosen is dropped.
         app.new_work.take_bases(
-            "acme/widgets".into(),
+            "acme/widgets".parse().unwrap(),
             Ok(vec![BaseBranch::on("origin", "main")]),
         );
         assert_eq!(app.new_work.base.get_untracked(), None);
 
         app.new_work.take_bases(
-            "local/notes".into(),
+            "local/notes".parse().unwrap(),
             Ok(vec![
                 BaseBranch::local("main"),
                 BaseBranch::local("feature"),
@@ -745,7 +717,7 @@ mod tests {
         app.new_work.prefix.set("chris/".into());
         app.new_work.text.set("Add a README".into());
         let work = request(app).unwrap();
-        assert_eq!(work.repo, "local/notes");
+        assert_eq!(work.repo, "local/notes".parse().unwrap());
         assert_eq!(work.base, BaseBranch::local("main"));
         assert_eq!(work.branch, "chris/add-readme");
     }
@@ -761,17 +733,22 @@ mod tests {
             Ok(crate::backend::Command::ListBases { .. })
         ));
         app.new_work.take_bases(
-            "ghe.example/acme/widgets".into(),
+            "ghe.example/acme/widgets".parse().unwrap(),
             Ok(vec![BaseBranch::local("foreign")]),
         );
         assert!(app.new_work.base.get_untracked().is_none());
-        app.new_work
-            .take_bases("ACME/WIDGETS".into(), Ok(vec![BaseBranch::local("main")]));
+        app.new_work.take_bases(
+            "ACME/WIDGETS".parse().unwrap(),
+            Ok(vec![BaseBranch::local("main")]),
+        );
         choose_repo(app, &backend, "github.com/acme/widgets".parse().unwrap());
         assert!(commands.try_recv().is_err());
-        assert_eq!(request(app).unwrap().repo, "github.com/acme/widgets");
+        assert_eq!(
+            request(app).unwrap().repo,
+            "github.com/acme/widgets".parse().unwrap()
+        );
 
-        remove_repo(app, &backend, "GITHUB.COM/ACME/widgets");
+        remove_repo(app, &backend, &"GITHUB.COM/ACME/widgets".parse().unwrap());
         assert_eq!(app.repos.get_untracked().len(), 1);
         assert_eq!(
             app.new_work.repo.get_untracked(),
@@ -784,8 +761,10 @@ mod tests {
         let app = app();
         app.new_work.prefix.set("chris/".into());
         app.new_work.repo.set(Some("local/notes".parse().unwrap()));
-        app.new_work
-            .take_bases("local/notes".into(), Ok(vec![BaseBranch::local("main")]));
+        app.new_work.take_bases(
+            "local/notes".parse().unwrap(),
+            Ok(vec![BaseBranch::local("main")]),
+        );
         let root = TestRoot::new();
         let view = new_work_view(app, Rc::new(Backend::detached()));
         let mut harness = HeadlessHarness::new_with_size(root, view, 1100.0, 700.0);
@@ -844,6 +823,7 @@ mod tests {
             id: perch_core::ForgeId::new("work").unwrap(),
             host: "code.example:8443".into(),
             web_base_path: Some("/engineering".into()),
+            plain_http: false,
             kind: perch_core::ForgeKind::GitLab,
             auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
             viewer_identity: None,

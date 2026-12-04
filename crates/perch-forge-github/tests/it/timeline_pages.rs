@@ -112,7 +112,7 @@ fn spawn(total: Arc<AtomicUsize>) -> (String, Arc<Mutex<Vec<Request>>>) {
 /// The labels the timeline came back with, by name.
 async fn labels(github: &GitHub) -> Vec<String> {
     github
-        .fetch_timeline("a/b", 7, &[])
+        .fetch_timeline(&perch_forge_github::RepoKey::github("a/b").unwrap(), 7, &[])
         .await
         .unwrap()
         .into_iter()

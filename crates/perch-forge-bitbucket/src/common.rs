@@ -4,12 +4,25 @@ use super::*;
 impl BitbucketForge {
     pub(super) fn discussion_root(&self, thread: &DiscussionHandle) -> Result<u64, ForgeError> {
         self.repo_parts(&thread.subject.repo)?;
-        let id = thread
+        let from_handle = thread
+            .handle
+            .as_ref()
+            .map(|h| comment_number_str(h.as_str()))
+            .transpose()?;
+        let from_id = thread
             .discussion_id
             .as_ref()
             .map(comment_number)
             .transpose()?;
-        match (id, thread.root_comment_id) {
+        let merged = match (from_handle, from_id) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(ForgeError::InvalidRequest(
+                    "inconsistent Bitbucket thread IDs".into(),
+                ));
+            }
+            (a, b) => a.or(b),
+        };
+        match (merged, thread.root_comment_id) {
             (Some(a), Some(b)) if a != b => Err(ForgeError::InvalidRequest(
                 "inconsistent Bitbucket thread IDs".into(),
             )),
@@ -58,6 +71,7 @@ impl BitbucketForge {
         let target = CommentRef {
             subject: key.clone(),
             comment_id: RemoteId::new(&node),
+            handle: Some(perch_core::RemoteHandle::new(&node)),
             native_id: Some(id),
             kind,
             discussion,
@@ -118,7 +132,8 @@ impl BitbucketForge {
                     .unwrap_or("");
                 PostedCommentData::Inline(ReviewComment {
                     id,
-                    node_id: node,
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     user,
                     user_avatar_url: avatar,
                     body: body.clone(),
@@ -144,7 +159,8 @@ impl BitbucketForge {
             } else {
                 PostedCommentData::Conversation(IssueComment {
                     id,
-                    node_id: node,
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     user,
                     user_avatar_url: avatar,
                     body: body.clone(),
@@ -168,18 +184,39 @@ impl BitbucketForge {
 }
 
 pub(super) fn comment_number(id: &RemoteId) -> Result<u64, ForgeError> {
-    id.as_str()
-        .strip_prefix("bb:comment:")
+    comment_number_str(id.as_str())
+}
+
+fn comment_number_str(raw: &str) -> Result<u64, ForgeError> {
+    if let Some(v0) = perch_core::decode_legacy_v0(&perch_core::RemoteHandle::new(raw)) {
+        if let Some(id) = v0
+            .github_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+        {
+            return Ok(id);
+        }
+        if let Some(remote) = v0.remote_id.as_deref() {
+            return comment_number_str(remote);
+        }
+        return Err(ForgeError::InvalidRequest(
+            "expected a numeric Bitbucket comment ID".into(),
+        ));
+    }
+    raw.strip_prefix("bb:comment:")
         .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .ok_or_else(|| ForgeError::InvalidRequest("expected a numeric Bitbucket comment ID".into()))
 }
+
 pub(super) fn bb_thread(key: &SubjectKey, root: u64) -> DiscussionHandle {
     DiscussionHandle {
         subject: key.clone(),
         discussion_id: Some(RemoteId::new(format!("bb:comment:{root}"))),
         root_comment_id: Some(root),
+        handle: Some(perch_core::RemoteHandle::new(format!("bb:comment:{root}"))),
     }
 }
 fn comment_date(row: &serde_json::Value) -> Option<Timestamp> {
@@ -242,19 +279,19 @@ impl CiForge for BitbucketForge {
                         state,
                         kind: CheckKind::StatusContext,
                         description: s.description,
-                        url: s.url,
+                        url: s.url.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()),
                         started_at: None,
                         completed_at: None,
                     }
                 })
                 .collect();
-            let state = if runs.iter().any(|r| r.state == CheckRunState::Failure) {
+            let selected_failing = runs
+                .iter()
+                .find(|r| r.state == CheckRunState::Failure && r.url.is_some())
+                .or_else(|| runs.iter().find(|r| r.state == CheckRunState::Failure));
+            let state = if let Some(failing) = selected_failing {
                 CheckState::Failing {
-                    workflow: runs
-                        .iter()
-                        .find(|r| r.state == CheckRunState::Failure)
-                        .map(|r| r.name.clone())
-                        .unwrap_or_else(|| "build".into()),
+                    workflow: failing.name.clone(),
                 }
             } else if runs.iter().any(|r| r.state == CheckRunState::Pending) {
                 CheckState::Running
@@ -263,11 +300,15 @@ impl CiForge for BitbucketForge {
             } else {
                 CheckState::Unknown
             };
-            Ok(Checks {
-                state,
-                url: None,
-                runs,
-            })
+            let url = match state {
+                CheckState::Failing { .. } => selected_failing.and_then(|check| check.url.clone()),
+                CheckState::Running => runs
+                    .iter()
+                    .find(|check| check.state == CheckRunState::Pending && check.url.is_some())
+                    .and_then(|check| check.url.clone()),
+                CheckState::Passing | CheckState::Unknown => None,
+            };
+            Ok(Checks { state, url, runs })
         })
     }
 }

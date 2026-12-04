@@ -11,8 +11,8 @@ use perch_core::{
     ChangeRefSpec, Checks, CommentKind, CommentRef, Discussion, DiscussionHandle, ForgeId,
     ForgeKind, GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue, IssueCloseReason,
     IssueRights, ItemKind, ItemSubject, MentionableUser, MergeResult, Profile, PullEvent,
-    PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind, Reactions, RemoteId, RepoKey,
-    Review, ReviewComment, SubjectKey, SubjectState,
+    PullRequest, PullRequestOverview, PullReviewEvent, ReactionKind, Reactions, RemoteHandle,
+    RemoteId, RepoKey, Review, ReviewComment, SubjectKey, SubjectState,
 };
 use perch_forge::{
     BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CheckProbe, CiForge, Conditional,
@@ -63,15 +63,15 @@ impl GitHubForge {
         Self::with_client(config, Arc::new(client))
     }
 
-    pub fn with_client(
+    fn with_client(
         config: &perch_core::ForgeConfig,
         client: Arc<GitHub>,
     ) -> Result<Self, ForgeError> {
         let urls = perch_forge::GitRemoteUrls::new(
-            &config.host,
-            config.web_base_path.as_deref(),
-            config.ssh_user.as_deref(),
-            config.ssh_port,
+            &config.connection.host,
+            config.connection.web_base_path.as_deref(),
+            config.connection.ssh_user.as_deref(),
+            config.connection.ssh_port,
         )
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid GitHub repository URL configuration".into())
@@ -85,8 +85,22 @@ impl GitHubForge {
         &self.client
     }
 
+    fn with_issue_url(&self, mut issue: Issue) -> Issue {
+        if issue.html_url.is_none() {
+            let key = SubjectKey::new(issue.repo.clone(), ItemKind::Issue, issue.number);
+            let url = self.web_url(&WebUrlTarget::Subject(key));
+            if !url.is_empty() {
+                issue.html_url = Some(url);
+            }
+        }
+        issue
+    }
+
     fn map_err(&self, err: GitHubError) -> ForgeError {
         match err {
+            GitHubError::Unconfigured => ForgeError::Unconfigured {
+                forge: self.id.clone(),
+            },
             GitHubError::Unauthorized => ForgeError::Unauthorized {
                 forge: self.id.clone(),
             },
@@ -123,12 +137,11 @@ impl GitHubForge {
         revalidate: bool,
     ) -> Result<(Discussion, bool), ForgeError> {
         if key.kind == ItemKind::PullRequest {
-            let (mut value, complete) = self
+            let (value, complete) = self
                 .client
-                .read_discussion(key.repo.as_str(), key.number, revalidate)
+                .read_discussion(&key.repo, key.number, revalidate)
                 .await
                 .map_err(|e| self.map_err(e))?;
-            index_comments(key, &mut value);
             return Ok((value, complete));
         }
         let (_, conversation) = self.read_issue(key, revalidate).await?;
@@ -143,25 +156,29 @@ impl GitHubForge {
         revalidate: bool,
     ) -> Result<(Issue, Result<IssueConversation, ForgeError>), ForgeError> {
         let version = self.credential_version();
-        let repo = key.repo.as_str();
+        let repo = &key.repo;
         let (issue, comments, events) = tokio::join!(
             self.client.fetch_issue(repo, key.number),
             self.client.fetch_issue_comments(repo, key.number),
             self.client.read_timeline(repo, key.number, &[], revalidate),
         );
-        let issue = issue.map_err(|e| self.map_err(e))?;
+        let issue = self.with_issue_url(issue.map_err(|e| self.map_err(e))?);
         let conversation = async {
             let comments = comments.map_err(|e| self.map_err(e))?;
             let (events, timeline_complete) = match events {
                 Ok(answer) => answer,
                 Err(e) if revalidate => return Err(self.map_err(e)),
                 Err(e) => {
-                    tracing::warn!(repo, number = key.number, %e, "could not read issue timeline");
+                    tracing::warn!(%repo, number = key.number, %e, "could not read issue timeline");
                     (Vec::new(), false)
                 }
             };
+            let body_handle = issue.handle.clone().or_else(|| {
+                (!issue.node_id.is_empty()).then(|| RemoteHandle::new(&issue.node_id))
+            });
             let mut value = Discussion {
-                node_id: issue.node_id.clone(),
+                remote_id: body_handle.is_some().then(|| RemoteId::new("gh:body")),
+                handle: body_handle,
                 opened_at: issue.created_at,
                 body: issue.body.clone(),
                 comments,
@@ -173,19 +190,18 @@ impl GitHubForge {
                 .fill_discussion_nodes(&mut value)
                 .await
             {
-                Ok(false) if revalidate && !value.node_id.is_empty() => {
+                Ok(false) if revalidate && value.handle.is_some() => {
                     return Err(ForgeError::Decode(
                         "GitHub omitted the issue body node".into(),
                     ));
                 }
-                Ok(body_read) => (body_read || value.node_id.is_empty(), body_read),
+                Ok(body_read) => (body_read || value.handle.is_none(), body_read),
                 Err(e) if revalidate => return Err(self.map_err(e)),
                 Err(e) => {
-                    tracing::warn!(repo, number = key.number, %e, "could not read issue reactions");
+                    tracing::warn!(%repo, number = key.number, %e, "could not read issue reactions");
                     (false, false)
                 }
             };
-            index_comments(key, &mut value);
             Ok(IssueConversation {
                 value,
                 complete: timeline_complete && nodes_complete,
@@ -221,32 +237,90 @@ impl GitHubForge {
         Ok(())
     }
 
-    fn thread_ids<'a>(
+    fn thread_ids(
         &self,
-        thread: &'a DiscussionHandle,
-    ) -> Result<(Option<u64>, Option<&'a str>), ForgeError> {
+        thread: &DiscussionHandle,
+    ) -> Result<(Option<u64>, Option<String>), ForgeError> {
         self.check_subject(&thread.subject)?;
         if thread.subject.kind != ItemKind::PullRequest {
             return Err(ForgeError::InvalidRequest(
                 "GitHub review threads require a pull request".into(),
             ));
         }
-        let root = thread.root_comment_id.filter(|&n| n > 0);
-        match thread.discussion_id.as_ref().map(RemoteId::as_str) {
-            // Older snapshots represented a thread by just its root database ID.
-            Some(raw) if raw.starts_with("gh:rest:") => {
-                let id = raw["gh:rest:".len()..]
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&n| n > 0 && root.is_none_or(|r| r == n))
-                    .ok_or_else(|| {
-                        ForgeError::InvalidRequest("inconsistent GitHub review thread IDs".into())
-                    })?;
-                Ok((Some(id), None))
+        let disc_root = thread
+            .discussion_id
+            .as_ref()
+            .and_then(|id| decode_thread_root(id.as_str()));
+        let root = match (thread.root_comment_id.filter(|&n| n > 0), disc_root) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(ForgeError::InvalidRequest(
+                    "inconsistent GitHub review thread IDs".into(),
+                ));
             }
-            Some(raw) => Ok((root, Some(graphql_id(raw)?))),
-            None => Ok((root, None)),
+            (a, b) => a.or(b),
+        };
+        let raw = thread
+            .handle
+            .as_ref()
+            .map(RemoteHandle::as_str)
+            .or_else(|| thread.discussion_id.as_ref().map(RemoteId::as_str));
+        let Some(raw) = raw else {
+            return Ok((root, None));
+        };
+        if let Some(v0) = perch_core::decode_legacy_v0(&RemoteHandle::new(raw)) {
+            let v0_root = v0
+                .github_id
+                .as_deref()
+                .and_then(parse_positive_u64)
+                .or_else(|| v0.remote_id.as_deref().and_then(decode_thread_root));
+            if let (Some(a), Some(b)) = (root, v0_root) {
+                if a != b {
+                    return Err(ForgeError::InvalidRequest(
+                        "inconsistent GitHub review thread IDs".into(),
+                    ));
+                }
+            }
+            let node = v0
+                .node_id
+                .filter(|n| !n.is_empty())
+                .map(|n| graphql_id(&n).map(str::to_owned))
+                .transpose()?;
+            return Ok((v0_root.or(root), node));
         }
+        if let Some(id) =
+            parse_prefixed_id(raw, "gh:rc:").or_else(|| parse_prefixed_id(raw, "gh:rest:"))
+        {
+            if root.is_some_and(|r| r != id) {
+                return Err(ForgeError::InvalidRequest(
+                    "inconsistent GitHub review thread IDs".into(),
+                ));
+            }
+            return Ok((Some(id), None));
+        }
+        if raw.starts_with("gh:") && !raw.starts_with("gh:node:") {
+            return Err(ForgeError::InvalidRequest(
+                "invalid GitHub review thread ID".into(),
+            ));
+        }
+        Ok((root, Some(graphql_id(raw)?.to_owned())))
+    }
+
+    async fn resolve_comment_node_by_id(
+        &self,
+        subject: &SubjectKey,
+        kind: CommentKind,
+        id: u64,
+    ) -> Result<String, ForgeError> {
+        let version = self.credential_version();
+        let node = self
+            .client
+            .comment_node_id(subject, kind, id)
+            .await
+            .map_err(|e| self.map_err(e))?;
+        self.client
+            .check_read_credentials(version)
+            .map_err(|e| self.map_err(e))?;
+        Ok(graphql_id(&node)?.to_owned())
     }
 
     async fn comment_node(&self, target: &CommentRef) -> Result<String, ForgeError> {
@@ -269,25 +343,19 @@ impl GitHubForge {
                 "comment belongs to another discussion".into(),
             ));
         }
-        let raw = target.comment_id.as_str();
-        if let Some(rest) = raw.strip_prefix("gh:rest:") {
-            let id = rest
-                .parse::<u64>()
-                .ok()
-                .filter(|&id| id > 0 && target.native_id.is_none_or(|n| n == id))
-                .ok_or_else(|| ForgeError::InvalidRequest("invalid GitHub database ID".into()))?;
-            let version = self.credential_version();
-            let node = self
-                .client
-                .comment_node_id(&target.subject, target.kind, id)
-                .await
-                .map_err(|e| self.map_err(e))?;
-            self.client
-                .check_read_credentials(version)
-                .map_err(|e| self.map_err(e))?;
-            return Ok(graphql_id(&node)?.to_owned());
+        let raw = target
+            .handle
+            .as_ref()
+            .map(RemoteHandle::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target.comment_id.as_str());
+        match decode_comment_target_raw(raw, target.kind, target.native_id)? {
+            DecodedCommentTarget::Graphql(node) => Ok(node),
+            DecodedCommentTarget::ById(id) => {
+                self.resolve_comment_node_by_id(&target.subject, target.kind, id)
+                    .await
+            }
         }
-        Ok(graphql_id(raw)?.to_owned())
     }
 
     fn strip_prefix<'a>(&self, id: &'a RemoteId) -> &'a str {
@@ -296,6 +364,38 @@ impl GitHubForge {
             .or_else(|| raw.strip_prefix("gh:rest:"))
             .unwrap_or(raw)
     }
+}
+
+fn parse_positive_u64(raw: &str) -> Option<u64> {
+    (!raw.is_empty() && !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<u64>().ok())
+        .flatten()
+        .filter(|&n| n > 0)
+}
+
+fn parse_prefixed_id(raw: &str, prefix: &str) -> Option<u64> {
+    raw.strip_prefix(prefix).and_then(parse_positive_u64)
+}
+
+fn decode_thread_root(raw: &str) -> Option<u64> {
+    parse_prefixed_id(raw, "gh:rc:").or_else(|| parse_prefixed_id(raw, "gh:rest:"))
+}
+
+fn parse_typed_rest_id(raw: &str) -> Result<Option<(Option<CommentKind>, u64)>, ForgeError> {
+    let checks = [
+        ("gh:ic:", Some(CommentKind::Conversation)),
+        ("gh:rc:", Some(CommentKind::Line)),
+        ("gh:rev:", Some(CommentKind::Review)),
+        ("gh:rest:", None),
+    ];
+    for (prefix, kind) in checks {
+        if raw.starts_with(prefix) {
+            let id = parse_prefixed_id(raw, prefix)
+                .ok_or_else(|| ForgeError::InvalidRequest("invalid GitHub database ID".into()))?;
+            return Ok(Some((kind, id)));
+        }
+    }
+    Ok(None)
 }
 
 fn graphql_id(raw: &str) -> Result<&str, ForgeError> {
@@ -313,6 +413,59 @@ fn graphql_id(raw: &str) -> Result<&str, ForgeError> {
     Ok(id)
 }
 
+enum DecodedCommentTarget {
+    Graphql(String),
+    ById(u64),
+}
+
+fn decode_comment_target_raw(
+    raw: &str,
+    kind: CommentKind,
+    native_id: Option<u64>,
+) -> Result<DecodedCommentTarget, ForgeError> {
+    if let Some(v0) = perch_core::decode_legacy_v0(&RemoteHandle::new(raw)) {
+        if let Some(node) = v0.node_id.filter(|n| !n.is_empty()) {
+            return Ok(DecodedCommentTarget::Graphql(graphql_id(&node)?.to_owned()));
+        }
+        if let Some(id) = v0.github_id.as_deref().and_then(parse_positive_u64) {
+            return Ok(DecodedCommentTarget::ById(id));
+        }
+        if let Some(remote) = v0.remote_id.as_deref() {
+            if let Some(id) = parse_prefixed_id(remote, "gh:ic:")
+                .or_else(|| parse_prefixed_id(remote, "gh:rc:"))
+                .or_else(|| parse_prefixed_id(remote, "gh:rev:"))
+                .or_else(|| parse_prefixed_id(remote, "gh:rest:"))
+            {
+                return Ok(DecodedCommentTarget::ById(id));
+            }
+        }
+    }
+    if raw == "gh:body" {
+        if !matches!(kind, CommentKind::IssueBody | CommentKind::PullRequestBody) {
+            return Err(ForgeError::InvalidRequest(
+                "gh:body target requires body comment kind".into(),
+            ));
+        }
+        return Ok(DecodedCommentTarget::ById(0));
+    }
+    if let Some((expected, id)) = parse_typed_rest_id(raw)? {
+        if let Some(allowed) = expected {
+            if allowed != kind {
+                return Err(ForgeError::InvalidRequest(
+                    "GitHub comment ID kind does not match target".into(),
+                ));
+            }
+        }
+        if native_id.is_some_and(|n| n != id) {
+            return Err(ForgeError::InvalidRequest(
+                "invalid GitHub database ID".into(),
+            ));
+        }
+        return Ok(DecodedCommentTarget::ById(id));
+    }
+    Ok(DecodedCommentTarget::Graphql(graphql_id(raw)?.to_owned()))
+}
+
 fn comment_target(
     key: &SubjectKey,
     kind: CommentKind,
@@ -321,72 +474,50 @@ fn comment_target(
     discussion: Option<DiscussionHandle>,
 ) -> Option<CommentRef> {
     let native_id = id.filter(|n| *n > 0);
-    let comment_id = if node.is_empty() {
-        format!("gh:rest:{}", native_id?)
-    } else {
-        format!("gh:node:{node}")
+    let comment_id = match kind {
+        CommentKind::IssueBody | CommentKind::PullRequestBody => {
+            if node.is_empty() && native_id.is_none() {
+                return None;
+            }
+            RemoteId::new("gh:body")
+        }
+        CommentKind::Conversation => match native_id {
+            Some(id) => RemoteId::new(format!("gh:ic:{id}")),
+            None if !node.is_empty() => RemoteId::new(format!("gh:node:{node}")),
+            None => return None,
+        },
+        CommentKind::Line | CommentKind::FileComment => match native_id {
+            Some(id) => RemoteId::new(format!("gh:rc:{id}")),
+            None if !node.is_empty() => RemoteId::new(format!("gh:node:{node}")),
+            None => return None,
+        },
+        CommentKind::Review => match native_id {
+            Some(id) => RemoteId::new(format!("gh:rev:{id}")),
+            None if !node.is_empty() => RemoteId::new(format!("gh:node:{node}")),
+            None => return None,
+        },
     };
+    let handle = (!node.is_empty()).then(|| RemoteHandle::new(node));
     Some(CommentRef {
         subject: key.clone(),
         kind,
-        comment_id: RemoteId::new(comment_id),
+        comment_id,
+        handle,
         native_id,
         discussion,
     })
 }
 
 fn thread_handle(key: &SubjectKey, root: u64, node: Option<&str>) -> DiscussionHandle {
+    let root_id = (root > 0).then_some(root);
+    let node = node.filter(|n| !n.is_empty());
     DiscussionHandle {
         subject: key.clone(),
-        discussion_id: node
-            .filter(|n| !n.is_empty())
-            .map(|n| RemoteId::new(format!("gh:node:{n}"))),
-        root_comment_id: (root > 0).then_some(root),
-    }
-}
-
-fn index_comments(key: &SubjectKey, read: &mut Discussion) {
-    let mut insert = |node: &str, kind, id, thread| {
-        if let Some(target) = comment_target(key, kind, node, id, thread) {
-            let id = if node.is_empty() {
-                target.comment_id.to_string()
-            } else {
-                node.to_owned()
-            };
-            read.comment_refs.insert(id, target);
-        }
-    };
-    let place = if key.kind == ItemKind::Issue {
-        CommentKind::IssueBody
-    } else {
-        CommentKind::PullRequestBody
-    };
-    insert(&read.node_id, place, None, None);
-    for c in &read.comments {
-        insert(&c.node_id, CommentKind::Conversation, Some(c.id), None);
-    }
-    for r in &read.reviews {
-        insert(&r.node_id, CommentKind::Review, Some(r.id), None);
-    }
-    let threads: std::collections::HashMap<_, _> = read
-        .review_threads
-        .iter()
-        .map(|t| (t.root_comment_id, t.node_id.as_str()))
-        .collect();
-    let roots = perch_core::discussion::review_comment_roots(&read.review_comments);
-    for c in &read.review_comments {
-        let root = roots[&c.id];
-        let kind = if c.line.or(c.original_line).is_some() {
-            CommentKind::Line
-        } else {
-            CommentKind::FileComment
-        };
-        insert(
-            &c.node_id,
-            kind,
-            Some(c.id),
-            Some(thread_handle(key, root, threads.get(&root).copied())),
-        );
+        discussion_id: root_id.map(|r| RemoteId::new(format!("gh:rc:{r}"))),
+        root_comment_id: root_id,
+        handle: node
+            .map(RemoteHandle::new)
+            .or_else(|| root_id.map(|r| RemoteHandle::new(format!("gh:rc:{r}")))),
     }
 }
 
@@ -414,8 +545,14 @@ fn posted_inline(
     thread: DiscussionHandle,
     place: CommentKind,
 ) -> Result<PostedComment, ForgeError> {
-    let target = comment_target(key, place, &comment.node_id, Some(comment.id), Some(thread))
-        .ok_or_else(|| ForgeError::Decode("created review comment has no ID".into()))?;
+    let target = comment_target(
+        key,
+        place,
+        comment.handle.as_ref().map_or("", RemoteHandle::as_str),
+        Some(comment.id),
+        Some(thread),
+    )
+    .ok_or_else(|| ForgeError::Decode("created review comment has no ID".into()))?;
     Ok(PostedComment {
         target,
         body: comment.body.clone(),
@@ -473,79 +610,49 @@ impl Forge for GitHubForge {
             | ForgeCapabilities::MERGE_ADMIN_BYPASS
             | ForgeCapabilities::DRAFT_TOGGLE
             | ForgeCapabilities::AUTO_MERGE
+            | ForgeCapabilities::INLINE_MULTILINE_COMMENTS
+            | ForgeCapabilities::REVIEW_APPROVE
+            | ForgeCapabilities::REVIEW_REQUEST_CHANGES
+            | ForgeCapabilities::REQUEST_REVIEWERS
+            | ForgeCapabilities::ASSIGNEES
+            | ForgeCapabilities::CHANGE_CLOSE
+            | ForgeCapabilities::CHANGE_REOPEN
+            | ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST
+            | ForgeCapabilities::MERGE
+            | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE
+            | ForgeCapabilities::ISSUE_CLOSE_REASONS
+            | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE
+            | ForgeCapabilities::BROWSE_INVOLVEMENT
+            | ForgeCapabilities::BROWSE_TEXT
+            | ForgeCapabilities::BROWSE_ALL_REPOS
     }
 
     fn parse_remote_url(&self, url: &str) -> Option<RepoKey> {
-        let key = self.urls.as_ref()?.parse_remote_url(url, "")?;
-        (key.path().split('/').count() == 2).then_some(key)
+        perch_forge::web::dialect(self.kind()).parse_remote_url(self.urls.as_ref()?, url)
     }
 
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
         self.urls
             .as_ref()
-            .map(|urls| urls.clone_url(repo, protocol, ""))
+            .map(|urls| perch_forge::web::dialect(self.kind()).clone_url(urls, repo, protocol))
             .unwrap_or_default()
     }
 
     fn web_url(&self, target: &WebUrlTarget) -> String {
-        let Some(base) = self.urls.as_ref().map(|urls| urls.web_base()) else {
-            return String::new();
-        };
-        match target {
-            WebUrlTarget::Repo(r) => format!("{base}/{}", perch_forge::encode_url_path(r.path())),
-            WebUrlTarget::Subject(s) => match s.kind {
-                ItemKind::PullRequest => {
-                    format!(
-                        "{base}/{}/pull/{}",
-                        perch_forge::encode_url_path(s.repo.path()),
-                        s.number
-                    )
-                }
-                ItemKind::Issue => {
-                    format!(
-                        "{base}/{}/issues/{}",
-                        perch_forge::encode_url_path(s.repo.path()),
-                        s.number
-                    )
-                }
-            },
-            WebUrlTarget::Commit { repo, sha } => {
-                format!(
-                    "{base}/{}/commit/{sha}",
-                    perch_forge::encode_url_path(repo.path())
-                )
-            }
-            WebUrlTarget::FileLines {
-                repo,
-                commit,
-                path,
-                start_line,
-                line,
-            } => {
-                let path = perch_core::comments::encoded_file_path(path);
-                let lines = if start_line == line {
-                    format!("L{line}")
-                } else {
-                    format!("L{start_line}-L{line}")
-                };
-                format!(
-                    "{base}/{}/blob/{commit}/{path}#{lines}",
-                    perch_forge::encode_url_path(repo.path())
-                )
-            }
-            WebUrlTarget::User(login) => format!("{base}/{login}"),
-            WebUrlTarget::Pipeline { repo, id } => {
-                format!(
-                    "{base}/{}/actions/runs/{id}",
-                    perch_forge::encode_url_path(repo.path())
-                )
-            }
-        }
+        self.urls
+            .as_ref()
+            .map(|urls| perch_forge::web::dialect(self.kind()).web_url(urls, false, target))
+            .unwrap_or_default()
     }
 
     fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
         let url = perch_forge::web::browser_url(raw)?;
-        perch_forge::web::subject(self.urls.as_ref()?, self.kind(), &url)
+        perch_forge::web::dialect(self.kind()).parse_web_url(self.urls.as_ref()?, &url)
+    }
+
+    fn legacy_history_prefix(&self) -> Option<&'static str> {
+        (self.id.as_str() == "github" && self.host == perch_core::GITHUB_COM)
+            .then_some("github.history")
     }
 
     fn change_ref_spec(
@@ -569,19 +676,10 @@ impl Forge for GitHubForge {
 
     fn fork_root<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
         Box::pin(async move {
-            let id = self
-                .client
-                .fork_root(repo.as_str())
+            self.client
+                .fork_root(repo)
                 .await
-                .map_err(|e| self.map_err(e))?;
-            let root =
-                RepoKey::parse_identity(&id).map_err(|e| ForgeError::Decode(e.to_string()))?;
-            if root.host() != self.host {
-                return Err(ForgeError::Decode(
-                    "GitHub returned a foreign fork root".into(),
-                ));
-            }
-            Ok(root)
+                .map_err(|e| self.map_err(e))
         })
     }
     fn repository_size_kb<'a>(
@@ -590,7 +688,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<u64, ForgeError>> {
         Box::pin(async move {
             self.client
-                .repository_size_kb(repo.as_str())
+                .repository_size_kb(repo)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -604,6 +702,16 @@ impl Forge for GitHubForge {
 
     fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
         self.client.credential_version()
+    }
+
+    fn credential_source(&self) -> Option<String> {
+        self.client.credential_source()
+    }
+
+    fn rate_limited_until(&self) -> Option<Timestamp> {
+        self.client
+            .rate_limited_until()
+            .and_then(|sec| Timestamp::from_second(sec).ok())
     }
 
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
@@ -651,6 +759,10 @@ impl Forge for GitHubForge {
         self.client.authenticates_media(url)
     }
 
+    fn is_app_avatar_url(&self, url: &str) -> bool {
+        crate::wire::model::is_app_avatar(url)
+    }
+
     fn fetch_media<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
         Box::pin(async move {
             self.client
@@ -666,7 +778,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<PullRequest, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_pull_request(key.repo.as_str(), key.number)
+                .fetch_pull_request(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -674,8 +786,7 @@ impl Forge for GitHubForge {
 
     fn forget_change_request(&self, key: &SubjectKey) {
         if self.check_kind(key, ItemKind::PullRequest).is_ok() {
-            self.client
-                .forget_pull_request(key.repo.as_str(), key.number);
+            self.client.forget_pull_request(&key.repo, key.number);
         }
     }
 
@@ -686,7 +797,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Conditional<PullRequest>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_pull_request_conditional(key.repo.as_str(), key.number, validator)
+                .fetch_pull_request_conditional(&key.repo, key.number, validator)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -699,7 +810,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<ItemKind, ForgeError>> {
         Box::pin(async move {
             self.client
-                .subject_kind(repo.as_str(), number)
+                .subject_kind(repo, number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -761,7 +872,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<PullRequestOverview, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_pull_request_overview(key.repo.as_str(), key.number)
+                .fetch_pull_request_overview(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -783,7 +894,7 @@ impl Forge for GitHubForge {
             let head_owner = head_repo.namespace().unwrap_or(head_repo.path());
             match self
                 .client
-                .find_pull_for_branch(repo.as_str(), head_owner, branch, etag)
+                .find_pull_for_branch(repo, head_owner, branch, etag)
                 .await
                 .map_err(|e| self.map_err(e))?
             {
@@ -815,7 +926,7 @@ impl Forge for GitHubForge {
             };
             self.client
                 .create_pull_request(
-                    req.repo.as_str(),
+                    &req.repo,
                     &head,
                     &req.base_branch,
                     &req.title,
@@ -900,7 +1011,7 @@ impl Forge for GitHubForge {
                 .pin_writes(version)
                 .map_err(|e| self.map_err(e))?
                 .merge_pull_request(
-                    key.repo.as_str(),
+                    &key.repo,
                     key.number,
                     &opts.head_sha,
                     opts.method,
@@ -920,14 +1031,10 @@ impl Forge for GitHubForge {
             self.check_kind(key, ItemKind::PullRequest)?;
             let answer = match action {
                 ChangeStateAction::Close => {
-                    self.client
-                        .close_pull_request(key.repo.as_str(), key.number)
-                        .await
+                    self.client.close_pull_request(&key.repo, key.number).await
                 }
                 ChangeStateAction::Reopen => {
-                    self.client
-                        .reopen_pull_request(key.repo.as_str(), key.number)
-                        .await
+                    self.client.reopen_pull_request(&key.repo, key.number).await
                 }
             }
             .map_err(|e| self.map_err(e))?;
@@ -953,7 +1060,7 @@ impl Forge for GitHubForge {
             self.check_kind(key, ItemKind::PullRequest)?;
             let changed = self
                 .client
-                .set_pull_request_draft(key.repo.as_str(), key.number, draft)
+                .set_pull_request_draft(&key.repo, key.number, draft)
                 .await
                 .map_err(|e| self.map_err(e))?;
             if changed != draft {
@@ -1002,7 +1109,7 @@ impl Forge for GitHubForge {
                         .client
                         .pin_writes(version)
                         .map_err(|e| self.map_err(e))?
-                        .set_requested_reviewers(key.repo.as_str(), key.number, &users, request)
+                        .set_requested_reviewers(&key.repo, key.number, &users, request)
                         .await
                         .map_err(|e| self.map_err(e))?
                         .requested_reviewers
@@ -1029,12 +1136,7 @@ impl Forge for GitHubForge {
         Box::pin(async move {
             self.check_kind(key, ItemKind::PullRequest)?;
             self.client
-                .set_requested_reviewers(
-                    key.repo.as_str(),
-                    key.number,
-                    &[login.to_owned()],
-                    request,
-                )
+                .set_requested_reviewers(&key.repo, key.number, &[login.to_owned()], request)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1047,7 +1149,7 @@ impl Forge for GitHubForge {
         Box::pin(async move {
             self.check_kind(key, ItemKind::PullRequest)?;
             self.client
-                .requestable_reviewers(key.repo.as_str(), key.number, limit)
+                .requestable_reviewers(&key.repo, key.number, limit)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1085,7 +1187,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_timeline(key.repo.as_str(), key.number, reviews)
+                .fetch_timeline(&key.repo, key.number, reviews)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1100,7 +1202,7 @@ impl Forge for GitHubForge {
             self.check_subject(key)?;
             let comment = self
                 .client
-                .create_issue_comment_receipt(key.repo.as_str(), key.number, body)
+                .create_issue_comment_receipt(&key.repo, key.number, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
             let comment = match comment {
@@ -1112,7 +1214,7 @@ impl Forge for GitHubForge {
             let target = comment_target(
                 key,
                 CommentKind::Conversation,
-                &comment.node_id,
+                comment.handle.as_ref().map_or("", RemoteHandle::as_str),
                 Some(comment.id),
                 None,
             )
@@ -1149,7 +1251,7 @@ impl Forge for GitHubForge {
                     CommentKind::FileComment,
                     self.client
                         .create_file_comment_receipt(
-                            key.repo.as_str(),
+                            &key.repo,
                             key.number,
                             &draft.anchor.commit_sha,
                             &draft.anchor.path,
@@ -1163,7 +1265,7 @@ impl Forge for GitHubForge {
                     CommentKind::Line,
                     self.client
                         .create_review_comment_receipt(
-                            key.repo.as_str(),
+                            &key.repo,
                             key.number,
                             &draft.anchor.commit_sha,
                             &gh_draft,
@@ -1193,13 +1295,13 @@ impl Forge for GitHubForge {
         Box::pin(async move {
             let key = &discussion.subject;
             let (root, node) = self.thread_ids(discussion)?;
-            let root = match (root, node) {
+            let root = match (root, node.as_deref()) {
                 (Some(root), _) => root,
                 (None, Some(node)) => {
                     let version = self.credential_version();
                     let states = self
                         .client
-                        .fetch_review_thread_states(key.repo.as_str(), key.number)
+                        .fetch_review_thread_states(&key.repo, key.number)
                         .await
                         .map_err(|e| self.map_err(e))?;
                     self.client
@@ -1207,7 +1309,10 @@ impl Forge for GitHubForge {
                         .map_err(|e| self.map_err(e))?;
                     states
                         .into_iter()
-                        .find(|s| s.node_id == node && s.root_comment_id > 0)
+                        .find(|s| {
+                            s.handle.as_ref().is_some_and(|h| h.as_str() == node)
+                                && s.root_comment_id > 0
+                        })
                         .map(|s| s.root_comment_id)
                         .ok_or_else(|| ForgeError::NotFound("GitHub review thread".into()))?
                 }
@@ -1219,10 +1324,10 @@ impl Forge for GitHubForge {
             };
             let comment = self
                 .client
-                .reply_to_review_comment_receipt(key.repo.as_str(), key.number, root, body)
+                .reply_to_review_comment_receipt(&key.repo, key.number, root, body)
                 .await
                 .map_err(|e| self.map_err(e))?;
-            let thread = thread_handle(key, root, node);
+            let thread = thread_handle(key, root, node.as_deref());
             let comment = match comment {
                 CreatedComment::Full(comment) => comment,
                 CreatedComment::Receipt(receipt) => {
@@ -1298,14 +1403,14 @@ impl Forge for GitHubForge {
                 })?;
                 let states = self
                     .client
-                    .fetch_review_thread_states(key.repo.as_str(), key.number)
+                    .fetch_review_thread_states(&key.repo, key.number)
                     .await
                     .map_err(|e| self.map_err(e))?;
                 let state = states
                     .iter()
                     .find(|s| s.root_comment_id == root)
                     .ok_or_else(|| ForgeError::NotFound("GitHub review thread".into()))?;
-                graphql_id(&state.node_id)?.to_owned()
+                graphql_id(state.handle.as_ref().map_or("", RemoteHandle::as_str))?.to_owned()
             };
             self.client
                 .check_read_credentials(version)
@@ -1341,7 +1446,7 @@ impl Forge for GitHubForge {
                 .collect::<Result<_, _>>()?;
             self.client
                 .submit_pull_request_review(
-                    key.repo.as_str(),
+                    &key.repo,
                     key.number,
                     &review.commit_sha,
                     review.body.as_deref().unwrap_or(""),
@@ -1349,9 +1454,19 @@ impl Forge for GitHubForge {
                     &drafts,
                 )
                 .await
-                .map(|review| SubmittedReview {
-                    review: Some(review),
-                    ..Default::default()
+                .map(|review| {
+                    let target = comment_target(
+                        key,
+                        CommentKind::Review,
+                        review.handle.as_ref().map_or("", RemoteHandle::as_str),
+                        Some(review.id),
+                        None,
+                    );
+                    SubmittedReview {
+                        target,
+                        review: Some(review),
+                        ..Default::default()
+                    }
                 })
                 .map_err(|e| self.map_err(e))
         })
@@ -1430,7 +1545,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .assignable_users(key.repo.as_str(), key.number, limit)
+                .assignable_users(&key.repo, key.number, limit)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1444,7 +1559,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>> {
         Box::pin(async move {
             self.client
-                .set_assignees(key.repo.as_str(), key.number, &[login.to_owned()], assign)
+                .set_assignees(&key.repo, key.number, &[login.to_owned()], assign)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1458,7 +1573,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_issue_references(repo.as_str(), text, limit)
+                .fetch_issue_references(repo, text, limit)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1471,7 +1586,7 @@ impl Forge for GitHubForge {
     ) -> BoxFuture<'a, Result<Vec<MentionableUser>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_mentionable_users(repo.as_str(), prefix, 25)
+                .fetch_mentionable_users(repo, prefix, 25)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1494,6 +1609,9 @@ impl Forge for GitHubForge {
     }
     fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
         Some(self)
+    }
+    fn supports_participants(&self) -> bool {
+        true
     }
     fn participants<'a>(
         &'a self,
@@ -1561,7 +1679,7 @@ impl crate::GitHubForge {
             if !listings.contains_key(&key) {
                 match self
                     .client()
-                    .list_workflow_runs_for_branch(query.repo.as_str(), &query.branch, &created)
+                    .list_workflow_runs_for_branch(&query.repo, &query.branch, &created)
                     .await
                 {
                     Ok(runs) => {
@@ -1583,7 +1701,7 @@ impl crate::GitHubForge {
                 // Without it the branch's listing is all there is to go on.
                 let runs = self
                     .client()
-                    .list_recent_workflow_runs(query.repo.as_str())
+                    .list_recent_workflow_runs(&query.repo)
                     .await
                     .unwrap_or_else(|e| {
                         tracing::info!(
@@ -1606,17 +1724,27 @@ impl crate::GitHubForge {
     }
 }
 
+pub fn valid_notification_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl NotificationForge for GitHubForge {
     fn poll_notifications<'a>(
         &'a self,
         cursor: Option<&'a str>,
     ) -> BoxFuture<'a, Result<NotificationPoll, ForgeError>> {
         Box::pin(async move {
-            let list = self
+            let mut list = self
                 .client
                 .list_threads_if_changed(cursor)
                 .await
                 .map_err(|e| self.map_err(e))?;
+            let forge = self.id().clone();
+            for thread in &mut list.threads {
+                if thread.forge.is_none() {
+                    thread.forge = Some(forge.clone());
+                }
+            }
             Ok(NotificationPoll {
                 legacy_ids: Default::default(),
                 poll_interval_secs: Some(list.poll_interval.as_secs()),
@@ -1658,11 +1786,14 @@ impl NotificationForge for GitHubForge {
         thread_id: &'a RemoteId,
     ) -> BoxFuture<'a, Result<Option<perch_core::Thread>, ForgeError>> {
         Box::pin(async move {
-            let thread = self
+            let mut thread = self
                 .client
                 .fetch_thread(self.strip_prefix(thread_id))
                 .await
                 .map_err(|e| self.map_err(e))?;
+            if thread.forge.is_none() {
+                thread.forge = Some(self.id().clone());
+            }
             Ok(Some(thread))
         })
     }
@@ -1687,8 +1818,13 @@ impl NotificationForge for GitHubForge {
 
     fn ignore<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
+            let native_id = self.strip_prefix(thread_id);
             self.client
-                .ignore_thread(self.strip_prefix(thread_id))
+                .ignore_thread(native_id)
+                .await
+                .map_err(|e| self.map_err(e))?;
+            self.client
+                .mark_thread_done(native_id)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1746,7 +1882,7 @@ impl IssueForge for GitHubForge {
                 ));
             }
             self.client
-                .issue_viewer_states(repo.as_str(), numbers)
+                .issue_viewer_states(repo, numbers)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1754,12 +1890,20 @@ impl IssueForge for GitHubForge {
     fn subscribe<'a>(
         &'a self,
         subject: &'a SubjectKey,
-        node: &'a RemoteId,
+        handle: &'a RemoteHandle,
     ) -> BoxFuture<'a, Result<bool, ForgeError>> {
         Box::pin(async move {
             self.check_subject(subject)?;
+            let node = if let Some(v0) = perch_core::decode_legacy_v0(handle) {
+                let raw = v0.node_id.filter(|n| !n.is_empty()).ok_or_else(|| {
+                    ForgeError::InvalidRequest("missing GitHub issue node ID".into())
+                })?;
+                graphql_id(&raw)?.to_owned()
+            } else {
+                graphql_id(handle.as_str())?.to_owned()
+            };
             self.client
-                .set_subscription(node.as_str(), "SUBSCRIBED")
+                .set_subscription(&node, "SUBSCRIBED")
                 .await
                 .map(|v| v == "SUBSCRIBED")
                 .map_err(|e| self.map_err(e))
@@ -1798,8 +1942,9 @@ impl IssueForge for GitHubForge {
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_issue(key.repo.as_str(), key.number)
+                .fetch_issue(&key.repo, key.number)
                 .await
+                .map(|i| self.with_issue_url(i))
                 .map_err(|e| self.map_err(e))
         })
     }
@@ -1808,14 +1953,16 @@ impl IssueForge for GitHubForge {
         Box::pin(async move {
             if req.labels.is_empty() {
                 self.client
-                    .create_issue(req.repo.as_str(), &req.title, &req.body)
+                    .create_issue(&req.repo, &req.title, &req.body)
                     .await
+                    .map(|i| self.with_issue_url(i))
                     .map_err(|e| self.map_err(e))
             } else {
                 let labels: Vec<&str> = req.labels.iter().map(String::as_str).collect();
                 self.client
-                    .create_issue_labeled(req.repo.as_str(), &req.title, &req.body, &labels)
+                    .create_issue_labeled(&req.repo, &req.title, &req.body, &labels)
                     .await
+                    .map(|i| self.with_issue_url(i))
                     .map_err(|e| self.map_err(e))
             }
         })
@@ -1844,11 +1991,12 @@ impl IssueForge for GitHubForge {
             self.check_kind(key, ItemKind::Issue)?;
             self.client
                 .close_issue(
-                    key.repo.as_str(),
+                    &key.repo,
                     key.number,
                     reason.unwrap_or(IssueCloseReason::Completed),
                 )
                 .await
+                .map(|i| self.with_issue_url(i))
                 .map_err(|e| self.map_err(e))
         })
     }
@@ -1857,8 +2005,9 @@ impl IssueForge for GitHubForge {
         Box::pin(async move {
             self.check_kind(key, ItemKind::Issue)?;
             self.client
-                .reopen_issue(key.repo.as_str(), key.number)
+                .reopen_issue(&key.repo, key.number)
                 .await
+                .map(|i| self.with_issue_url(i))
                 .map_err(|e| self.map_err(e))
         })
     }
@@ -1869,7 +2018,7 @@ impl IssueForge for GitHubForge {
     ) -> BoxFuture<'a, Result<IssueRights, ForgeError>> {
         Box::pin(async move {
             self.client
-                .viewer_can_close_issue(key.repo.as_str(), key.number)
+                .viewer_can_close_issue(&key.repo, key.number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1884,7 +2033,7 @@ impl CiForge for GitHubForge {
     ) -> BoxFuture<'a, Result<Checks, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_commit_checks(key.repo.as_str(), head_sha)
+                .fetch_commit_checks(&key.repo, head_sha)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1911,11 +2060,7 @@ impl CiForge for GitHubForge {
                 let empty = crate::CheckTags::default();
                 let probe = self
                     .client
-                    .probe_checks(
-                        key.repo.as_str(),
-                        head_sha,
-                        previous.as_ref().unwrap_or(&empty),
-                    )
+                    .probe_checks(&key.repo, head_sha, previous.as_ref().unwrap_or(&empty))
                     .await
                     .map_err(|e| self.map_err(e))?;
                 if probe.needs_full_rollup {
@@ -1964,12 +2109,10 @@ impl HistoryForge for GitHubForge {
         repo: &'a RepoKey,
     ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
         Box::pin(async move {
-            let identity = self
-                .client
-                .history_repo_name(repo.as_str())
+            self.client
+                .history_repo_name(repo)
                 .await
-                .map_err(|e| self.map_err(e))?;
-            RepoKey::parse_identity(&identity).map_err(|e| ForgeError::Decode(e.to_string()))
+                .map_err(|e| self.map_err(e))
         })
     }
     fn history_page<'a>(
@@ -1981,7 +2124,7 @@ impl HistoryForge for GitHubForge {
     ) -> BoxFuture<'a, Result<HistoryPage, ForgeError>> {
         Box::pin(async move {
             self.client
-                .history_page(repo.as_str(), stream, since, next_path)
+                .history_page(repo, stream, since, next_path)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1995,7 +2138,7 @@ impl HistoryForge for GitHubForge {
     ) -> BoxFuture<'a, Result<Option<(ItemSubject, Discussion)>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_history_subject(repo.as_str(), canonical.as_str(), subject)
+                .fetch_history_subject(repo, canonical, subject)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -2010,7 +2153,7 @@ impl RemoteFileForge for GitHubForge {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, ForgeError>> {
         Box::pin(async move {
-            match self.client.file_text(repo.as_str(), git_ref, path).await {
+            match self.client.file_text(repo, git_ref, path).await {
                 Ok(Ok(text)) => Ok(Some(text)),
                 Ok(Err(crate::Unreadable::Missing))
                 | Err(GitHubError::Status { status: 404, .. }) => Ok(None),
@@ -2033,7 +2176,7 @@ impl RemoteFileForge for GitHubForge {
             let (headline, body) = message.split_once('\n').unwrap_or((message, ""));
             self.client
                 .commit_file(
-                    repo.as_str(),
+                    repo,
                     branch,
                     expected_head_sha,
                     path,
@@ -2052,7 +2195,7 @@ impl StarForge for GitHubForge {
         Box::pin(async move {
             let (_, starred) = self
                 .client
-                .fetch_star(repo.as_str())
+                .fetch_star(repo)
                 .await
                 .map_err(|e| self.map_err(e))?;
             Ok(starred)
@@ -2063,7 +2206,7 @@ impl StarForge for GitHubForge {
         Box::pin(async move {
             let (node_id, starred) = self
                 .client
-                .fetch_star(repo.as_str())
+                .fetch_star(repo)
                 .await
                 .map_err(|e| self.map_err(e))?;
             if starred {
@@ -2089,7 +2232,7 @@ impl perch_forge::ReleaseForge for GitHubForge {
                 ));
             }
             self.client
-                .latest_release(repo.as_str())
+                .latest_release(repo)
                 .await
                 .map_err(|e| self.map_err(e))
         })

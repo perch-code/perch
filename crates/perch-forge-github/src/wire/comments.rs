@@ -1,5 +1,5 @@
 pub use perch_core::comments::*;
-use perch_core::{Discussion, ReviewComment};
+use perch_core::ReviewComment;
 
 /// What a comment on lines outside a pull request's diff says when it
 /// goes on the lines' file, which GitHub takes where it refuses the
@@ -37,10 +37,6 @@ pub fn file_comment_anchor<'a>(
     anchor_from_permalink(comment, head, &format!("{repo}/blob/"))
 }
 
-pub fn review_threads_of(discussion: &Discussion, item_id: &str, head: &str) -> Vec<CommentThread> {
-    project_review_threads(discussion, item_id, head, file_comment_anchor)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,7 +49,8 @@ mod tests {
     fn comment(id: u64, reply_to: Option<u64>, at_s: &str) -> ReviewComment {
         ReviewComment {
             id,
-            node_id: format!("PRRC_{id}"),
+            remote_id: None,
+            handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
             user: format!("u{id}"),
@@ -78,11 +75,19 @@ mod tests {
         }
     }
 
-    fn discussion(comments: Vec<ReviewComment>) -> Discussion {
-        Discussion {
+    fn discussion(comments: Vec<ReviewComment>) -> perch_core::Discussion {
+        perch_core::Discussion {
             review_comments: comments,
-            ..Discussion::default()
+            ..perch_core::Discussion::default()
         }
+    }
+
+    fn review_threads_of(
+        discussion: &perch_core::Discussion,
+        item_id: &str,
+        head: &str,
+    ) -> Vec<CommentThread> {
+        project_review_threads(discussion, item_id, head, file_comment_anchor)
     }
 
     #[test]

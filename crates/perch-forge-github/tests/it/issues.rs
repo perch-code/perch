@@ -98,8 +98,9 @@ fn spawn(comments: usize) -> (String, Arc<AtomicUsize>) {
 async fn an_issue_arrives_with_its_repository_filled_in() {
     let (base, requests) = spawn(150);
     let gh = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let issue = gh.fetch_issue("a/b", 42).await.unwrap();
+    let issue = gh.fetch_issue(&repo, 42).await.unwrap();
 
     assert_eq!(issue.number, 42);
     assert_eq!(issue.title, "Fence the manifest");
@@ -125,8 +126,9 @@ async fn an_issue_arrives_with_its_repository_filled_in() {
 async fn every_page_of_the_comments_is_read() {
     let (base, requests) = spawn(150);
     let gh = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let comments = gh.fetch_issue_comments("a/b", 42).await.unwrap();
+    let comments = gh.fetch_issue_comments(&repo, 42).await.unwrap();
 
     assert_eq!(comments.len(), 150, "two pages, the second short");
     assert_eq!(comments[0].user, "u1");
@@ -138,11 +140,12 @@ async fn every_page_of_the_comments_is_read() {
 async fn a_pull_request_is_refused_as_an_issue() {
     let (base, _) = spawn(0);
     let gh = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let err = gh.fetch_issue("a/b", 7).await.unwrap_err();
+    let err = gh.fetch_issue(&repo, 7).await.unwrap_err();
 
     match err {
-        Error::Decode(message) => assert_eq!(message, "a/b#7 is a pull request"),
+        Error::Decode(message) => assert_eq!(message, "github.com/a/b#7 is a pull request"),
         other => panic!("expected a decode error, got {other:?}"),
     }
 }
@@ -151,8 +154,9 @@ async fn a_pull_request_is_refused_as_an_issue() {
 async fn a_missing_issue_is_a_status_error() {
     let (base, _) = spawn(0);
     let gh = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     assert!(matches!(
-        gh.fetch_issue("a/b", 999).await.unwrap_err(),
+        gh.fetch_issue(&repo, 999).await.unwrap_err(),
         Error::Status { status: 404, .. }
     ));
 }
@@ -161,13 +165,14 @@ async fn a_missing_issue_is_a_status_error() {
 async fn a_number_is_told_a_pull_request_or_an_issue() {
     let (base, _) = spawn(0);
     let gh = GitHub::with_base_uri("token", &base).unwrap();
-    assert_eq!(gh.subject_kind("a/b", 42).await.unwrap(), ItemKind::Issue);
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    assert_eq!(gh.subject_kind(&repo, 42).await.unwrap(), ItemKind::Issue);
     assert_eq!(
-        gh.subject_kind("a/b", 7).await.unwrap(),
+        gh.subject_kind(&repo, 7).await.unwrap(),
         ItemKind::PullRequest
     );
     assert!(matches!(
-        gh.subject_kind("a/b", 999).await.unwrap_err(),
+        gh.subject_kind(&repo, 999).await.unwrap_err(),
         Error::Status { status: 404, .. }
     ));
 }

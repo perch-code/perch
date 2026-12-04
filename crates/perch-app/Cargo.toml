@@ -20,6 +20,7 @@ shlex = "2"
 perch-cache = { path = "../perch-cache" }
 perch-core = { path = "../perch-core" }
 perch-forge = { path = "../perch-forge" }
+perch-forges = { path = "../perch-forges" }
 perch-git = { path = "../perch-git" }
 perch-knowledge = { path = "../perch-knowledge" }
 perch-syntax = { path = "../perch-syntax" }

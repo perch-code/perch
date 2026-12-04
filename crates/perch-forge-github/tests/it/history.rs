@@ -21,16 +21,17 @@ async fn history_lists_both_item_kinds_and_finds_comments_edited_since_the_check
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     let since = Some("2026-09-16T12:00:00.25Z".parse().unwrap());
 
     let first = github
-        .history_page("a/b", HistoryStream::Items, None, None)
+        .history_page(&repo, HistoryStream::Items, None, None)
         .await
         .unwrap();
     assert_eq!(first.subjects.len(), 100);
     let second = github
         .history_page(
-            "a/b",
+            &repo,
             HistoryStream::Items,
             None,
             Some(first.next_path.as_deref().unwrap()),
@@ -47,7 +48,7 @@ async fn history_lists_both_item_kinds_and_finds_comments_edited_since_the_check
     assert_eq!(second.next_path, None);
 
     let comments = github
-        .history_page("a/b", HistoryStream::IssueComments, since, None)
+        .history_page(&repo, HistoryStream::IssueComments, since, None)
         .await
         .unwrap();
     assert_eq!(
@@ -64,7 +65,7 @@ async fn history_lists_both_item_kinds_and_finds_comments_edited_since_the_check
         ]
     );
     let comments = github
-        .history_page("a/b", HistoryStream::ReviewComments, since, None)
+        .history_page(&repo, HistoryStream::ReviewComments, since, None)
         .await
         .unwrap();
     assert_eq!(
@@ -117,10 +118,12 @@ async fn history_keeps_submitted_reviews_and_inline_threads() {
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let canonical = perch_forge_github::RepoKey::github("new/b").unwrap();
     let (subject, discussion) = github
         .fetch_history_subject(
-            "a/b",
-            "new/b",
+            &repo,
+            &canonical,
             HistorySubject {
                 kind: ItemKind::Issue,
                 number: 5,
@@ -158,12 +161,13 @@ async fn a_missing_conversation_does_not_mark_the_subject_missing() {
         Response::new("404 Not Found", "{}"),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     let missing = HistorySubject {
         kind: ItemKind::Issue,
         number: 1,
     };
     assert!(github
-        .fetch_history_subject("a/b", "a/b", missing)
+        .fetch_history_subject(&repo, &repo, missing)
         .await
         .unwrap()
         .is_none());
@@ -172,7 +176,7 @@ async fn a_missing_conversation_does_not_mark_the_subject_missing() {
         ..missing
     };
     assert!(matches!(
-        github.fetch_history_subject("a/b", "a/b", present).await,
+        github.fetch_history_subject(&repo, &repo, present).await,
         Err(Error::HistorySubjectUnavailable)
     ));
 }
@@ -186,16 +190,17 @@ async fn ambiguous_404s_never_confirm_subject_deletion() {
         Response::new("200 OK", r#"{"full_name":"a/b"}"#),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     let subject = HistorySubject {
         kind: ItemKind::Issue,
         number: 1,
     };
     assert!(matches!(
-        github.fetch_history_subject("a/b", "a/b", subject).await,
+        github.fetch_history_subject(&repo, &repo, subject).await,
         Err(Error::Status { status: 404, .. })
     ));
     assert!(matches!(
-        github.fetch_history_subject("a/b", "a/b", subject).await,
+        github.fetch_history_subject(&repo, &repo, subject).await,
         Err(Error::HistorySubjectUnavailable)
     ));
     assert_eq!(requests.lock().unwrap()[1].path, "/repos/a/b");
@@ -216,21 +221,19 @@ async fn a_transferred_issue_cannot_replace_history_in_its_old_repository() {
         Response::new("200 OK", "[]"),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let renamed_repo = perch_forge_github::RepoKey::github("renamed/b").unwrap();
     let issue = HistorySubject {
         kind: ItemKind::Issue,
         number: 7,
     };
     assert!(github
-        .fetch_history_subject("a/b", "renamed/b", issue)
+        .fetch_history_subject(&repo, &renamed_repo, issue)
         .await
         .unwrap()
         .is_none());
     let (renamed, _) = github
-        .fetch_history_subject(
-            "github.com/a/b",
-            "renamed/b",
-            HistorySubject { number: 9, ..issue },
-        )
+        .fetch_history_subject(&repo, &renamed_repo, HistorySubject { number: 9, ..issue })
         .await
         .unwrap()
         .unwrap();

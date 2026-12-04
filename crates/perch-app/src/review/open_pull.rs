@@ -371,7 +371,7 @@ fn form(app: AppState, state: ReviewState, backend: Rc<Backend>, item_id: String
                 &draft.title,
                 &draft.body,
                 &base,
-                draft.draft,
+                draft.draft && state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE),
                 commit,
             );
         })
@@ -400,7 +400,7 @@ fn form(app: AppState, state: ReviewState, backend: Rc<Backend>, item_id: String
         let cancel_id = item_id.clone();
         Stack::horizontal((
             base_chip(app, state, item_id.clone()),
-            draft_box(app, item_id.clone()),
+            draft_box(app, state, item_id.clone()),
             writer(app, state, backend.clone(), item_id.clone()),
             Empty::new().style(|s| s.flex_grow(1.0_f32)),
             action_button(
@@ -723,7 +723,7 @@ fn base_pick(own: Option<&str>, picked: &str) -> Option<String> {
     (own != Some(picked)).then(|| picked.to_string())
 }
 
-fn draft_box(app: AppState, item_id: String) -> impl IntoView {
+fn draft_box(app: AppState, state: ReviewState, item_id: String) -> impl IntoView {
     let checked_id = item_id.clone();
     let toggle_id = item_id.clone();
     let toggle = move || update_draft(app, &toggle_id, |draft| draft.draft = !draft.draft);
@@ -750,7 +750,12 @@ fn draft_box(app: AppState, item_id: String) -> impl IntoView {
         }),
     ))
     .on_event_stop(el::Click, move |_, _| click())
-    .style(|s| clickable(s).items_center())
+    .style(move |s| {
+        clickable(s).items_center().apply_if(
+            !state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE),
+            |s| s.hide(),
+        )
+    })
     .debug_name("open-pull-request-draft")
 }
 

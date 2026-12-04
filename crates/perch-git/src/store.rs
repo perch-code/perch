@@ -354,7 +354,7 @@ mod tests {
     fn nested_dotless_forges_reuse_existing_clones_before_creating_lowercase_paths() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        let key = RepoKey::parse_identity("gitlab/Group.Team/Sub/App").unwrap();
+        let key = RepoKey::new("gitlab", "Group.Team/Sub/App").unwrap();
         assert_eq!(
             store.bare_path(&key),
             dir.path().join("repos/gitlab/group.team/sub/app.git")
@@ -394,8 +394,10 @@ mod tests {
     fn public_and_local_layouts_survive_without_legacy_probe_directories() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        for input in ["Acme/App", "github.com/Acme/App"] {
-            let key = RepoKey::parse_identity(input).unwrap();
+        for key in [
+            RepoKey::github("Acme/App").unwrap(),
+            RepoKey::new("github.com", "Acme/App").unwrap(),
+        ] {
             assert_eq!(
                 store.worktree_path(&key, "main"),
                 dir.path().join("worktrees/Acme__App__main")

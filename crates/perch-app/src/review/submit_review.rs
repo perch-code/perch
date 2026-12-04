@@ -72,6 +72,12 @@ pub(crate) fn is_shown(state: ReviewState) -> bool {
 /// tab. While drafts are held for a pull request that cannot take them now,
 /// it says why and submits nothing.
 pub(crate) fn section(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+    floem::reactive::Effect::new(move |_| {
+        let current = state.submit_review_event.get();
+        if !supports_outcome(state, current) {
+            state.submit_review_event.set(PullReviewEvent::Comment);
+        }
+    });
     let submit_backend = backend.clone();
     let submit: Rc<dyn Fn()> = Rc::new(move || submit(state, &submit_backend));
     let editor = review_editor(app, state, backend.clone(), submit.clone());
@@ -599,44 +605,68 @@ fn review_editor(
     tabs.view(state, boxed, theme::COMPOSER_GROWN_HEIGHT)
 }
 
-#[derive(Clone, Copy)]
-struct OutcomeFocus {
-    comment: floem::ViewId,
-    approve: floem::ViewId,
-    request_changes: floem::ViewId,
-}
-
-impl OutcomeFocus {
-    fn for_event(self, event: PullReviewEvent) -> floem::ViewId {
-        match event {
-            PullReviewEvent::Comment => self.comment,
-            PullReviewEvent::Approve => self.approve,
-            PullReviewEvent::RequestChanges => self.request_changes,
+fn supports_outcome(state: ReviewState, event: PullReviewEvent) -> bool {
+    match event {
+        PullReviewEvent::Comment => true,
+        PullReviewEvent::Approve => state.supports(perch_forge::ForgeCapabilities::REVIEW_APPROVE),
+        PullReviewEvent::RequestChanges => {
+            state.supports(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES)
         }
     }
 }
 
-fn outcome_group(state: ReviewState) -> impl IntoView {
-    let comment = outcome_row_content(state, PullReviewEvent::Comment);
-    let approve = outcome_row_content(state, PullReviewEvent::Approve);
-    let request_changes = outcome_row_content(state, PullReviewEvent::RequestChanges);
-    let focus = OutcomeFocus {
-        comment: comment.view_id(),
-        approve: approve.view_id(),
-        request_changes: request_changes.view_id(),
-    };
+fn supported_outcomes(state: ReviewState) -> Vec<PullReviewEvent> {
+    [
+        PullReviewEvent::Comment,
+        PullReviewEvent::Approve,
+        PullReviewEvent::RequestChanges,
+    ]
+    .into_iter()
+    .filter(|&event| supports_outcome(state, event))
+    .collect()
+}
 
-    Stack::vertical((
-        wire_outcome_row(comment, state, PullReviewEvent::Comment, focus),
-        wire_outcome_row(approve, state, PullReviewEvent::Approve, focus),
-        wire_outcome_row(
-            request_changes,
-            state,
-            PullReviewEvent::RequestChanges,
-            focus,
-        ),
-    ))
-    .style(|s| s.flex_col().width_full().gap(2.0))
+#[derive(Clone)]
+struct OutcomeFocus {
+    rows: Rc<Vec<(PullReviewEvent, floem::ViewId)>>,
+}
+
+impl OutcomeFocus {
+    fn for_event(&self, event: PullReviewEvent) -> Option<floem::ViewId> {
+        self.rows
+            .iter()
+            .find(|(candidate, _)| *candidate == event)
+            .map(|(_, id)| *id)
+    }
+
+    fn events(&self) -> Vec<PullReviewEvent> {
+        self.rows.iter().map(|(event, _)| *event).collect()
+    }
+}
+
+fn outcome_group(state: ReviewState) -> impl IntoView {
+    dyn_container(
+        move || supported_outcomes(state),
+        move |events| {
+            let built: Vec<(PullReviewEvent, _)> = events
+                .into_iter()
+                .map(|event| (event, outcome_row_content(state, event)))
+                .collect();
+            let focus = OutcomeFocus {
+                rows: Rc::new(
+                    built
+                        .iter()
+                        .map(|(event, view)| (*event, view.view_id()))
+                        .collect(),
+                ),
+            };
+            let wired: Vec<_> = built
+                .into_iter()
+                .map(|(event, view)| wire_outcome_row(view, state, event, focus.clone()))
+                .collect();
+            Stack::vertical(wired).style(|s| s.flex_col().width_full().gap(2.0))
+        },
+    )
 }
 
 fn outcome_row_content(state: ReviewState, event: PullReviewEvent) -> impl View {
@@ -701,17 +731,22 @@ fn wire_outcome_row(
     });
     let click = select.clone();
     let keyboard = select.clone();
+    let click_focus = focus.clone();
+    let key_focus = focus;
     row.on_event_stop(el::Click, move |_, _| {
         click();
         if state.submit_review_pending.with_untracked(Option::is_none) {
-            focus.for_event(event).request_focus();
+            if let Some(id) = click_focus.for_event(event) {
+                id.request_focus();
+            }
         }
     })
     .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
+        let events = key_focus.events();
         let destination = if key.modifiers.is_empty() {
             match key.code {
-                Code::ArrowLeft | Code::ArrowUp => Some(adjacent_outcome(event, false)),
-                Code::ArrowRight | Code::ArrowDown => Some(adjacent_outcome(event, true)),
+                Code::ArrowLeft | Code::ArrowUp => Some(adjacent_outcome(&events, event, false)),
+                Code::ArrowRight | Code::ArrowDown => Some(adjacent_outcome(&events, event, true)),
                 _ => None,
             }
         } else {
@@ -721,7 +756,9 @@ fn wire_outcome_row(
             if state.submit_review_pending.with_untracked(Option::is_none) {
                 state.submit_review_event.set(destination);
                 state.submit_review_error.set(None);
-                focus.for_event(destination).request_focus();
+                if let Some(id) = key_focus.for_event(destination) {
+                    id.request_focus();
+                }
             }
             return EventPropagation::Stop;
         }
@@ -758,24 +795,33 @@ fn wire_outcome_row(
     .into_view()
 }
 
-fn adjacent_outcome(event: PullReviewEvent, forward: bool) -> PullReviewEvent {
-    match (event, forward) {
-        (PullReviewEvent::Comment, true) | (PullReviewEvent::RequestChanges, false) => {
-            PullReviewEvent::Approve
-        }
-        (PullReviewEvent::Approve, true) => PullReviewEvent::RequestChanges,
-        (PullReviewEvent::Approve, false) => PullReviewEvent::Comment,
-        (PullReviewEvent::RequestChanges, true) => PullReviewEvent::Comment,
-        (PullReviewEvent::Comment, false) => PullReviewEvent::RequestChanges,
-    }
+fn adjacent_outcome(
+    events: &[PullReviewEvent],
+    event: PullReviewEvent,
+    forward: bool,
+) -> PullReviewEvent {
+    let Some(index) = events.iter().position(|&candidate| candidate == event) else {
+        return events.first().copied().unwrap_or(PullReviewEvent::Comment);
+    };
+    let len = events.len();
+    let next = if forward {
+        (index + 1) % len
+    } else {
+        (index + len - 1) % len
+    };
+    events[next]
 }
 
 fn can_submit(state: ReviewState) -> bool {
-    if state.submit_review_pending.with(Option::is_some) || !is_available(state) {
+    let event = state.submit_review_event.get();
+    if state.submit_review_pending.with(Option::is_some)
+        || !is_available(state)
+        || !supports_outcome(state, event)
+    {
         return false;
     }
     review_body_is_valid(
-        state.submit_review_event.get(),
+        event,
         &state.submit_review_draft.get(),
         state.comment_threads.with(|threads| {
             threads
@@ -1112,12 +1158,20 @@ mod tests {
     /// of `commit`, replying under GitHub's comment `root` when given.
     fn draft_thread(id: &str, commit: &str, root: Option<u64>, body: &str) -> CommentThread {
         let at: jiff::Timestamp = "2026-09-20T10:00:00Z".parse().unwrap();
+        let remote = root.map(|id| {
+            let rid = perch_core::RemoteId::new(format!("gh:rc:{id}"));
+            perch_core::RemoteThread {
+                id: rid.clone(),
+                root_comment_id: rid,
+                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{id}")),
+                remote_state: None,
+            }
+        });
         CommentThread {
             id: id.into(),
             worktree_id: "item-42".into(),
             origin: ThreadOrigin::Remote,
-            remote_id: None,
-            github_id: root,
+            remote,
             anchor: Some(Anchor {
                 path: "src/x.rs".into(),
                 start_line: 41,
@@ -1127,7 +1181,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at,
             messages: vec![CommentMessage {
@@ -1139,8 +1192,7 @@ mod tests {
                 created_at: at,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -1621,7 +1673,8 @@ mod tests {
 
         let accepted = perch_core::Review {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 55,
             user: "reviewer".into(),
@@ -2015,5 +2068,90 @@ mod tests {
             harness.paint();
             assert_eq!(scrolled(), (end, end), "the box stayed down");
         }
+    }
+
+    #[test]
+    fn verdict_options_filter_capabilities_and_reset_when_removed_post_probe() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let set_caps = |caps: perch_forge::ForgeCapabilities| {
+            app.apply(crate::backend::Event::Forges(
+                perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
+                    id: perch_core::ForgeId::new("gl").unwrap(),
+                    kind: perch_core::ForgeKind::GitLab,
+                    host: "gitlab.example".into(),
+                    web_base_path: None,
+                    plain_http: false,
+                    capabilities: caps,
+                    experimental: false,
+                    auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                    viewer_identity: None,
+                }]),
+            ));
+        };
+        set_caps(
+            perch_forge::ForgeCapabilities::REVIEW_APPROVE
+                | perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES,
+        );
+        let state = review_state().with_forges(app);
+        let mut pull = (*state.pull_request.get_untracked().unwrap()).clone();
+        pull.repo = perch_core::RepoKey::new("gitlab.example", "team/repo").unwrap();
+        state.pull_request.set(Some(Arc::new(pull)));
+        state
+            .submit_review_event
+            .set(PullReviewEvent::RequestChanges);
+        open(state, None);
+        let view = control(app, state, Rc::new(Backend::detached()));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 800.0);
+        harness.rebuild();
+        harness.paint();
+
+        assert!(named(harness.root_id(), "submit-review-option:comment").is_some());
+        assert!(named(harness.root_id(), "submit-review-option:approve").is_some());
+        assert!(named(harness.root_id(), "submit-review-option:request-changes").is_some());
+        assert_eq!(
+            state.submit_review_event.get_untracked(),
+            PullReviewEvent::RequestChanges
+        );
+
+        // Probe finishes without REVIEW_REQUEST_CHANGES: active verdict resets to Comment and
+        // the Request changes option disappears cleanly.
+        set_caps(perch_forge::ForgeCapabilities::REVIEW_APPROVE);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(
+            state.submit_review_event.get_untracked(),
+            PullReviewEvent::Comment
+        );
+        assert!(named(harness.root_id(), "submit-review-option:approve").is_some());
+        assert!(named(harness.root_id(), "submit-review-option:request-changes").is_none());
+
+        // Arrow navigation wraps only across [Comment, Approve].
+        let comment = named(harness.root_id(), "submit-review-option:comment").unwrap();
+        let approve = named(harness.root_id(), "submit-review-option:approve").unwrap();
+        comment.request_focus();
+        harness.rebuild();
+        harness.dispatch_event(key(Code::ArrowDown));
+        harness.rebuild();
+        assert_eq!(
+            state.submit_review_event.get_untracked(),
+            PullReviewEvent::Approve
+        );
+        assert!(harness.is_focused(approve));
+        harness.dispatch_event(key(Code::ArrowDown));
+        harness.rebuild();
+        assert_eq!(
+            state.submit_review_event.get_untracked(),
+            PullReviewEvent::Comment
+        );
+        assert!(harness.is_focused(comment));
+
+        // Data Center / comment-only host hides both Approve and RequestChanges.
+        set_caps(perch_forge::ForgeCapabilities::empty());
+        harness.rebuild();
+        harness.paint();
+        assert!(named(harness.root_id(), "submit-review-option:comment").is_some());
+        assert!(named(harness.root_id(), "submit-review-option:approve").is_none());
+        assert!(named(harness.root_id(), "submit-review-option:request-changes").is_none());
     }
 }

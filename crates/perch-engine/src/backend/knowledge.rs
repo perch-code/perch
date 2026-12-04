@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use perch_cache::{Cache, CacheError, HISTORY_SUBJECT_ID_PREFIX};
-use perch_core::RepoKey;
-use perch_core::{Config, Item, ItemKind, ItemSubject, SubjectState};
+use perch_core::{Config, ForgeKind, Item, ItemKind, ItemSubject, RepoKey, SubjectState};
 use perch_knowledge::sanitize::{clean, one_line};
 use perch_knowledge::{
     child_dirs, encode_component, ensure_dir, prune_temporary_files, remove_dir, remove_empty_dir,
@@ -98,11 +97,7 @@ fn history_place(key: &RepoKey, repo: PathBuf, kind: ItemKind, number: u64) -> P
         ItemKind::PullRequest => "pulls",
         ItemKind::Issue => "issues",
     };
-    let prefix = if key.host() == perch_core::GITHUB_COM {
-        "github"
-    } else {
-        "history"
-    };
+    let prefix = key.archive_history_dir();
     let item = Path::new(prefix).join(kind).join(number.to_string());
     Place {
         key: key.clone(),
@@ -129,7 +124,7 @@ fn stored_places(root: &Path, cache: &Cache) -> Result<Vec<Place>, CacheError> {
         }
     }
     for (raw, subject) in cache.load_history_locations()? {
-        if let Ok(key) = RepoKey::parse_identity(&raw) {
+        if let Ok(key) = raw.parse::<RepoKey>() {
             places.push(history_place(
                 &key,
                 dir_for(&key),
@@ -145,6 +140,7 @@ fn stored_places(root: &Path, cache: &Cache) -> Result<Vec<Place>, CacheError> {
 pub(super) struct Archive {
     root: PathBuf,
     db: PathBuf,
+    config: Arc<std::sync::RwLock<Arc<Config>>>,
     shared: Arc<Shared>,
 }
 
@@ -289,12 +285,26 @@ fn canonical_home(root: &Path) -> PathBuf {
 }
 
 impl Archive {
-    pub(super) fn new(root: PathBuf, db: PathBuf) -> Self {
+    pub(super) fn new(
+        root: PathBuf,
+        db: PathBuf,
+        config: Arc<std::sync::RwLock<Arc<Config>>>,
+    ) -> Self {
         Self {
             root: canonical_home(&root),
             db: std::path::absolute(&db).unwrap_or(db),
+            config,
             shared: Arc::default(),
         }
+    }
+
+    fn forge_kind_for_repo(&self, repo: &RepoKey) -> Option<ForgeKind> {
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        config.forge_for_repo(repo).map(|p| p.connection.kind)
     }
 
     pub(super) fn watch(&self, cache: &mut Cache) {
@@ -475,7 +485,8 @@ impl Archive {
                 cache
                     .load_item(id)?
                     .map(|item| {
-                        let gathered = gather_archive(cache, &item)?;
+                        let forge_kind = self.forge_kind_for_repo(&item.repo);
+                        let gathered = gather_archive(cache, &item, forge_kind)?;
                         Ok::<_, CacheError>((item, gathered))
                     })
                     .transpose()
@@ -530,8 +541,9 @@ impl Archive {
             Some(subject.subject_state()),
             false,
         );
+        let forge_kind = self.forge_kind_for_repo(subject.repo());
         let files = render(
-            &gather_history(id, subject, &discussion, web_url),
+            &gather_history(id, subject, &discussion, web_url, forge_kind),
             Mode::Archive,
         );
         self.shared
@@ -699,23 +711,22 @@ impl Ctx {
 /// engine or creating files. GitHub may have an item Perch has never opened.
 pub fn cached_knowledge_dir(
     root: &Path,
-    repo: impl AsRef<str>,
+    repo: &RepoKey,
     kind: ItemKind,
     number: u64,
 ) -> Option<PathBuf> {
-    let key = RepoKey::parse_identity(repo.as_ref()).ok()?;
     let root = canonical_home(root);
     let cache = Cache::open_read_only(&root.join("perch.db")).ok()?;
     let (target, places) = cache
         .read_snapshot(|cache| {
             Ok::<_, CacheError>((
-                cache.find_item_by_subject(&key, kind, number)?,
+                cache.find_item_by_subject(repo, kind, number)?,
                 stored_places(&root, cache)?,
             ))
         })
         .ok()?
         .ok()?;
-    let key = target.as_ref().map_or(&key, |item| &item.repo);
+    let key = target.as_ref().map_or(repo, |item| &item.repo);
     let own = target.as_ref().and_then(|item| place(&root, item));
     existing_knowledge_dir(&root, key, own.as_ref(), places)
 }
@@ -797,7 +808,7 @@ pub(super) async fn refresh_knowledge_status(ctx: Ctx) {
 pub fn external_knowledge_dirs(
     root: &Path,
     config: &Config,
-    repo: impl AsRef<str>,
+    repo: &RepoKey,
     backend: perch_agent::Backend,
     cwd: &Path,
     read_dirs: &[PathBuf],
@@ -809,7 +820,7 @@ pub fn external_knowledge_dirs(
     let root = canonical_home(root).join("knowledge");
     let mut added = read_dirs.to_vec();
     for source in &config.knowledge {
-        if !source.applies_to(repo.as_ref()) || source.validate().is_err() {
+        if !source.applies_to(repo) || source.validate().is_err() {
             continue;
         }
         let dir = root.join(&source.dir);
@@ -973,11 +984,12 @@ dir = "missing"
 "#,
         )
         .unwrap();
-        let grants = |repo| {
+        let grants = |repo: &str| {
+            let repo: RepoKey = repo.parse().unwrap();
             external_knowledge_dirs(
                 &home,
                 &config,
-                repo,
+                &repo,
                 perch_agent::Backend::ClaudeCode,
                 &root,
                 &[],
@@ -1193,12 +1205,10 @@ dir = "missing"
             id: id.into(),
             worktree_id: item.id.clone(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: now,
             messages: vec![CommentMessage {
@@ -1210,8 +1220,7 @@ dir = "missing"
                 created_at: now,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -1309,12 +1318,17 @@ dir = "missing"
             std::fs::write(entry.join("INDEX.md"), "item").unwrap();
             for repo in ["Acme/Widgets", "github.com/Acme/Widgets"] {
                 assert_eq!(
-                    cached_knowledge_dir(&root, repo, ItemKind::Issue, 1),
+                    cached_knowledge_dir(&root, &repo.parse().unwrap(), ItemKind::Issue, 1),
                     Some(archive.clone())
                 );
             }
             assert_eq!(
-                cached_knowledge_dir(&root, "ghe.example/acme/widgets", ItemKind::Issue, 1),
+                cached_knowledge_dir(
+                    &root,
+                    &"ghe.example/acme/widgets".parse().unwrap(),
+                    ItemKind::Issue,
+                    1,
+                ),
                 None
             );
         }
@@ -1415,7 +1429,7 @@ dir = "missing"
         fs::create_dir_all(&actual).unwrap();
         let alias = home.join("alias");
         std::os::unix::fs::symlink(&actual, &alias).unwrap();
-        ctx.knowledge = Archive::new(alias, ctx.knowledge.db.clone());
+        ctx.knowledge = Archive::new(alias, ctx.knowledge.db.clone(), ctx.config.clone());
 
         let items = ["one", "two", "three"].map(|branch| worktree("a/b", branch));
         ctx.with_cache(|cache| {
@@ -1570,5 +1584,89 @@ dir = "missing"
         assert!(!pull_place.repo.exists());
         flush(&ctx, false).await;
         assert!(!pull_path.exists());
+    }
+
+    #[tokio::test]
+    async fn archive_preserves_file_comment_threads_for_non_github_com_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let cfg = Config::parse(
+            r#"
+            [forge.providers.lab]
+            kind = "gitlab"
+            host = "gitlab.example"
+            [forge.providers.lab.auth]
+            token = "glpat-fixture"
+
+            [[repo]]
+            repo = "gitlab.example/group/sub/app"
+            path = "gl"
+            "#,
+        )
+        .unwrap();
+        let (ctx, _) = ctx(&home, &nowhere(), &[]);
+        *ctx.config.write().unwrap() = Arc::new(cfg.clone());
+        let gl_repo: RepoKey = "gitlab.example/group/sub/app".parse().unwrap();
+        let mut gl_pr = pull_request(11);
+        gl_pr.repo = gl_repo.clone();
+        gl_pr.head_repo = Some(gl_repo.clone());
+        gl_pr.head_sha = "glsha".into();
+        gl_pr.html_url = "https://gitlab.example/group/sub/app/-/merge_requests/11".into();
+        let mut gl_item = worktree("gitlab.example/group/sub/app", "feature");
+        gl_item.id = "gl-item-11".into();
+        gl_item.repo = gl_repo;
+        gl_item.subject = Some(ItemSubject::PullRequest(gl_pr.clone()));
+        let gl_disc = Discussion {
+            review_comments: vec![perch_core::ReviewComment {
+                id: 303,
+                remote_id: Some(perch_core::RemoteId::new("gl:note:303")),
+                handle: Some(perch_core::RemoteHandle::new("gl:note:303")),
+                pull_request_review_id: Some(1),
+                in_reply_to_id: None,
+                user: "alice".into(),
+                user_avatar_url: String::new(),
+                body: "https://gitlab.example/group/sub/app/-/blob/glsha/src/lib.rs#L5-8\n\nArchive anchor".into(),
+                path: "src/lib.rs".into(),
+                line: None,
+                original_line: None,
+                start_line: None,
+                original_start_line: None,
+                diff_hunk: String::new(),
+                side: perch_core::Side::Right,
+                start_side: None,
+                commit_id: String::new(),
+                original_commit_id: String::new(),
+                created_at: Timestamp::now(),
+                updated_at: None,
+                html_url: "https://gitlab.example/group/sub/app/-/merge_requests/11#note_303".into(),
+                reactions: Default::default(),
+                viewer_can_delete: false,
+                viewer_can_update: false,
+            }],
+            ..Default::default()
+        };
+        ctx.with_cache(|cache| {
+            cache.insert_item(&gl_item).unwrap();
+            cache.store_discussion(&gl_item.id, &gl_disc).unwrap();
+            cache
+                .store_history_subject(&ItemSubject::PullRequest(gl_pr), &gl_disc)
+                .unwrap();
+        });
+        let archive = &ctx.knowledge;
+        let cache = Cache::open_read_only(&archive.db).unwrap();
+        assert!(archive.write_item(&cache, &gl_item.id).unwrap());
+        let item_place = place(&archive.root, &gl_item).unwrap();
+        assert!(item_place.path().join("threads/r303.md").is_file());
+
+        let hist_ids = cache.load_history_ids().unwrap();
+        assert_eq!(hist_ids.len(), 1);
+        assert!(archive.write_history(&cache, &hist_ids[0]).unwrap());
+        let hist_place = history_place(
+            &gl_item.repo,
+            repo_place(&archive.root, &gl_item.repo),
+            ItemKind::PullRequest,
+            11,
+        );
+        assert!(hist_place.path().join("threads/r303.md").is_file());
     }
 }

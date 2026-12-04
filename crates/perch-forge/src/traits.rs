@@ -13,8 +13,8 @@ use perch_core::{
     Discussion, DiscussionHandle, ForgeId, ForgeKind, GitProtocol, HistoryPage, HistoryStream,
     HistorySubject, Issue, IssueCloseReason, IssueComment, IssueRights, ItemKind, ItemSubject,
     MentionableUser, MergeMethod, MergeResult, Profile, PullEvent, PullRequest,
-    PullRequestOverview, ReactionKind, Reactions, RemoteId, RepoKey, Review, ReviewComment, Side,
-    SubjectKey, SubjectState, Thread,
+    PullRequestOverview, ReactionKind, Reactions, RemoteHandle, RemoteId, RepoKey, Review,
+    ReviewComment, Side, SubjectKey, SubjectState, Thread,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,12 @@ pub enum WebUrlTarget {
         repo: RepoKey,
         sha: String,
     },
+    PullCommit {
+        subject: SubjectKey,
+        sha: String,
+    },
+    SubjectChecks(SubjectKey),
+    SubjectConflicts(SubjectKey),
     FileLines {
         repo: RepoKey,
         commit: String,
@@ -51,6 +57,13 @@ pub enum WebUrlTarget {
         repo: RepoKey,
         id: String,
     },
+    Discussion {
+        repo: RepoKey,
+        number: u64,
+    },
+    Releases(RepoKey),
+    Actions(RepoKey),
+    SecurityAlerts(RepoKey),
 }
 
 /// What `Forge::parse_web_url` recognized from a pasted link.
@@ -184,6 +197,8 @@ pub enum PostedCommentData {
 /// inline comments only on the next discussion read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubmittedReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CommentRef>,
     pub review: Option<Review>,
     /// A standalone summary posted as a conversation comment.
     pub summary: Option<PostedComment>,
@@ -288,6 +303,11 @@ pub trait Forge: Send + Sync {
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String;
     fn web_url(&self, target: &WebUrlTarget) -> String;
     fn parse_web_url(&self, url: &str) -> Option<ParsedForgeUrl>;
+    /// Prefix of legacy per-account history filenames on disk, if any
+    /// (e.g. `"github.history"` for the legacy implicit `github.com` account).
+    fn legacy_history_prefix(&self) -> Option<&'static str> {
+        None
+    }
     fn change_ref_spec(
         &self,
         number: u64,
@@ -345,7 +365,21 @@ pub trait Forge: Send + Sync {
     fn credential_version(&self) -> Option<perch_http::CredentialVersion> {
         None
     }
+
+    /// Human-readable description of where the active credential was resolved from.
+    fn credential_source(&self) -> Option<String> {
+        None
+    }
+
+    /// Timestamp when an active API rate limit lifts, if currently in force.
+    fn rate_limited_until(&self) -> Option<Timestamp> {
+        None
+    }
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>>;
+    /// Refresh any server-probed capability flags after viewer credentials succeed.
+    fn probe_capabilities(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn link_preview<'a>(
         &'a self,
         _target: &'a crate::preview::Target,
@@ -697,6 +731,9 @@ pub trait Forge: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
         Box::pin(async move {
+            if !self.capabilities().contains(ForgeCapabilities::BROWSE_TEXT) {
+                return Err(ForgeError::Unsupported("browse text search"));
+            }
             let query = BrowseQuery {
                 repos: vec![repo.clone()],
                 // Native # references follow the same namespace as subject_kind.
@@ -725,6 +762,17 @@ pub trait Forge: Send + Sync {
     }
 
     // --- Optional Capability Sub-Traits ---
+
+    /// Whether `url` identifies a bot or app avatar that should be drawn with
+    /// rounded-square geometry instead of a circle.
+    fn is_app_avatar_url(&self, _url: &str) -> bool {
+        false
+    }
+
+    /// Whether [`Self::participants`] is supported by this forge.
+    fn supports_participants(&self) -> bool {
+        false
+    }
 
     /// Most recent actors on change requests and issues, grouped by account.
     fn participants<'a>(
@@ -798,6 +846,15 @@ pub trait NotificationForge: Send + Sync {
 
     fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
 
+    /// Unsubscribe from future activity on `thread_id` and mark the
+    /// notification done so it leaves the inbox.
+    ///
+    /// Forges without `ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE` must return
+    /// `Err(ForgeError::Unsupported(_))` without mutating notification state.
+    /// Implementations that perform these as separate provider requests must
+    /// return an error if either step fails; if unsubscribing succeeds and
+    /// marking done fails, `ignore` returns the error so callers know the
+    /// dismissal did not complete and can keep or restore the row.
     fn ignore<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
 }
 
@@ -830,7 +887,7 @@ pub trait IssueForge: Send + Sync {
     fn subscribe<'a>(
         &'a self,
         _subject: &'a SubjectKey,
-        _node: &'a RemoteId,
+        _handle: &'a RemoteHandle,
     ) -> BoxFuture<'a, Result<bool, ForgeError>> {
         Box::pin(async { Err(ForgeError::Unsupported("subscribe to issue")) })
     }

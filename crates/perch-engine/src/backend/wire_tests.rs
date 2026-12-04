@@ -44,7 +44,7 @@ fn open_subject_sends_a_host_qualified_repository() {
         navigation_id: 1,
     };
     let mut wire = serde_json::to_value(&command).unwrap();
-    assert_eq!(wire["OpenSubject"]["repo"], "ghe.example/team/tools");
+    assert_eq!(wire["OpenSubject"]["repo"], "ghe.example/Team/Tools");
     let Command::OpenSubject { repo, .. } = round_trip(&command) else {
         panic!("expected OpenSubject");
     };
@@ -76,11 +76,13 @@ fn commands_cross_the_wire_whole() {
             id: "i".into(),
             name: Some("mine".into()),
         },
-        Command::RevokeGrants { repo: "a/b".into() },
+        Command::RevokeGrants {
+            repo: "a/b".parse().unwrap(),
+        },
         Command::WantGitHubPreview {
             key: "subject:a/b#7".into(),
             target: perch_forge::preview::Target::Subject {
-                repo: "a/b".into(),
+                repo: "a/b".parse().unwrap(),
                 number: 7,
             },
         },
@@ -182,15 +184,33 @@ fn events_cross_the_wire_whole() {
     let avatar = Event::Avatar {
         account: None,
         repo: None,
+        is_app_avatar: false,
         url: "u".into(),
         bytes: vec![0, 255, 7],
     };
     let json = serde_json::to_string(&avatar).unwrap();
     assert!(json.contains("\"AP8H\""), "{json}");
-    let Event::Avatar { bytes, .. } = round_trip(&avatar) else {
+    let Event::Avatar {
+        bytes,
+        is_app_avatar,
+        ..
+    } = round_trip(&avatar)
+    else {
         panic!("not an avatar");
     };
+    assert!(!is_app_avatar);
     assert_eq!(bytes, vec![0, 255, 7]);
+    let app_avatar = Event::Avatar {
+        account: None,
+        repo: None,
+        is_app_avatar: true,
+        url: "u".into(),
+        bytes: vec![1, 2],
+    };
+    let Event::Avatar { is_app_avatar, .. } = round_trip(&app_avatar) else {
+        panic!("not an app avatar");
+    };
+    assert!(is_app_avatar);
     let Event::Picture {
         downloaded: Some(crate::review::images::Downloaded(picture)),
         ..
@@ -246,30 +266,91 @@ fn events_cross_the_wire_whole() {
 
 #[test]
 fn what_discovery_found_reaches_a_window_across_the_wire() {
-    let mut config = Config::parse_text("[[repo]]\nroot = \"/srv/notes\"\n").unwrap();
+    let mut config = Config::parse_text(
+        r#"
+        [agent.env]
+        SECRET_AGENT_VAR = "hidden-agent-secret"
+        [agent.env_commands]
+        SECRET_CMD = ["echo", "hidden-cmd-secret"]
+        [agent.codex.env]
+        CODEX_SECRET = "hidden-codex-secret"
+        [[repo]]
+        root = "/srv/notes"
+        "#,
+    )
+    .unwrap();
     config
         .agent
         .codex
         .efforts
         .insert("gpt".into(), vec!["low".into(), "high".into()]);
-    config.repo[0].resolve(Some("me/notes".into()));
-    let Event::AgentConfig(agent) = round_trip(&Event::AgentConfig(config.agent.clone())) else {
+    config.repo[0].resolve(Some("me/notes".parse().unwrap()));
+    let event = Event::AgentConfig(config.agent.redacted_for_wire());
+    let wire_json = serde_json::to_string(&event).unwrap();
+    for secret in [
+        "hidden-agent-secret",
+        "hidden-cmd-secret",
+        "hidden-codex-secret",
+    ] {
+        assert!(
+            !wire_json.contains(secret),
+            "wire leaked {secret}: {wire_json}"
+        );
+    }
+    let Event::AgentConfig(agent) = round_trip(&event) else {
         panic!("not agent config");
     };
     assert_eq!(agent.codex.efforts, config.agent.codex.efforts);
+    assert!(agent.env.is_empty());
+    assert!(agent.env_commands.is_empty());
+    assert!(agent.codex.env.is_empty());
     let Event::Repos(repos) = round_trip(&Event::Repos(config.declared_repos())) else {
         panic!("not repos");
     };
-    assert_eq!(repos[0].identity, "me/notes");
+    assert_eq!(repos[0].identity, "me/notes".parse().unwrap());
+}
+
+#[test]
+fn mixed_case_repokey_survives_event_repos_wire_round_trip() {
+    let declared = vec![
+        perch_core::DeclaredRepo {
+            identity: perch_core::RepoKey::new("GitLab.Example", "Team/Sub/App").unwrap(),
+            name: "App".into(),
+        },
+        perch_core::DeclaredRepo {
+            identity: perch_core::RepoKey::github("Acme/Widgets").unwrap(),
+            name: "Widgets".into(),
+        },
+    ];
+    let Event::Repos(decoded) = round_trip(&Event::Repos(declared.clone())) else {
+        panic!("not repos");
+    };
+    assert_eq!(decoded, declared);
+    assert_eq!(decoded[0].identity.as_str(), "gitlab.example/Team/Sub/App");
+    assert_eq!(decoded[1].identity.as_str(), "github.com/Acme/Widgets");
 }
 
 #[test]
 fn the_token_stays_with_the_engine() {
-    let config = Config::parse_text("token = \"ghp_secret\"\npoll_interval_secs = 90\n").unwrap();
+    let config = Config::parse_text(
+        r#"
+        token = "ghp_secret"
+        poll_interval_secs = 90
+        [agent.env]
+        AGENT_SECRET = "agent-secret-value"
+        [forge.providers.lab]
+        kind = "gitlab"
+        host = "gitlab.example"
+        [forge.providers.lab.auth]
+        token = "glpat_provider_secret"
+        token_env = ["LAB_TOKEN"]
+        "#,
+    )
+    .unwrap();
     assert_eq!(config.token.as_deref(), Some("ghp_secret"));
     let settings = Event::Settings(SettingsFile {
         path: "/home/me/.config/perch/config.toml".into(),
-        config: Some(Arc::new(config)),
+        config: Some(Arc::new(config.to_client_config())),
         error: None,
         present: ["token".to_string()].into(),
         warnings: Vec::new(),
@@ -278,14 +359,58 @@ fn the_token_stays_with_the_engine() {
         editable_providers: Default::default(),
     });
     let json = serde_json::to_string(&settings).unwrap();
-    assert!(!json.contains("ghp_secret"), "{json}");
+    for secret in ["ghp_secret", "agent-secret-value", "glpat_provider_secret"] {
+        assert!(
+            !json.contains(secret),
+            "settings wire leaked {secret}: {json}"
+        );
+    }
     let Event::Settings(SettingsFile {
         config: Some(back), ..
     }) = serde_json::from_str(&json).unwrap()
     else {
         panic!("not settings");
     };
-    assert_eq!((back.token.as_deref(), back.poll_interval_secs), (None, 90));
+    assert_eq!(back.poll_interval_secs, 90);
+    let lab = &back.forge.providers["lab"];
+    assert!(lab.connection.auth.token.is_none());
+    assert_eq!(lab.connection.auth.token_env, ["LAB_TOKEN"]);
+
+    // ForgeSnapshot carries routes and plain_http cleanly over the wire.
+    let mut http_config = config.clone();
+    http_config
+        .forge
+        .providers
+        .get_mut("lab")
+        .unwrap()
+        .connection
+        .api_url = Some("http://gitlab.example/api/v4".into());
+    let providers = http_config.resolved_forges();
+    let routes = perch_core::ForgeRoutes::new(&providers, &http_config);
+    let summary = perch_forge::ForgeSummary {
+        id: perch_core::ForgeId::new("lab").unwrap(),
+        kind: perch_core::ForgeKind::GitLab,
+        host: "gitlab.example".into(),
+        web_base_path: None,
+        plain_http: providers
+            .iter()
+            .find(|p| p.id.as_str() == "lab")
+            .unwrap()
+            .connection
+            .uses_plain_http(),
+        capabilities: perch_forge::ForgeCapabilities::ISSUES,
+        experimental: false,
+        auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
+        viewer_identity: None,
+    };
+    assert!(summary.plain_http);
+    let Event::Forges(round_tripped_forges) = round_trip(&Event::Forges(
+        perch_forge::ForgeSnapshot::new(vec![summary.clone()], Some(routes.clone())),
+    )) else {
+        panic!("not forges snapshot");
+    };
+    assert_eq!(round_tripped_forges.summaries, vec![summary]);
+    assert_eq!(round_tripped_forges.routes, Some(routes));
 
     // A file that doesn't parse because of its token line is said by line
     // number and toml's message, which never quotes the line, so its
@@ -398,7 +523,7 @@ fn two_connections_keep_their_own_windows() {
     hub.route(
         3,
         Event::Grants {
-            repo: "r".into(),
+            repo: "a/r".parse().unwrap(),
             grants: Vec::new(),
         },
     );
@@ -411,7 +536,7 @@ fn two_connections_keep_their_own_windows() {
             (1, "a's".into()),
             (1, "Items([])".into()),
             (NO_WINDOW, "Repos([])".into()),
-            (1, "Grants { repo: \"r\", ".into()),
+            (1, "Grants { repo: RepoK".into()),
             (NO_WINDOW, "everyone".into()),
         ]
     );
@@ -422,7 +547,7 @@ fn two_connections_keep_their_own_windows() {
             (NO_WINDOW, "b's home".into()),
             (NO_WINDOW, "Items([])".into()),
             (NO_WINDOW, "Repos([])".into()),
-            (NO_WINDOW, "Grants { repo: \"r\", ".into()),
+            (NO_WINDOW, "Grants { repo: RepoK".into()),
             (NO_WINDOW, "everyone".into()),
             (NO_WINDOW, "Notifications([])".into()),
         ]
@@ -693,18 +818,20 @@ async fn revoke_all_takes_back_a_repository_s_grants_and_says_so() {
     });
     let (client, events) = Backend::in_process(&engine);
     let window = client.open_window();
-    window.revoke_grants("A/B");
+    let ab: perch_core::RepoKey = "A/B".parse().unwrap();
+    let cd: perch_core::RepoKey = "c/d".parse().unwrap();
+    window.revoke_grants(&ab);
     let left = wait(&events, |_, event| match event {
-        Event::Grants { repo, grants } if repo == "A/B" => Some(grants.len()),
+        Event::Grants { repo, grants } if repo == &ab => Some(grants.len()),
         _ => None,
     });
     assert_eq!(left, 0);
     never(&events, |_, event| {
         matches!(event, Event::Grants { .. }).then_some(())
     });
-    window.list_grants("c/d");
+    window.list_grants(&cd);
     let kept = wait(&events, |_, event| match event {
-        Event::Grants { repo, grants } if repo == "c/d" => Some(grants.len()),
+        Event::Grants { repo, grants } if repo == &cd => Some(grants.len()),
         _ => None,
     });
     assert_eq!(kept, 1);

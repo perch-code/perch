@@ -141,8 +141,9 @@ fn check_run(
 async fn overview_combines_merge_permissions_and_deduplicated_status_rollup() {
     let (base, requests) = spawn(vec![Response::new("200 OK", OVERVIEW)]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let overview = github.fetch_pull_request_overview("a/b", 42).await.unwrap();
+    let overview = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
 
     assert_eq!(overview.head_sha, "abc123");
     assert_eq!(overview.mergeable, MergeableState::Mergeable);
@@ -258,8 +259,9 @@ async fn overview_drains_context_pages_and_deduplicates_retries_across_them() {
         Response::new("200 OK", second),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let overview = github.fetch_pull_request_overview("a/b", 42).await.unwrap();
+    let overview = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
 
     assert_eq!(overview.head_sha, "abc123");
     assert_eq!(
@@ -321,9 +323,10 @@ async fn overview_rejects_a_head_change_between_context_pages() {
         Response::new("200 OK", second),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(matches!(
-        github.fetch_pull_request_overview("a/b", 42).await,
+        github.fetch_pull_request_overview(&repo, 42).await,
         Err(Error::Decode(message)) if message.contains("head changed")
             && message.contains("abc123") && message.contains("def456")
     ));
@@ -342,10 +345,11 @@ async fn merge_methods_put_the_confirmed_head_sha_on_the_guarded_endpoint() {
         .collect();
     let (base, requests) = spawn(responses);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     for method in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
         let result = github
-            .merge_pull_request("a/b", 42, "abc123", method, None)
+            .merge_pull_request(&repo, 42, "abc123", method, None)
             .await
             .unwrap();
         assert!(result.merged);
@@ -372,13 +376,14 @@ async fn an_edited_commit_message_goes_with_the_merge() {
         r#"{"sha":"merged123","merged":true,"message":"Pull Request successfully merged"}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     let message = CommitMessage {
         title: "Add a merge box (#42)".into(),
         body: String::new(),
     };
 
     github
-        .merge_pull_request("a/b", 42, "abc123", MergeMethod::Squash, Some(&message))
+        .merge_pull_request(&repo, 42, "abc123", MergeMethod::Squash, Some(&message))
         .await
         .unwrap();
 
@@ -396,9 +401,10 @@ async fn stale_head_conflicts_remain_distinct_github_errors() {
         r#"{"message":"Head branch was modified"}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(matches!(
-        github.merge_pull_request("a/b", 42, "old", MergeMethod::Squash, None).await,
+        github.merge_pull_request(&repo, 42, "old", MergeMethod::Squash, None).await,
         Err(Error::Status { status: 409, body }) if body.contains("Head branch was modified")
     ));
 }
@@ -410,9 +416,10 @@ async fn graphql_errors_are_not_mistaken_for_empty_overviews() {
         r#"{"errors":[{"message":"Resource not accessible by personal access token"}]}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(matches!(
-        github.fetch_pull_request_overview("a/b", 42).await,
+        github.fetch_pull_request_overview(&repo, 42).await,
         Err(Error::Graphql(message)) if message.contains("Resource not accessible")
     ));
 }
@@ -426,8 +433,9 @@ async fn closing_patches_the_pull_request_closed_and_reads_back_its_state() {
             "base":{"sha":"base","ref":"main","repo":{"full_name":"a/b"}}}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let closed = github.close_pull_request("a/b", 42).await.unwrap();
+    let closed = github.close_pull_request(&repo, 42).await.unwrap();
     assert_eq!(closed.state, "closed");
     assert!(!closed.is_open());
     assert!(!closed.merged);
@@ -449,8 +457,9 @@ async fn reopening_patches_the_pull_request_open() {
             "base":{"sha":"base","ref":"main","repo":{"full_name":"a/b"}}}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let reopened = github.reopen_pull_request("a/b", 42).await.unwrap();
+    let reopened = github.reopen_pull_request(&repo, 42).await.unwrap();
     assert!(reopened.is_open());
 
     let requests = requests.lock().unwrap();
@@ -468,8 +477,9 @@ async fn reopening_an_issue_patches_it_open() {
             "user":{"login":"rohan"},"updated_at":"2026-09-25T10:00:00Z"}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let reopened = github.reopen_issue("a/b", 7).await.unwrap();
+    let reopened = github.reopen_issue(&repo, 7).await.unwrap();
     assert!(reopened.is_open());
     assert_eq!(reopened.repo.path(), "a/b");
 
@@ -501,13 +511,14 @@ async fn marking_ready_asks_for_the_id_then_names_it_in_the_mutation() {
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(!github
-        .set_pull_request_draft("a/b", 42, false)
+        .set_pull_request_draft(&repo, 42, false)
         .await
         .unwrap());
     assert!(github
-        .set_pull_request_draft("a/b", 42, true)
+        .set_pull_request_draft(&repo, 42, true)
         .await
         .unwrap());
 
@@ -545,9 +556,10 @@ async fn a_pull_request_already_as_asked_is_not_changed() {
         r#"{"data":{"repository":{"pullRequest":{"id":"PR_kw1","isDraft":true}}}}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(github
-        .set_pull_request_draft("a/b", 42, true)
+        .set_pull_request_draft(&repo, 42, true)
         .await
         .unwrap());
     assert_eq!(requests.lock().unwrap().len(), 1, "no mutation");
@@ -567,9 +579,10 @@ async fn a_draft_change_github_refuses_is_an_error() {
         Response::new("200 OK", r#"{"data":{"repository":{"pullRequest":null}}}"#),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let refused = github
-        .set_pull_request_draft("a/b", 42, true)
+        .set_pull_request_draft(&repo, 42, true)
         .await
         .unwrap_err();
     assert!(
@@ -577,7 +590,7 @@ async fn a_draft_change_github_refuses_is_an_error() {
         "{refused:?}"
     );
     let missing = github
-        .set_pull_request_draft("a/b", 43, true)
+        .set_pull_request_draft(&repo, 43, true)
         .await
         .unwrap_err();
     assert!(matches!(missing, Error::Decode(_)), "{missing:?}");
@@ -591,9 +604,10 @@ async fn closing_an_issue_patches_it_closed_with_the_reason() {
             "user":{"login":"rohan"},"updated_at":"2026-09-25T10:00:00Z"}"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let closed = github
-        .close_issue("github.com/a/b", 7, IssueCloseReason::NotPlanned)
+        .close_issue(&repo, 7, IssueCloseReason::NotPlanned)
         .await
         .unwrap();
     assert!(!closed.is_open());
@@ -626,9 +640,10 @@ async fn closing_an_issue_as_a_duplicate_names_the_original_by_its_id() {
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let closed = github
-        .close_issue("a/b", 7, IssueCloseReason::Duplicate(3))
+        .close_issue(&repo, 7, IssueCloseReason::Duplicate(3))
         .await
         .unwrap();
     assert_eq!(closed.state_reason.as_deref(), Some("duplicate"));
@@ -649,7 +664,7 @@ async fn closing_an_issue_as_a_duplicate_names_the_original_by_its_id() {
 
     // Nor is an issue its own duplicate, and GitHub is not asked.
     assert!(github
-        .close_issue("a/b", 7, IssueCloseReason::Duplicate(7))
+        .close_issue(&repo, 7, IssueCloseReason::Duplicate(7))
         .await
         .is_err());
     assert_eq!(requests.lock().unwrap().len(), 2);
@@ -665,15 +680,16 @@ async fn whether_the_reader_may_close_an_issue_is_asked_of_graphql() {
         Response::new("200 OK", r#"{"data":{"repository":{"issue":null}}}"#),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert_eq!(
-        github.viewer_can_close_issue("a/b", 7).await.unwrap(),
+        github.viewer_can_close_issue(&repo, 7).await.unwrap(),
         perch_forge_github::IssueRights {
             close: true,
             reopen: false
         }
     );
-    assert!(github.viewer_can_close_issue("a/b", 8).await.is_err());
+    assert!(github.viewer_can_close_issue(&repo, 8).await.is_err());
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests[0].path, "/graphql");
@@ -699,14 +715,15 @@ async fn who_may_be_assigned_is_asked_with_the_readers_permission() {
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let users = github
-        .assignable_users("a/b", 7, 100)
+        .assignable_users(&repo, 7, 100)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(users[0].login, "criccomini");
-    assert_eq!(github.assignable_users("a/b", 7, 100).await.unwrap(), None);
+    assert_eq!(github.assignable_users(&repo, 7, 100).await.unwrap(), None);
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests[0].path, "/graphql");
@@ -735,14 +752,15 @@ async fn assigning_posts_and_unassigning_deletes_and_github_answers_who_is_assig
         Response::new("200 OK", issue(r#"{"login":"rohan"}"#)),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let assigned = github
-        .set_assignees("a/b", 7, &["criccomini".to_string()], true)
+        .set_assignees(&repo, 7, &["criccomini".to_string()], true)
         .await
         .unwrap();
     assert_eq!(assigned.assignees, vec!["rohan", "criccomini"]);
     let unassigned = github
-        .set_assignees("a/b", 7, &["criccomini".to_string()], false)
+        .set_assignees(&repo, 7, &["criccomini".to_string()], false)
         .await
         .unwrap();
     assert_eq!(unassigned.assignees, vec!["rohan"]);
@@ -784,20 +802,21 @@ async fn who_may_be_requested_to_review_is_asked_with_permission_and_suggestions
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let users = github
-        .requestable_reviewers("a/b", 7, 100)
+        .requestable_reviewers(&repo, 7, 100)
         .await
         .unwrap()
         .unwrap();
     let logins: Vec<&str> = users.iter().map(|u| u.login.as_str()).collect();
     assert_eq!(logins, ["agavra", "rohan"]);
     assert_eq!(
-        github.requestable_reviewers("a/b", 7, 100).await.unwrap(),
+        github.requestable_reviewers(&repo, 7, 100).await.unwrap(),
         None
     );
     let partial = github
-        .requestable_reviewers("a/b", 7, 100)
+        .requestable_reviewers(&repo, 7, 100)
         .await
         .unwrap()
         .unwrap();
@@ -836,9 +855,10 @@ async fn requesting_reviewers_posts_and_removing_deletes_and_github_answers_who_
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     let requested = github
-        .set_requested_reviewers("a/b", 7, &["agavra".to_string()], true)
+        .set_requested_reviewers(&repo, 7, &["agavra".to_string()], true)
         .await
         .unwrap();
     assert_eq!(
@@ -852,7 +872,7 @@ async fn requesting_reviewers_posts_and_removing_deletes_and_github_answers_who_
     assert!(requested.review_requested);
 
     let removed = github
-        .set_requested_reviewers("a/b", 7, &["agavra".to_string()], false)
+        .set_requested_reviewers(&repo, 7, &["agavra".to_string()], false)
         .await
         .unwrap();
     assert_eq!(
@@ -896,9 +916,10 @@ async fn a_write_that_fails_with_a_5xx_is_sent_once() {
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
     assert!(github
-        .merge_pull_request("a/b", 42, "abc123", MergeMethod::Squash, None)
+        .merge_pull_request(&repo, 42, "abc123", MergeMethod::Squash, None)
         .await
         .is_err());
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -949,8 +970,9 @@ async fn overview_lets_a_ruleset_bypasser_merge_a_blocked_pull_request() {
         ),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let overview = github.fetch_pull_request_overview("a/b", 42).await.unwrap();
+    let overview = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
 
     assert_eq!(overview.merge_state, MergeState::Blocked);
     assert!(overview.viewer_can_merge_as_admin);
@@ -979,8 +1001,9 @@ async fn overview_keeps_the_block_when_one_ruleset_cannot_be_bypassed() {
         Response::new("200 OK", r#"{"id": 9, "current_user_can_bypass": "never"}"#),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let overview = github.fetch_pull_request_overview("a/b", 42).await.unwrap();
+    let overview = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
 
     assert!(!overview.viewer_can_merge_as_admin);
 }
@@ -992,7 +1015,8 @@ async fn overview_keeps_the_block_when_no_ruleset_applies_or_rules_cannot_be_rea
         Response::new("200 OK", "[]"),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
-    let overview = github.fetch_pull_request_overview("a/b", 42).await.unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let overview = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
     assert!(!overview.viewer_can_merge_as_admin);
     assert_eq!(requests.lock().unwrap().len(), 2);
 
@@ -1001,7 +1025,7 @@ async fn overview_keeps_the_block_when_no_ruleset_applies_or_rules_cannot_be_rea
         Response::new("404 Not Found", r#"{"message": "Not Found"}"#),
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
-    let overview = github.fetch_pull_request_overview("a/b", 42).await.unwrap();
+    let overview = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
     assert!(!overview.viewer_can_merge_as_admin);
 }
 
@@ -1010,8 +1034,9 @@ async fn overview_skips_rulesets_for_a_reader() {
     let body = ruleset_blocked_overview().replace(r#""ADMIN""#, r#""READ""#);
     let (base, requests) = spawn(vec![Response::new("200 OK", body)]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let overview = github.fetch_pull_request_overview("a/b", 42).await.unwrap();
+    let overview = github.fetch_pull_request_overview(&repo, 42).await.unwrap();
 
     assert!(!overview.viewer_can_merge_as_admin);
     assert_eq!(requests.lock().unwrap().len(), 1);

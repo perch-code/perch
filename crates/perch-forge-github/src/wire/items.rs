@@ -20,6 +20,8 @@ pub struct IssuePayload {
     #[serde(default)]
     pub node_id: String,
     #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
@@ -62,10 +64,14 @@ impl IssuePayload {
             .user
             .map(|u| (u.login, u.avatar_url))
             .unwrap_or_default();
+        let handle =
+            (!self.node_id.is_empty()).then(|| perch_core::RemoteHandle::new(&self.node_id));
         Issue {
             viewer_can_update: false,
             number: self.number,
             node_id: self.node_id,
+            handle,
+            html_url: self.html_url.filter(|u| !u.trim().is_empty()),
             title: self.title,
             body: self.body.unwrap_or_default(),
             reactions: crate::wire::reactions::Reactions::default(),

@@ -186,6 +186,7 @@ mod tests {
     fn thread(number: u64, unread: bool) -> Thread {
         Thread {
             id: format!("n{number}"),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,
@@ -208,6 +209,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 

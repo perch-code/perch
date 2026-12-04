@@ -87,8 +87,13 @@ async fn reads_private_nested_project_and_both_conversations() {
         .iter()
         .find(|c| c.body == "perch MR note 1")
         .unwrap();
-    assert!(discussion.comment_refs[&existing_thread.node_id]
-        .discussion
+    assert!(discussion
+        .comment_ref(
+            &mr,
+            existing_thread.target_key().unwrap(),
+            perch_core::CommentKind::Conversation
+        )
+        .and_then(|r| r.discussion)
         .is_some());
     assert!(discussion
         .review_threads
@@ -313,8 +318,8 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
     let view = owner.fetch_discussion(&mr).await.unwrap();
     for created in submitted.comments.iter().chain([summary, &plain]) {
         assert_eq!(
-            view.comment_refs.get(created.target.comment_id.as_str()),
-            Some(&created.target)
+            view.comment_ref(&mr, created.target.comment_id.as_str(), created.target.kind),
+            Some(created.target.clone())
         );
     }
     let row = view
@@ -428,9 +433,15 @@ async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() 
         .unwrap();
     assert!(view.body_rights_authoritative && view.issue.viewer_can_update);
     let discussion = view.discussion.unwrap();
-    let target = &discussion.comment_refs[&discussion.node_id];
+    let target = discussion
+        .comment_ref(
+            &issue,
+            discussion.target_key().unwrap(),
+            perch_core::CommentKind::IssueBody,
+        )
+        .unwrap();
     assert!(matches!(
-        owner.delete_comment(target).await,
+        owner.delete_comment(&target).await,
         Err(perch_forge::ForgeError::Unsupported(_))
     ));
     let edited = reviewer

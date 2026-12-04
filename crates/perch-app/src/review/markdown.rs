@@ -2343,7 +2343,10 @@ fn issue_refs<'t>(
             continue;
         }
         let number = &text[hash + 1..end];
-        let host = repo.map_or(perch_core::GITHUB_COM, perch_core::RepoKey::host);
+        let host = match repo {
+            Some(repo) => repo.host(),
+            None => perch_forge::web::default_public_host(),
+        };
         let url = match &text[start..hash] {
             "" => match repo {
                 Some(repo) => format!("https://{repo}/issues/{number}"),
@@ -2506,7 +2509,8 @@ fn named_commit<'c>(written: &str, commits: &'c [String]) -> Option<&'c str> {
 /// when the address is to one of its comments.
 fn issue_address(url: &str, repo: Option<&perch_core::RepoKey>) -> Option<String> {
     let (host, rest) = url.strip_prefix("https://")?.split_once('/')?;
-    if host != perch_core::GITHUB_COM && !repo.is_some_and(|r| r.host().eq_ignore_ascii_case(host))
+    if !perch_forge::web::is_unconfigured_public_host(host)
+        && !repo.is_some_and(|r| r.host().eq_ignore_ascii_case(host))
     {
         return None;
     }

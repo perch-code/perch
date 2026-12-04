@@ -254,17 +254,18 @@ fn stay_awake() {
 fn serve(idle: Option<Duration>) -> Result<(), Failed> {
     // The home first: a second engine is turned away before it touches
     // the socket the first one listens on.
-    let unstarted = Engine::build(Lifetime::Service).map_err(|error| {
-        let held = error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<perch_engine::lock::LockError>())
-            .is_some_and(|lock| matches!(lock, perch_engine::lock::LockError::Held { .. }));
-        if held {
-            Failed::Held(error.to_string())
-        } else {
-            Failed::Other(error.to_string())
-        }
-    })?;
+    let unstarted =
+        Engine::build(Lifetime::Service, perch_forges::default_drivers()).map_err(|error| {
+            let held = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<perch_engine::lock::LockError>())
+                .is_some_and(|lock| matches!(lock, perch_engine::lock::LockError::Held { .. }));
+            if held {
+                Failed::Held(error.to_string())
+            } else {
+                Failed::Other(error.to_string())
+            }
+        })?;
     if let Some(path) = perch_core::config::db_path() {
         let found = perch_cache::Cache::peek_meta(&path, "schema_version");
         newer_database(&path, found.as_deref()).map_err(Failed::Other)?;
@@ -293,7 +294,7 @@ fn serve(idle: Option<Duration>) -> Result<(), Failed> {
     };
     link_for_agents();
     // perchd keeps no settings of its own beyond the engine's.
-    unstarted.start(|_| {});
+    unstarted.start(|_, _| {});
     tracing::info!(socket = %socket.display(), "listening");
     stay_awake();
     let _ = std::fs::remove_file(failed_path());

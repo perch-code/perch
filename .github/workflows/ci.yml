@@ -50,7 +50,219 @@ jobs:
           check_tree perch-agent 'perch-http|reqwest'
           check_tree perch-forge-github 'octocrab'
           check_tree perch-git 'perch-(http|forge.*|github)'
-          check_tree perch-app 'perch-(github|forge-github)' --depth 1
+          check_tree perch-engine 'perch-forge-(github|gitlab|bitbucket)|perch-forges' -e normal
+          check_tree perch-app 'perch-(github|forge-(github|gitlab|bitbucket))' --depth 1
+
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          VARIANTS = r"(?:GitHub|GitLab|BitbucketCloud|BitbucketDataCenter|Local)"
+          FORBIDDEN = re.compile(
+              rf"\bGITHUB_COM\b|ForgeKind\s*::\s*(?:{VARIANTS}\b|\{{[^}}]*\b{VARIANTS}\b)"
+          )
+          CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+          RAW_RE = re.compile(r'(?:b|c)?r(#*)"')
+          STR_RE = re.compile(r'(?:b|c)?"')
+          CHAR_RE = re.compile(r"b?'(?:\\.|[^\\'\n])'")
+
+          def strip_comments_and_strings(src: str) -> str:
+              out = []
+              i = 0
+              n = len(src)
+              block_comment = 0
+              while i < n:
+                  ch = src[i]
+                  if block_comment > 0:
+                      if src.startswith("/*", i):
+                          block_comment += 1
+                          out.append("  ")
+                          i += 2
+                      elif src.startswith("*/", i):
+                          block_comment -= 1
+                          out.append("  ")
+                          i += 2
+                      else:
+                          out.append("\n" if ch == "\n" else " ")
+                          i += 1
+                      continue
+                  if ch == "/":
+                      if src.startswith("//", i):
+                          nl = src.find("\n", i)
+                          if nl == -1:
+                              out.append(" " * (n - i))
+                              break
+                          out.append(" " * (nl - i))
+                          i = nl
+                          continue
+                      if src.startswith("/*", i):
+                          block_comment = 1
+                          out.append("  ")
+                          i += 2
+                          continue
+                  if ch in ("r", "b", "c", '"', "'"):
+                      raw_m = RAW_RE.match(src, i)
+                      if raw_m:
+                          hashes = "#" * len(raw_m.group(1))
+                          end_pat = '"' + hashes
+                          out.append(" " * (raw_m.end() - i))
+                          i = raw_m.end()
+                          while i < n and not src.startswith(end_pat, i):
+                              out.append("\n" if src[i] == "\n" else " ")
+                              i += 1
+                          if src.startswith(end_pat, i):
+                              out.append(" " * len(end_pat))
+                              i += len(end_pat)
+                          continue
+                      str_m = STR_RE.match(src, i)
+                      if str_m:
+                          out.append(" " * (str_m.end() - i))
+                          i = str_m.end()
+                          while i < n:
+                              if src[i] == "\\" and i + 1 < n:
+                                  out.append("\n" if src[i + 1] == "\n" else "  ")
+                                  i += 2
+                              elif src[i] == '"':
+                                  out.append(" ")
+                                  i += 1
+                                  break
+                              else:
+                                  out.append("\n" if src[i] == "\n" else " ")
+                                  i += 1
+                          continue
+                      char_m = CHAR_RE.match(src, i)
+                      if char_m:
+                          out.append(" " * (char_m.end() - i))
+                          i = char_m.end()
+                          continue
+                  out.append(ch)
+                  i += 1
+              return "".join(out)
+
+          def strip_cfg_test_items(code: str) -> str:
+              lines = code.splitlines(keepends=True)
+              out = []
+              skip_item = False
+              entered_brace = False
+              brace_depth = 0
+              paren_depth = 0
+              bracket_depth = 0
+              angle_depth = 0
+              for line in lines:
+                  scan_from = 0
+                  if not skip_item:
+                      m = CFG_TEST_RE.match(line)
+                      if m:
+                          skip_item = True
+                          entered_brace = False
+                          brace_depth = 0
+                          paren_depth = 0
+                          bracket_depth = 0
+                          angle_depth = 0
+                          out.append("\n" if line.endswith("\n") else "")
+                          scan_from = m.end()
+                      else:
+                          out.append(line)
+                          continue
+                  else:
+                      out.append("\n" if line.endswith("\n") else "")
+                  rest = line[scan_from:]
+                  idx = 0
+                  rlen = len(rest)
+                  while idx < rlen:
+                      if rest.startswith("->", idx) or rest.startswith("=>", idx) or rest.startswith("<=", idx) or rest.startswith(">=", idx) or rest.startswith("<<", idx):
+                          idx += 2
+                          continue
+                      ch = rest[idx]
+                      if ch == "{":
+                          brace_depth += 1
+                          entered_brace = True
+                      elif ch == "}":
+                          if not entered_brace and brace_depth == 0:
+                              skip_item = False
+                              out[-1] = rest[idx:]
+                              break
+                          brace_depth -= 1
+                          if entered_brace and brace_depth <= 0:
+                              skip_item = False
+                              break
+                      elif ch == "(":
+                          paren_depth += 1
+                      elif ch == ")":
+                          paren_depth = max(0, paren_depth - 1)
+                      elif ch == "[":
+                          bracket_depth += 1
+                      elif ch == "]":
+                          bracket_depth = max(0, bracket_depth - 1)
+                      elif ch == "<":
+                          angle_depth += 1
+                      elif ch == ">":
+                          angle_depth = max(0, angle_depth - 1)
+                      elif (
+                          not entered_brace
+                          and ch in (";", ",")
+                          and brace_depth == 0
+                          and paren_depth == 0
+                          and bracket_depth == 0
+                          and angle_depth == 0
+                      ):
+                          skip_item = False
+                          break
+                      idx += 1
+              return "".join(out)
+
+          def is_test_source(root: pathlib.Path, path: pathlib.Path) -> bool:
+              rel = path.relative_to(root)
+              parts = rel.parts
+              if any(p == "tests" for p in parts[:-1]):
+                  return True
+              name = parts[-1]
+              return (
+                  name in ("tests.rs", "test_support.rs")
+                  or name.endswith("_tests.rs")
+                  or name.endswith("_test.rs")
+              )
+
+          MULTILINE_FORGE_IMPORT = re.compile(
+              r"\bForgeKind\s*::\s*\{[^}]*\b(GitHub|GitLab|BitbucketCloud|BitbucketDataCenter|Local)\b",
+              re.S,
+          )
+
+          roots = [
+              pathlib.Path("crates/perch-engine/src"),
+              pathlib.Path("crates/perch-app/src/review"),
+              pathlib.Path("crates/perch-app/src/ui"),
+          ]
+          violations = []
+          for root in roots:
+              if not root.is_dir():
+                  print(f"::error::Missing boundary check root directory: {root}")
+                  sys.exit(1)
+              for path in sorted(root.rglob("*.rs")):
+                  if is_test_source(root, path):
+                      continue
+                  raw = path.read_text(encoding="utf-8")
+                  cleaned = strip_cfg_test_items(strip_comments_and_strings(raw))
+                  matched_lines = set()
+                  for lineno, line in enumerate(cleaned.splitlines(), 1):
+                      if FORBIDDEN.search(line):
+                          orig = raw.splitlines()[lineno - 1].strip()
+                          violations.append(f"{path}:{lineno}: {orig}")
+                          matched_lines.add(lineno)
+                  for m in MULTILINE_FORGE_IMPORT.finditer(cleaned):
+                      lineno = cleaned[:m.start()].count("\n") + 1
+                      if lineno not in matched_lines:
+                          orig = raw.splitlines()[lineno - 1].strip()
+                          violations.append(f"{path}:{lineno}: {orig}")
+
+          if violations:
+              print("::error::Found concrete ForgeKind or GITHUB_COM references in engine/review/ui non-test code:")
+              for v in violations:
+                  print(v)
+              sys.exit(1)
+          PY
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

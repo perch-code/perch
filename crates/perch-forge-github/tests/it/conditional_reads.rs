@@ -85,15 +85,16 @@ async fn an_unchanged_read_is_answered_from_the_body_its_tag_came_with() {
         ("304 Not Modified", None, ""),
     ]);
     let gh = GitHub::with_base_uri("t", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let first = gh.list_recent_workflow_runs("a/b").await.unwrap();
-    let second = gh.list_recent_workflow_runs("a/b").await.unwrap();
+    let first = gh.list_recent_workflow_runs(&repo).await.unwrap();
+    let second = gh.list_recent_workflow_runs(&repo).await.unwrap();
     assert_eq!(first[0].status, "in_progress");
     assert_eq!(second[0].status, "in_progress");
 
-    let third = gh.list_recent_workflow_runs("a/b").await.unwrap();
+    let third = gh.list_recent_workflow_runs(&repo).await.unwrap();
     assert_eq!(third[0].status, "completed");
-    let fourth = gh.list_recent_workflow_runs("a/b").await.unwrap();
+    let fourth = gh.list_recent_workflow_runs(&repo).await.unwrap();
     assert_eq!(fourth[0].conclusion.as_deref(), Some("success"));
 
     let requests = requests.lock().unwrap();
@@ -120,9 +121,10 @@ async fn each_page_of_a_list_asks_with_its_own_tag() {
         ("304 Not Modified", None, ""),
     ]);
     let gh = GitHub::with_base_uri("t", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    let first = gh.fetch_issue_comments("a/b", 9).await.unwrap();
-    let second = gh.fetch_issue_comments("a/b", 9).await.unwrap();
+    let first = gh.fetch_issue_comments(&repo, 9).await.unwrap();
+    let second = gh.fetch_issue_comments(&repo, 9).await.unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(second[0].body, "hi");
 
@@ -138,9 +140,10 @@ async fn each_page_of_a_list_asks_with_its_own_tag() {
 async fn a_read_that_came_without_a_tag_is_asked_for_whole_next_time() {
     let (base, requests) = spawn(vec![("200 OK", None, RUNS), ("200 OK", None, RUNS)]);
     let gh = GitHub::with_base_uri("t", &base).unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
 
-    gh.list_recent_workflow_runs("a/b").await.unwrap();
-    gh.list_recent_workflow_runs("a/b").await.unwrap();
+    gh.list_recent_workflow_runs(&repo).await.unwrap();
+    gh.list_recent_workflow_runs(&repo).await.unwrap();
 
     let requests = requests.lock().unwrap();
     assert!(requests.iter().all(|r| r.if_none_match.is_none()));
@@ -172,8 +175,9 @@ async fn a_truncated_read_is_retried_without_its_etag() {
         }
     });
     let gh = GitHub::with_base_uri("t", &base).unwrap();
-    let first = gh.list_recent_workflow_runs("a/b").await;
-    let second = gh.list_recent_workflow_runs("a/b").await;
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let first = gh.list_recent_workflow_runs(&repo).await;
+    let second = gh.list_recent_workflow_runs(&repo).await;
     server.join().unwrap();
     assert_eq!(second.unwrap()[0].status, "in_progress");
     assert!(matches!(first, Err(perch_forge_github::Error::Network(_))));

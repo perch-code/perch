@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+perch-core = { path = "../perch-core" }
 serde.workspace = true
 jiff.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }

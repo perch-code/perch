@@ -1,8 +1,8 @@
 //! GitLab URL, remote, and nested-group project-path encoding helpers.
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use perch_core::{GitProtocol, ItemKind, RepoKey};
-use perch_forge::{encode_url_path, ParsedForgeUrl, WebUrlTarget};
+use perch_core::{ForgeKind, GitProtocol, RepoKey};
+use perch_forge::{ParsedForgeUrl, WebUrlTarget};
 
 /// URL-encode a nested GitLab project path for REST API v4 `/projects/:id/...`
 /// (e.g. `org/storage/r2/worker` → `org%2Fstorage%2Fr2%2Fworker`).
@@ -15,15 +15,9 @@ pub fn encode_file_path(path: &str) -> String {
     utf8_percent_encode(path.trim_start_matches('/'), NON_ALPHANUMERIC).to_string()
 }
 
-const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
-
 pub(super) struct GitLabUrls {
     remote: perch_forge::GitRemoteUrls,
-    web_base: String,
+    plain_http: bool,
 }
 
 impl GitLabUrls {
@@ -34,8 +28,8 @@ impl GitLabUrls {
         ssh_port: Option<u16>,
     ) -> Option<Self> {
         perch_forge::GitRemoteUrls::new(host, web_path, ssh_user, ssh_port).map(|remote| Self {
-            web_base: remote.web_base(),
             remote,
+            plain_http: false,
         })
     }
 
@@ -44,7 +38,7 @@ impl GitLabUrls {
     }
 
     pub fn web_base(&self) -> String {
-        self.web_base.clone()
+        perch_forge::web::dialect(ForgeKind::GitLab).web_base(&self.remote, self.plain_http)
     }
 
     /// An explicit plaintext API on this same web authority also serves the
@@ -55,69 +49,26 @@ impl GitLabUrls {
         if api.zip(local).is_some_and(|(api, web)| {
             api.username().is_empty() && api.password().is_none() && api.origin() == web.origin()
         }) {
-            self.web_base = self.web_base.replacen("https://", "http://", 1);
+            self.plain_http = true;
         }
         self
     }
 
     pub fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
-        self.remote.parse_remote_url(raw, "")
+        perch_forge::web::dialect(ForgeKind::GitLab).parse_remote_url(&self.remote, raw)
     }
 
     pub fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
-        self.remote.clone_url(repo, protocol, "")
+        perch_forge::web::dialect(ForgeKind::GitLab).clone_url(&self.remote, repo, protocol)
     }
 
     pub fn web_url(&self, target: &WebUrlTarget) -> String {
-        let base = self.web_base();
-        match target {
-            WebUrlTarget::Repo(repo) => format!("{base}/{}", encode_url_path(repo.path())),
-            WebUrlTarget::Subject(s) => {
-                let segment = match s.kind {
-                    ItemKind::PullRequest => "merge_requests",
-                    ItemKind::Issue => "issues",
-                };
-                format!(
-                    "{base}/{}/-/{segment}/{}",
-                    encode_url_path(s.repo.path()),
-                    s.number
-                )
-            }
-            WebUrlTarget::FileLines {
-                repo,
-                commit,
-                path,
-                start_line,
-                line,
-            } => {
-                let anchor = if start_line == line {
-                    format!("L{line}")
-                } else {
-                    format!("L{start_line}-{line}")
-                };
-                format!(
-                    "{base}/{}/-/blob/{}/{}#{anchor}",
-                    encode_url_path(repo.path()),
-                    utf8_percent_encode(commit, SEGMENT),
-                    encode_url_path(path)
-                )
-            }
-            WebUrlTarget::Commit { repo, sha } => format!(
-                "{base}/{}/-/commit/{}",
-                encode_url_path(repo.path()),
-                utf8_percent_encode(sha, SEGMENT)
-            ),
-            WebUrlTarget::User(login) => format!("{base}/{}", utf8_percent_encode(login, SEGMENT)),
-            WebUrlTarget::Pipeline { repo, id } => format!(
-                "{base}/{}/-/pipelines/{}",
-                encode_url_path(repo.path()),
-                utf8_percent_encode(id, SEGMENT)
-            ),
-        }
+        perch_forge::web::dialect(ForgeKind::GitLab).web_url(&self.remote, self.plain_http, target)
     }
 
     pub fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
-        perch_forge::preview::parse_gitlab_subject(&self.remote, raw)
+        let url = perch_forge::web::browser_url(raw)?;
+        perch_forge::web::dialect(ForgeKind::GitLab).parse_web_url(&self.remote, &url)
     }
 }
 
@@ -144,7 +95,7 @@ pub fn clone_url(host: &str, repo: &RepoKey, protocol: GitProtocol) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perch_core::{RemoteId, SubjectKey};
+    use perch_core::{ItemKind, RemoteId, SubjectKey};
 
     #[test]
     fn encodes_nested_group_paths_for_gitlab_v4() {

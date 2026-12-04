@@ -72,9 +72,13 @@ impl BitbucketForge {
         let mut comments = Vec::new();
         let mut review_comments = Vec::new();
         let mut review_threads = Vec::new();
-        let mut comment_refs = std::collections::BTreeMap::new();
 
+        let viewer_account = self.cloud_viewer_account().await;
         let pr: CloudPr = self.http.get_json(&pr_url).await?;
+        let viewer_can_update_pr = (pr.state.is_empty() || pr.state.eq_ignore_ascii_case("OPEN"))
+            && viewer_account
+                .as_ref()
+                .is_some_and(|viewer| viewer.matches(pr.author.as_ref()));
         let comments_page = self.cloud_values::<CloudComment>(&comments_url).await?;
         let mut ids = std::collections::HashSet::new();
         if comments_page.iter().any(|c| c.id == 0 || !ids.insert(c.id)) {
@@ -102,6 +106,10 @@ impl BitbucketForge {
                 root = parent;
             }
             let node = format!("bb:comment:{}", c.id);
+            let viewer_can_edit = !c.deleted
+                && viewer_account
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.matches(c.user.as_ref()));
             let author = c
                 .user
                 .and_then(|u| u.username.or(u.nickname))
@@ -112,25 +120,12 @@ impl BitbucketForge {
                 let is_left = inline.to.is_none() && inline.from.is_some();
                 let side = if is_left { Side::Left } else { Side::Right };
                 let line = if is_left { inline.from } else { inline.to };
-                let kind = if line.is_some() {
-                    CommentKind::Line
-                } else {
-                    CommentKind::FileComment
-                };
-                comment_refs.insert(
-                    node.clone(),
-                    CommentRef {
-                        subject: key.clone(),
-                        discussion: Some(bb_thread(key, root)),
-                        comment_id: RemoteId::new(&node),
-                        native_id: Some(c.id),
-                        kind,
-                    },
-                );
                 if root == c.id {
                     review_threads.push(ReviewThreadState {
-                        node_id: format!("bb:comment:{}", c.id),
+                        remote_id: Some(RemoteId::new(&node)),
+                        handle: Some(perch_core::RemoteHandle::new(&node)),
                         root_comment_id: c.id,
+                        note_ids: Vec::new(),
                         resolved: c.resolution.is_some(),
                         outdated: false,
                         can_resolve: true,
@@ -138,7 +133,8 @@ impl BitbucketForge {
                 }
                 review_comments.push(ReviewComment {
                     id: c.id,
-                    node_id: format!("bb:comment:{}", c.id),
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     in_reply_to_id: (root != c.id).then_some(root),
                     pull_request_review_id: None,
                     path: inline.path,
@@ -158,23 +154,14 @@ impl BitbucketForge {
                     updated_at: None,
                     html_url: String::new(),
                     reactions: Default::default(),
-                    viewer_can_update: false,
-                    viewer_can_delete: false,
+                    viewer_can_update: viewer_can_edit,
+                    viewer_can_delete: viewer_can_edit,
                 });
             } else {
-                comment_refs.insert(
-                    node.clone(),
-                    CommentRef {
-                        subject: key.clone(),
-                        discussion: Some(bb_thread(key, root)),
-                        comment_id: RemoteId::new(&node),
-                        native_id: Some(c.id),
-                        kind: CommentKind::Conversation,
-                    },
-                );
                 comments.push(IssueComment {
                     id: c.id,
-                    node_id: format!("bb:comment:{}", c.id),
+                    remote_id: Some(RemoteId::new(&node)),
+                    handle: Some(perch_core::RemoteHandle::new(&node)),
                     user: author,
                     user_avatar_url: String::new(),
                     body: text,
@@ -182,18 +169,19 @@ impl BitbucketForge {
                     updated_at: None,
                     html_url: String::new(),
                     reactions: Default::default(),
-                    viewer_can_update: false,
-                    viewer_can_delete: false,
+                    viewer_can_update: viewer_can_edit,
+                    viewer_can_delete: viewer_can_edit,
                 });
             }
         }
+        let body_id = format!("bb:pr:{}", key.number);
         Ok(Discussion {
-            comment_refs,
-            node_id: format!("bb:pr:{}", key.number),
+            remote_id: Some(RemoteId::new(&body_id)),
+            handle: Some(perch_core::RemoteHandle::new(&body_id)),
             body: pr.description.unwrap_or_default(),
             opened_at: None,
             reactions: Default::default(),
-            viewer_can_update: false,
+            viewer_can_update: viewer_can_update_pr,
             comments,
             reviews: Vec::new(),
             review_comments,
@@ -203,11 +191,55 @@ impl BitbucketForge {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct CloudUser {
+    pub(super) uuid: Option<String>,
+    pub(super) account_id: Option<String>,
     pub(super) username: Option<String>,
     pub(super) nickname: Option<String>,
     pub(super) display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CloudViewerAccount {
+    pub(super) account_id: Option<String>,
+    pub(super) uuid: Option<String>,
+}
+
+impl CloudViewerAccount {
+    pub(super) fn from_user(user: &CloudUser) -> Self {
+        let norm = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            account_id: norm(user.account_id.as_deref()),
+            uuid: norm(user.uuid.as_deref()),
+        }
+    }
+
+    fn matches(&self, author: Option<&CloudUser>) -> bool {
+        let Some(author) = author else {
+            return false;
+        };
+        fn norm(value: Option<&str>) -> Option<&str> {
+            value.map(str::trim).filter(|s| !s.is_empty())
+        }
+        if let (Some(viewer_id), Some(author_id)) = (
+            self.account_id.as_deref(),
+            norm(author.account_id.as_deref()),
+        ) {
+            return viewer_id == author_id;
+        }
+        if let (Some(viewer_uuid), Some(author_uuid)) =
+            (self.uuid.as_deref(), norm(author.uuid.as_deref()))
+        {
+            return viewer_uuid.eq_ignore_ascii_case(author_uuid);
+        }
+        false
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -405,6 +437,8 @@ struct CloudComment {
     inline: Option<CloudInline>,
     resolution: Option<serde_json::Value>,
     created_on: Option<String>,
+    #[serde(default)]
+    deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]

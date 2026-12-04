@@ -54,7 +54,7 @@ impl Releases {
     /// Perch's own repository, with no token.
     pub(crate) fn anonymous() -> Releases {
         Releases::Anonymous {
-            latest: perch_forge_github::releases::PERCH_LATEST.to_string(),
+            latest: perch_http::releases::PERCH_LATEST.to_string(),
         }
     }
 
@@ -73,7 +73,7 @@ impl Releases {
                     .await
                     .map_err(|e| e.to_string())
             }
-            Releases::Anonymous { latest } => perch_forge_github::releases::latest(latest)
+            Releases::Anonymous { latest } => perch_http::releases::latest(latest)
                 .await
                 .map_err(|e| e.to_string()),
         }
@@ -95,10 +95,9 @@ impl Releases {
                     .map_err(|e| e.to_string())
             }
             Releases::Anonymous { .. } => {
-                let bytes =
-                    perch_forge_github::releases::download(&asset.browser_download_url, asset.size)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                let bytes = perch_http::releases::download(&asset.browser_download_url, asset.size)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if bytes.len() as u64 != asset.size {
                     return Err(format!(
                         "{} came to {} bytes, not the {} its release lists",
@@ -322,7 +321,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         assert!(ctx.host.is_none());
-        *ctx.session.write().unwrap() = None;
+        ctx.set_test_public_auth(crate::backend::TestPublicAuth::None);
         ctx.forges.write().unwrap().registry = Arc::new(perch_forge::ForgeRegistry::new());
 
         // Only the token's way of asking needs one.

@@ -1,14 +1,35 @@
 //! Notification threads and their cached item and workflow snapshots.
 
-use crate::RepoKey;
+use crate::{ForgeId, RepoKey};
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::items::SubjectKind as ItemKind;
+fn deserialize_opt_forge_id<'de, D>(deserializer: D) -> Result<Option<ForgeId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    ForgeId::new(raw)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 /// A notification thread, as returned by `GET /notifications`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
+    /// Owning configured forge account. `None` only for legacy pre-Plan-1c rows
+    /// or unpopulated in-memory fixtures before route binding.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_forge_id"
+    )]
+    pub forge: Option<ForgeId>,
     pub unread: bool,
     /// A Perch-only unread reminder. GitHub's public API can mark a thread
     /// read, but has no inverse operation. Cached threads retain this bit so
@@ -51,6 +72,10 @@ pub struct Thread {
     /// found it. `None` until then, and for every other kind of subject.
     #[serde(default)]
     pub run_snapshot: Option<RunSnapshot>,
+    /// Verdict announced in a check-suite notification title when it could
+    /// be parsed from the thread metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_verdict: Option<crate::CheckRunState>,
     /// When a thread snoozed in Perch comes back to the inbox. Set only on
     /// the threads of Show › Snoozed; the mark itself is kept beside the
     /// Done marks, not in the thread.
@@ -590,59 +615,27 @@ mod tests {
     #[test]
     fn a_thread_is_about_its_subject_by_repository_kind_and_number() {
         let issue = thread_with_url(Some("https://api.github.com/repos/a/b/issues/42"));
-        assert!(issue.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::Issue,
-            42
-        ));
+        assert!(issue.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::Issue, 42));
         assert!(
-            issue.is_about(
-                &RepoKey::parse_identity("A/B").unwrap(),
-                ItemKind::Issue,
-                42
-            ),
+            issue.is_about(&RepoKey::github("A/B").unwrap(), ItemKind::Issue, 42),
             "as GitHub spells it, or not"
         );
         assert!(
-            !issue.is_about(
-                &RepoKey::parse_identity("a/b").unwrap(),
-                ItemKind::PullRequest,
-                42
-            ),
+            !issue.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::PullRequest, 42),
             "a pull request is not the issue"
         );
-        assert!(!issue.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::Issue,
-            43
-        ));
-        assert!(!issue.is_about(
-            &RepoKey::parse_identity("a/c").unwrap(),
-            ItemKind::Issue,
-            42
-        ));
+        assert!(!issue.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::Issue, 43));
+        assert!(!issue.is_about(&RepoKey::github("a/c").unwrap(), ItemKind::Issue, 42));
 
         let mut pull = thread_with_url(Some("https://api.github.com/repos/a/b/pulls/42"));
         pull.subject.kind = SubjectKind::PullRequest;
-        assert!(pull.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::PullRequest,
-            42
-        ));
-        assert!(!pull.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::Issue,
-            42
-        ));
+        assert!(pull.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::PullRequest, 42));
+        assert!(!pull.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::Issue, 42));
 
         // A subject with no number is about nothing an item can be.
         let mut run = thread_with_url(None);
         run.subject.kind = SubjectKind::CheckSuite;
-        assert!(!run.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::PullRequest,
-            42
-        ));
+        assert!(!run.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::PullRequest, 42));
     }
 
     #[test]
@@ -688,6 +681,7 @@ mod tests {
     fn thread_with_url(url: Option<&str>) -> Thread {
         Thread {
             id: "1".into(),
+            forge: None,
             unread: true,
             local_unread: false,
             local_read: false,
@@ -702,12 +696,36 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                key: RepoKey::parse_identity("a/b").unwrap(),
+                key: RepoKey::github("a/b").unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
             run_snapshot: None,
+            check_verdict: None,
             snoozed_until: None,
         }
+    }
+
+    #[test]
+    fn thread_forge_serializes_none_and_deserializes_legacy_empty_as_none() {
+        let bare = thread_with_url(None);
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(
+            !json.contains("\"forge\""),
+            "absent forge should omit JSON field: {json}"
+        );
+        let parsed: Thread = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.forge, None);
+
+        let with_empty = json.replacen('{', "{\"forge\":\"\",", 1);
+        let parsed_empty: Thread = serde_json::from_str(&with_empty).unwrap();
+        assert_eq!(parsed_empty.forge, None);
+
+        let mut owned = bare;
+        owned.forge = Some(ForgeId::new("github").unwrap());
+        let owned_json = serde_json::to_string(&owned).unwrap();
+        assert!(owned_json.contains("\"forge\":\"github\""));
+        let parsed_owned: Thread = serde_json::from_str(&owned_json).unwrap();
+        assert_eq!(parsed_owned.forge, Some(ForgeId::new("github").unwrap()));
     }
 }

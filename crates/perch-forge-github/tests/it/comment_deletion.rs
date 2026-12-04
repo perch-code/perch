@@ -174,7 +174,8 @@ async fn a_deleted_comment_is_a_timeline_line_naming_whose_it_was() {
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
 
-    let events = github.fetch_timeline("a/b", 7, &[]).await.unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let events = github.fetch_timeline(&repo, 7, &[]).await.unwrap();
     let kinds: Vec<_> = events
         .iter()
         .map(|e| (e.actor.as_str(), e.kind.clone()))
@@ -211,7 +212,8 @@ async fn a_timeline_without_deletions_asks_graphql_nothing() {
         r#"[{"event":"closed","actor":{"login":"chris"},"created_at":"2026-10-03T22:15:58Z"}]"#,
     )]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
-    let events = github.fetch_timeline("a/b", 7, &[]).await.unwrap();
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
+    let events = github.fetch_timeline(&repo, 7, &[]).await.unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(requests.lock().unwrap().len(), 1);
 }

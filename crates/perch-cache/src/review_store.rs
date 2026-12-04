@@ -2581,8 +2581,7 @@ fn insert_finding_thread_on(
             created_at: observation.created_at,
             run: None,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Reactions::default(),
@@ -2616,8 +2615,7 @@ fn append_review_message_on(
             created_at: at,
             run: None,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Reactions::default(),
@@ -4069,8 +4067,7 @@ mod tests {
             created_at: stamp(4),
             run: None,
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -4164,7 +4161,7 @@ mod tests {
 
         let t = thread_of(&cache, "t1");
         assert_eq!(t.origin, ThreadOrigin::Remote, "on its way to GitHub");
-        assert_eq!(t.github_id, None);
+        assert_eq!(t.remote, None);
         assert_eq!(
             t.messages.len(),
             1,
@@ -4213,8 +4210,7 @@ mod tests {
                 created_at: stamp(4),
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Reactions::default(),
@@ -4285,11 +4281,19 @@ mod tests {
         let cache = Cache::open_in_memory().unwrap();
         reviewed_item(&cache);
         cache
+            .conn
+            .execute(
+                "UPDATE items SET subject_kind='pr', subject_number=7, subject_repo='github.com/acme/widgets' WHERE id='item'",
+                [],
+            )
+            .unwrap();
+        cache
             .ingest_review_output(&ingestion(vec![drafted_report("f1", "t1", "o1")]))
             .unwrap();
         let comment = perch_core::discussion::ReviewComment {
             id: 500,
-            node_id: "PRRC_500".into(),
+            remote_id: Some(perch_core::RemoteId::new("gh:rc:500")),
+            handle: Some(perch_core::RemoteHandle::new("PRRC_500")),
             pull_request_review_id: Some(9),
             in_reply_to_id: None,
             user: "chris".into(),
@@ -4320,7 +4324,13 @@ mod tests {
             ..Default::default()
         };
         cache.store_discussion("item", &listed).unwrap();
-        assert_eq!(thread_of(&cache, "t1").github_id, Some(500));
+        assert_eq!(
+            thread_of(&cache, "t1")
+                .remote
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("gh:rc:500")
+        );
 
         // Deleted on github.com.
         cache
@@ -4328,7 +4338,7 @@ mod tests {
             .unwrap();
         let t1 = thread_of(&cache, "t1");
         assert!(t1.messages.is_empty());
-        assert_eq!((t1.origin, t1.github_id), (ThreadOrigin::Local, None));
+        assert_eq!((t1.origin, t1.remote), (ThreadOrigin::Local, None));
         assert!(
             cache.load_finding("f1").unwrap().is_some(),
             "and the finding with it"

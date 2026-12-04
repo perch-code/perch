@@ -15,9 +15,6 @@ perch-cache = { path = "../perch-cache" }
 perch-core = { path = "../perch-core" }
 perch-http = { path = "../perch-http" }
 perch-forge = { path = "../perch-forge" }
-perch-forge-github = { path = "../perch-forge-github" }
-perch-forge-gitlab = { path = "../perch-forge-gitlab" }
-perch-forge-bitbucket = { path = "../perch-forge-bitbucket" }
 perch-git = { path = "../perch-git" }
 perch-syntax = { path = "../perch-syntax" }
 perch-lsp = { path = "../perch-lsp" }
@@ -46,5 +43,6 @@ sha2 = "0.10"
 flate2 = "1"
 
 [dev-dependencies]
+perch-forges = { path = "../perch-forges" }
 rcgen = "0.13"
 tempfile = "3"

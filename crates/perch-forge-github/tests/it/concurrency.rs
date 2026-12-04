@@ -50,8 +50,9 @@ async fn two_requests_are_in_flight_at_once() {
     let base = spawn_holding_two();
     let github = GitHub::with_base_uri("token", &base).unwrap();
 
+    let repo = perch_forge_github::RepoKey::github("a/b").unwrap();
     let both = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(github.fetch_issue("a/b", 1), github.fetch_issue("a/b", 2))
+        tokio::join!(github.fetch_issue(&repo, 1), github.fetch_issue(&repo, 2))
     })
     .await
     .expect("the second request went out before the first was answered");

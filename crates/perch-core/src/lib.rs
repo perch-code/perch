@@ -30,19 +30,21 @@ pub mod workflow_runs;
 pub use activity::{ActivityEvent, ActivityOutcome, ItemActivity};
 pub use assignees::{Assigned, MAX_ASSIGNEES};
 pub use comments::{
-    Anchor, Author, CommentMessage, CommentThread, NewRunEvent, RevisionContext, RunEvent,
-    RunEventRecord, RunHistoryCursor, RunHistoryFilter, RunHistoryPage, RunLabels, RunMode,
-    RunOwner, RunPurpose, RunRecord, RunStatus, RunStep, RunSummary, RunUsage, Side,
-    TerminalReason, ThreadOrigin,
+    Anchor, Author, CommentMessage, CommentThread, NewRunEvent, RemoteThread, RevisionContext,
+    RunEvent, RunEventRecord, RunHistoryCursor, RunHistoryFilter, RunHistoryPage, RunLabels,
+    RunMode, RunOwner, RunPurpose, RunRecord, RunStatus, RunStep, RunSummary, RunUsage, Side,
+    TerminalReason, ThreadOrigin, ThreadRemoteState,
 };
 pub use config::{
-    append_repo, is_local, is_repo_path, remove_repo, split_model_speed, with_requested_speed,
-    AgentConfig, AgentProviderConfig, Approvals, ApprovalsTable, CodexConfig, Config, DeclaredRepo,
-    ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeProviderConfig, ForgeSection,
-    ForgeTlsConfig, GeminiConfig, OpenCodeConfig, PromptKind, PromptsConfig, RemoteConfig,
-    RepoConfig, RepoLsp, RepoWork, WorkDefaults, CLAUDE_CODE, CODEX, CODEX_DEFAULT_MODEL,
-    DEFAULT_ISSUE_DRAFT_PROMPT, DEFAULT_ISSUE_SUMMARY_PROMPT, DEFAULT_PR_DESCRIPTION_PROMPT,
-    DEFAULT_PR_SUMMARY_PROMPT, GEMINI, LOCAL_OWNER, OPENCODE,
+    append_repo, is_local, is_repo_path, remove_repo, split_model_speed, validate_knowledge_dir,
+    validate_knowledge_repos, with_requested_speed, AgentConfig, AgentProviderConfig, Approvals,
+    ApprovalsTable, BuiltinForgeValidationRules, ClientConfig, ClientForgeSection, CodexConfig,
+    Config, DeclaredRepo, ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig,
+    ForgeProviderConfig, ForgeRouteConfig, ForgeSection, ForgeTlsConfig, ForgeValidationRules,
+    GeminiConfig, LoadedConfig, OpenCodeConfig, PromptKind, PromptsConfig, RawConfig,
+    RawKnowledgeSource, RemoteConfig, RepoConfig, RepoLsp, RepoWork, WorkDefaults, CLAUDE_CODE,
+    CODEX, CODEX_DEFAULT_MODEL, DEFAULT_ISSUE_DRAFT_PROMPT, DEFAULT_ISSUE_SUMMARY_PROMPT,
+    DEFAULT_PR_DESCRIPTION_PROMPT, DEFAULT_PR_SUMMARY_PROMPT, GEMINI, LOCAL_OWNER, OPENCODE,
 };
 pub use config_edit::{
     is_client_key, present_keys, write_settings, AgentBackend, KnowledgeSetting, RepoSetting,
@@ -54,9 +56,11 @@ pub use discussion::{
 };
 pub use history::{HistoryPage, HistoryStream, HistorySubject};
 pub use id::{
-    ChangeRefError, ChangeRefSpec, CommentKind, CommentRef, DiffRefs, DiscussionHandle,
-    DiscussionRef, ForgeId, ForgeIdError, ForgeKind, GitProtocol, RemoteId, RepoKey, RepoKeyError,
-    SubjectKey, GITHUB_COM, LOCAL_HOST,
+    decode_legacy_v0, encode_legacy_v0, parse_user_repo_input, ChangeRefError, ChangeRefSpec,
+    CommentKind, CommentRef, DiffRefs, DiscussionHandle, DiscussionRef, ForgeDescriptor, ForgeId,
+    ForgeIdError, ForgeKind, GitProtocol, HostSpec, LegacyHandleV0, RemoteHandle, RemoteId,
+    RepoInputError, RepoKey, RepoKeyError, SubjectKey, GITHUB_COM, LEGACY_HANDLE_V0_PREFIX,
+    LOCAL_HOST,
 };
 pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,

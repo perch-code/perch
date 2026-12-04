@@ -844,16 +844,14 @@ fn view_items<V: Copy + PartialEq + std::fmt::Display + 'static>(
 /// one picked even when nothing of it is left, so it can be cleared.
 fn repository_submenu(
     menu: Menu,
-    current: Option<String>,
-    repositories: Vec<String>,
+    current: Option<RepoKey>,
+    repositories: Vec<RepoKey>,
     set: SetFilters,
 ) -> Menu {
-    let current = current.and_then(|r| RepoKey::parse_identity(&r).ok());
     let mut seen = std::collections::HashSet::new();
     let mut choices: Vec<_> = repositories
-        .iter()
-        .filter_map(|r| RepoKey::parse_identity(r).ok())
-        .chain(current.iter().cloned())
+        .into_iter()
+        .chain(current.clone())
         .filter(|key| seen.insert(key.clone()))
         .collect();
     choices.sort_by_cached_key(|r| r.display_name().to_lowercase());
@@ -870,7 +868,7 @@ fn repository_submenu(
             let set = set.clone();
             let selected = current.as_ref() == Some(repo);
             let label = repo.display_name().to_owned();
-            let repo = repo.canonical();
+            let repo = repo.clone();
             sub = sub.item(label, move |item| {
                 item.checked(selected).action(move || {
                     let repo = repo.clone();
@@ -1112,21 +1110,30 @@ fn worktree_menu(state: AppState) -> Menu {
     )
 }
 
-/// Browse's menu. Its Repository offers every repository on GitHub
+/// Browse's menu. Its Repository offers every repository on remote forges
 /// Perch knows of; All searches the declared ones.
 fn browse_menu(state: AppState) -> Menu {
+    use perch_forge::ForgeCapabilities as Cap;
     let f = state.item_filters.get_untracked();
     let set = setter(state);
+    let routing = state.forge_routing();
+    let supports_involvement = state.browse_supports_involvement(&f);
+    let view_choices: &[BrowseView] = if supports_involvement {
+        &BrowseView::ALL
+    } else {
+        &[BrowseView::All]
+    };
+    let shown_view = state.effective_browse_view(&f);
     let mut menu = view_submenu(
         Menu::new(),
         SidebarIcon::Search,
-        &BrowseView::ALL,
-        f.browse.view,
+        view_choices,
+        shown_view,
         set.clone(),
         |f, view| f.browse.view = view,
     );
     menu = menu.separator();
-    let inbox: Vec<String> = InboxView::ALL
+    let inbox: Vec<RepoKey> = InboxView::ALL
         .iter()
         .flat_map(|&view| {
             state
@@ -1134,18 +1141,89 @@ fn browse_menu(state: AppState) -> Menu {
                 .with_untracked(|threads| crate::inbox::repository_options(threads))
         })
         .collect();
-    let repositories = state.repos.with_untracked(|repos| {
-        state
+    let (repositories, declared_remote) = state.repos.with_untracked(|repos| {
+        let declared = !crate::items::github_repositories(repos).is_empty();
+        let options = state
             .items
-            .with_untracked(|items| crate::items::browse_repository_options(repos, items, &inbox))
+            .with_untracked(|items| crate::items::browse_repository_options(repos, items, &inbox));
+        (options, declared)
     });
-    menu = repository_submenu(menu, f.repository.clone(), repositories, set.clone());
+    // Without involvement filtering (`All` only), browsing across all declared repos stays available
+    // even when a forge lacks `BROWSE_ALL_REPOS` over unconfigured repositories.
+    let allow_all_repos = routing.any_forge_supports(Cap::BROWSE_ALL_REPOS)
+        || (!supports_involvement && declared_remote);
+    menu = browse_repository_submenu(
+        state,
+        menu,
+        f.repository.clone(),
+        repositories,
+        allow_all_repos,
+        set.clone(),
+    );
     menu = state_submenu(menu, f.browse.state, set.clone(), |f, value| {
         f.browse.state = value
     });
     menu = menu.separator();
     sort_submenu(menu, &ItemSort::BROWSE, f.browse.order, set, |f, order| {
         f.browse.order = order
+    })
+}
+
+fn browse_repository_submenu(
+    state: AppState,
+    menu: Menu,
+    current: Option<RepoKey>,
+    repositories: Vec<RepoKey>,
+    allow_all_repos: bool,
+    set: SetFilters,
+) -> Menu {
+    let mut seen = std::collections::HashSet::new();
+    let mut choices: Vec<_> = repositories
+        .into_iter()
+        .chain(current.clone())
+        .filter(|key| seen.insert(key.clone()))
+        .collect();
+    choices.sort_by_cached_key(|r| r.display_name().to_lowercase());
+    menu.submenu("Repository", move |mut sub| {
+        sub = sub.icon(SidebarIcon::Repository);
+        let all = set.clone();
+        let all_selected = current.is_none();
+        let reset_view_for_all = !state
+            .forge_routing()
+            .any_forge_supports(perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT);
+        sub = sub.item("All repositories", move |item| {
+            item.enabled(allow_all_repos)
+                .checked(all_selected)
+                .action(move || {
+                    all(Box::new(move |f| {
+                        f.repository = None;
+                        if reset_view_for_all {
+                            f.browse.view = BrowseView::All;
+                        }
+                    }))
+                })
+        });
+        sub = sub.separator();
+        for repo in &choices {
+            let set = set.clone();
+            let selected = current.as_ref() == Some(repo);
+            let label = repo.display_name().to_owned();
+            let reset_view =
+                !state.repo_supports(repo, perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT);
+            let repo = repo.clone();
+            sub = sub.item(label, move |item| {
+                item.checked(selected).action(move || {
+                    let repo = repo.clone();
+                    set(Box::new(move |f| {
+                        f.repository = Some(repo);
+                        if reset_view {
+                            f.browse.view = BrowseView::All;
+                        }
+                    }))
+                })
+            });
+        }
+        sub
     })
 }
 
@@ -1403,6 +1481,7 @@ mod tests {
         item.subject = Some(ItemSubject::Issue(Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 1,
             title: format!("Issue {id}"),
@@ -1414,6 +1493,7 @@ mod tests {
             labels: vec![],
             assignees: vec![],
             repo: repo.parse().unwrap(),
+            html_url: None,
             comments: 0,
             created_at: Some(now),
             updated_at: now,
@@ -1499,6 +1579,7 @@ mod tests {
     fn notification(id: &str, repo: &str, title: &str, kind: SubjectKind, unread: bool) -> Thread {
         Thread {
             id: id.into(),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,
@@ -1519,6 +1600,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -1586,7 +1668,7 @@ mod tests {
             ),
         ]);
         state.item_filters.update(|f| {
-            f.repository = Some("org/one".into());
+            f.repository = Some("org/one".parse().unwrap());
             f.tab = SidebarTab::Worktrees;
         });
         let view = sidebar(state, Rc::new(Backend::detached()), Rc::new(|_| {}));
@@ -1645,7 +1727,7 @@ mod tests {
         assert_eq!(key, "item_filters");
         let restored = crate::items::ItemFilters::parse(&value).unwrap();
         assert_eq!(restored.tab, SidebarTab::Inbox);
-        assert_eq!(restored.repository.as_deref(), Some("org/one"));
+        assert_eq!(restored.repository, Some("org/one".parse().unwrap()));
 
         // Worktrees › Recent: everything opened, worktree or not, in the
         // repository the tabs share.
@@ -1689,7 +1771,9 @@ mod tests {
         let mut window = HeadlessHarness::new_with_size(root, row, 400.0, 100.0);
         repaint(&mut window);
         assert!(find(window.root_id(), "checks passed").is_some());
-        state.apply(crate::backend::Event::Forges(vec![]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
         repaint(&mut window);
         assert!(find(window.root_id(), "checks passed").is_none());
         assert!(find(window.root_id(), "approved").is_some());
@@ -1973,7 +2057,7 @@ mod tests {
     fn a_saved_qualified_repository_checks_its_one_menu_row_on_every_tab() {
         let (_harness, state) = harness();
         set_filters(state, |filters| {
-            filters.repository = Some("GITHUB.COM/ORG/ONE".into())
+            filters.repository = Some("GITHUB.COM/ORG/ONE".parse().unwrap())
         });
         let backend = Rc::new(Backend::detached());
         for menu in [
@@ -2047,7 +2131,7 @@ mod tests {
             .submenu_named("Type")
             .unwrap()
             .choose("Any");
-        set_filters(state, |f| f.repository = Some("org/one".into()));
+        set_filters(state, |f| f.repository = Some("org/one".parse().unwrap()));
         // The two groups are picked apart.
         menu.submenu_named("View").unwrap().choose("Mentioned");
         assert_eq!(
@@ -3194,5 +3278,57 @@ mod tests {
         harness.pointer_up(100.0, y);
         assert!(!state.sidebar_resizing.get());
         assert_eq!(state.sidebar_width.get(), theme::SIDEBAR_MIN_WIDTH);
+    }
+
+    #[test]
+    fn browse_menu_and_query_respect_forge_browse_capabilities() {
+        let (_harness, state) = harness();
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
+                id: perch_core::ForgeId::new("bb").unwrap(),
+                kind: perch_core::ForgeKind::BitbucketCloud,
+                host: "bitbucket.org".into(),
+                web_base_path: None,
+                plain_http: false,
+                capabilities: perch_forge::ForgeCapabilities::CI_CHECKS,
+                experimental: false,
+                auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                viewer_identity: None,
+            }]),
+        ));
+        state.repos.set(Vec::new());
+        set_filters(state, |f| {
+            f.tab = SidebarTab::Browse;
+            f.repository = None;
+            f.browse.view = BrowseView::Yours;
+        });
+        assert_eq!(
+            state.browse_query(),
+            None,
+            "involvement browse query is suppressed when no forge supports BROWSE_INVOLVEMENT"
+        );
+        let menu = browse_menu(state);
+        assert_eq!(menu.submenu_named("View").unwrap().outline(), ["✓ All"]);
+        let repos = menu.submenu_named("Repository").unwrap().outline();
+        assert!(
+            repos.iter().any(|r| r.contains("(All repositories)")),
+            "All repositories should be disabled without BROWSE_ALL_REPOS or declared repos: {repos:?}"
+        );
+
+        // Switching to a Bitbucket repo while `BrowseView::Yours` is selected from another tab
+        // must degrade both the query and the View submenu cleanly to `All`.
+        set_filters(state, |f| {
+            f.repository = Some("bitbucket.org/ws/repo".parse().unwrap());
+            f.browse.view = BrowseView::Yours;
+        });
+        assert!(
+            state
+                .browse_query()
+                .is_some_and(|q| !q.contains("involves:")),
+            "expected degraded All query for Bitbucket repo, got {:?}",
+            state.browse_query()
+        );
+        let menu = browse_menu(state);
+        assert_eq!(menu.submenu_named("View").unwrap().outline(), ["✓ All"]);
     }
 }

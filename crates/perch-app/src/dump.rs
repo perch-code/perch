@@ -69,19 +69,25 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
         .split_once('#')
         .ok_or_else(|| "expected owner/repo#number".to_string())?;
     let number: u64 = number.parse().map_err(|_| "bad number".to_string())?;
-    let id = RepoKey::parse_identity(full_name).map_err(|e| e.to_string())?;
 
-    let config = crate::repos::load_resolved_async().await;
-    let (gh, git_token) = perch_engine::forges::github_for_cli(&config, &id)?;
-    let pr = gh
-        .fetch_pull_request(id.path(), number)
+    let drivers = perch_forges::default_drivers();
+    let config = crate::repos::load_resolved_async(&drivers).await;
+    let id = perch_core::parse_user_repo_input(full_name, &config.host_specs())
+        .map_err(|e| e.to_string())?;
+    let (forge, transport) =
+        perch_engine::forges::cli_forge_for_repo(&config, &drivers, &id).await?;
+    let key = perch_core::SubjectKey::new(id.clone(), ItemKind::PullRequest, number);
+    let pr = forge
+        .fetch_change_request(&key)
         .await
         .map_err(|e| e.to_string())?;
 
     let root = perch_core::config::data_dir().ok_or_else(|| "no data dir".to_string())?;
     let worktrees_dir = config.worktrees_dir_in(&root, &perch_core::config::home_dir());
     let store = Store::new(root).with_worktrees_dir(worktrees_dir);
-    let preparer = Preparer::new(store, git_token);
+    let preparer = Preparer::new(store, None)
+        .with_transport(&id, transport)
+        .map_err(|e| e.to_string())?;
     let checkout = preparer
         .prepare(
             &id,
@@ -157,7 +163,7 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
     } = if whole {
         Kept::none()
     } else {
-        kept_for(&id.legacy_full_name(), number, &file)
+        kept_for(&id, number, &file)
     };
     let folded = !whole;
     let sides = if split {
@@ -400,7 +406,7 @@ impl Kept {
 /// What is kept for the item, or nothing when there is no cache or the
 /// item is not in it, with a note on stderr saying so, so stdout stays
 /// the document alone.
-fn kept_for(full_name: &str, number: u64, file: &LoadedFile) -> Kept {
+fn kept_for(repo: &RepoKey, number: u64, file: &LoadedFile) -> Kept {
     let Some(db) = perch_core::config::db_path() else {
         return Kept::none();
     };
@@ -411,11 +417,12 @@ fn kept_for(full_name: &str, number: u64, file: &LoadedFile) -> Kept {
         );
         return Kept::none();
     }
-    match kept_in(&db, full_name, number, file) {
+    match kept_in(&db, repo, number, file) {
         Ok(Some(kept)) => kept,
         Ok(None) => {
             eprintln!(
-                "note: {full_name}#{number} is not in the cache; folding around the changes alone"
+                "note: {}#{number} is not in the cache; folding around the changes alone",
+                repo.display_name()
             );
             Kept::none()
         }
@@ -429,13 +436,13 @@ fn kept_for(full_name: &str, number: u64, file: &LoadedFile) -> Kept {
 /// `None` when the item is not in the cache.
 fn kept_in(
     db: &std::path::Path,
-    full_name: &str,
+    repo: &RepoKey,
     number: u64,
     file: &LoadedFile,
 ) -> Result<Option<Kept>, String> {
     let cache = Cache::open(db, None).map_err(|e| e.to_string())?;
     let Some(item) = cache
-        .find_item_by_subject(full_name, ItemKind::PullRequest, number)
+        .find_item_by_subject(repo, ItemKind::PullRequest, number)
         .map_err(|e| e.to_string())?
     else {
         return Ok(None);
@@ -486,9 +493,8 @@ mod tests {
             body: "I will fix it\nlater".into(),
             created_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             run: None,
-            github_id,
-            remote_id: None,
-            node_id: None,
+            remote_id: github_id.map(|id| perch_core::RemoteId::new(format!("gh:rc:{id}"))),
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),

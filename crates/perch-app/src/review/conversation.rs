@@ -165,8 +165,8 @@ impl Held {
     fn is(&self, card: &Card) -> bool {
         match (self, card) {
             (Held::Thread(id), Card::Thread(thread)) => thread.id == *id,
-            (Held::Edit(node), Card::Comment(comment)) => comment.node_id == *node,
-            (Held::Edit(node), Card::Review { review }) => review.node_id == *node,
+            (Held::Edit(node), Card::Comment(comment)) => comment.matches_target(node),
+            (Held::Edit(node), Card::Review { review }) => review.matches_target(node),
             _ => false,
         }
     }
@@ -947,7 +947,8 @@ mod tests {
     /// and the merge.
     fn discussion() -> Discussion {
         let line = |id: u64, reply_to: Option<u64>, when: &str, body: &str| ReviewComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id,
             pull_request_review_id: Some(9),
@@ -973,12 +974,14 @@ mod tests {
         };
         Discussion {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             opened_at: Some(at("2026-09-14T14:02:00Z")),
             body: "The description.".into(),
             comments: vec![IssueComment {
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 1,
                 user: "chris".into(),
@@ -992,7 +995,8 @@ mod tests {
             }],
             reviews: vec![Review {
                 viewer_can_update: false,
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 9,
                 user: "chris".into(),
@@ -1011,7 +1015,6 @@ mod tests {
                 PullEvent::new(PullEventKind::Merged, at("2026-09-17T15:00:00Z"), "rohan"),
             ],
             review_threads: Vec::new(),
-            comment_refs: Default::default(),
         }
     }
 
@@ -1064,8 +1067,7 @@ mod tests {
             created_at: at(when),
             run: Some(run()),
             remote_id: None,
-            github_id: None,
-            node_id: None,
+            handle: None,
             html_url: None,
             diff_hunk: None,
             reactions: Default::default(),
@@ -1074,8 +1076,7 @@ mod tests {
             id: "t1".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: Some(Anchor {
                 path: "src/manifest.rs".into(),
                 start_line: 41,
@@ -1085,7 +1086,6 @@ mod tests {
             }),
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-16T13:00:00Z"),
             messages: vec![
@@ -1198,7 +1198,7 @@ mod tests {
     #[test]
     fn an_open_comment_gains_and_loses_the_hover_reaction_picker_with_its_forge() {
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         let (mut harness, app, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
         let visible = |h: &HeadlessHarness| {
             find(h.root_id(), "card:comment")
@@ -1206,22 +1206,25 @@ mod tests {
                 .is_some()
         };
         assert!(visible(&harness));
-        app.apply(crate::backend::Event::Forges(vec![]));
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
         harness.rebuild();
         harness.paint();
         assert!(!visible(&harness));
-        app.apply(crate::backend::Event::Forges(vec![
-            perch_forge::ForgeSummary {
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
                 id: perch_core::ForgeId::new("github").unwrap(),
                 kind: perch_core::ForgeKind::GitHub,
                 host: "github.com".into(),
                 web_base_path: None,
+                plain_http: false,
                 capabilities: perch_forge::ForgeCapabilities::REACTIONS,
                 experimental: false,
                 auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
                 viewer_identity: None,
-            },
-        ]));
+            }]),
+        ));
         harness.rebuild();
         harness.paint();
         assert!(visible(&harness));
@@ -1236,8 +1239,8 @@ mod tests {
         use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].reactions = Reactions {
             groups: vec![
                 ReactionGroup {
@@ -1368,7 +1371,7 @@ mod tests {
         use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].reactions = Reactions {
             groups: vec![
                 ReactionGroup {
@@ -2215,7 +2218,8 @@ mod tests {
         let mut discussion = discussion();
         for i in 0..n as u64 {
             discussion.comments.push(IssueComment {
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 100 + i,
                 user: "rohan".into(),
@@ -2389,7 +2393,8 @@ mod tests {
     fn one_more(mut discussion: Discussion) -> Discussion {
         discussion.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),
@@ -2610,7 +2615,7 @@ mod tests {
         }
         let id = long_comment_at(1);
         let edited = discussion.comments.iter_mut().find(|c| c.id == id).unwrap();
-        edited.node_id = "IC_EDIT".into();
+        edited.handle = Some(perch_core::RemoteHandle::new("IC_EDIT"));
         edited.viewer_can_update = true;
         let (mut harness, app, state) = short_harness(discussion.clone(), 600.0);
         settle(&mut harness);
@@ -2636,7 +2641,8 @@ mod tests {
         for i in 0..super::BATCH as u64 {
             discussion.comments.push(IssueComment {
                 id: 200 + i,
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 user: "rohan".into(),
                 user_avatar_url: String::new(),
                 body: "One more thing.".into(),
@@ -2818,7 +2824,8 @@ mod tests {
         let mut discussion = discussion();
         for i in 0..3 {
             discussion.comments.push(IssueComment {
-                node_id: String::new(),
+                remote_id: None,
+                handle: None,
                 reactions: Default::default(),
                 id: 100 + i,
                 user: "chris".into(),
@@ -3304,7 +3311,8 @@ mod tests {
             perch_core::comments::project_review_threads(&discussion, "wt", "h", |_, _| None);
         assert_eq!(github.len(), 1);
         let github = github.remove(0);
-        let row_id = perch_core::comments::remote_row_id("wt", 31);
+        let row_id =
+            perch_core::comments::remote_row_id("wt", &perch_core::RemoteId::new("gh:rc:31"));
         assert_eq!(github.id, row_id);
         state.set_comment_threads(Arc::new(vec![thread(), github]));
         harness.rebuild();
@@ -3431,7 +3439,7 @@ mod tests {
     fn delete_asks_then_leaves_a_line_where_the_comment_was() {
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].user = "kvnloo".into();
         discussion.comments[0].viewer_can_delete = true;
         let (mut harness, app, state) = app_harness_on(backend, discussion);
@@ -3454,7 +3462,7 @@ mod tests {
         click_on(&mut harness, delete);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::DeleteGithubComment { item_id, node_id, place: perch_core::CommentPlace::Conversation })
+            Ok(crate::backend::Command::DeleteRemoteComment { item_id, node_id, place: perch_core::CommentPlace::Conversation })
                 if item_id == "wt" && node_id == "IC_1"
         ));
         let root = harness.root_id();
@@ -3485,7 +3493,7 @@ mod tests {
         use crate::review::model::Destination;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
         let comment = find(harness.root_id(), "card:comment").unwrap();
@@ -3530,7 +3538,7 @@ mod tests {
         click_on(&mut harness, send);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::UpdateGithubComment { item_id, node_id, place: perch_core::CommentPlace::Conversation, body })
+            Ok(crate::backend::Command::UpdateRemoteComment { item_id, node_id, place: perch_core::CommentPlace::Conversation, body })
                 if item_id == "wt" && node_id == "IC_1" && body == "Thanks a lot"
         ));
         assert!(state.composer.get().is_none(), "the edit closed");
@@ -3565,9 +3573,9 @@ mod tests {
         use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.reviews[0].node_id = "PRR_9".into();
+        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
 
@@ -3617,7 +3625,7 @@ mod tests {
                 find(card, "composer-send").expect("Update comment"),
             );
             match commands.try_recv() {
-                Ok(crate::backend::Command::UpdateGithubComment {
+                Ok(crate::backend::Command::UpdateRemoteComment {
                     item_id,
                     node_id,
                     place: asked,
@@ -3672,11 +3680,11 @@ mod tests {
         use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
-        discussion.reviews[0].node_id = "PRR_9".into();
+        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
         let mut update = |harness: &mut HeadlessHarness, name: &str, id: &str, words: &str| {
@@ -3699,7 +3707,7 @@ mod tests {
                 find(card, "composer-send").expect("Update comment"),
             );
             match commands.try_recv() {
-                Ok(crate::backend::Command::UpdateGithubComment {
+                Ok(crate::backend::Command::UpdateRemoteComment {
                     node_id,
                     place,
                     body,
@@ -3767,11 +3775,11 @@ mod tests {
     fn an_emptied_edit_says_what_goes_in_it() {
         use crate::review::model::Destination;
         let mut discussion = discussion();
-        discussion.node_id = "PR_57".into();
+        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
-        discussion.reviews[0].node_id = "PRR_9".into();
+        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) =
             app_harness_on(crate::backend::Backend::detached(), discussion);
@@ -3810,7 +3818,7 @@ mod tests {
     #[test]
     fn a_comment_the_reader_may_not_edit_offers_no_edit() {
         let mut discussion = discussion();
-        discussion.comments[0].node_id = "IC_1".into();
+        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
         let (mut harness, _, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
         let comment = find(harness.root_id(), "card:comment").unwrap();
         comment.scroll_to(None);
@@ -3885,6 +3893,7 @@ mod tests {
                 state.issue.set(Some(Arc::new(perch_core::Issue {
                     viewer_can_update: false,
                     node_id: String::new(),
+                    handle: None,
                     reactions: Default::default(),
                     number: 43,
                     title: "Fence the manifest".into(),
@@ -3899,6 +3908,7 @@ mod tests {
                     created_at: None,
                     updated_at: at("2026-09-16T11:40:00Z"),
                     repo: "criccomini/perch".parse().unwrap(),
+                    html_url: None,
                 })));
             });
         let comment = find(harness.root_id(), "card:comment").unwrap();
@@ -4359,7 +4369,7 @@ mod tests {
         let message = &mut thread.messages[0];
         message.origin = ThreadOrigin::Remote;
         message.author = Author::RemoteUser("rohan".into());
-        message.github_id = Some(7);
+        message.remote_id = Some(perch_core::RemoteId::new("gh:rc:7"));
         message.run = None;
         message.body = "```suggestion\nlet c = 3;\n```".into();
         message.diff_hunk = Some("@@ -39,2 +39,2 @@\n a\n-b\n+let c = 2;".into());
@@ -4551,7 +4561,8 @@ mod tests {
         let mut discussion = discussion();
         discussion.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),
@@ -4617,7 +4628,8 @@ mod tests {
         let mut more = discussion();
         more.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),
@@ -4871,6 +4883,7 @@ mod tests {
         use perch_core::{Reason, Repository, Subject, SubjectKind, Thread};
         Thread {
             id: "n57".into(),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,
@@ -4891,6 +4904,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -4900,7 +4914,8 @@ mod tests {
         let mut discussion = discussion();
         discussion.comments.push(IssueComment {
             id: 2,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: "rohan".into(),
             user_avatar_url: String::new(),
             body: "One more thing.".into(),
@@ -5059,12 +5074,10 @@ mod tests {
             id: "t-idle".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: when,
             messages: vec![CommentMessage {
@@ -5076,8 +5089,7 @@ mod tests {
                 created_at: when,
                 run: None,
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),
@@ -5087,12 +5099,10 @@ mod tests {
             id: "t-live".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at("2026-09-18T10:01:00Z"),
             messages: vec![CommentMessage {
@@ -5113,8 +5123,7 @@ mod tests {
                     ..RunRecord::default()
                 }),
                 remote_id: None,
-                github_id: None,
-                node_id: None,
+                handle: None,
                 html_url: None,
                 diff_hunk: None,
                 reactions: Default::default(),

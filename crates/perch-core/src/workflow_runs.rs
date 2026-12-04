@@ -20,8 +20,9 @@ pub enum CheckState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checks {
     pub state: CheckState,
-    /// The failing check's page, else a pending one's, else the first
-    /// with a page. `None` when no check has one.
+    /// The failing check's page, a pending check's page, or a pipeline
+    /// overview page. `None` when the change request's own checks or pipelines
+    /// overview is better.
     pub url: Option<String>,
     /// Each check or legacy commit status in GitHub's rollup. Older cached
     /// rows only held the aggregate fields above, so this must stay defaulted.

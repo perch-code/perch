@@ -2405,6 +2405,7 @@ EOF"#,
         let issue = perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 42,
             title: "Fence the manifest".into(),
@@ -2419,9 +2420,11 @@ EOF"#,
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         };
         let comments = vec![perch_core::IssueComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 1,
             user: "chris".into(),
@@ -2483,6 +2486,7 @@ EOF"#,
         let issue = perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 42,
             title: "Fence the manifest".into(),
@@ -2497,9 +2501,11 @@ EOF"#,
             created_at: None,
             updated_at: "2026-09-18T10:00:00Z".parse().unwrap(),
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         };
         let comments = vec![perch_core::IssueComment {
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             reactions: Default::default(),
             id: 1,
             user: "chris".into(),
@@ -2544,7 +2550,7 @@ EOF"#,
     #[tokio::test]
     #[ignore = "runs the real agents"]
     async fn real_agents_read_the_discussion_directory() {
-        let mut config = crate::repos::load_resolved_async().await;
+        let mut config = crate::repos::load_resolved_async(&perch_forges::default_drivers()).await;
         for problem in discover(&mut config.agent).await {
             eprintln!("note: {problem}");
         }
@@ -2633,7 +2639,7 @@ EOF"#,
     #[tokio::test]
     #[ignore = "runs the real agents"]
     async fn real_agents_work_in_their_sandbox() {
-        let mut config = crate::repos::load_resolved_async().await;
+        let mut config = crate::repos::load_resolved_async(&perch_forges::default_drivers()).await;
         for problem in discover(&mut config.agent).await {
             eprintln!("note: {problem}");
         }
@@ -2796,7 +2802,7 @@ EOF"#,
     #[tokio::test]
     #[ignore = "runs the real agents"]
     async fn real_agents_ask_and_are_answered() {
-        let mut config = crate::repos::load_resolved_async().await;
+        let mut config = crate::repos::load_resolved_async(&perch_forges::default_drivers()).await;
         for problem in discover(&mut config.agent).await {
             eprintln!("note: {problem}");
         }
@@ -2986,7 +2992,7 @@ EOF"#,
     #[tokio::test]
     #[ignore = "runs the real agents"]
     async fn real_agents_review_themselves() {
-        let mut config = crate::repos::load_resolved_async().await;
+        let mut config = crate::repos::load_resolved_async(&perch_forges::default_drivers()).await;
         for problem in discover(&mut config.agent).await {
             eprintln!("note: {problem}");
         }

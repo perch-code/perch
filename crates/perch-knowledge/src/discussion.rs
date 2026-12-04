@@ -13,6 +13,7 @@ use std::fs;
 use std::path::Path;
 
 use jiff::Timestamp;
+use perch_core::RemoteId;
 use serde::{Deserialize, Serialize};
 
 use crate::sanitize::{clean, fence_around, one_line, strip_format_chars};
@@ -34,7 +35,7 @@ pub struct DiscussionArchive {
 /// One comment, review body or description.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Post {
-    pub id: u64,
+    pub id: RemoteId,
     pub author: String,
     pub body: String,
     pub created_at: Timestamp,
@@ -94,7 +95,7 @@ impl Verdict {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadEntry {
     /// The id of the thread's first comment.
-    pub root_id: u64,
+    pub root_id: RemoteId,
     pub path: String,
     pub start_line: u32,
     pub line: u32,
@@ -186,41 +187,113 @@ impl CheckOutcome {
     }
 }
 
-/// What an entry of the discussion is, by the id GitHub gave it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+const LEGACY_NUMERIC_PREFIXES: &[&str] = &[
+    "gh:rc:",
+    "gh:ic:",
+    "gh:rev:",
+    "gl:note:",
+    "bb:comment:",
+    "bb:pr:",
+];
+
+fn is_positive_integer(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('0')
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u64>().is_ok()
+}
+
+/// For positive integer remote IDs — either bare digits (`"1234"`) or known
+/// legacy single-kind numeric prefixes (`"gh:rc:1234"`, `"gh:ic:1234"`, etc.) —
+/// returns the trailing integer so manifest keys and thread paths stay
+/// byte-identical for resumed agent sessions. Unrecognized prefixes and opaque
+/// non-numeric `RemoteId`s are kept verbatim so distinct namespaces never alias.
+fn compact_id(id: &RemoteId) -> &str {
+    let raw = id.as_str();
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u64>().is_ok() {
+        return raw;
+    }
+    if let Some(suffix) = LEGACY_NUMERIC_PREFIXES
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix))
+    {
+        if is_positive_integer(suffix) {
+            return suffix;
+        }
+    }
+    raw
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn heading_id(id: &RemoteId) -> String {
+    one_line(&strip_format_chars(compact_id(id)))
+}
+
+/// What an entry of the discussion is, by the id the forge gave it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EntryKey {
-    Review(u64),
-    Comment(u64),
+    Review(RemoteId),
+    Comment(RemoteId),
     /// A review thread, by its first comment's id.
-    Thread(u64),
+    Thread(RemoteId),
 }
 
 impl EntryKey {
     /// Where the entry is among the files.
-    pub fn file(self) -> String {
+    pub fn file(&self) -> String {
         match self {
-            Self::Review(id) => format!("conversation.md#r{id}"),
-            Self::Comment(id) => format!("conversation.md#c{id}"),
+            Self::Review(id) => format!("conversation.md#r{}", heading_id(id)),
+            Self::Comment(id) => format!("conversation.md#c{}", heading_id(id)),
             Self::Thread(id) => thread_file(id),
         }
     }
 
-    fn manifest_key(self) -> String {
+    fn manifest_key(&self) -> String {
         match self {
-            Self::Review(id) => format!("review:{id}"),
-            Self::Comment(id) => format!("comment:{id}"),
-            Self::Thread(id) => format!("thread:{id}"),
+            Self::Review(id) => format!("review:{}", compact_id(id)),
+            Self::Comment(id) => format!("comment:{}", compact_id(id)),
+            Self::Thread(id) => format!("thread:{}", compact_id(id)),
         }
     }
 }
 
-/// `threads/r1234.md`.
-pub fn thread_file(root_id: u64) -> String {
-    format!("threads/r{root_id}.md")
+/// `threads/r1234.md` for legacy positive integer IDs; for arbitrary opaque
+/// IDs, a bounded path-safe sanitized prefix plus a 64-bit hash of the raw ID
+/// so distinct IDs never collide or exceed filename limits.
+pub fn thread_file(root_id: &RemoteId) -> String {
+    let compact = compact_id(root_id);
+    if !compact.is_empty() && compact.len() <= 64 && compact.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("threads/r{compact}.md");
+    }
+    let sanitized: String = strip_format_chars(root_id.as_str())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let hash = fnv1a_64(root_id.as_str().as_bytes());
+    if sanitized.is_empty() {
+        format!("threads/r_{hash:016x}.md")
+    } else {
+        format!("threads/r{sanitized}_{hash:016x}.md")
+    }
 }
 
-fn reply_key(id: u64) -> String {
-    format!("reply:{id}")
+fn reply_key(id: &RemoteId) -> String {
+    format!("reply:{}", compact_id(id))
 }
 
 /// What a run was shown of a discussion: a fingerprint of every review,
@@ -241,23 +314,23 @@ impl Manifest {
         let mut entries = BTreeMap::new();
         for review in &archive.reviews {
             entries.insert(
-                EntryKey::Review(review.post.id).manifest_key(),
+                EntryKey::Review(review.post.id.clone()).manifest_key(),
                 fingerprint(&format!("{}\n{}", review.verdict.words(), review.post.body)),
             );
         }
         for comment in &archive.comments {
             entries.insert(
-                EntryKey::Comment(comment.id).manifest_key(),
+                EntryKey::Comment(comment.id.clone()).manifest_key(),
                 fingerprint(&comment.body),
             );
         }
         for thread in &archive.threads {
             entries.insert(
-                EntryKey::Thread(thread.root_id).manifest_key(),
+                EntryKey::Thread(thread.root_id.clone()).manifest_key(),
                 thread.state(),
             );
             for message in &thread.messages {
-                entries.insert(reply_key(message.id), fingerprint(&message.body));
+                entries.insert(reply_key(&message.id), fingerprint(&message.body));
             }
         }
         let checks = archive
@@ -275,7 +348,7 @@ impl Manifest {
     /// Whether the entry is new or changed between this manifest and
     /// `now`, the manifest of `archive`: for a thread, whether its state
     /// changed or any comment in it did.
-    pub fn changed(&self, now: &Manifest, archive: &DiscussionArchive, key: EntryKey) -> bool {
+    pub fn changed(&self, now: &Manifest, archive: &DiscussionArchive, key: &EntryKey) -> bool {
         let differs = |k: &String| self.entries.get(k) != now.entries.get(k);
         if differs(&key.manifest_key()) {
             return true;
@@ -284,9 +357,9 @@ impl Manifest {
             EntryKey::Thread(root) => archive
                 .threads
                 .iter()
-                .filter(|t| t.root_id == root)
+                .filter(|t| &t.root_id == root)
                 .flat_map(|t| &t.messages)
-                .any(|m| differs(&reply_key(m.id))),
+                .any(|m| differs(&reply_key(&m.id))),
             _ => false,
         }
     }
@@ -294,7 +367,7 @@ impl Manifest {
     /// Whether a thread comment is new or edited since this manifest, and
     /// which: `Some(false)` new, `Some(true)` edited, `None` unchanged.
     pub fn reply_change(&self, message: &Post) -> Option<bool> {
-        match self.entries.get(&reply_key(message.id)) {
+        match self.entries.get(&reply_key(&message.id)) {
             None => Some(false),
             Some(seen) if *seen != fingerprint(&message.body) => Some(true),
             Some(_) => None,
@@ -302,20 +375,20 @@ impl Manifest {
     }
 
     /// Whether a review or comment was here before, only changed.
-    pub fn was_seen(&self, key: EntryKey) -> bool {
+    pub fn was_seen(&self, key: &EntryKey) -> bool {
         self.entries.contains_key(&key.manifest_key())
     }
 
     /// A manifest that has seen only the thread comments `ids`, as they
     /// are in `archive` now: what a session begun before runs were given
     /// the discussion knew of it, the thread it was asked in.
-    pub fn of_replies(archive: &DiscussionArchive, ids: &[u64]) -> Self {
+    pub fn of_replies(archive: &DiscussionArchive, ids: &[RemoteId]) -> Self {
         let entries = archive
             .threads
             .iter()
             .flat_map(|t| &t.messages)
             .filter(|m| ids.contains(&m.id))
-            .map(|m| (reply_key(m.id), fingerprint(&m.body)))
+            .map(|m| (reply_key(&m.id), fingerprint(&m.body)))
             .collect();
         Self {
             entries,
@@ -349,7 +422,7 @@ pub fn render_from(archive: &DiscussionArchive, source: &str) -> BTreeMap<String
         render_conversation(archive, &source),
     );
     for thread in &archive.threads {
-        files.insert(thread_file(thread.root_id), render_thread(thread, &source));
+        files.insert(thread_file(&thread.root_id), render_thread(thread, &source));
     }
     if !archive.checks.is_empty() {
         files.insert("checks.md".to_string(), render_checks(&archive.checks));
@@ -418,10 +491,10 @@ fn make_staging(parent: &Path, name: &str) -> std::io::Result<std::path::PathBuf
 
 /// One line for the index: where, who, what state, which file, and how it
 /// begins. `bot` is marked where the author is one.
-pub fn index_line(archive: &DiscussionArchive, key: EntryKey) -> Option<String> {
+pub fn index_line(archive: &DiscussionArchive, key: &EntryKey) -> Option<String> {
     match key {
         EntryKey::Review(id) => {
-            let review = archive.reviews.iter().find(|r| r.post.id == id)?;
+            let review = archive.reviews.iter().find(|r| &r.post.id == id)?;
             Some(format!(
                 "review · {} · {} · {} · {}{}",
                 who(&review.post.author),
@@ -432,7 +505,7 @@ pub fn index_line(archive: &DiscussionArchive, key: EntryKey) -> Option<String> 
             ))
         }
         EntryKey::Comment(id) => {
-            let comment = archive.comments.iter().find(|c| c.id == id)?;
+            let comment = archive.comments.iter().find(|c| &c.id == id)?;
             Some(format!(
                 "conversation · {} · {} · {}{}",
                 who(&comment.author),
@@ -442,7 +515,7 @@ pub fn index_line(archive: &DiscussionArchive, key: EntryKey) -> Option<String> 
             ))
         }
         EntryKey::Thread(root) => {
-            let thread = archive.threads.iter().find(|t| t.root_id == root)?;
+            let thread = archive.threads.iter().find(|t| &t.root_id == root)?;
             let count = thread.messages.len();
             Some(format!(
                 "{} · {} · {} · {} message{} · {}{}",
@@ -521,17 +594,17 @@ fn render_index(archive: &DiscussionArchive, source: &str) -> String {
     let reviews: Vec<_> = archive
         .reviews
         .iter()
-        .map(|r| EntryKey::Review(r.post.id))
+        .map(|r| EntryKey::Review(r.post.id.clone()))
         .collect();
     let threads: Vec<_> = archive
         .threads
         .iter()
-        .map(|t| EntryKey::Thread(t.root_id))
+        .map(|t| EntryKey::Thread(t.root_id.clone()))
         .collect();
     let comments: Vec<_> = archive
         .comments
         .iter()
-        .map(|c| EntryKey::Comment(c.id))
+        .map(|c| EntryKey::Comment(c.id.clone()))
         .collect();
     for (heading, keys) in [
         ("Reviews", reviews),
@@ -543,7 +616,7 @@ fn render_index(archive: &DiscussionArchive, source: &str) -> String {
             writeln!(out, "None.").unwrap();
         }
         for key in keys {
-            if let Some(line) = index_line(archive, key) {
+            if let Some(line) = index_line(archive, &key) {
                 writeln!(out, "- {line}").unwrap();
             }
         }
@@ -638,7 +711,7 @@ fn render_conversation(archive: &DiscussionArchive, source: &str) -> String {
                 writeln!(
                     out,
                     "\n## c{} · comment by {} · {}\n",
-                    post.id,
+                    heading_id(&post.id),
                     who(&post.author),
                     minute(post.created_at)
                 )
@@ -649,7 +722,7 @@ fn render_conversation(archive: &DiscussionArchive, source: &str) -> String {
                 writeln!(
                     out,
                     "\n## r{} · review by {} · {} · {}\n",
-                    review.post.id,
+                    heading_id(&review.post.id),
                     who(&review.post.author),
                     review.verdict.words(),
                     minute(review.post.created_at)
@@ -685,7 +758,7 @@ fn render_thread(thread: &ThreadEntry, source: &str) -> String {
     writeln!(
         out,
         "# Thread r{} on {}\n",
-        thread.root_id,
+        heading_id(&thread.root_id),
         thread.location()
     )
     .unwrap();
@@ -800,7 +873,7 @@ mod tests {
 
     fn post(id: u64, author: &str, body: &str, when: &str) -> Post {
         Post {
-            id,
+            id: RemoteId::new(id.to_string()),
             author: author.into(),
             body: body.into(),
             created_at: at(when),
@@ -846,7 +919,7 @@ mod tests {
             ],
             threads: vec![
                 ThreadEntry {
-                    root_id: 1234,
+                    root_id: RemoteId::new("1234"),
                     path: "src/sync.rs".into(),
                     start_line: 212,
                     line: 215,
@@ -870,7 +943,7 @@ mod tests {
                     ],
                 },
                 ThreadEntry {
-                    root_id: 2000,
+                    root_id: RemoteId::new("2000"),
                     path: "src/old.rs".into(),
                     start_line: 3,
                     line: 3,
@@ -1011,11 +1084,11 @@ mod tests {
 
         let same = archive();
         let now = Manifest::of(&same);
-        for key in [
-            EntryKey::Review(90),
-            EntryKey::Comment(5678),
-            EntryKey::Thread(1234),
-        ] {
+        let review_90 = EntryKey::Review(RemoteId::new("90"));
+        let comment_5678 = EntryKey::Comment(RemoteId::new("5678"));
+        let thread_1234 = EntryKey::Thread(RemoteId::new("1234"));
+        let thread_2000 = EntryKey::Thread(RemoteId::new("2000"));
+        for key in [&review_90, &comment_5678, &thread_1234] {
             assert!(!before.changed(&now, &same, key), "{key:?}");
         }
 
@@ -1026,15 +1099,99 @@ mod tests {
             .push(post(1250, "alice", "Fair.", "2026-09-17T09:00:00Z"));
         after.threads[1].resolved = false;
         let now = Manifest::of(&after);
-        assert!(before.changed(&now, &after, EntryKey::Comment(5678)));
-        assert!(before.was_seen(EntryKey::Comment(5678)));
-        assert!(before.changed(&now, &after, EntryKey::Thread(1234)));
-        assert!(before.changed(&now, &after, EntryKey::Thread(2000)));
-        assert!(!before.changed(&now, &after, EntryKey::Review(90)));
+        assert!(before.changed(&now, &after, &comment_5678));
+        assert!(before.was_seen(&comment_5678));
+        assert!(before.changed(&now, &after, &thread_1234));
+        assert!(before.changed(&now, &after, &thread_2000));
+        assert!(!before.changed(&now, &after, &review_90));
         assert_eq!(
             before.reply_change(&after.threads[0].messages[2]),
             Some(false)
         );
         assert_eq!(before.reply_change(&after.threads[0].messages[0]), None);
+    }
+
+    #[test]
+    fn opaque_and_numeric_remote_ids_render_and_track_diffs_cleanly() {
+        let mut custom = archive();
+        custom.threads.push(ThreadEntry {
+            root_id: RemoteId::new("test:opaque/thread-1"),
+            path: "src/lib.rs".into(),
+            start_line: 10,
+            line: 10,
+            side: "right".into(),
+            resolved: false,
+            outdated: false,
+            diff_hunk: String::new(),
+            messages: vec![Post {
+                id: RemoteId::new("test:opaque/reply-1"),
+                author: "alice".into(),
+                body: "First opaque note".into(),
+                created_at: at("2026-09-15T10:00:00Z"),
+            }],
+        });
+        let files = render(&custom);
+        let expected_path = thread_file(&RemoteId::new("test:opaque/thread-1"));
+        assert!(expected_path.starts_with("threads/rtest_opaque_thread-1_"));
+        assert!(expected_path.ends_with(".md"));
+        assert!(files.contains_key(&expected_path));
+        assert!(files["INDEX.md"].contains(&expected_path));
+
+        // Numeric and kind-qualified positive integers keep legacy paths & reply keys.
+        assert_eq!(thread_file(&RemoteId::new("1234")), "threads/r1234.md");
+        assert_eq!(
+            thread_file(&RemoteId::new("gh:rc:1234")),
+            "threads/r1234.md"
+        );
+        assert_eq!(reply_key(&RemoteId::new("1240")), "reply:1240");
+        assert_eq!(reply_key(&RemoteId::new("gh:rc:1240")), "reply:1240");
+        assert_eq!(
+            reply_key(&RemoteId::new("test:opaque/reply-1")),
+            "reply:test:opaque/reply-1"
+        );
+
+        let before = Manifest::of_replies(&custom, &[RemoteId::new("test:opaque/reply-1")]);
+        assert_eq!(before.reply_change(&custom.threads[2].messages[0]), None);
+        let mut edited = custom.clone();
+        edited.threads[2].messages[0].body = "Edited opaque note".into();
+        assert_eq!(
+            before.reply_change(&edited.threads[2].messages[0]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn thread_file_avoids_collisions_case_aliasing_empty_and_overlong_ids() {
+        assert_ne!(
+            thread_file(&RemoteId::new("x:a:5")),
+            thread_file(&RemoteId::new("x:b:5"))
+        );
+        let p1 = thread_file(&RemoteId::new("a:b/c"));
+        let p2 = thread_file(&RemoteId::new("a_b_c"));
+        let p3 = thread_file(&RemoteId::new("a:b:c"));
+        assert_ne!(p1, p2);
+        assert_ne!(p2, p3);
+        assert_ne!(p1, p3);
+
+        // Preserve collision resistance on case-insensitive filesystems.
+        assert_ne!(
+            thread_file(&RemoteId::new("AbC")),
+            thread_file(&RemoteId::new("abc"))
+        );
+
+        let empty = thread_file(&RemoteId::new(""));
+        assert!(empty.starts_with("threads/r_"));
+        assert!(empty.ends_with(".md"));
+
+        let long_id = "z".repeat(400);
+        let long_path = thread_file(&RemoteId::new(&long_id));
+        let basename = long_path.strip_prefix("threads/").unwrap();
+        assert!(long_path.starts_with("threads/r"));
+        assert!(long_path.ends_with(".md"));
+        assert!(
+            basename.len() <= 255,
+            "basename too long: {}",
+            basename.len()
+        );
     }
 }

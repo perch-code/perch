@@ -462,6 +462,7 @@ mod tests {
     fn thread(id: &str, repo: &str, kind: SubjectKind, number: Option<u64>) -> Thread {
         Thread {
             id: id.into(),
+            forge: None,
             unread: true,
             local_unread: false,
             local_read: false,
@@ -475,8 +476,9 @@ mod tests {
                 url: number.map(|n| format!("https://api.github.com/repos/{repo}/issues/{n}")),
                 latest_comment_url: None,
             },
+            check_verdict: None,
             repository: Repository {
-                key: perch_core::RepoKey::parse_identity(repo).unwrap(),
+                key: repo.parse::<perch_core::RepoKey>().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -530,7 +532,7 @@ mod tests {
         let look = SubjectLook::of_subjects(
             perch_core::GITHUB_COM,
             &[("A/b", 7), ("github.com/a/B", 8), ("c/d", 9), ("C/D", 10)]
-                .map(|(s, n)| (RepoKey::parse_identity(s).unwrap(), n)),
+                .map(|(s, n)| (s.parse::<RepoKey>().unwrap(), n)),
         )
         .unwrap();
         let query = look.state_query();

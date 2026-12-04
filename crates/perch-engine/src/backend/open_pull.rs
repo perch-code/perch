@@ -133,7 +133,7 @@ pub(super) async fn readiness(
 pub(super) async fn bases(ctx: &Ctx, item_id: &str) -> Result<Vec<String>, String> {
     let item = ctx.item(item_id).ok_or("The item is gone")?;
     let checkout = branch_checkout(&item)?;
-    let listed = super::list_bases(ctx, item.repo.as_str()).await?;
+    let listed = super::list_bases(ctx, &item.repo).await?;
     let first = default_base(ctx, &item, checkout).await.ok();
     let mut names: Vec<String> = Vec::new();
     if let Some(first) = first {
@@ -195,6 +195,16 @@ async fn create_inner(
     let item = ctx.item(item_id).ok_or("The item is gone")?;
     let account = super::ForkAccount::new(ctx, &item.repo)?;
     let forge = &account.forge;
+    if draft
+        && !forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::DRAFT_TOGGLE)
+    {
+        return Err(format!(
+            "{} does not support creating draft pull requests.",
+            forge.kind().display_name()
+        ));
+    }
     let checkout = branch_checkout(&item)?.clone();
     if ctx.runs.has_active_work(&checkout.path) {
         return Err("A Work run is running here. Wait for the run to finish.".into());
@@ -226,6 +236,16 @@ async fn create_inner(
     step(ctx, item_id, OpenStep::Checking);
     let item_repo = &item.repo;
     let head_key = head_repo_of(ctx, &account, item_repo, &checkout).await?;
+    if head_key != *item_repo
+        && !forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST)
+    {
+        return Err(format!(
+            "{} does not support cross-repository pull requests.",
+            forge.kind().display_name()
+        ));
+    }
     if !account.owns(&head_key) {
         return Err(format!(
             "The source {head_key} and target {item_repo} must use the same forge account"
@@ -1846,5 +1866,117 @@ mod tests {
         for name in [".bashrc", ".codex", "opencode.jsonc"] {
             let _ = std::fs::remove_file(repo.join(name));
         }
+    }
+
+    #[tokio::test]
+    async fn create_preflight_rejects_unsupported_draft_and_cross_repo_before_pushing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bb-dc-repo");
+        std::fs::create_dir_all(&path).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&path)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        };
+        run(&["init", "-q", "-b", "feature"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "init",
+        ]);
+        run(&[
+            "remote",
+            "add",
+            "origin",
+            "https://bb.internal.example/scm/PROJ/service.git",
+        ]);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requests_copy = requests.clone();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = tokio::io::AsyncReadExt::read(&mut socket, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                requests_copy
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut socket,
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        let base = format!("http://{addr}");
+        let config = perch_core::Config::parse(&format!(
+            r#"
+            [forge.providers.dc]
+            kind = "bitbucket_data_center"
+            host = "bb.internal.example"
+            api_url = "{base}/rest/api/1.0"
+            [forge.providers.dc.auth]
+            token = "dc-token"
+            "#
+        ))
+        .unwrap();
+        let (ctx, _) = super::super::tests::ctx(dir.path(), &base, &[]);
+        ctx.replace_config(config);
+
+        let key = RepoKey::new("bb.internal.example", "PROJ/service").unwrap();
+        let mut item = Item::new(&key, "2026-09-10T00:00:00Z".parse().unwrap());
+        item.checkout = Some(ItemCheckout {
+            branch: "feature".into(),
+            base_ref: "main".into(),
+            head_sha: String::new(),
+            path: path.clone(),
+            owned: false,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            source: None,
+            divergence: None,
+        });
+        ctx.with_cache(|c| c.insert_item(&item)).unwrap().unwrap();
+
+        // Unsupported draft on Bitbucket Data Center must fail before touching git/HTTP.
+        std::fs::write(path.join("dirty.txt"), "change\n").unwrap();
+        let err = create_inner(&ctx, &item.id, "Title", "Body", "main", true, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("draft pull requests"), "{err}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "draft preflight must reject before HTTP"
+        );
+
+        // Cross-repo head on Bitbucket must fail after head_key resolution, before committing/pushing.
+        run(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://bb.internal.example/scm/FORK/service.git",
+        ]);
+        let err = create_inner(&ctx, &item.id, "Title", "Body", "main", false, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("cross-repository pull requests"), "{err}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "cross-repo preflight must reject before HTTP/push"
+        );
     }
 }

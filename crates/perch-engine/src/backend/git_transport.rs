@@ -1,6 +1,5 @@
 use super::{Ctx, Preparer, PullRequest, RepoKey};
-use perch_core::GitProtocol;
-use perch_git::{Error, GitTlsPaths, HttpsCredentials, RemoteTransport};
+use perch_git::{Error, RemoteTransport};
 
 impl Ctx {
     /// Snapshot the route before running credential commands. A reload while a
@@ -23,62 +22,17 @@ impl Ctx {
                 .config
                 .resolved_forges()
                 .into_iter()
-                .find(|p| &p.id == id && p.host == repo.host()),
+                .find(|p| &p.id == id && p.connection.host == repo.host()),
             None => state.config.forge_for_repo(repo),
         }
         .ok_or_else(|| format!("No forge configured for {repo}"))?;
-        let forge = state.registry.by_id(&cfg.id);
-        let ambient =
-            crate::forges::uses_public_session(&state.config, cfg.kind, &cfg.host, &cfg.id);
-        let (clone_url, username) = match forge.as_ref() {
-            Some(f) if f.id() == &cfg.id => (
-                f.clone_url(repo, cfg.git_protocol),
-                f.git_credential_username().map(|s| s.into_owned()),
-            ),
-            None if ambient => (
-                perch_forge::GitRemoteUrls::new(
-                    &cfg.host,
-                    cfg.web_base_path.as_deref(),
-                    cfg.ssh_user.as_deref(),
-                    cfg.ssh_port,
-                )
-                .ok_or_else(|| format!("Invalid Git endpoint for {repo}"))?
-                .clone_url(repo, cfg.git_protocol, ""),
-                Some("x-access-token".into()),
-            ),
-            _ => return Err(format!("The configured forge for {repo} is unavailable")),
-        };
-        let mut transport = RemoteTransport {
-            clone_url,
-            https_auth: None,
-            tls: None,
-            extra_headers: Vec::new(),
-        };
-        if cfg.git_protocol == GitProtocol::Https {
-            if let Some(forge) = forge {
-                let credentials = forge
-                    .git_http_credentials()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                transport.https_auth = credentials.token.map(|secret| {
-                    let token = secret.expose().to_owned();
-                    match username {
-                        Some(username) => HttpsCredentials::Basic { username, token },
-                        None => HttpsCredentials::Bearer { token },
-                    }
-                });
-                transport.extra_headers = credentials
-                    .access_headers
-                    .into_iter()
-                    .map(|(k, v)| (k, v.expose().to_owned()))
-                    .collect();
-            }
-            transport.tls = cfg.tls.map(|t| GitTlsPaths {
-                ca_bundle: t.ca_cert,
-                client_cert: t.client_cert,
-                client_key: t.client_key,
-            });
-        }
+        let forge = state
+            .registry
+            .by_id(&cfg.id)
+            .filter(|f| f.id() == &cfg.id)
+            .ok_or_else(|| format!("The configured forge for {repo} is unavailable"))?;
+        let transport =
+            crate::forges::remote_transport_for_forge(forge.as_ref(), &cfg, repo).await?;
         self.with_current_forges(&state, || transport)
             .ok_or_else(|| format!("The forge for {repo} changed while preparing Git"))
     }
@@ -143,6 +97,7 @@ impl Ctx {
 mod tests {
     use super::*;
     use crate::backend::tests::{ctx, nowhere};
+    use perch_git::HttpsCredentials;
 
     #[tokio::test]
     async fn configured_bitbucket_tokens_select_the_dialects_git_authentication() {

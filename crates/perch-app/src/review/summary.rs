@@ -621,7 +621,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         let backend = backend.clone();
         floem::reactive::Effect::new(move |_| {
             if let Some(repo) = work_repo.get() {
-                backend.list_grants(repo.as_str());
+                backend.list_grants(&repo);
             }
         });
     }
@@ -639,6 +639,9 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     // as an issue or a pull request opens, since whoever took part in it
     // can be as well as the repository's assignable users.
     let assign_item = Memo::new(move |_| {
+        if !state.supports(perch_forge::ForgeCapabilities::ASSIGNEES) {
+            return None;
+        }
         state.item.with(|item| {
             item.as_ref().and_then(|item| {
                 let subject = item.subject.as_ref()?;
@@ -671,6 +674,9 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         (pr.state.eq_ignore_ascii_case("open") && !pr.merged).then(|| (pr.repo.clone(), pr.number))
     };
     let request_item = Memo::new(move |_| {
+        if !state.supports(perch_forge::ForgeCapabilities::REQUEST_REVIEWERS) {
+            return None;
+        }
         if let Some(result) = state
             .pull_request
             .with(|pr| pr.as_ref().map(|pr| open_pull(pr)))
@@ -1655,12 +1661,13 @@ fn state_word(state: SubjectState) -> &'static str {
 /// The legacy viewer belongs to the ambient public GitHub session. A named
 /// account (including on github.com) must use its own verified identity.
 fn viewer_authored(app: AppState, repo: &perch_core::RepoKey, author: &str) -> bool {
-    // GitLab's target-project permissions take precedence over authorship on forks.
-    !app.forge_for_repo(repo)
-        .is_some_and(|f| f.kind == perch_core::ForgeKind::GitLab)
-        && app
-            .viewer_for_repo(repo)
-            .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
+    // Target-project permissions govern fork MRs on forges where author fallback is off.
+    app.repo_supports(
+        repo,
+        perch_forge::ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE,
+    ) && app
+        .viewer_for_repo(repo)
+        .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
 }
 
 fn may_update_pull(
@@ -1704,8 +1711,15 @@ pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
     }
     if state.pull_request.with(Option::is_some) {
         return state.pull_request.with(|pull| {
-            pull.as_ref()
-                .is_some_and(|pull| !pull.merged && may_update_pull(app, state, pull, true))
+            pull.as_ref().is_some_and(|pull| {
+                !pull.merged
+                    && state.supports(if pull.is_open() {
+                        perch_forge::ForgeCapabilities::CHANGE_CLOSE
+                    } else {
+                        perch_forge::ForgeCapabilities::CHANGE_REOPEN
+                    })
+                    && may_update_pull(app, state, pull, true)
+            })
         });
     }
     if !state.supports(perch_forge::ForgeCapabilities::ISSUES) {
@@ -1831,22 +1845,29 @@ fn state_menu(
         }
         SubjectState::IssueOpen if may_state => {
             use perch_core::IssueCloseReason;
-            menu = change(
-                "Close as completed",
-                StateChange::CloseIssue(IssueCloseReason::Completed),
-            )(menu);
-            menu = change(
-                "Close as not planned",
-                StateChange::CloseIssue(IssueCloseReason::NotPlanned),
-            )(menu);
-            menu = menu.item("Close as duplicate\u{2026}", move |item| {
-                item.action(move || {
-                    crate::review::close_menu::search_duplicate(
-                        state,
-                        pill.get_visual_rect_no_clip(),
-                    )
-                })
-            });
+            if state.supports(perch_forge::ForgeCapabilities::ISSUE_CLOSE_REASONS) {
+                menu = change(
+                    "Close as completed",
+                    StateChange::CloseIssue(IssueCloseReason::Completed),
+                )(menu);
+                menu = change(
+                    "Close as not planned",
+                    StateChange::CloseIssue(IssueCloseReason::NotPlanned),
+                )(menu);
+                menu = menu.item("Close as duplicate\u{2026}", move |item| {
+                    item.action(move || {
+                        crate::review::close_menu::search_duplicate(
+                            state,
+                            pill.get_visual_rect_no_clip(),
+                        )
+                    })
+                });
+            } else {
+                menu = change(
+                    "Close issue",
+                    StateChange::CloseIssue(IssueCloseReason::Completed),
+                )(menu);
+            }
         }
         SubjectState::IssueClosed | SubjectState::IssueNotPlanned if may_state => {
             menu = change("Reopen issue", StateChange::Reopen)(menu);
@@ -1873,9 +1894,12 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         let reading = state.pull_request_overview_loading.get()
             && state.pull_request_overview.with(Option::is_none);
         let kept = |pick: fn(&(bool, bool)) -> bool| {
-            pull.as_ref()
-                .is_some_and(|(repo, _)| repo.host() == perch_core::GITHUB_COM)
-                && prev.is_some_and(|(was, may)| pick(may) && reading && *was == pull)
+            pull.as_ref().is_some_and(|(repo, _)| {
+                app.repo_supports(
+                    repo,
+                    perch_forge::ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE,
+                )
+            }) && prev.is_some_and(|(was, may)| pick(may) && reading && *was == pull)
         };
         let may_draft = state.supports(perch_forge::ForgeCapabilities::DRAFT_TOGGLE)
             && (kept(|may| may.0) || may_set_draft(app, state));
@@ -2457,21 +2481,28 @@ fn check_rank(state: perch_core::CheckRunState) -> u8 {
     }
 }
 
-/// The page on github.com with every check of the head: the rollup's own
-/// link, else the pull request's Checks tab.
+/// The forge's checks page for the head: the rollup's own link, else the
+/// change request's checks or pipelines page.
 fn checks_page(state: ReviewState, checks: Option<&Checks>) -> Option<String> {
     checks
         .and_then(|checks| checks.url.clone())
         .filter(|url| !url.is_empty())
         .or_else(|| {
             state.pull_request.with_untracked(|pull| {
-                pull.as_ref()
-                    .map(|pull| pull.html_url.trim_end_matches('/'))
-                    .filter(|url| !url.is_empty())
-                    .and_then(|url| match state.forge_kind()? {
-                        perch_core::ForgeKind::GitHub => Some(format!("{url}/checks")),
-                        perch_core::ForgeKind::GitLab => Some(format!("{url}/pipelines")),
-                        _ => Some(url.to_owned()),
+                let pull = pull.as_ref()?;
+                let subject = perch_core::SubjectKey::new(
+                    pull.repo.clone(),
+                    perch_core::ItemKind::PullRequest,
+                    pull.number,
+                );
+                state
+                    .target_web_url(
+                        &pull.repo,
+                        &perch_forge::WebUrlTarget::SubjectChecks(subject),
+                    )
+                    .or_else(|| {
+                        let url = pull.html_url.trim_end_matches('/');
+                        (!url.is_empty()).then(|| url.to_owned())
                     })
             })
         })
@@ -2695,7 +2726,7 @@ fn trust_rows(
             ),
         };
         let (backend, repo) = (backend.clone(), repo.clone());
-        let flip = Rc::new(move || backend.trust_server_in_repo(repo.as_str(), kind, !trusted));
+        let flip = Rc::new(move || backend.trust_server_in_repo(&repo, kind, !trusted));
         rows.push((label, icon, flip as Rc<dyn Fn()>));
     }
     rows
@@ -3556,7 +3587,8 @@ fn reviewers_view(
                     Some(state) => {
                         let review = perch_core::Review {
                             viewer_can_update: false,
-                            node_id: String::new(),
+                            remote_id: None,
+                            handle: None,
                             reactions: Default::default(),
                             id: 0,
                             user: String::new(),
@@ -4606,8 +4638,20 @@ pub(crate) mod tests {
             .unwrap();
         let png = Arc::new(png);
         app.avatars.update(|m| {
-            m.insert("https://avatars/sgbalogh".into(), png.clone());
-            m.insert("https://avatars/rohan".into(), png.clone());
+            m.insert(
+                "https://avatars/sgbalogh".into(),
+                crate::state::CachedAvatar {
+                    bytes: png.clone(),
+                    is_app_avatar: false,
+                },
+            );
+            m.insert(
+                "https://avatars/rohan".into(),
+                crate::state::CachedAvatar {
+                    bytes: png.clone(),
+                    is_app_avatar: false,
+                },
+            );
         });
         // Rohan's face is known only from the Assign menu.
         let mut rohan = user("rohan", None);
@@ -4639,6 +4683,7 @@ pub(crate) mod tests {
         item.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 2144,
             title: "Linear seek".into(),
@@ -4653,6 +4698,7 @@ pub(crate) mod tests {
             created_at: None,
             updated_at: now,
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         }));
         state.item.set(Some(Arc::new(item)));
         state.ready.set(true);
@@ -5027,6 +5073,7 @@ pub(crate) mod tests {
         use perch_core::{Reason, Repository, Subject, SubjectKind, Thread};
         Thread {
             id: id.into(),
+            forge: None,
             unread: false,
             local_unread: false,
             local_read: false,
@@ -5049,6 +5096,7 @@ pub(crate) mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -5252,7 +5300,7 @@ pub(crate) mod tests {
         assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Work may"]);
         let mut asked = false;
         while let Ok(command) = commands.try_recv() {
-            asked |= matches!(command, crate::backend::Command::ListGrants { ref repo } if repo == "github.com/slatedb/slatedb");
+            asked |= matches!(command, crate::backend::Command::ListGrants { ref repo } if repo == &"github.com/slatedb/slatedb".parse().unwrap());
         }
         assert!(asked, "the grants are asked for as the item opens");
 
@@ -5375,11 +5423,11 @@ pub(crate) mod tests {
         held.choose("Always Trust rust-analyzer in slatedb/slatedb");
         assert_eq!(
             sent(),
-            [("github.com/slatedb/slatedb".to_string(), rust, true)]
+            [("github.com/slatedb/slatedb".parse().unwrap(), rust, true)]
         );
 
         app.apply(crate::backend::Event::TrustedServers(vec![(
-            "SlateDB/SlateDB".into(),
+            "SlateDB/SlateDB".parse().unwrap(),
             rust,
         )]));
         let trusted = menu(&[]);
@@ -5390,7 +5438,7 @@ pub(crate) mod tests {
         trusted.choose("Stop Trusting rust-analyzer in slatedb/slatedb");
         assert_eq!(
             sent(),
-            [("github.com/slatedb/slatedb".to_string(), rust, false)]
+            [("github.com/slatedb/slatedb".parse().unwrap(), rust, false)]
         );
     }
 
@@ -5635,18 +5683,21 @@ pub(crate) mod tests {
         let _root = floem::headless::TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new().with_forges(app);
-        app.apply(crate::backend::Event::Forges(vec![
-            perch_forge::ForgeSummary {
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
                 id: perch_core::ForgeId::new("team").unwrap(),
                 kind: perch_core::ForgeKind::GitLab,
                 host: "gitlab.example".into(),
                 web_base_path: None,
-                capabilities: perch_forge::ForgeCapabilities::DRAFT_TOGGLE,
+                plain_http: false,
+                capabilities: perch_forge::ForgeCapabilities::DRAFT_TOGGLE
+                    | perch_forge::ForgeCapabilities::CHANGE_CLOSE
+                    | perch_forge::ForgeCapabilities::CHANGE_REOPEN,
                 experimental: false,
                 auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
                 viewer_identity: None,
-            },
-        ]));
+            }]),
+        ));
         let mut pull = pull_request(7);
         pull.repo = perch_core::RepoKey::new("gitlab.example", "team/one").unwrap();
         app.viewer
@@ -6337,7 +6388,8 @@ pub(crate) mod tests {
         // standing: the Reviewers row draws both as approving.
         let review = |id: u64, user: &str, verdict: &str, at: &str| perch_core::Review {
             id,
-            node_id: String::new(),
+            remote_id: None,
+            handle: None,
             user: user.into(),
             user_avatar_url: String::new(),
             body: String::new(),
@@ -6744,5 +6796,91 @@ pub(crate) mod tests {
         app.apply_with_review(crate::backend::Event::OpenItemRefreshed { item_id }, state);
         assert!(!state.item_refreshing.get());
         assert_eq!(state.fetched_at.get(), Some(now));
+    }
+
+    #[test]
+    fn state_actions_issue_close_reasons_and_merge_follow_forge_capabilities() {
+        let _root = floem::headless::TestRoot::new();
+        let app = AppState::new();
+        let state = ReviewState::new().with_forges(app);
+        let set_summary = |kind, host: &str, caps| {
+            app.apply(crate::backend::Event::Forges(
+                perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
+                    id: perch_core::ForgeId::new("forge").unwrap(),
+                    kind,
+                    host: host.into(),
+                    web_base_path: None,
+                    plain_http: false,
+                    capabilities: caps,
+                    experimental: false,
+                    auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                    viewer_identity: None,
+                }]),
+            ));
+        };
+
+        // Bitbucket Cloud PR: can close, cannot reopen, cannot merge.
+        set_summary(
+            perch_core::ForgeKind::BitbucketCloud,
+            "bitbucket.org",
+            perch_forge::ForgeCapabilities::CHANGE_CLOSE
+                | perch_forge::ForgeCapabilities::DRAFT_TOGGLE,
+        );
+        let mut pull = pull_request(9);
+        pull.repo = perch_core::RepoKey::new("bitbucket.org", "ws/repo").unwrap();
+        let mut view = overview(perch_core::Checks {
+            state: CheckState::Passing,
+            url: None,
+            runs: Vec::new(),
+        });
+        view.viewer_permission = Some(perch_core::RepositoryPermission::Write);
+        state.pull_request_overview.set(Some(Arc::new(view)));
+        state.pull_request.set(Some(Arc::new(pull.clone())));
+        assert!(may_change_state(app, state));
+        assert!(!crate::review::merge::may_merge(state));
+        let mut closed_pull = pull;
+        closed_pull.state = "closed".into();
+        state.pull_request.set(Some(Arc::new(closed_pull)));
+        assert!(!may_change_state(app, state));
+
+        // GitLab issue without ISSUE_CLOSE_REASONS shows only "Close issue".
+        state.pull_request.set(None);
+        state.pull_request_overview.set(None);
+        set_summary(
+            perch_core::ForgeKind::GitLab,
+            "gitlab.example",
+            perch_forge::ForgeCapabilities::ISSUES,
+        );
+        let issue = perch_core::Issue {
+            viewer_can_update: true,
+            node_id: String::new(),
+            handle: None,
+            reactions: Default::default(),
+            number: 4,
+            title: "GitLab issue".into(),
+            body: String::new(),
+            state: "open".into(),
+            state_reason: None,
+            author_login: "u".into(),
+            author_avatar_url: String::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            comments: 0,
+            created_at: None,
+            updated_at: "2026-10-01T00:00:00Z".parse().unwrap(),
+            repo: perch_core::RepoKey::new("gitlab.example", "team/repo").unwrap(),
+            html_url: None,
+        };
+        state.issue.set(Some(Arc::new(issue)));
+        let backend = Rc::new(Backend::detached());
+        let menu = state_menu(
+            app,
+            state,
+            backend,
+            SubjectState::IssueOpen,
+            (false, true),
+            Empty::new().view_id(),
+        );
+        assert_eq!(menu.outline(), ["Close issue"]);
     }
 }

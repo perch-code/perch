@@ -68,15 +68,31 @@ fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
             INSERT INTO notification_dismissals (thread_id, updated_at)
             VALUES ('t-old', '2026-01-01T00:00:00Z');
 
-            DROP INDEX comment_threads_native; DROP INDEX comment_messages_native; DROP INDEX comment_threads_remote;
-            DROP INDEX comment_messages_remote;
+            DROP INDEX IF EXISTS comment_threads_native;
+            DROP INDEX IF EXISTS comment_messages_native;
+            DROP INDEX IF EXISTS comment_threads_remote;
+            DROP INDEX IF EXISTS comment_threads_root;
+            DROP INDEX IF EXISTS comment_messages_remote;
+            DROP INDEX IF EXISTS comment_threads_alias;
+            DROP INDEX IF EXISTS comment_messages_alias;
             DROP TRIGGER comment_message_scope_default;
             DROP TRIGGER comment_message_scope_insert;
             DROP TRIGGER comment_message_scope_update;
             DROP TRIGGER comment_thread_scope_move;
+            ALTER TABLE comment_threads DROP COLUMN root_comment_id;
+            ALTER TABLE comment_threads DROP COLUMN reply_handle;
+            ALTER TABLE comment_threads DROP COLUMN resolve_handle;
+            ALTER TABLE comment_threads DROP COLUMN has_remote_state;
+            ALTER TABLE comment_threads DROP COLUMN legacy_alias;
+            ALTER TABLE comment_messages DROP COLUMN handle;
+            ALTER TABLE comment_messages DROP COLUMN legacy_alias;
             ALTER TABLE comment_messages DROP COLUMN worktree_id;
             ALTER TABLE comment_threads DROP COLUMN remote_id;
             ALTER TABLE comment_messages DROP COLUMN remote_id;
+            ALTER TABLE comment_threads ADD COLUMN github_id TEXT;
+            ALTER TABLE comment_threads ADD COLUMN node_id TEXT;
+            ALTER TABLE comment_messages ADD COLUMN github_id TEXT;
+            ALTER TABLE comment_messages ADD COLUMN node_id TEXT;
 
             INSERT INTO comment_threads (id, worktree_id, origin, github_id, created_at)
             VALUES ('ct-1', 'item-1', 'github', '1001', '2026-01-01T00:00:00Z');
@@ -154,7 +170,7 @@ fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(thread_remote_id.as_deref(), Some("gh:rest:1001"));
+    assert_eq!(thread_remote_id.as_deref(), Some("gh:rc:1001"));
 
     let msg_remote_id: Option<String> = conn
         .query_row(
@@ -163,7 +179,7 @@ fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(msg_remote_id.as_deref(), Some("gh:rest:2002"));
+    assert_eq!(msg_remote_id.as_deref(), Some("gh:rc:2002"));
 
     let cursor: String = conn
         .query_row(

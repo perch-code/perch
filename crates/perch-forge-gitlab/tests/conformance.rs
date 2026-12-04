@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use perch_core::{
-    DiffRefs, ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GitProtocol,
-    ItemKind, RemoteId, RepoKey, Side, SubjectKey,
+    DiffRefs, ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId,
+    ForgeKind, ForgeRouteConfig, GitProtocol, ItemKind, RemoteId, RepoKey, Side, SubjectKey,
 };
 use perch_forge::{DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
 use perch_forge_conformance::{
-    assert_capability_consistency, assert_core_read_contract, assert_url_and_identity_contract,
+    assert_capability_consistency, assert_core_read_contract, assert_notification_ignore_contract,
+    assert_url_and_identity_contract,
 };
 use perch_forge_gitlab::GitLabForge;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -247,32 +248,35 @@ async fn start_mock_gitlab(
 fn gitlab_config(api_url: String) -> ForgeConfig {
     ForgeConfig {
         id: ForgeId::new("work-gitlab").expect("valid forge ID"),
-        kind: ForgeKind::GitLab,
-        host: "gitlab.internal.example".into(),
-        api_url: Some(api_url),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: None,
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("glpat-test".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.internal.example".into(),
+            api_url: Some(api_url),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: None,
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("glpat-test".into()),
+            },
+            access: Some(ForgeAccessConfig {
+                header_name: Some("cf-access-token".into()),
+                header_command: vec!["sh".into(), "-c".into(), "printf 'access-jwt-ok'".into()],
+                headers_json_command: vec![],
+                ttl_secs: 300,
+                remediation: None,
+            }),
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
-        access: Some(ForgeAccessConfig {
-            header_name: Some("cf-access-token".into()),
-            header_command: vec!["sh".into(), "-c".into(), "printf 'access-jwt-ok'".into()],
-            headers_json_command: vec![],
-            ttl_secs: 300,
-            remediation: None,
-        }),
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     }
 }
 
@@ -283,7 +287,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
 
     let repo = RepoKey::new("gitlab.internal.example", "org/storage/r2/worker").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 42);
-    assert_capability_consistency(&forge);
+    assert_capability_consistency(&forge, &repo).await;
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 42);
     assert_core_read_contract(&forge, &subject).await;
@@ -349,7 +353,8 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
                 discussion_id: Some(RemoteId::new(
                     "gl:disc:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 )),
-                root_comment_id: Some(501)
+                root_comment_id: Some(501),
+                handle: None,
             },
             true
         )
@@ -364,10 +369,15 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
         .await
         .unwrap();
     assert_eq!(checks.state, perch_core::CheckState::Passing);
+    assert_eq!(
+        checks.url.as_deref(),
+        Some("https://gitlab.internal.example/org/storage/r2/worker/-/pipelines/9001")
+    );
     assert_eq!(checks.runs.len(), 1);
     assert_eq!(checks.runs[0].name, "cargo-test");
+    assert!(!forge.is_app_avatar_url("https://avatars.githubusercontent.com/in/15368?v=4"));
 
-    // Poll To-Dos and mark done.
+    // Poll To-Dos, verify ignore() contract, and mark done.
     let notifs = forge.notifications().unwrap();
     let poll = notifs.poll_notifications(None).await.unwrap();
     let perch_forge::Conditional::Changed { value, .. } = poll.threads else {
@@ -375,6 +385,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     };
     assert_eq!(value.len(), 1);
     assert_eq!(value[0].id, "gl:todo:12:mr:42");
+    assert_notification_ignore_contract(&forge, &RemoteId::new("gl:todo:12:mr:42")).await;
     assert!(matches!(
         notifs.mark_done(&RemoteId::new("gl:todo:bad/id")).await,
         Err(perch_forge::ForgeError::InvalidRequest(_))
@@ -437,7 +448,7 @@ mod reads {
     #[test]
     fn adapter_scopes_media_credentials_to_its_api_and_web_mounts() {
         let mut config = gitlab_config("https://gitlab.internal.example/tools/git/api/v4".into());
-        config.web_base_path = Some("/tools/git".into());
+        config.connection.web_base_path = Some("/tools/git".into());
         let forge = GitLabForge::from_config(&config).unwrap();
         for (path, expected) in [
             ("/tools/git/uploads/image", true),
@@ -450,7 +461,7 @@ mod reads {
             );
         }
         for mount in ["//foreign.example", "/x/../sibling", "/x%2f.."] {
-            config.web_base_path = Some(mount.into());
+            config.connection.web_base_path = Some(mount.into());
             assert!(GitLabForge::from_config(&config).is_err());
         }
     }
@@ -525,7 +536,7 @@ mod reads {
             }
         });
         let mut config = gitlab_config(format!("http://{addr}/api/v4"));
-        config.access = None;
+        config.connection.access = None;
         configure(&mut config);
         (GitLabForge::from_config(&config).unwrap(), Server(task))
     }
@@ -707,11 +718,11 @@ mod reads {
         assert!(page.hits.iter().any(|hit| hit.merged));
         for target in [
             Target::ChangeRequest {
-                repo: repo.to_string(),
+                repo: repo.clone(),
                 number: 99,
             },
             Target::Subject {
-                repo: repo.to_string(),
+                repo: repo.clone(),
                 number: 99,
             },
         ] {
@@ -857,7 +868,7 @@ mod reads {
                 .await
                 .unwrap(),
         );
-        assert_eq!(discussion.node_id, "gl:issue:42");
+        assert_eq!(discussion.target_key(), Some("gl:issue:42"));
         assert_eq!(discussion.body, "Issue body");
         assert_eq!(discussion.comments.len(), 2);
         assert!(discussion.comments[1]
@@ -1087,8 +1098,9 @@ mod reads {
         let malformed = malformed_was_sent.clone();
         let (forge, _server) = mock_with(
             |config| {
-                config.auth.token = None;
-                config.auth.token_command = vec!["cat".into(), path.to_str().unwrap().into()];
+                config.connection.auth.token = None;
+                config.connection.auth.token_command =
+                    vec!["cat".into(), path.to_str().unwrap().into()];
             },
             move |url, headers| {
                 if url == "/api/graphql" {
@@ -1306,6 +1318,7 @@ mod reads {
             subject: key,
             kind: perch_core::CommentKind::Conversation,
             comment_id: RemoteId::new("gl:note:11"),
+            handle: None,
             native_id: Some(11),
             discussion: None,
         };
@@ -1351,6 +1364,7 @@ mod reads {
                 native_id: None,
                 kind: CommentKind::Conversation,
                 comment_id: RemoteId::new(raw),
+                handle: None,
             };
             assert!(matches!(
                 forge.delete_comment(&target).await,
@@ -1375,6 +1389,7 @@ mod reads {
             native_id: None,
             kind: CommentKind::IssueBody,
             comment_id: RemoteId::new("gl:issue:42"),
+            handle: None,
         };
         assert!(matches!(
             forge.delete_comment(&target).await,
@@ -1384,6 +1399,7 @@ mod reads {
             subject,
             discussion_id: Some(RemoteId::new("gl:disc:bad/1")),
             root_comment_id: None,
+            handle: None,
         };
         assert!(matches!(
             forge.reply_to_discussion(&handle, "oops").await,
@@ -1483,6 +1499,7 @@ mod reads {
             subject: key(ItemKind::PullRequest, 42),
             discussion: None,
             comment_id: RemoteId::new("gl:note:11"),
+            handle: None,
             native_id: Some(11),
             kind: perch_core::CommentKind::Conversation,
         };
@@ -1763,7 +1780,7 @@ mod reads {
             let attempts = writes.clone();
             let (forge, _server) = mock_with(
                 |cfg| {
-                    cfg.access = Some(ForgeAccessConfig {
+                    cfg.connection.access = Some(ForgeAccessConfig {
                         header_name: Some("x-session".into()),
                         header_command: vec!["cat".into(), file.to_string_lossy().into_owned()],
                         ttl_secs: 0,
@@ -1827,5 +1844,119 @@ mod reads {
             assert!(matches!(error, ForgeError::Conflict(_)), "{step}: {error}");
             assert_eq!(writes.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn probe_capabilities_updates_request_changes_and_retains_static_default_on_failure() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        std::fs::write(&path, "glpat-v1").unwrap();
+        let token_file = path.clone();
+        let next_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let next_token_copy = next_token.clone();
+
+        let mode = Arc::new(AtomicUsize::new(0));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let mode_copy = mode.clone();
+        let posts_copy = posts.clone();
+        let (forge, _server) = mock_with(
+            |config| {
+                config.connection.auth.token = None;
+                config.connection.auth.token_command =
+                    vec!["cat".into(), path.to_str().unwrap().into()];
+            },
+            move |path, request| {
+                if request.starts_with("get ") && path == "/api/v4/user" {
+                    let mut next = next_token_copy.lock().unwrap();
+                    if let Some(rotated) = next.take() {
+                        std::fs::write(&token_file, rotated).unwrap();
+                        return Reply::status(401);
+                    }
+                    return Reply::json(r#"{"username":"alice"}"#);
+                }
+                if request.starts_with("post ") && path == "/api/graphql" {
+                    posts_copy.fetch_add(1, Ordering::SeqCst);
+                    match mode_copy.load(Ordering::SeqCst) {
+                        // Older schema omitting `mergeRequestRequestChanges`
+                        0 => {
+                            Reply::json(r#"{"data":{"__type":{"fields":[{"name":"createNote"}]}}}"#)
+                        }
+                        // Newer schema advertising `mergeRequestRequestChanges`
+                        1 => Reply::json(
+                            r#"{"data":{"__type":{"fields":[{"name":"mergeRequestRequestChanges"}]}}}"#,
+                        ),
+                        // Transient error must preserve previous definitive state
+                        _ => Reply::status(500),
+                    }
+                } else {
+                    Reply::status(404)
+                }
+            },
+        )
+        .await;
+        assert!(forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+
+        // 1. Initial probe learns schema lacks `mergeRequestRequestChanges`.
+        forge.probe_capabilities().await;
+        assert!(!forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // submit_review with RequestChanges fails before touching HTTP.
+        let err = forge
+            .submit_review(
+                &key(ItemKind::PullRequest, 5),
+                ReviewSubmission {
+                    commit_sha: "a".repeat(40),
+                    verdict: ReviewVerdict::RequestChanges,
+                    body: Some("blocked".into()),
+                    comments: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::Unsupported(_)), "{err:?}");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // 2. Repeated probe on the same credential version is memoized (no extra POST).
+        mode.store(1, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(!forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+
+        // 3. Rotate credentials, then fail transiently (500): UNSUPPORTED must be preserved!
+        *next_token.lock().unwrap() = Some("glpat-v2".into());
+        forge.viewer().await.unwrap();
+        mode.store(2, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert!(
+            !forge
+                .capabilities()
+                .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES),
+            "transient error must not erase prior definitive UNSUPPORTED result"
+        );
+
+        // 4. Subsequent retry (since error didn't lock v2) sees newer schema -> SUPPORTED.
+        mode.store(1, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        assert!(forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+
+        // 5. Rotate credentials again, then fail transiently: SUPPORTED stays preserved.
+        *next_token.lock().unwrap() = Some("glpat-v3".into());
+        forge.viewer().await.unwrap();
+        mode.store(2, Ordering::SeqCst);
+        forge.probe_capabilities().await;
+        assert!(forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
     }
 }

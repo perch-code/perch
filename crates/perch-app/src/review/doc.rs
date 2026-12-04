@@ -2080,12 +2080,10 @@ mod tests {
             id: "t1".into(),
             worktree_id: "wt".into(),
             origin: ThreadOrigin::Local,
-            remote_id: None,
-            github_id: None,
+            remote: None,
             anchor: None,
             outdated: false,
             resolved: false,
-            node_id: None,
             can_resolve: false,
             created_at: at,
             messages: bodies
@@ -2107,8 +2105,7 @@ mod tests {
                     created_at: at,
                     run: None,
                     remote_id: None,
-                    github_id: None,
-                    node_id: None,
+                    handle: None,
                     html_url: None,
                     diff_hunk: None,
                     reactions: Default::default(),
@@ -2178,11 +2175,19 @@ mod tests {
         use perch_core::{Author, ThreadOrigin};
         let mut thread = thread_of(&["nit", "done\n\nthanks"]);
         thread.origin = ThreadOrigin::Remote;
-        thread.github_id = Some(100);
+        thread.remote = Some(perch_core::RemoteThread {
+            id: perch_core::RemoteId::new("gh:rc:100"),
+            root_comment_id: perch_core::RemoteId::new("gh:rc:100"),
+            reply_handle: perch_core::RemoteHandle::new("gh:rc:100"),
+            remote_state: None,
+        });
         for (i, m) in thread.messages.iter_mut().enumerate() {
             m.origin = ThreadOrigin::Remote;
             m.author = Author::RemoteUser("octocat".into());
-            m.github_id = Some(100 + i as u64);
+            m.remote_id = Some(perch_core::RemoteId::new(format!(
+                "gh:rc:{}",
+                100 + i as u64
+            )));
         }
         assert_eq!(
             estimate_rows(&thread, false),

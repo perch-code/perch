@@ -605,7 +605,10 @@ pub(crate) fn more_menu_of(state: AppState, backend: Rc<Backend>, item: &Item) -
     });
     if let Some(InboxRow::Thread(thread)) = row.filter(|row| {
         row.thread().is_some_and(|thread| {
-            state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS)
+            state.repo_supports(
+                &thread.repository.key,
+                ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE,
+            )
         })
     }) {
         let id = thread.id;
@@ -708,14 +711,12 @@ fn notification_glyph(thread: &Thread) -> impl IntoView {
                 .map_or(open, |snapshot| snapshot.state);
             return state_glyph(state, move || icons::state_color(state)).into_any();
         }
-        SubjectKind::CheckSuite => {
-            match perch_engine::inbox::announced_check_verdict(&thread.subject.title) {
-                Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
-                Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
-                Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
-                _ => (SidebarIcon::Check, theme::nav_muted),
-            }
-        }
+        SubjectKind::CheckSuite => match thread.check_verdict {
+            Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
+            Some(CheckRunState::Success) => (SidebarIcon::Check, theme::open),
+            Some(CheckRunState::Cancelled) => (SidebarIcon::Skip, theme::nav_muted),
+            _ => (SidebarIcon::Check, theme::nav_muted),
+        },
         SubjectKind::Commit => (SidebarIcon::Branch, theme::nav_muted),
         SubjectKind::Discussion => (SidebarIcon::ThreadHollow, theme::nav_muted),
         SubjectKind::RepositoryVulnerabilityAlert => (SidebarIcon::Warning, theme::nav_muted),
@@ -954,6 +955,10 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
             ForgeCapabilities::NOTIFICATION_UNREAD,
         );
     let has_inbox = state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS);
+    let can_unsubscribe = state.repo_supports(
+        &thread.repository.key,
+        ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE,
+    );
     let done_backend = backend.clone();
     let done_thread = thread.clone();
     let unsubscribe_backend = backend.clone();
@@ -1003,7 +1008,7 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
         let backend = unsubscribe_backend.clone();
         let id = unsubscribe_id.clone();
         item.icon(SidebarIcon::BellOff)
-            .enabled(has_inbox)
+            .enabled(can_unsubscribe)
             .action(move || backend.unsubscribe_notification(&id))
     })
 }
@@ -1031,7 +1036,6 @@ pub(crate) fn web_url(state: AppState, thread: &Thread) -> Option<String> {
     }) {
         return Some(url.clone());
     }
-    let github = state.forge_kind_for_repo(repo) == Some(perch_core::ForgeKind::GitHub);
     let page = match &thread.subject.kind {
         SubjectKind::Issue | SubjectKind::PullRequest => {
             let kind = if thread.subject.kind == SubjectKind::Issue {
@@ -1043,26 +1047,45 @@ pub(crate) fn web_url(state: AppState, thread: &Thread) -> Option<String> {
                 .number_hint()
                 .and_then(|n| state.subject_web_url(repo, kind, n))
         }
-        SubjectKind::Discussion if github => thread
-            .number_hint()
-            .map(|n| format!("{base}/discussions/{n}")),
-        SubjectKind::Commit if github => thread
+        SubjectKind::Discussion => thread.number_hint().and_then(|number| {
+            state.forge_target_web_url(
+                repo,
+                &perch_forge::WebUrlTarget::Discussion {
+                    repo: repo.clone(),
+                    number,
+                },
+            )
+        }),
+        SubjectKind::Commit => thread
             .subject
             .url
             .as_deref()
             .and_then(|url| url.rsplit('/').next())
             .filter(|sha| !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|sha| format!("{base}/commit/{sha}")),
-        SubjectKind::Release if github => Some(format!("{base}/releases")),
+            .and_then(|sha| {
+                state.forge_target_web_url(
+                    repo,
+                    &perch_forge::WebUrlTarget::Commit {
+                        repo: repo.clone(),
+                        sha: sha.to_owned(),
+                    },
+                )
+            }),
+        SubjectKind::Release => {
+            state.forge_target_web_url(repo, &perch_forge::WebUrlTarget::Releases(repo.clone()))
+        }
         SubjectKind::CheckSuite => thread
             .run_snapshot
             .as_ref()
             .map(|run| run.html_url.clone())
-            .or_else(|| github.then(|| format!("{base}/actions"))),
-        SubjectKind::RepositoryVulnerabilityAlert if github => {
-            Some(format!("{base}/security/dependabot"))
-        }
-        _ => None,
+            .or_else(|| {
+                state.forge_target_web_url(repo, &perch_forge::WebUrlTarget::Actions(repo.clone()))
+            }),
+        SubjectKind::RepositoryVulnerabilityAlert => state.forge_target_web_url(
+            repo,
+            &perch_forge::WebUrlTarget::SecurityAlerts(repo.clone()),
+        ),
+        SubjectKind::Other(_) => None,
     };
     page.or(Some(base))
 }
@@ -1160,7 +1183,9 @@ mod tests {
             matches!(&sent[..], [Command::MarkNotificationUnread { thread_id }] if thread_id == "7"),
             "{sent:?}"
         );
-        state.apply(crate::backend::Event::Forges(vec![]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
         assert!(standing(state, &item).is_none());
         assert!(snooze_menu_of(state, backend, &item).outline().is_empty());
         assert!(matches!(
@@ -1187,6 +1212,7 @@ mod tests {
         };
         Thread {
             id: id.into(),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,
@@ -1207,6 +1233,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -1250,6 +1277,7 @@ mod tests {
         item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 7,
             title: "Issue".into(),
@@ -1261,6 +1289,7 @@ mod tests {
             labels: vec![],
             assignees: vec![],
             repo: "org/repo".parse().unwrap(),
+            html_url: None,
             comments: 0,
             created_at: Some(shown.updated_at),
             updated_at: shown.updated_at,
@@ -1422,13 +1451,16 @@ mod tests {
             kind: perch_core::ForgeKind::GitLab,
             host: "code.example:8443".into(),
             web_base_path: Some("/engineering".into()),
+            plain_http: false,
             capabilities: ForgeCapabilities::ISSUES | ForgeCapabilities::NOTIFICATIONS,
             experimental: false,
             auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
             viewer_identity: None,
         };
         let menu = || notification_menu(state, backend.clone(), &thread, false).outline();
-        state.apply(crate::backend::Event::Forges(vec![forge.clone()]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![forge.clone()]),
+        ));
         assert!(opens_inside(state, &thread));
         assert_eq!(
             web_url(state, &thread).as_deref(),
@@ -1437,7 +1469,9 @@ mod tests {
         assert!(menu().contains(&"Done".into()));
         assert!(menu().contains(&"(Mark Unread)".into()));
         forge.capabilities = ForgeCapabilities::empty();
-        state.apply(crate::backend::Event::Forges(vec![forge]));
+        state.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![forge]),
+        ));
         assert!(!opens_inside(state, &thread));
         assert!(menu().contains(&"(Done)".into()));
         done_all(state, &backend, &[InboxRow::Thread(thread)]);

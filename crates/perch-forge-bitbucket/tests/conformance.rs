@@ -3,7 +3,8 @@
 //! `!REACTIONS`, `!STARS`) and distinct ref/URL conventions.
 
 use perch_core::{
-    ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GitProtocol, ItemKind, RepoKey, SubjectKey,
+    ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeKind, ForgeRouteConfig,
+    GitProtocol, ItemKind, RepoKey, SubjectKey,
 };
 use perch_forge::{Forge, ForgeCapabilities};
 use perch_forge_bitbucket::BitbucketForge;
@@ -132,40 +133,43 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     let (api_url, server) = start_mock_bitbucket(false).await;
     let cfg = ForgeConfig {
         id: ForgeId::new("bb-cloud").expect("valid forge ID"),
-        kind: ForgeKind::BitbucketCloud,
-        host: "bitbucket.org".into(),
-        api_url: Some(api_url),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: Some("alice@example.com".into()),
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("bb-token".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::BitbucketCloud,
+            host: "bitbucket.org".into(),
+            api_url: Some(api_url),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: Some("alice@example.com".into()),
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("bb-token".into()),
+            },
+            access: None,
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
-        access: None,
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     };
     let forge = BitbucketForge::from_config(&cfg).unwrap();
     let repo = RepoKey::new("bitbucket.org", "my-ws/service").unwrap();
 
     assert_url_and_identity_contract(&forge, &repo, 5);
     let target = perch_forge::preview::Target::ChangeRequest {
-        repo: repo.as_str().into(),
+        repo: repo.clone(),
         number: 5,
     };
     assert!(
         matches!(forge.link_preview(&target).await.unwrap(),Some(perch_forge::preview::Preview::PullRequest{number:5, body_excerpt,..}) if body_excerpt=="Cloud body")
     );
 
-    assert_capability_consistency(&forge);
+    assert_capability_consistency(&forge, &repo).await;
     assert!(!forge
         .capabilities()
         .contains(ForgeCapabilities::NOTIFICATIONS));
@@ -188,6 +192,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         subject: subject.clone(),
         discussion: None,
         comment_id: perch_core::RemoteId::new("bb:pr:5"),
+        handle: None,
         native_id: None,
         kind: perch_core::CommentKind::PullRequestBody,
     };
@@ -299,40 +304,43 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     let (api_url, server) = start_mock_bitbucket(true).await;
     let cfg = ForgeConfig {
         id: ForgeId::new("bb-dc").expect("valid forge ID"),
-        kind: ForgeKind::BitbucketDataCenter,
-        host: "bitbucket.internal.example".into(),
-        api_url: Some(api_url),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: None,
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("bb-dc-token".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::BitbucketDataCenter,
+            host: "bitbucket.internal.example".into(),
+            api_url: Some(api_url),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: None,
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("bb-dc-token".into()),
+            },
+            access: None,
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
-        access: None,
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     };
     let forge = BitbucketForge::from_config(&cfg).unwrap();
     let repo = RepoKey::new("bitbucket.internal.example", "PROJ/service").unwrap();
 
     assert_url_and_identity_contract(&forge, &repo, 9);
     let target = perch_forge::preview::Target::ChangeRequest {
-        repo: repo.as_str().into(),
+        repo: repo.clone(),
         number: 9,
     };
     assert!(
         matches!(forge.link_preview(&target).await.unwrap(),Some(perch_forge::preview::Preview::PullRequest{number:9, body_excerpt,..}) if body_excerpt=="DC body")
     );
 
-    assert_capability_consistency(&forge);
+    assert_capability_consistency(&forge, &repo).await;
     assert_eq!(
         forge
             .change_ref_spec(9, &"1".repeat(40))
@@ -396,11 +404,11 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     };
     assert!(!row.viewer_can_update && !row.viewer_can_delete);
     let mut corporate = cfg;
-    corporate.host = "bb.example:8443".into();
-    corporate.ssh_user = Some("vcs".into());
-    corporate.web_base_path = Some("/stash".into());
+    corporate.connection.host = "bb.example:8443".into();
+    corporate.connection.ssh_user = Some("vcs".into());
+    corporate.connection.web_base_path = Some("/stash".into());
     let forge = BitbucketForge::from_config(&corporate).unwrap();
-    let repo = RepoKey::new(&corporate.host, "PROJ/Repo").unwrap();
+    let repo = RepoKey::new(&corporate.connection.host, "PROJ/Repo").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 9);
     assert_eq!(
         forge.web_url(&perch_forge::WebUrlTarget::User("bob".into())),
@@ -527,4 +535,483 @@ async fn a_failed_verdict_keeps_confirmed_inline_and_summary_receipts() {
     assert_eq!(summary.target.kind, CommentKind::Conversation);
     assert_eq!(summary.body, "summary");
     assert!(summary.data.is_none());
+}
+
+#[tokio::test]
+async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_batches() {
+    use perch_core::{Config, Side};
+    use perch_forge::{
+        DiffAnchor, ForgeError, InlineCommentDraft, ReviewSubmission, ReviewVerdict,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let comment_posts = Arc::new(AtomicUsize::new(0));
+    let comment_posts_copy = comment_posts.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let comment_posts = comment_posts_copy.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = if method == "POST" && path.contains("/comments") {
+                    comment_posts.fetch_add(1, Ordering::SeqCst);
+                    "{}"
+                } else if path == "/2.0/user" {
+                    r#"{"account_id":"557058:alice-id","uuid":"{11111111-1111-1111-1111-111111111111}","username":"alice","nickname":"alice","display_name":"Alice"}"#
+                } else if path == "/2.0/repositories/our/project/pullrequests/7" {
+                    r#"{"id":7,"title":"PR","description":"Desc","state":"OPEN","author":{"account_id":"557058:alice-id","nickname":"alice"}}"#
+                } else if path == "/2.0/repositories/our/project/pullrequests/8" {
+                    r#"{"id":8,"title":"Merged PR","description":"Desc","state":"MERGED","author":{"account_id":"557058:alice-id","nickname":"alice"}}"#
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/7/comments?pagelen=100"
+                {
+                    r#"{"values":[
+                        {"id":1,"user":{"account_id":"557058:alice-id","nickname":"alice"},"content":{"raw":"mine by account_id"}},
+                        {"id":2,"user":{"account_id":"557058:other-id","nickname":"alice"},"content":{"raw":"not mine despite nickname"}},
+                        {"id":3,"user":{"uuid":"{11111111-1111-1111-1111-111111111111}","nickname":"alice2"},"inline":{"to":5,"path":"a.rs"},"content":{"raw":"mine by uuid"}},
+                        {"id":4,"deleted":true,"user":{"account_id":"557058:alice-id","nickname":"alice"},"content":{"raw":"deleted by viewer"}}
+                    ]}"#
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/8/comments?pagelen=100"
+                {
+                    r#"{"values":[]}"#
+                } else {
+                    "{}"
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let config = Config::parse(&format!(
+        "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+    ))
+    .unwrap();
+    let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        7,
+    );
+
+    forge.viewer().await.unwrap();
+    let discussion = forge.fetch_discussion(&key).await.unwrap();
+    assert!(
+        discussion.viewer_can_update,
+        "PR author matching viewer account_id must be editable"
+    );
+    let own_conv = discussion.comments.iter().find(|c| c.id == 1).unwrap();
+    assert!(own_conv.viewer_can_update && own_conv.viewer_can_delete);
+    let spoofed_nickname = discussion.comments.iter().find(|c| c.id == 2).unwrap();
+    assert!(
+        !spoofed_nickname.viewer_can_update && !spoofed_nickname.viewer_can_delete,
+        "matching only nickname must never grant edit/delete rights"
+    );
+    let own_inline = discussion
+        .review_comments
+        .iter()
+        .find(|c| c.id == 3)
+        .unwrap();
+    assert!(own_inline.viewer_can_update && own_inline.viewer_can_delete);
+    let deleted_own = discussion.comments.iter().find(|c| c.id == 4).unwrap();
+    assert!(
+        !deleted_own.viewer_can_update && !deleted_own.viewer_can_delete,
+        "deleted comment must not be marked editable or deletable"
+    );
+
+    let merged_key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        8,
+    );
+    let merged_discussion = forge.fetch_discussion(&merged_key).await.unwrap();
+    assert!(
+        !merged_discussion.viewer_can_update,
+        "merged PR description must not be marked editable"
+    );
+
+    // Pre-batch validation must reject a multi-line comment before posting any earlier comment.
+    let err = forge
+        .submit_review(
+            &key,
+            ReviewSubmission {
+                commit_sha: "head".into(),
+                verdict: ReviewVerdict::Comment,
+                body: None,
+                comments: vec![
+                    InlineCommentDraft {
+                        body: "valid first".into(),
+                        anchor: DiffAnchor {
+                            path: "a.rs".into(),
+                            old_path: None,
+                            side: Side::Right,
+                            start_line: None,
+                            line: Some(4),
+                            start_side: None,
+                            opposite_line: None,
+                            start_opposite_line: None,
+                            commit_sha: "head".into(),
+                            diff_refs: None,
+                        },
+                    },
+                    InlineCommentDraft {
+                        body: "invalid multi-line second".into(),
+                        anchor: DiffAnchor {
+                            path: "a.rs".into(),
+                            old_path: None,
+                            side: Side::Right,
+                            start_line: Some(1),
+                            line: Some(3),
+                            start_side: None,
+                            opposite_line: None,
+                            start_opposite_line: None,
+                            commit_sha: "head".into(),
+                            diff_refs: None,
+                        },
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ForgeError::Unsupported(_)), "{err:?}");
+    assert_eq!(comment_posts.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cloud_viewer_failure_is_cached_per_credential_version() {
+    use perch_core::Config;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let user_gets = Arc::new(AtomicUsize::new(0));
+    let user_gets_copy = user_gets.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let user_gets = user_gets_copy.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if path == "/2.0/user" {
+                    user_gets.fetch_add(1, Ordering::SeqCst);
+                    ("404 Not Found", "{}")
+                } else if path == "/2.0/repositories/our/project/pullrequests/7" {
+                    (
+                        "200 OK",
+                        r#"{"id":7,"title":"PR","description":"Desc","state":"OPEN","author":{"account_id":"557058:alice-id"}}"#,
+                    )
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/7/comments?pagelen=100"
+                {
+                    ("200 OK", r#"{"values":[]}"#)
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let config = Config::parse(&format!(
+        "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+    ))
+    .unwrap();
+    let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        7,
+    );
+
+    let first = forge.fetch_discussion(&key).await.unwrap();
+    let second = forge.fetch_discussion(&key).await.unwrap();
+    assert!(!first.viewer_can_update && !second.viewer_can_update);
+    assert_eq!(
+        user_gets.load(Ordering::SeqCst),
+        1,
+        "failed /user lookup should be cached per credential version"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn bitbucket_cloud_and_datacenter_populate_checks_url() {
+    use perch_core::{CheckState, Config};
+
+    for is_dc in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (status, body) = if !is_dc
+                        && path
+                            == format!(
+                                "/2.0/repositories/my-ws/service/commit/{sha}/statuses?pagelen=100"
+                            ) {
+                        (
+                            "200 OK",
+                            r#"{"values":[
+                                {"key":"stopped","name":"stopped","state":"STOPPED","url":"https://ci.example/cloud/stopped"},
+                                {"key":"blank","name":"blank","state":"FAILED","url":"   "},
+                                {"key":"lint","name":"lint","state":"SUCCESSFUL","url":"https://ci.example/cloud/lint"},
+                                {"key":"test","name":"test","state":"FAILED","url":"https://ci.example/cloud/test"}
+                            ]}"#,
+                        )
+                    } else if is_dc
+                        && path == format!("/rest/build-status/1.0/commits/{sha}?limit=100&start=0")
+                    {
+                        (
+                            "200 OK",
+                            r#"{"values":[
+                                {"key":"build","name":"build","state":"INPROGRESS","url":"https://ci.example/dc/build"}
+                            ],"isLastPage":true}"#,
+                        )
+                    } else if !is_dc
+                        && path == "/2.0/repositories/my-ws/service/commit/0000000000000000000000000000000000000000/statuses?pagelen=100"
+                    {
+                        (
+                            "200 OK",
+                            r#"{"values":[
+                                {"key":"lint","name":"lint","state":"SUCCESSFUL","url":"https://ci.example/cloud/lint"}
+                            ]}"#,
+                        )
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = if is_dc {
+            Config::parse(&format!(
+                "[forge.providers.bb]\nkind='bitbucket_data_center'\nhost='bb.internal.example'\napi_url='http://{addr}/rest/api/1.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+            ))
+            .unwrap()
+        } else {
+            Config::parse(&format!(
+                "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+            ))
+            .unwrap()
+        };
+        let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+        assert!(!forge.is_app_avatar_url("https://avatars.githubusercontent.com/in/15368"));
+        let key = if is_dc {
+            SubjectKey::new(
+                RepoKey::new("bb.internal.example", "PROJ/service").unwrap(),
+                ItemKind::PullRequest,
+                9,
+            )
+        } else {
+            SubjectKey::new(
+                RepoKey::new("bitbucket.org", "my-ws/service").unwrap(),
+                ItemKind::PullRequest,
+                5,
+            )
+        };
+        let checks = forge.ci().unwrap().fetch_checks(&key, sha).await.unwrap();
+        if is_dc {
+            assert_eq!(checks.state, CheckState::Running);
+            assert_eq!(checks.url.as_deref(), Some("https://ci.example/dc/build"));
+        } else {
+            assert_eq!(
+                checks.state,
+                CheckState::Failing {
+                    workflow: "test".into()
+                }
+            );
+            assert_eq!(checks.url.as_deref(), Some("https://ci.example/cloud/test"));
+            let passing = forge
+                .ci()
+                .unwrap()
+                .fetch_checks(&key, "0000000000000000000000000000000000000000")
+                .await
+                .unwrap();
+            assert!(passing.url.is_none());
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn cloud_satisfies_discussion_write_contract() {
+    use perch_core::{Config, Side};
+    use perch_forge::DiffAnchor;
+    use std::sync::{Arc, Mutex};
+
+    let state = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let next_id = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let state_srv = state.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let state = state_srv.clone();
+            let next_id = next_id.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut lines = req.lines();
+                let first = lines.next().unwrap_or("");
+                let method = first.split_whitespace().next().unwrap_or("");
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let body_raw = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let json_body: serde_json::Value =
+                    serde_json::from_str(body_raw).unwrap_or(serde_json::Value::Null);
+                let resp = if path == "/2.0/user" {
+                    r#"{"username":"alice","display_name":"Alice"}"#.to_string()
+                } else if path == "/2.0/repositories/our/project/pullrequests/5" {
+                    r#"{"id":5,"title":"PR","description":"desc","state":"OPEN","author":{"username":"alice"}}"#.to_string()
+                } else if path
+                    == "/2.0/repositories/our/project/pullrequests/5/comments?pagelen=100"
+                    && method == "GET"
+                {
+                    let rows = state.lock().unwrap().clone();
+                    serde_json::json!({ "values": rows }).to_string()
+                } else if method == "GET"
+                    && path.starts_with("/2.0/repositories/our/project/pullrequests/5/comments/")
+                {
+                    let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                    let rows = state.lock().unwrap();
+                    rows.iter()
+                        .find(|r| r["id"] == id)
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}))
+                        .to_string()
+                } else if path == "/2.0/repositories/our/project/pullrequests/5/comments"
+                    && method == "POST"
+                {
+                    let id = next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut row = serde_json::json!({
+                        "id": id,
+                        "created_on": "2026-10-01T10:00:00Z",
+                        "user": { "username": "alice" },
+                        "content": { "raw": json_body["content"]["raw"] }
+                    });
+                    if let Some(inline) = json_body.get("inline").filter(|v| !v.is_null()) {
+                        row["inline"] = inline.clone();
+                    }
+                    if let Some(parent) = json_body.get("parent").filter(|v| !v.is_null()) {
+                        row["parent"] = parent.clone();
+                    }
+                    state.lock().unwrap().push(row.clone());
+                    row.to_string()
+                } else if method == "PUT"
+                    && path.starts_with("/2.0/repositories/our/project/pullrequests/5/comments/")
+                {
+                    let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                    let mut rows = state.lock().unwrap();
+                    let row = rows.iter_mut().find(|r| r["id"] == id).unwrap();
+                    row["content"]["raw"] = json_body["content"]["raw"].clone();
+                    row.clone().to_string()
+                } else if method == "DELETE"
+                    && path.starts_with("/2.0/repositories/our/project/pullrequests/5/comments/")
+                {
+                    let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                    state.lock().unwrap().retain(|r| r["id"] != id);
+                    "{}".to_string()
+                } else if method == "POST" && path.ends_with("/resolve") {
+                    let id: u64 = path.rsplit('/').nth(1).unwrap().parse().unwrap();
+                    let mut rows = state.lock().unwrap();
+                    if let Some(row) = rows.iter_mut().find(|r| r["id"] == id) {
+                        row["resolution"] = serde_json::json!({"type": "comment_resolution"});
+                    }
+                    "{}".to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let config = Config::parse(&format!(
+        "[forge.providers.bb]\nkind='bitbucket_cloud'\nhost='bitbucket.org'\napi_url='http://{addr}/2.0'\n[forge.providers.bb.auth]\ntoken='fixture'"
+    ))
+    .unwrap();
+    let forge = BitbucketForge::from_config(&config.forge_by_id("bb").unwrap()).unwrap();
+    let key = SubjectKey::new(
+        RepoKey::new("bitbucket.org", "our/project").unwrap(),
+        ItemKind::PullRequest,
+        5,
+    );
+    let anchor = DiffAnchor {
+        path: "src/lib.rs".into(),
+        old_path: None,
+        side: Side::Right,
+        start_line: None,
+        line: Some(12),
+        start_side: None,
+        opposite_line: None,
+        start_opposite_line: None,
+        commit_sha: "head".into(),
+        diff_refs: None,
+    };
+    perch_forge_conformance::assert_discussion_write_contract(&forge, &key, anchor).await;
+    task.abort();
 }

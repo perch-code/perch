@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use perch_core::{
-    ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeId, ForgeKind, GitProtocol,
+    ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeKind,
+    ForgeRouteConfig, GitProtocol,
 };
 use perch_http::{AuthScheme, HttpClient, HttpError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,32 +60,35 @@ async fn access_header_is_cached_and_sent_with_gitlab_private_token() {
 
     let cfg = ForgeConfig {
         id: ForgeId::new("work-gitlab").expect("valid forge ID"),
-        kind: ForgeKind::GitLab,
-        host: "127.0.0.1".into(),
-        api_url: Some(base.clone()),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: None,
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("glpat-123".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::GitLab,
+            host: "127.0.0.1".into(),
+            api_url: Some(base.clone()),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: None,
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("glpat-123".into()),
+            },
+            access: Some(ForgeAccessConfig {
+                header_name: Some("cf-access-token".into()),
+                header_command: vec!["sh".into(), "-c".into(), script],
+                headers_json_command: vec![],
+                ttl_secs: 300,
+                remediation: None,
+            }),
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
-        access: Some(ForgeAccessConfig {
-            header_name: Some("cf-access-token".into()),
-            header_command: vec!["sh".into(), "-c".into(), script],
-            headers_json_command: vec![],
-            ttl_secs: 300,
-            remediation: None,
-        }),
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     };
 
     let client = HttpClient::new(
@@ -130,34 +134,37 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
 
     let cfg = ForgeConfig {
         id: ForgeId::new("work-gitlab").expect("valid forge ID"),
-        kind: ForgeKind::GitLab,
-        host: "gitlab.internal.example".into(),
-        api_url: Some(base.clone()),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            basic_username: None,
-            token_env: vec![],
-            token_command: vec![],
-            token: Some("glpat-123".into()),
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.internal.example".into(),
+            api_url: Some(base.clone()),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                basic_username: None,
+                token_env: vec![],
+                token_command: vec![],
+                token: Some("glpat-123".into()),
+            },
+            access: Some(ForgeAccessConfig {
+                header_name: Some("cf-access-token".into()),
+                header_command: vec!["sh".into(), "-c".into(), script],
+                headers_json_command: vec![],
+                ttl_secs: 300,
+                remediation: Some(
+                    "Run `cloudflared access login https://gitlab.internal.example`".into(),
+                ),
+            }),
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
-        access: Some(ForgeAccessConfig {
-            header_name: Some("cf-access-token".into()),
-            header_command: vec!["sh".into(), "-c".into(), script],
-            headers_json_command: vec![],
-            ttl_secs: 300,
-            remediation: Some(
-                "Run `cloudflared access login https://gitlab.internal.example`".into(),
-            ),
-        }),
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     };
 
     let client = HttpClient::new(
@@ -198,27 +205,30 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
 async fn hanging_access_command_times_out_cleanly() {
     let cfg = ForgeConfig {
         id: ForgeId::new("work-gitlab").expect("valid forge ID"),
-        kind: ForgeKind::GitLab,
-        host: "gitlab.internal.example".into(),
-        api_url: None,
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig::default(),
-        access: Some(ForgeAccessConfig {
-            header_name: Some("cf-access-token".into()),
-            header_command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
-            headers_json_command: vec![],
-            ttl_secs: 300,
-            remediation: None,
-        }),
-        tls: None,
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.internal.example".into(),
+            api_url: None,
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig::default(),
+            access: Some(ForgeAccessConfig {
+                header_name: Some("cf-access-token".into()),
+                header_command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+                headers_json_command: vec![],
+                ttl_secs: 300,
+                remediation: None,
+            }),
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
+        },
+        routing: ForgeRouteConfig::default(),
     };
 
     let client = HttpClient::new(&cfg, AuthScheme::Bearer, &["http://127.0.0.1:1"])
@@ -244,21 +254,24 @@ async fn rate_limit_429_preserves_retry_after() {
 
     let cfg = ForgeConfig {
         id: ForgeId::new("work-gitlab").expect("valid forge ID"),
-        kind: ForgeKind::GitLab,
-        host: "127.0.0.1".into(),
-        api_url: Some(base.clone()),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Ssh,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig::default(),
-        access: None,
-        tls: None,
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::GitLab,
+            host: "127.0.0.1".into(),
+            api_url: Some(base.clone()),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Ssh,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig::default(),
+            access: None,
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
+        },
+        routing: ForgeRouteConfig::default(),
     };
 
     let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&base]).unwrap();
@@ -278,24 +291,27 @@ async fn rate_limit_429_preserves_retry_after() {
 fn configured(base: &str) -> ForgeConfig {
     ForgeConfig {
         id: ForgeId::new("work").expect("valid forge ID"),
-        kind: ForgeKind::GitHub,
-        host: "internal.example".into(),
-        api_url: Some(base.to_owned()),
-        graphql_url: None,
-        connect_timeout_secs: None,
-        request_timeout_secs: None,
-        git_protocol: GitProtocol::Https,
-        owners: Vec::new(),
-        default: false,
-        ssh_port: None,
-        ssh_user: None,
-        web_base_path: None,
-        auth: ForgeAuthConfig {
-            token: Some("api-secret".into()),
-            ..Default::default()
+        connection: ForgeConnectionConfig {
+            kind: ForgeKind::GitHub,
+            host: "internal.example".into(),
+            api_url: Some(base.to_owned()),
+            graphql_url: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            git_protocol: GitProtocol::Https,
+            ssh_port: None,
+            ssh_user: None,
+            web_base_path: None,
+            auth: ForgeAuthConfig {
+                token: Some("api-secret".into()),
+                ..Default::default()
+            },
+            access: None,
+            tls: None,
+            ambient_discovery: false,
+            login_shell_fallback: false,
         },
-        access: None,
-        tls: None,
+        routing: ForgeRouteConfig::default(),
     }
 }
 
@@ -322,7 +338,7 @@ async fn media_leaving_the_trusted_origin_loses_every_credential() {
     })
     .await;
     let mut cfg = configured(&base);
-    cfg.access = Some(ForgeAccessConfig {
+    cfg.connection.access = Some(ForgeAccessConfig {
         header_name: Some("x-corporate-access".into()),
         header_command: vec!["sh".into(), "-c".into(), "printf access-secret".into()],
         headers_json_command: vec![],
@@ -353,12 +369,12 @@ async fn public_media_does_not_load_the_private_client_identity_or_run_auth_help
     let origin = "https://internal.example";
     let mut cfg = configured(origin);
     let missing = tempfile::tempdir().unwrap().path().join("missing");
-    cfg.tls = Some(ForgeTlsConfig {
+    cfg.connection.tls = Some(ForgeTlsConfig {
         ca_cert: None,
         client_cert: Some(missing.clone()),
         client_key: Some(missing.clone()),
     });
-    cfg.auth = ForgeAuthConfig {
+    cfg.connection.auth = ForgeAuthConfig {
         token_command: vec![missing.to_string_lossy().into_owned()],
         ..Default::default()
     };
@@ -430,7 +446,7 @@ async fn token_refresh_retries_once_and_uses_the_new_generation() {
     })
     .await;
     let mut cfg = configured(&base);
-    cfg.auth = ForgeAuthConfig {
+    cfg.connection.auth = ForgeAuthConfig {
         token_command: vec!["cat".into(), path.to_string_lossy().into_owned()],
         ..Default::default()
     };
@@ -471,7 +487,7 @@ async fn a_json_401_refreshes_changed_proxy_headers_without_replaying_unchanged_
     })
     .await;
     let mut cfg = configured(&base);
-    cfg.access = Some(ForgeAccessConfig {
+    cfg.connection.access = Some(ForgeAccessConfig {
         header_name: Some("X-Session".into()),
         header_command: vec!["cat".into(), path.to_string_lossy().into_owned()],
         headers_json_command: vec![],
@@ -579,7 +595,7 @@ async fn request_deadline_bounds_an_entire_retryable_call() {
         }
     });
     let mut cfg = configured(&api);
-    cfg.request_timeout_secs = Some(1);
+    cfg.connection.request_timeout_secs = Some(1);
     let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&api]).unwrap();
     assert!(matches!(
         client.get_json::<bool>(&api).await,
@@ -635,7 +651,7 @@ async fn viewer_specific_write_never_replays_with_a_refreshed_account() {
     })
     .await;
     let mut cfg = configured(&base);
-    cfg.auth = ForgeAuthConfig {
+    cfg.connection.auth = ForgeAuthConfig {
         token_command: vec!["cat".into(), path.to_string_lossy().into_owned()],
         ..Default::default()
     };
@@ -652,5 +668,36 @@ async fn viewer_specific_write_never_replays_with_a_refreshed_account() {
         Err(HttpError::Conflict(_))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn require_auth_refuses_api_requests_before_http_and_allows_anonymous_git() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let (base, server) = start_mock_server(move |_req| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".into()
+    })
+    .await;
+
+    let mut cfg = configured(&base);
+    cfg.connection.auth = ForgeAuthConfig::default();
+    cfg.connection.ambient_discovery = true;
+
+    let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&base])
+        .unwrap()
+        .require_auth();
+
+    let err = client
+        .get_json::<serde_json::Value>(&format!("{base}/user"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HttpError::Unconfigured { .. }), "{err:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // Anonymous Git transport credentials remain available without error.
+    let creds = client.resolve_credentials().await.unwrap();
+    assert!(creds.token.is_none());
     server.abort();
 }

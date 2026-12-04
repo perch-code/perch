@@ -95,7 +95,7 @@ pub enum Preview {
     /// A commit in the open review's repository.
     Commit {
         state: Rc<ReviewState>,
-        repo: String,
+        repo: perch_core::RepoKey,
         sha: String,
         url: Option<String>,
     },
@@ -616,8 +616,10 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
             (repo, *number, Some(perch_core::ItemKind::PullRequest))
         }
         GitHubLink::Subject { repo, number } => {
-            let key = perch_core::RepoKey::parse_identity(repo).ok()?;
-            let issue_only = app.forge_kind_for_repo(&key)? == perch_core::ForgeKind::GitLab;
+            let issue_only = !app
+                .forge_kind_for_repo(repo)?
+                .descriptor()
+                .shared_issue_pr_numbers;
             (
                 repo,
                 *number,
@@ -626,12 +628,11 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
         }
         _ => return None,
     };
-    let repo = perch_core::RepoKey::parse_identity(repo).ok()?;
     app.items.with_untracked(|items| {
         items.iter().find_map(|item| {
             let subject = item.subject.as_ref()?;
             if subject.number() != number
-                || subject.repo() != &repo
+                || subject.repo() != repo
                 || kind.is_some_and(|kind| kind != subject.kind())
             {
                 return None;
@@ -679,13 +680,17 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
 
 /// Extract a local commit preview from `ReviewState.commits` or
 /// `ReviewState.discussion` without any network call.
-fn local_commit_preview(state: ReviewState, repo: &str, sha: &str) -> Option<GitHubPreview> {
+fn local_commit_preview(
+    state: ReviewState,
+    repo: &perch_core::RepoKey,
+    sha: &str,
+) -> Option<GitHubPreview> {
     let from_checkout = state.commits.with_untracked(|commits| {
         commits
             .iter()
             .find(|c| c.sha.starts_with(sha))
             .map(|c| GitHubPreview::Commit {
-                repo: repo.to_string(),
+                repo: repo.display_name().to_owned(),
                 sha: c.sha.clone(),
                 short_sha: c.short_sha().to_string(),
                 subject: c.subject.clone(),
@@ -717,7 +722,7 @@ fn local_commit_preview(state: ReviewState, repo: &str, sha: &str) -> Option<Git
                 } if s.starts_with(sha) => {
                     let short_sha = s[..s.len().min(7)].to_string();
                     Some(GitHubPreview::Commit {
-                        repo: repo.to_string(),
+                        repo: repo.display_name().to_owned(),
                         sha: s.clone(),
                         short_sha,
                         subject: subject.clone(),
@@ -907,13 +912,18 @@ fn resolve_initial(
                 if let Some(commit) = local_commit_preview(**review, repo, sha) {
                     return Some((CardContent::GitHub(Rc::new(commit)), None, false));
                 }
-                let link = url
+                let Some(link) = url
                     .as_deref()
                     .and_then(|u| parse_forge_url(state, u))
-                    .unwrap_or_else(|| GitHubLink::Commit {
-                        repo: repo.clone(),
-                        sha: sha.to_ascii_lowercase(),
-                    });
+                    .or_else(|| {
+                        Some(GitHubLink::Commit {
+                            repo: repo.clone(),
+                            sha: sha.to_ascii_lowercase(),
+                        })
+                    })
+                else {
+                    return Some((CardContent::Fallback(target_tip(target)), None, false));
+                };
                 Some(resolve_github(store, link, target, state))
             }
         },
@@ -2655,18 +2665,19 @@ mod tests {
     fn gitlab_hover_routes_the_mounted_nested_project_and_seeds_the_requested_kind() {
         let app = AppState::new();
         let repo: perch_core::RepoKey = "lab.example:8443/Team/Sub/Widget".parse().unwrap();
-        app.forges.set(vec![perch_forge::ForgeSummary {
+        let first = perch_forge::ForgeSummary {
             id: perch_core::ForgeId::new("company").unwrap(),
             kind: perch_core::ForgeKind::GitLab,
             host: repo.host().into(),
             web_base_path: Some("/apps/git".into()),
+            plain_http: false,
             experimental: false,
             capabilities: perch_forge::ForgeCapabilities::empty(),
             auth_status: perch_forge::ForgeAuthStatus::Connected {
                 viewer: Some("reader".into()),
             },
             viewer_identity: None,
-        }]);
+        };
         let config = perch_core::Config::parse(
             r#"
             [forge.providers.company]
@@ -2682,9 +2693,10 @@ mod tests {
         "#,
         )
         .unwrap();
+        let routes = perch_core::ForgeRoutes::new(&config.resolved_forges(), &config);
         app.settings_file.set(Some(crate::backend::SettingsFile {
             path: Default::default(),
-            config: Some(std::sync::Arc::new(config)),
+            config: Some(std::sync::Arc::new(config.to_client_config())),
             error: None,
             present: Default::default(),
             warnings: vec![],
@@ -2692,15 +2704,16 @@ mod tests {
             client_overlay_only: false,
             editable_providers: Default::default(),
         }));
-        app.forges.update(|forges| {
-            forges.push(perch_forge::ForgeSummary {
-                id: perch_core::ForgeId::new("enterprise").unwrap(),
-                kind: perch_core::ForgeKind::GitHub,
-                web_base_path: Some("/ghe".into()),
-                capabilities: perch_forge::ForgeCapabilities::ISSUES,
-                ..forges[0].clone()
-            })
-        });
+        let second = perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("enterprise").unwrap(),
+            kind: perch_core::ForgeKind::GitHub,
+            web_base_path: Some("/ghe".into()),
+            capabilities: perch_forge::ForgeCapabilities::ISSUES,
+            ..first.clone()
+        };
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::new(vec![first, second], Some(routes)),
+        ));
         let issue = ItemSubject::Issue(serde_json::from_value(serde_json::json!({
             "repo":repo,"number":7,"title":"Issue seven","state":"open","updated_at":"2026-10-01T00:00:00Z"
         })).unwrap());
@@ -2805,7 +2818,7 @@ mod tests {
         drain_waits(&mut harness);
         assert_eq!(
             WANTED_GITHUB.with(|w| std::mem::take(&mut *w.borrow_mut())),
-            vec!["subject:slatedb/slatedb#2245".to_string()]
+            vec!["subject:github.com/slatedb/slatedb#2245".to_string()]
         );
         assert!(
             named(harness.root_id(), "link-preview-loading").is_some(),
@@ -2813,7 +2826,7 @@ mod tests {
         );
 
         github_arrived(
-            "subject:slatedb/slatedb#2245".into(),
+            "subject:github.com/slatedb/slatedb#2245".into(),
             LinkPreviewAnswer::Found(Box::new(GitHubPreview::PullRequest {
                 repo: "slatedb/slatedb".into(),
                 number: 2245,
@@ -3021,11 +3034,11 @@ mod tests {
         drain_waits(&mut harness);
         assert_eq!(
             WANTED_GITHUB.with(|w| std::mem::take(&mut *w.borrow_mut())),
-            vec!["subject:slatedb/slatedb#999".to_string()]
+            vec!["subject:github.com/slatedb/slatedb#999".to_string()]
         );
 
         github_arrived(
-            "subject:slatedb/slatedb#999".into(),
+            "subject:github.com/slatedb/slatedb#999".into(),
             LinkPreviewAnswer::Failed,
         );
         settle(&mut harness);
@@ -3038,7 +3051,7 @@ mod tests {
         drain_waits(&mut harness);
         assert_eq!(
             WANTED_GITHUB.with(|w| std::mem::take(&mut *w.borrow_mut())),
-            vec!["subject:slatedb/slatedb#999".to_string()]
+            vec!["subject:github.com/slatedb/slatedb#999".to_string()]
         );
         close_active();
     }
@@ -3061,7 +3074,7 @@ mod tests {
             link: Some("https://github.com/slatedb/slatedb/commit/abcdef1".into()),
             preview: Some(Preview::Commit {
                 state: Rc::new(review),
-                repo: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 sha: "abcdef1".into(),
                 url: Some("https://github.com/slatedb/slatedb/commit/abcdef1".into()),
             }),

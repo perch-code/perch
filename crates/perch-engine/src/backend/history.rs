@@ -67,7 +67,6 @@ pub(super) fn start(ctx: Ctx) -> JoinHandle<()> {
             let enabled: HashSet<_> = connections
                 .config
                 .history_sync_repos()
-                .filter_map(|repo| perch_core::RepoKey::parse_identity(repo).ok())
                 .filter(|repo| {
                     connections
                         .registry
@@ -203,19 +202,21 @@ async fn sync(ctx: &Ctx, key: &RepoKey) -> Result<Duration> {
         if saved.as_deref() != Some(forge.id().as_str()) {
             cache.clear_history_meta(&checkpoint_key)?;
             cache.clear_history_meta(&progress_key)?;
-            // The former worker only ran for the ambient public GitHub session.
-            if saved.is_none() && connections.uses_public_session(forge.as_ref()) {
-                for alias in [key.display_name().to_ascii_lowercase(), name.clone()] {
-                    let old = format!("github.history.{alias}");
-                    if let Some(checkpoint) = cache.meta(&old)? {
-                        let old_progress = format!("github.history.progress.{alias}");
-                        cache.set_meta(&checkpoint_key, &checkpoint)?;
-                        if let Some(progress) = cache.meta(&old_progress)? {
-                            cache.set_meta(&progress_key, &progress)?
+            // The former worker only ran for the default public GitHub session.
+            if saved.is_none() {
+                if let Some(prefix) = forge.legacy_history_prefix() {
+                    for alias in [key.display_name().to_ascii_lowercase(), name.clone()] {
+                        let old = format!("{prefix}.{alias}");
+                        if let Some(checkpoint) = cache.meta(&old)? {
+                            let old_progress = format!("{prefix}.progress.{alias}");
+                            cache.set_meta(&checkpoint_key, &checkpoint)?;
+                            if let Some(progress) = cache.meta(&old_progress)? {
+                                cache.set_meta(&progress_key, &progress)?
+                            }
+                            cache.clear_history_meta(&old)?;
+                            cache.clear_history_meta(&old_progress)?;
+                            break;
                         }
-                        cache.clear_history_meta(&old)?;
-                        cache.clear_history_meta(&old_progress)?;
-                        break;
                     }
                 }
             }

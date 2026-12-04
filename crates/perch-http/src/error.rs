@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum HttpError {
+    #[error("provider `{provider}` has no credentials configured")]
+    Unconfigured { provider: String },
     #[error("provider `{provider}` rejected the credentials")]
     Unauthorized { provider: String },
     #[error("access denied: {0}")]

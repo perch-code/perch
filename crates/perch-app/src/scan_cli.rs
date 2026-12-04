@@ -23,12 +23,14 @@ pub fn run(args: &[String]) {
 async fn scan(args: &[String]) {
     let git = Git::new(None);
 
-    let config = if args.is_empty() {
-        crate::repos::load_resolved_async().await
+    let drivers = perch_forges::default_drivers();
+    let (config, warnings) = if args.is_empty() {
+        let loaded = crate::repos::load_resolved_loaded_async(&drivers).await;
+        (loaded.config, loaded.warnings)
     } else {
-        perch_core::Config::load()
+        (perch_core::Config::load_with(drivers.as_ref()), Vec::new())
     };
-    let (registry, _) = perch_engine::forges::build_registry(&config, None);
+    let (registry, _) = perch_engine::forges::build_registry(&config, &drivers);
     if !args.is_empty() {
         for root in args {
             print_root(&git, Path::new(root), None, &registry).await;
@@ -36,7 +38,7 @@ async fn scan(args: &[String]) {
         return;
     }
 
-    for warning in &config.warnings {
+    for warning in &warnings {
         eprintln!("warning: {warning}");
     }
     if config.repo.is_empty() {
@@ -49,7 +51,10 @@ async fn scan(args: &[String]) {
         println!(
             "repo {} ({})",
             repo.display_name(),
-            repo.identity().unwrap_or("unresolved")
+            repo.identity().map_or_else(
+                || "unresolved".to_string(),
+                |id| id.display_name().to_owned()
+            )
         );
         match root {
             Some(root) => print_root(&git, &root, repo.base.as_deref(), &registry).await,

@@ -257,11 +257,9 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     {
         let backend = backend.clone();
         floem::reactive::Effect::new(move |_| {
-            if let Some(identity) = state.added_repo.get() {
+            if let Some(repo) = state.added_repo.get() {
                 state.added_repo.set(None);
-                if let Ok(repo) = perch_core::RepoKey::parse_identity(&identity) {
-                    new_work::choose_repo(state, &backend, repo);
-                }
+                new_work::choose_repo(state, &backend, repo);
             }
         });
     }
@@ -1623,7 +1621,7 @@ mod tests {
         assert!(offered(&harness), "none in the config");
 
         state.repos.set(vec![perch_core::DeclaredRepo {
-            identity: "slatedb/slatedb".into(),
+            identity: "slatedb/slatedb".parse().unwrap(),
             name: "slatedb".into(),
         }]);
         harness.rebuild();
@@ -2926,6 +2924,7 @@ mod tests {
         use perch_core::{Reason, Repository, Subject, SubjectKind};
         perch_core::Thread {
             id: id.into(),
+            forge: None,
             unread,
             local_unread: false,
             local_read: false,
@@ -2948,6 +2947,7 @@ mod tests {
             subject_snapshot: None,
             run_snapshot: None,
             snoozed_until: None,
+            check_verdict: None,
         }
     }
 
@@ -2959,6 +2959,7 @@ mod tests {
         item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number,
             title: format!("Issue {number}"),
@@ -2970,6 +2971,7 @@ mod tests {
             labels: vec![],
             assignees: vec![],
             repo: "org/repo".parse().unwrap(),
+            html_url: None,
             comments: 0,
             created_at: Some(at),
             updated_at: at,

@@ -15,6 +15,7 @@ mod position;
 pub mod types;
 pub mod url;
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -46,6 +47,10 @@ const MR_TEMPLATES: &[&str] = &[
 ];
 const ISSUE_TEMPLATES: &[&str] = &[".gitlab/issue_templates/Default.md"];
 
+const REQUEST_CHANGES_UNPROBED: u8 = 0;
+const REQUEST_CHANGES_SUPPORTED: u8 = 1;
+const REQUEST_CHANGES_UNSUPPORTED: u8 = 2;
+
 /// GitLab (Cloud or self-hosted) provider implementing `perch_forge::Forge`.
 pub struct GitLabForge {
     id: ForgeId,
@@ -56,6 +61,9 @@ pub struct GitLabForge {
     mention_searches: browse::MentionSearches,
     cached_viewer:
         tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, ViewerIdentity)>>,
+    probed_request_changes: AtomicU8,
+    probed_request_changes_version:
+        std::sync::Mutex<Option<Option<perch_forge::CredentialVersion>>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -78,24 +86,28 @@ fn entity_tag(value: &str) -> bool {
 
 impl GitLabForge {
     pub fn from_config(config: &ForgeConfig) -> Result<Self, ForgeError> {
-        if config.kind != ForgeKind::GitLab
-            || config.host.eq_ignore_ascii_case(perch_core::id::LOCAL_HOST)
+        if config.connection.kind != ForgeKind::GitLab
+            || config
+                .connection
+                .host
+                .eq_ignore_ascii_case(perch_core::id::LOCAL_HOST)
         {
             return Err(ForgeError::InvalidRequest(
                 "expected a remote GitLab provider".into(),
             ));
         }
         let urls = url::GitLabUrls::new(
-            &config.host,
-            config.web_base_path.as_deref(),
-            config.ssh_user.as_deref(),
-            config.ssh_port,
+            &config.connection.host,
+            config.connection.web_base_path.as_deref(),
+            config.connection.ssh_user.as_deref(),
+            config.connection.ssh_port,
         )
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid GitLab web or SSH configuration".into())
         })?;
-        let urls = urls.with_api_origin(config.api_url.as_deref());
+        let urls = urls.with_api_origin(config.connection.api_url.as_deref());
         let api_base = config
+            .connection
             .api_url
             .as_deref()
             .map(|u| u.trim_end_matches('/').to_string())
@@ -107,14 +119,12 @@ impl GitLabForge {
                 (http::header::AUTHORIZATION, format!("Bearer {token}"))
             }
         }));
-        let graphql =
-            config
-                .graphql_url
-                .clone()
-                .unwrap_or_else(|| match api_base.strip_suffix("/api/v4") {
-                    Some(base) => format!("{base}/api/graphql"),
-                    None => format!("{}/api/graphql", urls.web_base()),
-                });
+        let graphql = config.connection.graphql_url.clone().unwrap_or_else(|| {
+            match api_base.strip_suffix("/api/v4") {
+                Some(base) => format!("{base}/api/graphql"),
+                None => format!("{}/api/graphql", urls.web_base()),
+            }
+        });
         let http = HttpClient::new(config, auth, &[&urls.web_base(), &api_base, &graphql])?
             .restrict_to_base_paths();
         Ok(Self {
@@ -125,6 +135,8 @@ impl GitLabForge {
             graphql,
             mention_searches: Default::default(),
             cached_viewer: Default::default(),
+            probed_request_changes: AtomicU8::new(REQUEST_CHANGES_UNPROBED),
+            probed_request_changes_version: Default::default(),
         })
     }
 
@@ -406,10 +418,26 @@ impl Forge for GitLabForge {
     }
 
     fn additional_capabilities(&self) -> ForgeCapabilities {
-        ForgeCapabilities::THREAD_RESOLUTION
+        let mut caps = ForgeCapabilities::THREAD_RESOLUTION
             | ForgeCapabilities::SUGGESTIONS
             | ForgeCapabilities::DRAFT_TOGGLE
             | ForgeCapabilities::AUTO_MERGE
+            | ForgeCapabilities::INLINE_MULTILINE_COMMENTS
+            | ForgeCapabilities::REVIEW_APPROVE
+            | ForgeCapabilities::REQUEST_REVIEWERS
+            | ForgeCapabilities::ASSIGNEES
+            | ForgeCapabilities::CHANGE_CLOSE
+            | ForgeCapabilities::CHANGE_REOPEN
+            | ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST
+            | ForgeCapabilities::MERGE
+            | ForgeCapabilities::BROWSE_INVOLVEMENT
+            | ForgeCapabilities::BROWSE_TEXT
+            | ForgeCapabilities::BROWSE_ALL_REPOS
+            | ForgeCapabilities::NESTED_REPO_PATHS;
+        if self.probed_request_changes.load(Ordering::Acquire) != REQUEST_CHANGES_UNSUPPORTED {
+            caps |= ForgeCapabilities::REVIEW_REQUEST_CHANGES;
+        }
+        caps
     }
 
     fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
@@ -457,6 +485,10 @@ impl Forge for GitLabForge {
         self.http.credential_version()
     }
 
+    fn credential_source(&self) -> Option<String> {
+        self.http.credential_source()
+    }
+
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
         Box::pin(async move {
             let user: GitLabUser = self
@@ -474,15 +506,48 @@ impl Forge for GitLabForge {
         })
     }
 
+    fn probe_capabilities(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let revision = self.credential_version();
+            if self.probed_request_changes.load(Ordering::Acquire) != REQUEST_CHANGES_UNPROBED
+                && *self.probed_request_changes_version.lock().unwrap() == Some(revision)
+            {
+                return;
+            }
+            let query =
+                "query PerchCapabilities { __type(name: \"Mutation\") { fields { name } } }";
+            let Ok(data) = self
+                .graphql(query, serde_json::Value::Object(Default::default()), None)
+                .await
+            else {
+                return;
+            };
+            let Some(fields) = data["__type"]["fields"].as_array() else {
+                return;
+            };
+            let state = if fields
+                .iter()
+                .any(|f| f["name"].as_str() == Some("mergeRequestRequestChanges"))
+            {
+                REQUEST_CHANGES_SUPPORTED
+            } else {
+                REQUEST_CHANGES_UNSUPPORTED
+            };
+            if self.credential_version() == revision {
+                self.probed_request_changes.store(state, Ordering::Release);
+                *self.probed_request_changes_version.lock().unwrap() = Some(revision);
+            }
+        })
+    }
+
     fn link_preview<'a>(
         &'a self,
         target: &'a perch_forge::preview::Target,
     ) -> BoxFuture<'a, Result<Option<perch_forge::preview::Preview>, ForgeError>> {
         use perch_forge::preview::{excerpt, Preview, Target, EXCERPT_CHARS};
         Box::pin(async move {
-            let repo = RepoKey::parse_identity(target.repo())
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.validate_repo(&repo)?;
+            let repo = target.repo();
+            self.validate_repo(repo)?;
             let found = async {
                 match target {
                     Target::ChangeRequest { number, .. } => {
@@ -496,7 +561,7 @@ impl Forge for GitLabForge {
                         let created_at = mr.created_at.as_ref().and_then(|s| s.parse().ok());
                         let comments = mr.user_notes_count;
                         let description = mr.description.take().unwrap_or_default();
-                        let pull = mr.into_pull_request(&repo, None);
+                        let pull = mr.into_pull_request(repo, None);
                         Ok(Some(Preview::pull_request(
                             pull,
                             &description,
@@ -1123,6 +1188,9 @@ impl IssueForge for GitLabForge {
                 self.metadata(key, false)
             );
             let mut issue = raw?.into_issue(&key.repo);
+            if issue.html_url.is_none() {
+                issue.html_url = Some(self.web_url(&WebUrlTarget::Subject(key.clone())));
+            }
             let meta = meta?;
             issue.viewer_can_update = meta.update;
             issue.reactions = meta.reactions;
@@ -1156,6 +1224,9 @@ impl IssueForge for GitLabForge {
                 Err(error) => return Err(error),
             };
             let mut issue = issue.into_issue(&key.repo);
+            if issue.html_url.is_none() {
+                issue.html_url = Some(self.web_url(&WebUrlTarget::Subject(key.clone())));
+            }
             issue.viewer_can_update = meta.update;
             issue.reactions = meta.reactions;
             Ok(perch_forge::IssueRead {
@@ -1175,16 +1246,31 @@ impl IssueForge for GitLabForge {
                 "labels": req.labels.join(","),
             });
             let issue: GitLabIssue = self.http.post_json(&url, &payload).await?;
-            Ok(issue.into_issue(&req.repo))
+            let mut issue = issue.into_issue(&req.repo);
+            if issue.html_url.is_none() {
+                let key = SubjectKey::new(req.repo.clone(), ItemKind::Issue, issue.number);
+                issue.html_url = Some(self.web_url(&WebUrlTarget::Subject(key)));
+            }
+            Ok(issue)
         })
     }
 
     fn close_issue<'a>(
         &'a self,
         key: &'a SubjectKey,
-        _reason: Option<IssueCloseReason>,
+        reason: Option<IssueCloseReason>,
     ) -> BoxFuture<'a, Result<Issue, ForgeError>> {
-        Box::pin(async move { self.change_issue_state(key, "close").await })
+        Box::pin(async move {
+            if matches!(
+                reason,
+                Some(IssueCloseReason::NotPlanned | IssueCloseReason::Duplicate(_))
+            ) {
+                return Err(ForgeError::Unsupported(
+                    "GitLab issues do not support close reasons",
+                ));
+            }
+            self.change_issue_state(key, "close").await
+        })
     }
 
     fn reopen_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>> {

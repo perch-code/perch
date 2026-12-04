@@ -11,7 +11,7 @@ mod cloud;
 mod common;
 mod datacenter;
 
-use cloud::{CloudPr, CloudUser};
+use cloud::{CloudPr, CloudUser, CloudViewerAccount};
 use common::{bb_thread, comment_number, parse_ts};
 use datacenter::DcPr;
 use http::Method;
@@ -48,11 +48,17 @@ pub struct BitbucketForge {
     git_username: Option<String>,
     urls: perch_forge::GitRemoteUrls,
     http: HttpClient,
+    cached_cloud_viewer: tokio::sync::Mutex<
+        Option<(
+            Option<perch_forge::CredentialVersion>,
+            Option<CloudViewerAccount>,
+        )>,
+    >,
 }
 
 impl BitbucketForge {
     pub fn from_config(config: &ForgeConfig) -> Result<Self, ForgeError> {
-        let dialect = match config.kind {
+        let dialect = match config.connection.kind {
             ForgeKind::BitbucketCloud => Dialect::Cloud,
             ForgeKind::BitbucketDataCenter => Dialect::DataCenter,
             other => {
@@ -61,24 +67,28 @@ impl BitbucketForge {
                 )));
             }
         };
-        let host = config.host.trim().to_ascii_lowercase();
+        let host = config.connection.host.trim().to_ascii_lowercase();
         let urls = perch_forge::GitRemoteUrls::new(
             &host,
-            config.web_base_path.as_deref(),
-            config.ssh_user.as_deref(),
+            config.connection.web_base_path.as_deref(),
+            config.connection.ssh_user.as_deref(),
             config
+                .connection
                 .ssh_port
-                .or((dialect == Dialect::DataCenter).then_some(7999)),
+                .or((dialect == Dialect::DataCenter)
+                    .then_some(perch_forge::web::BITBUCKET_DC_SSH_PORT)),
         )
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid Bitbucket repository URL configuration".into())
         })?;
         config
+            .connection
             .auth
-            .validate(config.kind)
+            .validate(config.connection.kind)
             .map_err(ForgeError::InvalidRequest)?;
         let web = urls.web_base();
         let api_base = config
+            .connection
             .api_url
             .as_deref()
             .map(|u| u.trim_end_matches('/').to_owned())
@@ -87,14 +97,14 @@ impl BitbucketForge {
                 Dialect::Cloud => format!("{web}/2.0"),
                 Dialect::DataCenter => format!("{web}/rest/api/1.0"),
             });
-        let scheme = match config.auth.basic_username.as_ref() {
+        let scheme = match config.connection.auth.basic_username.as_ref() {
             Some(username) => AuthScheme::Basic {
                 username: username.clone(),
             },
             None => AuthScheme::Bearer,
         };
         let git_username = (dialect == Dialect::Cloud).then(|| {
-            match config.auth.basic_username.as_deref() {
+            match config.connection.auth.basic_username.as_deref() {
                 Some(email) if email.contains('@') => "x-bitbucket-api-token-auth",
                 Some(username) => username,
                 None => "x-token-auth",
@@ -117,14 +127,33 @@ impl BitbucketForge {
             git_username,
             urls,
             http,
+            cached_cloud_viewer: Default::default(),
         })
     }
 
-    fn https_clone_prefix(&self) -> &'static str {
-        match self.dialect {
-            Dialect::Cloud => "",
-            Dialect::DataCenter => "scm/",
+    async fn cloud_viewer_account(&self) -> Option<CloudViewerAccount> {
+        if self.dialect != Dialect::Cloud {
+            return None;
         }
+        let version = self.credential_version();
+        {
+            let guard = self.cached_cloud_viewer.lock().await;
+            if let Some((cached_ver, account)) = guard.as_ref() {
+                if *cached_ver == version {
+                    return account.clone();
+                }
+            }
+        }
+        let account = self
+            .http
+            .get_json::<CloudUser>(&format!("{}/user", self.api_base))
+            .await
+            .ok()
+            .map(|user| CloudViewerAccount::from_user(&user));
+        if self.credential_version() == version {
+            *self.cached_cloud_viewer.lock().await = Some((version, account.clone()));
+        }
+        account
     }
 
     fn repo_parts(&self, repo: &RepoKey) -> Result<(String, String), ForgeError> {
@@ -189,77 +218,32 @@ impl Forge for BitbucketForge {
     fn additional_capabilities(&self) -> ForgeCapabilities {
         match self.dialect {
             Dialect::Cloud => {
-                ForgeCapabilities::THREAD_RESOLUTION | ForgeCapabilities::DRAFT_TOGGLE
+                ForgeCapabilities::THREAD_RESOLUTION
+                    | ForgeCapabilities::DRAFT_TOGGLE
+                    | ForgeCapabilities::REVIEW_APPROVE
+                    | ForgeCapabilities::REVIEW_REQUEST_CHANGES
+                    | ForgeCapabilities::CHANGE_CLOSE
+                    | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE
             }
             Dialect::DataCenter => ForgeCapabilities::empty(),
         }
     }
 
     fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
-        let key = self.urls.parse_remote_url(raw, self.https_clone_prefix())?;
-        self.repo_parts(&key).ok()?;
-        Some(key)
+        perch_forge::web::dialect(self.kind()).parse_remote_url(&self.urls, raw)
     }
 
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
-        self.urls
-            .clone_url(repo, protocol, self.https_clone_prefix())
+        perch_forge::web::dialect(self.kind()).clone_url(&self.urls, repo, protocol)
     }
 
     fn web_url(&self, target: &WebUrlTarget) -> String {
-        let web = self.urls.web_base();
-        let repo_url = |r: &RepoKey| {
-            let (namespace, slug) = self.repo_parts(r).ok()?;
-            Some(match self.dialect {
-                Dialect::Cloud => format!("{web}/{namespace}/{slug}"),
-                Dialect::DataCenter => format!("{web}/projects/{namespace}/repos/{slug}"),
-            })
-        };
-        match target {
-            WebUrlTarget::Repo(repo) => repo_url(repo),
-            WebUrlTarget::Subject(key) => {
-                repo_url(&key.repo).map(|r| format!("{r}/pull-requests/{}", key.number))
-            }
-            WebUrlTarget::Commit { repo, sha } => {
-                repo_url(repo).map(|r| format!("{r}/commits/{}", perch_forge::encode_url_path(sha)))
-            }
-            WebUrlTarget::FileLines {
-                repo,
-                commit,
-                path,
-                start_line,
-                line,
-            } => repo_url(repo).map(|r| {
-                let path = perch_core::comments::encoded_file_path(path);
-                let range = if start_line == line {
-                    line.to_string()
-                } else {
-                    format!("{start_line}-{line}")
-                };
-                let commit = perch_forge::encode_url_path(commit);
-                match self.dialect {
-                    Dialect::Cloud => format!("{r}/src/{commit}/{path}#lines-{range}"),
-                    Dialect::DataCenter => format!("{r}/browse/{path}?at={commit}#{range}"),
-                }
-            }),
-            WebUrlTarget::User(login) => {
-                let user = perch_forge::encode_url_path(login);
-                Some(match self.dialect {
-                    Dialect::Cloud => format!("{web}/{user}"),
-                    Dialect::DataCenter => format!("{web}/users/{user}"),
-                })
-            }
-            WebUrlTarget::Pipeline { repo, id } => repo_url(repo).map(|r| match self.dialect {
-                Dialect::Cloud => format!("{r}/pipelines/results/{id}"),
-                Dialect::DataCenter => r,
-            }),
-        }
-        .unwrap_or_default()
+        perch_forge::web::dialect(self.kind()).web_url(&self.urls, false, target)
     }
 
     fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
         let url = perch_forge::web::browser_url(raw)?;
-        perch_forge::web::subject(&self.urls, self.kind(), &url)
+        perch_forge::web::dialect(self.kind()).parse_web_url(&self.urls, &url)
     }
 
     fn change_ref_spec(
@@ -297,14 +281,23 @@ impl Forge for BitbucketForge {
         self.http.credential_version()
     }
 
+    fn credential_source(&self) -> Option<String> {
+        self.http.credential_source()
+    }
+
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
         Box::pin(async move {
             match self.dialect {
                 Dialect::Cloud => {
+                    let version = self.credential_version();
                     let u: CloudUser = self
                         .http
                         .get_json(&format!("{}/user", self.api_base))
                         .await?;
+                    let account = CloudViewerAccount::from_user(&u);
+                    if self.credential_version() == version {
+                        *self.cached_cloud_viewer.lock().await = Some((version, Some(account)));
+                    }
                     Ok(ViewerIdentity {
                         login: u
                             .username
@@ -342,8 +335,6 @@ impl Forge for BitbucketForge {
             let Target::ChangeRequest { repo, number } = target else {
                 return Ok(None);
             };
-            let repo = RepoKey::parse_identity(repo)
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
             let key = SubjectKey::new(repo.clone(), ItemKind::PullRequest, *number);
             let url = self.subject_url(&key)?;
             let web = self.web_url(&WebUrlTarget::Subject(key));
@@ -354,7 +345,7 @@ impl Forge for BitbucketForge {
                         let body = pr.description.take().unwrap_or_default();
                         let created = parse_ts(pr.created_on.as_deref());
                         let comments = pr.comment_count;
-                        (pr.into_pull_request(&repo, web)?, body, created, comments)
+                        (pr.into_pull_request(repo, web)?, body, created, comments)
                     }
                     Dialect::DataCenter => {
                         let mut pr: DcPr = self.http.get_json(&url).await?;
@@ -362,7 +353,7 @@ impl Forge for BitbucketForge {
                         let created = pr
                             .created_date
                             .and_then(|t| Timestamp::from_millisecond(t).ok());
-                        (pr.into_pull_request(&repo, web)?, body, created, 0)
+                        (pr.into_pull_request(repo, web)?, body, created, 0)
                     }
                 };
                 if pull.number != *number {
@@ -638,8 +629,10 @@ impl Forge for BitbucketForge {
                 Dialect::Cloud => self.cloud_discussion(key).await,
                 Dialect::DataCenter => {
                     let pr: DcPr = self.http.get_json(&self.subject_url(key)?).await?;
+                    let body_id = format!("bb:pr:{}", key.number);
                     Ok(Discussion {
-                        node_id: format!("bb:pr:{}", key.number),
+                        remote_id: Some(perch_core::RemoteId::new(&body_id)),
+                        handle: Some(perch_core::RemoteHandle::new(&body_id)),
                         body: pr.description.unwrap_or_default(),
                         ..Default::default()
                     })
@@ -680,13 +673,7 @@ impl Forge for BitbucketForge {
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
             let url = format!("{}/comments", self.subject_url(key)?);
-            if draft
-                .anchor
-                .start_line
-                .is_some_and(|s| Some(s) != draft.anchor.line)
-            {
-                return Err(ForgeError::Unsupported("multi-line Bitbucket comment"));
-            }
+            validate_inline_draft(&draft)?;
             let payload = match self.dialect {
                 Dialect::Cloud => {
                     let mut inline = serde_json::json!({ "path": draft.anchor.path });
@@ -927,6 +914,9 @@ impl Forge for BitbucketForge {
             if self.dialect == Dialect::DataCenter && review.verdict != ReviewVerdict::Comment {
                 return Err(ForgeError::Unsupported("Data Center participant verdicts"));
             }
+            for draft in &review.comments {
+                validate_inline_draft(draft)?;
+            }
             let mut submitted = SubmittedReview::default();
             let remaining = async {
                 for draft in review.comments {
@@ -1007,4 +997,15 @@ impl Forge for BitbucketForge {
     fn ci(&self) -> Option<&dyn CiForge> {
         Some(self)
     }
+}
+
+fn validate_inline_draft(draft: &InlineCommentDraft) -> Result<(), ForgeError> {
+    if draft
+        .anchor
+        .start_line
+        .is_some_and(|s| Some(s) != draft.anchor.line)
+    {
+        return Err(ForgeError::Unsupported("multi-line Bitbucket comment"));
+    }
+    Ok(())
 }

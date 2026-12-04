@@ -12,7 +12,10 @@ async fn a_star_is_read_and_then_added_by_the_repository_id() {
     ]);
     let github = GitHub::with_base_uri("token", &base).unwrap();
 
-    let (id, starred) = github.fetch_star("perch-code/perch").await.unwrap();
+    let (id, starred) = github
+        .fetch_star(&perch_forge_github::RepoKey::github("perch-code/perch").unwrap())
+        .await
+        .unwrap();
     assert_eq!((id.as_str(), starred), ("R_1", false));
     github.add_star(&id).await.unwrap();
 

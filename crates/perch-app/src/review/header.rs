@@ -444,6 +444,7 @@ pub(crate) mod tests {
         let issue = perch_core::Issue {
             viewer_can_update: false,
             node_id: String::new(),
+            handle: None,
             reactions: Default::default(),
             number: 400,
             title: "Trace reads".into(),
@@ -458,6 +459,7 @@ pub(crate) mod tests {
             created_at: None,
             updated_at: now,
             repo: "slatedb/slatedb".parse().unwrap(),
+            html_url: None,
         };
         let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.id = "issue".into();

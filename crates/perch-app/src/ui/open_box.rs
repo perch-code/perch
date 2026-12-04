@@ -100,14 +100,14 @@ pub fn default_repo(state: AppState) -> Option<perch_core::RepoKey> {
     }
     if let Some(repo) = state
         .item_filters
-        .with_untracked(|f| f.browse_repository().and_then(|r| r.parse().ok()))
+        .with_untracked(|f| f.browse_repository().cloned())
     {
         return Some(repo);
     }
     let github: Vec<perch_core::RepoKey> = state.repos.with_untracked(|repos| {
         repos
             .iter()
-            .filter_map(|repo| repo.identity.parse::<perch_core::RepoKey>().ok())
+            .map(|repo| repo.identity.clone())
             .filter(|repo| !repo.is_local())
             .collect()
     });
@@ -216,8 +216,9 @@ pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
     let Some((forge, subject)) = item_link(state, url) else {
         return false;
     };
-    let github_issue = forge == perch_core::ForgeKind::GitHub && subject.kind == ItemKind::Issue;
-    let kind = (!github_issue).then_some(subject.kind);
+    let shared_numbers =
+        forge.descriptor().shared_issue_pr_numbers && subject.kind == ItemKind::Issue;
+    let kind = (!shared_numbers).then_some(subject.kind);
     let navigation_id = backend.open_reference(&subject.repo, subject.number, kind);
     if let Some(kind) = kind {
         state.open_box.link.set(None);
@@ -411,7 +412,7 @@ mod tests {
         identities
             .iter()
             .map(|identity| DeclaredRepo {
-                identity: identity.to_string(),
+                identity: identity.parse().unwrap(),
                 name: identity.to_string(),
             })
             .collect()
@@ -438,7 +439,7 @@ mod tests {
 
         state.item_filters.update(|f| {
             f.tab = crate::items::SidebarTab::Browse;
-            f.repository = Some("c/picked".into());
+            f.repository = Some("c/picked".parse().unwrap());
         });
         assert_eq!(
             target(state, "#5").unwrap().0.display_name(),
@@ -615,6 +616,7 @@ mod tests {
             kind: perch_core::ForgeKind::GitLab,
             host: "review.test:8443".into(),
             web_base_path: Some("/forge".into()),
+            plain_http: false,
             capabilities: perch_forge::ForgeCapabilities::ISSUES,
             experimental: false,
             auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
@@ -649,6 +651,7 @@ mod tests {
             kind: perch_core::ForgeKind::GitLab,
             host: "code.example".into(),
             web_base_path: None,
+            plain_http: false,
             capabilities: perch_forge::ForgeCapabilities::empty(),
             experimental: false,
             auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
@@ -690,6 +693,7 @@ mod tests {
                     kind: perch_core::ForgeKind::GitHub,
                     host: host.into(),
                     web_base_path: None,
+                    plain_http: false,
                     capabilities: perch_forge::ForgeCapabilities::ISSUES,
                     experimental: false,
                     auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },

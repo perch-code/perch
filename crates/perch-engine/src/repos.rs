@@ -10,16 +10,21 @@
 //! of `[[repo]]` loads through here rather than through `Config::load`
 //! alone.
 
-use perch_core::{Config, ForgeId, ForgeKind, RepoKey};
-use perch_forge::ForgeRegistry;
+use perch_core::{parse_user_repo_input, Config, ForgeId, HostSpec, RepoKey};
+use perch_forge::{ForgeCapabilities, ForgeDriverRegistry, ForgeRegistry};
 use perch_git::cmd::Git;
 
 /// Resolve each root-only entry from its remotes, independently of the
 /// scan for a base branch. If its remotes cannot be read, keep the local
 /// entry in the sidebar and record a warning. Deduplicate entries after
 /// resolution so an explicit declaration and its checkout share one row.
-pub async fn resolve(config: &mut Config, git: &Git) {
-    let (registry, _) = crate::forges::build_registry(config, None);
+pub async fn resolve(
+    config: &mut Config,
+    warnings: &mut Vec<String>,
+    git: &Git,
+    drivers: &ForgeDriverRegistry,
+) {
+    let (registry, _) = crate::forges::build_registry(config, drivers);
     for entry in config.repo.iter_mut().filter(|r| !r.is_resolved()) {
         // `parse` keeps no entry with neither `github` nor root, so an
         // unresolved entry has a root; were one to get here anyway,
@@ -32,11 +37,11 @@ pub async fn resolve(config: &mut Config, git: &Git) {
             Ok(remotes) => {
                 let resolved =
                     perch_git::forge_remote_with(&remotes, |url| remote_key(&registry, url))
-                        .map(|(_, key)| key.legacy_full_name());
+                        .map(|(_, key)| key);
                 entry.resolve(resolved);
             }
             Err(e) => {
-                config.warnings.push(format!(
+                warnings.push(format!(
                     "config.toml: {} could not be read ({e}); {} is taken as a local repository",
                     root.display(),
                     entry.display_name()
@@ -45,7 +50,7 @@ pub async fn resolve(config: &mut Config, git: &Git) {
             }
         }
     }
-    config.drop_repeated_identities();
+    config.drop_repeated_identities(warnings);
 }
 
 /// Identify a checkout remote using the configured forge endpoints.
@@ -54,8 +59,9 @@ pub fn remote_key(registry: &ForgeRegistry, url: &str) -> Option<RepoKey> {
         .parse_remote_url(url)
         .map(|(_, key)| key)
         .or_else(|| {
-            // Public GitHub checkouts remain recognizable before API sign-in.
-            let key = perch_git::repo_key_from_remote(url, &[perch_core::GITHUB_COM])?;
+            // Unconfigured public hosts remain recognizable before API sign-in.
+            let key =
+                perch_git::repo_key_from_remote(url, perch_forge::web::UNCONFIGURED_PUBLIC_HOSTS)?;
             registry.for_repo(&key).is_none().then_some(key)
         })
 }
@@ -71,8 +77,14 @@ pub enum RepoSource {
 }
 
 /// Parse a path or public GitHub repository with the built-in configuration.
+#[cfg(test)]
 pub fn repo_source(typed: &str) -> Result<RepoSource, String> {
-    repo_source_for(typed, &Config::default(), &ForgeRegistry::new())
+    repo_source_for(
+        typed,
+        &Config::default(),
+        &ForgeRegistry::new(),
+        &perch_forges::default_drivers(),
+    )
 }
 
 /// Match web routes against the configured endpoint metadata, which is
@@ -93,10 +105,10 @@ fn configured_repository(
     let mut matches = Vec::new();
     for provider in providers {
         let Some(endpoint) = perch_forge::GitRemoteUrls::new(
-            &provider.host,
-            provider.web_base_path.as_deref(),
-            provider.ssh_user.as_deref(),
-            provider.ssh_port,
+            &provider.connection.host,
+            provider.connection.web_base_path.as_deref(),
+            provider.connection.ssh_user.as_deref(),
+            provider.connection.ssh_port,
         ) else {
             continue;
         };
@@ -105,7 +117,7 @@ fn configured_repository(
                 matches.push((
                     path.len(),
                     provider,
-                    perch_forge::web::repository(&endpoint, provider.kind, url),
+                    perch_forge::web::repository(&endpoint, provider.connection.kind, url),
                 ));
             }
         } else if let Some(key) = endpoint.parse_remote_url(typed, "") {
@@ -138,21 +150,49 @@ fn configured_repository(
     }
 }
 
+fn host_specs(
+    providers: &[perch_core::ForgeConfig],
+    registry: &ForgeRegistry,
+    drivers: &ForgeDriverRegistry,
+) -> Vec<HostSpec> {
+    let mut specs = Vec::new();
+    for provider in providers {
+        let allows_nested = registry
+            .by_id(&provider.id)
+            .map(|forge| {
+                forge
+                    .capabilities()
+                    .contains(ForgeCapabilities::NESTED_REPO_PATHS)
+            })
+            .unwrap_or_else(|| drivers.allows_nested_repo_paths(provider.connection.kind));
+        let host = &provider.connection.host;
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|s: &&mut HostSpec| s.host.eq_ignore_ascii_case(host))
+        {
+            existing.allows_nested_paths |= allows_nested;
+        } else {
+            specs.push(HostSpec::new(host.clone(), allows_nested));
+        }
+    }
+    specs
+}
+
 pub fn repo_source_for(
     typed: &str,
     config: &Config,
     registry: &ForgeRegistry,
+    drivers: &ForgeDriverRegistry,
 ) -> Result<RepoSource, String> {
     let typed = typed.trim();
     if typed.starts_with('/') || typed == "~" || typed.starts_with("~/") {
         return Ok(RepoSource::Path(typed.to_string()));
     }
     let providers = config.resolved_forges();
+    let hosts = host_specs(&providers, registry, drivers);
     // A port in a configured web authority looks like an scp path.
-    // Try canonical identities before interpreting remote URLs.
-    let qualified = RepoKey::parse_canonical(typed)
-        .ok()
-        .filter(|key| providers.iter().any(|provider| provider.host == key.host()));
+    // Try host-aware user input before interpreting remote URLs.
+    let qualified = parse_user_repo_input(typed, &hosts).ok();
     let explicit = if qualified.is_some() || typed.contains("://") {
         None
     } else {
@@ -168,7 +208,7 @@ pub fn repo_source_for(
     };
     let (key, provider, id) = if let Some((provider, path)) = explicit {
         (
-            RepoKey::new(&provider.host, path).map_err(|e| e.to_string())?,
+            RepoKey::new(&provider.connection.host, path).map_err(|e| e.to_string())?,
             provider.clone(),
             Some(provider.id.clone()),
         )
@@ -176,47 +216,13 @@ pub fn repo_source_for(
         let key = configured_repository(typed, config, &providers)?
             .or(qualified)
             .or_else(|| remote_key(registry, typed))
-            .or_else(|| RepoKey::parse_identity(typed).ok())
             .ok_or("Enter a configured repository URL, forge:path, owner/name, or a path starting with / or ~/")?;
         let provider = config
             .forge_for_repo(&key)
             .ok_or_else(|| format!("No forge configured for {key}"))?;
         (key, provider, None)
     };
-    if provider.kind == ForgeKind::GitLab
-        && !perch_forge::preview::is_gitlab_project_path(key.path())
-    {
-        return Err("Enter a GitLab project path or clone URL".into());
-    }
-    if provider.kind == ForgeKind::GitHub {
-        let valid_owner = key.namespace().is_some_and(|owner| {
-            !owner.starts_with('-')
-                && owner
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        });
-        let leaf = key.leaf_name();
-        if !valid_owner
-            || leaf.starts_with('-')
-            || !leaf
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
-            return Err(format!("Invalid GitHub repository name in {key}"));
-        }
-    }
-    if matches!(
-        provider.kind,
-        ForgeKind::BitbucketCloud | ForgeKind::BitbucketDataCenter
-    ) && key.path().split('/').count() != 2
-    {
-        return Err(
-            "A Bitbucket repository requires a workspace or project and a repository name".into(),
-        );
-    }
-    if provider.kind == ForgeKind::Local {
-        return Err("Enter the local checkout's folder path".into());
-    }
+    drivers.validate_repo_source(provider.connection.kind, &key)?;
     // Cloned to its name under clone_root, a dot-prefixed repository could
     // occupy a configuration directory such as .ssh or .cargo.
     if key.leaf_name().starts_with('.') {
@@ -230,10 +236,22 @@ pub fn repo_source_for(
 
 /// `Config::load()` with every entry resolved, for a caller already on a
 /// runtime.
-pub async fn load_resolved_async() -> Config {
-    let mut config = Config::load();
-    resolve(&mut config, &Git::new(None)).await;
-    config
+pub async fn load_resolved_async(drivers: &ForgeDriverRegistry) -> Config {
+    load_resolved_loaded_async(drivers).await.config
+}
+
+/// `Config::load_loaded()` with every entry resolved, preserving load and
+/// resolution warnings for callers such as `--scan`.
+pub async fn load_resolved_loaded_async(drivers: &ForgeDriverRegistry) -> perch_core::LoadedConfig {
+    let mut loaded = Config::load_loaded_with(drivers);
+    resolve(
+        &mut loaded.config,
+        &mut loaded.warnings,
+        &Git::new(None),
+        drivers,
+    )
+    .await;
+    loaded
 }
 
 #[cfg(test)]
@@ -248,7 +266,7 @@ mod tests {
     #[test]
     fn what_is_typed_is_a_path_or_a_repository_on_github() {
         let named = |typed: &str| match repo_source(typed) {
-            Ok(RepoSource::Remote(id, _)) => id.legacy_full_name(),
+            Ok(RepoSource::Remote(id, _)) => id.display_name().to_owned(),
             other => panic!("{typed}: {other:?}"),
         };
         for typed in [
@@ -302,10 +320,15 @@ owners = ["acme"]
 "#,
         )
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, None);
+        let drivers = perch_forges::default_drivers();
+        let (registry, summaries) = crate::forges::build_registry(&config, &drivers);
         let key = RepoKey::github("acme/widget").unwrap();
         assert!(registry.by_host("github.com").is_some());
-        assert!(registry.for_repo(&key).is_none());
+        let work = registry.for_repo(&key).unwrap();
+        assert!(registry.verified_login(work.id()).is_none());
+        assert!(summaries.iter().any(|s| {
+            s.id == *work.id() && s.auth_status == perch_forge::ForgeAuthStatus::Unconfigured
+        }));
         assert_eq!(
             remote_key(&registry, "https://github.com/acme/widget.git"),
             Some(key)
@@ -328,7 +351,8 @@ web_base_path = "/dev"
 "#,
         )
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&config, None);
+        let drivers = perch_forges::default_drivers();
+        let (registry, _) = crate::forges::build_registry(&config, &drivers);
         let key = RepoKey::new("gitlab.local:9443", "team/sub/project").unwrap();
         for text in [
             "https://gitlab.local:9443/dev/team/sub/project.git",
@@ -336,12 +360,12 @@ web_base_path = "/dev"
             "gitlab.local:9443/dev/team/sub/project",
         ] {
             assert_eq!(
-                repo_source_for(text, &config, &registry),
+                repo_source_for(text, &config, &registry, &drivers),
                 Ok(RepoSource::Remote(key.clone(), None))
             );
         }
         assert_eq!(
-            repo_source_for("personal:team/sub/project", &config, &registry),
+            repo_source_for("personal:team/sub/project", &config, &registry, &drivers),
             Ok(RepoSource::Remote(
                 key,
                 Some(ForgeId::new("personal").unwrap())
@@ -351,7 +375,8 @@ web_base_path = "/dev"
             repo_source_for(
                 "ssh://git@gitlab.local/team/sub/project.git",
                 &config,
-                &ForgeRegistry::new()
+                &ForgeRegistry::new(),
+                &drivers,
             ),
             Ok(RepoSource::Remote(
                 RepoKey::new("gitlab.local:9443", "team/sub/project").unwrap(),
@@ -361,7 +386,8 @@ web_base_path = "/dev"
         assert!(repo_source_for(
             "https://gitlab.local:9443/other/team/sub/project",
             &config,
-            &registry
+            &registry,
+            &drivers,
         )
         .is_err());
     }
@@ -391,7 +417,8 @@ web_base_path = "/dev"
         "#,
         )
         .unwrap();
-        let (registry, _) = crate::forges::build_registry(&cfg, None);
+        let drivers = perch_forges::default_drivers();
+        let (registry, _) = crate::forges::build_registry(&cfg, &drivers);
         for (input, identity, account) in [
             (
                 "https://ENTERPRISE.test:443/ghe/Team/Repo/",
@@ -426,7 +453,7 @@ web_base_path = "/dev"
             ),
         ] {
             assert_eq!(
-                repo_source_for(input, &cfg, &registry),
+                repo_source_for(input, &cfg, &registry, &drivers),
                 Ok(RepoSource::Remote(
                     RepoKey::parse_canonical(identity).unwrap(),
                     account.map(|a| ForgeId::new(a).unwrap())
@@ -451,7 +478,7 @@ web_base_path = "/dev"
             "ftp://user:secret@bitbucket.org/Workspace/Repo",
             "dc:one/two/three",
         ] {
-            let error = repo_source_for(input, &cfg, &registry).unwrap_err();
+            let error = repo_source_for(input, &cfg, &registry, &drivers).unwrap_err();
             assert!(!error.contains("secret"), "URL password was echoed");
         }
     }
@@ -524,17 +551,21 @@ web_base_path = "/dev"
         );
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
+        let drivers = perch_forges::default_drivers();
         config.repo = vec![roots_only(&plain), roots_only(&forked)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None), &drivers).await;
 
-        assert_eq!(config.declared(), ["local/notes", "them/project"]);
-        assert!(config.is_declared("LOCAL/notes"));
+        let local_notes = RepoKey::local("notes").unwrap();
+        let them_project = RepoKey::github("them/project").unwrap();
+        assert_eq!(config.declared(), [local_notes, them_project.clone()]);
+        assert!(config.is_declared(&RepoKey::local("NOTES").unwrap()));
         assert_eq!(
-            config.display_name("them/project"),
+            config.display_name(&them_project),
             "fork",
             "the name is still the root's, as it was before the scan"
         );
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[tokio::test]
@@ -544,16 +575,18 @@ web_base_path = "/dev"
         std::fs::create_dir_all(&not_git).unwrap();
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
+        let drivers = perch_forges::default_drivers();
         config.repo = vec![roots_only(&not_git)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None), &drivers).await;
 
         assert_eq!(
             config.declared(),
-            ["local/plain-dir"],
+            [RepoKey::local("plain-dir").unwrap()],
             "still there, so the sidebar can name it"
         );
-        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
-        let warning = &config.warnings[0];
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
         assert!(warning.starts_with("config.toml: "), "{warning}");
         assert!(warning.contains("plain-dir"), "names the root: {warning}");
         assert!(warning.contains("local"), "{warning}");
@@ -581,11 +614,16 @@ web_base_path = "/dev"
         );
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
+        let drivers = perch_forges::default_drivers();
         config.repo = vec![roots_only(&repo)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None), &drivers).await;
 
-        assert_eq!(config.declared(), ["acme/widgets"]);
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert_eq!(
+            config.declared(),
+            [RepoKey::github("acme/widgets").unwrap()]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[tokio::test]
@@ -604,15 +642,16 @@ web_base_path = "/dev"
         );
 
         let mut config = Config::default();
+        let mut warnings = Vec::new();
+        let drivers = perch_forges::default_drivers();
         config.repo = vec![github("them/project"), roots_only(&clone)];
-        resolve(&mut config, &Git::new(None)).await;
+        resolve(&mut config, &mut warnings, &Git::new(None), &drivers).await;
 
-        assert_eq!(config.declared(), ["them/project"]);
-        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
-        assert!(
-            config.warnings[0].contains("already declares"),
-            "{}",
-            config.warnings[0]
+        assert_eq!(
+            config.declared(),
+            [RepoKey::github("them/project").unwrap()]
         );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("already declares"), "{}", warnings[0]);
     }
 }

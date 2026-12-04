@@ -207,6 +207,26 @@ pub(super) fn apply_provider(
             )? {
                 put_above_header(doc, left);
             }
+            if scope == ProviderScope::Forge
+                && doc
+                    .get("forge")
+                    .and_then(Item::as_table_like)
+                    .and_then(|s| s.get("default_provider"))
+                    .and_then(Item::as_str)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(id))
+            {
+                let default_place = Place {
+                    repo: None,
+                    tables: &[],
+                    key: "default_provider".into(),
+                    label: "forge.default_provider".into(),
+                };
+                if let Some(left) =
+                    edit_in(doc.as_table_mut(), false, &["forge"], &default_place, None)?
+                {
+                    put_above_header(doc, left);
+                }
+            }
             return Ok(());
         }
     };
@@ -259,15 +279,6 @@ fn validate_removal(doc: &DocumentMut, after: &Config, id: &str) -> Result<(), S
     if remaining > 1 || after.forge.providers.contains_key(&id.to_ascii_lowercase()) {
         return Ok(());
     }
-    if section
-        .and_then(|s| s.get("default_provider"))
-        .and_then(Item::as_str)
-        .is_some_and(|value| value.eq_ignore_ascii_case(id))
-    {
-        return Err(format!(
-            "Change forge.default_provider before removing provider {id}"
-        ));
-    }
     let table_refs = repo_elements(doc).filter_map(|repo| repo.get("forge")?.as_str());
     let inline_refs = doc
         .get("repo")
@@ -290,8 +301,8 @@ fn validate_removal(doc: &DocumentMut, after: &Config, id: &str) -> Result<(), S
 /// account's owner/default routing.
 pub(super) fn validate_changes(
     doc: &DocumentMut,
-    before: &Config,
-    after: &Config,
+    before: &LoadedConfig,
+    after: &LoadedConfig,
     changes: &[Setting],
 ) -> Result<(), String> {
     for change in changes {
@@ -301,7 +312,11 @@ pub(super) fn validate_changes(
                 id,
                 edit: ProviderEdit::Add(_) | ProviderEdit::Edit(_),
             } => {
-                let available = after.forge.providers.contains_key(&id.to_ascii_lowercase());
+                let available = after
+                    .config
+                    .forge
+                    .providers
+                    .contains_key(&id.to_ascii_lowercase());
                 if let Some(warning) = after.warnings.iter().find(|w| {
                     w.contains(&format!("[{}.providers.", scope.table()))
                         && !before.warnings.contains(w)
@@ -317,7 +332,7 @@ pub(super) fn validate_changes(
                 edit: ProviderEdit::Remove,
                 ..
             } => {
-                validate_removal(doc, after, id)?;
+                validate_removal(doc, &after.config, id)?;
             }
             Setting::AgentSummaryProvider(Some(id)) if crate::AgentBackend::parse(id).is_none() => {
                 return Err("Choose claude-code, codex, gemini, or opencode for summaries".into());
@@ -385,10 +400,10 @@ anything = 42
             assert!(changed.contains(kept), "{kept}: {changed}");
         }
         let account = &after.forge.providers["work.ce"];
-        assert_eq!(account.owners, ["new"]);
-        assert!(account.auth.token_env.is_empty());
+        assert_eq!(account.routing.owners, ["new"]);
+        assert!(account.connection.auth.token_env.is_empty());
         assert_eq!(
-            account.access.as_ref().unwrap().header_command,
+            account.connection.access.as_ref().unwrap().header_command,
             ["corp", "team west"]
         );
         let view = editable_providers(&changed);
@@ -459,7 +474,7 @@ anything = 42
         );
         let (fixed, cfg) = edit_text(&bad, &[fix], &[]).unwrap();
         assert!(fixed.contains("extra=23") && fixed.contains("# keep"));
-        assert_eq!(cfg.forge.providers["a"].host, "lab.example");
+        assert_eq!(cfg.forge.providers["a"].connection.host, "lab.example");
     }
 
     #[test]
@@ -501,15 +516,27 @@ path = "team/repo"
                     &[],
                 )
                 .unwrap();
-                assert_eq!(config.forge_by_id(reference).unwrap().host, surviving_host);
+                assert_eq!(
+                    config.forge_by_id(reference).unwrap().connection.host,
+                    surviving_host
+                );
                 assert_eq!(
                     config.repo[0].repo_key(&config).unwrap().host(),
                     surviving_host
                 );
-                assert_eq!(config.forge.default_provider.as_deref(), Some(reference));
+                assert!(!text.contains("default_provider"));
                 assert!(text.contains(&format!("forge = \"{reference}\"")));
             }
         }
+        let sole = "[forge]\ndefault_provider = 'solo'\n[forge.providers.solo]\nkind = 'gitlab'\nhost = 'lab.example'\n";
+        let (cleaned, after) = edit_text(
+            sole,
+            &[edit(ProviderScope::Forge, "solo", ProviderEdit::Remove)],
+            &[],
+        )
+        .unwrap();
+        assert!(!cleaned.contains("default_provider"), "{cleaned}");
+        assert!(after.forge.providers.is_empty());
     }
 
     #[test]

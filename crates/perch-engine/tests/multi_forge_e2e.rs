@@ -9,7 +9,6 @@ use perch_cache::Cache;
 use perch_core::{Config, ForgeKind, ItemKind, RepoKey, SubjectKey};
 use perch_engine::forges::{build_registry, forge_for_repo_identity};
 use perch_forge::ForgeCapabilities;
-use perch_forge_github::GitHub;
 use perch_git::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -96,8 +95,17 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     })
     .await;
 
-    let config = Config::parse(&format!(
+    let loaded = Config::parse_loaded(&format!(
         r#"
+        [forge.providers.github]
+        kind = "github"
+        host = "github.com"
+        api_url = "{gh_base}"
+        graphql_url = "{gh_base}/graphql"
+
+        [forge.providers.github.auth]
+        token = "gh-e2e"
+
         [forge.providers.work-gitlab]
         kind = "gitlab"
         host = "gitlab.internal.example"
@@ -147,10 +155,11 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     ))
     .unwrap();
 
-    assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    let config = loaded.config;
 
-    let gh_client = Arc::new(GitHub::with_base_uri("gh-e2e", &gh_base).unwrap());
-    let (registry, mut summaries) = build_registry(&config, Some(gh_client));
+    let drivers = perch_forges::default_drivers();
+    let (registry, mut summaries) = build_registry(&config, &drivers);
     assert_eq!(registry.len(), 4);
     assert_eq!(summaries.len(), 4);
 
@@ -504,9 +513,9 @@ path = {}
         return;
     }
     let key = RepoKey::new(&std::env::var("PERCH_TEST_LIVE_HOST").unwrap(), &project).unwrap();
-    let unstarted = Engine::build(Lifetime::Service).unwrap();
+    let unstarted = Engine::build(Lifetime::Service, perch_forges::default_drivers()).unwrap();
     let (backend, events) = Backend::in_process(unstarted.engine());
-    let engine = unstarted.start(|_| {});
+    let engine = unstarted.start(|_, _| {});
     let window = backend.open_window();
     let number = std::env::var("GITLAB_TEST_MR_IID")
         .ok()
@@ -786,8 +795,9 @@ fn live_issue_inbox(
     let mut todo = None;
     while viewer.is_none() || todo.is_none() {
         match next("To-Do and authenticated viewer") {
-            Event::Forges(summaries) => {
-                viewer = summaries
+            Event::Forges(snapshot) => {
+                viewer = snapshot
+                    .summaries
                     .into_iter()
                     .find(|s| s.id.as_str() == "live")
                     .and_then(|s| s.viewer_identity)
@@ -986,13 +996,17 @@ fn live_review_actions(
             _ => None,
         });
         assert_eq!(row.body, body);
-        assert!(row.id > 0 && !row.node_id.is_empty() && !row.user.is_empty());
+        let key = row
+            .target_key()
+            .unwrap_or_else(|| panic!("posted comment missing target key: {row:?}"));
+        assert!(row.id > 0 && !key.is_empty() && !row.user.is_empty());
         created.push(row);
     }
     assert_ne!(created[0].id, created[1].id);
     let first = &created[0];
+    let first_key = first.target_key().unwrap().to_owned();
     let edited = format!("{unique} edited");
-    window.update_github_comment(id, &first.node_id, CommentPlace::Conversation, &edited);
+    window.update_remote_comment(id, &first_key, CommentPlace::Conversation, &edited);
     next(events, "editing a comment", |e| match e {
         Event::DiscussionReady { discussion, .. }
             if discussion
@@ -1006,11 +1020,11 @@ fn live_review_actions(
         _ => None,
     });
     for add in [true, false] {
-        window.set_reaction(id, &first.node_id, ReactionKind::Heart, add);
+        window.set_reaction(id, &first_key, ReactionKind::Heart, add);
         next(events, "changing a reaction", |e| match e {
             Event::ReactionsUpdated {
                 node_id, reactions, ..
-            } if node_id == first.node_id => {
+            } if node_id == first_key => {
                 assert_eq!(reactions.viewer_reacted(ReactionKind::Heart), add);
                 Some(())
             }
@@ -1094,7 +1108,7 @@ fn live_review_actions(
                 .review_comments
                 .iter()
                 .filter(|c| c.body == inline || c.body == reply)
-                .map(|c| c.node_id.clone())
+                .filter_map(|c| c.target_key().map(str::to_owned))
                 .collect::<Vec<_>>();
             (nodes.len() == 2).then_some(nodes)
         }
@@ -1104,20 +1118,22 @@ fn live_review_actions(
         .into_iter()
         .rev()
         .map(|n| (n, CommentPlace::Line))
-        .chain(
-            created
-                .into_iter()
-                .map(|c| (c.node_id.clone(), CommentPlace::Conversation)),
-        )
+        .chain(created.into_iter().filter_map(|c| {
+            c.target_key()
+                .map(|k| (k.to_owned(), CommentPlace::Conversation))
+        }))
     {
-        window.delete_github_comment(id, &node, kind);
+        window.delete_remote_comment(id, &node, kind);
         next(events, "deleting the fixture note", |e| match e {
             Event::DiscussionReady {
                 discussion,
                 fetched_at: Some(_),
                 ..
-            } if discussion.comments.iter().all(|c| c.node_id != node)
-                && discussion.review_comments.iter().all(|c| c.node_id != node) =>
+            } if discussion.comments.iter().all(|c| !c.matches_target(&node))
+                && discussion
+                    .review_comments
+                    .iter()
+                    .all(|c| !c.matches_target(&node)) =>
             {
                 Some(())
             }
