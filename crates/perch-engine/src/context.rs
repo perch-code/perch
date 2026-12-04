@@ -10,8 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use perch_core::Author;
-use perch_core::{Anchor, Checks, Discussion, PullEvent, PullEventKind};
+use perch_core::{Anchor, Author, Checks, Discussion, PullEvent, PullEventKind, RemoteId};
 use perch_forge_github::comments::review_threads_of;
 use perch_knowledge::discussion::{
     self as files, CheckEntry, CheckOutcome, DiscussionArchive, EntryKey, EventLine, Manifest,
@@ -32,10 +31,6 @@ pub const NEAR_LINES: u32 = 20;
 /// How many lines the prompt's index lists before `and N more`.
 pub const MAX_INDEX_LINES: usize = 60;
 
-pub(crate) fn remote_numeric_id(id: &perch_core::RemoteId) -> Option<u64> {
-    id.as_str().rsplit(':').next()?.parse().ok()
-}
-
 /// The discussion in the shape the files and the prompt are made from.
 /// Review threads come from the discussion itself, never from Perch's own
 /// threads, so the reader's private questions and an agent's answers stay
@@ -50,7 +45,7 @@ pub fn archive(
     checks: Option<&Checks>,
 ) -> DiscussionArchive {
     let description = (!discussion.body.trim().is_empty()).then(|| Post {
-        id: 0,
+        id: RemoteId::new("0"),
         author: opener.to_string(),
         body: discussion.body.clone(),
         created_at: discussion.opened_at.unwrap_or_default(),
@@ -63,7 +58,10 @@ pub fn archive(
             Some(ReviewEntry {
                 verdict: Verdict::parse(&review.state)?,
                 post: Post {
-                    id: review.id,
+                    id: review
+                        .remote_id
+                        .clone()
+                        .unwrap_or_else(|| RemoteId::new(review.id.to_string())),
                     author: review.user.clone(),
                     body: review.body.clone(),
                     created_at: review.submitted_at?,
@@ -75,7 +73,10 @@ pub fn archive(
         .comments
         .iter()
         .map(|comment| Post {
-            id: comment.id,
+            id: comment
+                .remote_id
+                .clone()
+                .unwrap_or_else(|| RemoteId::new(comment.id.to_string())),
             author: comment.user.clone(),
             body: comment.body.clone(),
             created_at: comment.created_at,
@@ -84,7 +85,7 @@ pub fn archive(
     let threads = review_threads_of(discussion, item_id, head_sha)
         .into_iter()
         .filter_map(|thread| {
-            let root_id = remote_numeric_id(&thread.remote.as_ref()?.root_comment_id)?;
+            let root_id = thread.remote.as_ref()?.root_comment_id.clone();
             let anchor = thread.anchor.as_ref()?;
             Some(ThreadEntry {
                 root_id,
@@ -107,7 +108,7 @@ pub fn archive(
                             return None;
                         };
                         Some(Post {
-                            id: remote_numeric_id(message.remote_id.as_ref()?)?,
+                            id: message.remote_id.clone()?,
                             author: login.clone(),
                             body: message.body.clone(),
                             created_at: message.created_at,
@@ -226,7 +227,7 @@ pub struct Selection {
 pub fn select(
     archive: &DiscussionArchive,
     anchor: Option<&Anchor>,
-    asked_in: Option<u64>,
+    asked_in: Option<&RemoteId>,
     budget: usize,
 ) -> Selection {
     let header = if asked_in.is_some() {
@@ -239,8 +240,8 @@ pub fn select(
     let (shown, omitted) = fill(&candidates, budget, checks.len(), header.len(), true);
     let text = compose(&candidates, &shown, &omitted, &checks, header);
     Selection {
-        shown: shown.iter().map(|&i| candidates[i].key).collect(),
-        omitted: omitted.iter().map(|&i| candidates[i].key).collect(),
+        shown: shown.iter().map(|&i| candidates[i].key.clone()).collect(),
+        omitted: omitted.iter().map(|&i| candidates[i].key.clone()).collect(),
         text,
     }
 }
@@ -250,8 +251,8 @@ pub fn select(
 fn candidates(
     archive: &DiscussionArchive,
     anchor: Option<&Anchor>,
-    asked_in: Option<u64>,
-    keep: impl Fn(EntryKey) -> bool,
+    asked_in: Option<&RemoteId>,
+    keep: impl Fn(&EntryKey) -> bool,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
 
@@ -291,7 +292,9 @@ fn candidates(
     }
     reviews.sort_by_key(|r| std::cmp::Reverse(r.post.created_at));
     for review in reviews {
-        let key = EntryKey::Review(review.post.id);
+        let key = EntryKey::Review(review.post.id.clone());
+        let index = files::index_line(archive, &key).unwrap_or_default();
+        let body = cut(&review.post.body, &key);
         out.push(Candidate {
             key,
             rank: (1, -review.post.created_at.as_second()),
@@ -301,9 +304,9 @@ fn candidates(
                     label(&review.post.author),
                     review.verdict.words()
                 ),
-                &cut(&review.post.body, key),
+                &body,
             ),
-            index: files::index_line(archive, key).unwrap_or_default(),
+            index,
         });
     }
 
@@ -322,7 +325,7 @@ fn candidates(
     let mut threads: Vec<(u8, (bool, u32, i64), &ThreadEntry)> = archive
         .threads
         .iter()
-        .filter(|t| Some(t.root_id) != asked_in && !t.is_bot())
+        .filter(|t| Some(&t.root_id) != asked_in && !t.is_bot())
         .map(|t| {
             let recent = -t.last_activity().map_or(0, |at| at.as_second());
             let same_file = anchor.is_some_and(|a| a.path == t.path);
@@ -335,18 +338,19 @@ fn candidates(
         .collect();
     threads.sort_by_key(|(tier, order, _)| (*tier, *order));
     for (tier, order, thread) in threads {
-        let key = EntryKey::Thread(thread.root_id);
+        let key = EntryKey::Thread(thread.root_id.clone());
         let messages: Vec<String> = thread
             .messages
             .iter()
             .filter(|m| !m.is_bot())
-            .map(|m| format!("{}: {}", label(&m.author), cut(&m.body, key)))
+            .map(|m| format!("{}: {}", label(&m.author), cut(&m.body, &key)))
             .collect();
         let thread_kind = if asked_in.is_some() {
             "other thread"
         } else {
             "thread"
         };
+        let index = files::index_line(archive, &key).unwrap_or_default();
         out.push(Candidate {
             key,
             rank: (tier, order.2),
@@ -359,7 +363,7 @@ fn candidates(
                 ),
                 &messages.join("\n\n"),
             ),
-            index: files::index_line(archive, key).unwrap_or_default(),
+            index,
         });
     }
 
@@ -367,22 +371,21 @@ fn candidates(
     let mut comments: Vec<&Post> = archive.comments.iter().filter(|c| !c.is_bot()).collect();
     comments.sort_by_key(|c| std::cmp::Reverse(c.created_at));
     for comment in comments {
-        let key = EntryKey::Comment(comment.id);
+        let key = EntryKey::Comment(comment.id.clone());
+        let index = files::index_line(archive, &key).unwrap_or_default();
+        let body = cut(&comment.body, &key);
         out.push(Candidate {
             key,
             rank: (5, comment.created_at.as_second()),
-            block: untrusted_block(
-                &format!("comment by {}", label(&comment.author)),
-                &cut(&comment.body, key),
-            ),
-            index: files::index_line(archive, key).unwrap_or_default(),
+            block: untrusted_block(&format!("comment by {}", label(&comment.author)), &body),
+            index,
         });
     }
 
     // The threads were pushed 3, 4, 6 and the comments after them; the
     // conversation tab fills before the resolved threads.
     out.sort_by_key(|c| c.rank.0);
-    out.retain(|c| keep(c.key));
+    out.retain(|c| keep(&c.key));
     out
 }
 
@@ -502,13 +505,13 @@ pub fn since(
     archive: &DiscussionArchive,
     previous: &Manifest,
     anchor: Option<&Anchor>,
-    asked_in: Option<u64>,
+    asked_in: Option<&RemoteId>,
 ) -> Option<String> {
     let now = Manifest::of(archive);
     let mut out = String::new();
 
     if let Some(thread) =
-        asked_in.and_then(|root| archive.threads.iter().find(|t| t.root_id == root))
+        asked_in.and_then(|root| archive.threads.iter().find(|t| &t.root_id == root))
     {
         for message in thread.messages.iter().filter(|m| !m.is_bot()) {
             if let Some(edited) = previous.reply_change(message) {
@@ -534,7 +537,7 @@ pub fn since(
     for i in order {
         let candidate = &changed[i];
         let edited =
-            !matches!(candidate.key, EntryKey::Thread(_)) && previous.was_seen(candidate.key);
+            !matches!(candidate.key, EntryKey::Thread(_)) && previous.was_seen(&candidate.key);
         if edited {
             out.push_str("(edited)\n");
         }
@@ -595,7 +598,7 @@ pub fn directory_line(dir: &Path, now: bool) -> String {
 
 /// A comment as the prompt quotes it: cleaned, and cut at
 /// [`MAX_COMMENT_CHARS`] with where the rest is.
-fn cut(body: &str, key: EntryKey) -> String {
+fn cut(body: &str, key: &EntryKey) -> String {
     let text = clean(body);
     let text = text.trim();
     if text.is_empty() {
@@ -640,7 +643,7 @@ pub fn write_files(archive: &DiscussionArchive, dir: &Path) -> Result<(), String
 pub fn for_first(
     archive: &DiscussionArchive,
     anchor: Option<&Anchor>,
-    asked_in: Option<u64>,
+    asked_in: Option<&RemoteId>,
     dir: Option<&Path>,
 ) -> (String, Manifest) {
     let mut text = select(archive, anchor, asked_in, MAX_DISCUSSION_CHARS).text;
@@ -659,7 +662,7 @@ pub fn for_resumed(
     archive: &DiscussionArchive,
     previous: &Manifest,
     anchor: Option<&Anchor>,
-    asked_in: Option<u64>,
+    asked_in: Option<&RemoteId>,
     dir: Option<&Path>,
 ) -> (Option<String>, Manifest) {
     let text = since(archive, previous, anchor, asked_in).map(|mut text| {
@@ -728,9 +731,13 @@ mod tests {
         s.parse().unwrap()
     }
 
+    fn rid(id: u64) -> RemoteId {
+        RemoteId::new(id.to_string())
+    }
+
     fn post(id: u64, author: &str, body: &str, when: &str) -> Post {
         Post {
-            id,
+            id: rid(id),
             author: author.into(),
             body: body.into(),
             created_at: at(when),
@@ -739,7 +746,7 @@ mod tests {
 
     fn thread(root: u64, path: &str, lines: (u32, u32), resolved: bool, when: &str) -> ThreadEntry {
         ThreadEntry {
-            root_id: root,
+            root_id: rid(root),
             path: path.into(),
             start_line: lines.0,
             line: lines.1,
@@ -922,8 +929,8 @@ mod tests {
         );
         let thread = &archive.threads[0];
         assert_eq!(
-            (thread.root_id, thread.start_line, thread.line),
-            (31, 40, 41)
+            (thread.root_id.as_str(), thread.start_line, thread.line),
+            ("gh:rc:31", 40, 41)
         );
         assert_eq!(thread.side, "right");
         assert_eq!(thread.diff_hunk, "@@ -1 +1 @@");
@@ -952,18 +959,18 @@ mod tests {
         assert_eq!(
             sel.shown,
             [
-                EntryKey::Review(92),
-                EntryKey::Review(90),
+                EntryKey::Review(rid(92)),
+                EntryKey::Review(rid(90)),
                 // Near: 191 is 19 below 210, 230 is 18 above 212.
-                EntryKey::Thread(14),
-                EntryKey::Thread(10),
+                EntryKey::Thread(rid(14)),
+                EntryKey::Thread(rid(10)),
                 // Unresolved, this file's first, newest first.
-                EntryKey::Thread(15),
-                EntryKey::Thread(11),
-                EntryKey::Thread(12),
-                EntryKey::Comment(502),
-                EntryKey::Comment(500),
-                EntryKey::Thread(13),
+                EntryKey::Thread(rid(15)),
+                EntryKey::Thread(rid(11)),
+                EntryKey::Thread(rid(12)),
+                EntryKey::Comment(rid(502)),
+                EntryKey::Comment(rid(500)),
+                EntryKey::Thread(rid(13)),
             ]
         );
         assert!(sel.omitted.is_empty());
@@ -1016,14 +1023,15 @@ mod tests {
     #[test]
     fn the_thread_asked_in_is_its_history_and_not_repeated() {
         let archive = discussion();
+        let asked = rid(10);
         let sel = select(
             &archive,
             Some(&anchor("src/sync.rs", 190, 190)),
-            Some(10),
+            Some(&asked),
             MAX_DISCUSSION_CHARS,
         );
-        assert!(!sel.shown.contains(&EntryKey::Thread(10)));
-        assert!(!sel.omitted.contains(&EntryKey::Thread(10)));
+        assert!(!sel.shown.contains(&EntryKey::Thread(asked.clone())));
+        assert!(!sel.omitted.contains(&EntryKey::Thread(asked.clone())));
         assert!(
             sel.text.starts_with(OTHER_HEADER),
             "asked-in thread should label other discussion as background context:\n{}",
@@ -1046,7 +1054,7 @@ mod tests {
         let tight = select(
             &archive,
             Some(&anchor("src/sync.rs", 190, 190)),
-            Some(10),
+            Some(&asked),
             budget,
         );
         assert!(!tight.shown.is_empty() && !tight.omitted.is_empty());
@@ -1089,7 +1097,7 @@ mod tests {
             assert!(!sel.shown.is_empty());
             assert_eq!(sel.shown.len() + sel.omitted.len(), 200);
             // Newest first to fill.
-            assert_eq!(sel.shown.iter().max(), Some(&EntryKey::Comment(1_199)));
+            assert_eq!(sel.shown.iter().max(), Some(&EntryKey::Comment(rid(1_199))));
             assert!(sel.text.contains("Not shown above, most relevant first:"));
             assert!(sel.text.contains(&format!(
                 "and {} more in INDEX.md",
@@ -1108,8 +1116,8 @@ mod tests {
             ..Default::default()
         };
         let sel = select(&archive, None, None, 800);
-        assert_eq!(sel.shown, [EntryKey::Comment(1)]);
-        assert_eq!(sel.omitted, [EntryKey::Comment(2)]);
+        assert_eq!(sel.shown, [EntryKey::Comment(rid(1))]);
+        assert_eq!(sel.omitted, [EntryKey::Comment(rid(2))]);
         assert!(sel
             .text
             .contains("conversation · dave · 2026-09-16 · conversation.md#c2"));
@@ -1119,8 +1127,8 @@ mod tests {
     fn a_reviewer_s_verdict_survives_a_later_empty_review() {
         let archive = discussion();
         let sel = select(&archive, None, None, MAX_DISCUSSION_CHARS);
-        assert!(sel.shown.contains(&EntryKey::Review(90)));
-        assert!(!sel.shown.contains(&EntryKey::Review(91)));
+        assert!(sel.shown.contains(&EntryKey::Review(rid(90))));
+        assert!(!sel.shown.contains(&EntryKey::Review(rid(91))));
     }
 
     #[test]
@@ -1177,8 +1185,9 @@ mod tests {
     #[test]
     fn a_session_from_before_knows_only_its_thread() {
         let archive = discussion();
-        let previous = Manifest::of_replies(&archive, &[10]);
-        let text = since(&archive, &previous, None, Some(10)).unwrap();
+        let asked = rid(10);
+        let previous = Manifest::of_replies(&archive, std::slice::from_ref(&asked));
+        let text = since(&archive, &previous, None, Some(&asked)).unwrap();
         assert!(!text.contains("reply by"));
         assert!(text.contains("review by alice, changes requested"));
         assert!(text.contains("Checks: clippy failing, test passing"));
@@ -1215,7 +1224,8 @@ mod tests {
         after: &DiscussionArchive,
         asked_in: Option<u64>,
     ) -> Option<String> {
-        since(after, &Manifest::of(before), None, asked_in)
+        let asked = asked_in.map(rid);
+        since(after, &Manifest::of(before), None, asked.as_ref())
     }
 
     #[test]

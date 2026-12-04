@@ -677,8 +677,8 @@ enum Freshness {
 struct PrivateThread {
     id: String,
     anchor: Option<Anchor>,
-    /// The GitHub thread it is under, by its first comment's id.
-    under: Option<u64>,
+    /// The remote thread it is under, by its first comment's id.
+    under: Option<perch_core::RemoteId>,
     messages: Vec<CommentMessage>,
 }
 
@@ -1016,7 +1016,7 @@ fn gather_item(
             under: thread
                 .remote
                 .as_ref()
-                .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id))
+                .map(|r| r.root_comment_id.clone())
                 .filter(|_| thread.origin == ThreadOrigin::Remote),
             messages: thread.messages,
         });
@@ -1085,10 +1085,7 @@ fn private_followups(
             private_threads.push(PrivateThread {
                 id: thread.id.clone(),
                 anchor: thread.anchor.clone(),
-                under: thread
-                    .remote
-                    .as_ref()
-                    .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id)),
+                under: thread.remote.as_ref().map(|r| r.root_comment_id.clone()),
                 messages,
             });
         }
@@ -1186,10 +1183,10 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
             .filter(|t| {
                 filter.is_none_or(|f| f.matches(&t.path, t.start_line, t.line, t.side == "left"))
             })
-            .map(|t| EntryKey::Thread(t.root_id))
+            .map(|t| EntryKey::Thread(t.root_id.clone()))
             .collect();
         if filter.is_some() {
-            let keep: HashSet<String> = threads.iter().map(|key| key.file()).collect();
+            let keep: HashSet<String> = threads.iter().map(EntryKey::file).collect();
             discussion.retain(|name, _| keep.contains(name));
         }
         let mut sections = vec![("Threads on the diff", threads)];
@@ -1201,7 +1198,7 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
                     archive
                         .reviews
                         .iter()
-                        .map(|r| EntryKey::Review(r.post.id))
+                        .map(|r| EntryKey::Review(r.post.id.clone()))
                         .collect(),
                 ),
             );
@@ -1210,7 +1207,7 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
                 archive
                     .comments
                     .iter()
-                    .map(|c| EntryKey::Comment(c.id))
+                    .map(|c| EntryKey::Comment(c.id.clone()))
                     .collect(),
             ));
         }
@@ -1221,7 +1218,7 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
                 writeln!(index, "None.").unwrap();
             }
             for key in keys {
-                if let Some(line) = files::index_line(archive, key) {
+                if let Some(line) = files::index_line(archive, &key) {
                     writeln!(index, "- {line}").unwrap();
                 }
             }
@@ -1631,11 +1628,7 @@ fn draft_place(draft: &DraftRow) -> String {
         .as_ref()
         .map(|a| format!(" on `{}`", text_line(&a.label())))
         .unwrap_or_default();
-    match draft
-        .thread_remote_id
-        .as_ref()
-        .and_then(crate::context::remote_numeric_id)
-    {
+    match &draft.thread_remote_id {
         Some(root) => format!("reply in {}{lines}", files::thread_file(root)),
         None if lines.is_empty() => "a comment".to_string(),
         None => format!("new thread{lines}"),
@@ -1754,7 +1747,7 @@ fn private_place(thread: &PrivateThread) -> String {
         .anchor
         .as_ref()
         .map(|a| format!("on `{}`", text_line(&a.label())));
-    match (thread.under, lines) {
+    match (&thread.under, lines) {
         (Some(root), Some(lines)) => format!("{lines}, under {}", files::thread_file(root)),
         (Some(root), None) => format!("under {}", files::thread_file(root)),
         (None, Some(lines)) => lines,

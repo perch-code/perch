@@ -3588,6 +3588,7 @@ name = "perch-knowledge"
 version = "0.13.0"
 dependencies = [
  "jiff",
+ "perch-core",
  "pulldown-cmark",
  "pulldown-cmark-to-cmark",
  "rustix 1.1.5",

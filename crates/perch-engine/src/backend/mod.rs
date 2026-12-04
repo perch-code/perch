@@ -13432,6 +13432,10 @@ async fn submit_open_pull_request_review(
 /// A draft is on GitHub as `comment`; the cache says so. A cache that
 /// cannot is a warning: the comment is up, and the next refresh lists it
 /// beside the draft rather than losing either.
+fn handle_numeric_id(id: &perch_core::RemoteId) -> Option<u64> {
+    id.as_str().rsplit(':').next()?.parse().ok()
+}
+
 fn draft_handle(
     subject: &perch_core::SubjectKey,
     draft: &DraftRow,
@@ -13441,10 +13445,7 @@ fn draft_handle(
             subject: subject.clone(),
             discussion_id: draft.thread_remote_id.clone(),
             handle: draft.thread_reply_handle.clone(),
-            root_comment_id: draft
-                .thread_remote_id
-                .as_ref()
-                .and_then(crate::context::remote_numeric_id),
+            root_comment_id: draft.thread_remote_id.as_ref().and_then(handle_numeric_id),
         }
     })
 }
@@ -14623,7 +14624,7 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
         root_comment_id: thread
             .remote
             .as_ref()
-            .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id)),
+            .and_then(|r| handle_numeric_id(&r.root_comment_id)),
     };
     let resolved = match forge.set_discussion_resolved(&handle, resolve).await {
         Ok(resolved) => resolved,
@@ -14843,7 +14844,7 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
         subject,
         discussion_id: Some(remote.id.clone()),
         handle: Some(remote.reply_handle.clone()),
-        root_comment_id: crate::context::remote_numeric_id(&remote.root_comment_id),
+        root_comment_id: handle_numeric_id(&remote.root_comment_id),
     };
     let posted = match forge.reply_to_discussion(&handle, body).await {
         Ok(p) => p,
@@ -21483,10 +21484,7 @@ async fn ask_as(
     // run's own, and what fits of it in the prompt. A follow-up that
     // resumes a session is told only what changed since the run it
     // continues.
-    let asked_in = thread
-        .remote
-        .as_ref()
-        .and_then(|r| crate::context::remote_numeric_id(&r.root_comment_id));
+    let asked_in = thread.remote.as_ref().map(|r| &r.root_comment_id);
     let archive = discussion_archive(
         ctx,
         &item_id,
@@ -22491,13 +22489,9 @@ fn previous_manifest(
                     .position(|m| m.run.as_ref().is_some_and(|r| r.id == run.id))
             })
             .unwrap_or(thread.messages.len());
-        let seen: Vec<u64> = thread.messages[..answered]
+        let seen: Vec<perch_core::RemoteId> = thread.messages[..answered]
             .iter()
-            .filter_map(|m| {
-                m.remote_id
-                    .as_ref()
-                    .and_then(crate::context::remote_numeric_id)
-            })
+            .filter_map(|m| m.remote_id.clone())
             .collect();
         perch_knowledge::discussion::Manifest::of_replies(archive, &seen)
     })

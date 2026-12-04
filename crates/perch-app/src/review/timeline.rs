@@ -335,13 +335,10 @@ fn cut(line: &str) -> String {
     line.chars().take(FIRST_LINE_CHARS).collect()
 }
 
-/// A comment's opaque handle or qualified remote ID, excluding empty strings,
-/// REST fallback placeholders, and bare numeric database IDs.
+/// A comment's opaque handle or qualified remote ID, excluding empty strings
+/// and bare numeric database IDs.
 fn comment_node(identity: &str) -> Option<&str> {
-    (!identity.is_empty()
-        && !identity.starts_with("gh:rest:")
-        && !identity.bytes().all(|b| b.is_ascii_digit()))
-    .then_some(identity)
+    (!identity.is_empty() && !identity.bytes().all(|b| b.is_ascii_digit())).then_some(identity)
 }
 
 /// The cards for one item, sorted. A pull request's description comes
