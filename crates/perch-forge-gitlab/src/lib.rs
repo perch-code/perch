@@ -111,14 +111,12 @@ impl GitLabForge {
                 (http::header::AUTHORIZATION, format!("Bearer {token}"))
             }
         }));
-        let graphql = config
-            .connection
-            .graphql_url
-            .clone()
-            .unwrap_or_else(|| match api_base.strip_suffix("/api/v4") {
+        let graphql = config.connection.graphql_url.clone().unwrap_or_else(|| {
+            match api_base.strip_suffix("/api/v4") {
                 Some(base) => format!("{base}/api/graphql"),
                 None => format!("{}/api/graphql", urls.web_base()),
-            });
+            }
+        });
         let http = HttpClient::new(config, auth, &[&urls.web_base(), &api_base, &graphql])?
             .restrict_to_base_paths();
         Ok(Self {

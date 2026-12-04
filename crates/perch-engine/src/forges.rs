@@ -396,7 +396,11 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.public_auth_provider(), Some("public"));
         let client = cfg.to_client_config();
-        assert!(client.forge.providers["work"].connection.auth.token.is_none());
+        assert!(client.forge.providers["work"]
+            .connection
+            .auth
+            .token
+            .is_none());
         let providers = cfg.resolved_forges();
         let routes = perch_core::ForgeRoutes::new(&providers, &cfg);
         let wire_routes: perch_core::ForgeRoutes =

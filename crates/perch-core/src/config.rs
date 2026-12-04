@@ -319,8 +319,6 @@ pub struct RawForgeSection {
 /// `[forge]` configuration table, mirroring `[agent]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForgeSection {
-    /// Optional default forge provider id when omitted.
-    pub default_provider: Option<String>,
     /// Keyed `[forge.providers.<id>]` entries, e.g. `[forge.providers.work-gitlab]`.
     pub providers: BTreeMap<String, ForgeProviderConfig>,
     /// Invalid explicit declarations still reserve their identity and host.
@@ -765,7 +763,6 @@ impl RawAgentConfig {
             models: self.models,
             max_concurrent_runs: self.max_concurrent_runs,
             sandbox: self.sandbox,
-            default_provider: self.default_provider,
             summary_provider: self.summary_provider,
             env_passthrough: self.env_passthrough,
             env: self.env,
@@ -1026,9 +1023,6 @@ pub struct AgentConfig {
     /// backstop, and every command a Work run wants is a request.
     #[serde(default = "default_sandbox")]
     pub sandbox: bool,
-    /// Optional default provider id under `[agent.providers.<id>]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_provider: Option<String>,
     /// CLI for automatic PR and issue description rewrites. When unset, discover the backend by model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_provider: Option<String>,
@@ -1070,7 +1064,6 @@ impl std::fmt::Debug for AgentConfig {
             .field("models", &self.models)
             .field("max_concurrent_runs", &self.max_concurrent_runs)
             .field("sandbox", &self.sandbox)
-            .field("default_provider", &self.default_provider)
             .field("summary_provider", &self.summary_provider)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
@@ -1347,7 +1340,6 @@ impl Default for AgentConfig {
             models: default_models(),
             max_concurrent_runs: default_max_concurrent_runs(),
             sandbox: default_sandbox(),
-            default_provider: None,
             summary_provider: None,
             env_passthrough: Vec::new(),
             env: BTreeMap::new(),
@@ -2949,13 +2941,24 @@ impl RawConfig {
         let mut warnings = Vec::new();
         let raw_repos = self.repo;
         let raw_forge = self.forge;
+        if raw_forge.default_provider.is_some() {
+            warnings.push(
+                "config.toml: [forge] default_provider is deprecated and ignored; set default = true on a [forge.providers.<id>] entry instead"
+                    .to_string(),
+            );
+        }
+        if self.agent.default_provider.is_some() {
+            warnings.push(
+                "config.toml: [agent] default_provider is deprecated and ignored; configure a backend under [agent], [agent.codex], [agent.gemini], or [agent.opencode]"
+                    .to_string(),
+            );
+        }
         let mut config = Config {
             token: self.token,
             poll_interval_secs: self.poll_interval_secs,
             agent: self.agent.into_agent(),
             github_host: self.github_host,
             forge: ForgeSection {
-                default_provider: raw_forge.default_provider,
                 providers: raw_forge.providers,
                 ..ForgeSection::default()
             },
@@ -3435,11 +3438,7 @@ fn validate_repo_entry(
         ));
         return;
     }
-    if r.github.is_none()
-        && r.forge.is_none()
-        && r.root.is_some()
-        && r.local_key().is_none()
-    {
+    if r.github.is_none() && r.forge.is_none() && r.root.is_some() && r.local_key().is_none() {
         let rejected = r.name.take();
         let fallback = r.display_name();
         let reason = match rejected {
@@ -3479,8 +3478,8 @@ fn validate_repo_entry(
     }
     let root = r.root_path();
     let label = r.label();
-    r.work.write.retain(|entry| {
-        match refused_write(&expand_home(entry), root.as_deref()) {
+    r.work.write.retain(
+        |entry| match refused_write(&expand_home(entry), root.as_deref()) {
             Some(why) => {
                 warnings.push(format!(
                     "config.toml: {label} [repo.work] write = {entry:?} was left out: {why}"
@@ -3488,8 +3487,8 @@ fn validate_repo_entry(
                 false
             }
             None => true,
-        }
-    });
+        },
+    );
     kept.push(r);
 }
 
@@ -3886,14 +3885,10 @@ network = ["index.crates.io"]
         assert_eq!(work.network, ["index.crates.io"]);
         assert_eq!(warnings.len(), 5, "{warnings:?}");
         assert!(
-            warnings[0]
-                .contains("write = \"~\" was left out: it is or holds the home directory"),
+            warnings[0].contains("write = \"~\" was left out: it is or holds the home directory"),
             "{warnings:?}"
         );
-        assert!(
-            warnings[2].contains("/srv/notes/.git"),
-            "{warnings:?}"
-        );
+        assert!(warnings[2].contains("/srv/notes/.git"), "{warnings:?}");
     }
 
     #[test]
@@ -3985,16 +3980,20 @@ network = ["index.crates.io"]
         let c = Config::parse("").unwrap();
         assert_eq!(c.display, DisplayConfig::default());
         assert_eq!((c.display.zoom, c.display.code_font_size), (1.0, 12.0));
-        let LoadedConfig { config: c, warnings } =
-            Config::parse_loaded("[display]\nzoom = 1.25\ncode_font_size = 14").unwrap();
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded("[display]\nzoom = 1.25\ncode_font_size = 14").unwrap();
         assert_eq!((c.display.zoom, c.display.code_font_size), (1.25, 14.0));
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
     fn display_settings_out_of_range_are_held_to_it_with_a_warning() {
-        let LoadedConfig { config: c, warnings } =
-            Config::parse_loaded("[display]\nzoom = 5.0\ncode_font_size = 13.4").unwrap();
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded("[display]\nzoom = 5.0\ncode_font_size = 13.4").unwrap();
         assert_eq!((c.display.zoom, c.display.code_font_size), (2.0, 13.0));
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(
@@ -4002,8 +4001,10 @@ network = ["index.crates.io"]
             "{}",
             warnings[0]
         );
-        let LoadedConfig { config: c, warnings } =
-            Config::parse_loaded("[display]\ncode_font_size = 4").unwrap();
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded("[display]\ncode_font_size = 4").unwrap();
         assert_eq!(c.display.code_font_size, 8.0);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
@@ -4151,7 +4152,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_declared_repository_is_known_by_its_identity_whatever_the_case() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -4181,7 +4185,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_repository_parses_with_and_without_a_root() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "criccomini/perch"
@@ -4206,7 +4213,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_old_roots_list_reads_as_its_first_root() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             roots = ["~/Code/notes"]
@@ -4242,7 +4252,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_name_defaults_to_the_repo_half_of_github() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -4277,7 +4290,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_root_only_entry_is_named_after_its_root() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             root = "~/Code/notes"
@@ -4510,7 +4526,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_old_project_key_refuses_the_file_and_names_the_new_one() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             poll_interval_secs = 5
 
@@ -4544,7 +4563,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_github_that_is_not_owner_and_repo_is_skipped_with_a_warning() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb"
@@ -4586,7 +4608,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_repeated_github_is_skipped_with_a_warning_naming_both() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -4641,7 +4666,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn a_repeated_name_is_skipped_with_a_warning_naming_both() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "slatedb/slatedb"
@@ -4708,7 +4736,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn the_local_owner_in_github_is_skipped_with_a_warning() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             github = "local/notes"
@@ -4749,7 +4780,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn an_entry_with_neither_github_nor_root_is_skipped_with_a_warning() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             name = "notes"
@@ -4786,7 +4820,10 @@ network = ["index.crates.io"]
 
     #[test]
     fn an_old_name_with_a_slash_is_read_as_github_with_a_notice() {
-        let LoadedConfig { config: c, warnings } = Config::parse_loaded(
+        let LoadedConfig {
+            config: c,
+            warnings,
+        } = Config::parse_loaded(
             r#"
             [[repo]]
             name = "slatedb/slatedb"
@@ -4957,7 +4994,11 @@ identity = "someone/else"
         )
         .unwrap();
 
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("[forge] default_provider"),
+            "{warnings:?}"
+        );
         let forges = config.resolved_forges();
         assert_eq!(forges.len(), 2);
         assert_eq!(forges[0].connection.host, "github.com");
@@ -5171,7 +5212,10 @@ identity = "someone/else"
         )
         .unwrap();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert_eq!(config.forge_by_id("PRIMARY").unwrap().routing.owners, ["org"]);
+        assert_eq!(
+            config.forge_by_id("PRIMARY").unwrap().routing.owners,
+            ["org"]
+        );
         assert!(config.forge_by_id("second").is_some());
         assert!(config.forge_by_id("third").is_none());
         assert!(config.forge_by_id("zdefault").is_none());
@@ -5452,16 +5496,15 @@ identity = "someone/else"
         )
         .unwrap();
 
-        assert_eq!(warnings.len(), 3);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings
+            .iter()
+            .any(|s| s.contains("[agent] default_provider")));
         assert!(warnings.iter().any(|s| s.contains("acp")));
         assert!(warnings.iter().any(|s| s.contains("http_openai")));
         assert!(warnings
             .iter()
             .any(|s| s.contains("summary_provider") && s.contains("corp-http")));
-        assert_eq!(
-            config.agent.default_provider.as_deref(),
-            Some("claude-corp")
-        );
         assert_eq!(config.agent.summary_provider.as_deref(), Some("corp-http"));
         assert_eq!(config.agent.env_passthrough, vec!["CF_AIG_TOKEN"]);
         assert_eq!(
@@ -5528,10 +5571,7 @@ identity = "someone/else"
         let raw_debug = format!("{raw:?}");
         let cfg_debug = format!("{config:?}");
         let agent_debug = format!("{:?}", config.agent);
-        let auth_debug = format!(
-            "{:?}",
-            config.forge.providers["lab"].connection.auth
-        );
+        let auth_debug = format!("{:?}", config.forge.providers["lab"].connection.auth);
         for secret in secrets {
             assert!(!raw_debug.contains(secret), "raw leaked {secret}");
             assert!(!cfg_debug.contains(secret), "config leaked {secret}");
@@ -5558,7 +5598,12 @@ identity = "someone/else"
         assert_eq!(lab.connection.auth.token_env, ["LAB_TOKEN"]);
         assert_eq!(lab.connection.auth.token_command, ["glab", "auth", "token"]);
         assert_eq!(
-            lab.connection.access.as_ref().unwrap().header_name.as_deref(),
+            lab.connection
+                .access
+                .as_ref()
+                .unwrap()
+                .header_name
+                .as_deref(),
             Some("cf-access")
         );
     }

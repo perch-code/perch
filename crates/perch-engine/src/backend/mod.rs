@@ -17511,12 +17511,7 @@ impl NotificationRoutes {
     fn new(config: &Config) -> Self {
         let providers = config.resolved_forges();
         let mut public = providers.iter().filter(|f| {
-            crate::forges::uses_public_session(
-                config,
-                f.connection.kind,
-                &f.connection.host,
-                &f.id,
-            )
+            crate::forges::uses_public_session(config, f.connection.kind, &f.connection.host, &f.id)
         });
         let ambient = public
             .next()
@@ -17623,13 +17618,17 @@ impl NotificationRoutes {
                 if thread.is_some() {
                     return None;
                 }
-                let mut candidates = previous.providers.iter().filter(|p| match p.connection.kind {
-                    perch_core::ForgeKind::GitLab => id.starts_with("gl:todo:"),
-                    perch_core::ForgeKind::GitHub => {
-                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
-                    }
-                    _ => false,
-                });
+                let mut candidates =
+                    previous
+                        .providers
+                        .iter()
+                        .filter(|p| match p.connection.kind {
+                            perch_core::ForgeKind::GitLab => id.starts_with("gl:todo:"),
+                            perch_core::ForgeKind::GitHub => {
+                                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                            }
+                            _ => false,
+                        });
                 let first = candidates.next()?;
                 candidates.next().is_none().then_some(first.id.as_str())
             };

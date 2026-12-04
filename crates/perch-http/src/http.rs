@@ -181,11 +181,9 @@ impl HttpClient {
         trusted_urls: &[&str],
     ) -> Result<Self, HttpError> {
         let tokens = TokenProvider::new(config.id.clone(), config.connection.auth.clone());
-        let access = config
-            .connection
-            .access
-            .clone()
-            .map(|access| AccessHeaderProvider::new(config.id.clone(), &config.connection.host, access));
+        let access = config.connection.access.clone().map(|access| {
+            AccessHeaderProvider::new(config.id.clone(), &config.connection.host, access)
+        });
         Self::with_providers(
             config.id.as_str(),
             &config.connection.host,

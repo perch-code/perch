@@ -150,9 +150,11 @@ pub fn repo_source_for(
     let providers = config.resolved_forges();
     // A port in a configured web authority looks like an scp path.
     // Try canonical identities before interpreting remote URLs.
-    let qualified = RepoKey::parse_canonical(typed)
-        .ok()
-        .filter(|key| providers.iter().any(|provider| provider.connection.host == key.host()));
+    let qualified = RepoKey::parse_canonical(typed).ok().filter(|key| {
+        providers
+            .iter()
+            .any(|provider| provider.connection.host == key.host())
+    });
     let explicit = if qualified.is_some() || typed.contains("://") {
         None
     } else {
@@ -619,10 +621,6 @@ web_base_path = "/dev"
 
         assert_eq!(config.declared(), ["them/project"]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("already declares"),
-            "{}",
-            warnings[0]
-        );
+        assert!(warnings[0].contains("already declares"), "{}", warnings[0]);
     }
 }

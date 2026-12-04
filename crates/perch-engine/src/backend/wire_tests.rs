@@ -272,7 +272,10 @@ fn what_discovery_found_reaches_a_window_across_the_wire() {
         "hidden-cmd-secret",
         "hidden-codex-secret",
     ] {
-        assert!(!wire_json.contains(secret), "wire leaked {secret}: {wire_json}");
+        assert!(
+            !wire_json.contains(secret),
+            "wire leaked {secret}: {wire_json}"
+        );
     }
     let Event::AgentConfig(agent) = round_trip(&event) else {
         panic!("not agent config");
@@ -317,7 +320,10 @@ fn the_token_stays_with_the_engine() {
     });
     let json = serde_json::to_string(&settings).unwrap();
     for secret in ["ghp_secret", "agent-secret-value", "glpat_provider_secret"] {
-        assert!(!json.contains(secret), "settings wire leaked {secret}: {json}");
+        assert!(
+            !json.contains(secret),
+            "settings wire leaked {secret}: {json}"
+        );
     }
     let Event::Settings(SettingsFile {
         config: Some(back), ..
@@ -332,8 +338,13 @@ fn the_token_stays_with_the_engine() {
 
     // ForgeSnapshot carries routes and plain_http cleanly over the wire.
     let mut http_config = config.clone();
-    http_config.forge.providers.get_mut("lab").unwrap().connection.api_url =
-        Some("http://gitlab.example/api/v4".into());
+    http_config
+        .forge
+        .providers
+        .get_mut("lab")
+        .unwrap()
+        .connection
+        .api_url = Some("http://gitlab.example/api/v4".into());
     let providers = http_config.resolved_forges();
     let routes = perch_core::ForgeRoutes::new(&providers, &http_config);
     let summary = perch_forge::ForgeSummary {
@@ -353,13 +364,9 @@ fn the_token_stays_with_the_engine() {
         viewer_identity: None,
     };
     assert!(summary.plain_http);
-    let Event::Forges(round_tripped_forges) =
-        round_trip(&Event::Forges(perch_forge::ForgeSnapshot::new(
-            vec![summary.clone()],
-            Some(routes.clone()),
-            true,
-        )))
-    else {
+    let Event::Forges(round_tripped_forges) = round_trip(&Event::Forges(
+        perch_forge::ForgeSnapshot::new(vec![summary.clone()], Some(routes.clone()), true),
+    )) else {
         panic!("not forges snapshot");
     };
     assert_eq!(round_tripped_forges.summaries, vec![summary]);

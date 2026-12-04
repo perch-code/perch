@@ -428,10 +428,7 @@ pub(super) fn watch(ctx: Ctx, path: PathBuf) {
 /// poll.
 ///
 /// Returns the running config the file now gives and all collected warnings.
-pub(super) async fn take_up_whole_config(
-    ctx: &Ctx,
-    path: &Path,
-) -> Result<LoadedConfig, String> {
+pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<LoadedConfig, String> {
     let held = ctx.settings.clone();
     let _turn = held.turn.lock().await;
     // Before the read, so an edit landing during it is looked at again.
@@ -652,12 +649,7 @@ mod tests {
         assert_eq!(cfg.agent.summary_provider.as_deref(), Some("codex"));
         assert_eq!(cfg.agent.summary_model.as_deref(), Some("team-model"));
         assert_eq!(cfg.agent.summary_effort.as_deref(), Some("high"));
-        let ui = SettingsFile::read(
-            &path,
-            &std::fs::read_to_string(&path).unwrap(),
-            &cfg,
-            &[],
-        );
+        let ui = SettingsFile::read(&path, &std::fs::read_to_string(&path).unwrap(), &cfg, &[]);
         assert_eq!(
             ui.editable_providers[&ProviderScope::Forge]["lab"]["owners"][0],
             "group"
@@ -905,7 +897,6 @@ printf '{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":%s
         discovered.codex.models = vec!["local-model".into()];
         let mut file: AgentConfig = toml::from_str(
             r#"
-            default_provider = "work"
             summary_provider = "codex"
             summary_model = "local-model"
             summary_effort = "high"
