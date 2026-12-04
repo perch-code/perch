@@ -50,6 +50,34 @@ fn fmt_redacted_env(
     map.finish()
 }
 
+struct RedactedEnvCommands<'a>(&'a BTreeMap<String, Vec<String>>);
+
+impl std::fmt::Debug for RedactedEnvCommands<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (key, argv) in self.0 {
+            if argv.is_empty() {
+                map.entry(key, &(&[] as &[&str]));
+            } else {
+                map.entry(key, &"[redacted]");
+            }
+        }
+        map.finish()
+    }
+}
+
+struct RedactedCommand<'a>(&'a [String]);
+
+impl std::fmt::Debug for RedactedCommand<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            f.debug_list().finish()
+        } else {
+            f.debug_list().entry(&"[redacted]").finish()
+        }
+    }
+}
+
 /// Raw TOML file schema for `config.toml` (`Deserialize`-only, zero derived state).
 #[derive(Clone, Deserialize)]
 pub struct RawConfig {
@@ -195,6 +223,11 @@ pub struct ClientForgeSection {
 }
 
 /// Redacted, settings-safe configuration snapshot sent over the wire to windows.
+///
+/// Omits `Config.token`, `ForgeAuthConfig.token`, and `agent.*.{env,env_commands,providers}`
+/// from wire transport. `ForgeAuthConfig.token_command` and
+/// `ForgeAccessConfig.{header_command,headers_json_command}` are intentionally retained
+/// because the Settings UI edits them (diagnostic feedback exports continue redacting them).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 pub struct ClientConfig {
     #[serde(default = "default_poll_secs")]
@@ -238,6 +271,11 @@ impl Default for ClientConfig {
 impl ClientConfig {
     /// Canonical `RepoKey` for a repository entry under this client snapshot.
     pub fn repo_key(&self, entry: &RepoConfig) -> Option<RepoKey> {
+        if let Some(identity) = entry.identity.as_deref() {
+            if let Ok(key) = RepoKey::parse_identity(identity) {
+                return Some(key);
+            }
+        }
         if let (Some(forge_id), Some(path)) = (&entry.forge, &entry.path) {
             if let Some((_, provider)) = self
                 .forge
@@ -271,10 +309,10 @@ impl ClientConfig {
             }
             return None;
         }
-        if let Some(github) = &entry.github {
-            return RepoKey::github(github).ok();
-        }
-        RepoKey::parse_identity(entry.identity.as_deref()?).ok()
+        entry
+            .github
+            .as_deref()
+            .and_then(|github| RepoKey::github(github).ok())
     }
 }
 
@@ -313,7 +351,67 @@ pub struct RawForgeSection {
     #[serde(default)]
     pub default_provider: Option<String>,
     #[serde(default)]
-    pub providers: BTreeMap<String, ForgeProviderConfig>,
+    pub providers: BTreeMap<String, RawForgeProviderConfig>,
+}
+
+/// File-schema `[forge.providers.<id>]` table with flat fields so TOML error
+/// spans point to the offending key instead of the table header.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RawForgeProviderConfig {
+    pub kind: ForgeKind,
+    pub host: String,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_user: Option<String>,
+    #[serde(default)]
+    pub web_base_path: Option<String>,
+    #[serde(default)]
+    pub api_url: Option<String>,
+    #[serde(default)]
+    pub graphql_url: Option<String>,
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub request_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub git_protocol: GitProtocol,
+    #[serde(default)]
+    pub auth: ForgeAuthConfig,
+    #[serde(default)]
+    pub access: Option<ForgeAccessConfig>,
+    #[serde(default)]
+    pub tls: Option<ForgeTlsConfig>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+impl RawForgeProviderConfig {
+    fn into_provider(self) -> ForgeProviderConfig {
+        ForgeProviderConfig {
+            connection: ForgeConnectionConfig {
+                kind: self.kind,
+                host: self.host,
+                ssh_port: self.ssh_port,
+                ssh_user: self.ssh_user,
+                web_base_path: self.web_base_path,
+                api_url: self.api_url,
+                graphql_url: self.graphql_url,
+                connect_timeout_secs: self.connect_timeout_secs,
+                request_timeout_secs: self.request_timeout_secs,
+                git_protocol: self.git_protocol,
+                auth: self.auth,
+                access: self.access,
+                tls: self.tls,
+            },
+            routing: ForgeRouteConfig {
+                owners: self.owners,
+                default: self.default,
+            },
+        }
+    }
 }
 
 /// `[forge]` configuration table, mirroring `[agent]`.
@@ -573,13 +671,13 @@ impl std::fmt::Debug for ForgeAuthConfig {
         f.debug_struct("ForgeAuthConfig")
             .field("basic_username", &self.basic_username)
             .field("token_env", &self.token_env)
-            .field("token_command", &self.token_command)
+            .field("token_command", &RedactedCommand(&self.token_command))
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .finish()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ForgeAccessConfig {
     /// Single header name to attach (paired with `header_command`), e.g. `"cf-access-token"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -596,6 +694,21 @@ pub struct ForgeAccessConfig {
     /// Optional hint shown when the access session expires and needs interactive refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+}
+
+impl std::fmt::Debug for ForgeAccessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgeAccessConfig")
+            .field("header_name", &self.header_name)
+            .field("header_command", &RedactedCommand(&self.header_command))
+            .field(
+                "headers_json_command",
+                &RedactedCommand(&self.headers_json_command),
+            )
+            .field("ttl_secs", &self.ttl_secs)
+            .field("remediation", &self.remediation)
+            .finish()
+    }
 }
 
 fn default_access_ttl_secs() -> u64 {
@@ -742,7 +855,7 @@ impl std::fmt::Debug for RawAgentConfig {
             .field("summary_provider", &self.summary_provider)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .field("codex", &self.codex)
             .field("gemini", &self.gemini)
             .field("opencode", &self.opencode)
@@ -829,7 +942,7 @@ impl std::fmt::Debug for RawCodexConfig {
             .field("sandbox", &self.sandbox)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .finish()
     }
 }
@@ -897,7 +1010,7 @@ impl std::fmt::Debug for RawGeminiConfig {
             .field("sandbox", &self.sandbox)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .finish()
     }
 }
@@ -958,7 +1071,7 @@ impl std::fmt::Debug for RawOpenCodeConfig {
             .field("respect_user_config", &self.respect_user_config)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .finish()
     }
 }
@@ -1067,7 +1180,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("summary_provider", &self.summary_provider)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .field("codex", &self.codex)
             .field("gemini", &self.gemini)
             .field("opencode", &self.opencode)
@@ -1113,7 +1226,7 @@ impl std::fmt::Debug for AgentProviderConfig {
             .field("token_env", &self.token_env)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .finish()
     }
 }
@@ -1171,7 +1284,7 @@ impl std::fmt::Debug for CodexConfig {
             .field("efforts", &self.efforts)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .finish()
     }
 }
@@ -1230,7 +1343,7 @@ impl std::fmt::Debug for GeminiConfig {
             .field("efforts", &self.efforts)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .finish()
     }
 }
@@ -1262,7 +1375,7 @@ impl std::fmt::Debug for OpenCodeConfig {
             .field("respect_user_config", &self.respect_user_config)
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
-            .field("env_commands", &self.env_commands)
+            .field("env_commands", &RedactedEnvCommands(&self.env_commands))
             .finish()
     }
 }
@@ -2943,7 +3056,7 @@ impl RawConfig {
         let raw_forge = self.forge;
         if raw_forge.default_provider.is_some() {
             warnings.push(
-                "config.toml: [forge] default_provider is deprecated and ignored; set default = true on a [forge.providers.<id>] entry instead"
+                "config.toml: [forge] default_provider is deprecated and ignored; set default = true on the forge provider table instead"
                     .to_string(),
             );
         }
@@ -2959,7 +3072,11 @@ impl RawConfig {
             agent: self.agent.into_agent(),
             github_host: self.github_host,
             forge: ForgeSection {
-                providers: raw_forge.providers,
+                providers: raw_forge
+                    .providers
+                    .into_iter()
+                    .map(|(id, p)| (id, p.into_provider()))
+                    .collect(),
                 ..ForgeSection::default()
             },
             clone_root: self.clone_root,
@@ -3086,22 +3203,54 @@ impl Config {
 
     /// Load one repository declaration using the forge definitions from its file.
     pub(crate) fn parse_repo_block(&self, text: &str) -> Option<RepoConfig> {
-        let block: RawRepoBlock = toml::from_str(text).ok()?;
-        let [raw_entry] = block.repo.try_into().ok()?;
         let forges = self.resolved_forges();
+        Self::parse_repo_block_with_skipped(
+            text,
+            &forges,
+            &self.forge.skipped_providers,
+            &BuiltinForgeValidationRules,
+        )
+        .ok()
+    }
+
+    /// Load one repository declaration against explicit forge definitions and validation rules.
+    pub fn parse_repo_block_with(
+        block: &str,
+        forges: &[ForgeConfig],
+        rules: &dyn ForgeValidationRules,
+    ) -> Result<RepoConfig, String> {
+        Self::parse_repo_block_with_skipped(block, forges, &[], rules)
+    }
+
+    fn parse_repo_block_with_skipped(
+        text: &str,
+        forges: &[ForgeConfig],
+        skipped_providers: &[(String, String)],
+        rules: &dyn ForgeValidationRules,
+    ) -> Result<RepoConfig, String> {
+        let block: RawRepoBlock = toml::from_str(text).map_err(|e| e.message().to_string())?;
+        let [raw_entry] = block
+            .repo
+            .try_into()
+            .map_err(|_| "expected a single [[repo]] entry".to_string())?;
         let mut kept = Vec::new();
         let mut warnings = Vec::new();
         validate_repo_entry(
             raw_entry,
-            &forges,
-            &self.forge.skipped_providers,
+            forges,
+            skipped_providers,
             None,
             &mut kept,
-            &BuiltinForgeValidationRules,
+            rules,
             &mut warnings,
         );
-        let [entry] = kept.try_into().ok()?;
-        Some(entry)
+        let [entry] = kept.try_into().map_err(|_| {
+            warnings
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "invalid [[repo]] entry".to_string())
+        })?;
+        Ok(entry)
     }
 
     /// The text of a config file as a config, or one line saying where and
@@ -5535,14 +5684,26 @@ identity = "someone/else"
             [agent.codex.env]
             OPENAI_API_KEY = "codex-secret-value"
 
+            [agent.codex.env_commands]
+            CODEX_HDR = ["echo", "codex-cmd-secret"]
+
             [agent.gemini.env]
             GEMINI_API_KEY = "gemini-secret-value"
+
+            [agent.gemini.env_commands]
+            GEMINI_HDR = ["echo", "gemini-cmd-secret"]
 
             [agent.opencode.env]
             OPENCODE_API_KEY = "opencode-secret-value"
 
+            [agent.opencode.env_commands]
+            OPENCODE_HDR = ["echo", "opencode-cmd-secret"]
+
             [agent.providers.corp.env]
             PROVIDER_KEY = "provider-secret-value"
+
+            [agent.providers.corp.env_commands]
+            PROVIDER_HDR = ["echo", "provider-cmd-secret"]
 
             [forge.providers.lab]
             kind = "gitlab"
@@ -5551,32 +5712,43 @@ identity = "someone/else"
             [forge.providers.lab.auth]
             token = "glpat-forge-secret"
             token_env = ["LAB_TOKEN"]
-            token_command = ["glab", "auth", "token"]
+            token_command = ["glab", "auth", "token", "forge-tok-cmd-arg"]
 
             [forge.providers.lab.access]
             header_name = "cf-access"
-            header_command = ["cloudflared", "access", "token"]
+            header_command = ["cloudflared", "access", "forge-hdr-cmd-arg"]
+            headers_json_command = ["cloudflared", "access", "forge-json-cmd-arg"]
         "#;
         let raw = RawConfig::parse(raw_toml).unwrap();
         let config = Config::parse(raw_toml).unwrap();
         let secrets = [
             "ghp_top_level_secret",
             "agent-secret-value",
+            "cmd-secret",
             "codex-secret-value",
+            "codex-cmd-secret",
             "gemini-secret-value",
+            "gemini-cmd-secret",
             "opencode-secret-value",
+            "opencode-cmd-secret",
             "provider-secret-value",
+            "provider-cmd-secret",
             "glpat-forge-secret",
+            "forge-tok-cmd-arg",
+            "forge-hdr-cmd-arg",
+            "forge-json-cmd-arg",
         ];
         let raw_debug = format!("{raw:?}");
         let cfg_debug = format!("{config:?}");
         let agent_debug = format!("{:?}", config.agent);
         let auth_debug = format!("{:?}", config.forge.providers["lab"].connection.auth);
+        let access_debug = format!("{:?}", config.forge.providers["lab"].connection.access);
         for secret in secrets {
             assert!(!raw_debug.contains(secret), "raw leaked {secret}");
             assert!(!cfg_debug.contains(secret), "config leaked {secret}");
             assert!(!agent_debug.contains(secret), "agent leaked {secret}");
             assert!(!auth_debug.contains(secret), "auth leaked {secret}");
+            assert!(!access_debug.contains(secret), "access leaked {secret}");
         }
 
         let client = config.to_client_config();
@@ -5584,19 +5756,26 @@ identity = "someone/else"
         for secret in [
             "ghp_top_level_secret",
             "agent-secret-value",
-            "codex-secret-value",
-            "gemini-secret-value",
-            "opencode-secret-value",
-            "provider-secret-value",
-            "glpat-forge-secret",
             "cmd-secret",
+            "codex-secret-value",
+            "codex-cmd-secret",
+            "gemini-secret-value",
+            "gemini-cmd-secret",
+            "opencode-secret-value",
+            "opencode-cmd-secret",
+            "provider-secret-value",
+            "provider-cmd-secret",
+            "glpat-forge-secret",
         ] {
             assert!(!json.contains(secret), "client JSON leaked {secret}");
         }
         let lab = &client.forge.providers["lab"];
         assert!(lab.connection.auth.token.is_none());
         assert_eq!(lab.connection.auth.token_env, ["LAB_TOKEN"]);
-        assert_eq!(lab.connection.auth.token_command, ["glab", "auth", "token"]);
+        assert_eq!(
+            lab.connection.auth.token_command,
+            ["glab", "auth", "token", "forge-tok-cmd-arg"]
+        );
         assert_eq!(
             lab.connection
                 .access
@@ -5606,5 +5785,57 @@ identity = "someone/else"
                 .as_deref(),
             Some("cf-access")
         );
+    }
+
+    #[test]
+    fn parse_text_loaded_reports_exact_line_inside_forge_provider_table() {
+        let toml = "\
+[forge.providers.gh]
+kind = \"github\"
+host = \"github.com\"
+default = true
+ssh_port = \"x\"
+";
+        let err = Config::parse_text_loaded(toml).unwrap_err();
+        assert!(
+            err.starts_with("line 5: "),
+            "expected exact line 5 error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_repo_block_with_honors_custom_validation_rules() {
+        struct DenyAllPaths;
+        impl ForgeValidationRules for DenyAllPaths {
+            fn validate_auth(
+                &self,
+                _kind: ForgeKind,
+                _auth: &ForgeAuthConfig,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn validate_repo_path(&self, _kind: ForgeKind, _path: &str) -> bool {
+                false
+            }
+        }
+
+        let config = Config::parse(
+            r#"
+            [forge.providers.lab]
+            kind = "gitlab"
+            host = "gitlab.example"
+        "#,
+        )
+        .unwrap();
+        let forges = config.resolved_forges();
+        let block = r#"
+[[repo]]
+forge = "lab"
+path = "team/repo"
+"#;
+        assert!(
+            Config::parse_repo_block_with(block, &forges, &BuiltinForgeValidationRules).is_ok()
+        );
+        assert!(Config::parse_repo_block_with(block, &forges, &DenyAllPaths).is_err());
     }
 }

@@ -365,13 +365,12 @@ fn the_token_stays_with_the_engine() {
     };
     assert!(summary.plain_http);
     let Event::Forges(round_tripped_forges) = round_trip(&Event::Forges(
-        perch_forge::ForgeSnapshot::new(vec![summary.clone()], Some(routes.clone()), true),
+        perch_forge::ForgeSnapshot::new(vec![summary.clone()], Some(routes.clone())),
     )) else {
         panic!("not forges snapshot");
     };
     assert_eq!(round_tripped_forges.summaries, vec![summary]);
     assert_eq!(round_tripped_forges.routes, Some(routes));
-    assert!(round_tripped_forges.legacy_public);
 
     // A file that doesn't parse because of its token line is said by line
     // number and toml's message, which never quotes the line, so its

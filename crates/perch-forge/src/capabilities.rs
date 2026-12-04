@@ -108,25 +108,15 @@ pub struct ForgeSnapshot {
     pub summaries: Vec<ForgeSummary>,
     #[serde(default)]
     pub routes: Option<perch_core::ForgeRoutes>,
-    #[serde(default)]
-    pub legacy_public: bool,
 }
 
 impl ForgeSnapshot {
-    pub fn new(
-        summaries: Vec<ForgeSummary>,
-        routes: Option<perch_core::ForgeRoutes>,
-        legacy_public: bool,
-    ) -> Self {
-        Self {
-            summaries,
-            routes,
-            legacy_public,
-        }
+    pub fn new(summaries: Vec<ForgeSummary>, routes: Option<perch_core::ForgeRoutes>) -> Self {
+        Self { summaries, routes }
     }
 
     pub fn from_summaries(summaries: Vec<ForgeSummary>) -> Self {
-        Self::new(summaries, None, false)
+        Self::new(summaries, None)
     }
 
     pub fn empty() -> Self {

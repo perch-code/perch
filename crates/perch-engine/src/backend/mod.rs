@@ -7465,7 +7465,6 @@ impl ForgeState {
         let _ = events.send(Event::Forges(perch_forge::ForgeSnapshot::new(
             self.registry.summaries().to_vec(),
             self.registry.routes().cloned(),
-            false,
         )));
     }
 

@@ -2702,7 +2702,7 @@ mod tests {
             ..first.clone()
         };
         app.apply(crate::backend::Event::Forges(
-            perch_forge::ForgeSnapshot::new(vec![first, second], Some(routes), false),
+            perch_forge::ForgeSnapshot::new(vec![first, second], Some(routes)),
         ));
         let issue = ItemSubject::Issue(serde_json::from_value(serde_json::json!({
             "repo":repo,"number":7,"title":"Issue seven","state":"open","updated_at":"2026-10-01T00:00:00Z"

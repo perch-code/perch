@@ -23,7 +23,6 @@ use crate::ui::agents::model::AgentRunSummary;
 pub(crate) struct ForgeRouting {
     summaries: RwSignal<Vec<perch_forge::ForgeSummary>>,
     routes: RwSignal<Option<perch_core::ForgeRoutes>>,
-    legacy_public: RwSignal<bool>,
     known: RwSignal<bool>,
 }
 
@@ -50,8 +49,8 @@ impl ForgeRouting {
 
     fn legacy_public(self, repo: &perch_core::RepoKey) -> bool {
         repo.host() == perch_core::GITHUB_COM
+            && !self.known.get()
             && self.summaries.with(Vec::is_empty)
-            && (!self.known.get() || self.legacy_public.get())
     }
 
     pub(crate) fn kind(self, repo: &perch_core::RepoKey) -> Option<perch_core::ForgeKind> {
@@ -323,7 +322,6 @@ pub struct AppState {
     pub github_hosts: RwSignal<Vec<String>>,
     pub forges: RwSignal<Vec<perch_forge::ForgeSummary>>,
     pub(crate) forge_routes: RwSignal<Option<perch_core::ForgeRoutes>>,
-    forge_legacy_public: RwSignal<bool>,
     forges_known: RwSignal<bool>,
     /// config.toml as the backend last read it, for the Settings page.
     /// `None` until the backend says, or when there is no place for it.
@@ -617,7 +615,6 @@ impl AppState {
             github_hosts: RwSignal::new(vec!["github.com".to_string()]),
             forges: RwSignal::new(Vec::new()),
             forge_routes: RwSignal::new(None),
-            forge_legacy_public: RwSignal::new(false),
             forges_known: RwSignal::new(false),
             settings_file: RwSignal::new(None),
             link: RwSignal::new(None),
@@ -731,7 +728,6 @@ impl AppState {
         copy(self.github_hosts, data.github_hosts);
         copy(self.forges_known, data.forges_known);
         copy(self.forge_routes, data.forge_routes);
-        copy(self.forge_legacy_public, data.forge_legacy_public);
         copy(self.forges, data.forges);
         copy(self.settings_file, data.settings_file);
         copy(self.link, data.link);
@@ -3800,9 +3796,6 @@ impl AppState {
             Event::TrustedServers(trusted) => self.trusted_servers.set(trusted),
             Event::GithubHosts(hosts) => self.github_hosts.set(hosts),
             Event::Forges(snapshot) => {
-                self.forges_known.set(true);
-                self.forge_routes.set(snapshot.routes);
-                self.forge_legacy_public.set(snapshot.legacy_public);
                 self.browse.update(|pages| pages.clear());
                 self.browse_revision
                     .update(|revision| *revision = revision.wrapping_add(1));
@@ -3833,7 +3826,9 @@ impl AppState {
                         )
                     });
                 self.viewer.set(viewer);
+                self.forge_routes.set(snapshot.routes);
                 self.forges.set(snapshot.summaries);
+                self.forges_known.set(true);
             }
             Event::Settings(mut file) => {
                 // A file that doesn't parse leaves Perch on the settings
@@ -4635,7 +4630,6 @@ impl AppState {
         ForgeRouting {
             summaries: self.forges,
             routes: self.forge_routes,
-            legacy_public: self.forge_legacy_public,
             known: self.forges_known,
         }
     }
@@ -5205,7 +5199,6 @@ mod tests {
             app.apply(Event::Forges(perch_forge::ForgeSnapshot::new(
                 vec![account.clone()],
                 Some(routes),
-                false,
             )));
             assert!(app.forge_for_repo(&repo).is_none());
             assert!(app.viewer_for_repo(&repo).is_none());
@@ -5280,7 +5273,6 @@ mod tests {
         app.apply(Event::Forges(perch_forge::ForgeSnapshot::new(
             vec![sibling.clone(), summary("team", Cap::REACTIONS)],
             Some(routes.clone()),
-            false,
         )));
         assert!(reactions.get());
         assert_eq!(state.forge_name(), "GitLab");
@@ -5297,14 +5289,12 @@ mod tests {
         app.apply(Event::Forges(perch_forge::ForgeSnapshot::new(
             vec![sibling.clone(), summary("team", Cap::CI_CHECKS)],
             Some(routes.clone()),
-            false,
         )));
         assert!(!reactions.get());
         assert!(state.supports(Cap::CI_CHECKS));
         app.apply(Event::Forges(perch_forge::ForgeSnapshot::new(
             vec![sibling],
             Some(routes),
-            false,
         )));
         assert!(app.forge_capabilities_for(&repo).is_empty());
         assert!(!state.supports(Cap::CI_CHECKS));
@@ -5358,7 +5348,6 @@ mod tests {
         state.apply(Event::Forges(perch_forge::ForgeSnapshot::new(
             vec![personal.clone(), company.clone()],
             Some(routes),
-            false,
         )));
         for (account, repo, login, bytes) in [
             (personal, "mars/app", "outside", vec![1]),

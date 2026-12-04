@@ -688,4 +688,44 @@ mod tests {
         assert_eq!(f3.kind(), ForgeKind::BitbucketCloud);
         assert_eq!(u3.subject.number, 9);
     }
+
+    #[test]
+    fn build_registry_emits_summary_for_every_non_local_resolved_provider() {
+        let config = Config::parse(
+            r#"
+            [forge.providers.gh-public]
+            kind = "github"
+            host = "github.com"
+
+            [forge.providers.lab-broken]
+            kind = "gitlab"
+            host = "gitlab.example"
+            api_url = "not-a-valid-url"
+
+            [forge.providers.bb-cloud]
+            kind = "bitbucket_cloud"
+            host = "bitbucket.org"
+
+            [forge.providers.notes]
+            kind = "local"
+            host = "local"
+        "#,
+        )
+        .unwrap();
+        let expected_ids: Vec<_> = config
+            .resolved_forges()
+            .into_iter()
+            .filter(|p| p.connection.kind != ForgeKind::Local)
+            .map(|p| p.id)
+            .collect();
+        let (_registry, summaries) = build_registry(&config, None);
+        let summary_ids: Vec<_> = summaries.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(summary_ids, expected_ids);
+        assert!(summaries.iter().any(|s| {
+            s.id.as_str() == "gh-public" && s.auth_status == ForgeAuthStatus::Unconfigured
+        }));
+        assert!(summaries.iter().any(|s| {
+            s.id.as_str() == "lab-broken" && matches!(s.auth_status, ForgeAuthStatus::Error { .. })
+        }));
+    }
 }
