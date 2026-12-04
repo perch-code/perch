@@ -2903,7 +2903,18 @@ impl Config {
 
     /// Host specifications used by `parse_user_repo_input`.
     pub fn host_specs(&self) -> Vec<HostSpec> {
-        host_specs_from_providers(&self.forge.providers, self.github_host.as_deref())
+        let mut specs = Vec::new();
+        for forge in self.resolved_forges() {
+            if forge.connection.kind == ForgeKind::Local {
+                continue;
+            }
+            push_host_spec(
+                &mut specs,
+                &forge.connection.host,
+                matches!(forge.connection.kind, ForgeKind::GitLab),
+            );
+        }
+        specs
     }
 
     /// Whether an identity is one of the `[[repo]]` entries. Declaring one is
@@ -3015,20 +3026,25 @@ impl Config {
     }
 }
 
+fn push_host_spec(specs: &mut Vec<HostSpec>, host: &str, allows_nested_paths: bool) {
+    if let Some(existing) = specs.iter_mut().find(|s| s.host.eq_ignore_ascii_case(host)) {
+        existing.allows_nested_paths |= allows_nested_paths;
+    } else {
+        specs.push(HostSpec::new(
+            host.to_ascii_lowercase(),
+            allows_nested_paths,
+        ));
+    }
+}
+
 fn host_specs_from_providers(
     providers: &BTreeMap<String, ForgeProviderConfig>,
     github_host: Option<&str>,
 ) -> Vec<HostSpec> {
     let mut specs = Vec::new();
     let mut push_host = |host: &str, kind: ForgeKind| {
-        let nested = matches!(kind, ForgeKind::GitLab);
-        if let Some(existing) = specs
-            .iter_mut()
-            .find(|s: &&mut HostSpec| s.host.eq_ignore_ascii_case(host))
-        {
-            existing.allows_nested_paths |= nested;
-        } else {
-            specs.push(HostSpec::new(host.to_ascii_lowercase(), nested));
+        if kind != ForgeKind::Local {
+            push_host_spec(&mut specs, host, matches!(kind, ForgeKind::GitLab));
         }
     };
     let host_declared = |id: &str, host: &str| {
@@ -3173,11 +3189,39 @@ impl RawConfig {
         let hosts = config.host_specs();
         let mut seen = std::collections::HashSet::new();
         for raw in raw_knowledge {
+            let mut repo_warnings = Vec::new();
             let result = validate_knowledge_dir(&raw.dir)
                 .and_then(|()| {
                     raw.repos
                         .as_deref()
-                        .map(|repos| validate_knowledge_repos(repos, &hosts))
+                        .map(|repos| {
+                            if repos.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            let mut valid = Vec::with_capacity(repos.len());
+                            let mut first_error = None;
+                            for entry in repos {
+                                match parse_user_repo_input(entry, &hosts) {
+                                    Ok(key) => valid.push(key),
+                                    Err(err) => {
+                                        let problem = format!(
+                                            "skipped repo {entry:?} ({err})"
+                                        );
+                                        if first_error.is_none() {
+                                            first_error = Some(format!(
+                                                "Use owner/repo for GitHub, host/group/path for another forge, or local/name for a local repository: {entry:?} ({err})"
+                                            ));
+                                        }
+                                        repo_warnings.push(problem);
+                                    }
+                                }
+                            }
+                            if valid.is_empty() {
+                                Err(first_error.unwrap_or_default())
+                            } else {
+                                Ok(valid)
+                            }
+                        })
                         .transpose()
                 })
                 .and_then(|repos| {
@@ -3190,7 +3234,15 @@ impl RawConfig {
                     })
                 });
             match result {
-                Ok(source) => config.knowledge.push(source),
+                Ok(source) => {
+                    for problem in repo_warnings {
+                        warnings.push(format!(
+                            "config.toml: [[knowledge]] dir = {:?} {problem}",
+                            raw.dir
+                        ));
+                    }
+                    config.knowledge.push(source);
+                }
                 Err(problem) => warnings.push(format!(
                     "config.toml: [[knowledge]] dir = {:?} was skipped: {problem}",
                     raw.dir
@@ -3872,6 +3924,24 @@ repos = ["group/sub/project"]
         assert_eq!(gl.warnings.len(), 1, "{:?}", gl.warnings);
         assert_eq!(gl.config.knowledge.len(), 1);
         assert!(gl.config.knowledge[0]
+            .applies_to(&RepoKey::new("gitlab.example", "team/sub/project").unwrap()));
+
+        // Partial valid + unresolvable repo entries keep valid entries and warn on the bad one.
+        let partial = Config::parse_text_loaded(
+            r#"
+[forge.providers.lab]
+kind = "gitlab"
+host = "gitlab.example"
+
+[[knowledge]]
+dir = "mixed"
+repos = ["gitlab.example/team/sub/project", "gone.example/other/repo"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(partial.warnings.len(), 1, "{:?}", partial.warnings);
+        assert_eq!(partial.config.knowledge.len(), 1);
+        assert!(partial.config.knowledge[0]
             .applies_to(&RepoKey::new("gitlab.example", "team/sub/project").unwrap()));
     }
 

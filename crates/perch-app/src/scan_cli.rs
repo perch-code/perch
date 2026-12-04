@@ -50,8 +50,10 @@ async fn scan(args: &[String]) {
         println!(
             "repo {} ({})",
             repo.display_name(),
-            repo.identity()
-                .map_or_else(|| "unresolved".to_string(), |id| id.to_string())
+            repo.identity().map_or_else(
+                || "unresolved".to_string(),
+                |id| id.display_name().to_owned()
+            )
         );
         match root {
             Some(root) => print_root(&git, &root, repo.base.as_deref(), &registry).await,

@@ -655,7 +655,7 @@ fn on_disk(config: &Config, path: Option<&OsStr>, linux: bool) -> Found {
             let name = r
                 .name
                 .clone()
-                .or_else(|| r.identity().map(|id| id.as_str().to_owned()))
+                .or_else(|| r.identity().map(|id| id.display_name().to_owned()))
                 .unwrap_or_else(|| root.clone());
             Some(RepoRoot {
                 name,

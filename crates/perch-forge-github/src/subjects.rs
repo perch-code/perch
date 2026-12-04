@@ -476,7 +476,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                key: perch_core::RepoKey::parse_identity(repo).unwrap(),
+                key: repo.parse::<perch_core::RepoKey>().unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,
@@ -530,7 +530,7 @@ mod tests {
         let look = SubjectLook::of_subjects(
             perch_core::GITHUB_COM,
             &[("A/b", 7), ("github.com/a/B", 8), ("c/d", 9), ("C/D", 10)]
-                .map(|(s, n)| (RepoKey::parse_identity(s).unwrap(), n)),
+                .map(|(s, n)| (s.parse::<RepoKey>().unwrap(), n)),
         )
         .unwrap();
         let query = look.state_query();

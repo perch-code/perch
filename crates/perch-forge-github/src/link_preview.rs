@@ -229,12 +229,13 @@ enum SubjectItem {
 
 fn preview_repo(requested: &perch_core::RepoKey, returned_path: &str) -> Option<String> {
     if returned_path.is_empty() {
-        Some(requested.legacy_full_name())
+        Some(requested.display_name().to_owned())
     } else {
         Some(
             crate::wire::repo_key(requested.host(), returned_path)
                 .ok()?
-                .legacy_full_name(),
+                .display_name()
+                .to_owned(),
         )
     }
 }

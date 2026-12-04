@@ -229,6 +229,8 @@ impl TryFrom<RawRepoKey> for RepoKey {
     }
 }
 
+/// Storage/persisted-identity compatibility parser only; user input must use
+/// [`parse_user_repo_input`].
 impl std::str::FromStr for RepoKey {
     type Err = RepoKeyError;
 
@@ -314,8 +316,7 @@ impl RepoKey {
     /// persisted v43 SQLite blobs and legacy tests; new callers must use
     /// [`RepoKey::new`], [`RepoKey::github`], [`RepoKey::local`], or
     /// [`parse_user_repo_input`].
-    #[doc(hidden)]
-    pub fn parse_identity(raw: &str) -> Result<Self, RepoKeyError> {
+    pub(crate) fn parse_identity(raw: &str) -> Result<Self, RepoKeyError> {
         let (first, rest) = raw
             .split_once('/')
             .ok_or_else(|| RepoKeyError::MissingHost(raw.to_owned()))?;
@@ -324,11 +325,6 @@ impl RepoKey {
         } else {
             Self::github(raw)
         }
-    }
-
-    /// The historical full-name spelling stored by older clients and caches.
-    pub fn legacy_full_name(&self) -> String {
-        self.display_name().to_owned()
     }
 
     /// Public GitHub slugs retain their familiar spelling. Other hosts and
@@ -419,7 +415,7 @@ fn valid_dns_label(label: &str) -> bool {
 /// Parse user-supplied repository input (`owner/repo`, `<host>/<path>`, or
 /// `local/<name>`) against the configured forge `hosts`.
 ///
-/// Unlike [`RepoKey::parse_identity`], this function is fail-closed:
+/// Unlike `RepoKey::parse_identity`, this function is fail-closed:
 /// - An explicit host (appearing in a `>= 3`-segment input or a host-like
 ///   head containing `.`, `:`, or `[`) MUST match one of `hosts`
 ///   (case-insensitive after host normalization). It never silently treats
@@ -1073,20 +1069,20 @@ mod tests {
         let lowercase = RepoKey::parse_canonical("gitlab/group.sub/app").unwrap();
         assert_eq!(key.canonical(), lowercase.canonical());
         assert_eq!(key.fs_slug(), lowercase.fs_slug());
-        assert_eq!(key.legacy_full_name(), "gitlab/Group.Sub/App");
+        assert_eq!(key.display_name(), "gitlab/Group.Sub/App");
         assert_eq!(serde_json::to_value(&key).unwrap(), "gitlab/Group.Sub/App");
         assert_eq!(HashSet::from([key.clone(), lowercase.clone()]).len(), 1);
         assert_eq!(BTreeSet::from([key, lowercase]).len(), 1);
         assert_eq!(
             RepoKey::parse_identity("Owner.With.Dots/App")
                 .unwrap()
-                .legacy_full_name(),
+                .display_name(),
             "Owner.With.Dots/App"
         );
         assert!(RepoKey::parse_identity("LOCAL/Notes").unwrap().is_local());
         let hosted = RepoKey::github("Local/Notes").unwrap();
         assert_eq!(
-            RepoKey::parse_identity(&hosted.legacy_full_name()).unwrap(),
+            RepoKey::parse_identity(hosted.display_name()).unwrap(),
             hosted
         );
         for (host, path) in [

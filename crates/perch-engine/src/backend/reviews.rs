@@ -1274,6 +1274,10 @@ async fn execute_attempt(
     {
         super::run_external_knowledge_dirs(ctx, &repo, backend, &checkout, &read_dirs, None).await
     } else {
+        tracing::warn!(
+            source_repository = %captured.manifest.range.source_repository,
+            "skipping external knowledge dirs for unparseable source_repository"
+        );
         Vec::new()
     };
     let spec = perch_agent::ReviewSpec {

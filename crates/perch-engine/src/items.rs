@@ -638,8 +638,7 @@ impl ItemFilters {
                     Ok(None)
                 } else {
                     let raw = decode_meta_value(value).ok_or_else(bad)?;
-                    let key = raw.parse::<RepoKey>().map_err(|_| bad())?;
-                    Ok(Some(key))
+                    Ok(raw.parse::<RepoKey>().ok())
                 }
             };
             let flag = || parse_flag(value).ok_or_else(bad);
@@ -2203,6 +2202,12 @@ mod tests {
                 "{setting}"
             );
         }
+        let ignored_repo =
+            ItemFilters::parse("tab=inbox;repository=bogus;query=keep;closed=1").unwrap();
+        assert_eq!(ignored_repo.tab, SidebarTab::Inbox);
+        assert_eq!(ignored_repo.repository, None);
+        assert_eq!(ignored_repo.query, "keep");
+        assert_eq!(ignored_repo.browse.state, StateFilter::Closed);
     }
 
     #[test]

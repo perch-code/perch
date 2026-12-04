@@ -65,7 +65,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// discussion/review/change-request/browse capability flags), `Event::AgentConfig` redacts secrets,
 /// and wire repository identities (`Event::Repos`, `Event::RepositoryAdded`, `Event::Grants`,
 /// `Event::Bases`, `Event::TrustedServers`, `Command::{RemoveRepository,ListGrants,RevokeGrants,ListBases,TrustServerInRepo}`,
-/// `NewWork`, `ApprovalsTable`, `KnowledgeSource`, `Setting::Repo`) carry typed `RepoKey`.
+/// `NewWork`, `ApprovalsTable`, `KnowledgeSource`, `Setting::Repo`) carry typed `RepoKey`,
+/// and `Event::Avatar` carries `is_app_avatar: bool`.
 pub const PROTOCOL: u32 = 25;
 
 /// The version of Perch this is, as each side names itself.

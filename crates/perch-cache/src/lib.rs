@@ -5685,18 +5685,18 @@ impl Cache {
         let mut stmt = self
             .conn
             .prepare("SELECT repo, server FROM repo_lsp_trust ORDER BY repo, server")?;
-        let rows = stmt.query_map([], |r| {
-            let raw: String = r.get(0)?;
-            let repo = raw.parse::<RepoKey>().map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-            Ok((repo, r.get(1)?))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw, server) = row?;
+            match raw.parse::<RepoKey>() {
+                Ok(repo) => out.push((repo, server)),
+                Err(error) => {
+                    tracing::warn!(repo = %raw, %error, "skipping corrupt repo_lsp_trust row")
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Trust the language server named `server` on everything in `repo`
@@ -5847,12 +5847,13 @@ impl Cache {
             .optional()?;
         self.conn
             .execute("DELETE FROM work_grants WHERE id = ?1", params![id])?;
-        repo.map(|raw| {
-            raw.parse::<RepoKey>().map_err(|error| {
-                CacheError::Corrupt(format!("invalid repository key {raw:?}: {error}"))
-            })
-        })
-        .transpose()
+        Ok(repo.and_then(|raw| match raw.parse::<RepoKey>() {
+            Ok(key) => Some(key),
+            Err(error) => {
+                tracing::warn!(repo = %raw, %error, "deleted grant with corrupt repository key");
+                None
+            }
+        }))
     }
 
     /// Take back every grant a repository has, whatever the case of its

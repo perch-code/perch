@@ -19349,7 +19349,7 @@ async fn open_subject(
     number: u64,
     navigation_id: u64,
 ) -> bool {
-    if perch_core::is_local(repo.as_str()) {
+    if repo.is_local() {
         ctx.send_navigation_event(
             navigation_id,
             Event::ReviewFailed {

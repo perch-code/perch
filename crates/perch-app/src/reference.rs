@@ -92,19 +92,30 @@ impl ForgeHosts {
     /// A project!N reference can omit its host when one GitLab host is configured.
     fn merge_repo(&self, path: &str) -> Option<RepoKey> {
         let path = path.trim();
-        match perch_core::parse_user_repo_input(path, &self.host_specs()) {
+        let lab_hosts: Vec<HostSpec> = self
+            .host_specs()
+            .into_iter()
+            .filter(|spec| {
+                self.0.iter().any(|(kind, endpoint, _)| {
+                    *kind == ForgeKind::GitLab && endpoint.host().eq_ignore_ascii_case(&spec.host)
+                })
+            })
+            .collect();
+        if lab_hosts.is_empty() {
+            return None;
+        }
+        match perch_core::parse_user_repo_input(path, &lab_hosts) {
             Ok(key) => Some(key),
-            Err(RepoInputError::HostRequired(_)) => {
-                let mut labs = self
-                    .0
-                    .iter()
-                    .filter(|(kind, _, _)| *kind == ForgeKind::GitLab)
-                    .map(|(_, endpoint, _)| endpoint.host());
-                let host = labs.next()?;
-                if labs.any(|other| other != host) {
-                    return None;
-                }
-                RepoKey::new(host, path).ok()
+            Err(err) if lab_hosts.len() == 1 => {
+                let first = path.split('/').next()?;
+                let hostless = !first.contains(['.', ':', '['])
+                    && matches!(
+                        err,
+                        RepoInputError::HostRequired(_) | RepoInputError::UnconfiguredHost(_)
+                    );
+                hostless
+                    .then(|| RepoKey::new(&lab_hosts[0].host, path).ok())
+                    .flatten()
             }
             Err(_) => None,
         }
@@ -292,6 +303,7 @@ mod tests {
         assert_eq!(parse("#0", none), None);
         assert_eq!(parse("slatedb#57", none), None, "not owner/repo");
         assert_eq!(parse("a/b/c#57", none), None);
+        assert_eq!(parse("group/project!42", none), None);
         assert_eq!(parse("org/sub/repo!42", none), None);
         let mut with_lab = ForgeHosts::configured(&[], &[]);
         with_lab.add(ForgeKind::GitLab, "gitlab.example", None);
@@ -300,9 +312,37 @@ mod tests {
             named("gitlab.example/a/b/c", 57, None)
         );
         assert_eq!(
+            parse("group/project!42", &with_lab),
+            named(
+                "gitlab.example/group/project",
+                42,
+                Some(ItemKind::PullRequest)
+            )
+        );
+        assert_eq!(
+            parse("gitlab.example/group/project!42", &with_lab),
+            named(
+                "gitlab.example/group/project",
+                42,
+                Some(ItemKind::PullRequest)
+            )
+        );
+        assert_eq!(
             parse("org/sub/repo!42", &with_lab),
             named(
                 "gitlab.example/org/sub/repo",
+                42,
+                Some(ItemKind::PullRequest)
+            )
+        );
+        let mut two_labs = ForgeHosts::configured(&[], &[]);
+        two_labs.add(ForgeKind::GitLab, "gitlab.example", None);
+        two_labs.add(ForgeKind::GitLab, "lab2.example", None);
+        assert_eq!(parse("group/project!42", &two_labs), None);
+        assert_eq!(
+            parse("lab2.example/group/project!42", &two_labs),
+            named(
+                "lab2.example/group/project",
                 42,
                 Some(ItemKind::PullRequest)
             )

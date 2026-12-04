@@ -3624,7 +3624,7 @@ impl GitHub {
                             PREVIEW_CODE_LINES,
                         );
                     Ok(Some(GitHubPreview::Blob {
-                        repo: repo.legacy_full_name(),
+                        repo: repo.display_name().to_owned(),
                         rev: rev.clone(),
                         path: path.clone(),
                         start_line,
@@ -3636,7 +3636,7 @@ impl GitHub {
                     }))
                 }
                 Err(crate::commits::Unreadable::Binary) => Ok(Some(GitHubPreview::Blob {
-                    repo: repo.legacy_full_name(),
+                    repo: repo.display_name().to_owned(),
                     rev: rev.clone(),
                     path: path.clone(),
                     start_line: 1,
