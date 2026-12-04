@@ -161,7 +161,7 @@ mod tests {
         .unwrap();
         assert!(config.repo.is_empty());
         assert!(config.forge_by_id("invalid").is_none());
-        let blocked = RepoKey::parse_identity("team/SECRET").unwrap();
+        let blocked = RepoKey::github("team/SECRET").unwrap();
         let sibling = RepoKey::github("Team/another").unwrap();
         let providers = config.resolved_forges();
         let routes = ForgeRoutes::new(&providers, &config);

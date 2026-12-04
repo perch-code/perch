@@ -4,84 +4,110 @@
 //! Pure, so the box, the search row and the launch hooks read a reference
 //! the same way.
 
-use perch_core::{ForgeKind, ItemKind, RepoKey, SubjectKey};
-use perch_forge::{preview::Target, ForgeSummary, GitRemoteUrls};
+use perch_core::{ForgeKind, HostSpec, ItemKind, RepoInputError, RepoKey, SubjectKey};
+use perch_forge::{preview::Target, ForgeCapabilities, ForgeSummary, GitRemoteUrls};
 
 /// The web dialect and mount belonging to each configured account. Older
 /// engines only report GitHub hostnames, which imply an unmounted GitHub site.
 #[derive(Default)]
-pub struct ForgeHosts(Vec<(ForgeKind, GitRemoteUrls)>);
+pub struct ForgeHosts(Vec<(ForgeKind, GitRemoteUrls, bool)>);
 
 impl ForgeHosts {
     pub fn configured(github: &[String], forges: &[ForgeSummary]) -> Self {
         let mut sites = Self::default();
         for forge in forges {
-            sites.add(forge.kind, &forge.host, forge.web_base_path.as_deref());
+            let allows_nested = forge
+                .capabilities
+                .contains(ForgeCapabilities::NESTED_REPO_PATHS)
+                || forge.kind == ForgeKind::GitLab;
+            sites.add_site(
+                forge.kind,
+                &forge.host,
+                forge.web_base_path.as_deref(),
+                allows_nested,
+            );
         }
         for host in std::iter::once(perch_core::GITHUB_COM).chain(github.iter().map(String::as_str))
         {
             if !sites
                 .0
                 .iter()
-                .any(|(_, endpoint)| endpoint.host().eq_ignore_ascii_case(host))
+                .any(|(_, endpoint, _)| endpoint.host().eq_ignore_ascii_case(host))
             {
-                sites.add(ForgeKind::GitHub, host, None);
+                sites.add_site(ForgeKind::GitHub, host, None, false);
             }
         }
         sites
     }
 
+    #[cfg(test)]
     fn add(&mut self, kind: ForgeKind, host: &str, mount: Option<&str>) {
+        self.add_site(kind, host, mount, matches!(kind, ForgeKind::GitLab));
+    }
+
+    fn add_site(
+        &mut self,
+        kind: ForgeKind,
+        host: &str,
+        mount: Option<&str>,
+        allows_nested_paths: bool,
+    ) {
         if let Some(endpoint) = GitRemoteUrls::new(host, mount, None, None) {
-            self.0.push((kind, endpoint));
+            self.0.push((kind, endpoint, allows_nested_paths));
         }
+    }
+
+    /// Configured hosts and whether each accepts nested repository paths.
+    pub fn host_specs(&self) -> Vec<HostSpec> {
+        let mut specs: Vec<HostSpec> = Vec::new();
+        for (_, endpoint, allows_nested) in &self.0 {
+            if let Some(existing) = specs
+                .iter_mut()
+                .find(|spec| spec.host.eq_ignore_ascii_case(endpoint.host()))
+            {
+                existing.allows_nested_paths |= *allows_nested;
+            } else {
+                specs.push(HostSpec::new(endpoint.host(), *allows_nested));
+            }
+        }
+        specs
     }
 
     /// Match the most specific mount first, including unsupported URLs under it.
     /// Distinct dialects or canonical authorities tied at that mount are ambiguous.
-    fn endpoint(&self, url: &url::Url) -> Option<&(ForgeKind, GitRemoteUrls)> {
+    fn endpoint(&self, url: &url::Url) -> Option<(ForgeKind, &GitRemoteUrls)> {
         let matches = || {
-            self.0
-                .iter()
-                .filter_map(|site| Some((site, site.1.web_path(url)?.len())))
-        };
-        let (site, length) = matches().min_by_key(|(_, len)| *len)?;
-        matches()
-            .all(|(other, len)| {
-                len != length || (other.0 == site.0 && other.1.host() == site.1.host())
+            self.0.iter().filter_map(|(kind, endpoint, _)| {
+                Some((*kind, endpoint, endpoint.web_path(url)?.len()))
             })
-            .then_some(site)
+        };
+        let (kind, endpoint, length) = matches().min_by_key(|(_, _, len)| *len)?;
+        matches()
+            .all(|(other_kind, other_endpoint, len)| {
+                len != length || (other_kind == kind && other_endpoint.host() == endpoint.host())
+            })
+            .then_some((kind, endpoint))
     }
 
     /// A project!N reference can omit its host when one GitLab host is configured.
     fn merge_repo(&self, path: &str) -> Option<RepoKey> {
-        if let Ok(key) = RepoKey::parse_canonical(path) {
-            if self
-                .0
-                .iter()
-                .any(|(_, endpoint)| endpoint.host() == key.host())
-            {
-                return Some(key);
+        let path = path.trim();
+        match perch_core::parse_user_repo_input(path, &self.host_specs()) {
+            Ok(key) => Some(key),
+            Err(RepoInputError::HostRequired(_)) => {
+                let mut labs = self
+                    .0
+                    .iter()
+                    .filter(|(kind, _, _)| *kind == ForgeKind::GitLab)
+                    .map(|(_, endpoint, _)| endpoint.host());
+                let host = labs.next()?;
+                if labs.any(|other| other != host) {
+                    return None;
+                }
+                RepoKey::new(host, path).ok()
             }
+            Err(_) => None,
         }
-        if path
-            .split_once('/')
-            .is_some_and(|(head, _)| head.contains(['.', ':', '[']))
-        {
-            return None;
-        }
-        let mut labs = self
-            .0
-            .iter()
-            .filter(|(kind, _)| *kind == ForgeKind::GitLab)
-            .map(|(_, endpoint)| endpoint.host());
-        if let Some(host) = labs.next() {
-            if labs.any(|other| other != host) {
-                return None;
-            }
-            return RepoKey::new(host, path).ok();
-        }
-        RepoKey::parse_identity(path).ok()
     }
 
     pub fn web_path<'a>(&self, url: &'a url::Url) -> Option<(ForgeKind, &'a str)> {
@@ -89,25 +115,25 @@ impl ForgeHosts {
             return None;
         }
         let (kind, endpoint) = self.endpoint(url)?;
-        Some((*kind, endpoint.web_path(url)?))
+        Some((kind, endpoint.web_path(url)?))
     }
 
     pub fn subject(&self, text: &str) -> Option<(ForgeKind, SubjectKey)> {
         let url = perch_forge::web::browser_url(text)?;
         let (kind, endpoint) = self.endpoint(&url)?;
         Some((
-            *kind,
-            perch_forge::web::subject(endpoint, *kind, &url)?.subject,
+            kind,
+            perch_forge::web::subject(endpoint, kind, &url)?.subject,
         ))
     }
 
     pub fn preview(&self, text: &str) -> Option<Target> {
         let url = perch_forge::web::browser_url(text)?;
         let (kind, endpoint) = self.endpoint(&url)?;
-        if *kind == ForgeKind::GitHub {
+        if kind == ForgeKind::GitHub {
             return perch_forge::preview::github_on_endpoint(endpoint, &url);
         }
-        let subject = perch_forge::web::subject(endpoint, *kind, &url)?.subject;
+        let subject = perch_forge::web::subject(endpoint, kind, &url)?.subject;
         let repo = subject.repo;
         let number = subject.number;
         Some(match subject.kind {
@@ -166,7 +192,7 @@ pub fn parse(text: &str, hosts: &ForgeHosts) -> Option<Reference> {
             });
         }
         return Some(Reference {
-            repo: Some(repo.parse().ok()?),
+            repo: Some(perch_core::parse_user_repo_input(repo, &hosts.host_specs()).ok()?),
             number,
             kind: None,
         });
@@ -265,10 +291,21 @@ mod tests {
         assert_eq!(parse(" # 57 ", none), bare(57));
         assert_eq!(parse("#0", none), None);
         assert_eq!(parse("slatedb#57", none), None, "not owner/repo");
-        assert_eq!(parse("a/b/c#57", none), named("a/b/c", 57, None));
+        assert_eq!(parse("a/b/c#57", none), None);
+        assert_eq!(parse("org/sub/repo!42", none), None);
+        let mut with_lab = ForgeHosts::configured(&[], &[]);
+        with_lab.add(ForgeKind::GitLab, "gitlab.example", None);
         assert_eq!(
-            parse("org/sub/repo!42", none),
-            named("org/sub/repo", 42, Some(ItemKind::PullRequest))
+            parse("gitlab.example/a/b/c#57", &with_lab),
+            named("gitlab.example/a/b/c", 57, None)
+        );
+        assert_eq!(
+            parse("org/sub/repo!42", &with_lab),
+            named(
+                "gitlab.example/org/sub/repo",
+                42,
+                Some(ItemKind::PullRequest)
+            )
         );
         assert_eq!(parse("a b/c#57", none), None);
         assert_eq!(parse("fence", none), None);

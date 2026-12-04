@@ -36,7 +36,8 @@ pub fn history_subject_id(repo: &str, number: u64) -> String {
 }
 
 pub fn history_subject_id_for_kind(repo: &str, kind: SubjectKind, number: u64) -> String {
-    let canonical = RepoKey::parse_identity(repo)
+    let canonical = repo
+        .parse::<RepoKey>()
         .map(|key| key.canonical())
         .unwrap_or_else(|_| repo.to_ascii_lowercase());
     format!(
@@ -65,7 +66,8 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), CacheError> 
     drop(stmt);
     let mut winners = std::collections::HashMap::new();
     for (old, repo, kind, n, json) in rows {
-        let repo = RepoKey::parse_identity(&repo)
+        let repo = repo
+            .parse::<RepoKey>()
             .map_err(|e| CacheError::Corrupt(format!("invalid history repository {repo}: {e}")))?;
         let kind = if kind == "issue" {
             SubjectKind::Issue
@@ -158,7 +160,7 @@ impl Cache {
         let Some((name, number)) = legacy.rsplit_once(':') else {
             return Ok(None);
         };
-        let (Ok(repo), Ok(number)) = (RepoKey::parse_identity(name), number.parse::<u64>()) else {
+        let (Ok(repo), Ok(number)) = (name.parse::<RepoKey>(), number.parse::<u64>()) else {
             return Ok(None);
         };
         // A legacy ID has no kind. It cannot designate one of two same-number subjects.

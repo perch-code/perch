@@ -1928,7 +1928,7 @@ mod tests {
             || true,
             move |to| {
                 page.write(Setting::Repo {
-                    identity: "acme/widgets".into(),
+                    identity: "acme/widgets".parse().unwrap(),
                     change: RepoSetting::WorkTrust(to),
                 })
             },
@@ -1942,7 +1942,7 @@ mod tests {
         assert_eq!(
             written(&mut commands),
             vec![Setting::Repo {
-                identity: "acme/widgets".into(),
+                identity: "acme/widgets".parse().unwrap(),
                 change: RepoSetting::WorkTrust(true),
             }]
         );
@@ -1952,7 +1952,7 @@ mod tests {
         assert_eq!(
             written(&mut commands),
             vec![Setting::Repo {
-                identity: "acme/widgets".into(),
+                identity: "acme/widgets".parse().unwrap(),
                 change: RepoSetting::WorkTrust(false),
             }]
         );

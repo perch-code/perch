@@ -237,12 +237,6 @@ impl std::str::FromStr for RepoKey {
     }
 }
 
-impl AsRef<str> for RepoKey {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
 impl RepoKey {
     /// Construct a validated key, retaining the path spelling used by the forge.
     pub fn new(host: &str, path: &str) -> Result<Self, RepoKeyError> {
@@ -315,6 +309,12 @@ impl RepoKey {
     }
 
     /// Read an existing bare GitHub `owner/repo` or a host-qualified identity.
+    ///
+    /// Compatibility-only helper used by `RepoKey` serde/`FromStr` for
+    /// persisted v43 SQLite blobs and legacy tests; new callers must use
+    /// [`RepoKey::new`], [`RepoKey::github`], [`RepoKey::local`], or
+    /// [`parse_user_repo_input`].
+    #[doc(hidden)]
     pub fn parse_identity(raw: &str) -> Result<Self, RepoKeyError> {
         let (first, rest) = raw
             .split_once('/')

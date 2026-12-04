@@ -129,7 +129,7 @@ fn stored_places(root: &Path, cache: &Cache) -> Result<Vec<Place>, CacheError> {
         }
     }
     for (raw, subject) in cache.load_history_locations()? {
-        if let Ok(key) = RepoKey::parse_identity(&raw) {
+        if let Ok(key) = raw.parse::<RepoKey>() {
             places.push(history_place(
                 &key,
                 dir_for(&key),
@@ -699,23 +699,22 @@ impl Ctx {
 /// engine or creating files. GitHub may have an item Perch has never opened.
 pub fn cached_knowledge_dir(
     root: &Path,
-    repo: impl AsRef<str>,
+    repo: &RepoKey,
     kind: ItemKind,
     number: u64,
 ) -> Option<PathBuf> {
-    let key = RepoKey::parse_identity(repo.as_ref()).ok()?;
     let root = canonical_home(root);
     let cache = Cache::open_read_only(&root.join("perch.db")).ok()?;
     let (target, places) = cache
         .read_snapshot(|cache| {
             Ok::<_, CacheError>((
-                cache.find_item_by_subject(&key, kind, number)?,
+                cache.find_item_by_subject(repo, kind, number)?,
                 stored_places(&root, cache)?,
             ))
         })
         .ok()?
         .ok()?;
-    let key = target.as_ref().map_or(&key, |item| &item.repo);
+    let key = target.as_ref().map_or(repo, |item| &item.repo);
     let own = target.as_ref().and_then(|item| place(&root, item));
     existing_knowledge_dir(&root, key, own.as_ref(), places)
 }
@@ -797,7 +796,7 @@ pub(super) async fn refresh_knowledge_status(ctx: Ctx) {
 pub fn external_knowledge_dirs(
     root: &Path,
     config: &Config,
-    repo: impl AsRef<str>,
+    repo: &RepoKey,
     backend: perch_agent::Backend,
     cwd: &Path,
     read_dirs: &[PathBuf],
@@ -809,7 +808,7 @@ pub fn external_knowledge_dirs(
     let root = canonical_home(root).join("knowledge");
     let mut added = read_dirs.to_vec();
     for source in &config.knowledge {
-        if !source.applies_to(repo.as_ref()) || source.validate().is_err() {
+        if !source.applies_to(repo) || source.validate().is_err() {
             continue;
         }
         let dir = root.join(&source.dir);
@@ -973,11 +972,12 @@ dir = "missing"
 "#,
         )
         .unwrap();
-        let grants = |repo| {
+        let grants = |repo: &str| {
+            let repo: RepoKey = repo.parse().unwrap();
             external_knowledge_dirs(
                 &home,
                 &config,
-                repo,
+                &repo,
                 perch_agent::Backend::ClaudeCode,
                 &root,
                 &[],
@@ -1309,12 +1309,17 @@ dir = "missing"
             std::fs::write(entry.join("INDEX.md"), "item").unwrap();
             for repo in ["Acme/Widgets", "github.com/Acme/Widgets"] {
                 assert_eq!(
-                    cached_knowledge_dir(&root, repo, ItemKind::Issue, 1),
+                    cached_knowledge_dir(&root, &repo.parse().unwrap(), ItemKind::Issue, 1),
                     Some(archive.clone())
                 );
             }
             assert_eq!(
-                cached_knowledge_dir(&root, "ghe.example/acme/widgets", ItemKind::Issue, 1),
+                cached_knowledge_dir(
+                    &root,
+                    &"ghe.example/acme/widgets".parse().unwrap(),
+                    ItemKind::Issue,
+                    1,
+                ),
                 None
             );
         }

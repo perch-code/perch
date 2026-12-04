@@ -18,9 +18,10 @@ use std::path::Path;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::config::{
-    toml_error_line, Appearance, Approvals, Config, KnowledgeSource, LoadedConfig, PromptKind,
-    RepoConfig, Theme,
+    toml_error_line, validate_knowledge_dir, validate_knowledge_repos, Appearance, Approvals,
+    Config, LoadedConfig, PromptKind, RepoConfig, Theme,
 };
+use crate::id::{HostSpec, RepoKey};
 
 /// Remote windows write app preferences on the UI thread while the local
 /// engine or `perchd` can edit the same file from another thread or process.
@@ -210,10 +211,9 @@ pub enum Setting {
     /// `[remote] host`: None, or a blank, takes it out, back to the engine
     /// on this machine.
     RemoteHost(Option<String>),
-    /// A key of the `[[repo]]` whose identity this is, compared without
-    /// regard to case.
+    /// A key of the `[[repo]]` whose identity this is.
     Repo {
-        identity: String,
+        identity: RepoKey,
         change: RepoSetting,
     },
     /// `[prompts] <kind>`: `None`, blank, or text identical to the built-in
@@ -291,7 +291,7 @@ pub struct Written {
 /// Where a setting lives: which table, from the file's top or from one
 /// repository's `[[repo]]`, and which key in it.
 struct Place {
-    repo: Option<String>,
+    repo: Option<RepoKey>,
     tables: &'static [&'static str],
     /// A keybinding's key is its action's id, which the setting carries.
     key: std::borrow::Cow<'static, str>,
@@ -374,6 +374,7 @@ fn edit_text_loaded(
         .map(|(element, loads)| {
             loads.then(|| {
                 element_identity(element, known, &before.config)
+                    .map(|id| id.display_name().to_owned())
                     .unwrap_or_else(|| "[[repo]]".into())
             })
         })
@@ -460,7 +461,7 @@ fn apply(
         return providers::apply_provider(doc, *scope, id, edit);
     }
     if let Setting::Knowledge { dir, change } = change {
-        return edit_knowledge(doc, dir, change);
+        return edit_knowledge(doc, dir, change, &config.host_specs());
     }
     let (place, value) = place_of(change)?;
     let left = match &place.repo {
@@ -476,8 +477,7 @@ fn apply(
             let index = repos
                 .iter()
                 .position(|element| {
-                    element_identity(element, known, config)
-                        .is_some_and(|id| crate::config::same_repo_identity(&id, identity))
+                    element_identity(element, known, config).as_ref() == Some(identity)
                 })
                 .ok_or_else(|| no_repo(identity))?;
             let element = repos.get_mut(index).ok_or_else(|| no_repo(identity))?;
@@ -502,14 +502,14 @@ fn edit_knowledge(
     doc: &mut DocumentMut,
     dir: &Path,
     change: &KnowledgeSetting,
+    hosts: &[HostSpec],
 ) -> Result<(), String> {
     let repos = match change {
         KnowledgeSetting::Add(repos) | KnowledgeSetting::Repositories(repos) => {
-            KnowledgeSource {
-                dir: dir.to_path_buf(),
-                repos: repos.clone(),
+            validate_knowledge_dir(dir)?;
+            if let Some(repos) = repos {
+                validate_knowledge_repos(repos, hosts)?;
             }
-            .validate()?;
             repos
                 .as_ref()
                 .map(|repos| Value::Array(repos.iter().map(String::as_str).collect()))
@@ -622,8 +622,11 @@ fn knowledge_table(dir: &Path, repos: Option<Value>) -> Result<Table, String> {
     Ok(table)
 }
 
-fn no_repo(identity: &str) -> String {
-    format!("config.toml has no [[repo]] for {identity}, so nothing was changed")
+fn no_repo(identity: &RepoKey) -> String {
+    format!(
+        "config.toml has no [[repo]] for {}, so nothing was changed",
+        identity.display_name()
+    )
 }
 
 /// Where a change goes, and the value it leaves there: None to take the
@@ -726,7 +729,7 @@ fn place_of(change: &Setting) -> Result<(Place, Option<Value>), String> {
                 repo: Some(identity.clone()),
                 tables,
                 key: key.into(),
-                label: label(tables, key, Some(identity)),
+                label: label(tables, key, Some(identity.display_name())),
             };
             (place, value)
         }
@@ -1154,20 +1157,20 @@ fn has_comment(decor: &toml_edit::Decor) -> bool {
 /// The identity one `[[repo]]` element reads as, by loading it alone the
 /// way `Config` loads the file. Remote declarations supply their identity
 /// directly. A root-only entry uses its scan in `known`, or `local/<name>`.
-fn element_identity(element: &Table, known: &[RepoConfig], config: &Config) -> Option<String> {
+fn element_identity(element: &Table, known: &[RepoConfig], config: &Config) -> Option<RepoKey> {
     let entry = element_entry(element, config)?;
-    if let Some(identity) = entry.identity() {
-        return Some(identity.to_owned());
+    if let Some(identity) = entry.repo_key(config) {
+        return Some(identity);
     }
     let resolved = known
         .iter()
         .find(|k| k.same_declaration(&entry) && k.is_resolved());
-    if let Some(identity) = resolved.and_then(RepoConfig::identity) {
-        return Some(identity.to_string());
+    if let Some(identity) = resolved.and_then(|k| k.repo_key(config)) {
+        return Some(identity);
     }
     let mut entry = entry;
     entry.resolve(None);
-    entry.identity().map(str::to_string)
+    entry.identity()
 }
 
 /// One `[[repo]]` element loaded alone, the way `Config` loads the file.
@@ -1196,7 +1199,8 @@ pub fn present_keys(text: &str, known: &[RepoConfig]) -> BTreeSet<String> {
             Item::ArrayOfTables(repos) if key == "repo" => {
                 for element in repos.iter() {
                     if let Some(identity) = element_identity(element, known, &config) {
-                        let prefix = format!("repo.{}", identity.to_lowercase());
+                        let prefix =
+                            format!("repo.{}", identity.display_name().to_ascii_lowercase());
                         collect_keys(&prefix, element, &mut keys);
                     }
                 }
@@ -1349,7 +1353,7 @@ mod tests {
 
     fn repo(identity: &str, change: RepoSetting) -> Setting {
         Setting::Repo {
-            identity: identity.into(),
+            identity: identity.parse().unwrap(),
             change,
         }
     }
@@ -2011,7 +2015,8 @@ mod tests {
     fn history_sync_is_opt_in_for_resolved_github_repositories() {
         let text = "[[repo]]\ngithub = \"a/one\"\n\n[[repo]]\nroot = \"/srv/two\"\n\n[[repo]]\nroot = \"/srv/notes\"\nsync_history = true\n";
         let mut config = Config::parse_text(text).unwrap();
-        config.repo[1].resolve(Some("a/two".into()));
+        let a_two = RepoKey::github("a/two").unwrap();
+        config.repo[1].resolve(Some(a_two.clone()));
         config.repo[2].resolve(None);
         assert_eq!(config.history_sync_repos().count(), 0);
 
@@ -2022,9 +2027,9 @@ mod tests {
         )
         .unwrap();
         let mut enabled = Config::parse_text(&edited).unwrap();
-        enabled.repo[1].resolve(Some("a/two".into()));
+        enabled.repo[1].resolve(Some(a_two.clone()));
         enabled.repo[2].resolve(None);
-        assert_eq!(enabled.history_sync_repos().collect::<Vec<_>>(), ["a/two"]);
+        assert_eq!(enabled.history_sync_repos().collect::<Vec<_>>(), [a_two]);
         assert!(present_keys(&edited, &config.repo).contains("repo.a/two.sync_history"));
 
         let (disabled, _) = edit_text(
@@ -2056,10 +2061,13 @@ mod tests {
         assert_eq!(c.repo[0].work.network, vec!["crates.io".to_string()]);
         assert!(c.repo[1].lsp.trust);
         c.repo[1].resolve(None);
-        assert!(c.lsp_trusted("local/notes"));
-        assert!(!c.lsp_trusted("a/one"));
+        assert!(c.lsp_trusted(&RepoKey::local("notes").unwrap()));
+        assert!(!c.lsp_trusted(&RepoKey::github("a/one").unwrap()));
         assert_eq!(c.repo[2].work.write, vec!["/tmp/cache".to_string()]);
-        assert_eq!(c.approvals_for("a/two"), Approvals::Ask);
+        assert_eq!(
+            c.approvals_for(&RepoKey::github("a/two").unwrap()),
+            Approvals::Ask
+        );
     }
 
     #[test]
@@ -2084,7 +2092,7 @@ mod tests {
     fn a_root_only_repository_is_found_by_the_identity_its_scan_gave() {
         let text = "[[repo]]\nroot = \"/srv/perch\"\n\n[[repo]]\nroot = \"/srv/notes\"\n";
         let mut known = Config::parse_text(text).unwrap().repo;
-        known[0].resolve(Some("chris/perch".into()));
+        known[0].resolve(Some(RepoKey::github("chris/perch").unwrap()));
         known[1].resolve(None);
         let (out, _) = edit_text(
             text,
@@ -2132,7 +2140,12 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(written.config.display_name("a/one"), "First");
+        assert_eq!(
+            written
+                .config
+                .display_name(&RepoKey::github("a/one").unwrap()),
+            "First"
+        );
     }
 
     #[test]
@@ -2306,7 +2319,7 @@ mod tests {
     fn present_keys_name_repositories_by_identity() {
         let text = "poll_interval_secs = 30\n[agent.codex]\nbinary = \"codex\"\n\n[[repo]]\nroot = \"/srv/perch\"\n[repo.work]\ntrust = true\n\n[[repo]]\ngithub = \"A/Two\"\nbase = \"main\"\n[repo.lsp]\ntrust = true\n\n[[repo]]\nroot = \"/srv/Notes\"\n";
         let mut known = Config::parse_text(text).unwrap().repo;
-        known[0].resolve(Some("chris/perch".into()));
+        known[0].resolve(Some(RepoKey::github("chris/perch").unwrap()));
         let keys = present_keys(text, &known);
         let want: BTreeSet<String> = [
             "poll_interval_secs",

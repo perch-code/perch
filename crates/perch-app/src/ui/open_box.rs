@@ -100,14 +100,14 @@ pub fn default_repo(state: AppState) -> Option<perch_core::RepoKey> {
     }
     if let Some(repo) = state
         .item_filters
-        .with_untracked(|f| f.browse_repository().and_then(|r| r.parse().ok()))
+        .with_untracked(|f| f.browse_repository().cloned())
     {
         return Some(repo);
     }
     let github: Vec<perch_core::RepoKey> = state.repos.with_untracked(|repos| {
         repos
             .iter()
-            .filter_map(|repo| repo.identity.parse::<perch_core::RepoKey>().ok())
+            .map(|repo| repo.identity.clone())
             .filter(|repo| !repo.is_local())
             .collect()
     });
@@ -411,7 +411,7 @@ mod tests {
         identities
             .iter()
             .map(|identity| DeclaredRepo {
-                identity: identity.to_string(),
+                identity: identity.parse().unwrap(),
                 name: identity.to_string(),
             })
             .collect()
@@ -438,7 +438,7 @@ mod tests {
 
         state.item_filters.update(|f| {
             f.tab = crate::items::SidebarTab::Browse;
-            f.repository = Some("c/picked".into());
+            f.repository = Some("c/picked".parse().unwrap());
         });
         assert_eq!(
             target(state, "#5").unwrap().0.display_name(),

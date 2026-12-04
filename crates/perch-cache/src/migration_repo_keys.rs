@@ -1,8 +1,15 @@
 //! Qualify legacy repository names without changing physical worktree paths or archive IDs.
 
+use perch_core::RepoKey;
 use rusqlite::{params, Transaction};
 
-use super::{canonical_repo, Cache, CacheError, GRANT_SCHEMA, ITEM_IDENTITY_INDEXES};
+use super::{Cache, CacheError, GRANT_SCHEMA, ITEM_IDENTITY_INDEXES};
+
+fn canonical_repo(raw: &str) -> Result<String, CacheError> {
+    raw.parse::<RepoKey>()
+        .map(|key| key.canonical())
+        .map_err(|error| CacheError::Corrupt(format!("invalid repository key {raw:?}: {error}")))
+}
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), CacheError> {
     // Decode each distinct spelling once, even in a large cache. BINARY matters:

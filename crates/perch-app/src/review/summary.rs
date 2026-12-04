@@ -621,7 +621,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
         let backend = backend.clone();
         floem::reactive::Effect::new(move |_| {
             if let Some(repo) = work_repo.get() {
-                backend.list_grants(repo.as_str());
+                backend.list_grants(&repo);
             }
         });
     }
@@ -2716,7 +2716,7 @@ fn trust_rows(
             ),
         };
         let (backend, repo) = (backend.clone(), repo.clone());
-        let flip = Rc::new(move || backend.trust_server_in_repo(repo.as_str(), kind, !trusted));
+        let flip = Rc::new(move || backend.trust_server_in_repo(&repo, kind, !trusted));
         rows.push((label, icon, flip as Rc<dyn Fn()>));
     }
     rows
@@ -5285,7 +5285,7 @@ pub(crate) mod tests {
         assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Work may"]);
         let mut asked = false;
         while let Ok(command) = commands.try_recv() {
-            asked |= matches!(command, crate::backend::Command::ListGrants { ref repo } if repo == "github.com/slatedb/slatedb");
+            asked |= matches!(command, crate::backend::Command::ListGrants { ref repo } if repo == &"github.com/slatedb/slatedb".parse().unwrap());
         }
         assert!(asked, "the grants are asked for as the item opens");
 
@@ -5408,11 +5408,11 @@ pub(crate) mod tests {
         held.choose("Always Trust rust-analyzer in slatedb/slatedb");
         assert_eq!(
             sent(),
-            [("github.com/slatedb/slatedb".to_string(), rust, true)]
+            [("github.com/slatedb/slatedb".parse().unwrap(), rust, true)]
         );
 
         app.apply(crate::backend::Event::TrustedServers(vec![(
-            "SlateDB/SlateDB".into(),
+            "SlateDB/SlateDB".parse().unwrap(),
             rust,
         )]));
         let trusted = menu(&[]);
@@ -5423,7 +5423,7 @@ pub(crate) mod tests {
         trusted.choose("Stop Trusting rust-analyzer in slatedb/slatedb");
         assert_eq!(
             sent(),
-            [("github.com/slatedb/slatedb".to_string(), rust, false)]
+            [("github.com/slatedb/slatedb".parse().unwrap(), rust, false)]
         );
     }
 

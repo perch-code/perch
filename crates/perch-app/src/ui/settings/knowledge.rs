@@ -48,7 +48,12 @@ fn repos_of(page: &Page, dir: &Path) -> Option<Vec<String>> {
             .knowledge
             .iter()
             .find(|source| source.dir == dir)
-            .and_then(|source| source.repos.clone())
+            .and_then(|source| {
+                source
+                    .repos
+                    .as_ref()
+                    .map(|repos| repos.iter().map(|r| r.display_name().to_owned()).collect())
+            })
     })
 }
 
@@ -220,16 +225,30 @@ fn add(page: &Page) -> Row {
                     if typed.is_empty() || !enabled() {
                         return;
                     }
+                    let dir = PathBuf::from(typed);
+                    let repos = repos_from_line(&repos.get_untracked());
+                    let host_specs = page.with_config(|c| c.host_specs());
+                    let validated_repos = match repos
+                        .as_deref()
+                        .map(|list| perch_core::config::validate_knowledge_repos(list, &host_specs))
+                        .transpose()
+                    {
+                        Ok(repos) => repos,
+                        Err(error) => {
+                            page.state.complain(error);
+                            return;
+                        }
+                    };
                     let source = KnowledgeSource {
-                        dir: PathBuf::from(typed),
-                        repos: repos_from_line(&repos.get_untracked()),
+                        dir,
+                        repos: validated_repos,
                     };
                     if let Err(error) = source.validate() {
                         page.state.complain(error);
                         return;
                     }
                     pending.set(true);
-                    page.write(setting(&source.dir, KnowledgeSetting::Add(source.repos)));
+                    page.write(setting(&source.dir, KnowledgeSetting::Add(repos)));
                 })
             };
             Stack::vertical((

@@ -314,16 +314,11 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
     }
 }
 
-/// Resolve either a legacy GitHub `"owner/repo"` identity or a canonical
-/// `"<host>/<path>"` identity into a `RepoKey`.
+/// Resolve a user-supplied or canonical repository identity against the
+/// configured forge hosts, failing closed when the host is unconfigured or
+/// does not permit nested repository paths.
 pub fn resolve_repo_key(config: &Config, repo_identity: &str) -> Option<RepoKey> {
-    let key = RepoKey::parse_identity(repo_identity).ok()?;
-    (key.is_local()
-        || config
-            .configured_hosts()
-            .iter()
-            .any(|host| host == key.host()))
-    .then_some(key)
+    perch_core::parse_user_repo_input(repo_identity, &config.host_specs()).ok()
 }
 
 /// Look up the owning `Forge` and canonical `RepoKey` for a repository identity.
@@ -612,6 +607,14 @@ mod tests {
         let (registry, _) = build_registry(&config);
         assert!(
             forge_for_repo_identity(&registry, &config, "unknown.example/team/project").is_none()
+        );
+        assert!(
+            forge_for_repo_identity(&registry, &config, "group/sub/repo").is_none(),
+            "must fail closed and never treat group as a host"
+        );
+        assert!(
+            forge_for_repo_identity(&registry, &config, "github.com/group/sub/repo").is_none(),
+            "github.com rejects nested paths"
         );
         assert_eq!(
             forge_for_repo_identity(&registry, &config, "team/project")

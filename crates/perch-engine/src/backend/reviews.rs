@@ -1266,15 +1266,16 @@ async fn execute_attempt(
         None => None,
     };
     read_dirs.extend(knowledge_dir.iter().cloned());
-    let external_knowledge_dirs = super::run_external_knowledge_dirs(
-        ctx,
-        &captured.manifest.range.source_repository,
-        backend,
-        &checkout,
-        &read_dirs,
-        None,
-    )
-    .await;
+    let external_knowledge_dirs = if let Ok(repo) = captured
+        .manifest
+        .range
+        .source_repository
+        .parse::<perch_core::RepoKey>()
+    {
+        super::run_external_knowledge_dirs(ctx, &repo, backend, &checkout, &read_dirs, None).await
+    } else {
+        Vec::new()
+    };
     let spec = perch_agent::ReviewSpec {
         backend,
         binary: attempt

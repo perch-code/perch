@@ -128,7 +128,8 @@ impl Target {
 
 #[cfg(test)]
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    parse_args_with(args, &perch_forge::ForgeRegistry::new())
+    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default());
+    parse_args_with(args, &registry)
 }
 fn parse_args_with(
     args: &[String],
@@ -200,8 +201,32 @@ fn set<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), String> {
 /// `owner/repo#N`, or a pull request's or issue's page on GitHub.
 #[cfg(test)]
 fn parse_target(arg: &str) -> Option<Target> {
-    parse_target_with(arg, &perch_forge::ForgeRegistry::new())
+    let (registry, _) = crate::forges::build_registry(&perch_core::Config::default());
+    parse_target_with(arg, &registry)
 }
+
+fn registry_host_specs(registry: &perch_forge::ForgeRegistry) -> Vec<perch_core::HostSpec> {
+    let mut specs: Vec<perch_core::HostSpec> = Vec::new();
+    for forge in registry.iter() {
+        let nested = forge
+            .capabilities()
+            .contains(perch_forge::ForgeCapabilities::NESTED_REPO_PATHS)
+            || forge.kind() == perch_core::ForgeKind::GitLab;
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|s| s.host.eq_ignore_ascii_case(forge.host()))
+        {
+            existing.allows_nested_paths |= nested;
+        } else {
+            specs.push(perch_core::HostSpec {
+                host: forge.host().to_owned(),
+                allows_nested_paths: nested,
+            });
+        }
+    }
+    specs
+}
+
 fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option<Target> {
     if let Some((forge, link)) = registry.parse_web_url(arg) {
         let kind = if forge.kind() == perch_core::ForgeKind::GitHub
@@ -254,7 +279,8 @@ fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option
         let (r, n) = arg.split_once('#')?;
         (r, n, None)
     };
-    let repo = RepoKey::parse_identity(repo).ok()?;
+    let specs = registry_host_specs(registry);
+    let repo = perch_core::parse_user_repo_input(repo, &specs).ok()?;
     let kind = kind.or_else(|| {
         registry
             .for_repo(&repo)
@@ -1921,20 +1947,28 @@ mod tests {
         assert_eq!(parse_target("https://github.com/a/b/tree/main"), None);
         assert_eq!(parse_target("a/b#0"), None);
         assert_eq!(parse_target("src/lib.rs"), None);
+        assert_eq!(parse_target("a/b/c#1"), None);
+        assert_eq!(parse_target("org/sub/repo!42"), None);
+        let gitlab_config =
+            perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='gitlab.com'")
+                .unwrap();
+        let (gitlab_registry, _) = crate::forges::build_registry(&gitlab_config);
+        assert_eq!(parse_target_with("a/b/c#1", &gitlab_registry), None);
+        assert_eq!(parse_target_with("org/sub/repo!42", &gitlab_registry), None);
         assert_eq!(
-            parse_target("a/b/c#1"),
+            parse_target_with("gitlab.com/a/b/c#1", &gitlab_registry),
             Some(Target {
-                repo: "a/b/c".parse().unwrap(),
+                repo: RepoKey::new("gitlab.com", "a/b/c").unwrap(),
                 number: 1,
-                kind: None
+                kind: Some(SubjectKind::Issue),
             })
         );
         assert_eq!(
-            parse_target("org/sub/repo!42"),
+            parse_target_with("gitlab.com/org/sub/repo!42", &gitlab_registry),
             Some(Target {
-                repo: "org/sub/repo".parse().unwrap(),
+                repo: RepoKey::new("gitlab.com", "org/sub/repo").unwrap(),
                 number: 42,
-                kind: Some(SubjectKind::PullRequest)
+                kind: Some(SubjectKind::PullRequest),
             })
         );
     }
@@ -2160,6 +2194,11 @@ mod tests {
         pr.repo = enterprise_key.clone();
         let (_home, db) = cache_with(&[&public, &enterprise]);
         let cache = Cache::open_read_only(&db).unwrap();
+        let config = perch_core::Config::parse(
+            "[forge.providers.github]\nkind='github'\nhost='github.com'\n[forge.providers.ghe]\nkind='github'\nhost='ghe.example'",
+        )
+        .unwrap();
+        let (registry, _) = crate::forges::build_registry(&config);
         for (name, id) in [
             (
                 "https://ghe.example/slatedb/slatedb/pull/14",
@@ -2170,7 +2209,7 @@ mod tests {
             ("github.com/SlateDB/SlateDB#14", &public.id),
         ] {
             assert_eq!(
-                item_for_target(&cache, &parse_target(name).unwrap())
+                item_for_target(&cache, &parse_target_with(name, &registry).unwrap())
                     .unwrap()
                     .unwrap()
                     .id,

@@ -67,7 +67,6 @@ pub(super) fn start(ctx: Ctx) -> JoinHandle<()> {
             let enabled: HashSet<_> = connections
                 .config
                 .history_sync_repos()
-                .filter_map(|repo| perch_core::RepoKey::parse_identity(repo).ok())
                 .filter(|repo| {
                     connections
                         .registry

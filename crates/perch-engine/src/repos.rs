@@ -10,8 +10,8 @@
 //! of `[[repo]]` loads through here rather than through `Config::load`
 //! alone.
 
-use perch_core::{Config, ForgeId, ForgeKind, RepoKey};
-use perch_forge::ForgeRegistry;
+use perch_core::{parse_user_repo_input, Config, ForgeId, ForgeKind, HostSpec, RepoKey};
+use perch_forge::{ForgeCapabilities, ForgeRegistry};
 use perch_git::cmd::Git;
 
 /// Resolve each root-only entry from its remotes, independently of the
@@ -32,7 +32,7 @@ pub async fn resolve(config: &mut Config, warnings: &mut Vec<String>, git: &Git)
             Ok(remotes) => {
                 let resolved =
                     perch_git::forge_remote_with(&remotes, |url| remote_key(&registry, url))
-                        .map(|(_, key)| key.legacy_full_name());
+                        .map(|(_, key)| key);
                 entry.resolve(resolved);
             }
             Err(e) => {
@@ -138,6 +138,30 @@ fn configured_repository(
     }
 }
 
+fn host_specs(providers: &[perch_core::ForgeConfig], registry: &ForgeRegistry) -> Vec<HostSpec> {
+    let mut specs = Vec::new();
+    for provider in providers {
+        let allows_nested = registry
+            .by_id(&provider.id)
+            .map(|forge| {
+                forge
+                    .capabilities()
+                    .contains(ForgeCapabilities::NESTED_REPO_PATHS)
+            })
+            .unwrap_or_else(|| matches!(provider.connection.kind, ForgeKind::GitLab));
+        let host = &provider.connection.host;
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|s: &&mut HostSpec| s.host.eq_ignore_ascii_case(host))
+        {
+            existing.allows_nested_paths |= allows_nested;
+        } else {
+            specs.push(HostSpec::new(host.clone(), allows_nested));
+        }
+    }
+    specs
+}
+
 pub fn repo_source_for(
     typed: &str,
     config: &Config,
@@ -148,13 +172,10 @@ pub fn repo_source_for(
         return Ok(RepoSource::Path(typed.to_string()));
     }
     let providers = config.resolved_forges();
+    let hosts = host_specs(&providers, registry);
     // A port in a configured web authority looks like an scp path.
-    // Try canonical identities before interpreting remote URLs.
-    let qualified = RepoKey::parse_canonical(typed).ok().filter(|key| {
-        providers
-            .iter()
-            .any(|provider| provider.connection.host == key.host())
-    });
+    // Try host-aware user input before interpreting remote URLs.
+    let qualified = parse_user_repo_input(typed, &hosts).ok();
     let explicit = if qualified.is_some() || typed.contains("://") {
         None
     } else {
@@ -178,7 +199,6 @@ pub fn repo_source_for(
         let key = configured_repository(typed, config, &providers)?
             .or(qualified)
             .or_else(|| remote_key(registry, typed))
-            .or_else(|| RepoKey::parse_identity(typed).ok())
             .ok_or("Enter a configured repository URL, forge:path, owner/name, or a path starting with / or ~/")?;
         let provider = config
             .forge_for_repo(&key)
@@ -256,7 +276,7 @@ mod tests {
     #[test]
     fn what_is_typed_is_a_path_or_a_repository_on_github() {
         let named = |typed: &str| match repo_source(typed) {
-            Ok(RepoSource::Remote(id, _)) => id.legacy_full_name(),
+            Ok(RepoSource::Remote(id, _)) => id.display_name().to_owned(),
             other => panic!("{typed}: {other:?}"),
         };
         for typed in [
@@ -540,10 +560,12 @@ web_base_path = "/dev"
         config.repo = vec![roots_only(&plain), roots_only(&forked)];
         resolve(&mut config, &mut warnings, &Git::new(None)).await;
 
-        assert_eq!(config.declared(), ["local/notes", "them/project"]);
-        assert!(config.is_declared("LOCAL/notes"));
+        let local_notes = RepoKey::local("notes").unwrap();
+        let them_project = RepoKey::github("them/project").unwrap();
+        assert_eq!(config.declared(), [local_notes, them_project.clone()]);
+        assert!(config.is_declared(&RepoKey::local("NOTES").unwrap()));
         assert_eq!(
-            config.display_name("them/project"),
+            config.display_name(&them_project),
             "fork",
             "the name is still the root's, as it was before the scan"
         );
@@ -563,7 +585,7 @@ web_base_path = "/dev"
 
         assert_eq!(
             config.declared(),
-            ["local/plain-dir"],
+            [RepoKey::local("plain-dir").unwrap()],
             "still there, so the sidebar can name it"
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -599,7 +621,10 @@ web_base_path = "/dev"
         config.repo = vec![roots_only(&repo)];
         resolve(&mut config, &mut warnings, &Git::new(None)).await;
 
-        assert_eq!(config.declared(), ["acme/widgets"]);
+        assert_eq!(
+            config.declared(),
+            [RepoKey::github("acme/widgets").unwrap()]
+        );
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -623,7 +648,10 @@ web_base_path = "/dev"
         config.repo = vec![github("them/project"), roots_only(&clone)];
         resolve(&mut config, &mut warnings, &Git::new(None)).await;
 
-        assert_eq!(config.declared(), ["them/project"]);
+        assert_eq!(
+            config.declared(),
+            [RepoKey::github("them/project").unwrap()]
+        );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("already declares"), "{}", warnings[0]);
     }

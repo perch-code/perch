@@ -95,7 +95,7 @@ pub enum Preview {
     /// A commit in the open review's repository.
     Commit {
         state: Rc<ReviewState>,
-        repo: String,
+        repo: perch_core::RepoKey,
         sha: String,
         url: Option<String>,
     },
@@ -677,13 +677,17 @@ fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubP
 
 /// Extract a local commit preview from `ReviewState.commits` or
 /// `ReviewState.discussion` without any network call.
-fn local_commit_preview(state: ReviewState, repo: &str, sha: &str) -> Option<GitHubPreview> {
+fn local_commit_preview(
+    state: ReviewState,
+    repo: &perch_core::RepoKey,
+    sha: &str,
+) -> Option<GitHubPreview> {
     let from_checkout = state.commits.with_untracked(|commits| {
         commits
             .iter()
             .find(|c| c.sha.starts_with(sha))
             .map(|c| GitHubPreview::Commit {
-                repo: repo.to_string(),
+                repo: repo.display_name().to_owned(),
                 sha: c.sha.clone(),
                 short_sha: c.short_sha().to_string(),
                 subject: c.subject.clone(),
@@ -715,7 +719,7 @@ fn local_commit_preview(state: ReviewState, repo: &str, sha: &str) -> Option<Git
                 } if s.starts_with(sha) => {
                     let short_sha = s[..s.len().min(7)].to_string();
                     Some(GitHubPreview::Commit {
-                        repo: repo.to_string(),
+                        repo: repo.display_name().to_owned(),
                         sha: s.clone(),
                         short_sha,
                         subject: subject.clone(),
@@ -910,7 +914,7 @@ fn resolve_initial(
                     .and_then(|u| parse_forge_url(state, u))
                     .or_else(|| {
                         Some(GitHubLink::Commit {
-                            repo: perch_core::RepoKey::parse_identity(repo).ok()?,
+                            repo: repo.clone(),
                             sha: sha.to_ascii_lowercase(),
                         })
                     })
@@ -3067,7 +3071,7 @@ mod tests {
             link: Some("https://github.com/slatedb/slatedb/commit/abcdef1".into()),
             preview: Some(Preview::Commit {
                 state: Rc::new(review),
-                repo: "slatedb/slatedb".into(),
+                repo: "slatedb/slatedb".parse().unwrap(),
                 sha: "abcdef1".into(),
                 url: Some("https://github.com/slatedb/slatedb/commit/abcdef1".into()),
             }),

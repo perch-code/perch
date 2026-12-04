@@ -2957,10 +2957,9 @@ fn event_target(
                 Some(link) if !has_commit(state, &sha) => link.clone(),
                 _ => sha.clone(),
             };
-            let repo = state.item.with_untracked(|i| {
-                i.as_ref()
-                    .map(|i| i.subject_repo().display_name().to_owned())
-            });
+            let repo = state
+                .item
+                .with_untracked(|i| i.as_ref().map(|i| i.subject_repo().clone()));
             let preview = repo.map(|repo| Preview::Commit {
                 state: Rc::new(state),
                 repo,

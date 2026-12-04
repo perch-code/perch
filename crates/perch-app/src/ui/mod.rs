@@ -257,11 +257,9 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     {
         let backend = backend.clone();
         floem::reactive::Effect::new(move |_| {
-            if let Some(identity) = state.added_repo.get() {
+            if let Some(repo) = state.added_repo.get() {
                 state.added_repo.set(None);
-                if let Ok(repo) = perch_core::RepoKey::parse_identity(&identity) {
-                    new_work::choose_repo(state, &backend, repo);
-                }
+                new_work::choose_repo(state, &backend, repo);
             }
         });
     }
@@ -1623,7 +1621,7 @@ mod tests {
         assert!(offered(&harness), "none in the config");
 
         state.repos.set(vec![perch_core::DeclaredRepo {
-            identity: "slatedb/slatedb".into(),
+            identity: "slatedb/slatedb".parse().unwrap(),
             name: "slatedb".into(),
         }]);
         harness.rebuild();

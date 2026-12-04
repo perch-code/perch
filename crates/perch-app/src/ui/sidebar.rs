@@ -844,16 +844,14 @@ fn view_items<V: Copy + PartialEq + std::fmt::Display + 'static>(
 /// one picked even when nothing of it is left, so it can be cleared.
 fn repository_submenu(
     menu: Menu,
-    current: Option<String>,
-    repositories: Vec<String>,
+    current: Option<RepoKey>,
+    repositories: Vec<RepoKey>,
     set: SetFilters,
 ) -> Menu {
-    let current = current.and_then(|r| RepoKey::parse_identity(&r).ok());
     let mut seen = std::collections::HashSet::new();
     let mut choices: Vec<_> = repositories
-        .iter()
-        .filter_map(|r| RepoKey::parse_identity(r).ok())
-        .chain(current.iter().cloned())
+        .into_iter()
+        .chain(current.clone())
         .filter(|key| seen.insert(key.clone()))
         .collect();
     choices.sort_by_cached_key(|r| r.display_name().to_lowercase());
@@ -870,7 +868,7 @@ fn repository_submenu(
             let set = set.clone();
             let selected = current.as_ref() == Some(repo);
             let label = repo.display_name().to_owned();
-            let repo = repo.canonical();
+            let repo = repo.clone();
             sub = sub.item(label, move |item| {
                 item.checked(selected).action(move || {
                     let repo = repo.clone();
@@ -1135,7 +1133,7 @@ fn browse_menu(state: AppState) -> Menu {
         |f, view| f.browse.view = view,
     );
     menu = menu.separator();
-    let inbox: Vec<String> = InboxView::ALL
+    let inbox: Vec<RepoKey> = InboxView::ALL
         .iter()
         .flat_map(|&view| {
             state
@@ -1174,17 +1172,15 @@ fn browse_menu(state: AppState) -> Menu {
 fn browse_repository_submenu(
     state: AppState,
     menu: Menu,
-    current: Option<String>,
-    repositories: Vec<String>,
+    current: Option<RepoKey>,
+    repositories: Vec<RepoKey>,
     allow_all_repos: bool,
     set: SetFilters,
 ) -> Menu {
-    let current = current.and_then(|r| RepoKey::parse_identity(&r).ok());
     let mut seen = std::collections::HashSet::new();
     let mut choices: Vec<_> = repositories
-        .iter()
-        .filter_map(|r| RepoKey::parse_identity(r).ok())
-        .chain(current.iter().cloned())
+        .into_iter()
+        .chain(current.clone())
         .filter(|key| seen.insert(key.clone()))
         .collect();
     choices.sort_by_cached_key(|r| r.display_name().to_lowercase());
@@ -1214,7 +1210,7 @@ fn browse_repository_submenu(
             let label = repo.display_name().to_owned();
             let reset_view =
                 !state.repo_supports(repo, perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT);
-            let repo = repo.canonical();
+            let repo = repo.clone();
             sub = sub.item(label, move |item| {
                 item.checked(selected).action(move || {
                     let repo = repo.clone();
@@ -1668,7 +1664,7 @@ mod tests {
             ),
         ]);
         state.item_filters.update(|f| {
-            f.repository = Some("org/one".into());
+            f.repository = Some("org/one".parse().unwrap());
             f.tab = SidebarTab::Worktrees;
         });
         let view = sidebar(state, Rc::new(Backend::detached()), Rc::new(|_| {}));
@@ -1727,7 +1723,7 @@ mod tests {
         assert_eq!(key, "item_filters");
         let restored = crate::items::ItemFilters::parse(&value).unwrap();
         assert_eq!(restored.tab, SidebarTab::Inbox);
-        assert_eq!(restored.repository.as_deref(), Some("org/one"));
+        assert_eq!(restored.repository, Some("org/one".parse().unwrap()));
 
         // Worktrees › Recent: everything opened, worktree or not, in the
         // repository the tabs share.
@@ -2057,7 +2053,7 @@ mod tests {
     fn a_saved_qualified_repository_checks_its_one_menu_row_on_every_tab() {
         let (_harness, state) = harness();
         set_filters(state, |filters| {
-            filters.repository = Some("GITHUB.COM/ORG/ONE".into())
+            filters.repository = Some("GITHUB.COM/ORG/ONE".parse().unwrap())
         });
         let backend = Rc::new(Backend::detached());
         for menu in [
@@ -2131,7 +2127,7 @@ mod tests {
             .submenu_named("Type")
             .unwrap()
             .choose("Any");
-        set_filters(state, |f| f.repository = Some("org/one".into()));
+        set_filters(state, |f| f.repository = Some("org/one".parse().unwrap()));
         // The two groups are picked apart.
         menu.submenu_named("View").unwrap().choose("Mentioned");
         assert_eq!(
@@ -3318,7 +3314,7 @@ mod tests {
         // Switching to a Bitbucket repo while `BrowseView::Yours` is selected from another tab
         // must degrade both the query and the View submenu cleanly to `All`.
         set_filters(state, |f| {
-            f.repository = Some("bitbucket.org/ws/repo".into());
+            f.repository = Some("bitbucket.org/ws/repo".parse().unwrap());
             f.browse.view = BrowseView::Yours;
         });
         assert!(

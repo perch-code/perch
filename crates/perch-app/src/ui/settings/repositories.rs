@@ -12,7 +12,7 @@ use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::{dyn_container, dyn_stack, Decorators, Label, Scroll, Stack};
 use floem::AnyView;
 use perch_cache::WorkGrantRecord;
-use perch_core::{Approvals, RepoConfig, RepoSetting, Setting};
+use perch_core::{Approvals, RepoConfig, RepoKey, RepoSetting, Setting};
 
 use super::controls::{self, dropdown, list_line, setting_text, split_list, toggle};
 use super::{Group, Page, Row};
@@ -25,8 +25,8 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
     let repos = page.with_config(|c| c.repo.clone());
     let mut groups: Vec<Group> = repos
         .iter()
-        .map(|repo| {
-            let identity = identity_of(repo);
+        .filter_map(|repo| {
+            let identity = identity_of(repo)?;
             let mut rows = vec![name(page, repo, &identity)];
             rows.extend([root(page, &identity), base(page, &identity)]);
             if page
@@ -53,17 +53,17 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
                 .unwrap_or_default();
             // What the scan resolved, not just `github`: a root-only entry
             // whose checkout has a GitHub remote is that repository.
-            let whose = if perch_core::is_local(&identity) {
+            let whose = if identity.is_local() {
                 "Local only".to_string()
             } else {
-                identity.clone()
+                identity.display_name().to_owned()
             };
             let subtitle = if place.is_empty() {
                 whose
             } else {
                 format!("{whose} · {place}")
             };
-            Group::new(repo.display_name(), rows).subtitle(subtitle)
+            Some(Group::new(repo.display_name(), rows).subtitle(subtitle))
         })
         .collect();
     let host = page.state.place.get().host();
@@ -128,57 +128,58 @@ fn clone_root(page: &Page, host: String) -> Row {
 /// The identity a write names a repository by: what the backend resolved,
 /// else what the writer settles on for a root-only entry it can't match,
 /// `local/<name>`.
-pub(super) fn identity_of(repo: &RepoConfig) -> String {
-    match repo.identity() {
-        Some(identity) => identity.to_string(),
-        None => format!(
-            "{}/{}",
-            perch_core::config::LOCAL_OWNER,
-            repo.display_name()
-        ),
-    }
+fn identity_of(repo: &RepoConfig) -> Option<RepoKey> {
+    repo.identity()
+        .or_else(|| repo.local_key())
+        .or_else(|| RepoKey::local(&repo.display_name()).ok())
 }
 
 /// Read the repository known as `identity` as the file has it now,
 /// tracked. `None` once it has left the file.
-fn with_repo<T>(page: &Page, identity: &str, read: impl FnOnce(Option<&RepoConfig>) -> T) -> T {
+fn with_repo<T>(page: &Page, identity: &RepoKey, read: impl FnOnce(Option<&RepoConfig>) -> T) -> T {
     page.with_config(|c| {
         read(
             c.repo
                 .iter()
-                .find(|r| identity_of(r).eq_ignore_ascii_case(identity)),
+                .find(|r| identity_of(r).as_ref() == Some(identity)),
         )
     })
 }
 
 /// The dotted key `present_keys` gives a repository's `key`.
-fn key(identity: &str, key: &str) -> String {
-    format!("repo.{}.{key}", identity.to_ascii_lowercase())
+fn key(identity: &RepoKey, key: &str) -> String {
+    format!(
+        "repo.{}.{key}",
+        identity.display_name().to_ascii_lowercase()
+    )
 }
 
-fn change(identity: &str, change: RepoSetting) -> Setting {
+fn change(identity: &RepoKey, change: RepoSetting) -> Setting {
     Setting::Repo {
-        identity: identity.to_string(),
+        identity: identity.clone(),
         change,
     }
 }
 
 /// A row name unique on the page: `repo:<identity>:<what>`.
-fn row_name(identity: &str, what: &str) -> String {
-    format!("repo:{}:{what}", identity.to_ascii_lowercase())
+fn row_name(identity: &RepoKey, what: &str) -> String {
+    format!(
+        "repo:{}:{what}",
+        identity.display_name().to_ascii_lowercase()
+    )
 }
 
 /// A one-line box over one of a repository's text keys.
 fn text_row(
     page: &Page,
-    identity: &str,
+    identity: &RepoKey,
     what: &str,
     read: impl Fn(&RepoConfig) -> String + Copy + 'static,
     placeholder: &'static str,
     write: impl Fn(String) -> RepoSetting + Copy + 'static,
 ) -> impl Fn() -> AnyView + 'static {
     let page = page.clone();
-    let identity = identity.to_string();
+    let identity = identity.clone();
     let debug = format!("settings-{}", row_name(&identity, what));
     move || {
         let (value_page, write_page) = (page.clone(), page.clone());
@@ -198,15 +199,15 @@ fn text_row(
     }
 }
 
-fn name(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
+fn name(page: &Page, repo: &RepoConfig, identity: &RepoKey) -> Row {
     let row = row_name(identity, "name");
     // Only a repository on GitHub is known by something other than its
     // name, whether the file says `github` or the scan read it off the
     // root's remote. A local one's name is its identity, `local/<name>`,
     // so a rename here would lose track of its items and work.
-    if perch_core::is_local(identity) {
+    if identity.is_local() {
         let shown = {
-            let (page, identity) = (page.clone(), identity.to_string());
+            let (page, identity) = (page.clone(), identity.clone());
             move || {
                 let page = page.clone();
                 let identity = identity.clone();
@@ -267,9 +268,9 @@ fn name(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
     )
 }
 
-fn root(page: &Page, identity: &str) -> Row {
+fn root(page: &Page, identity: &RepoKey) -> Row {
     let control = {
-        let (page, identity) = (page.clone(), identity.to_string());
+        let (page, identity) = (page.clone(), identity.clone());
         move || {
             let (page, identity) = (page.clone(), identity.clone());
             controls::button(
@@ -292,7 +293,7 @@ fn root(page: &Page, identity: &str) -> Row {
             .into_any()
         }
     };
-    let (described, identity_owned) = (page.clone(), identity.to_string());
+    let (described, identity_owned) = (page.clone(), identity.clone());
     Row::new(
         row_name(identity, "root"),
         "Checkout",
@@ -312,7 +313,7 @@ fn root(page: &Page, identity: &str) -> Row {
     .keywords(&["root", "path", "folder", "checkout", "reveal"])
 }
 
-fn base(page: &Page, identity: &str) -> Row {
+fn base(page: &Page, identity: &RepoKey) -> Row {
     Row::new(
         row_name(identity, "base"),
         "Base branch",
@@ -336,9 +337,9 @@ fn base(page: &Page, identity: &str) -> Row {
     )
 }
 
-fn approvals(page: &Page, identity: &str) -> Row {
+fn approvals(page: &Page, identity: &RepoKey) -> Row {
     let control = {
-        let (page, identity) = (page.clone(), identity.to_string());
+        let (page, identity) = (page.clone(), identity.clone());
         move || {
             let (read_identity, write_identity) = (identity.clone(), identity.clone());
             dropdown(
@@ -386,13 +387,13 @@ fn approvals(page: &Page, identity: &str) -> Row {
 /// A switch over one of a repository's yes-or-no keys.
 fn switch(
     page: &Page,
-    identity: &str,
+    identity: &RepoKey,
     what: &str,
     read: impl Fn(&RepoConfig) -> bool + Copy + 'static,
     write: impl Fn(bool) -> RepoSetting + Copy + 'static,
 ) -> impl Fn() -> AnyView + 'static {
     let page = page.clone();
-    let identity = identity.to_string();
+    let identity = identity.clone();
     let debug = format!("settings-{}", row_name(&identity, what));
     move || {
         let (on_page, enabled, write_page) = (page.clone(), page.clone(), page.clone());
@@ -407,7 +408,7 @@ fn switch(
     }
 }
 
-fn work_trust(page: &Page, identity: &str) -> Row {
+fn work_trust(page: &Page, identity: &RepoKey) -> Row {
     Row::new(
         row_name(identity, "work-trust"),
         "Trust the repository's agent config",
@@ -427,7 +428,7 @@ fn work_trust(page: &Page, identity: &str) -> Row {
     .keywords(&["trust", "mcp", "claude", "agents", "work.trust"])
 }
 
-fn sync_history(page: &Page, identity: &str) -> Row {
+fn sync_history(page: &Page, identity: &RepoKey) -> Row {
     Row::new(
         row_name(identity, "sync-history"),
         "Sync repository history",
@@ -453,7 +454,7 @@ fn sync_history(page: &Page, identity: &str) -> Row {
     ])
 }
 
-fn lsp_trust(page: &Page, identity: &str) -> Row {
+fn lsp_trust(page: &Page, identity: &RepoKey) -> Row {
     Row::new(
         row_name(identity, "lsp-trust"),
         "Start language servers without asking",
@@ -473,7 +474,7 @@ fn lsp_trust(page: &Page, identity: &str) -> Row {
     .keywords(&["trust", "lsp", "language server", "rust-analyzer", "jdtls"])
 }
 
-fn write_dirs(page: &Page, identity: &str) -> Row {
+fn write_dirs(page: &Page, identity: &RepoKey) -> Row {
     Row::new(
         row_name(identity, "write"),
         "Extra writable directories",
@@ -498,7 +499,7 @@ fn write_dirs(page: &Page, identity: &str) -> Row {
     )
 }
 
-fn network(page: &Page, identity: &str) -> Row {
+fn network(page: &Page, identity: &RepoKey) -> Row {
     Row::new(
         row_name(identity, "network"),
         "Network hosts",
@@ -532,13 +533,13 @@ const GRANTS_HEIGHT: f64 = 240.0;
 /// the Details' Work may row reads. A memo, so that grants sent for
 /// another repository, which write the same map, don't wake this one's
 /// list.
-fn grants_of(page: &Page, identity: &str) -> Memo<Vec<WorkGrantRecord>> {
+fn grants_of(page: &Page, identity: &RepoKey) -> Memo<Vec<WorkGrantRecord>> {
     let review = page.state.review;
-    let repo = identity.parse::<perch_core::RepoKey>().ok();
+    let repo = identity.clone();
     Memo::new(move |_| {
         review
             .get()
-            .and_then(|review| review.grants.with(|all| all.get(repo.as_ref()?).cloned()))
+            .and_then(|review| review.grants.with(|all| all.get(&repo).cloned()))
             .unwrap_or_default()
     })
 }
@@ -547,10 +548,10 @@ fn grants_of(page: &Page, identity: &str) -> Memo<Vec<WorkGrantRecord>> {
 /// takes it back, under Revoke all, which asks first. They live in
 /// Perch's cache, not config.toml, so they are asked for as the row is
 /// drawn and the file's being broken doesn't stop them going.
-fn grants(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
+fn grants(page: &Page, repo: &RepoConfig, identity: &RepoKey) -> Row {
     let shown_name = repo.display_name();
     let control = {
-        let (page, identity) = (page.clone(), identity.to_string());
+        let (page, identity) = (page.clone(), identity.clone());
         move || {
             let asking = RwSignal::new(false);
             let (page, identity, shown_name) = (page.clone(), identity.clone(), shown_name.clone());
@@ -592,7 +593,7 @@ fn grants(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
         }
     };
     let list = {
-        let (page, identity) = (page.clone(), identity.to_string());
+        let (page, identity) = (page.clone(), identity.clone());
         move || {
             page.backend.list_grants(&identity);
             grant_list(&page.backend, grants_of(&page, &identity))
@@ -679,10 +680,10 @@ fn grant_line(backend: &Rc<Backend>, grant: WorkGrantRecord) -> impl IntoView {
     .style(|s| s.items_center().width_full().min_height(30.0))
 }
 
-fn remove(page: &Page, repo: &RepoConfig, identity: &str) -> Row {
+fn remove(page: &Page, repo: &RepoConfig, identity: &RepoKey) -> Row {
     let shown_name = repo.display_name();
     let control = {
-        let (page, identity) = (page.clone(), identity.to_string());
+        let (page, identity) = (page.clone(), identity.clone());
         move || {
             let asking = RwSignal::new(false);
             let (page, identity, shown_name) = (page.clone(), identity.clone(), shown_name.clone());
@@ -825,7 +826,7 @@ mod tests {
 
     fn repo_change(identity: &str, change: RepoSetting) -> Setting {
         Setting::Repo {
-            identity: identity.into(),
+            identity: identity.parse().unwrap(),
             change,
         }
     }
@@ -877,7 +878,7 @@ mod tests {
         // Added: the box is empty again, and what is typed next is all
         // that is sent. The button sends as Enter does.
         state.apply(crate::backend::Event::RepositoryAdded(
-            "acme/gadgets".into(),
+            "acme/gadgets".parse().unwrap(),
         ));
         super::super::tests::settle(&mut harness);
         assert_eq!(
@@ -899,7 +900,9 @@ mod tests {
         );
 
         // The engine validates non-public routes and reports errors on the host.
-        state.apply(crate::backend::Event::RepositoryAdded("local/notes".into()));
+        state.apply(crate::backend::Event::RepositoryAdded(
+            "local/notes".parse().unwrap(),
+        ));
         super::super::tests::settle(&mut harness);
         for source in [
             "work:team/group/service",
@@ -909,7 +912,9 @@ mod tests {
         ] {
             enter_in(&mut harness, "settings-add-repository", source);
             assert_eq!(added(&mut commands), [source]);
-            state.apply(crate::backend::Event::RepositoryAdded("team/tool".into()));
+            state.apply(crate::backend::Event::RepositoryAdded(
+                "team/tool".parse().unwrap(),
+            ));
             super::super::tests::settle(&mut harness);
         }
         enter_in(&mut harness, "settings-add-repository", "notes");
@@ -996,7 +1001,7 @@ mod tests {
         let (mut harness, state, mut commands) = window(1400.0, 1600.0, text);
         let mut resolved = file(text);
         let mut config = (*resolved.config.take().unwrap()).clone();
-        config.repo[0].resolve(Some("acme/perch".into()));
+        config.repo[0].resolve(Some("acme/perch".parse().unwrap()));
         resolved.config = Some(std::sync::Arc::new(config));
         state.settings_file.set(Some(resolved));
 
@@ -1111,14 +1116,14 @@ mod tests {
 
         click(&mut harness, "settings-repo:acme/widgets:remove");
         click(&mut harness, "confirm-settings-remove-repo");
-        let removed: Vec<String> = sent(&mut commands)
+        let removed: Vec<RepoKey> = sent(&mut commands)
             .into_iter()
             .filter_map(|command| match command {
                 Command::RemoveRepository { identity } => Some(identity),
                 _ => None,
             })
             .collect();
-        assert_eq!(removed, vec!["acme/widgets".to_string()]);
+        assert_eq!(removed, vec!["acme/widgets".parse().unwrap()]);
         assert!(!shown(&harness, "settings-remove-repo-confirmation"));
         assert!(named(harness.root_id(), "settings-group:widgets").is_some());
     }
@@ -1149,7 +1154,7 @@ mod tests {
             grant("g2", "command:cargo test", "cargo test"),
         ]);
         open_on(&mut harness, state, Section::Repositories);
-        let mut asked: Vec<String> = sent(&mut commands)
+        let mut asked: Vec<RepoKey> = sent(&mut commands)
             .into_iter()
             .filter_map(|command| match command {
                 Command::ListGrants { repo } => Some(repo),
@@ -1158,7 +1163,13 @@ mod tests {
             .collect();
         asked.sort();
         asked.dedup();
-        assert_eq!(asked, ["acme/widgets", "local/notes"]);
+        assert_eq!(
+            asked,
+            [
+                "acme/widgets".parse().unwrap(),
+                "local/notes".parse().unwrap()
+            ]
+        );
 
         let root = harness.root_id();
         let widgets = named(root, "settings-row:repo:acme/widgets:grants").unwrap();
@@ -1202,7 +1213,7 @@ mod tests {
         assert!(all(&mut commands).is_empty(), "Cancel keeps them");
         click(&mut harness, "settings-repo:acme/widgets:revoke-grants");
         click(&mut harness, "confirm-settings-revoke-grants");
-        assert_eq!(all(&mut commands), ["acme/widgets"]);
+        assert_eq!(all(&mut commands), ["acme/widgets".parse().unwrap()]);
         assert!(!shown(&harness, "settings-revoke-grants-confirmation"));
 
         // The backend sends none back: None.

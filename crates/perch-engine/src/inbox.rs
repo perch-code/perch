@@ -98,7 +98,7 @@ pub fn filter_rows(
     rows: &[InboxRow],
     filters: &InboxFilters,
     viewer: Option<&str>,
-    repository: Option<&str>,
+    repository: Option<&RepoKey>,
     query: &str,
 ) -> Vec<InboxRow> {
     filter_rows_for(
@@ -115,12 +115,9 @@ pub fn filter_rows_for(
     rows: &[InboxRow],
     filters: &InboxFilters,
     mut viewer_for: impl FnMut(&RepoKey) -> Option<String>,
-    repository: Option<&str>,
+    repository: Option<&RepoKey>,
     query: &str,
 ) -> Vec<InboxRow> {
-    let Ok(repository) = repository.map(RepoKey::parse_identity).transpose() else {
-        return Vec::new();
-    };
     let search = Search::parse(query);
     let mut out: Vec<InboxRow> = rows
         .iter()
@@ -133,12 +130,12 @@ pub fn filter_rows_for(
             let viewer = login.as_deref();
             match row {
                 InboxRow::Thread(thread) => {
-                    admits_thread(thread, filters, viewer, repository.as_ref(), &search)
+                    admits_thread(thread, filters, viewer, repository, &search)
                 }
                 InboxRow::Local { activity, item } => {
                     (!filters.unread_only || activity.is_unread())
                         && matches!(filters.whose, BrowseView::Yours | BrowseView::All)
-                        && repository.as_ref().is_none_or(|key| *key == item.repo)
+                        && repository.is_none_or(|key| *key == item.repo)
                         && filters.kind.is_none_or(|kind| {
                             item.subject.as_ref().is_some_and(|s| s.kind() == kind)
                         })
@@ -348,22 +345,23 @@ pub fn listed_at(threads: &[Thread]) -> HashMap<String, Timestamp> {
 }
 
 /// Repository choices for the filter: every thread's, once, by name.
-pub fn repository_options(threads: &[Thread]) -> Vec<String> {
+pub fn repository_options(threads: &[Thread]) -> Vec<RepoKey> {
     let rows: Vec<InboxRow> = threads.iter().cloned().map(InboxRow::Thread).collect();
     row_repository_options(&rows)
 }
 
 /// The same over the inbox's rows, local ones included.
-pub fn row_repository_options(rows: &[InboxRow]) -> Vec<String> {
-    let mut repos: Vec<String> = rows
+pub fn row_repository_options(rows: &[InboxRow]) -> Vec<RepoKey> {
+    let mut seen = std::collections::HashSet::new();
+    let mut repos: Vec<RepoKey> = rows
         .iter()
         .map(|row| match row {
-            InboxRow::Thread(thread) => thread.repository.key.display_name().to_owned(),
-            InboxRow::Local { item, .. } => item.repo.display_name().to_owned(),
+            InboxRow::Thread(thread) => thread.repository.key.clone(),
+            InboxRow::Local { item, .. } => item.repo.clone(),
         })
+        .filter(|repo| seen.insert(repo.clone()))
         .collect();
-    repos.sort_by_key(|repo| repo.to_lowercase());
-    repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    repos.sort_by_key(|repo| repo.display_name().to_lowercase());
     repos
 }
 
@@ -376,7 +374,7 @@ mod tests {
         threads: &[Thread],
         filters: &InboxFilters,
         viewer: Option<&str>,
-        repository: Option<&str>,
+        repository: Option<&RepoKey>,
         query: &str,
     ) -> Vec<Thread> {
         let rows: Vec<InboxRow> = threads.iter().cloned().map(InboxRow::Thread).collect();
@@ -492,7 +490,8 @@ mod tests {
             ("OWNER/REPO", "a"),
             ("GHE.EXAMPLE/owner/repo", "b"),
         ] {
-            let rows = filter(&threads, &filters, None, Some(qualifier), "");
+            let key: RepoKey = qualifier.parse().unwrap();
+            let rows = filter(&threads, &filters, None, Some(&key), "");
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, id);
         }
@@ -502,7 +501,7 @@ mod tests {
         );
         assert_eq!(
             repository_options(&threads),
-            ["ghe.example/Owner/Repo", "Owner/Repo"]
+            ["ghe.example/Owner/Repo", "Owner/Repo"].map(|s| s.parse::<RepoKey>().unwrap())
         );
     }
 
@@ -534,11 +533,12 @@ mod tests {
                 true,
             ),
         ];
+        let org_one: RepoKey = "ORG/ONE".parse().unwrap();
         let visible = filter(
             &threads,
             &InboxFilters::default(),
             None,
-            Some("ORG/ONE"),
+            Some(&org_one),
             "manifest",
         );
         assert_eq!(
@@ -548,7 +548,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["8"]
         );
-        assert_eq!(repository_options(&threads), ["org/one", "org/two"]);
+        assert_eq!(
+            repository_options(&threads),
+            ["org/one", "org/two"].map(|s| s.parse::<RepoKey>().unwrap())
+        );
     }
 
     /// State goes by what a look found; a thread not yet looked at, or a

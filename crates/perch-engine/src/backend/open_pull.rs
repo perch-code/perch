@@ -133,7 +133,7 @@ pub(super) async fn readiness(
 pub(super) async fn bases(ctx: &Ctx, item_id: &str) -> Result<Vec<String>, String> {
     let item = ctx.item(item_id).ok_or("The item is gone")?;
     let checkout = branch_checkout(&item)?;
-    let listed = super::list_bases(ctx, item.repo.as_str()).await?;
+    let listed = super::list_bases(ctx, &item.repo).await?;
     let first = default_base(ctx, &item, checkout).await.ok();
     let mut names: Vec<String> = Vec::new();
     if let Some(first) = first {

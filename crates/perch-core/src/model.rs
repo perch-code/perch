@@ -590,59 +590,27 @@ mod tests {
     #[test]
     fn a_thread_is_about_its_subject_by_repository_kind_and_number() {
         let issue = thread_with_url(Some("https://api.github.com/repos/a/b/issues/42"));
-        assert!(issue.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::Issue,
-            42
-        ));
+        assert!(issue.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::Issue, 42));
         assert!(
-            issue.is_about(
-                &RepoKey::parse_identity("A/B").unwrap(),
-                ItemKind::Issue,
-                42
-            ),
+            issue.is_about(&RepoKey::github("A/B").unwrap(), ItemKind::Issue, 42),
             "as GitHub spells it, or not"
         );
         assert!(
-            !issue.is_about(
-                &RepoKey::parse_identity("a/b").unwrap(),
-                ItemKind::PullRequest,
-                42
-            ),
+            !issue.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::PullRequest, 42),
             "a pull request is not the issue"
         );
-        assert!(!issue.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::Issue,
-            43
-        ));
-        assert!(!issue.is_about(
-            &RepoKey::parse_identity("a/c").unwrap(),
-            ItemKind::Issue,
-            42
-        ));
+        assert!(!issue.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::Issue, 43));
+        assert!(!issue.is_about(&RepoKey::github("a/c").unwrap(), ItemKind::Issue, 42));
 
         let mut pull = thread_with_url(Some("https://api.github.com/repos/a/b/pulls/42"));
         pull.subject.kind = SubjectKind::PullRequest;
-        assert!(pull.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::PullRequest,
-            42
-        ));
-        assert!(!pull.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::Issue,
-            42
-        ));
+        assert!(pull.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::PullRequest, 42));
+        assert!(!pull.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::Issue, 42));
 
         // A subject with no number is about nothing an item can be.
         let mut run = thread_with_url(None);
         run.subject.kind = SubjectKind::CheckSuite;
-        assert!(!run.is_about(
-            &RepoKey::parse_identity("a/b").unwrap(),
-            ItemKind::PullRequest,
-            42
-        ));
+        assert!(!run.is_about(&RepoKey::github("a/b").unwrap(), ItemKind::PullRequest, 42));
     }
 
     #[test]
@@ -702,7 +670,7 @@ mod tests {
                 latest_comment_url: None,
             },
             repository: Repository {
-                key: RepoKey::parse_identity("a/b").unwrap(),
+                key: RepoKey::github("a/b").unwrap(),
                 owner_avatar_url: String::new(),
             },
             subject_snapshot: None,

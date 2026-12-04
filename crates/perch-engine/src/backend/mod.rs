@@ -461,7 +461,7 @@ pub enum Command {
     /// menu's Always trust row says: start what that holds back, or hold
     /// what it no longer covers.
     TrustServerInRepo {
-        repo: String,
+        repo: RepoKey,
         kind: perch_lsp::ServerKind,
         trusted: bool,
     },
@@ -603,7 +603,7 @@ pub enum Command {
     },
     /// Take a repository's `[[repo]]` out of the config.
     RemoveRepository {
-        identity: String,
+        identity: RepoKey,
     },
     /// Change keys in config.toml, from the Settings page, and take the
     /// file up.
@@ -619,7 +619,7 @@ pub enum Command {
     RefreshUsage,
     /// A repository's grants, for the item's summary.
     ListGrants {
-        repo: String,
+        repo: RepoKey,
     },
     /// Take a grant back.
     RevokeGrant {
@@ -627,7 +627,7 @@ pub enum Command {
     },
     /// Take back every grant a repository has, from Settings.
     RevokeGrants {
-        repo: String,
+        repo: RepoKey,
     },
     /// How much a Work run changed, for its card.
     RunChanges {
@@ -635,7 +635,7 @@ pub enum Command {
     },
     /// The branches new work in a repository can start from.
     ListBases {
-        repo: String,
+        repo: RepoKey,
     },
     /// Make a worktree for new work and open it as a branch item.
     CreateWorktree {
@@ -978,7 +978,7 @@ pub struct ApprovalView {
 #[derive(Clone)]
 struct PendingApproval {
     run: perch_agent::Run,
-    repo: String,
+    repo: Option<RepoKey>,
     request: perch_agent::ApprovalRequest,
     view: ApprovalView,
     /// When it was asked, so a resync lists the cards in that order.
@@ -1005,7 +1005,7 @@ enum Settle {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NewWork {
     /// The `[[repo]]` entry's identity.
-    pub repo: String,
+    pub repo: RepoKey,
     /// What to start from.
     pub base: perch_git::BaseBranch,
     /// The new branch's name, as Perch picked it; a taken one becomes
@@ -1082,7 +1082,7 @@ pub struct WorkApprovals {
 }
 
 impl WorkApprovals {
-    pub fn for_item(&self, item_id: &str, repo: &str) -> perch_core::Approvals {
+    pub fn for_item(&self, item_id: &str, repo: &RepoKey) -> perch_core::Approvals {
         self.items
             .get(item_id)
             .copied()
@@ -1180,7 +1180,7 @@ pub enum Event {
     Repos(Vec<perch_core::DeclaredRepo>),
     /// The servers the reader trusts on everything in a repository, as
     /// `(repository, server)`: sent at startup and after each change.
-    TrustedServers(Vec<(String, perch_lsp::ServerKind)>),
+    TrustedServers(Vec<(RepoKey, perch_lsp::ServerKind)>),
     /// `[work]` from the config, for the new-work view.
     WorkDefaults(perch_core::WorkDefaults),
     /// The hosts a pull request's or an issue's URL is read on, for
@@ -1212,7 +1212,7 @@ pub enum Event {
         result: Result<perch_forge::BrowsePage, String>,
     },
     /// Add repository put this one in the config.
-    RepositoryAdded(String),
+    RepositoryAdded(RepoKey),
     /// A Work run asks the reader something.
     ApprovalRequested(ApprovalView),
     /// Every request waiting on the reader, oldest first, in a resync:
@@ -1226,7 +1226,7 @@ pub enum Event {
     },
     /// A repository's grants, oldest first.
     Grants {
-        repo: String,
+        repo: RepoKey,
         grants: Vec<perch_cache::WorkGrantRecord>,
     },
     /// A Work run's changes: files, lines added, lines removed.
@@ -1450,7 +1450,7 @@ pub enum Event {
     /// The branches `repo` can start new work from, the base first, or why
     /// they could not be listed.
     Bases {
-        repo: String,
+        repo: RepoKey,
         bases: Result<Vec<perch_git::BaseBranch>, String>,
     },
     /// Archive committed and names the exact pending navigation it fenced.
@@ -3976,9 +3976,9 @@ impl Backend {
         });
     }
 
-    pub fn remove_repository(&self, identity: &str) {
+    pub fn remove_repository(&self, identity: &RepoKey) {
         let _ = self.commands.send(Command::RemoveRepository {
-            identity: identity.to_string(),
+            identity: identity.clone(),
         });
     }
 
@@ -4001,10 +4001,10 @@ impl Backend {
         let _ = self.commands.send(Command::RefreshUsage);
     }
 
-    pub fn list_grants(&self, repo: &str) {
-        let _ = self.commands.send(Command::ListGrants {
-            repo: repo.to_owned(),
-        });
+    pub fn list_grants(&self, repo: &RepoKey) {
+        let _ = self
+            .commands
+            .send(Command::ListGrants { repo: repo.clone() });
     }
 
     pub fn revoke_grant(&self, id: &str) {
@@ -4013,10 +4013,10 @@ impl Backend {
             .send(Command::RevokeGrant { id: id.to_string() });
     }
 
-    pub fn revoke_grants(&self, repo: &str) {
-        let _ = self.commands.send(Command::RevokeGrants {
-            repo: repo.to_owned(),
-        });
+    pub fn revoke_grants(&self, repo: &RepoKey) {
+        let _ = self
+            .commands
+            .send(Command::RevokeGrants { repo: repo.clone() });
     }
 
     pub fn run_changes(&self, run_id: &str) {
@@ -4025,10 +4025,10 @@ impl Backend {
         });
     }
 
-    pub fn list_bases(&self, repo: &str) {
-        let _ = self.commands.send(Command::ListBases {
-            repo: repo.to_owned(),
-        });
+    pub fn list_bases(&self, repo: &RepoKey) {
+        let _ = self
+            .commands
+            .send(Command::ListBases { repo: repo.clone() });
     }
 
     pub fn create_worktree(&self, work: NewWork) -> u64 {
@@ -4478,9 +4478,9 @@ impl Backend {
     }
 
     /// Trust `kind` on everything in `repo`, or stop.
-    pub fn trust_server_in_repo(&self, repo: &str, kind: perch_lsp::ServerKind, trusted: bool) {
+    pub fn trust_server_in_repo(&self, repo: &RepoKey, kind: perch_lsp::ServerKind, trusted: bool) {
         let _ = self.commands.send(Command::TrustServerInRepo {
-            repo: repo.to_owned(),
+            repo: repo.clone(),
             kind,
             trusted,
         });
@@ -7740,8 +7740,11 @@ impl Ctx {
 
     /// Who decides a Work request on an item: the reader's pick for it,
     /// else config's for its repository.
-    fn approvals_for(&self, item_id: &str, repo: &str) -> perch_core::Approvals {
-        self.work_approvals().for_item(item_id, repo)
+    fn approvals_for(&self, item_id: &str, repo: Option<&RepoKey>) -> perch_core::Approvals {
+        let approvals = self.work_approvals();
+        approvals.items.get(item_id).copied().unwrap_or_else(|| {
+            repo.map_or(approvals.config.default, |r| approvals.config.for_repo(r))
+        })
     }
 
     /// How long a request asked now waits: `[work] approval_timeout_mins`,
@@ -11622,7 +11625,7 @@ async fn open_branch_item(ctx: &Ctx, item: Item, navigation_id: u64) -> bool {
                     navigation_id,
                     message: format!(
                         "{} is not on GitHub, so there is no clone to put {} back in",
-                        ctx.config().display_name(item.repo.as_str()),
+                        ctx.config().display_name(&item.repo),
                         checkout.branch
                     ),
                 },
@@ -11833,7 +11836,7 @@ fn record_open(cache: &Cache, item: &mut Item, is_new: bool) -> Result<(), Cache
         return cache.update_item(item);
     }
     let found = match item.subject.as_ref() {
-        Some(s) => cache.find_item_by_subject(s.repo().as_str(), s.kind(), s.number())?,
+        Some(s) => cache.find_item_by_subject(s.repo(), s.kind(), s.number())?,
         None => None,
     };
     let Some(mut found) = found else {
@@ -16255,7 +16258,7 @@ async fn recover_root_source(ctx: &Ctx, item: &Item) -> Option<PathBuf> {
         .checkout
         .as_ref()
         .filter(|checkout| checkout.owned && checkout.source.is_none())?;
-    let root = root_of(ctx, item.repo.as_str())?;
+    let root = root_of(ctx, &item.repo)?;
     let repo_dir = ctx.preparer.repository_of(&root).await.ok()?;
     let owned = ctx
         .preparer
@@ -16267,7 +16270,7 @@ async fn recover_root_source(ctx: &Ctx, item: &Item) -> Option<PathBuf> {
 
 /// A repository's root, when it is a checkout, where a branch of the
 /// reader's own clone is cut.
-fn root_of(ctx: &Ctx, identity: &str) -> Option<PathBuf> {
+fn root_of(ctx: &Ctx, identity: &RepoKey) -> Option<PathBuf> {
     ctx.config()
         .root_for(identity)
         .filter(|root| root.join(".git").exists())
@@ -16276,10 +16279,10 @@ fn root_of(ctx: &Ctx, identity: &str) -> Option<PathBuf> {
 /// A repository that lives only on this machine has no clone in the
 /// store to cut from, so a cut there needs its root.
 fn no_root_for_local(ctx: &Ctx, repo: &RepoKey) -> Option<String> {
-    (repo.is_local() && root_of(ctx, repo.as_str()).is_none()).then(|| {
+    (repo.is_local() && root_of(ctx, repo).is_none()).then(|| {
         format!(
             "{} is not on GitHub and has no root on disk to cut from",
-            ctx.config().display_name(repo.as_str())
+            ctx.config().display_name(repo)
         )
     })
 }
@@ -16367,11 +16370,7 @@ async fn subject_item(
 ) -> Result<String, String> {
     let _subject = ctx.lock_subject(repo, kind, number).await;
     let found = ctx
-        .with_cache(|c| {
-            c.find_item_by_subject(repo.as_str(), kind, number)
-                .ok()
-                .flatten()
-        })
+        .with_cache(|c| c.find_item_by_subject(repo, kind, number).ok().flatten())
         .flatten();
     if let Some(item) = found {
         // A pull request whose worktree was removed. Opening it puts the
@@ -16436,13 +16435,13 @@ async fn start_work_on_issue(
     if issue_item.repo.is_local() {
         return Err(format!(
             "{} is not on GitHub, so it has no issues to start work on",
-            ctx.config().display_name(issue_item.repo.as_str())
+            ctx.config().display_name(&issue_item.repo)
         ));
     }
     let wanted = format!("perch/issue-{}", issue.number);
     if let Some(existing) = ctx
         .with_cache(|c| {
-            c.find_item_by_branch(issue_item.repo.as_str(), &wanted)
+            c.find_item_by_branch(&issue_item.repo, &wanted)
                 .ok()
                 .flatten()
         })
@@ -16462,7 +16461,7 @@ async fn start_work_on_issue(
     size_up_clone(ctx, &repo).await;
     let progress = ctx.events.clone();
     let progress_requests = ctx.navigation_requests.clone();
-    let label = repo.legacy_full_name();
+    let label = repo.display_name().to_owned();
     let preparer = ctx.preparer_for_repo(&repo).await?;
     preparer
         .ensure_bare(&repo, move |step| {
@@ -16536,7 +16535,7 @@ async fn start_work_on_issue(
 /// without a restart: the entries are read again and resolved as at
 /// startup, the sidebar told, and the new root scanned. The table names
 /// the repository's main worktree, whichever of its worktrees was picked.
-async fn add_repository(ctx: &Ctx, folder: &Path, path: &Path) -> Result<String, String> {
+async fn add_repository(ctx: &Ctx, folder: &Path, path: &Path) -> Result<RepoKey, String> {
     add_routed_repository(ctx, folder, path, None).await
 }
 
@@ -16545,7 +16544,7 @@ async fn add_routed_repository(
     folder: &Path,
     path: &Path,
     route: Option<(&perch_core::ForgeId, &RepoKey)>,
-) -> Result<String, String> {
+) -> Result<RepoKey, String> {
     let git = ctx.preparer.git();
     let top = git
         .run(
@@ -16587,7 +16586,7 @@ async fn add_routed_repository(
                 .root_path()
                 .is_some_and(|r| r.canonicalize().unwrap_or(r) == root)
         })
-        .and_then(|entry| entry.identity().map(str::to_string))
+        .and_then(|entry| entry.identity())
         .ok_or_else(|| {
             // Most likely a repository already declared by its `github`,
             // which the new entry repeated and so was dropped.
@@ -16613,7 +16612,7 @@ async fn add_repository_from(
     source: &str,
     home: &Path,
     path: &Path,
-) -> Result<String, String> {
+) -> Result<RepoKey, String> {
     let registry = ctx.forges();
     let (id, explicit) = match crate::repos::repo_source_for(source, &ctx.config(), &registry)? {
         crate::repos::RepoSource::Path(typed) => {
@@ -16631,10 +16630,10 @@ async fn add_repository_from(
         return Err(match entry.root_path() {
             Some(root) => format!(
                 "{} is already in config.toml, at {}",
-                id.legacy_full_name(),
+                id.display_name(),
                 root.display()
             ),
-            None => format!("{} is already in config.toml", id.legacy_full_name()),
+            None => format!("{} is already in config.toml", id.display_name()),
         });
     }
     let dest = config.clone_root_in(home).join(id.leaf_name());
@@ -16662,12 +16661,12 @@ async fn add_repository_from(
             return Err(format!(
                 "{} is already there and is not a clone of {}. Add it by its path, or clone {} somewhere else and add that.",
                 dest.display(),
-                id.legacy_full_name(),
-                id.legacy_full_name()
+                id.display_name(),
+                id.display_name()
             ));
         }
     } else {
-        tracing::info!(repo = id.legacy_full_name(), dest = %dest.display(), "cloning for Add repository");
+        tracing::info!(repo = id.display_name(), dest = %dest.display(), "cloning for Add repository");
         let transport = ctx.transport_for_provider(&id, explicit.as_ref()).await?;
         let url = transport.clone_url.clone();
         ctx.preparer
@@ -16675,7 +16674,7 @@ async fn add_repository_from(
             .map_err(|e| e.to_string())?
             .clone_checkout(&url, &dest)
             .await
-            .map_err(|e| format!("Couldn't clone {}: {e}", id.legacy_full_name()))?;
+            .map_err(|e| format!("Couldn't clone {}: {e}", id.display_name()))?;
     }
     add_routed_repository(ctx, &dest, path, explicit.as_ref().map(|f| (f, &id))).await
 }
@@ -16684,7 +16683,7 @@ async fn add_repository_from(
 /// the sidebar without a restart. Its items stay, as any item in a
 /// repository nobody declared does, and nothing on disk is touched: its
 /// checkouts, worktrees and clone are the reader's to keep or delete.
-async fn remove_repository(ctx: &Ctx, identity: &str, path: &Path) -> Result<(), String> {
+async fn remove_repository(ctx: &Ctx, identity: &RepoKey, path: &Path) -> Result<(), String> {
     let config = ctx.config();
     let Some(entry) = config.entry(identity) else {
         return Ok(());
@@ -16749,7 +16748,7 @@ async fn scan_configured_root(
     repo: &RepoKey,
 ) -> Result<Option<(PathBuf, perch_git::RootScan)>, String> {
     let config = ctx.config();
-    let Some(entry) = config.entry(repo.as_str()) else {
+    let Some(entry) = config.entry(repo) else {
         return Ok(None);
     };
     let Some(root) = entry.root_path().filter(|root| root.join(".git").exists()) else {
@@ -16770,10 +16769,8 @@ async fn scan_configured_root(
 /// The branches new work in a repository can start from. A root's come
 /// from the root, with no network; a GitHub repository with no root
 /// asks GitHub.
-async fn list_bases(ctx: &Ctx, identity: &str) -> Result<Vec<perch_git::BaseBranch>, String> {
-    let repo = RepoKey::parse_identity(identity)
-        .map_err(|_| format!("{identity} is not a repository name"))?;
-    if let Some((root, scan)) = scan_configured_root(ctx, &repo).await? {
+async fn list_bases(ctx: &Ctx, repo: &RepoKey) -> Result<Vec<perch_git::BaseBranch>, String> {
+    if let Some((root, scan)) = scan_configured_root(ctx, repo).await? {
         return ctx
             .preparer
             .local_bases(&root, scan.remote.as_deref(), &scan.base)
@@ -16781,15 +16778,15 @@ async fn list_bases(ctx: &Ctx, identity: &str) -> Result<Vec<perch_git::BaseBran
             .map_err(|e| e.to_string());
     }
     if repo.is_local() {
-        return Err(no_root_for_local(ctx, &repo).unwrap_or_default());
+        return Err(no_root_for_local(ctx, repo).unwrap_or_default());
     }
-    let preparer = ctx.preparer_for_repo(&repo).await?;
+    let preparer = ctx.preparer_for_repo(repo).await?;
     let default = preparer
-        .default_branch(&repo)
+        .default_branch(repo)
         .await
         .map_err(|e| e.to_string())?;
     preparer
-        .remote_bases(&repo, &default)
+        .remote_bases(repo, &default)
         .await
         .map_err(|e| e.to_string())
 }
@@ -16816,12 +16813,10 @@ fn work_title(text: &str) -> Option<String> {
 /// had, with a notice saying how old that is. With no root, the store's
 /// clone does it, as Start work does.
 async fn create_worktree(ctx: &Ctx, work: &NewWork, navigation_id: u64) -> Result<String, String> {
-    let identity = work.repo.as_str();
-    if !ctx.config().is_declared(identity) {
-        return Err(format!("{identity} is not a repository in the config"));
+    let repo = &work.repo;
+    if !ctx.config().is_declared(repo) {
+        return Err(format!("{repo} is not a repository in the config"));
     }
-    let repo = RepoKey::parse_identity(identity)
-        .map_err(|_| format!("{identity} is not a repository name"))?;
     let progress = |message: String| {
         ctx.send_navigation_event(
             navigation_id,
@@ -16833,9 +16828,9 @@ async fn create_worktree(ctx: &Ctx, work: &NewWork, navigation_id: u64) -> Resul
         );
     };
     let name = &work.branch;
-    let reserved = branches_in(ctx, &repo);
+    let reserved = branches_in(ctx, repo);
 
-    let (cut, base_ref, source, _cuts) = if let Some(root) = root_of(ctx, identity) {
+    let (cut, base_ref, source, _cuts) = if let Some(root) = root_of(ctx, repo) {
         let repo_dir = ctx
             .preparer
             .repository_of(&root)
@@ -16870,22 +16865,22 @@ async fn create_worktree(ctx: &Ctx, work: &NewWork, navigation_id: u64) -> Resul
         let cuts = ctx.root_cuts.lock().await;
         let cut = ctx
             .preparer
-            .cut_branch(&repo_dir, &repo, name, &start, &reserved)
+            .cut_branch(&repo_dir, repo, name, &start, &reserved)
             .await
             .map_err(|e| e.to_string())?;
         // Diffed against what it was cut from.
         (cut, work.base.name.clone(), Some(repo_dir), Some(cuts))
     } else {
-        if let Some(message) = no_root_for_local(ctx, &repo) {
+        if let Some(message) = no_root_for_local(ctx, repo) {
             return Err(message);
         }
-        size_up_clone(ctx, &repo).await;
+        size_up_clone(ctx, repo).await;
         let progress_events = ctx.events.clone();
         let progress_requests = ctx.navigation_requests.clone();
-        let label = repo.legacy_full_name();
-        let preparer = ctx.preparer_for_repo(&repo).await?;
+        let label = repo.display_name().to_owned();
+        let preparer = ctx.preparer_for_repo(repo).await?;
         let bare = preparer
-            .ensure_bare(&repo, move |step| {
+            .ensure_bare(repo, move |step| {
                 if let perch_git::Step::Cloning { phase, percent } = step {
                     let _ = progress_requests.with_current(navigation_id, || {
                         let _ = progress_events.send(Event::ReviewProgress {
@@ -16906,7 +16901,7 @@ async fn create_worktree(ctx: &Ctx, work: &NewWork, navigation_id: u64) -> Resul
         let start = perch_git::home_ref(&work.base.name);
         progress("Adding the worktree".into());
         let cut = preparer
-            .cut_branch(&bare, &repo, name, &start, &reserved)
+            .cut_branch(&bare, repo, name, &start, &reserved)
             .await
             .map_err(|e| e.to_string())?;
         (cut, work.base.name.clone(), None, None)
@@ -16923,7 +16918,7 @@ async fn create_worktree(ctx: &Ctx, work: &NewWork, navigation_id: u64) -> Resul
         .await
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let mut item = Item::new(&repo, Timestamp::now());
+    let mut item = Item::new(repo, Timestamp::now());
     item.checkout = Some(ItemCheckout {
         branch: cut.branch,
         base_ref,
@@ -17133,7 +17128,7 @@ async fn start_work_on_pull(ctx: &Ctx, id: &str, navigation_id: u64) -> Result<S
     if repo.is_local() {
         return Err(format!(
             "{} is local-only, so it has no pull requests to start work from",
-            ctx.config().display_name(source.repo.as_str())
+            ctx.config().display_name(&source.repo)
         ));
     }
     let wanted = format!("perch/pr-{}-work", pr.number);
@@ -17162,7 +17157,7 @@ async fn start_work_on_pull(ctx: &Ctx, id: &str, navigation_id: u64) -> Result<S
     size_up_clone(ctx, &repo).await;
     let progress = ctx.events.clone();
     let progress_requests = ctx.navigation_requests.clone();
-    let label = repo.legacy_full_name();
+    let label = repo.display_name().to_owned();
     let preparer = ctx
         .preparer_for_change(&repo, &pr)
         .await
@@ -17625,7 +17620,7 @@ async fn attend(ctx: &Ctx, threads: &[Thread]) {
         let Some(number) = thread.number_hint() else {
             continue;
         };
-        let repo = thread.repository.key.as_str();
+        let repo = &thread.repository.key;
         let item = ctx
             .with_cache(|c| c.find_item_by_subject(repo, kind, number).ok().flatten())
             .flatten()
@@ -18252,7 +18247,6 @@ async fn scan_roots(ctx: &Ctx) -> bool {
         let Some(key) = declared.repo_key(&config) else {
             continue;
         };
-        let identity = key.as_str();
         if let Some(root) = declared.root_path() {
             let scan =
                 match scan_declared_root(git, &root, &key, declared.base.as_deref(), &registry)
@@ -18283,12 +18277,12 @@ async fn scan_roots(ctx: &Ctx) -> bool {
                     .await
                     .ok();
                 let existing = ctx
-                    .with_cache(|c| c.find_item_by_branch(identity, &branch).ok().flatten())
+                    .with_cache(|c| c.find_item_by_branch(&key, &branch).ok().flatten())
                     .flatten();
                 // A branch with no row may be one renamed under its row; the
                 // row follows it, and what hangs off it stays.
                 if existing.is_none()
-                    && follow_rename(ctx, identity, &path, &branch, &entry.head_sha, churn).await
+                    && follow_rename(ctx, &key, &path, &branch, &entry.head_sha, churn).await
                 {
                     changed = true;
                     continue;
@@ -18421,7 +18415,7 @@ async fn scan_roots(ctx: &Ctx) -> bool {
 /// root. Returns whether a row was renamed.
 async fn follow_rename(
     ctx: &Ctx,
-    identity: &str,
+    identity: &RepoKey,
     path: &Path,
     branch: &str,
     head_sha: &str,
@@ -18715,9 +18709,7 @@ async fn attach_pull_request(
         .lock_subject(&pr.repo, ItemKind::PullRequest, pr.number)
         .await;
     let holder = ctx
-        .with_cache(|cache| {
-            cache.find_item_by_subject(pr.repo.as_str(), ItemKind::PullRequest, pr.number)
-        })
+        .with_cache(|cache| cache.find_item_by_subject(&pr.repo, ItemKind::PullRequest, pr.number))
         .ok_or("The local database is unavailable")?
         .map_err(|error| error.to_string())?;
     let mut ids = vec![item_id];
@@ -18763,7 +18755,7 @@ async fn attach_pull_request(
 /// old row is deleted before the branch is assigned the subject.
 fn take_pull_request(cache: &Cache, item: &mut Item, pr: PullRequest) -> Result<bool, CacheError> {
     let holder = cache
-        .find_item_by_subject(pr.repo.as_str(), ItemKind::PullRequest, pr.number)?
+        .find_item_by_subject(&pr.repo, ItemKind::PullRequest, pr.number)?
         .filter(|other| other.id != item.id);
     if holder
         .as_ref()
@@ -19314,7 +19306,7 @@ async fn resolve_reference(
     if repo.is_local() {
         return Err(format!(
             "{} is not on GitHub",
-            ctx.config().display_name(repo.as_str())
+            ctx.config().display_name(repo)
         ));
     }
     if let Some(kind) = kind {
@@ -19364,7 +19356,7 @@ async fn open_subject(
                 navigation_id,
                 message: format!(
                     "{} is not on GitHub, so it has no #{number}",
-                    ctx.config().display_name(repo.as_str())
+                    ctx.config().display_name(&repo)
                 ),
             },
         );
@@ -19387,9 +19379,7 @@ async fn open_subject(
     }
     // An issue's worktree, opened from the issue's notification, is read
     // too.
-    if let Some(Ok(Some(item))) =
-        ctx.with_cache(|c| c.find_item_by_subject(repo.as_str(), kind, number))
-    {
+    if let Some(Ok(Some(item))) = ctx.with_cache(|c| c.find_item_by_subject(&repo, kind, number)) {
         ctx.read_activity(&item.id);
     }
     match kind {
@@ -19475,7 +19465,7 @@ async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -
 
     let existing = ctx
         .with_cache(|c| {
-            c.find_item_by_subject(repo.as_str(), ItemKind::Issue, number)
+            c.find_item_by_subject(&repo, ItemKind::Issue, number)
                 .ok()
                 .flatten()
         })
@@ -19881,7 +19871,7 @@ async fn open_pull_request(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id:
 
     let existing = ctx
         .with_cache(|c| {
-            c.find_item_by_subject(repo.as_str(), ItemKind::PullRequest, number)
+            c.find_item_by_subject(&repo, ItemKind::PullRequest, number)
                 .ok()
                 .flatten()
         })
@@ -20106,7 +20096,7 @@ async fn clone_while_wanted(
     tokio::select! {
         biased;
         () = left => {
-            tracing::info!(repo = %repo.legacy_full_name(), "clone dropped: the open it was for was left");
+            tracing::info!(repo = %repo.display_name(), "clone dropped: the open it was for was left");
             Ok(false)
         }
         cloned = preparer.ensure_bare(repo, checkout_progress(ctx, repo, navigation_id)) => cloned.map(|_| true),
@@ -20129,12 +20119,12 @@ async fn size_up_clone(ctx: &Ctx, repo: &RepoKey) {
     };
     match forge.repository_size_kb(repo).await {
         Ok(size_kb) if size_kb > PARTIAL_CLONE_OVER_KB => {
-            tracing::info!(repo = %repo.legacy_full_name(), size_kb, "cloning a large repository partially");
+            tracing::info!(repo = %repo.display_name(), size_kb, "cloning a large repository partially");
             ctx.preparer.clone_partially(repo);
         }
         Ok(_) => {}
         Err(e) => {
-            tracing::debug!(repo = %repo.legacy_full_name(), error = %e, "could not ask how large a repository is");
+            tracing::debug!(repo = %repo.display_name(), error = %e, "could not ask how large a repository is");
         }
     }
 }
@@ -20147,7 +20137,7 @@ fn checkout_progress(
 ) -> impl FnMut(perch_git::Step) + Send + 'static {
     let progress = ctx.events.clone();
     let progress_requests = ctx.navigation_requests.clone();
-    let label = repo.legacy_full_name();
+    let label = repo.display_name().to_owned();
     move |step| {
         let (message, percent) = match step {
             perch_git::Step::Cloning { phase, percent } => {
@@ -21670,7 +21660,7 @@ async fn ask_as(
     read_dirs.extend(knowledge_dir.iter().cloned());
     let external_knowledge_dirs = run_external_knowledge_dirs(
         ctx,
-        item.repo.as_str(),
+        &item.repo,
         backend,
         &checkout.worktree,
         &read_dirs,
@@ -21812,16 +21802,13 @@ async fn on_approval(
     nested: Option<(&Path, &crate::nested_git::Nested)>,
     sandboxed: bool,
 ) {
-    let repo = ctx
-        .item(item_id)
-        .map(|item| item.repo.canonical())
-        .unwrap_or_default();
-    let grants = ctx
-        .with_cache(|c| c.grants_for(repo.as_str()))
-        .and_then(Result::ok)
+    let repo = ctx.item(item_id).map(|item| item.repo);
+    let grants = repo
+        .as_ref()
+        .and_then(|repo| ctx.with_cache(|c| c.grants_for(repo)).and_then(Result::ok))
         .unwrap_or_default();
     let line = crate::approvals::one_line(request);
-    if ctx.approvals_for(item_id, repo.as_str()) == perch_core::Approvals::Never {
+    if ctx.approvals_for(item_id, repo.as_ref()) == perch_core::Approvals::Never {
         handle.answer(id, perch_agent::Decision::Allow);
         record_approval_step(
             ctx,
@@ -22010,16 +21997,18 @@ async fn settle(ctx: &Ctx, run_id: &str, id: &str, how: Settle, only: Option<u64
             "Allowed once".to_string(),
         ),
         Settle::Answered(ApprovalAnswer::Always) => {
-            let (grant_key, label) = crate::approvals::always(&pending.request);
-            let grant = perch_cache::WorkGrantRecord {
-                id: perch_core::comments::new_id(),
-                repo: pending.repo.clone(),
-                key: grant_key,
-                label,
-                created_at: Timestamp::now(),
-            };
-            ctx.with_cache(|c| c.insert_grant(&grant));
-            send_grants(ctx, &pending.repo);
+            if let Some(repo) = &pending.repo {
+                let (grant_key, label) = crate::approvals::always(&pending.request);
+                let grant = perch_cache::WorkGrantRecord {
+                    id: perch_core::comments::new_id(),
+                    repo: repo.display_name().to_owned(),
+                    key: grant_key,
+                    label,
+                    created_at: Timestamp::now(),
+                };
+                ctx.with_cache(|c| c.insert_grant(&grant));
+                send_grants(ctx, repo);
+            }
             (
                 Some(perch_agent::Decision::Allow),
                 true,
@@ -22089,13 +22078,13 @@ fn record_approval_step(ctx: &Ctx, run_id: &str, step: &str, summary: &str, ok: 
     }
 }
 
-fn send_grants(ctx: &Ctx, repo: &str) {
+fn send_grants(ctx: &Ctx, repo: &RepoKey) {
     let grants = ctx
         .with_cache(|c| c.grants_for(repo))
         .and_then(Result::ok)
         .unwrap_or_default();
     let _ = ctx.events.send(Event::Grants {
-        repo: repo.to_owned(),
+        repo: repo.clone(),
         grants,
     });
 }
@@ -22280,10 +22269,10 @@ fn work_setup(
     }
     let repo = config.entry(&item.repo);
     let grants = ctx
-        .with_cache(|c| c.grants_for(item.repo.as_str()))
+        .with_cache(|c| c.grants_for(&item.repo))
         .and_then(Result::ok)
         .unwrap_or_default();
-    let approvals = ctx.approvals_for(&item.id, item.repo.as_str());
+    let approvals = ctx.approvals_for(&item.id, Some(&item.repo));
     let grant = perch_agent::WorkGrant {
         write: repo.map(|r| r.work.write_paths()).unwrap_or_default(),
         network: repo.map(|r| r.work.network.clone()).unwrap_or_default(),
@@ -22310,7 +22299,7 @@ fn work_setup(
             .map(|c| (c.branch.clone(), c.base_ref.clone()))
             .unwrap_or_default();
         let framing = crate::ask::acp_work_framing(
-            &config.display_name(item.repo.as_str()),
+            &config.display_name(&item.repo),
             &branch,
             &base,
             grant.commit,
@@ -22332,7 +22321,7 @@ fn work_setup(
         .as_ref()
         .is_some_and(|c| packed_refs_closed(backend, &c.path));
     let framing = crate::ask::work_framing(
-        &config.display_name(item.repo.as_str()),
+        &config.display_name(&item.repo),
         &branch,
         &base,
         &network,
@@ -22747,7 +22736,7 @@ async fn run_knowledge_dir(
 
 async fn run_external_knowledge_dirs(
     ctx: &Ctx,
-    repo: &str,
+    repo: &RepoKey,
     backend: perch_agent::Backend,
     cwd: &Path,
     read_dirs: &[PathBuf],
@@ -22759,7 +22748,7 @@ async fn run_external_knowledge_dirs(
     }
     let root = ctx.preparer.store().root().to_owned();
     let (repo, cwd, read_dirs, mode) = (
-        repo.to_owned(),
+        repo.clone(),
         cwd.to_owned(),
         read_dirs.to_vec(),
         mode.cloned().unwrap_or_default(),
@@ -22794,7 +22783,7 @@ async fn recheck_external_knowledge_dirs(
         Some(item) => {
             run_external_knowledge_dirs(
                 ctx,
-                item.repo.as_str(),
+                &item.repo,
                 spec.backend,
                 &spec.cwd,
                 &base_dirs,
@@ -23623,7 +23612,7 @@ async fn retry_run(ctx: &Ctx, old_run_id: &str) {
         &old.id,
         run_external_knowledge_dirs(
             ctx,
-            item.repo.as_str(),
+            &item.repo,
             backend,
             directory,
             &read_dirs,
@@ -24814,7 +24803,7 @@ fn code_trusted_now(ctx: &Ctx, item: &Item, kind: perch_lsp::ServerKind) -> bool
     let read = ctx.with_cache(|c| -> Result<_, CacheError> {
         Ok((
             c.item_code_trust(&item.id)?,
-            c.repo_server_trusted(item.repo.as_str(), kind.name())?,
+            c.repo_server_trusted(&item.repo, kind.name())?,
         ))
     });
     let Some(Ok((granted, everywhere))) = read else {
@@ -25187,7 +25176,7 @@ async fn trust_language_servers(
         c.trust_item_code(item_id)?;
         if let Some(repo) = &repo {
             for kind in everywhere {
-                c.set_repo_server_trust(repo.as_str(), kind.name(), true)?;
+                c.set_repo_server_trust(repo, kind.name(), true)?;
             }
         }
         Ok(())
@@ -25225,12 +25214,17 @@ async fn trust_language_servers(
 /// Always trust, from the worktree menu: trust `kind` on everything in
 /// `repo` and start what that held back in any window, or stop trusting
 /// it and hold what that no longer covers.
-async fn trust_server_in_repo(ctx: &Ctx, repo: &str, kind: perch_lsp::ServerKind, trusted: bool) {
+async fn trust_server_in_repo(
+    ctx: &Ctx,
+    repo: &RepoKey,
+    kind: perch_lsp::ServerKind,
+    trusted: bool,
+) {
     let what = if trusted { "trust" } else { "stop trusting" };
     match ctx.with_cache(|c| c.set_repo_server_trust(repo, kind.name(), trusted)) {
         Some(Ok(())) => {}
         Some(Err(error)) => {
-            tracing::warn!(%error, repo, server = kind.name(), trusted, "could not record a server's trust on a repository");
+            tracing::warn!(%error, %repo, server = kind.name(), trusted, "could not record a server's trust on a repository");
             ctx.notice(format!(
                 "Could not {what} {} in {repo}: {error}",
                 kind.name()
@@ -31140,9 +31134,7 @@ while True:
     fn set_verified_login(ctx: &Ctx, repo: &str, login: &str) {
         let mut state = ctx.forges.write().unwrap();
         let registry = Arc::make_mut(&mut state.registry);
-        let forge = registry
-            .for_repo(&RepoKey::parse_identity(repo).unwrap())
-            .unwrap();
+        let forge = registry.for_repo(&repo.parse().unwrap()).unwrap();
         let status = perch_forge::ForgeAuthStatus::Connected {
             viewer: Some(login.into()),
         };
@@ -31352,7 +31344,7 @@ while True:
                 _ => None,
             })
             .collect();
-        assert_eq!(told, [vec![("github.com/a/b".to_string(), kind)]]);
+        assert_eq!(told, [vec![("github.com/a/b".parse().unwrap(), kind)]]);
         assert!(!held_at_x(&ctx, kind));
         let other = store_pull(&ctx, 8);
         assert!(
@@ -31406,7 +31398,7 @@ while True:
         ctx.with_cache(|c| c.trust_item_code(&trusted.id))
             .unwrap()
             .unwrap();
-        ctx.with_cache(|c| c.set_repo_server_trust("a/b", kind.name(), true))
+        ctx.with_cache(|c| c.set_repo_server_trust(&"a/b".parse().unwrap(), kind.name(), true))
             .unwrap()
             .unwrap();
         let shown = named_server(&paths[0], kind, "-").await;
@@ -31416,10 +31408,12 @@ while True:
         ctx.kept_servers.keep(NO_WINDOW, kept_stranger).await;
         ctx.kept_servers.keep(NO_WINDOW, kept_trusted.clone()).await;
 
-        trust_server_in_repo(&ctx, "A/B", kind, false).await;
+        trust_server_in_repo(&ctx, &"A/B".parse().unwrap(), kind, false).await;
 
         assert!(!ctx
-            .with_cache(|c| c.repo_server_trusted("a/b", kind.name()).unwrap())
+            .with_cache(|c| c
+                .repo_server_trusted(&"a/b".parse().unwrap(), kind.name())
+                .unwrap())
             .unwrap());
         assert_eq!(lsp_statuses(&received), [(kind, Status::Held)]);
         assert!(ctx.language_servers.lock().await.is_empty());
@@ -33136,7 +33130,9 @@ read eof || true
                 .contains("\"behavior\":\"allow\""),
             "{answers}"
         );
-        let grants = ctx.with_cache(|c| c.grants_for("a/b").unwrap()).unwrap();
+        let grants = ctx
+            .with_cache(|c| c.grants_for(&"a/b".parse().unwrap()).unwrap())
+            .unwrap();
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].key, "network:example.com");
         assert!(ctx.approvals.lock().unwrap().is_empty());
@@ -33321,7 +33317,7 @@ read eof || true
             "{steps:?}"
         );
         assert!(ctx
-            .with_cache(|c| c.grants_for("a/b").unwrap())
+            .with_cache(|c| c.grants_for(&"a/b".parse().unwrap()).unwrap())
             .unwrap()
             .is_empty());
     }
@@ -33499,8 +33495,9 @@ read eof || true
         let worktree = dir.path().join("worktree");
         std::fs::create_dir_all(worktree.join(".git")).unwrap();
         let item = work_branch(&ctx, &worktree);
+        let ab: RepoKey = "a/b".parse().unwrap();
         assert_eq!(
-            ctx.approvals_for(&item.id, "a/b"),
+            ctx.approvals_for(&item.id, Some(&ab)),
             perch_core::Approvals::Never
         );
 
@@ -33516,7 +33513,7 @@ read eof || true
             _ => None,
         });
         assert_eq!(
-            heard.map(|a| a.for_item(&item.id, "a/b")),
+            heard.map(|a| a.for_item(&item.id, &ab)),
             Some(perch_core::Approvals::Ask)
         );
         ask(
@@ -33543,7 +33540,7 @@ read eof || true
 
         // Another item in the repository keeps config's level.
         assert_eq!(
-            ctx.approvals_for("another", "a/b"),
+            ctx.approvals_for("another", Some(&ab)),
             perch_core::Approvals::Never
         );
     }
@@ -33602,7 +33599,7 @@ read eof || true
             "{steps:?}"
         );
         assert!(ctx
-            .with_cache(|c| c.grants_for("a/b").unwrap())
+            .with_cache(|c| c.grants_for(&"a/b".parse().unwrap()).unwrap())
             .unwrap()
             .is_empty());
     }
@@ -33719,7 +33716,7 @@ read eof || true
         let mut config = (*ctx.config()).clone();
         config.knowledge.push(perch_core::config::KnowledgeSource {
             dir: "discord".into(),
-            repos: Some(vec![item.repo.to_string()]),
+            repos: Some(vec![item.repo.clone()]),
         });
         ctx.replace_config(config);
         let exporter = ctx.knowledge.start(ctx.item_lifecycle.clone());
@@ -37707,7 +37704,7 @@ read eof || true
         open_in_slot(&ctx, &item);
         assert!(!refresh_open_item_inner(&ctx, &item.id).await);
         recheck_open_subjects(&ctx).await;
-        size_up_clone(&ctx, &RepoKey::parse_identity(repo).unwrap()).await;
+        size_up_clone(&ctx, &repo.parse().unwrap()).await;
 
         let mut notice = thread("7", "review");
         notice.repository.key = repo.parse().unwrap();
@@ -39727,7 +39724,7 @@ esac
     async fn archiving_waits_for_active_work_before_retiring_its_checkout() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
-        let repo = RepoKey::parse_identity("a/b").unwrap();
+        let repo = RepoKey::github("a/b").unwrap();
 
         // Put a real linked worktree where Perch's store expects it so the
         // assertion covers both the database fence and filesystem cleanup.
@@ -39878,7 +39875,7 @@ esac
         let mut entry = rooted(None, &root);
         entry.resolve(None);
         let (ctx, received) = ctx_declaring(dir.path(), &base, vec![entry]);
-        assert_eq!(ctx.config().declared(), ["local/notes"]);
+        assert_eq!(ctx.config().declared(), ["local/notes".parse().unwrap()]);
 
         assert!(scan_roots(&ctx).await, "a row was made");
 
@@ -40222,7 +40219,7 @@ esac
 
     fn new_work(base: perch_git::BaseBranch, branch: &str) -> NewWork {
         NewWork {
-            repo: "local/notes".into(),
+            repo: "local/notes".parse().unwrap(),
             base,
             branch: branch.to_string(),
             run: None,
@@ -40234,7 +40231,9 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _received, root) = local_notes(dir.path());
 
-        let bases = list_bases(&ctx, "local/notes").await.unwrap();
+        let bases = list_bases(&ctx, &"local/notes".parse().unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             bases.iter().map(|b| b.label()).collect::<Vec<_>>(),
             ["main", "feature"]
@@ -40426,7 +40425,7 @@ esac
         // Picked from one of its worktrees: the table names the main one.
         let identity = add_repository(&ctx, &worktree, &config).await.unwrap();
 
-        assert_eq!(identity, "local/notes");
+        assert_eq!(identity, "local/notes".parse().unwrap());
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(
             text.starts_with("# mine\npoll_interval_secs = 30\n\n[[repo]]\nroot = "),
@@ -40436,7 +40435,7 @@ esac
             text.contains(&notes.canonicalize().unwrap().display().to_string()),
             "{text}"
         );
-        assert_eq!(ctx.config().declared(), ["local/notes"]);
+        assert_eq!(ctx.config().declared(), ["local/notes".parse().unwrap()]);
         let repos: Vec<_> = received
             .try_iter()
             .filter_map(|e| match e {
@@ -40444,7 +40443,10 @@ esac
                 _ => None,
             })
             .collect();
-        assert_eq!(repos.last().unwrap()[0].identity, "local/notes");
+        assert_eq!(
+            repos.last().unwrap()[0].identity,
+            "local/notes".parse().unwrap()
+        );
         let items = ctx.with_cache(|c| c.load_items().unwrap()).unwrap();
         assert_eq!(items.len(), 1, "the root was scanned: {items:?}");
 
@@ -40478,7 +40480,10 @@ esac
             &widgets,
             &["remote", "add", "origin", "git@github.com:Acme/widgets.git"],
         );
-        assert_eq!(add("acme/widgets").await.unwrap(), "Acme/widgets");
+        assert_eq!(
+            add("acme/widgets").await.unwrap(),
+            "Acme/widgets".parse().unwrap()
+        );
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(text.contains(&widgets.display().to_string()), "{text}");
         let again = add("https://github.com/acme/widgets").await.unwrap_err();
@@ -40505,7 +40510,10 @@ esac
         std::fs::remove_dir_all(above.join(".git")).unwrap();
 
         root_with_branch(&home.join("notes"), "feature");
-        assert_eq!(add("~/notes").await.unwrap(), "local/notes");
+        assert_eq!(
+            add("~/notes").await.unwrap(),
+            "local/notes".parse().unwrap()
+        );
         let missing = add("~/nowhere").await.unwrap_err();
         assert!(missing.starts_with("There is no folder at "), "{missing}");
         let neither = add("notes").await.unwrap_err();
@@ -40513,7 +40521,13 @@ esac
             neither.contains("Enter a configured repository URL"),
             "{neither}"
         );
-        assert_eq!(ctx.config().declared(), ["Acme/widgets", "local/notes"]);
+        assert_eq!(
+            ctx.config().declared(),
+            [
+                "Acme/widgets".parse().unwrap(),
+                "local/notes".parse().unwrap()
+            ]
+        );
     }
 
     #[tokio::test]
@@ -40560,7 +40574,7 @@ esac
         let identity = add_repository_from(&ctx, "other:Group/Sub/Widget", &home, &file)
             .await
             .unwrap();
-        assert_eq!(identity, key.as_str());
+        assert_eq!(identity, key);
         let persisted = perch_core::Config::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(persisted.forge_for_repo(&key).unwrap().id.as_str(), "other");
         assert_eq!(persisted.entry(&key).unwrap().root_path().unwrap(), folder);
@@ -40830,7 +40844,7 @@ esac
         .unwrap();
 
         assert!(settings::look_again(&ctx, &config).await);
-        assert_eq!(ctx.config().declared(), ["local/notes"]);
+        assert_eq!(ctx.config().declared(), ["local/notes".parse().unwrap()]);
         let scanned = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let items = ctx.with_cache(|c| c.load_items().unwrap()).unwrap();
@@ -40930,7 +40944,7 @@ esac
         std::fs::write(&config, "# mine\npoll_interval_secs = 30\n").unwrap();
         add_repository(&ctx, &notes, &config).await.unwrap();
 
-        remove_repository(&ctx, "LOCAL/notes", &config)
+        remove_repository(&ctx, &"LOCAL/notes".parse().unwrap(), &config)
             .await
             .unwrap();
 
@@ -40954,7 +40968,7 @@ esac
         // Taken out by hand meanwhile: said so, and the file left alone.
         add_repository(&ctx, &notes, &config).await.unwrap();
         std::fs::write(&config, "# mine\n").unwrap();
-        let gone = remove_repository(&ctx, "local/notes", &config)
+        let gone = remove_repository(&ctx, &"local/notes".parse().unwrap(), &config)
             .await
             .unwrap_err();
         assert!(gone.contains("has no [[repo]] for notes"), "{gone}");
@@ -41032,7 +41046,7 @@ esac
             let checkout = items[0].checkout.as_ref().unwrap();
             assert_eq!(checkout.base_ref, "trunk");
             assert_eq!(checkout.churn, Some((1, 0)));
-            let bases = list_bases(&ctx, key.as_str()).await.unwrap();
+            let bases = list_bases(&ctx, &key).await.unwrap();
             assert_eq!(
                 bases.first(),
                 Some(&perch_git::BaseBranch::on("upstream", "trunk"))
@@ -41047,7 +41061,7 @@ esac
                     &format!("https://{other_host}/Elsewhere/Widget.git"),
                 ],
             );
-            let error = list_bases(&ctx, key.as_str()).await.unwrap_err();
+            let error = list_bases(&ctx, &key).await.unwrap_err();
             assert!(
                 error.contains(&format!("{other_host}/Elsewhere/Widget")),
                 "{error}"
@@ -41129,9 +41143,12 @@ esac
         .unwrap()
         .repo;
         let (ctx, _received) = ctx_declaring(dir.path(), &base, declared);
-        assert_eq!(root_of(&ctx, "acme/widgets").as_ref(), Some(&root));
         assert_eq!(
-            root_of(&ctx, "github.com/acme/widgets").as_ref(),
+            root_of(&ctx, &"acme/widgets".parse().unwrap()).as_ref(),
+            Some(&root)
+        );
+        assert_eq!(
+            root_of(&ctx, &"github.com/acme/widgets".parse().unwrap()).as_ref(),
             Some(&root)
         );
 
@@ -41993,7 +42010,7 @@ esac
     /// `refs/pull/7/head` though no branch of it has the commit. The
     /// returned snapshot carries that commit's object ID.
     fn pull_seven_on_github(ctx: &Ctx, dir: &Path) -> PullRequest {
-        let repo = RepoKey::parse_identity("a/b").unwrap();
+        let repo = RepoKey::github("a/b").unwrap();
         let source = dir.join("source");
         std::fs::create_dir_all(&source).unwrap();
         git(&source, &["init", "-q", "-b", "main"]);
@@ -42039,7 +42056,7 @@ esac
     async fn resolving_conflicts_fetches_the_base_first() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
-        let repo = RepoKey::parse_identity("a/b").unwrap();
+        let repo = RepoKey::github("a/b").unwrap();
         let snapshot = pull_seven_on_github(&ctx, dir.path());
         let bare = ctx.preparer.store().bare_path(&repo);
         let remote = dir.path().join("remote.git");
@@ -42167,7 +42184,7 @@ esac
     async fn start_work_on_a_pull_request_takes_the_head_code_shows_with_its_unpushed_commits() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
-        let repo = RepoKey::parse_identity("a/b").unwrap();
+        let repo = RepoKey::github("a/b").unwrap();
         let snapshot = pull_seven_on_github(&ctx, dir.path());
         // The pull request as Perch reads it, in `perch/pr-7`, with a
         // commit of the reader's that GitHub hasn't seen.
@@ -42598,7 +42615,7 @@ esac
             .iter()
             .position(|event| matches!(event, Event::ReviewReady { item, .. } if item.from_item_id.as_deref() == Some(issue.id.as_str())));
         let work = ctx
-            .with_cache(|c| c.find_item_by_branch("a/b", "perch/issue-5"))
+            .with_cache(|c| c.find_item_by_branch(&"a/b".parse().unwrap(), "perch/issue-5"))
             .unwrap()
             .unwrap()
             .unwrap();
@@ -44468,7 +44485,7 @@ esac
         let home = ctx
             .preparer
             .store()
-            .home_path(&RepoKey::parse_identity("a/b").unwrap());
+            .home_path(&RepoKey::github("a/b").unwrap());
         let worktree = |ctx: &Ctx| {
             ctx.slot
                 .lock()
@@ -44533,7 +44550,7 @@ esac
         let (ctx, received) = ctx(dir.path(), &base, &["a/b"]);
         owned_clone(&ctx, dir.path());
         let item = store_issue(&ctx, 5);
-        let repo = RepoKey::parse_identity("a/b").unwrap();
+        let repo = RepoKey::github("a/b").unwrap();
         let navigation_id = ctx.navigation_requests.begin_current();
 
         open_issue(&ctx, "a/b".parse().unwrap(), 5, navigation_id).await;
@@ -44771,7 +44788,7 @@ esac
         let bare = ctx
             .preparer
             .store()
-            .bare_path(&RepoKey::parse_identity("a/b").unwrap());
+            .bare_path(&RepoKey::github("a/b").unwrap());
         let mut fetched = String::new();
         for _ in 0..500 {
             let out = std::process::Command::new("git")
@@ -44908,7 +44925,7 @@ esac
     /// Perch's clone of a/b, on `main` with a `.gitignore` naming `.env`,
     /// where the store keeps it.
     fn owned_clone(ctx: &Ctx, dir: &Path) -> PathBuf {
-        let repo = RepoKey::parse_identity("a/b").unwrap();
+        let repo = RepoKey::github("a/b").unwrap();
         let source = dir.join("source");
         std::fs::create_dir_all(&source).unwrap();
         git(&source, &["init", "-q", "-b", "main"]);
@@ -44935,7 +44952,7 @@ esac
         mut item: Item,
         days: i64,
     ) -> (Item, PathBuf) {
-        let repo = RepoKey::parse_identity("a/b").unwrap();
+        let repo = RepoKey::github("a/b").unwrap();
         let worktree = ctx.preparer.store().worktree_path(&repo, branch);
         std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
         git(
@@ -45099,7 +45116,7 @@ esac
         let (ctx, received) = ctx_declaring(dir.path(), &base, vec![entry]);
 
         let work = NewWork {
-            repo: "a/b".into(),
+            repo: "a/b".parse().unwrap(),
             base: perch_git::BaseBranch::local("main"),
             branch: "feature".into(),
             run: None,
@@ -45129,7 +45146,7 @@ esac
         let bare = ctx
             .preparer
             .store()
-            .bare_path(&RepoKey::parse_identity("a/b").unwrap());
+            .bare_path(&RepoKey::github("a/b").unwrap());
 
         // Opening twice must keep `source`, stay on disk, and never touch the bare clone.
         for _ in 0..2 {
@@ -45196,7 +45213,7 @@ esac
         let (ctx, _received) = ctx_declaring(dir.path(), &nowhere(), vec![entry]);
 
         let work = NewWork {
-            repo: "a/b".into(),
+            repo: "a/b".parse().unwrap(),
             base: perch_git::BaseBranch::local("main"),
             branch: "feature".into(),
             run: None,

@@ -211,8 +211,8 @@ impl BrowseView {
     /// on a remote forge, or All with no declared repositories.
     pub fn query(
         self,
-        repository: Option<&str>,
-        github_repositories: &[String],
+        repository: Option<&RepoKey>,
+        github_repositories: &[RepoKey],
         state: StateFilter,
         order: Order,
     ) -> Option<String> {
@@ -225,8 +225,7 @@ impl BrowseView {
             BrowseView::All => {}
         }
         match repository {
-            Some(repo) => {
-                let key = RepoKey::parse_identity(repo).ok()?;
+            Some(key) => {
                 if key.is_local() {
                     return None;
                 }
@@ -239,7 +238,7 @@ impl BrowseView {
                 parts.extend(
                     github_repositories
                         .iter()
-                        .map(|repo| format!("repo:{repo}")),
+                        .map(|repo| format!("repo:{}", repo.display_name())),
                 );
             }
             None => {}
@@ -548,7 +547,7 @@ pub struct ItemFilters {
     pub tab: SidebarTab,
     /// Repository identity, shared by the three tabs; `None` includes
     /// every repository.
-    pub repository: Option<String>,
+    pub repository: Option<RepoKey>,
     pub inbox: InboxFilters,
     pub worktrees: WorktreeFilters,
     pub browse: BrowseFilters,
@@ -585,8 +584,8 @@ impl ItemFilters {
              browse={};browse_state={};browse_sort={};browse_direction={}",
             self.tab.key(),
             self.repository
-                .as_deref()
-                .map(encode_meta_value)
+                .as_ref()
+                .map(|repo| encode_meta_value(repo.as_str()))
                 .unwrap_or_default(),
             inbox.view.key(),
             inbox.whose.key(),
@@ -634,15 +633,13 @@ impl ItemFilters {
                 .ok_or_else(|| format!("expected key=value, got {pair:?}"))?;
             let (key, value) = (key.trim(), value.trim());
             let bad = || format!("bad value for {key}: {value:?}");
-            let repository = |value: &str| -> Result<Option<String>, String> {
+            let repository = |value: &str| -> Result<Option<RepoKey>, String> {
                 if value.is_empty() {
                     Ok(None)
                 } else {
                     let raw = decode_meta_value(value).ok_or_else(bad)?;
-                    let name = RepoKey::parse_identity(&raw)
-                        .map(|key| key.display_name().to_owned())
-                        .unwrap_or(raw);
-                    Ok(Some(name))
+                    let key = raw.parse::<RepoKey>().map_err(|_| bad())?;
+                    Ok(Some(key))
                 }
             };
             let flag = || parse_flag(value).ok_or_else(bad);
@@ -748,13 +745,13 @@ impl ItemFilters {
 
     /// The search Browse is showing, given the repositories on GitHub
     /// that All searches without one picked.
-    pub fn browse_query(&self, github_repositories: &[String]) -> Option<String> {
+    pub fn browse_query(&self, github_repositories: &[RepoKey]) -> Option<String> {
         if self.tab != SidebarTab::Browse {
             return None;
         }
         let browse = &self.browse;
         browse.view.query(
-            self.repository.as_deref(),
+            self.repository.as_ref(),
             github_repositories,
             browse.state,
             browse.order,
@@ -763,11 +760,11 @@ impl ItemFilters {
 
     /// The repository on GitHub Browse is narrowed to, while it is the
     /// tab.
-    pub fn browse_repository(&self) -> Option<&str> {
+    pub fn browse_repository(&self) -> Option<&RepoKey> {
         (self.tab == SidebarTab::Browse)
-            .then_some(self.repository.as_deref())
+            .then_some(self.repository.as_ref())
             .flatten()
-            .filter(|repo| !perch_core::is_local(repo))
+            .filter(|repo| !repo.is_local())
     }
 
     /// Whether the tab's menu is anywhere but its defaults, which lights
@@ -891,17 +888,10 @@ pub fn worktree_items(
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
 ) -> Vec<Item> {
-    let Ok(repo) = filters
-        .repository
-        .as_deref()
-        .map(RepoKey::parse_identity)
-        .transpose()
-    else {
-        return Vec::new();
-    };
+    let repo = filters.repository.as_ref();
     let rows: Vec<&Item> = items
         .iter()
-        .filter(|item| in_worktrees(item) && narrowed_to(item, repo.as_ref(), filters, unread))
+        .filter(|item| in_worktrees(item) && narrowed_to(item, repo, filters, unread))
         .collect();
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) =
         rows.into_iter().partition(|item| item.is_pinned());
@@ -931,14 +921,7 @@ pub fn recent_items(
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
 ) -> Vec<Item> {
-    let Ok(repo) = filters
-        .repository
-        .as_deref()
-        .map(RepoKey::parse_identity)
-        .transpose()
-    else {
-        return Vec::new();
-    };
+    let repo = filters.repository.as_ref();
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) = items
         .iter()
         .filter(|item| opened(item))
@@ -954,7 +937,7 @@ pub fn recent_items(
     pinned
         .into_iter()
         .chain(rest)
-        .filter(|item| narrowed_to(item, repo.as_ref(), filters, unread))
+        .filter(|item| narrowed_to(item, repo, filters, unread))
         .cloned()
         .collect()
 }
@@ -1097,16 +1080,15 @@ fn readers_own_code(item: &Item, viewer: Option<&str>) -> bool {
 
 /// Repository identities from config and the cache, including repositories
 /// without visible rows. A declared spelling wins over the cache's spelling.
-pub fn repository_options(declared: &[DeclaredRepo], items: &[Item]) -> Vec<String> {
+pub fn repository_options(declared: &[DeclaredRepo], items: &[Item]) -> Vec<RepoKey> {
     let mut seen = HashSet::new();
-    let mut repositories: Vec<String> = declared
+    let mut repositories: Vec<RepoKey> = declared
         .iter()
-        .filter_map(|repo| RepoKey::parse_identity(&repo.identity).ok())
+        .map(|repo| repo.identity.clone())
         .chain(items.iter().map(|item| item.repo.clone()))
         .filter(|repo| seen.insert(repo.clone()))
-        .map(|repo| repo.display_name().to_owned())
         .collect();
-    repositories.sort_by_key(|identity| identity.to_lowercase());
+    repositories.sort_by_key(|repo| repo.display_name().to_lowercase());
     repositories
 }
 
@@ -1117,35 +1099,29 @@ pub fn repository_options(declared: &[DeclaredRepo], items: &[Item]) -> Vec<Stri
 pub fn browse_repository_options(
     declared: &[DeclaredRepo],
     items: &[Item],
-    inbox: &[String],
-) -> Vec<String> {
+    inbox: &[RepoKey],
+) -> Vec<RepoKey> {
     let mut seen = HashSet::new();
-    let mut repositories: Vec<String> = declared
+    let mut repositories: Vec<RepoKey> = declared
         .iter()
-        .filter_map(|repo| RepoKey::parse_identity(&repo.identity).ok())
+        .map(|repo| repo.identity.clone())
         .chain(items.iter().map(|item| item.repo.clone()))
-        .chain(
-            inbox
-                .iter()
-                .filter_map(|raw| RepoKey::parse_identity(raw).ok()),
-        )
+        .chain(inbox.iter().cloned())
         .filter(|repo| !repo.is_local())
         .filter(|repo| seen.insert(repo.clone()))
-        .map(|repo| repo.display_name().to_owned())
         .collect();
-    repositories.sort_by_key(|identity| identity.to_lowercase());
+    repositories.sort_by_key(|repo| repo.display_name().to_lowercase());
     repositories
 }
 
 /// The declared repositories on GitHub, in the file's order: what All
 /// searches with none picked. Only these, since a search holds few.
-pub fn github_repositories(declared: &[DeclaredRepo]) -> Vec<String> {
+pub fn github_repositories(declared: &[DeclaredRepo]) -> Vec<RepoKey> {
     let mut seen = HashSet::new();
     declared
         .iter()
-        .filter_map(|repo| RepoKey::parse_identity(&repo.identity).ok())
+        .map(|repo| repo.identity.clone())
         .filter(|key| !key.is_local() && seen.insert(key.clone()))
-        .map(|key| key.display_name().to_owned())
         .collect()
 }
 
@@ -1288,7 +1264,7 @@ mod tests {
         identities
             .iter()
             .map(|id| DeclaredRepo {
-                identity: id.to_string(),
+                identity: id.parse().unwrap(),
                 name: id.split_once('/').map_or(*id, |(_, repo)| repo).to_string(),
             })
             .collect()
@@ -1467,12 +1443,12 @@ mod tests {
 
         items[0].repo = "chris/perch".parse().unwrap();
         let filters = ItemFilters {
-            repository: Some("CHRIS/Perch".into()),
+            repository: Some("CHRIS/Perch".parse().unwrap()),
             ..Default::default()
         };
         assert_eq!(ids(&worktrees_of(&items, &filters)), ["pr-wanted"]);
         let filters = ItemFilters {
-            repository: Some("missing/repo".into()),
+            repository: Some("missing/repo".parse().unwrap()),
             ..Default::default()
         };
         assert!(worktrees_of(&items, &filters).is_empty());
@@ -1544,7 +1520,7 @@ mod tests {
             ["pr-closed", "pr-merged"]
         );
         filters.worktrees.state = StateFilter::Any;
-        filters.repository = Some("slatedb/slatedb".into());
+        filters.repository = Some("slatedb/slatedb".parse().unwrap());
         assert_eq!(
             ids(&local_items(&items, &filters, &|_| false)),
             ["slatedb-pr"]
@@ -1899,13 +1875,13 @@ mod tests {
     #[test]
     fn repository_options_include_declared_empty_and_undeclared_repositories_once() {
         let (mut declared, mut items) = fixture();
-        declared[0].identity = "Criccomini/Perch".into();
+        declared[0].identity = "Criccomini/Perch".parse().unwrap();
         declared.push(DeclaredRepo {
-            identity: "CRICCOMINI/PERCH".into(),
+            identity: "CRICCOMINI/PERCH".parse().unwrap(),
             name: "duplicate".into(),
         });
         declared.push(DeclaredRepo {
-            identity: "local/notes".into(),
+            identity: "local/notes".parse().unwrap(),
             name: "notes".into(),
         });
         items.push(item("extra", "Aardvark/first", "2026-09-13T10:00:00Z"));
@@ -1919,6 +1895,7 @@ mod tests {
                 "slatedb/slatedb",
                 "x/empty",
             ]
+            .map(|s| s.parse::<RepoKey>().unwrap())
         );
     }
 
@@ -1927,13 +1904,14 @@ mod tests {
     #[test]
     fn browse_offers_the_inbox_and_cache_repositories_on_github() {
         let (mut declared, mut items) = fixture();
-        declared[0].identity = "Criccomini/Perch".into();
+        declared[0].identity = "Criccomini/Perch".parse().unwrap();
         declared.push(DeclaredRepo {
-            identity: "local/notes".into(),
+            identity: "local/notes".parse().unwrap(),
             name: "notes".into(),
         });
         items.push(item("extra", "Aardvark/first", "2026-09-13T10:00:00Z"));
-        let inbox = ["apache/datafusion".to_string(), "criccomini/perch".into()];
+        let inbox =
+            ["apache/datafusion", "criccomini/perch"].map(|s| s.parse::<RepoKey>().unwrap());
         assert_eq!(
             browse_repository_options(&declared, &items, &inbox),
             [
@@ -1943,10 +1921,11 @@ mod tests {
                 "slatedb/slatedb",
                 "x/empty",
             ]
+            .map(|s| s.parse::<RepoKey>().unwrap())
         );
         assert_eq!(
             browse_repository_options(&[], &[], &inbox),
-            ["apache/datafusion", "criccomini/perch"],
+            inbox,
             "nothing declared"
         );
     }
@@ -1959,7 +1938,7 @@ mod tests {
             "ghe.example/Owner/Repo",
         ]
         .map(|identity| DeclaredRepo {
-            identity: identity.into(),
+            identity: identity.parse().unwrap(),
             name: identity.into(),
         });
         let mut first = item("one", "owner/repo", "2026-09-13T10:00:00Z");
@@ -1968,11 +1947,11 @@ mod tests {
         second.id = "two".into();
         second.repo = "ghe.example/owner/repo".parse().unwrap();
         let items = [first, second];
-        let opts = ["Owner/Repo", "ghe.example/Owner/Repo"];
+        let opts = ["Owner/Repo", "ghe.example/Owner/Repo"].map(|s| s.parse::<RepoKey>().unwrap());
         assert_eq!(github_repositories(&declared), opts);
         assert_eq!(
             browse_repository_options(&declared, &items, &[]),
-            [opts[1], opts[0]]
+            [opts[1].clone(), opts[0].clone()]
         );
         assert!(full_reference(&items[1]).starts_with("ghe.example/owner/repo"));
         for (selection, id) in [
@@ -1990,9 +1969,8 @@ mod tests {
         assert_eq!(
             ItemFilters::parse("repository=github.com/Owner/Repo")
                 .unwrap()
-                .repository
-                .as_deref(),
-            Some("Owner/Repo")
+                .repository,
+            Some("github.com/Owner/Repo".parse().unwrap())
         );
     }
 
@@ -2012,7 +1990,7 @@ mod tests {
     fn filters_round_trip_with_all_preferences_and_safe_repository_encoding() {
         let filters = ItemFilters {
             tab: SidebarTab::Browse,
-            repository: Some("local/notes;scope=all% ☃ ".into()),
+            repository: Some("local/notes;scope=all% ☃ ".parse().unwrap()),
             inbox: InboxFilters {
                 view: InboxView::Done,
                 whose: BrowseView::Mentioned,
@@ -2049,10 +2027,13 @@ mod tests {
         assert_eq!(ItemFilters::parse(&meta).unwrap(), filters);
         assert_eq!(filters.browse_repository(), None, "not on GitHub");
         let github = ItemFilters {
-            repository: Some("slatedb/slatedb".into()),
+            repository: Some("slatedb/slatedb".parse().unwrap()),
             ..filters.clone()
         };
-        assert_eq!(github.browse_repository(), Some("slatedb/slatedb"));
+        assert_eq!(
+            github.browse_repository(),
+            Some(&"slatedb/slatedb".parse::<RepoKey>().unwrap())
+        );
         assert_eq!(ItemFilters::parse("").unwrap(), ItemFilters::default());
         assert_eq!(
             ItemFilters::parse(&ItemFilters::default().to_meta()).unwrap(),
@@ -2066,9 +2047,8 @@ mod tests {
         assert_eq!(
             ItemFilters::parse("repository=owner/repo")
                 .unwrap()
-                .repository
-                .as_deref(),
-            Some("owner/repo")
+                .repository,
+            Some("owner/repo".parse().unwrap())
         );
         assert_eq!(ItemFilters::parse("repository=").unwrap().repository, None);
         let gone = [
@@ -2116,8 +2096,8 @@ mod tests {
         assert_eq!(filters.worktrees.view, WorktreeView::Recent);
         assert_eq!(filters.browse.view, BrowseView::All);
         assert_eq!(
-            filters.repository.as_deref(),
-            Some("org/inbox"),
+            filters.repository,
+            Some("org/inbox".parse().unwrap()),
             "not By repository's"
         );
         assert_eq!(filters.browse.state, StateFilter::Open);
@@ -2138,8 +2118,8 @@ mod tests {
             (SidebarTab::Browse, BrowseView::All)
         );
         assert_eq!(
-            filters.repository.as_deref(),
-            Some("a/b"),
+            filters.repository,
+            Some("a/b".parse().unwrap()),
             "the one it was listing"
         );
         assert_eq!(filters.browse.state, StateFilter::Closed);
@@ -2150,8 +2130,8 @@ mod tests {
         .unwrap();
         assert_eq!(filters.browse.view, BrowseView::All);
         assert_eq!(
-            filters.repository.as_deref(),
-            Some("org/inbox"),
+            filters.repository,
+            Some("org/inbox".parse().unwrap()),
             "the tab showing keeps its own"
         );
     }
@@ -2177,7 +2157,7 @@ mod tests {
         filters.browse.state = StateFilter::Any;
         assert!(filters.narrowed());
         filters.browse.state = StateFilter::Open;
-        filters.repository = Some("a/b".into());
+        filters.repository = Some("a/b".parse().unwrap());
         assert!(filters.narrowed(), "the repository, on every tab");
     }
 
@@ -2229,7 +2209,9 @@ mod tests {
     fn each_github_view_is_a_search() {
         let open = StateFilter::Open;
         let newest = Order::BROWSE;
-        let none: &[String] = &[];
+        let none: &[RepoKey] = &[];
+        let ab: RepoKey = "a/b".parse().unwrap();
+        let local_notes: RepoKey = "local/notes".parse().unwrap();
         assert_eq!(
             BrowseView::ReviewRequested
                 .query(None, none, open, newest)
@@ -2250,7 +2232,7 @@ mod tests {
         );
         assert_eq!(
             BrowseView::Mentioned
-                .query(Some("a/b"), none, open, newest)
+                .query(Some(&ab), none, open, newest)
                 .as_deref(),
             Some("mentions:@me repo:a/b is:open archived:false"),
             "any view narrows to a repository"
@@ -2266,7 +2248,7 @@ mod tests {
             Some("author:@me is:open archived:false sort:created-asc")
         );
         assert_eq!(
-            BrowseView::Yours.query(Some("local/notes"), none, open, newest),
+            BrowseView::Yours.query(Some(&local_notes), none, open, newest),
             None,
             "not on GitHub"
         );
@@ -2280,6 +2262,7 @@ mod tests {
         let (declared, _) = fixture();
         let github = github_repositories(&declared);
         let open = StateFilter::Open;
+        let slatedb: RepoKey = "slatedb/slatedb".parse().unwrap();
         assert_eq!(
             BrowseView::All
                 .query(None, &github, open, Order::BROWSE)
@@ -2288,13 +2271,13 @@ mod tests {
         );
         assert_eq!(
             BrowseView::All
-                .query(Some("slatedb/slatedb"), &github, open, Order::BROWSE)
+                .query(Some(&slatedb), &github, open, Order::BROWSE)
                 .as_deref(),
             Some("repo:slatedb/slatedb is:open archived:false")
         );
         assert_eq!(BrowseView::All.query(None, &[], open, Order::BROWSE), None);
-        let many: Vec<String> = (0..20)
-            .map(|n| format!("organisation/repository-{n}"))
+        let many: Vec<RepoKey> = (0..20)
+            .map(|n| format!("organisation/repository-{n}").parse().unwrap())
             .collect();
         assert!(BrowseView::All
             .query(None, &many, open, Order::BROWSE)

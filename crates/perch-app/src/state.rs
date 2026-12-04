@@ -500,7 +500,7 @@ pub struct AppState {
     pub trust_everywhere: RwSignal<Vec<perch_lsp::ServerKind>>,
     /// The servers the reader trusts on everything in a repository, as
     /// `(repository, server)`, from the backend.
-    pub trusted_servers: RwSignal<Vec<(String, perch_lsp::ServerKind)>>,
+    pub trusted_servers: RwSignal<Vec<(perch_core::RepoKey, perch_lsp::ServerKind)>>,
     /// Send Feedback's draft. One for the app: every window's state holds
     /// the same signal (`windows::window`).
     pub feedback: RwSignal<Option<crate::feedback::FeedbackDraft>>,
@@ -557,7 +557,7 @@ pub struct AppState {
     pub new_work: crate::ui::new_work::NewWorkState,
     /// A repository Add repository just put in the config, for the
     /// new-work view to choose once something with the backend sees it.
-    pub added_repo: RwSignal<Option<String>>,
+    pub added_repo: RwSignal<Option<perch_core::RepoKey>>,
     /// The sidebar's search box, so Cmd-1 can focus it.
     pub search_box: RwSignal<Option<floem::ViewId>>,
     /// Cmd-1 was pressed with the drawer shut. The box does not exist
@@ -1463,12 +1463,13 @@ impl AppState {
     }
 
     /// Whether the reader trusts `kind` on everything in `repo`.
-    pub fn trusts_everywhere(&self, repo: impl AsRef<str>, kind: perch_lsp::ServerKind) -> bool {
-        self.trusted_servers.with_untracked(|trusted| {
-            trusted.iter().any(|(r, k)| {
-                *k == kind && perch_core::config::same_repo_identity(r, repo.as_ref())
-            })
-        })
+    pub fn trusts_everywhere(
+        &self,
+        repo: &perch_core::RepoKey,
+        kind: perch_lsp::ServerKind,
+    ) -> bool {
+        self.trusted_servers
+            .with_untracked(|trusted| trusted.iter().any(|(r, k)| *k == kind && r == repo))
     }
 
     /// The reader closed an offer: it stays closed for the session.
@@ -3911,10 +3912,11 @@ impl AppState {
             Event::RepositoryAdded(identity) => {
                 // With the engine on a host it may have been cloned
                 // first, long enough to have looked away.
+                let label = identity.display_name();
                 if let Some(host) = self.place.get_untracked().host() {
-                    self.notify(format!("Added {identity} on {host}."), Tone::Success);
+                    self.notify(format!("Added {label} on {host}."), Tone::Success);
                 } else if self.settings.adding_sent.get_untracked().is_some() {
-                    self.notify(format!("Added {identity}."), Tone::Success);
+                    self.notify(format!("Added {label}."), Tone::Success);
                 }
                 // The Add box empties if it still holds what was added;
                 // anything typed since is left.
@@ -3957,12 +3959,9 @@ impl AppState {
                 }
             }
             Event::Grants { repo, grants } => {
-                if let (Some(review), Ok(key)) = (
-                    self.review.get_untracked(),
-                    perch_core::RepoKey::parse_identity(&repo),
-                ) {
+                if let Some(review) = self.review.get_untracked() {
                     review.grants.update(|all| {
-                        all.insert(key, grants);
+                        all.insert(repo, grants);
                     });
                 }
             }
@@ -4433,7 +4432,7 @@ impl AppState {
                     .or_insert_with(|| self.viewer_for_repo(repo).map(|v| v.0))
                     .clone()
             },
-            repository.as_deref(),
+            repository.as_ref(),
             &query,
         )
     }
@@ -4494,7 +4493,7 @@ impl AppState {
                     .or_insert_with(|| self.viewer_for_repo(repo).map(|v| v.0))
                     .clone()
             },
-            repository.as_deref(),
+            repository.as_ref(),
             &query,
         )
         .iter()
@@ -4537,12 +4536,8 @@ impl AppState {
     /// Whether involvement filters (`Yours`, etc.) are supported for the current Browse target.
     pub(crate) fn browse_supports_involvement(&self, f: &crate::items::ItemFilters) -> bool {
         use perch_forge::ForgeCapabilities as Cap;
-        match f
-            .repository
-            .as_deref()
-            .and_then(|r| perch_core::RepoKey::parse_identity(r).ok())
-        {
-            Some(key) => self.repo_supports(&key, Cap::BROWSE_INVOLVEMENT),
+        match f.repository.as_ref() {
+            Some(key) => self.repo_supports(key, Cap::BROWSE_INVOLVEMENT),
             None => self
                 .forge_routing()
                 .any_forge_supports(Cap::BROWSE_INVOLVEMENT),
@@ -4879,7 +4874,8 @@ impl AppState {
         }
         let key = avatar_key(repo, url);
         let account = match repo {
-            Some(raw) => perch_core::RepoKey::parse_identity(raw)
+            Some(raw) => raw
+                .parse::<perch_core::RepoKey>()
                 .ok()
                 .and_then(|r| self.forge_for_repo(&r))
                 .map(|f| f.id),
@@ -4903,7 +4899,7 @@ impl AppState {
 }
 
 fn avatar_key(repo: Option<&str>, url: &str) -> String {
-    match repo.and_then(|r| perch_core::RepoKey::parse_identity(r).ok()) {
+    match repo.and_then(|r| r.parse::<perch_core::RepoKey>().ok()) {
         Some(repo) => format!("{}\0{url}", repo.canonical()),
         None => url.to_owned(),
     }
@@ -6772,12 +6768,15 @@ mod tests {
         let app = AppState::new();
         let rust = perch_lsp::ServerKind::RustAnalyzer;
         app.apply(Event::TrustedServers(vec![(
-            "SlateDB/slatedb".into(),
+            "SlateDB/slatedb".parse().unwrap(),
             rust,
         )]));
-        assert!(app.trusts_everywhere("slatedb/SLATEDB", rust));
-        assert!(!app.trusts_everywhere("slatedb/slatedb", perch_lsp::ServerKind::Jdtls));
-        assert!(!app.trusts_everywhere("slatedb/other", rust));
+        assert!(app.trusts_everywhere(&"slatedb/SLATEDB".parse().unwrap(), rust));
+        assert!(!app.trusts_everywhere(
+            &"slatedb/slatedb".parse().unwrap(),
+            perch_lsp::ServerKind::Jdtls
+        ));
+        assert!(!app.trusts_everywhere(&"slatedb/other".parse().unwrap(), rust));
     }
 
     /// A goto's ask says what it couldn't find. A Held for the same

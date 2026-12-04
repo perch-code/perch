@@ -36,15 +36,15 @@ pub use comments::{
     TerminalReason, ThreadOrigin,
 };
 pub use config::{
-    append_repo, is_local, is_repo_path, remove_repo, split_model_speed, with_requested_speed,
-    AgentConfig, AgentProviderConfig, Approvals, ApprovalsTable, BuiltinForgeValidationRules,
-    ClientConfig, ClientForgeSection, CodexConfig, Config, DeclaredRepo, ForgeAccessConfig,
-    ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeProviderConfig, ForgeRouteConfig,
-    ForgeSection, ForgeTlsConfig, ForgeValidationRules, GeminiConfig, LoadedConfig, OpenCodeConfig,
-    PromptKind, PromptsConfig, RawConfig, RemoteConfig, RepoConfig, RepoLsp, RepoWork,
-    WorkDefaults, CLAUDE_CODE, CODEX, CODEX_DEFAULT_MODEL, DEFAULT_ISSUE_DRAFT_PROMPT,
-    DEFAULT_ISSUE_SUMMARY_PROMPT, DEFAULT_PR_DESCRIPTION_PROMPT, DEFAULT_PR_SUMMARY_PROMPT, GEMINI,
-    LOCAL_OWNER, OPENCODE,
+    append_repo, is_local, is_repo_path, remove_repo, split_model_speed, validate_knowledge_dir,
+    validate_knowledge_repos, with_requested_speed, AgentConfig, AgentProviderConfig, Approvals,
+    ApprovalsTable, BuiltinForgeValidationRules, ClientConfig, ClientForgeSection, CodexConfig,
+    Config, DeclaredRepo, ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig,
+    ForgeProviderConfig, ForgeRouteConfig, ForgeSection, ForgeTlsConfig, ForgeValidationRules,
+    GeminiConfig, LoadedConfig, OpenCodeConfig, PromptKind, PromptsConfig, RawConfig,
+    RawKnowledgeSource, RemoteConfig, RepoConfig, RepoLsp, RepoWork, WorkDefaults, CLAUDE_CODE,
+    CODEX, CODEX_DEFAULT_MODEL, DEFAULT_ISSUE_DRAFT_PROMPT, DEFAULT_ISSUE_SUMMARY_PROMPT,
+    DEFAULT_PR_DESCRIPTION_PROMPT, DEFAULT_PR_SUMMARY_PROMPT, GEMINI, LOCAL_OWNER, OPENCODE,
 };
 pub use config_edit::{
     is_client_key, present_keys, write_settings, AgentBackend, KnowledgeSetting, RepoSetting,

@@ -105,7 +105,7 @@ fn v43_unifies_aliases_and_preserves_local_content_foreign_keys_and_host_boundar
         }
     );
     let primary = cache
-        .find_item_by_subject("Org/App", ItemKind::Issue, 17)
+        .find_item_by_subject(&"Org/App".parse().unwrap(), ItemKind::Issue, 17)
         .unwrap()
         .unwrap();
     assert_eq!(primary.id, "branch");
@@ -114,14 +114,14 @@ fn v43_unifies_aliases_and_preserves_local_content_foreign_keys_and_host_boundar
     assert!(primary.pinned_at.is_some());
     assert_eq!(primary.checkout.unwrap().path, Path::new("/old/Mixed/Case"));
     let lower_branch = cache
-        .find_item_by_branch("github.COM/ORG/app", "main")
+        .find_item_by_branch(&"github.COM/ORG/app".parse().unwrap(), "main")
         .unwrap()
         .unwrap();
     assert_eq!(lower_branch.id, "other-branch");
     assert_eq!(lower_branch.from_item_id.as_deref(), Some("branch"));
     assert_eq!(
         cache
-            .find_item_by_branch("Org/APP", "Main")
+            .find_item_by_branch(&"Org/APP".parse().unwrap(), "Main")
             .unwrap()
             .unwrap()
             .id,
@@ -129,7 +129,7 @@ fn v43_unifies_aliases_and_preserves_local_content_foreign_keys_and_host_boundar
     );
     assert_eq!(
         cache
-            .find_item_by_subject("ghe.corp/org/App", ItemKind::Issue, 17)
+            .find_item_by_subject(&"ghe.corp/org/App".parse().unwrap(), ItemKind::Issue, 17)
             .unwrap()
             .unwrap()
             .id,
@@ -137,36 +137,48 @@ fn v43_unifies_aliases_and_preserves_local_content_foreign_keys_and_host_boundar
     );
     assert_eq!(
         cache
-            .find_item_by_subject("git.corp/upstream/project", ItemKind::Issue, 17)
+            .find_item_by_subject(
+                &"git.corp/upstream/project".parse().unwrap(),
+                ItemKind::Issue,
+                17
+            )
             .unwrap()
             .unwrap()
             .repo
             .as_str(),
         "git.corp/sub/deep/project"
     );
-    let grants = cache.grants_for("Org/App").unwrap();
+    let grants = cache.grants_for(&"Org/App".parse().unwrap()).unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].repo, "github.com/org/app");
     assert_eq!(grants[0].id, "first");
     assert_eq!(
-        cache.grants_for("ghe.corp/ORG/APP").unwrap()[0].id,
+        cache
+            .grants_for(&"ghe.corp/ORG/APP".parse().unwrap())
+            .unwrap()[0]
+            .id,
         "enterprise"
     );
     assert!(cache
-        .repo_server_trusted("Github.Com/Org/App", "rust-analyzer")
+        .repo_server_trusted(&"Github.Com/Org/App".parse().unwrap(), "rust-analyzer")
         .unwrap());
     assert!(!cache
-        .repo_server_trusted("ghe.corp/org/app", "rust-analyzer")
+        .repo_server_trusted(&"ghe.corp/org/app".parse().unwrap(), "rust-analyzer")
         .unwrap());
     let trusts = cache.repo_server_trust().unwrap();
     assert_eq!(trusts.len(), 3);
-    assert!(trusts.contains(&("github.com/org/app".into(), "jdtls".into())));
-    assert_eq!(cache.delete_grants("GITHUB.COM/ORG/App").unwrap(), 1);
+    assert!(trusts.contains(&("github.com/org/app".parse().unwrap(), "jdtls".into())));
+    assert_eq!(
+        cache
+            .delete_grants(&"GITHUB.COM/ORG/App".parse().unwrap())
+            .unwrap(),
+        1
+    );
     cache
-        .set_repo_server_trust("Org/App", "jdtls", false)
+        .set_repo_server_trust(&"Org/App".parse().unwrap(), "jdtls", false)
         .unwrap();
     assert!(!cache
-        .repo_server_trusted("github.com/org/app", "jdtls")
+        .repo_server_trusted(&"github.com/org/app".parse().unwrap(), "jdtls")
         .unwrap());
     let conn = Connection::open(&db).unwrap();
     let count: i64 = conn
@@ -224,14 +236,14 @@ fn v43_keeps_two_different_branches_of_the_same_subject() {
     assert_eq!(cache.load_items().unwrap().len(), 2);
     assert_eq!(
         cache
-            .find_item_by_subject("org/app", ItemKind::Issue, 17)
+            .find_item_by_subject(&"org/app".parse().unwrap(), ItemKind::Issue, 17)
             .unwrap()
             .unwrap()
             .id,
         "a"
     );
     let b = cache
-        .find_item_by_branch("Org/App", "two")
+        .find_item_by_branch(&"Org/App".parse().unwrap(), "two")
         .unwrap()
         .unwrap();
     assert!(b.subject.is_none());
@@ -333,7 +345,11 @@ fn v43_merges_aliases_of_one_physical_checkout_and_recovers_an_unindexed_legacy_
     assert_eq!(item.name.as_deref(), Some("saved name"));
     assert_eq!(item.worktree_description.as_deref(), Some("local body"));
     let subject = cache
-        .find_item_by_subject("github.com/UPSTREAM/App", ItemKind::Issue, 17)
+        .find_item_by_subject(
+            &"github.com/UPSTREAM/App".parse().unwrap(),
+            ItemKind::Issue,
+            17,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(subject.id, "new");
@@ -404,13 +420,14 @@ fn v43_keeps_literal_local_names_separate_from_their_unsuffixed_neighbors() {
     drop(raw);
     let cache = Cache::open(&db, None).unwrap();
     for (name, id) in [("LOCAL/my REPO.git", "suffix"), ("local/MY REPO", "plain")] {
+        let key = name.parse().unwrap();
         assert_eq!(
-            cache.find_item_by_branch(name, "main").unwrap().unwrap().id,
+            cache.find_item_by_branch(&key, "main").unwrap().unwrap().id,
             id
         );
-        assert_eq!(cache.grants_for(name).unwrap()[0].id, id);
+        assert_eq!(cache.grants_for(&key).unwrap()[0].id, id);
         assert_eq!(
-            cache.repo_server_trusted(name, "rust-analyzer").unwrap(),
+            cache.repo_server_trusted(&key, "rust-analyzer").unwrap(),
             id == "suffix"
         );
     }

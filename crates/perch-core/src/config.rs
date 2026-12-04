@@ -5,7 +5,9 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::id::{ForgeId, ForgeKind, GitProtocol, RepoKey, GITHUB_COM};
+use crate::id::{
+    parse_user_repo_input, ForgeId, ForgeKind, GitProtocol, HostSpec, RepoKey, GITHUB_COM,
+};
 
 /// Validation rules supplied by the active forge drivers without requiring
 /// `perch-core` to depend on driver crates.
@@ -98,7 +100,7 @@ pub struct RawConfig {
     #[serde(default)]
     pub repo: Vec<RawRepoConfig>,
     #[serde(default)]
-    pub knowledge: Vec<KnowledgeSource>,
+    pub knowledge: Vec<RawKnowledgeSource>,
     #[serde(default)]
     pub work: WorkDefaults,
     #[serde(default)]
@@ -269,12 +271,15 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Host specifications derived from the configured forge providers and defaults.
+    pub fn host_specs(&self) -> Vec<HostSpec> {
+        host_specs_from_providers(&self.forge.providers, self.github_host.as_deref())
+    }
+
     /// Canonical `RepoKey` for a repository entry under this client snapshot.
     pub fn repo_key(&self, entry: &RepoConfig) -> Option<RepoKey> {
-        if let Some(identity) = entry.identity.as_deref() {
-            if let Ok(key) = RepoKey::parse_identity(identity) {
-                return Some(key);
-            }
+        if let Some(key) = entry.identity.clone() {
+            return Some(key);
         }
         if let (Some(forge_id), Some(path)) = (&entry.forge, &entry.path) {
             if let Some((_, provider)) = self
@@ -746,52 +751,64 @@ pub struct ForgeTlsConfig {
     pub client_key: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RawKnowledgeSource {
+    pub dir: PathBuf,
+    #[serde(default)]
+    pub repos: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct KnowledgeSource {
     pub dir: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repos: Option<Vec<String>>,
+    pub repos: Option<Vec<RepoKey>>,
+}
+
+pub fn validate_knowledge_dir(dir: &Path) -> Result<(), String> {
+    let mut parts = dir.components();
+    let Some(Component::Normal(first)) = parts.next() else {
+        return Err("Enter a relative directory under knowledge/".into());
+    };
+    if parts.any(|part| !matches!(part, Component::Normal(_)))
+        || dir
+            .to_string_lossy()
+            .contains(|c: char| c == '\\' || c.is_control())
+    {
+        return Err("Enter a relative directory under knowledge/".into());
+    }
+    if ["perch", "reviews"]
+        .iter()
+        .any(|reserved| first.eq_ignore_ascii_case(reserved))
+    {
+        return Err(format!("{} is reserved by Perch", first.to_string_lossy()));
+    }
+    Ok(())
+}
+
+pub fn validate_knowledge_repos(
+    repos: &[String],
+    hosts: &[HostSpec],
+) -> Result<Vec<RepoKey>, String> {
+    repos
+        .iter()
+        .map(|repo| {
+            parse_user_repo_input(repo, hosts).map_err(|err| {
+                format!(
+                    "Use owner/repo for GitHub, host/group/path for another forge, or local/name for a local repository: {repo:?} ({err})"
+                )
+            })
+        })
+        .collect()
 }
 
 impl KnowledgeSource {
     pub fn validate(&self) -> Result<(), String> {
-        let mut parts = self.dir.components();
-        let Some(Component::Normal(first)) = parts.next() else {
-            return Err("Enter a relative directory under knowledge/".into());
-        };
-        if parts.any(|part| !matches!(part, Component::Normal(_)))
-            || self
-                .dir
-                .to_string_lossy()
-                .contains(|c: char| c == '\\' || c.is_control())
-        {
-            return Err("Enter a relative directory under knowledge/".into());
-        }
-        if ["perch", "reviews"]
-            .iter()
-            .any(|reserved| first.eq_ignore_ascii_case(reserved))
-        {
-            return Err(format!("{} is reserved by Perch", first.to_string_lossy()));
-        }
-        if let Some(repo) = self
-            .repos
-            .iter()
-            .flatten()
-            .find(|repo| RepoKey::parse_identity(repo).is_err())
-        {
-            return Err(format!(
-                "Use owner/repo for GitHub, host/group/path for another forge, or local/name for a local repository: {repo:?}"
-            ));
-        }
-        Ok(())
+        validate_knowledge_dir(&self.dir)
     }
 
-    pub fn applies_to(&self, repo: impl AsRef<str>) -> bool {
-        self.repos.as_ref().is_none_or(|repos| {
-            repos
-                .iter()
-                .any(|name| same_repo_identity(name, repo.as_ref()))
-        })
+    pub fn applies_to(&self, repo: &RepoKey) -> bool {
+        self.repos.as_ref().is_none_or(|repos| repos.contains(repo))
     }
 }
 
@@ -2245,21 +2262,13 @@ impl Approvals {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ApprovalsTable {
     pub default: Approvals,
-    /// By identity, lowercased.
-    pub repos: std::collections::HashMap<String, Approvals>,
+    pub repos: std::collections::HashMap<RepoKey, Approvals>,
 }
 
 impl ApprovalsTable {
     /// `Config::approvals_for`, from the table.
-    pub fn for_repo(&self, identity: impl AsRef<str>) -> Approvals {
-        let Ok(key) = RepoKey::parse_identity(identity.as_ref()) else {
-            return self.default;
-        };
-        self.repos
-            .get(&key.canonical())
-            .or_else(|| self.repos.get(&key.display_name().to_ascii_lowercase()))
-            .copied()
-            .unwrap_or(self.default)
+    pub fn for_repo(&self, identity: &RepoKey) -> Approvals {
+        self.repos.get(identity).copied().unwrap_or(self.default)
     }
 }
 
@@ -2381,7 +2390,7 @@ pub fn append_routed_repo(
                 "The configured account {id} for {key} has changed"
             )));
         }
-        if parsed.entry(key.as_str()).is_some() {
+        if parsed.entry(key).is_some() {
             return Err(std::io::Error::other(format!("{key} is already declared")));
         }
     }
@@ -2576,10 +2585,10 @@ pub struct RepoConfig {
     /// without asking.
     #[serde(default)]
     pub lsp: RepoLsp,
-    /// The identity once known: `github` when given, else set by `resolve`
-    /// from the first root's scan.
+    /// The identity once known: `github` when given, `forge`+`path` when
+    /// validated, else set by `resolve` from the first root's scan.
     #[serde(default)]
-    identity: Option<String>,
+    identity: Option<RepoKey>,
 }
 
 impl RepoConfig {
@@ -2616,10 +2625,12 @@ impl RepoConfig {
     }
 
     /// The identity, once there is one: `github` when the file gave it,
-    /// else what `resolve` settled on. None for a root-only entry the
-    /// scan has not reached yet.
-    pub fn identity(&self) -> Option<&str> {
-        self.github.as_deref().or(self.identity.as_deref())
+    /// `forge`+`path` once validated, else what `resolve` settled on. None
+    /// for a root-only entry the scan has not reached yet.
+    pub fn identity(&self) -> Option<RepoKey> {
+        self.identity
+            .clone()
+            .or_else(|| self.github.as_deref().and_then(|g| RepoKey::github(g).ok()))
     }
 
     pub fn is_resolved(&self) -> bool {
@@ -2644,12 +2655,12 @@ impl RepoConfig {
             return repo.to_string();
         }
         self.local_key()
-            .or_else(|| RepoKey::parse_identity(self.identity.as_deref()?).ok())
+            .or_else(|| self.identity.clone())
             .map(|key| key.leaf_name().to_owned())
             .unwrap_or_default()
     }
 
-    fn local_key(&self) -> Option<RepoKey> {
+    pub fn local_key(&self) -> Option<RepoKey> {
         if let Some(name) = &self.name {
             return RepoKey::local(name).ok();
         }
@@ -2663,20 +2674,18 @@ impl RepoConfig {
             let forge = config.forge_by_id(forge_id)?;
             return RepoKey::new(&forge.connection.host, path).ok();
         }
-        if let Some(github) = &self.github {
-            return RepoKey::github(github).ok();
-        }
-        RepoKey::parse_identity(self.identity.as_deref()?).ok()
+        self.identity()
     }
 
     /// Use the discovered remote identity, or the local name of a root without one.
-    pub fn resolve(&mut self, remote: Option<String>) {
-        self.identity = match remote {
-            Some(identity) => RepoKey::parse_identity(&identity)
-                .ok()
-                .map(|key| key.legacy_full_name()),
-            None => self.local_key().map(|key| key.to_string()),
-        };
+    pub fn resolve(&mut self, remote: Option<RepoKey>) {
+        self.identity = remote
+            .or_else(|| {
+                self.identity
+                    .clone()
+                    .or_else(|| self.github.as_deref().and_then(|g| RepoKey::github(g).ok()))
+            })
+            .or_else(|| self.local_key());
     }
 
     /// How a warning names the entry: by its `github`, else its root,
@@ -2700,7 +2709,7 @@ impl RepoConfig {
 /// carry, and the name its section shows.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeclaredRepo {
-    pub identity: String,
+    pub identity: RepoKey,
     pub name: String,
 }
 
@@ -2892,23 +2901,28 @@ impl Config {
         hosts
     }
 
-    /// Whether an identity is one of the `[[repo]]` entries, `owner/repo`
-    /// or `local/<name>`. Declaring one is what makes the sidebar a section
-    /// for it. An item in a repository nobody declared is still an item.
-    pub fn is_declared(&self, identity: impl AsRef<str>) -> bool {
+    /// Host specifications used by `parse_user_repo_input`.
+    pub fn host_specs(&self) -> Vec<HostSpec> {
+        host_specs_from_providers(&self.forge.providers, self.github_host.as_deref())
+    }
+
+    /// Whether an identity is one of the `[[repo]]` entries. Declaring one is
+    /// what makes the sidebar a section for it. An item in a repository nobody
+    /// declared is still an item.
+    pub fn is_declared(&self, identity: &RepoKey) -> bool {
         self.entry(identity).is_some()
     }
 
     /// Who decides a Work run's requests in the repository with an
     /// identity: its `[repo.work] approvals`, else `[work] approvals`.
-    pub fn approvals_for(&self, identity: impl AsRef<str>) -> Approvals {
+    pub fn approvals_for(&self, identity: &RepoKey) -> Approvals {
         self.entry(identity)
             .and_then(|r| r.work.approvals)
             .unwrap_or(self.work.approvals)
     }
 
     /// Whether `[repo.lsp] trust` is set for the repository with an identity.
-    pub fn lsp_trusted(&self, identity: impl AsRef<str>) -> bool {
+    pub fn lsp_trusted(&self, identity: &RepoKey) -> bool {
         self.entry(identity).is_some_and(|r| r.lsp.trust)
     }
 
@@ -2917,7 +2931,7 @@ impl Config {
         let mut repos = std::collections::HashMap::new();
         for r in &self.repo {
             if let (Some(key), Some(approvals)) = (r.repo_key(self), r.work.approvals) {
-                repos.entry(key.canonical()).or_insert(approvals);
+                repos.entry(key).or_insert(approvals);
             }
         }
         ApprovalsTable {
@@ -2928,26 +2942,23 @@ impl Config {
 
     /// The declared root of the repository with an identity, `~` expanded.
     /// None when nothing declares it, or the entry has none.
-    pub fn root_for(&self, identity: impl AsRef<str>) -> Option<PathBuf> {
+    pub fn root_for(&self, identity: &RepoKey) -> Option<PathBuf> {
         self.entry(identity).and_then(RepoConfig::root_path)
     }
 
     /// The identities in config order, which is the order the sidebar uses.
     /// A root-only entry is left out until `resolve` has given it one.
-    pub fn declared(&self) -> Vec<String> {
-        self.repo
-            .iter()
-            .filter_map(|r| r.identity().map(str::to_string))
-            .collect()
+    pub fn declared(&self) -> Vec<RepoKey> {
+        self.repo.iter().filter_map(RepoConfig::identity).collect()
     }
 
-    /// GitHub repositories that opted into background history sync.
-    pub fn history_sync_repos(&self) -> impl Iterator<Item = &str> {
+    /// Remote repositories that opted into background history sync.
+    pub fn history_sync_repos(&self) -> impl Iterator<Item = RepoKey> + '_ {
         self.repo
             .iter()
             .filter(|r| r.sync_history)
             .filter_map(RepoConfig::identity)
-            .filter(|identity| !is_local(identity))
+            .filter(|key| !key.is_local())
     }
 
     /// The resolved entries as the sidebar needs them, in config order.
@@ -2956,7 +2967,7 @@ impl Config {
             .iter()
             .filter_map(|r| {
                 r.identity().map(|id| DeclaredRepo {
-                    identity: id.to_string(),
+                    identity: id,
                     name: r.display_name(),
                 })
             })
@@ -2964,11 +2975,11 @@ impl Config {
     }
 
     /// What the sidebar calls an identity: its entry's name, or the
-    /// identity itself when nothing declares it.
-    pub fn display_name(&self, identity: &str) -> String {
+    /// identity's display name when nothing declares it.
+    pub fn display_name(&self, identity: &RepoKey) -> String {
         match self.entry(identity) {
             Some(r) => r.display_name(),
-            None => identity.to_string(),
+            None => identity.display_name().to_owned(),
         }
     }
 
@@ -2981,15 +2992,14 @@ impl Config {
         let mut kept: Vec<RepoConfig> = Vec::new();
         for r in std::mem::take(&mut self.repo) {
             let repeated = r.identity().and_then(|id| {
-                let first = kept
-                    .iter()
-                    .find(|k| k.identity().is_some_and(|kid| same_repo_identity(kid, id)))?;
+                let first = kept.iter().find(|k| k.identity().as_ref() == Some(&id))?;
                 Some((id, first))
             });
             match repeated {
                 Some((id, first)) => warnings.push(format!(
-                    "config.toml: {} is {id}, which {} already declares; the later entry was skipped",
+                    "config.toml: {} is {}, which {} already declares; the later entry was skipped",
                     r.label(),
+                    id.display_name(),
                     first.label()
                 )),
                 None => kept.push(r),
@@ -2998,20 +3008,49 @@ impl Config {
         self.repo = kept;
     }
 
-    pub fn entry(&self, identity: impl AsRef<str>) -> Option<&RepoConfig> {
-        let key = RepoKey::parse_identity(identity.as_ref()).ok()?;
+    pub fn entry(&self, identity: &RepoKey) -> Option<&RepoConfig> {
         self.repo
             .iter()
-            .find(|r| r.repo_key(self).as_ref() == Some(&key))
+            .find(|r| r.repo_key(self).as_ref() == Some(identity))
     }
 }
 
-/// Compare legacy public GitHub slugs and host-qualified repository identities.
-pub fn same_repo_identity(a: &str, b: &str) -> bool {
-    RepoKey::parse_identity(a)
-        .ok()
-        .zip(RepoKey::parse_identity(b).ok())
-        .is_some_and(|(a, b)| a == b)
+fn host_specs_from_providers(
+    providers: &BTreeMap<String, ForgeProviderConfig>,
+    github_host: Option<&str>,
+) -> Vec<HostSpec> {
+    let mut specs = Vec::new();
+    let mut push_host = |host: &str, kind: ForgeKind| {
+        let nested = matches!(kind, ForgeKind::GitLab);
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|s: &&mut HostSpec| s.host.eq_ignore_ascii_case(host))
+        {
+            existing.allows_nested_paths |= nested;
+        } else {
+            specs.push(HostSpec::new(host.to_ascii_lowercase(), nested));
+        }
+    };
+    let host_declared = |id: &str, host: &str| {
+        providers.iter().any(|(key, p)| {
+            key.eq_ignore_ascii_case(id) || p.connection.host.eq_ignore_ascii_case(host)
+        })
+    };
+    for provider in providers.values() {
+        push_host(provider.connection.host.trim(), provider.connection.kind);
+    }
+    if !host_declared("github", GITHUB_COM) {
+        push_host(GITHUB_COM, ForgeKind::GitHub);
+    }
+    if let Some(host) = github_host
+        .and_then(|h| RepoKey::normalize_host(h.trim()).ok())
+        .filter(|h| {
+            h != GITHUB_COM && h != crate::id::LOCAL_HOST && !host_declared("github-enterprise", h)
+        })
+    {
+        push_host(&host, ForgeKind::GitHub);
+    }
+    specs
 }
 
 /// Whether a name is `owner/repo`: one slash, something on each side.
@@ -3075,6 +3114,7 @@ impl RawConfig {
         }
         let mut warnings = Vec::new();
         let raw_repos = self.repo;
+        let raw_knowledge = self.knowledge;
         let raw_forge = self.forge;
         if raw_forge.default_provider.is_some() {
             warnings.push(
@@ -3104,7 +3144,7 @@ impl RawConfig {
             clone_root: self.clone_root,
             worktrees_dir: self.worktrees_dir,
             repo: Vec::new(),
-            knowledge: self.knowledge,
+            knowledge: Vec::new(),
             work: self.work,
             prompts: self.prompts,
             lsp: self.lsp,
@@ -3130,21 +3170,33 @@ impl RawConfig {
                 entry.adapter
             ));
         }
+        let hosts = config.host_specs();
         let mut seen = std::collections::HashSet::new();
-        config.knowledge.retain(|source| {
-            let problem = source.validate().err().or_else(|| {
-                (!seen.insert(source.dir.clone())).then(|| "the directory appears twice".into())
-            });
-            if let Some(problem) = problem {
-                warnings.push(format!(
+        for raw in raw_knowledge {
+            let result = validate_knowledge_dir(&raw.dir)
+                .and_then(|()| {
+                    raw.repos
+                        .as_deref()
+                        .map(|repos| validate_knowledge_repos(repos, &hosts))
+                        .transpose()
+                })
+                .and_then(|repos| {
+                    if !seen.insert(raw.dir.clone()) {
+                        return Err("the directory appears twice".into());
+                    }
+                    Ok(KnowledgeSource {
+                        dir: raw.dir.clone(),
+                        repos,
+                    })
+                });
+            match result {
+                Ok(source) => config.knowledge.push(source),
+                Err(problem) => warnings.push(format!(
                     "config.toml: [[knowledge]] dir = {:?} was skipped: {problem}",
-                    source.dir
-                ));
-                false
-            } else {
-                true
+                    raw.dir
+                )),
             }
-        });
+        }
         warnings.extend(config.display.keep_in_range());
         if config.work.approvals == Approvals::Never {
             config.work.approvals = Approvals::Auto;
@@ -3556,7 +3608,10 @@ fn validate_repo_entry(
     }
     if let Some(github) = &r.github {
         match RepoKey::github(github) {
-            Ok(key) => r.github = Some(key.path().to_owned()),
+            Ok(key) => {
+                r.github = Some(key.path().to_owned());
+                r.identity = Some(key);
+            }
             Err(error) => {
                 warnings.push(format!("config.toml: {} was skipped: {error}", r.label()));
                 return;
@@ -3583,7 +3638,7 @@ fn validate_repo_entry(
             }
             match RepoKey::new(&forge.connection.host, path) {
                 Ok(key) => {
-                    r.identity = Some(key.legacy_full_name());
+                    r.identity = Some(key.clone());
                     r.forge = Some(forge.id.as_str().to_owned());
                     r.path = Some(key.path().to_owned());
                 }
@@ -3623,11 +3678,10 @@ fn validate_repo_entry(
         };
         warnings.push(format!("config.toml: {} {reason}; {action}", r.label()));
     }
-    if let Some(first) = kept.iter().find(|k| {
-        k.identity()
-            .zip(r.identity())
-            .is_some_and(|(a, b)| same_repo_identity(a, b))
-    }) {
+    if let Some(first) = kept
+        .iter()
+        .find(|k| k.identity().zip(r.identity()).is_some_and(|(a, b)| a == b))
+    {
         warnings.push(format!(
             "config.toml: {} repeats {}; the later entry was skipped",
             r.label(),
@@ -3742,10 +3796,7 @@ host = "gl.internal"
         let saved = std::fs::read_to_string(&config).unwrap();
         let parsed = Config::parse(&saved).unwrap();
         assert_eq!(parsed.forge_for_repo(&key).unwrap().id, work);
-        assert_eq!(
-            parsed.entry(key.as_str()).unwrap().root_path(),
-            Some(root.clone())
-        );
+        assert_eq!(parsed.entry(&key).unwrap().root_path(), Some(root.clone()));
         let other = RepoKey::new("another.host", key.path()).unwrap();
         assert!(append_routed_repo(&config, &root, Some((&work, &other))).is_err());
         assert!(append_routed_repo(&config, &root, Some((&work, &key))).is_err());
@@ -3793,13 +3844,35 @@ repos = ["*"]
             panic!("{:?}", config.knowledge);
         };
         assert_eq!(discord.dir, Path::new("discord/slatedb"));
-        assert!(discord.applies_to("slatedb/slatedb"));
-        assert!(discord.applies_to("github.com/SLATEDB/slatedb"));
-        assert!(!discord.applies_to("git.example/SlateDB/SlateDB"));
-        assert!(discord.applies_to("local/widgets"));
-        assert!(!discord.applies_to("perch-code/perch"));
-        assert!(notes.applies_to("perch-code/perch"));
-        assert!(!disabled.applies_to("perch-code/perch"));
+        assert!(discord.applies_to(&RepoKey::github("slatedb/slatedb").unwrap()));
+        assert!(discord.applies_to(&RepoKey::new("github.com", "SLATEDB/slatedb").unwrap()));
+        assert!(!discord.applies_to(&RepoKey::new("git.example", "SlateDB/SlateDB").unwrap()));
+        assert!(discord.applies_to(&RepoKey::local("widgets").unwrap()));
+        assert!(!discord.applies_to(&RepoKey::github("perch-code/perch").unwrap()));
+        assert!(notes.applies_to(&RepoKey::github("perch-code/perch").unwrap()));
+        assert!(!disabled.applies_to(&RepoKey::github("perch-code/perch").unwrap()));
+
+        // Host-aware knowledge repos resolve GitLab paths when configured and reject unknown hosts.
+        let gl = Config::parse_text_loaded(
+            r#"
+[forge.providers.lab]
+kind = "gitlab"
+host = "gitlab.example"
+
+[[knowledge]]
+dir = "nested"
+repos = ["gitlab.example/team/sub/project"]
+
+[[knowledge]]
+dir = "unconfigured-nested"
+repos = ["group/sub/project"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(gl.warnings.len(), 1, "{:?}", gl.warnings);
+        assert_eq!(gl.config.knowledge.len(), 1);
+        assert!(gl.config.knowledge[0]
+            .applies_to(&RepoKey::new("gitlab.example", "team/sub/project").unwrap()));
     }
 
     /// A command spelled out is run as given. With none, or an empty one,
@@ -3873,7 +3946,13 @@ repos = ["*"]
             "# mine\npoll_interval_secs = 30\n\n[[repo]]\ngithub = \"a/one\"\n\n# about two\n[[repo]]\ngithub = \"a/two\"\n\n[agent]\nmodel = \"opus\"\n"
         );
         let config = Config::parse(&left).unwrap();
-        assert_eq!(config.declared(), ["a/one", "a/two"]);
+        assert_eq!(
+            config.declared(),
+            [
+                RepoKey::github("a/one").unwrap(),
+                RepoKey::github("a/two").unwrap(),
+            ]
+        );
         assert_eq!(config.agent.model, "opus");
 
         // Gone already: nothing reads as it, and the file is left alone.
@@ -3935,13 +4014,16 @@ repos = ["*"]
         std::fs::write(&path, text).unwrap();
         // Both would show as "x", so only alice/x loads.
         let config = Config::parse(text).unwrap();
-        assert_eq!(config.declared(), ["alice/x"]);
+        assert_eq!(config.declared(), [RepoKey::github("alice/x").unwrap()]);
         let alice = config.repo[0].clone();
 
         assert!(remove_repo(&path, &alice).unwrap());
         let left = std::fs::read_to_string(&path).unwrap();
         assert_eq!(left, "[[repo]]\ngithub = \"bob/x\"\n");
-        assert_eq!(Config::parse(&left).unwrap().declared(), ["bob/x"]);
+        assert_eq!(
+            Config::parse(&left).unwrap().declared(),
+            [RepoKey::github("bob/x").unwrap()]
+        );
     }
 
     #[cfg(unix)]
@@ -3985,13 +4067,26 @@ repos = ["*"]
             "[work]\napprovals = \"ask\"\n\n[[repo]]\ngithub = \"a/one\"\n[repo.work]\napprovals = \"never\"\n\n[[repo]]\ngithub = \"a/two\"\n",
         )
         .unwrap();
-        assert_eq!(config.approvals_for("a/one"), Approvals::Never);
-        assert_eq!(config.approvals_for("A/One"), Approvals::Never);
-        assert_eq!(config.approvals_for("a/two"), Approvals::Ask);
-        assert_eq!(config.approvals_for("a/undeclared"), Approvals::Ask);
+        assert_eq!(
+            config.approvals_for(&RepoKey::github("a/one").unwrap()),
+            Approvals::Never
+        );
+        assert_eq!(
+            config.approvals_for(&RepoKey::github("A/One").unwrap()),
+            Approvals::Never
+        );
+        assert_eq!(
+            config.approvals_for(&RepoKey::github("a/two").unwrap()),
+            Approvals::Ask
+        );
+        assert_eq!(
+            config.approvals_for(&RepoKey::github("a/undeclared").unwrap()),
+            Approvals::Ask
+        );
         let table = config.approvals_table();
         for repo in ["a/one", "A/One", "a/two", "a/undeclared"] {
-            assert_eq!(table.for_repo(repo), config.approvals_for(repo), "{repo}");
+            let key = RepoKey::github(repo).unwrap();
+            assert_eq!(table.for_repo(&key), config.approvals_for(&key), "{repo}");
         }
         assert!(warnings.is_empty(), "{warnings:?}");
 
@@ -4009,13 +4104,13 @@ repos = ["*"]
             "[[repo]]\ngithub = \"a/one\"\n[repo.lsp]\ntrust = true\n\n[[repo]]\ngithub = \"a/two\"\n[repo.work]\ntrust = true\n",
         )
         .unwrap();
-        assert!(config.lsp_trusted("a/one"));
-        assert!(config.lsp_trusted("A/One"));
+        assert!(config.lsp_trusted(&RepoKey::github("a/one").unwrap()));
+        assert!(config.lsp_trusted(&RepoKey::github("A/One").unwrap()));
         assert!(
-            !config.lsp_trusted("a/two"),
+            !config.lsp_trusted(&RepoKey::github("a/two").unwrap()),
             "[repo.work] trust is for agents"
         );
-        assert!(!config.lsp_trusted("a/undeclared"));
+        assert!(!config.lsp_trusted(&RepoKey::github("a/undeclared").unwrap()));
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -4337,17 +4432,19 @@ network = ["index.crates.io"]
         )
         .unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(c.declared(), vec!["slatedb/slatedb", "slatedb/slatedb-go"]);
-        assert!(c.is_declared("slatedb/slatedb-go"));
+        assert_eq!(
+            c.declared(),
+            vec![
+                RepoKey::github("slatedb/slatedb").unwrap(),
+                RepoKey::github("slatedb/slatedb-go").unwrap(),
+            ]
+        );
+        assert!(c.is_declared(&RepoKey::github("slatedb/slatedb-go").unwrap()));
         assert!(
-            c.is_declared("SlateDB/SlateDB"),
+            c.is_declared(&RepoKey::github("SlateDB/SlateDB").unwrap()),
             "the identity is an identity, not a spelling"
         );
-        assert!(
-            !c.is_declared("slatedb"),
-            "the whole owner/repo, not a part of it"
-        );
-        assert!(!c.is_declared("criccomini/perch"));
+        assert!(!c.is_declared(&RepoKey::github("criccomini/perch").unwrap()));
         assert!(
             c.repo.iter().all(RepoConfig::is_resolved),
             "github is the identity, nothing to wait for"
@@ -4375,11 +4472,20 @@ network = ["index.crates.io"]
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(c.repo[0].root_path(), Some(home_dir().join("Code/perch")));
         assert_eq!(c.repo[0].base.as_deref(), Some("trunk"));
-        assert_eq!(c.root_for("Criccomini/Perch"), c.repo[0].root_path());
+        assert_eq!(
+            c.root_for(&RepoKey::github("Criccomini/Perch").unwrap()),
+            c.repo[0].root_path()
+        );
         assert_eq!(c.repo[1].root, None);
         assert_eq!(c.repo[1].base, None);
-        assert_eq!(c.root_for("slatedb/slatedb"), None);
-        assert_eq!(c.root_for("nobody/declared"), None);
+        assert_eq!(
+            c.root_for(&RepoKey::github("slatedb/slatedb").unwrap()),
+            None
+        );
+        assert_eq!(
+            c.root_for(&RepoKey::github("nobody/declared").unwrap()),
+            None
+        );
     }
 
     #[test]
@@ -4448,11 +4554,11 @@ network = ["index.crates.io"]
             c.declared_repos(),
             vec![
                 DeclaredRepo {
-                    identity: "slatedb/slatedb".into(),
+                    identity: RepoKey::github("slatedb/slatedb").unwrap(),
                     name: "slatedb".into()
                 },
                 DeclaredRepo {
-                    identity: "criccomini/perch".into(),
+                    identity: RepoKey::github("criccomini/perch").unwrap(),
                     name: "Perch".into()
                 },
             ]
@@ -4509,44 +4615,44 @@ network = ["index.crates.io"]
         assert_eq!(c.repo[1].identity(), None);
         assert_eq!(
             c.declared(),
-            vec!["slatedb/slatedb"],
+            vec![RepoKey::github("slatedb/slatedb").unwrap()],
             "not declared until the scan says what it is"
         );
-        assert!(!c.is_declared("local/notes"));
-        assert_eq!(c.root_for("local/notes"), None);
+        let local_notes = RepoKey::local("notes").unwrap();
+        let perch = RepoKey::github("criccomini/perch").unwrap();
+        let slatedb = RepoKey::github("slatedb/slatedb").unwrap();
+        assert!(!c.is_declared(&local_notes));
+        assert_eq!(c.root_for(&local_notes), None);
 
         c.repo[1].resolve(None);
-        assert_eq!(c.repo[1].identity(), Some("local/notes"));
-        assert!(is_local(c.repo[1].identity().unwrap()));
-        c.repo[2].resolve(Some("criccomini/perch".into()));
-        assert_eq!(c.repo[2].identity(), Some("criccomini/perch"));
+        assert_eq!(c.repo[1].identity(), Some(local_notes.clone()));
+        assert!(c.repo[1].identity().unwrap().is_local());
+        c.repo[2].resolve(Some(perch.clone()));
+        assert_eq!(c.repo[2].identity(), Some(perch.clone()));
         assert!(c.repo.iter().all(RepoConfig::is_resolved));
         assert_eq!(
             c.declared(),
-            vec!["slatedb/slatedb", "local/notes", "criccomini/perch"]
+            vec![slatedb.clone(), local_notes.clone(), perch.clone()]
         );
-        assert!(c.is_declared("Local/Notes"));
+        assert!(c.is_declared(&RepoKey::local("Notes").unwrap()));
         assert_eq!(
-            c.root_for("local/notes"),
+            c.root_for(&local_notes),
             Some(home_dir().join("Code/notes"))
         );
-        assert_eq!(
-            c.root_for("criccomini/perch"),
-            Some(home_dir().join("Code/perch"))
-        );
+        assert_eq!(c.root_for(&perch), Some(home_dir().join("Code/perch")));
         assert_eq!(
             c.declared_repos(),
             vec![
                 DeclaredRepo {
-                    identity: "slatedb/slatedb".into(),
+                    identity: slatedb,
                     name: "slatedb".into()
                 },
                 DeclaredRepo {
-                    identity: "local/notes".into(),
+                    identity: local_notes,
                     name: "notes".into()
                 },
                 DeclaredRepo {
-                    identity: "criccomini/perch".into(),
+                    identity: perch,
                     name: "perch".into()
                 },
             ]
@@ -4572,12 +4678,16 @@ network = ["index.crates.io"]
         )
         .unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        c.repo[1].resolve(Some("SlateDB/slatedb".into()));
+        c.repo[1].resolve(Some(RepoKey::github("SlateDB/slatedb").unwrap()));
         c.repo[2].resolve(None);
         c.drop_repeated_identities(&mut warnings);
-        assert_eq!(c.declared(), vec!["slatedb/slatedb", "local/notes"]);
+        let slatedb = RepoKey::github("slatedb/slatedb").unwrap();
         assert_eq!(
-            c.root_for("slatedb/slatedb"),
+            c.declared(),
+            vec![slatedb.clone(), RepoKey::local("notes").unwrap()]
+        );
+        assert_eq!(
+            c.root_for(&slatedb),
             None,
             "the first entry's root, which it has none of"
         );
@@ -4616,12 +4726,21 @@ network = ["index.crates.io"]
         )
         .unwrap();
         c.repo[2].resolve(None);
-        assert_eq!(c.display_name("slatedb/slatedb"), "SlateDB");
-        assert_eq!(c.display_name("SLATEDB/SLATEDB"), "SlateDB");
-        assert_eq!(c.display_name("criccomini/perch"), "perch");
-        assert_eq!(c.display_name("Local/Notes"), "notes");
         assert_eq!(
-            c.display_name("nobody/declared"),
+            c.display_name(&RepoKey::github("slatedb/slatedb").unwrap()),
+            "SlateDB"
+        );
+        assert_eq!(
+            c.display_name(&RepoKey::github("SLATEDB/SLATEDB").unwrap()),
+            "SlateDB"
+        );
+        assert_eq!(
+            c.display_name(&RepoKey::github("criccomini/perch").unwrap()),
+            "perch"
+        );
+        assert_eq!(c.display_name(&RepoKey::local("Notes").unwrap()), "notes");
+        assert_eq!(
+            c.display_name(&RepoKey::github("nobody/declared").unwrap()),
             "nobody/declared",
             "an undeclared identity is its own name"
         );
@@ -4756,7 +4875,7 @@ network = ["index.crates.io"]
         .unwrap();
         assert_eq!(
             c.declared(),
-            vec!["slatedb/slatedb"],
+            vec![RepoKey::github("slatedb/slatedb").unwrap()],
             "the rest of the file loads"
         );
         assert_eq!(warnings.len(), 3);
@@ -4803,7 +4922,10 @@ network = ["index.crates.io"]
         .unwrap();
         assert_eq!(
             c.declared(),
-            vec!["slatedb/slatedb", "slatedb/slatedb-go"],
+            vec![
+                RepoKey::github("slatedb/slatedb").unwrap(),
+                RepoKey::github("slatedb/slatedb-go").unwrap(),
+            ],
             "the first spelling, once"
         );
         assert_eq!(
@@ -4813,7 +4935,7 @@ network = ["index.crates.io"]
         );
         assert_eq!(c.repo[1].root, None);
         assert_eq!(
-            c.root_for("SLATEDB/SLATEDB"),
+            c.root_for(&RepoKey::github("SLATEDB/SLATEDB").unwrap()),
             Some(home_dir().join("Code/slatedb"))
         );
         assert_eq!(warnings.len(), 2);
@@ -4863,7 +4985,10 @@ network = ["index.crates.io"]
         .unwrap();
         assert_eq!(
             c.declared(),
-            vec!["slatedb/slatedb", "criccomini/slatedb"],
+            vec![
+                RepoKey::github("slatedb/slatedb").unwrap(),
+                RepoKey::github("criccomini/slatedb").unwrap(),
+            ],
             "the first to claim a name keeps it; the last entry's github repeats nothing kept, and its name is its own"
         );
         assert_eq!(
@@ -4871,7 +4996,10 @@ network = ["index.crates.io"]
             2,
             "the root-only entry went too, not just the GitHub ones"
         );
-        assert_eq!(c.display_name("criccomini/slatedb"), "my slatedb");
+        assert_eq!(
+            c.display_name(&RepoKey::github("criccomini/slatedb").unwrap()),
+            "my slatedb"
+        );
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(
             warnings[0].contains("[[repo]] github = \"criccomini/slatedb\" and [[repo]] github = \"slatedb/slatedb\""),
@@ -4924,7 +5052,10 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert_eq!(c.declared(), vec!["slatedb/slatedb"]);
+        assert_eq!(
+            c.declared(),
+            vec![RepoKey::github("slatedb/slatedb").unwrap()]
+        );
         assert_eq!(warnings.len(), 2);
         assert!(
             warnings[0].contains("[[repo]] github = \"local/notes\" has the owner local"),
@@ -4967,7 +5098,10 @@ network = ["index.crates.io"]
             "#,
         )
         .unwrap();
-        assert_eq!(c.declared(), vec!["slatedb/slatedb"]);
+        assert_eq!(
+            c.declared(),
+            vec![RepoKey::github("slatedb/slatedb").unwrap()]
+        );
         assert_eq!(c.repo.len(), 1);
         assert_eq!(warnings.len(), 2);
         assert!(
@@ -5011,7 +5145,10 @@ network = ["index.crates.io"]
         .unwrap();
         assert_eq!(
             c.declared(),
-            vec!["slatedb/slatedb", "criccomini/perch"],
+            vec![
+                RepoKey::github("slatedb/slatedb").unwrap(),
+                RepoKey::github("criccomini/perch").unwrap(),
+            ],
             "declared still lists it"
         );
         assert_eq!(c.repo[0].github.as_deref(), Some("slatedb/slatedb"));
@@ -5021,7 +5158,7 @@ network = ["index.crates.io"]
         );
         assert_eq!(c.repo[0].display_name(), "slatedb");
         assert_eq!(
-            c.root_for("slatedb/slatedb"),
+            c.root_for(&RepoKey::github("slatedb/slatedb").unwrap()),
             Some(home_dir().join("Code/slatedb"))
         );
         assert_eq!(
@@ -5097,12 +5234,15 @@ identity = "someone/else"
             .codex
             .efforts
             .insert("gpt".into(), vec!["low".into()]);
-        found.repo[0].resolve(Some("me/notes".into()));
+        found.repo[0].resolve(Some(RepoKey::github("me/notes").unwrap()));
         let wire = found.to_client_config();
         let back: ClientConfig =
             serde_json::from_value(serde_json::to_value(&wire).unwrap()).unwrap();
         assert_eq!(back.agent.codex.efforts, found.agent.codex.efforts);
-        assert_eq!(back.repo[0].identity(), Some("me/notes"));
+        assert_eq!(
+            back.repo[0].identity(),
+            Some(RepoKey::github("me/notes").unwrap())
+        );
     }
 
     #[test]
@@ -5190,7 +5330,13 @@ identity = "someone/else"
         assert_eq!(config.repo[0].display_name(), "blob-gateway-worker");
         assert_eq!(
             config.repo[0].identity(),
-            Some("gitlab.internal.example/org/storage/r2/blob-gateway-worker")
+            Some(
+                RepoKey::new(
+                    "gitlab.internal.example",
+                    "org/storage/r2/blob-gateway-worker"
+                )
+                .unwrap()
+            )
         );
         assert_eq!(
             config.repo[0].repo_key(&config),
@@ -5236,24 +5382,30 @@ identity = "someone/else"
                 "[[repo]]\n{declaration}\nroot='/project'\nname='Project'\n[repo.work]\napprovals='ask'\n[repo.lsp]\ntrust=true"
             )).unwrap();
             let table = config.approvals_table();
-            for identity in ["team/project", "GITHUB.COM/TEAM/Project"] {
-                assert!(config.is_declared(identity));
-                assert_eq!(config.display_name(identity), "Project");
-                assert_eq!(config.approvals_for(identity), Approvals::Ask);
-                assert_eq!(table.for_repo(identity), Approvals::Ask);
-                assert!(config.lsp_trusted(identity));
-                assert_eq!(config.root_for(identity), Some("/project".into()));
+            for identity in [
+                RepoKey::github("team/project").unwrap(),
+                RepoKey::new("GITHUB.COM", "TEAM/Project").unwrap(),
+            ] {
+                assert!(config.is_declared(&identity));
+                assert_eq!(config.display_name(&identity), "Project");
+                assert_eq!(config.approvals_for(&identity), Approvals::Ask);
+                assert_eq!(table.for_repo(&identity), Approvals::Ask);
+                assert!(config.lsp_trusted(&identity));
+                assert_eq!(config.root_for(&identity), Some("/project".into()));
             }
-            assert!(!config.is_declared("ghe.example/Team/Project"));
+            assert!(!config.is_declared(&RepoKey::new("ghe.example", "Team/Project").unwrap()));
             let mut discovered = RepoConfig {
                 root: Some("/second".into()),
                 ..Default::default()
             };
-            discovered.resolve(Some("github.com/team/project".into()));
+            discovered.resolve(Some(RepoKey::github("team/project").unwrap()));
             config.repo.push(discovered);
             let mut warnings = Vec::new();
             config.drop_repeated_identities(&mut warnings);
-            assert_eq!(config.declared(), ["Team/Project"]);
+            assert_eq!(
+                config.declared(),
+                [RepoKey::github("Team/Project").unwrap()]
+            );
         }
 
         let LoadedConfig {
@@ -5265,9 +5417,12 @@ identity = "someone/else"
 
         let old = ApprovalsTable {
             default: Approvals::Auto,
-            repos: [("github.com/a/b".into(), Approvals::Ask)].into(),
+            repos: [(RepoKey::github("a/b").unwrap(), Approvals::Ask)].into(),
         };
-        assert_eq!(old.for_repo("A/B"), Approvals::Ask);
+        assert_eq!(
+            old.for_repo(&RepoKey::github("A/B").unwrap()),
+            Approvals::Ask
+        );
     }
 
     #[test]
@@ -5293,15 +5448,22 @@ identity = "someone/else"
         config.drop_repeated_identities(&mut warnings);
         assert_eq!(
             config.declared(),
-            ["local/My Repo.git", "local/My Repo", "local/Équipe #1"]
+            [
+                RepoKey::local("My Repo.git").unwrap(),
+                RepoKey::local("My Repo").unwrap(),
+                RepoKey::local("Équipe #1").unwrap(),
+            ]
         );
         assert_eq!(
-            config.root_for("LOCAL/my repo.GIT"),
+            config.root_for(&RepoKey::local("my repo.GIT").unwrap()),
             Some("/work/My Repo.git".into())
         );
-        assert!(config.lsp_trusted("local/my repo.git"));
-        assert!(!config.lsp_trusted("local/my repo"));
-        assert_eq!(config.display_name("local/Équipe #1"), "Équipe #1");
+        assert!(config.lsp_trusted(&RepoKey::local("my repo.git").unwrap()));
+        assert!(!config.lsp_trusted(&RepoKey::local("my repo").unwrap()));
+        assert_eq!(
+            config.display_name(&RepoKey::local("Équipe #1").unwrap()),
+            "Équipe #1"
+        );
         assert_ne!(
             config.repo[0].repo_key(&config),
             config.repo[1].repo_key(&config)
@@ -5326,7 +5488,7 @@ identity = "someone/else"
                 "{bad:?}"
             );
             config.repo[0].resolve(None);
-            assert_eq!(config.declared(), ["local/Notes"]);
+            assert_eq!(config.declared(), [RepoKey::local("Notes").unwrap()]);
         }
 
         let LoadedConfig {
@@ -5336,8 +5498,9 @@ identity = "someone/else"
         assert!(warnings.iter().any(|w| w.contains("set name")));
         config.repo[0].resolve(None);
         assert!(config.declared().is_empty());
-        config.repo[0].resolve(Some("ghe.example/Team/Project".into()));
-        assert_eq!(config.declared(), ["ghe.example/Team/Project"]);
+        let ghe = RepoKey::new("ghe.example", "Team/Project").unwrap();
+        config.repo[0].resolve(Some(ghe.clone()));
+        assert_eq!(config.declared(), [ghe]);
         assert_eq!(config.repo[0].display_name(), "Project");
 
         let LoadedConfig {
@@ -5346,7 +5509,10 @@ identity = "someone/else"
         } = Config::parse_loaded("[[repo]]\nroot='/'\nname='Filesystem root'").unwrap();
         named.repo[0].resolve(None);
         assert!(named_warnings.is_empty());
-        assert_eq!(named.declared(), ["local/Filesystem root"]);
+        assert_eq!(
+            named.declared(),
+            [RepoKey::local("Filesystem root").unwrap()]
+        );
     }
 
     #[test]
@@ -5457,21 +5623,16 @@ identity = "someone/else"
             2
         );
         for repo in [
-            "secret/site",
-            "github.com/other/site",
-            "git.example/other/site",
-            "git.example/declared/project",
+            RepoKey::github("secret/site").unwrap(),
+            RepoKey::github("other/site").unwrap(),
+            RepoKey::new("git.example", "other/site").unwrap(),
+            RepoKey::new("git.example", "declared/project").unwrap(),
         ] {
-            assert!(
-                config
-                    .forge_for_repo(&RepoKey::parse_identity(repo).unwrap())
-                    .is_none(),
-                "{repo}"
-            );
+            assert!(config.forge_for_repo(&repo).is_none(), "{repo}");
         }
         assert_eq!(
             config
-                .forge_for_repo(&RepoKey::parse_identity("git.example/public/site").unwrap())
+                .forge_for_repo(&RepoKey::new("git.example", "public/site").unwrap())
                 .unwrap()
                 .id
                 .as_str(),
@@ -5633,7 +5794,10 @@ identity = "someone/else"
             assert_eq!(warnings.len(), 1, "{repo}");
         }
         let config = Config::parse("[[repo]]\ngithub = 'Org/Repo.GIT'").unwrap();
-        assert_eq!(config.repo[0].identity(), Some("Org/Repo"));
+        assert_eq!(
+            config.repo[0].identity(),
+            Some(RepoKey::github("Org/Repo").unwrap())
+        );
     }
 
     #[test]

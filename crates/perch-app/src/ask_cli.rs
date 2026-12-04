@@ -44,15 +44,15 @@ async fn ask(
     print_only: bool,
 ) -> Result<(), String> {
     use perch_core::config::{data_dir, home_dir};
-    use perch_core::RepoKey;
     use perch_core::Side;
     use perch_git::{Preparer, Store};
 
     let (full_name, number) = target.split_once('#').ok_or("expected owner/repo#number")?;
     let number: u64 = number.parse().map_err(|_| "bad number")?;
-    let id = RepoKey::parse_identity(full_name).map_err(|e| e.to_string())?;
 
     let mut config = perch_engine::repos::load_resolved_async().await;
+    let id = perch_core::parse_user_repo_input(full_name, &config.host_specs())
+        .map_err(|e| e.to_string())?;
     let hard_scrub = config.forge_token_env();
     for problem in discover_with_scrub(&mut config.agent, &hard_scrub).await {
         eprintln!("note: {problem}");
@@ -217,7 +217,7 @@ async fn ask(
     let backend = backend_for(&config.agent, &config.agent.model);
     let mut read_dirs = vec![perch_engine::context::root(&root)];
     let (knowledge_dir, external_knowledge_dirs) = {
-        let repo = id.legacy_full_name();
+        let repo = id.clone();
         let kind = if pr.is_some() {
             perch_core::ItemKind::PullRequest
         } else {

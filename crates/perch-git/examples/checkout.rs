@@ -5,7 +5,6 @@
 use std::time::Duration;
 
 use perch_core::Config;
-use perch_core::RepoKey;
 use perch_git::{diff, Preparer, Step, Store};
 
 #[tokio::main]
@@ -17,9 +16,8 @@ async fn main() -> anyhow::Result<()> {
         .split_once('#')
         .ok_or_else(|| anyhow::anyhow!("expected owner/repo#number"))?;
     let number: u64 = number.parse()?;
-    let id = RepoKey::parse_identity(full_name)?;
-
     let config = Config::load();
+    let id = perch_core::parse_user_repo_input(full_name, &config.host_specs())?;
     // Ask the configured GitHub CLI for the PR's actual base, which can
     // differ from the repository's default branch.
     let repo = id.display_name();

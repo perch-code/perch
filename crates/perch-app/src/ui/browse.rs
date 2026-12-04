@@ -124,9 +124,11 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             }),
         Label::derived(move || {
             if query.get().is_none() {
-                let local = state
-                    .item_filters
-                    .with(|f| f.repository.as_deref().is_some_and(perch_core::is_local));
+                let local = state.item_filters.with(|f| {
+                    f.repository
+                        .as_ref()
+                        .is_some_and(perch_core::RepoKey::is_local)
+                });
                 return if local {
                     "No forge repository to search"
                 } else {
@@ -442,7 +444,7 @@ mod tests {
         state.sidebar_width.set(theme::SIDEBAR_MIN_WIDTH);
         state.now.set("2026-09-20T12:00:00Z".parse().unwrap());
         state.repos.set(vec![DeclaredRepo {
-            identity: "a/b".into(),
+            identity: "a/b".parse().unwrap(),
             name: "b".into(),
         }]);
         state.item_filters.update(|f| {
@@ -518,7 +520,9 @@ mod tests {
         );
 
         // A repository that is not on GitHub has nothing to search.
-        crate::ui::sidebar::set_filters(state, |f| f.repository = Some("local/notes".into()));
+        crate::ui::sidebar::set_filters(state, |f| {
+            f.repository = Some("local/notes".parse().unwrap())
+        });
         repaint(&mut harness);
         assert!(searches(&mut commands).is_empty());
         assert!(find(harness.root_id(), "No forge repository to search").is_some());

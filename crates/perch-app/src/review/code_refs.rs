@@ -744,7 +744,7 @@ impl Refs {
         let link = Some(url.clone());
         let preview = Some(Preview::Commit {
             state: Rc::new(state),
-            repo: repo.display_name().to_owned(),
+            repo,
             sha: sha.clone(),
             url: Some(url.clone()),
         });

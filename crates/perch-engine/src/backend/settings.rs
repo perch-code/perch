@@ -507,7 +507,7 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Loade
     let untrusted = before.repo.iter().any(|r| {
         r.lsp.trust
             && r.identity()
-                .is_some_and(|identity| !running.lsp_trusted(identity))
+                .is_some_and(|identity| !running.lsp_trusted(&identity))
     });
     // A root's identity is read off its remotes on the hosts, and its
     // branches with it; a root added, moved or given another base has
@@ -542,17 +542,13 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Loade
 
 /// What a scan of the roots reads off the config: each repository's
 /// identity, root and base.
-fn scanned(config: &Config) -> BTreeSet<(Option<String>, Option<PathBuf>, Option<String>)> {
+fn scanned(
+    config: &Config,
+) -> BTreeSet<(Option<perch_core::RepoKey>, Option<PathBuf>, Option<String>)> {
     config
         .repo
         .iter()
-        .map(|r| {
-            (
-                r.identity().map(str::to_lowercase),
-                r.root_path(),
-                r.base.clone(),
-            )
-        })
+        .map(|r| (r.identity(), r.root_path(), r.base.clone()))
         .collect()
 }
 

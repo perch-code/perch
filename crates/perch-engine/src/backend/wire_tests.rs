@@ -76,7 +76,9 @@ fn commands_cross_the_wire_whole() {
             id: "i".into(),
             name: Some("mine".into()),
         },
-        Command::RevokeGrants { repo: "a/b".into() },
+        Command::RevokeGrants {
+            repo: "a/b".parse().unwrap(),
+        },
         Command::WantGitHubPreview {
             key: "subject:a/b#7".into(),
             target: perch_forge::preview::Target::Subject {
@@ -282,7 +284,7 @@ fn what_discovery_found_reaches_a_window_across_the_wire() {
         .codex
         .efforts
         .insert("gpt".into(), vec!["low".into(), "high".into()]);
-    config.repo[0].resolve(Some("me/notes".into()));
+    config.repo[0].resolve(Some("me/notes".parse().unwrap()));
     let event = Event::AgentConfig(config.agent.redacted_for_wire());
     let wire_json = serde_json::to_string(&event).unwrap();
     for secret in [
@@ -305,7 +307,27 @@ fn what_discovery_found_reaches_a_window_across_the_wire() {
     let Event::Repos(repos) = round_trip(&Event::Repos(config.declared_repos())) else {
         panic!("not repos");
     };
-    assert_eq!(repos[0].identity, "me/notes");
+    assert_eq!(repos[0].identity, "me/notes".parse().unwrap());
+}
+
+#[test]
+fn mixed_case_repokey_survives_event_repos_wire_round_trip() {
+    let declared = vec![
+        perch_core::DeclaredRepo {
+            identity: perch_core::RepoKey::new("GitLab.Example", "Team/Sub/App").unwrap(),
+            name: "App".into(),
+        },
+        perch_core::DeclaredRepo {
+            identity: perch_core::RepoKey::github("Acme/Widgets").unwrap(),
+            name: "Widgets".into(),
+        },
+    ];
+    let Event::Repos(decoded) = round_trip(&Event::Repos(declared.clone())) else {
+        panic!("not repos");
+    };
+    assert_eq!(decoded, declared);
+    assert_eq!(decoded[0].identity.as_str(), "gitlab.example/Team/Sub/App");
+    assert_eq!(decoded[1].identity.as_str(), "github.com/Acme/Widgets");
 }
 
 #[test]
@@ -501,7 +523,7 @@ fn two_connections_keep_their_own_windows() {
     hub.route(
         3,
         Event::Grants {
-            repo: "r".into(),
+            repo: "a/r".parse().unwrap(),
             grants: Vec::new(),
         },
     );
@@ -514,7 +536,7 @@ fn two_connections_keep_their_own_windows() {
             (1, "a's".into()),
             (1, "Items([])".into()),
             (NO_WINDOW, "Repos([])".into()),
-            (1, "Grants { repo: \"r\", ".into()),
+            (1, "Grants { repo: RepoK".into()),
             (NO_WINDOW, "everyone".into()),
         ]
     );
@@ -525,7 +547,7 @@ fn two_connections_keep_their_own_windows() {
             (NO_WINDOW, "b's home".into()),
             (NO_WINDOW, "Items([])".into()),
             (NO_WINDOW, "Repos([])".into()),
-            (NO_WINDOW, "Grants { repo: \"r\", ".into()),
+            (NO_WINDOW, "Grants { repo: RepoK".into()),
             (NO_WINDOW, "everyone".into()),
             (NO_WINDOW, "Notifications([])".into()),
         ]
@@ -796,18 +818,20 @@ async fn revoke_all_takes_back_a_repository_s_grants_and_says_so() {
     });
     let (client, events) = Backend::in_process(&engine);
     let window = client.open_window();
-    window.revoke_grants("A/B");
+    let ab: perch_core::RepoKey = "A/B".parse().unwrap();
+    let cd: perch_core::RepoKey = "c/d".parse().unwrap();
+    window.revoke_grants(&ab);
     let left = wait(&events, |_, event| match event {
-        Event::Grants { repo, grants } if repo == "A/B" => Some(grants.len()),
+        Event::Grants { repo, grants } if repo == &ab => Some(grants.len()),
         _ => None,
     });
     assert_eq!(left, 0);
     never(&events, |_, event| {
         matches!(event, Event::Grants { .. }).then_some(())
     });
-    window.list_grants("c/d");
+    window.list_grants(&cd);
     let kept = wait(&events, |_, event| match event {
-        Event::Grants { repo, grants } if repo == "c/d" => Some(grants.len()),
+        Event::Grants { repo, grants } if repo == &cd => Some(grants.len()),
         _ => None,
     });
     assert_eq!(kept, 1);

@@ -1856,7 +1856,7 @@ fn access_picker(app: AppState, state: ReviewState, backend: Rc<Backend>) -> imp
             return None;
         }
         let (id, repo) = item()?;
-        Some(app.work_approvals.with(|a| a.for_item(&id, repo.as_str())))
+        Some(app.work_approvals.with(|a| a.for_item(&id, &repo)))
     };
     let face = move || {
         if mode() == RunMode::Ask {
@@ -1888,7 +1888,7 @@ fn access_picker(app: AppState, state: ReviewState, backend: Rc<Backend>) -> imp
         };
         let selected = (!read_only).then(|| {
             app.work_approvals
-                .with_untracked(|a| a.for_item(&id, repo.as_str()))
+                .with_untracked(|a| a.for_item(&id, &repo))
         });
         let agent = state
             .composer
@@ -3453,7 +3453,7 @@ pub(crate) fn live_permission(
             let item = item.as_ref()?;
             Some(
                 app.work_approvals
-                    .with(|a| a.for_item(&item.id, item.repo.as_str())),
+                    .with(|a| a.for_item(&item.id, &item.repo)),
             )
         });
         run.with(|run| run_permission(run, pick))
@@ -4993,7 +4993,7 @@ mod tests {
         }
         assert_eq!(
             app.work_approvals
-                .with(|a| a.for_item("item-1", "acme/repo")),
+                .with(|a| a.for_item("item-1", &"acme/repo".parse().unwrap())),
             perch_core::Approvals::Never
         );
 

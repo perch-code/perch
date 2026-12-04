@@ -4931,7 +4931,7 @@ impl Cache {
 
     pub fn find_item_by_subject(
         &self,
-        repo: impl AsRef<str>,
+        repo: &RepoKey,
         kind: SubjectKind,
         number: u64,
     ) -> Result<Option<Item>, CacheError> {
@@ -4942,7 +4942,7 @@ impl Cache {
                     "SELECT {ITEM_COLUMNS} FROM items
                      WHERE subject_repo = ?1 COLLATE NOCASE AND subject_kind = ?2 AND subject_number = ?3"
                 ),
-                params![canonical_repo(repo)?, kind.column(), number as i64],
+                params![repo.canonical(), kind.column(), number as i64],
                 read_item,
             )
             .optional()?)
@@ -4950,7 +4950,7 @@ impl Cache {
 
     pub fn find_item_by_branch(
         &self,
-        repo: impl AsRef<str>,
+        repo: &RepoKey,
         branch: &str,
     ) -> Result<Option<Item>, CacheError> {
         Ok(self
@@ -4960,7 +4960,7 @@ impl Cache {
                     "SELECT {ITEM_COLUMNS} FROM items
                      WHERE repo_full_name = ?1 COLLATE NOCASE AND branch = ?2"
                 ),
-                params![canonical_repo(repo)?, branch],
+                params![repo.canonical(), branch],
                 read_item,
             )
             .optional()?)
@@ -5598,12 +5598,12 @@ impl Cache {
     }
 
     /// A repository's grants, oldest first.
-    pub fn grants_for(&self, repo: impl AsRef<str>) -> Result<Vec<WorkGrantRecord>, CacheError> {
+    pub fn grants_for(&self, repo: &RepoKey) -> Result<Vec<WorkGrantRecord>, CacheError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, repo, key, label, created_at FROM work_grants
              WHERE repo = ?1 COLLATE NOCASE ORDER BY created_at, id",
         )?;
-        let rows = stmt.query_map(params![canonical_repo(repo)?], |row| {
+        let rows = stmt.query_map(params![repo.canonical()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -5671,25 +5671,31 @@ impl Cache {
 
     /// Whether the reader trusts the language server named `server` on
     /// everything in `repo`.
-    pub fn repo_server_trusted(
-        &self,
-        repo: impl AsRef<str>,
-        server: &str,
-    ) -> Result<bool, CacheError> {
+    pub fn repo_server_trusted(&self, repo: &RepoKey, server: &str) -> Result<bool, CacheError> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM repo_lsp_trust WHERE repo = ?1 AND server = ?2)",
-            params![canonical_repo(repo)?, server],
+            params![repo.canonical(), server],
             |r| r.get(0),
         )?)
     }
 
     /// Every repository and server the reader trusts on everything there,
-    /// as `(canonical repository key, server)`.
-    pub fn repo_server_trust(&self) -> Result<Vec<(String, String)>, CacheError> {
+    /// as `(repository key, server)`.
+    pub fn repo_server_trust(&self) -> Result<Vec<(RepoKey, String)>, CacheError> {
         let mut stmt = self
             .conn
             .prepare("SELECT repo, server FROM repo_lsp_trust ORDER BY repo, server")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            let raw: String = r.get(0)?;
+            let repo = raw.parse::<RepoKey>().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok((repo, r.get(1)?))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -5697,19 +5703,19 @@ impl Cache {
     /// from now on, or stop.
     pub fn set_repo_server_trust(
         &self,
-        repo: impl AsRef<str>,
+        repo: &RepoKey,
         server: &str,
         trusted: bool,
     ) -> Result<(), CacheError> {
         if trusted {
             self.conn.execute(
                 "INSERT OR IGNORE INTO repo_lsp_trust (repo, server) VALUES (?1, ?2)",
-                params![canonical_repo(repo)?, server],
+                params![repo.canonical(), server],
             )?;
         } else {
             self.conn.execute(
                 "DELETE FROM repo_lsp_trust WHERE repo = ?1 AND server = ?2",
-                params![canonical_repo(repo)?, server],
+                params![repo.canonical(), server],
             )?;
         }
         Ok(())
@@ -5808,12 +5814,19 @@ impl Cache {
 
     /// Keep a grant. One the repository already has is left as it is.
     pub fn insert_grant(&self, grant: &WorkGrantRecord) -> Result<(), CacheError> {
+        let canonical = grant
+            .repo
+            .parse::<RepoKey>()
+            .map_err(|error| {
+                CacheError::Corrupt(format!("invalid repository key {:?}: {error}", grant.repo))
+            })?
+            .canonical();
         self.conn.execute(
             "INSERT OR IGNORE INTO work_grants (id, repo, key, label, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 grant.id,
-                canonical_repo(&grant.repo)?,
+                canonical,
                 grant.key,
                 grant.label,
                 grant.created_at.to_string()
@@ -5823,7 +5836,7 @@ impl Cache {
     }
 
     /// Take a grant back. Returns the repository it was on, when it was.
-    pub fn delete_grant(&self, id: &str) -> Result<Option<String>, CacheError> {
+    pub fn delete_grant(&self, id: &str) -> Result<Option<RepoKey>, CacheError> {
         let repo: Option<String> = self
             .conn
             .query_row(
@@ -5834,15 +5847,20 @@ impl Cache {
             .optional()?;
         self.conn
             .execute("DELETE FROM work_grants WHERE id = ?1", params![id])?;
-        Ok(repo)
+        repo.map(|raw| {
+            raw.parse::<RepoKey>().map_err(|error| {
+                CacheError::Corrupt(format!("invalid repository key {raw:?}: {error}"))
+            })
+        })
+        .transpose()
     }
 
     /// Take back every grant a repository has, whatever the case of its
     /// name, as `grants_for` reads them. Returns how many there were.
-    pub fn delete_grants(&self, repo: impl AsRef<str>) -> Result<usize, CacheError> {
+    pub fn delete_grants(&self, repo: &RepoKey) -> Result<usize, CacheError> {
         Ok(self.conn.execute(
             "DELETE FROM work_grants WHERE repo = ?1 COLLATE NOCASE",
-            params![canonical_repo(repo)?],
+            params![repo.canonical()],
         )?)
     }
 
@@ -5961,13 +5979,6 @@ impl ItemColumns {
     }
 }
 
-fn canonical_repo(raw: impl AsRef<str>) -> Result<String, CacheError> {
-    let raw = raw.as_ref();
-    RepoKey::parse_identity(raw)
-        .map(|key| key.canonical())
-        .map_err(|error| CacheError::Corrupt(format!("invalid repository key {raw:?}: {error}")))
-}
-
 fn stamp(s: Option<String>) -> Option<Timestamp> {
     s.and_then(|s| s.parse().ok())
 }
@@ -6022,7 +6033,7 @@ fn read_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     let opened: String = r.get(17)?;
     Ok(Item {
         id: r.get(0)?,
-        repo: RepoKey::parse_identity(&r.get::<_, String>(1)?).map_err(|error| {
+        repo: r.get::<_, String>(1)?.parse::<RepoKey>().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 1,
                 rusqlite::types::Type::Text,
@@ -8276,17 +8287,26 @@ mod tests {
         assert_eq!(c.load_items().unwrap(), vec![i.clone()]);
         assert_eq!(c.load_item(&i.id).unwrap(), Some(i.clone()));
         assert_eq!(
-            c.find_item_by_subject("ACME/widgets", ItemKind::PullRequest, 7)
+            c.find_item_by_subject(
+                &RepoKey::github("ACME/widgets").unwrap(),
+                ItemKind::PullRequest,
+                7
+            )
+            .unwrap(),
+            Some(i.clone())
+        );
+        assert_eq!(
+            c.find_item_by_branch(&RepoKey::github("acme/widgets").unwrap(), "perch/pr-7")
                 .unwrap(),
             Some(i.clone())
         );
         assert_eq!(
-            c.find_item_by_branch("acme/widgets", "perch/pr-7").unwrap(),
-            Some(i.clone())
-        );
-        assert_eq!(
-            c.find_item_by_subject("acme/widgets", ItemKind::Issue, 7)
-                .unwrap(),
+            c.find_item_by_subject(
+                &RepoKey::github("acme/widgets").unwrap(),
+                ItemKind::Issue,
+                7
+            )
+            .unwrap(),
             None
         );
 
@@ -8307,14 +8327,22 @@ mod tests {
         i.subject = Some(ItemSubject::PullRequest(pull_request(7)));
         c.insert_item(&i).unwrap();
         assert_eq!(
-            c.find_item_by_subject("acme/widgets", ItemKind::PullRequest, 7)
-                .unwrap()
-                .map(|i| i.id),
+            c.find_item_by_subject(
+                &RepoKey::github("acme/widgets").unwrap(),
+                ItemKind::PullRequest,
+                7
+            )
+            .unwrap()
+            .map(|i| i.id),
             Some(i.id.clone())
         );
         assert_eq!(
-            c.find_item_by_subject("chris/widgets", ItemKind::PullRequest, 7)
-                .unwrap(),
+            c.find_item_by_subject(
+                &RepoKey::github("chris/widgets").unwrap(),
+                ItemKind::PullRequest,
+                7
+            )
+            .unwrap(),
             None
         );
     }
@@ -8414,7 +8442,7 @@ mod tests {
         c.insert_grant(&grant("g4", "acme/widgets", "commit"))
             .unwrap();
         let keys: Vec<String> = c
-            .grants_for("Local/Notes")
+            .grants_for(&RepoKey::local("Notes").unwrap())
             .unwrap()
             .into_iter()
             .map(|g| g.key)
@@ -8425,10 +8453,15 @@ mod tests {
             "one per key, whatever the case"
         );
         assert_eq!(
-            c.delete_grant("g1").unwrap().as_deref(),
-            Some("local/notes")
+            c.delete_grant("g1").unwrap(),
+            Some(RepoKey::local("notes").unwrap())
         );
-        assert_eq!(c.grants_for("local/notes").unwrap().len(), 1);
+        assert_eq!(
+            c.grants_for(&RepoKey::local("notes").unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(c.delete_grant("gone").unwrap(), None);
     }
 
@@ -8448,10 +8481,25 @@ mod tests {
             .unwrap();
         c.insert_grant(&grant("g3", "acme/widgets", "commit"))
             .unwrap();
-        assert_eq!(c.delete_grants("Local/NOTES").unwrap(), 2, "in any case");
-        assert!(c.grants_for("local/notes").unwrap().is_empty());
-        assert_eq!(c.grants_for("acme/widgets").unwrap().len(), 1);
-        assert_eq!(c.delete_grants("local/notes").unwrap(), 0);
+        assert_eq!(
+            c.delete_grants(&RepoKey::local("NOTES").unwrap()).unwrap(),
+            2,
+            "in any case"
+        );
+        assert!(c
+            .grants_for(&RepoKey::local("notes").unwrap())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            c.grants_for(&RepoKey::github("acme/widgets").unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            c.delete_grants(&RepoKey::local("notes").unwrap()).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -8471,7 +8519,10 @@ mod tests {
                 to: SCHEMA_VERSION
             }
         );
-        assert!(cache.grants_for("a/b").unwrap().is_empty());
+        assert!(cache
+            .grants_for(&RepoKey::github("a/b").unwrap())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -8695,39 +8746,41 @@ mod tests {
     #[test]
     fn a_server_is_trusted_on_a_repository_one_server_at_a_time() {
         let c = Cache::open_in_memory().unwrap();
-        let rust = |repo: &str| c.repo_server_trusted(repo, "rust-analyzer").unwrap();
-        assert!(!rust("slatedb/slatedb"));
+        let rust = |repo: &RepoKey| c.repo_server_trusted(repo, "rust-analyzer").unwrap();
+        let slatedb = RepoKey::github("slatedb/slatedb").unwrap();
+        let mixed = RepoKey::github("SlateDB/SlateDB").unwrap();
+        assert!(!rust(&slatedb));
 
-        c.set_repo_server_trust("slatedb/slatedb", "rust-analyzer", true)
+        c.set_repo_server_trust(&slatedb, "rust-analyzer", true)
             .unwrap();
-        c.set_repo_server_trust("SlateDB/SlateDB", "rust-analyzer", true)
+        c.set_repo_server_trust(&mixed, "rust-analyzer", true)
             .unwrap();
-        assert!(rust("SLATEDB/slatedb"), "in any case");
-        assert!(!rust("slatedb/other"));
         assert!(
-            !c.repo_server_trusted("slatedb/slatedb", "jdtls").unwrap(),
+            rust(&RepoKey::github("SLATEDB/slatedb").unwrap()),
+            "in any case"
+        );
+        assert!(!rust(&RepoKey::github("slatedb/other").unwrap()));
+        assert!(
+            !c.repo_server_trusted(&slatedb, "jdtls").unwrap(),
             "one server"
         );
         assert_eq!(
             c.repo_server_trust().unwrap(),
-            [(
-                "github.com/slatedb/slatedb".to_string(),
-                "rust-analyzer".to_string()
-            )],
+            [(slatedb.clone(), "rust-analyzer".to_string())],
             "each server once per canonical repository"
         );
 
-        c.set_repo_server_trust("slatedb/slatedb", "jdtls", true)
-            .unwrap();
-        c.set_repo_server_trust("SlateDB/slatedb", "rust-analyzer", false)
-            .unwrap();
-        assert!(!rust("slatedb/slatedb"));
+        c.set_repo_server_trust(&slatedb, "jdtls", true).unwrap();
+        c.set_repo_server_trust(
+            &RepoKey::github("SlateDB/slatedb").unwrap(),
+            "rust-analyzer",
+            false,
+        )
+        .unwrap();
+        assert!(!rust(&slatedb));
         assert_eq!(
             c.repo_server_trust().unwrap(),
-            [(
-                "github.com/slatedb/slatedb".to_string(),
-                "jdtls".to_string()
-            )]
+            [(slatedb, "jdtls".to_string())]
         );
     }
 
@@ -8752,8 +8805,9 @@ mod tests {
             }
         );
         assert!(cache.repo_server_trust().unwrap().is_empty());
-        cache.set_repo_server_trust("a/b", "jdtls", true).unwrap();
-        assert!(cache.repo_server_trusted("a/b", "jdtls").unwrap());
+        let ab = RepoKey::github("a/b").unwrap();
+        cache.set_repo_server_trust(&ab, "jdtls", true).unwrap();
+        assert!(cache.repo_server_trusted(&ab, "jdtls").unwrap());
     }
 
     #[test]
