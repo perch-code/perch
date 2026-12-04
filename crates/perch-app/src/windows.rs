@@ -911,8 +911,8 @@ pub struct EnvironmentChoice {
 pub fn environments(state: AppState) -> Vec<EnvironmentChoice> {
     let login = |state: AppState| {
         state
-            .viewer
-            .with_untracked(|viewer| viewer.as_ref().map(|(login, _)| login.clone()))
+            .current_viewer()
+            .map(|v| v.0)
             .filter(|login| !login.is_empty())
     };
     let current = state.place.get_untracked().host();
@@ -1244,9 +1244,14 @@ pub fn want_picture(url: &str, item: Option<&str>) {
 }
 
 /// Ask GitHub who a login is, for every window.
-pub fn want_profile(state: Option<AppState>, login: &str) {
+pub fn want_profile(
+    state: Option<AppState>,
+    login: &str,
+    repo: Option<perch_core::RepoKey>,
+    key: String,
+) {
     if let Some(app) = state.and_then(for_state) {
-        app.backend.want_profile(login);
+        app.backend.want_profile(login, repo, key);
     }
 }
 

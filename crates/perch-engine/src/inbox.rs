@@ -98,27 +98,52 @@ pub fn filter_rows(
     repository: Option<&str>,
     query: &str,
 ) -> Vec<InboxRow> {
+    filter_rows_for(
+        rows,
+        filters,
+        |_| viewer.map(str::to_owned),
+        repository,
+        query,
+    )
+}
+
+/// Resolve the reader on the account that owns each row, including author:@me.
+pub fn filter_rows_for(
+    rows: &[InboxRow],
+    filters: &InboxFilters,
+    mut viewer_for: impl FnMut(&RepoKey) -> Option<String>,
+    repository: Option<&str>,
+    query: &str,
+) -> Vec<InboxRow> {
     let Ok(repository) = repository.map(RepoKey::parse_identity).transpose() else {
         return Vec::new();
     };
-    let search = Search::parse(query, viewer);
+    let search = Search::parse(query);
     let mut out: Vec<InboxRow> = rows
         .iter()
-        .filter(|row| match row {
-            InboxRow::Thread(thread) => {
-                admits_thread(thread, filters, viewer, repository.as_ref(), &search)
-            }
-            InboxRow::Local { activity, item } => {
-                (!filters.unread_only || activity.is_unread())
-                    && matches!(filters.whose, BrowseView::Yours | BrowseView::All)
-                    && repository.as_ref().is_none_or(|key| *key == item.repo)
-                    && filters
-                        .kind
-                        .is_none_or(|kind| item.subject.as_ref().is_some_and(|s| s.kind() == kind))
-                    && filters.state.admits(item.is_closed())
-                    && search.admits_author(viewer.unwrap_or(""))
-                    && (crate::items::matches_query(item, &search.text)
-                        || chip(&activity.event).to_lowercase().contains(&search.text))
+        .filter(|row| {
+            let repo = match row {
+                InboxRow::Thread(t) => &t.repository.key,
+                InboxRow::Local { item, .. } => &item.repo,
+            };
+            let login = viewer_for(repo);
+            let viewer = login.as_deref();
+            match row {
+                InboxRow::Thread(thread) => {
+                    admits_thread(thread, filters, viewer, repository.as_ref(), &search)
+                }
+                InboxRow::Local { activity, item } => {
+                    (!filters.unread_only || activity.is_unread())
+                        && matches!(filters.whose, BrowseView::Yours | BrowseView::All)
+                        && repository.as_ref().is_none_or(|key| *key == item.repo)
+                        && filters.kind.is_none_or(|kind| {
+                            item.subject.as_ref().is_some_and(|s| s.kind() == kind)
+                        })
+                        && filters.state.admits(item.is_closed())
+                        && search.admits_author(viewer.unwrap_or(""), viewer)
+                        && (crate::items::matches_query(item, &search.text)
+                            || chip(&activity.event).to_lowercase().contains(&search.text))
+                }
             }
         })
         .cloned()
@@ -139,13 +164,13 @@ struct Search {
 }
 
 impl Search {
-    fn parse(query: &str, viewer: Option<&str>) -> Self {
+    fn parse(query: &str) -> Self {
         let mut authors = Vec::new();
         let mut text: Vec<&str> = Vec::new();
         let query = query.to_lowercase();
         for word in query.split_whitespace() {
             match word.strip_prefix("author:") {
-                Some("@me") => authors.push(viewer.unwrap_or("@me").to_lowercase()),
+                Some("@me") => authors.push("@me".to_owned()),
                 Some(login) => authors.push(login.trim_start_matches('@').to_string()),
                 None => text.push(word),
             }
@@ -158,9 +183,16 @@ impl Search {
 
     /// Whether `login` opened what an `author:` word asks for. The start
     /// of a login is enough, so the list narrows as it is typed.
-    fn admits_author(&self, login: &str) -> bool {
+    fn admits_author(&self, login: &str, viewer: Option<&str>) -> bool {
         let login = login.to_lowercase();
-        self.authors.is_empty() || self.authors.iter().any(|author| login.starts_with(author))
+        self.authors.is_empty()
+            || self.authors.iter().any(|author| {
+                if author == "@me" {
+                    viewer.is_some_and(|reader| reader.eq_ignore_ascii_case(&login))
+                } else {
+                    login.starts_with(author)
+                }
+            })
     }
 }
 
@@ -196,7 +228,7 @@ fn admits_thread(
             )
         })
         && filters.state.admits(closed(thread))
-        && search.admits_author(author)
+        && search.admits_author(author, viewer)
         && (query.is_empty()
             || thread.subject.title.to_lowercase().contains(query)
             || thread

@@ -56,8 +56,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// commands and events for GitHub links and code links. 19: multi-forge
 /// summaries (`Event::Forges`). 20: repository references carry validated
 /// host-qualified keys in commands, events and domain snapshots. 21: issue
-/// and pull request timelines can carry forge system notes.
-pub const PROTOCOL: u32 = 21;
+/// and pull request timelines can carry forge system notes. 22: Browse pages
+/// carry account-specific continuation cursors and typed subject links.
+pub const PROTOCOL: u32 = 22;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

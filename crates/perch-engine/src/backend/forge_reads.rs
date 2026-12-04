@@ -166,6 +166,20 @@ impl<'a> Reader<'a> {
             .is_some_and(|f| Arc::ptr_eq(&f, &self.forge))
     }
 
+    /// Resolve lazy token and proxy headers before binding a multi-step operation.
+    pub(super) async fn resolve_credentials(
+        &self,
+    ) -> Result<Option<perch_forge::CredentialVersion>, String> {
+        self.forge
+            .git_http_credentials()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !self.current() {
+            return Err("The repository's forge account changed".into());
+        }
+        Ok(self.forge.credential_version())
+    }
+
     /// Repeat a composite read once if credentials rotated between requests.
     pub async fn stable<T, F: Future<Output = Result<T, ForgeError>>>(
         &self,

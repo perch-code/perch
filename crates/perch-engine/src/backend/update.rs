@@ -12,11 +12,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use perch_github::{GitHub, Release, ReleaseAsset};
+use perch_core::{Release, ReleaseAsset};
 use semver::Version;
 
 use super::{Ctx, Event, EventSender};
-use crate::feedback::REPO;
+use crate::feedback::REPO_KEY;
 use crate::update::{self, Checked, UpdateStatus};
 
 /// How long after launch the first look waits: past the token, and past
@@ -36,7 +36,7 @@ const TICK: Duration = Duration::from_secs(15 * 60);
 pub(crate) enum Releases {
     /// Through the engine's GitHub client, with the reader's token, which
     /// may not be there yet: the app's own engine.
-    Token(Arc<dyn Fn() -> Option<Arc<GitHub>> + Send + Sync>),
+    Token(Arc<dyn Fn() -> Option<Arc<dyn perch_forge::Forge>> + Send + Sync>),
     /// With no token, `latest` answering with the release: the app whose
     /// engine is on a host, which holds the token.
     Anonymous { latest: String },
@@ -47,7 +47,7 @@ impl Releases {
     fn of(ctx: &Ctx) -> Releases {
         let ctx = ctx.clone();
         Releases::Token(Arc::new(move || {
-            ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY)
+            ctx.forge_for_repo(&REPO_KEY).map(|(forge, _)| forge)
         }))
     }
 
@@ -66,7 +66,12 @@ impl Releases {
                 let Some(github) = github() else {
                     return Err("there's no GitHub token to ask with".into());
                 };
-                github.latest_release(REPO).await.map_err(|e| e.to_string())
+                github
+                    .releases()
+                    .ok_or("repository account does not support releases")?
+                    .latest(&REPO_KEY)
+                    .await
+                    .map_err(|e| e.to_string())
             }
             Releases::Anonymous { latest } => perch_github::releases::latest(latest)
                 .await
@@ -83,7 +88,9 @@ impl Releases {
                     return Err("there's no GitHub token to ask with".into());
                 };
                 github
-                    .download_release_asset(asset)
+                    .releases()
+                    .ok_or("repository account does not support releases")?
+                    .download(&REPO_KEY, asset)
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -316,6 +323,7 @@ mod tests {
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
         assert!(ctx.host.is_none());
         *ctx.session.write().unwrap() = None;
+        ctx.forges.write().unwrap().registry = Arc::new(perch_forge::ForgeRegistry::new());
 
         // Only the token's way of asking needs one.
         let asked = fetch(&Releases::of(&ctx), |_| {}).await;

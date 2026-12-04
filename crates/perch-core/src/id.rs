@@ -85,6 +85,10 @@ pub enum ForgeKind {
 }
 
 impl ForgeKind {
+    pub fn experimental(self) -> bool {
+        matches!(self, Self::BitbucketCloud | Self::BitbucketDataCenter)
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::GitHub => "GitHub",

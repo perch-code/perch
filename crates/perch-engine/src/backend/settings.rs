@@ -124,9 +124,8 @@ pub(super) struct Held {
     /// Counts the discoveries started, so a slow one doesn't land over one
     /// started after it.
     discovery: AtomicU64,
-    /// Told when a take-up changes `poll_interval_secs`, so the command
-    /// loop moves the poll it has scheduled rather than waiting it out.
-    poll_interval: tokio::sync::Notify,
+    /// Wake the command loop when an account or the polling interval changes.
+    poll_schedule: tokio::sync::Notify,
     /// The app's check of each read, as startup ran it.
     check: CheckConfig,
 }
@@ -155,15 +154,14 @@ impl Held {
             warnings: std::sync::Mutex::new(warnings.iter().cloned().collect()),
             last: std::sync::Mutex::new(sent),
             discovery: AtomicU64::new(0),
-            poll_interval: tokio::sync::Notify::new(),
+            poll_schedule: tokio::sync::Notify::new(),
             check,
         }
     }
 
-    /// Ready once a take-up has changed the poll interval since the last
-    /// time it was.
-    pub(super) fn poll_interval_changed(&self) -> tokio::sync::futures::Notified<'_> {
-        self.poll_interval.notified()
+    /// Ready when the current account schedules need a new deadline.
+    pub(super) fn poll_schedule_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.poll_schedule.notified()
     }
 
     fn stamp(&self) -> Option<Stamp> {
@@ -421,8 +419,9 @@ pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<Confi
         ctx.refresh_forges();
     }
 
-    if running.poll_interval_secs != before.poll_interval_secs {
-        held.poll_interval.notify_one();
+    if forges_changed || explicit_reload || running.poll_interval_secs != before.poll_interval_secs
+    {
+        held.poll_schedule.notify_one();
     }
     let new_limits = super::runs::BackendLimits::from_agent(&running.agent);
     if new_limits != super::runs::BackendLimits::from_agent(&before.agent) {

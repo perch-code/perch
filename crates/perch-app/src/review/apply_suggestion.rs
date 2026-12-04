@@ -98,12 +98,10 @@ fn may_push_head(app: AppState, state: ReviewState) -> bool {
         return true;
     };
     can_push
-        || app.viewer.with(|v| {
-            v.as_ref().is_some_and(|(login, _)| {
-                state.pull_request.with(|p| {
-                    p.as_ref()
-                        .is_some_and(|p| p.author_login.eq_ignore_ascii_case(login))
-                })
+        || app.review_viewer(state).is_some_and(|(login, _)| {
+            state.pull_request.with(|p| {
+                p.as_ref()
+                    .is_some_and(|p| p.author_login.eq_ignore_ascii_case(&login))
             })
         })
 }

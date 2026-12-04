@@ -25,6 +25,11 @@ use crate::query::{BrowsePage, BrowseQuery, Conditional};
 /// Boxed `Send` future for object-safe async trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Recent actors grouped by their repository and subject number.
+pub type SubjectParticipants = Vec<((RepoKey, u64), Vec<perch_core::Participant>)>;
+/// The notification revision considered and the associated run, if found.
+pub type NotificationRun = (String, Timestamp, Option<perch_core::RunSnapshot>);
+
 /// Target for generating a browser URL on a forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebUrlTarget {
@@ -191,8 +196,9 @@ pub struct SubmittedReview {
 /// Result of polling notifications / To-Dos from a forge.
 #[derive(Debug, Clone)]
 pub struct NotificationPoll {
-    pub threads: Vec<Thread>,
-    pub cursor: Option<String>,
+    pub threads: Conditional<Vec<Thread>>,
+    /// Previous native IDs that now belong to a returned thread, within this account.
+    pub legacy_ids: std::collections::BTreeMap<String, String>,
     pub poll_interval_secs: Option<u64>,
 }
 
@@ -248,7 +254,33 @@ pub trait Forge: Send + Sync {
     fn id(&self) -> &ForgeId;
     fn kind(&self) -> ForgeKind;
     fn host(&self) -> &str;
-    fn capabilities(&self) -> ForgeCapabilities;
+    /// Operations without a separate sub-trait, such as automatic merges.
+    fn additional_capabilities(&self) -> ForgeCapabilities {
+        ForgeCapabilities::empty()
+    }
+
+    fn capabilities(&self) -> ForgeCapabilities {
+        let mut flags = self.additional_capabilities();
+        for (flag, enabled) in [
+            (
+                ForgeCapabilities::NOTIFICATIONS,
+                self.notifications().is_some(),
+            ),
+            (ForgeCapabilities::RELEASES, self.releases().is_some()),
+            (ForgeCapabilities::ISSUES, self.issues().is_some()),
+            (ForgeCapabilities::CI_CHECKS, self.ci().is_some()),
+            (ForgeCapabilities::REACTIONS, self.reactions().is_some()),
+            (ForgeCapabilities::HISTORY_SYNC, self.history().is_some()),
+            (
+                ForgeCapabilities::REMOTE_FILE_COMMIT,
+                self.remote_files().is_some(),
+            ),
+            (ForgeCapabilities::STARS, self.stars().is_some()),
+        ] {
+            flags.set(flag, enabled);
+        }
+        flags
+    }
 
     // --- Identity, URLs, and Git integration ---
 
@@ -314,6 +346,13 @@ pub trait Forge: Send + Sync {
         None
     }
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>>;
+    fn link_preview<'a>(
+        &'a self,
+        _target: &'a crate::preview::Target,
+    ) -> BoxFuture<'a, Result<Option<crate::preview::Preview>, ForgeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn profile<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<Profile>, ForgeError>>;
     fn fetch_media<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>>;
     /// Treat a media response as private unless the transport guarantees it
@@ -343,6 +382,25 @@ pub trait Forge: Send + Sync {
     ) -> BoxFuture<'a, Result<Conditional<PullRequest>, ForgeError>> {
         Box::pin(async move {
             Conditional::from_snapshot(self.fetch_change_request(key).await?, validator)
+        })
+    }
+
+    /// Resolve an unqualified # reference in the repository's native issue namespace.
+    fn subject_kind<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        number: u64,
+    ) -> BoxFuture<'a, Result<ItemKind, ForgeError>> {
+        Box::pin(async move {
+            if let Some(issues) = self.issues() {
+                let key = SubjectKey::new(repo.clone(), ItemKind::Issue, number);
+                issues.fetch_issue(&key).await?;
+                Ok(ItemKind::Issue)
+            } else {
+                let key = SubjectKey::new(repo.clone(), ItemKind::PullRequest, number);
+                self.fetch_change_request(&key).await?;
+                Ok(ItemKind::PullRequest)
+            }
         })
     }
 
@@ -598,6 +656,11 @@ pub trait Forge: Send + Sync {
 
     // --- Browse & Mentions ---
 
+    /// Check support for this search before resolving account credentials.
+    fn validate_browse(&self, _query: &BrowseQuery) -> Result<(), ForgeError> {
+        Ok(())
+    }
+
     fn browse<'a>(
         &'a self,
         query: &'a BrowseQuery,
@@ -610,8 +673,69 @@ pub trait Forge: Send + Sync {
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<Vec<MentionableUser>, ForgeError>>;
 
+    fn assignable_users<'a>(
+        &'a self,
+        _key: &'a SubjectKey,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn change_assignee<'a>(
+        &'a self,
+        _key: &'a SubjectKey,
+        _login: &'a str,
+        _assign: bool,
+    ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("assignees")) })
+    }
+
+    fn issue_references<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        text: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
+        Box::pin(async move {
+            let query = BrowseQuery {
+                repos: vec![repo.clone()],
+                // Native # references follow the same namespace as subject_kind.
+                kind: Some(if self.issues().is_some() {
+                    ItemKind::Issue
+                } else {
+                    ItemKind::PullRequest
+                }),
+                text: (!text.is_empty()).then(|| text.into()),
+                limit: Some(u32::try_from(limit).unwrap_or(u32::MAX)),
+                ..Default::default()
+            };
+            let page = self.browse(&query, None).await?;
+            Ok(page
+                .hits
+                .into_iter()
+                .filter(|hit| &hit.repo == repo)
+                .take(limit)
+                .map(|hit| perch_core::IssueReference {
+                    number: hit.number,
+                    state: hit.subject_state(),
+                    title: hit.title,
+                })
+                .collect())
+        })
+    }
+
     // --- Optional Capability Sub-Traits ---
 
+    /// Most recent actors on change requests and issues, grouped by account.
+    fn participants<'a>(
+        &'a self,
+        _subjects: &'a [(RepoKey, u64)],
+    ) -> BoxFuture<'a, Result<SubjectParticipants, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("participants")) })
+    }
+    fn releases(&self) -> Option<&dyn ReleaseForge> {
+        None
+    }
     fn notifications(&self) -> Option<&dyn NotificationForge> {
         None
     }
@@ -640,7 +764,26 @@ pub trait NotificationForge: Send + Sync {
     fn poll_notifications<'a>(
         &'a self,
         cursor: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Conditional<NotificationPoll>, ForgeError>>;
+    ) -> BoxFuture<'a, Result<NotificationPoll, ForgeError>>;
+
+    /// Whether this notification needs its associated CI run looked up.
+    fn wants_run(&self, _thread: &Thread) -> bool {
+        false
+    }
+    /// Resolved and missing run lookups. Failed requests leave the revision out for retry.
+    fn run_snapshots<'a>(
+        &'a self,
+        _rows: &'a [Thread],
+    ) -> BoxFuture<'a, Result<Vec<NotificationRun>, ForgeError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Enrich inbox rows in one account. Returned ids refer to the input rows.
+    fn subject_snapshots<'a>(
+        &'a self,
+        _rows: &'a [Thread],
+    ) -> BoxFuture<'a, Result<Vec<(String, perch_core::SubjectSnapshot)>, ForgeError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     /// Read the latest revision before a destructive dismissal when the provider
     /// supports individual thread reads.
@@ -669,6 +812,28 @@ pub struct IssueRead {
 
 /// Optional native issue tracker capability.
 pub trait IssueForge: Send + Sync {
+    fn search_open_titles<'a>(
+        &'a self,
+        _repo: &'a RepoKey,
+        _words: &'a [String],
+        _limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::SearchHit>, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("search open issue titles")) })
+    }
+    fn issue_engagement<'a>(
+        &'a self,
+        _repo: &'a RepoKey,
+        _numbers: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueViewerState>, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("issue subscriptions and reactions")) })
+    }
+    fn subscribe<'a>(
+        &'a self,
+        _subject: &'a SubjectKey,
+        _node: &'a RemoteId,
+    ) -> BoxFuture<'a, Result<bool, ForgeError>> {
+        Box::pin(async { Err(ForgeError::Unsupported("subscribe to issue")) })
+    }
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>>;
 
     fn fetch_issue_view<'a>(
@@ -733,6 +898,18 @@ pub trait ReactionForge: Send + Sync {
 
 /// Optional repository-wide history archive synchronization capability.
 pub trait HistoryForge: Send + Sync {
+    /// Full listings allow a worker to recheck previously archived items missing from a pass.
+    fn lists_full_history(&self) -> bool {
+        false
+    }
+
+    /// The current repository after a rename. Archives keep their configured key.
+    fn history_repository<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        Box::pin(async move { Ok(repo.clone()) })
+    }
     fn history_page<'a>(
         &'a self,
         repo: &'a RepoKey,
@@ -744,6 +921,7 @@ pub trait HistoryForge: Send + Sync {
     fn fetch_history_subject<'a>(
         &'a self,
         repo: &'a RepoKey,
+        canonical: &'a RepoKey,
         subject: HistorySubject,
     ) -> BoxFuture<'a, Result<Option<(perch_core::ItemSubject, Discussion)>, ForgeError>>;
 }
@@ -773,4 +951,17 @@ pub trait RemoteFileForge: Send + Sync {
 pub trait StarForge: Send + Sync {
     fn is_starred<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<bool, ForgeError>>;
     fn add_star<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<(), ForgeError>>;
+}
+
+/// Published releases from the repository selected for this provider.
+pub trait ReleaseForge: Send + Sync {
+    fn latest<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<Option<perch_core::Release>, ForgeError>>;
+    fn download<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        asset: &'a perch_core::ReleaseAsset,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>>;
 }

@@ -63,6 +63,7 @@ pub fn is_app_avatar(url: &str) -> bool {
 /// actor and the run is stored as it came.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserPayload {
+    pub name: Option<String>,
     #[serde(default)]
     pub login: String,
     #[serde(default)]

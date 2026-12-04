@@ -183,6 +183,7 @@ mod tests {
             created_at: created.parse().unwrap(),
             updated_at: updated.parse().unwrap(),
             actor: Some(UserPayload {
+                name: None,
                 login: "criccomini".into(),
                 avatar_url: "https://avatars/1".into(),
             }),

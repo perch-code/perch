@@ -218,7 +218,7 @@ async fn start_mock_gitlab(
                 } else if method == "GET" && path.starts_with("/api/v4/todos") {
                     (
                         "200 OK",
-                        r#"[{"id":88,"action_name":"review_requested","target_type":"MergeRequest","target_url":"https://gitlab.internal.example/org/storage/r2/worker/-/merge_requests/42","body":"Review requested","state":"pending","project":{"path_with_namespace":"org/storage/r2/worker"},"target":{"iid":42,"title":"Add nested subgroup support"}}]"#,
+                        r#"[{"id":88,"action_name":"review_requested","target_type":"MergeRequest","target_url":"https://gitlab.internal.example/org/storage/r2/worker/-/merge_requests/42","body":"Review requested","state":"pending","project":{"id":12,"path_with_namespace":"org/storage/r2/worker"},"target":{"iid":42,"title":"Add nested subgroup support"}}]"#,
                     )
                 } else if method == "POST" && path.ends_with("/todos/88/mark_as_done") {
                     ("201 Created", r#"{"id":88,"state":"done"}"#)
@@ -260,6 +260,7 @@ fn gitlab_config(api_url: String) -> ForgeConfig {
         ssh_user: None,
         web_base_path: None,
         auth: ForgeAuthConfig {
+            basic_username: None,
             token_env: vec![],
             token_command: vec![],
             token: Some("glpat-test".into()),
@@ -369,17 +370,17 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     // Poll To-Dos and mark done.
     let notifs = forge.notifications().unwrap();
     let poll = notifs.poll_notifications(None).await.unwrap();
-    let perch_forge::Conditional::Changed { value, .. } = poll else {
+    let perch_forge::Conditional::Changed { value, .. } = poll.threads else {
         panic!("expected changed notifications");
     };
-    assert_eq!(value.threads.len(), 1);
-    assert_eq!(value.threads[0].id, "gl:todo:88");
+    assert_eq!(value.len(), 1);
+    assert_eq!(value[0].id, "gl:todo:12:mr:42");
     assert!(matches!(
         notifs.mark_done(&RemoteId::new("gl:todo:bad/id")).await,
         Err(perch_forge::ForgeError::InvalidRequest(_))
     ));
     notifs
-        .mark_done(&RemoteId::new("gl:todo:88"))
+        .mark_done(&RemoteId::new("gl:todo:12:mr:42"))
         .await
         .unwrap();
 
@@ -548,6 +549,290 @@ mod reads {
         (value, validator)
     }
 
+    #[tokio::test]
+    async fn history_removes_a_missing_issue_only_while_the_project_is_readable() {
+        for readable in [true, false] {
+            let (forge, _server) = mock(move |path, _| {
+                if readable && path.to_ascii_lowercase().ends_with("/team%2fsub%2fproj") {
+                    return Reply::json(r#"{"path_with_namespace":"Team/Sub/Proj"}"#);
+                }
+                Reply::status(404)
+            })
+            .await;
+            let subject = key(ItemKind::Issue, 7);
+            let entry = perch_core::history::HistorySubject {
+                kind: subject.kind,
+                number: 7,
+            };
+            let found = forge
+                .history()
+                .unwrap()
+                .fetch_history_subject(&subject.repo, &subject.repo, entry)
+                .await;
+            if readable {
+                assert!(found.unwrap().is_none());
+            } else {
+                assert!(
+                    matches!(found, Err(perch_forge::ForgeError::Forbidden(_))),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hash_reference_search_stays_in_the_gitlab_issue_namespace() {
+        let (forge, _server) = mock(|path, _| {
+            assert!(
+                path.contains("/issues?"),
+                "unexpected reference lookup: {path}"
+            );
+            Reply::json("[]")
+        })
+        .await;
+        assert!(forge
+            .issue_references(&key(ItemKind::Issue, 7).repo, "title", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn assignment_changes_only_the_requested_subject_and_user() {
+        for (kind, operation, add) in [
+            (ItemKind::Issue, "issuesetassignees", true),
+            (ItemKind::PullRequest, "mergerequestsetassignees", false),
+        ] {
+            let (forge, _server) = mock(move |path, request| {
+                assert_eq!(path, "/api/graphql");
+                let body: serde_json::Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert!(body["query"].as_str().unwrap().contains(&format!("result: {operation}(")));
+                let input = &body["variables"]["input"];
+                assert_eq!(input["iid"], "7");
+                assert_eq!(input["operationmode"], if add { "append" } else { "remove" });
+                assert_eq!(input["assigneeusernames"], serde_json::json!(["dev"]));
+                let users = if add { vec!["dev","maintainer"] } else { vec!["maintainer"] };
+                Reply::json(serde_json::json!({"data":{"result":{"errors":[],"subject":{
+                    "iid":"7","updatedAt":"2026-09-17T18:00:00Z","assignees":{"nodes":
+                        users.into_iter().map(|u| serde_json::json!({"username":u})).collect::<Vec<_>>()
+                    }
+                }}}}).to_string())
+            }).await;
+            let result = forge
+                .change_assignee(&key(kind, 7), "dev", add)
+                .await
+                .unwrap();
+            assert!(result.assignees.iter().any(|s| s == "maintainer"));
+            assert_eq!(result.assignees.iter().any(|s| s == "dev"), add);
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_mentions_use_a_project_scoped_snapshot_and_bound_completed_todos() {
+        use perch_forge::{BrowseQuery, Involvement};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let sent = requests.clone();
+        let (forge,_server)=mock(move |path,_| {
+            if path.ends_with("/projects/Team%2FSub%2FProj") {return Reply::json(r#"{"id":19}"#);}
+            if path.contains("/todos?") {
+                assert!(path.contains("project_id=19"),"{path}");
+                sent.fetch_add(1,Ordering::SeqCst);
+                if path.contains("state=done&action=mentioned&") {
+                    let id=path.rsplit_once("page=").unwrap().1.parse::<u64>().unwrap();
+                    assert!(id<=5,"historical scans must stop at the stated window");
+                    return Reply::json(serde_json::json!([{"id":id,"action_name":"mentioned","target_type":"Issue","project":{"id":19,"path_with_namespace":"Team/Sub/Proj"},"target":{"iid":id}}]).to_string())
+                        .with_headers(match id {1=>"X-Next-Page: 2\r\n",2=>"X-Next-Page: 3\r\n",3=>"X-Next-Page: 4\r\n",4=>"X-Next-Page: 5\r\n",_=>"X-Next-Page: 6\r\n"});
+                }
+                return Reply::json("[]");
+            }
+            if path.contains("/issues?") {
+                assert!(path.contains("iids%5B%5D=5"));
+                let n=path.rsplit_once("page=").unwrap().1;
+                return Reply::json(format!(r#"[{{"iid":{n},"state":"opened"}}]"#))
+                    .with_headers(if n=="1" {"X-Next-Page: 2\r\n"}else{""});
+            }
+            Reply::status(404)
+        }).await;
+        let q = BrowseQuery {
+            repos: vec![key(ItemKind::Issue, 1).repo],
+            involvement: Involvement::MentioningMe,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let first = forge.browse(&q, None).await.unwrap();
+        let after_first = requests.load(Ordering::SeqCst);
+        assert_eq!(after_first, 8);
+        let last = forge
+            .browse(&q, first.next_cursor.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(last.hits[0].number, 2);
+        assert!(last.next_cursor.is_none());
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            after_first,
+            "continuations must not rescan To-Dos"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_treats_missing_subjects_as_absent_and_browse_includes_both_finished_states() {
+        use perch_forge::{preview::Target, BrowseQuery, FilterState};
+        let (forge, _server) = mock(|path, _| {
+            if path.contains("/issues?") {
+                assert!(path.contains("state=closed"));
+                Reply::json(r#"[{"iid":1,"state":"closed"}]"#)
+            } else if path.contains("/merge_requests?") && path.contains("state=merged") {
+                Reply::json(r#"[{"iid":2,"state":"merged"}]"#)
+            } else if path.contains("/merge_requests?") && path.contains("state=closed") {
+                Reply::json(r#"[{"iid":3,"state":"closed"}]"#)
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let repo = key(ItemKind::Issue, 1).repo;
+        let page = forge
+            .browse(
+                &BrowseQuery {
+                    repos: vec![repo.clone()],
+                    state: Some(FilterState::ClosedOrMerged),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.hits.len(), 3);
+        assert!(page.hits.iter().any(|hit| hit.merged));
+        for target in [
+            Target::ChangeRequest {
+                repo: repo.to_string(),
+                number: 99,
+            },
+            Target::Subject {
+                repo: repo.to_string(),
+                number: 99,
+            },
+        ] {
+            assert!(forge.link_preview(&target).await.unwrap().is_none());
+        }
+    }
+    #[tokio::test]
+    async fn browse_uses_each_native_next_page_and_never_broadens_a_reviewer_filter() {
+        use perch_forge::{BrowseQuery, BrowseSort, Involvement};
+        let (forge,_server)=mock(|path,_| {
+            if path.ends_with("/user") {return Reply::status(403);}
+            let issue=path.contains("/issues?");
+            assert!(issue || path.contains("/merge_requests?"),"{path}");
+            assert!(path.contains("sort=asc") && path.contains("order_by=created_at") && path.contains("per_page=1"),"{path}");
+            let (iid,next)= match (issue,path.rsplit_once("page=").unwrap().1) {
+                (true,"1") => (1,Some("X-Next-Page:  7\r\n")),
+                (true,"7") => (4,None),
+                (false,"1") => (2,Some("X-Next-Page: 3\r\n")),
+                (false,"3") => (3,None),
+                _ => return Reply::status(400)
+            };
+            let date=format!("2026-01-0{iid}T00:00:00Z");
+            Reply::json(serde_json::json!([{"iid":iid,"state":"opened","created_at":date,"updated_at":"2026-01-01T00:00:00Z"}]).to_string())
+                .with_headers(next.unwrap_or(""))
+        }).await;
+        let issue = ItemKind::Issue;
+        let mr = ItemKind::PullRequest;
+        let mut q = BrowseQuery {
+            repos: vec![key(issue, 1).repo],
+            sort: BrowseSort::CreatedAsc,
+            limit: Some(1),
+            ..Default::default()
+        };
+        perch_forge_conformance::assert_browse_pagination(
+            &forge,
+            &q,
+            &[key(issue, 1), key(mr, 2), key(mr, 3), key(issue, 4)],
+        )
+        .await;
+        let cursor = forge.browse(&q, None).await.unwrap().next_cursor.unwrap();
+        q.text = Some("different".into());
+        assert!(matches!(
+            forge.browse(&q, Some(&cursor)).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        q.involvement = Involvement::ReviewRequestedFromMe;
+        assert!(matches!(
+            forge.browse(&q, None).await,
+            Err(ForgeError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn todo_groups_span_pages_and_done_reconstructs_only_the_matching_target() {
+        let done = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let seen = done.clone();
+        let (forge,_server)=mock(move |path,_| {
+            if path.ends_with("/mark_as_done") {
+                seen.lock().unwrap().push(path.split('/').rev().nth(1).unwrap().parse().unwrap());
+                return Reply::json("{}");
+            }
+            assert!(path.contains("/todos?state=pending"));
+            let row=|id,iid,reason,day| serde_json::json!({"id":id,"action_name":reason,"target_type":"MergeRequest","state":"pending",
+                "updated_at":format!("2026-01-0{day}T00:00:00Z"),"project":{"id":42,"path_with_namespace":"Team/Sub/Proj"},
+                "target":{"iid":iid,"title":"MR","state":"opened"},"target_url":format!("https://gitlab.internal.example/Team/Sub/Proj/-/merge_requests/{iid}#note_{id}")});
+            if path.ends_with("page=1") { Reply::json(serde_json::json!([row(8,2,"mentioned",1),row(11,3,"assigned",1)]).to_string()).with_headers("X-Next-Page: 4\r\n") }
+            else if path.ends_with("page=4") {Reply::json(serde_json::json!([row(9,2,"review_requested",2)]).to_string())}
+            else {Reply::status(400)}
+        }).await;
+        let actions = forge.notifications().unwrap();
+        // The action does not depend on an earlier poll or in-memory group membership.
+        actions
+            .mark_done(&RemoteId::new("gl:todo:42:mr:2"))
+            .await
+            .unwrap();
+        assert_eq!(*done.lock().unwrap(), [8, 9]);
+        done.lock().unwrap().clear();
+        actions
+            .mark_done(&RemoteId::new("gl:todo:8"))
+            .await
+            .unwrap();
+        assert_eq!(
+            *done.lock().unwrap(),
+            [8, 9],
+            "cached legacy IDs clear pending duplicates too"
+        );
+        let poll = actions.poll_notifications(None).await.unwrap();
+        assert_eq!(
+            poll.legacy_ids.get("gl:todo:8").map(String::as_str),
+            Some("gl:todo:42:mr:2")
+        );
+        assert_eq!(
+            poll.legacy_ids.get("gl:todo:9").map(String::as_str),
+            Some("gl:todo:42:mr:2")
+        );
+        let (threads, tag) = changed(poll.threads);
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].id, "gl:todo:42:mr:2");
+        assert_eq!(threads[0].number_hint(), Some(2));
+        assert_eq!(threads[0].reason, perch_core::Reason::ReviewRequested);
+        assert!(matches!(
+            actions
+                .poll_notifications(Some(&tag))
+                .await
+                .unwrap()
+                .threads,
+            Conditional::Unchanged
+        ));
+        for invalid in [
+            "gl:todo:01",
+            "gl:todo:0:mr:2",
+            "gl:todo:42:MR:2",
+            "gl:todo:42:mr:02",
+            "gl:todo:42:mr:2:x",
+        ] {
+            assert!(
+                !perch_forge_gitlab::valid_notification_id(invalid),
+                "{invalid}"
+            );
+        }
+    }
     #[tokio::test]
     async fn conditional_reads_include_the_issue_body_and_all_discussion_pages() {
         let version = Arc::new(AtomicUsize::new(0));

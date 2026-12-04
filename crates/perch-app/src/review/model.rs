@@ -1081,8 +1081,7 @@ impl ServerStatuses {
     }
 }
 
-type SubjectUsers =
-    HashMap<(perch_core::RepoKey, u64), Option<Arc<Vec<perch_core::MentionableUser>>>>;
+type SubjectUsers<K> = HashMap<K, Option<Arc<Vec<perch_core::MentionableUser>>>>;
 
 /// Everything the review view renders from. All fields are signals, so the
 /// struct is `Copy` and can be handed to any view closure.
@@ -1553,11 +1552,11 @@ pub struct ReviewState {
     /// repository and number, when the reader may assign them; none when they
     /// may not, and absent until GitHub says. Kept per item, not per
     /// repository, since whoever took part in one can be assigned to it.
-    pub assignable: RwSignal<SubjectUsers>,
+    pub assignable: RwSignal<SubjectUsers<perch_core::SubjectKey>>,
     /// Who each open pull request can request a review from, by
     /// repository and number, when the reader may request reviewers; none when
     /// they may not, and absent until GitHub says.
-    pub requestable_reviewers: RwSignal<SubjectUsers>,
+    pub requestable_reviewers: RwSignal<SubjectUsers<(perch_core::RepoKey, u64)>>,
     /// The destination last sent from each face, by `ThreadFace::index`:
     /// inline in the code, and on Conversation. A new composer on lines
     /// starts on its face's. Kept for the app's life, as `agent_last` is.

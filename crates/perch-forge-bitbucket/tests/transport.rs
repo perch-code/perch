@@ -15,7 +15,7 @@ async fn bitbucket_cloud_transport() {
 async fn bitbucket_data_center_transport() {
     assert_transport_contract(
         ForgeKind::BitbucketDataCenter,
-        "/api/users/current",
+        "/api/plugins/servlet/applinks/whoami",
         BitbucketForge::from_config,
     )
     .await;

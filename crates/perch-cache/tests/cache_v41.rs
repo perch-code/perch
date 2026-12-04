@@ -1,8 +1,7 @@
 //! Schema v41 → v42 migration checks for multi-forge cache support.
 
 use perch_cache::{
-    history_subject_id_for_kind, notifications_cursor_key, Cache, CacheOpen,
-    NOTIFICATIONS_LAST_MODIFIED_KEY, SCHEMA_VERSION,
+    history_subject_id_for_kind, notifications_cursor_key, Cache, CacheOpen, SCHEMA_VERSION,
 };
 use perch_core::ItemKind;
 use rusqlite::{params, Connection};
@@ -175,13 +174,9 @@ fn v41_forge_columns_are_backfilled_without_losing_data_on_upgrade() {
         .unwrap();
     assert_eq!(cursor, "\"etag-v41\"");
 
-    // Legacy key stays readable for backward compatibility.
-    let legacy: String = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            params![NOTIFICATIONS_LAST_MODIFIED_KEY],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(legacy, "\"etag-v41\"");
+    let cache = Cache::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        cache.notifications_last_modified().unwrap().as_deref(),
+        Some("\"etag-v41\"")
+    );
 }

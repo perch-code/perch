@@ -5,8 +5,12 @@
 //! non-interactive corporate reverse-proxy access headers (such as Cloudflare
 //! Access).
 
+mod browse;
 mod discussion;
+mod history;
 mod lifecycle;
+mod notifications;
+pub use notifications::valid_notification_id;
 mod position;
 pub mod types;
 pub mod url;
@@ -49,6 +53,7 @@ pub struct GitLabForge {
     api_base: String,
     http: HttpClient,
     graphql: String,
+    mention_searches: browse::MentionSearches,
     cached_viewer:
         tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, ViewerIdentity)>>,
 }
@@ -89,6 +94,7 @@ impl GitLabForge {
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid GitLab web or SSH configuration".into())
         })?;
+        let urls = urls.with_api_origin(config.api_url.as_deref());
         let api_base = config
             .api_url
             .as_deref()
@@ -117,6 +123,7 @@ impl GitLabForge {
             api_base,
             http,
             graphql,
+            mention_searches: Default::default(),
             cached_viewer: Default::default(),
         })
     }
@@ -277,8 +284,23 @@ impl GitLabForge {
         url: &str,
         number: u64,
     ) -> Result<(Vec<T>, Option<u64>), ForgeError> {
+        let (values, next) = self.page_size(url, number, 100).await?;
+        if next.is_some_and(|page| page > 100) {
+            return Err(ForgeError::Decode(
+                "GitLab pagination exceeds the 100-page limit".into(),
+            ));
+        }
+        Ok((values, next))
+    }
+
+    async fn page_size<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        number: u64,
+        size: u32,
+    ) -> Result<(Vec<T>, Option<u64>), ForgeError> {
         let separator = if url.contains('?') { '&' } else { '?' };
-        let url = format!("{url}{separator}per_page=100&page={number}");
+        let url = format!("{url}{separator}per_page={size}&page={number}");
         let response = self.http.send(Method::GET, &url, None, &[]).await?;
         let values: Vec<T> = serde_json::from_slice(&response.body)
             .map_err(|e| ForgeError::Decode(e.to_string()))?;
@@ -300,11 +322,6 @@ impl GitLabForge {
                     .ok_or_else(|| ForgeError::Decode("invalid GitLab x-next-page".into()))
             })
             .transpose()?;
-        if next.is_some_and(|page| page > 100) {
-            return Err(ForgeError::Decode(
-                "GitLab pagination exceeds the 100-page limit".into(),
-            ));
-        }
         Ok((values, next))
     }
 
@@ -388,16 +405,11 @@ impl Forge for GitLabForge {
         self.urls.host()
     }
 
-    fn capabilities(&self) -> ForgeCapabilities {
-        ForgeCapabilities::NOTIFICATIONS
-            | ForgeCapabilities::BATCH_REVIEWS
-            | ForgeCapabilities::THREAD_RESOLUTION
+    fn additional_capabilities(&self) -> ForgeCapabilities {
+        ForgeCapabilities::THREAD_RESOLUTION
             | ForgeCapabilities::SUGGESTIONS
-            | ForgeCapabilities::REACTIONS
-            | ForgeCapabilities::ISSUES
-            | ForgeCapabilities::CI_CHECKS
             | ForgeCapabilities::DRAFT_TOGGLE
-            | ForgeCapabilities::REMOTE_FILE_COMMIT
+            | ForgeCapabilities::AUTO_MERGE
     }
 
     fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
@@ -459,6 +471,79 @@ impl Forge for GitLabForge {
                 name: user.name,
                 avatar_url: user.avatar_url,
             })
+        })
+    }
+
+    fn link_preview<'a>(
+        &'a self,
+        target: &'a perch_forge::preview::Target,
+    ) -> BoxFuture<'a, Result<Option<perch_forge::preview::Preview>, ForgeError>> {
+        use perch_forge::preview::{excerpt, Preview, Target, EXCERPT_CHARS};
+        Box::pin(async move {
+            let repo = RepoKey::parse_identity(target.repo())
+                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
+            self.validate_repo(&repo)?;
+            let found = async {
+                match target {
+                    Target::ChangeRequest { number, .. } => {
+                        let mr = self
+                            .fetch_mr_raw(&SubjectKey::new(
+                                repo.clone(),
+                                ItemKind::PullRequest,
+                                *number,
+                            ))
+                            .await?;
+                        let created_at = mr.created_at.as_ref().and_then(|s| s.parse().ok());
+                        let comments = mr.user_notes_count;
+                        let body_excerpt =
+                            excerpt(mr.description.as_deref().unwrap_or_default(), EXCERPT_CHARS);
+                        let pull = mr.into_pull_request(&repo, None);
+                        Ok(Some(Preview::PullRequest {
+                            repo: repo.to_string(),
+                            number: *number,
+                            state: pull.subject_state(),
+                            title: pull.title,
+                            author_login: pull.author_login,
+                            author_avatar_url: pull.author_avatar_url,
+                            created_at,
+                            merged_at: pull.merged_at,
+                            closed_at: pull.closed_at,
+                            body_excerpt,
+                            labels: pull.labels,
+                            additions: pull.additions,
+                            deletions: pull.deletions,
+                            changed_files: pull.changed_files,
+                            comments,
+                            head_ref: pull.head_ref,
+                            base_ref: pull.base_ref,
+                        }))
+                    }
+                    Target::Subject { number, .. } => {
+                        let issue = self
+                            .fetch_issue(&SubjectKey::new(repo.clone(), ItemKind::Issue, *number))
+                            .await?;
+                        Ok(Some(Preview::Issue {
+                            repo: repo.to_string(),
+                            number: *number,
+                            state: issue.subject_state(),
+                            title: issue.title,
+                            author_login: issue.author_login,
+                            author_avatar_url: issue.author_avatar_url,
+                            created_at: issue.created_at,
+                            closed_at: None,
+                            body_excerpt: excerpt(&issue.body, EXCERPT_CHARS),
+                            labels: issue.labels,
+                            comments: issue.comments,
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            .await;
+            match found {
+                Err(ForgeError::NotFound(_)) => Ok(None),
+                result => result,
+            }
         })
     }
 
@@ -963,71 +1048,7 @@ impl Forge for GitLabForge {
         query: &'a BrowseQuery,
         cursor: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>> {
-        Box::pin(async move {
-            for repo in &query.repos {
-                self.validate_repo(repo)?;
-            }
-            let page: u32 = cursor.and_then(|c| c.parse().ok()).unwrap_or(1);
-            let per_page = if query.limit == 0 {
-                30
-            } else {
-                query.limit.min(100)
-            };
-            let mut params = vec![format!("page={page}"), format!("per_page={per_page}")];
-            match query.state {
-                Some(FilterState::Open) => params.push("state=opened".into()),
-                Some(FilterState::Closed) => params.push("state=closed".into()),
-                Some(FilterState::Merged) => params.push("state=merged".into()),
-                Some(FilterState::All) | None => params.push("state=all".into()),
-            }
-            match query.involvement {
-                Involvement::Any => params.push("scope=all".into()),
-                Involvement::AuthoredByMe => params.push("scope=created_by_me".into()),
-                Involvement::AssignedToMe => params.push("scope=assigned_to_me".into()),
-                Involvement::ReviewRequestedFromMe => {
-                    if let Ok(viewer) = self.viewer().await {
-                        let enc = percent_encoding::utf8_percent_encode(
-                            &viewer.login,
-                            percent_encoding::NON_ALPHANUMERIC,
-                        );
-                        params.push("scope=all".into());
-                        params.push(format!("reviewer_username={enc}"));
-                    }
-                }
-                Involvement::MentioningMe => params.push("scope=all".into()),
-            }
-            if let Some(text) = query
-                .text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let enc =
-                    percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC);
-                params.push(format!("search={enc}"));
-            }
-            let qs = params.join("&");
-            let (url, default_repo) = if query.repos.len() == 1 {
-                let repo = &query.repos[0];
-                (
-                    self.project_url(repo, &format!("/merge_requests?{qs}"))?,
-                    Some(repo),
-                )
-            } else {
-                (format!("{}/merge_requests?{qs}", self.api_base), None)
-            };
-            let mrs: Vec<GitLabMergeRequest> = self.http.get_json(&url).await?;
-            let count = mrs.len() as u64;
-            let host = self.host();
-            let hits = mrs
-                .into_iter()
-                .map(|m| m.into_search_hit(host, default_repo))
-                .collect::<Result<_, _>>()?;
-            Ok(BrowsePage {
-                hits,
-                more: count >= u64::from(per_page),
-            })
-        })
+        Box::pin(self.search(query, cursor))
     }
 
     fn mentionable_users<'a>(
@@ -1051,6 +1072,35 @@ impl Forge for GitLabForge {
         })
     }
 
+    fn assignable_users<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
+        Box::pin(self.consistent_read(move |_| async move {
+            match key.kind {
+                ItemKind::Issue if self.viewer_issue_rights(key).await?.close => {
+                    self.project_users(&key.repo, limit).await.map(Some)
+                }
+                ItemKind::PullRequest => self.eligible_reviewers(key, limit).await,
+                _ => Ok(None),
+            }
+        }))
+    }
+
+    fn change_assignee<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        login: &'a str,
+        assign: bool,
+    ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>> {
+        Box::pin(self.set_assignee(key, login, assign))
+    }
+
+    fn history(&self) -> Option<&dyn perch_forge::HistoryForge> {
+        Some(self)
+    }
+
     fn notifications(&self) -> Option<&dyn NotificationForge> {
         Some(self)
     }
@@ -1065,72 +1115,6 @@ impl Forge for GitLabForge {
     }
     fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
         Some(self)
-    }
-}
-
-impl NotificationForge for GitLabForge {
-    fn poll_notifications<'a>(
-        &'a self,
-        _cursor: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Conditional<NotificationPoll>, ForgeError>> {
-        Box::pin(async move {
-            let todos: Vec<GitLabTodo> = self
-                .http
-                .get_json(&format!(
-                    "{}/todos?state=pending&per_page=100",
-                    self.api_base
-                ))
-                .await?;
-            // GitLab can emit multiple pending To-Do rows for the same MR
-            // (e.g. mention + review_requested). Keep the newest row per target.
-            let mut seen = std::collections::HashSet::new();
-            let host = self.host();
-            let threads = todos
-                .into_iter()
-                // Group-only to-dos do not identify a repository subject.
-                .filter(|t| t.project.is_some())
-                .filter(|t| {
-                    t.target_url.is_empty()
-                        || seen.insert((t.target_type.clone(), t.target_url.clone()))
-                })
-                .map(|t| t.into_thread(host))
-                .collect::<Result<_, _>>()?;
-            Ok(Conditional::Changed {
-                value: NotificationPoll {
-                    threads,
-                    cursor: None,
-                    poll_interval_secs: None,
-                },
-                validator: None,
-            })
-        })
-    }
-
-    fn mark_read<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
-        self.mark_done(thread_id)
-    }
-
-    fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
-        Box::pin(async move {
-            let raw = thread_id.as_str();
-            let id = raw.strip_prefix("gl:todo:").and_then(|raw| {
-                raw.parse::<u64>()
-                    .ok()
-                    .filter(|n| *n > 0 && n.to_string() == raw)
-            });
-            let Some(id) = id else {
-                return Err(ForgeError::InvalidRequest(
-                    "invalid GitLab To-Do number".into(),
-                ));
-            };
-            let url = format!("{}/todos/{id}/mark_as_done", self.api_base);
-            self.http.send(Method::POST, &url, None, &[]).await?;
-            Ok(())
-        })
-    }
-
-    fn ignore<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>> {
-        self.mark_done(thread_id)
     }
 }
 

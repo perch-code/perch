@@ -269,16 +269,8 @@ const SWITCH_PADDING: f64 = 4.0;
 /// so the three are one button, and its menu moves the window to another
 /// environment. While an update waits, only the face is left of it.
 fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) -> impl IntoView {
-    let login = move || {
-        state
-            .viewer
-            .with(|v| v.as_ref().map(|(l, _)| l.clone()).unwrap_or_default())
-    };
-    let url = move || {
-        state
-            .viewer
-            .with(|v| v.as_ref().map(|(_, a)| a.clone()).unwrap_or_default())
-    };
+    let login = move || state.current_viewer().map(|v| v.0).unwrap_or_default();
+    let url = move || state.current_viewer().map(|v| v.1).unwrap_or_default();
     // The face is built once, and the viewer can arrive after it: the
     // initial follows the login.
     let face = dyn_container(login, move |login| {
@@ -544,7 +536,7 @@ pub(crate) fn show_tab(state: AppState, tab: SidebarTab) {
 enum Row {
     Thread(Box<perch_core::Thread>),
     Item(Box<Item>),
-    Hit(perch_core::SearchHit),
+    Hit(perch_core::SubjectKey),
 }
 
 impl Row {
@@ -615,7 +607,7 @@ pub(crate) fn step(
             .collect(),
         SidebarTab::Browse => crate::ui::browse::visible_hits(state)
             .into_iter()
-            .map(Row::Hit)
+            .map(|hit| Row::Hit(perch_core::SubjectKey::new(hit.repo, hit.kind, hit.number)))
             .collect(),
     });
     // While a notification opens the pane has no item yet: the row it

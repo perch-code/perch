@@ -305,6 +305,14 @@ fn gitlab_ce_engine_posts_replies_reviews_and_reactions() {
     with_live_merge_request("gitlab_ce_engine_posts_replies_reviews_and_reactions", true);
 }
 
+const ISSUE_INBOX: &str = "gitlab_only_engine_polls_todos_and_updates_an_issue";
+
+#[test]
+#[ignore = "requires the writable live GitLab CE fixture"]
+fn gitlab_only_engine_polls_todos_and_updates_an_issue() {
+    with_live_merge_request(ISSUE_INBOX, false);
+}
+
 const LIFECYCLE: &str = "gitlab_ce_engine_merges_a_disposable_request";
 
 #[test]
@@ -380,14 +388,18 @@ path = {}
         )
         .unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
-        if test_name == LIFECYCLE {
+        if test_name == LIFECYCLE || test_name == ISSUE_INBOX {
             let setup = Command::new("python3")
                 .arg("-B")
                 .arg(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../perch-forge-gitlab/tests/live_ce/lifecycle.py"
                 ))
-                .arg("prepare-engine")
+                .arg(if test_name == ISSUE_INBOX {
+                    "prepare-issue"
+                } else {
+                    "prepare-engine"
+                })
                 .output()
                 .unwrap();
             assert!(
@@ -395,10 +407,15 @@ path = {}
                 "fixture setup: {}",
                 String::from_utf8_lossy(&setup.stderr)
             );
-            command.env(
-                "GITLAB_TEST_MR_IID",
-                std::str::from_utf8(&setup.stdout).unwrap().trim(),
-            );
+            let native_ids = std::str::from_utf8(&setup.stdout).unwrap().trim();
+            let (number, todo) = native_ids.split_once(' ').unwrap_or((native_ids, ""));
+            command.env("GITLAB_TEST_MR_IID", number);
+            if test_name == ISSUE_INBOX {
+                command.env(
+                    "PERCH_TEST_TODO_ID",
+                    todo.parse::<u64>().unwrap().to_string(),
+                );
+            }
         }
         let status = command
             .args(["--exact", test_name, "--ignored", "--nocapture"])
@@ -424,6 +441,12 @@ path = {}
         .ok()
         .map(|s| s.parse().unwrap())
         .unwrap_or(1);
+    if test_name == ISSUE_INBOX {
+        live_issue_inbox(&window, &events, &key, number);
+        engine.shutdown();
+        engine.wait_stopped();
+        return;
+    }
     let nav = window.open_subject(&key, ItemKind::PullRequest, number);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut subject = None;
@@ -559,6 +582,133 @@ path = {}
     }
     engine.shutdown();
     engine.wait_stopped();
+}
+
+fn live_issue_inbox(
+    window: &perch_engine::backend::Backend,
+    events: &std::sync::mpsc::Receiver<(
+        perch_engine::backend::WindowId,
+        perch_engine::backend::Event,
+    )>,
+    repo: &RepoKey,
+    number: u64,
+) {
+    use perch_engine::backend::{Event, StateChange, Status};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(75);
+    let next = |waiting: &str| {
+        let (_, event) = events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|error| panic!("GitLab issue/inbox waiting for {waiting}: {error}"));
+        assert!(
+            !matches!(event, Event::Status(Status::NoToken { .. })),
+            "GitLab-only startup asked for a GitHub token"
+        );
+        event
+    };
+    let mut viewer = None;
+    let mut todo = None;
+    while viewer.is_none() || todo.is_none() {
+        match next("To-Do and authenticated viewer") {
+            Event::Forges(summaries) => {
+                viewer = summaries
+                    .into_iter()
+                    .find(|s| s.id.as_str() == "live")
+                    .and_then(|s| s.viewer_identity)
+                    .map(|v| v.login)
+            }
+            Event::NotificationsPolled(rows) => {
+                todo = rows
+                    .into_iter()
+                    .find(|r| r.is_about(repo, ItemKind::Issue, number))
+            }
+            _ => {}
+        }
+    }
+    let todo = todo.unwrap();
+    assert!(todo.id.starts_with("forge:live:gl:todo:"));
+    let nav = window.open_notification(&todo).unwrap();
+    let mut item_id = None;
+    let mut read = false;
+    while item_id.is_none() || !read {
+        match next("open issue and local read confirmation") {
+            Event::IssueReady {
+                navigation_id,
+                item,
+                issue,
+                offline: false,
+                ..
+            } if navigation_id == nav => {
+                assert_eq!((issue.repo.clone(), issue.number), (repo.clone(), number));
+                item_id = Some(item.id.clone());
+            }
+            Event::Notifications(rows) | Event::NotificationsPolled(rows) => {
+                read |= rows
+                    .iter()
+                    .any(|r| r.id == todo.id && r.local_read && !r.unread);
+            }
+            _ => {}
+        }
+    }
+    let item = item_id.unwrap();
+    let verify_todo = |state: &str| {
+        let status = std::process::Command::new("python3")
+            .args([
+                "-B",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../perch-forge-gitlab/tests/live_ce/lifecycle.py"
+                ),
+                "check-todo",
+                state,
+            ])
+            .arg(std::env::var("PERCH_TEST_TODO_ID").unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "expected the GitLab To-Do to be {state}");
+    };
+    verify_todo("pending");
+    window.done_notification(&todo);
+    verify_todo("done");
+    let login = viewer.unwrap();
+    window.assignable_users(repo, number, ItemKind::Issue);
+    loop {
+        if let Event::AssignableUsers {
+            users: Some(users), ..
+        } = next("eligible assignees")
+        {
+            assert!(users.iter().any(|u| u.login == login));
+            break;
+        }
+    }
+    window.set_assigned(&item, &login, true);
+    loop {
+        if let Event::IssueUpdated { issue, .. } = next("confirmed assignment") {
+            if issue.assignees.contains(&login) {
+                break;
+            }
+        }
+    }
+    let sent = window.close_issue(
+        &item,
+        "Verified by the GitLab-only engine",
+        perch_core::IssueCloseReason::Completed,
+    );
+    loop {
+        if let Event::IssueClosed { token, result, .. } = next("close receipt") {
+            if token == sent {
+                result.unwrap();
+                break;
+            }
+        }
+    }
+    window.change_state(&item, StateChange::Reopen);
+    loop {
+        if let Event::IssueUpdated { issue, .. } = next("reopen receipt") {
+            if issue.is_open() {
+                break;
+            }
+        }
+    }
 }
 
 fn live_lifecycle(

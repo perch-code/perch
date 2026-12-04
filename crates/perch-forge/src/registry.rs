@@ -174,7 +174,6 @@ fn connection_config(config: &ForgeConfig) -> ForgeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capabilities::ForgeCapabilities;
     use crate::error::ForgeError;
     use crate::query::{BrowsePage, BrowseQuery, Conditional};
     use crate::traits::*;
@@ -198,9 +197,6 @@ mod tests {
         }
         fn host(&self) -> &str {
             &self.host
-        }
-        fn capabilities(&self) -> ForgeCapabilities {
-            ForgeCapabilities::CI_CHECKS
         }
         fn parse_remote_url(&self, url: &str) -> Option<RepoKey> {
             let prefix = format!("git@{}:", self.host);

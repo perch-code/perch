@@ -2490,6 +2490,17 @@ impl GitHub {
         page: u32,
         per_page: u32,
     ) -> Result<crate::search::SearchPage, Error> {
+        self.search_page(query, page, per_page)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    pub(crate) async fn search_page(
+        &self,
+        query: &str,
+        page: u32,
+        per_page: u32,
+    ) -> Result<(crate::search::SearchPage, Option<String>), Error> {
         let (query, sort, order) = search_sort(query);
         let q = percent_encoding::utf8_percent_encode(&query, percent_encoding::NON_ALPHANUMERIC);
         let path = format!(
@@ -2531,8 +2542,23 @@ impl GitHub {
         }
         let payload: crate::search::SearchPayload =
             serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        let result = payload.into_page(&self.identity_host, page, per_page);
-        Ok(result)
+        let mut result = payload.into_page(&self.identity_host, page, per_page);
+        let next = match response.headers.get("link") {
+            Some(value) => link_page(
+                value
+                    .to_str()
+                    .map_err(|_| Error::Decode("invalid GitHub search Link header".into()))?,
+                "next",
+            )
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| {
+                *n > page
+                    && u64::from(n - 1) * u64::from(per_page) < crate::search::SEARCH_RESULT_CAP
+            }),
+            None => (result.more && !result.hits.is_empty()).then(|| page + 1),
+        };
+        result.more = next.is_some();
+        Ok((result, next.map(|n| n.to_string())))
     }
 
     pub(crate) fn pin_writes(
@@ -3434,7 +3460,7 @@ impl GitHub {
         let key = self.key_from_slug(self.repo_slug(repo)?)?;
         let (owner, name) = self.repo_parts(repo)?;
         match target {
-            GitHubLink::Subject { number, .. } => {
+            GitHubLink::Subject { number, .. } | GitHubLink::ChangeRequest { number, .. } => {
                 let Ok(num) = i64::try_from(*number) else {
                     return Ok(None);
                 };
@@ -3708,11 +3734,15 @@ fn page_path(path: &str, page: usize) -> String {
 /// The page a `Link` header names as the last, as GitHub writes one:
 /// `<…&page=2>; rel="next", <…&page=12>; rel="last"`.
 fn last_page(link: &str) -> Option<usize> {
+    link_page(link, "last")
+}
+
+fn link_page(link: &str, relation: &str) -> Option<usize> {
     link.split(',').find_map(|part| {
         let (target, params) = part.split_once(';')?;
         let last = params
             .split(';')
-            .any(|param| param.trim().replace(' ', "") == r#"rel="last""#);
+            .any(|param| param.trim().replace(' ', "") == format!("rel=\"{relation}\""));
         if !last {
             return None;
         }
@@ -3762,8 +3792,20 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 /// updated first.
 fn search_sort(query: &str) -> (String, &'static str, &'static str) {
     let mut sort = ("updated", "desc");
+    let mut quoted = false;
+    let mut escaped = false;
     let rest: Vec<&str> = query
-        .split_whitespace()
+        .split(|ch: char| {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && quoted {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            }
+            ch.is_whitespace() && !quoted
+        })
+        .filter(|word| !word.is_empty())
         .filter(|term| {
             let Some(value) = term.strip_prefix("sort:") else {
                 return true;

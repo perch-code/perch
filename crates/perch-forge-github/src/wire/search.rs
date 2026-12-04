@@ -29,6 +29,7 @@ struct SearchItemPayload {
     draft: Option<bool>,
     #[serde(default)]
     user: Option<UserRef>,
+    created_at: Option<Timestamp>,
     updated_at: Timestamp,
     #[serde(default)]
     html_url: String,
@@ -77,6 +78,7 @@ impl SearchPayload {
                     draft: item.draft.unwrap_or(false),
                     author_login: login,
                     author_avatar_url: avatar,
+                    created_at: item.created_at,
                     updated_at: item.updated_at,
                     html_url: item.html_url,
                 })

@@ -92,10 +92,16 @@ pub(crate) fn rebuild_registry(
                 },
             ),
         };
+        let viewer_identity = previous.summaries().iter()
+            .find(|s| s.id == forge_cfg.id && reusable && matches!(&auth_status, ForgeAuthStatus::Connected { viewer: Some(login) } if s.viewer_identity.as_ref().is_some_and(|v| &v.login == login)))
+            .and_then(|s| s.viewer_identity.clone());
         summaries.push(ForgeSummary {
+            viewer_identity,
             id: forge_cfg.id,
+            experimental: forge_cfg.kind.experimental(),
             kind: forge_cfg.kind,
             host: forge_cfg.host,
+            web_base_path: forge_cfg.web_base_path,
             capabilities,
             auth_status,
         });
@@ -193,12 +199,14 @@ pub async fn probe_forge_summaries(
         let Ok((index, result)) = probe else {
             continue;
         };
+        summaries[index].viewer_identity = result.viewer;
         summaries[index].auth_status = result.status;
     }
     summaries
 }
 
 pub(crate) struct ViewerProbe {
+    pub viewer: Option<perch_forge::ViewerIdentity>,
     pub status: ForgeAuthStatus,
     pub version: Option<perch_forge::CredentialVersion>,
     pub observed_version: Option<perch_forge::CredentialVersion>,
@@ -234,6 +242,7 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
         }
         _ => None,
     };
+    let viewer = verified.and_then(|_| result.as_ref().ok().cloned());
     let status = match result {
         Ok(viewer) => ForgeAuthStatus::Connected {
             viewer: (!viewer.login.is_empty()).then_some(viewer.login),
@@ -247,6 +256,7 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
         },
     };
     ViewerProbe {
+        viewer,
         status,
         version: verified,
         observed_version,

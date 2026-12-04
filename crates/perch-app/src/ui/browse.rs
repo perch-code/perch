@@ -80,8 +80,9 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     {
         let backend = backend.clone();
         Effect::new(move |_| {
+            let revision = state.browse_revision.get();
             if let Some(query) = query.get() {
-                backend.browse(&query, 1, false);
+                backend.browse(&query, 1, None, false, revision);
             }
         });
     }
@@ -91,7 +92,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             let polls = state.polls.get();
             if seen.is_some_and(|seen| seen != polls) {
                 if let Some(query) = query.get_untracked() {
-                    backend.browse(&query, 1, true);
+                    backend.browse(&query, 1, None, true, state.browse_revision.get_untracked());
                 }
             }
             polls
@@ -171,11 +172,19 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             .debug_name("browse more")
             .on_event_stop(el::Click, move |_, _| {
                 if let (Some(query), Some(page)) = (query.get_untracked(), page()) {
-                    more_backend.browse(&query, page.pages + 1, false);
+                    if let Some(cursor) = page.next_cursor {
+                        more_backend.browse(
+                            &query,
+                            page.pages + 1,
+                            Some(cursor),
+                            false,
+                            state.browse_revision.get_untracked(),
+                        );
+                    }
                 }
             })
             .style(move |s| {
-                let more = page().is_some_and(|page| page.more);
+                let more = page().is_some_and(|page| page.next_cursor.is_some());
                 crate::ui::widgets::clickable(s)
                     .font_size(theme::TEXT_META)
                     .color(theme::nav_muted())
@@ -380,6 +389,7 @@ mod tests {
             merged: false,
             author_login: "rohan".into(),
             author_avatar_url: String::new(),
+            created_at: None,
             updated_at: "2026-09-19T12:00:00Z".parse().unwrap(),
             html_url: String::new(),
         }
@@ -390,7 +400,15 @@ mod tests {
     ) -> Vec<(String, u32, bool)> {
         let mut out = Vec::new();
         while let Ok(command) = commands.try_recv() {
-            if let Command::Browse { query, page, poll } = command {
+            if let Command::Browse {
+                account_revision: _,
+                query,
+                page,
+                cursor,
+                poll,
+            } = command
+            {
+                assert_eq!(cursor.as_deref(), (page > 1).then_some("opaque-page"));
                 out.push((query, page, poll));
             }
         }
@@ -434,12 +452,14 @@ mod tests {
         );
 
         state.apply(Event::BrowseResults {
+            account_revision: 0,
+            cursor: None,
             query: query.clone(),
             page: 1,
             poll: false,
-            result: Ok(perch_core::SearchPage {
+            result: Ok(perch_forge::BrowsePage {
                 hits: vec![hit(1, "Fence"), hit(2, "Spans")],
-                more: true,
+                next_cursor: Some("opaque-page".into()),
             }),
         });
         repaint(&mut harness);

@@ -43,7 +43,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::timefmt;
 use crate::ui::nav_row;
-use crate::ui::widgets::{avatar, clickable, sidebar_glyph, state_glyph};
+use crate::ui::widgets::{clickable, sidebar_glyph, state_glyph};
 
 /// How long the pointer rests on a link before its preview card opens.
 pub const REST: Duration = Duration::from_millis(400);
@@ -144,6 +144,7 @@ enum KnownGitHub {
 /// Per-environment cache of GitHub link previews and local code snippets.
 #[derive(Default)]
 pub(crate) struct LinkPreviews {
+    account_revision: Cell<u64>,
     github: RefCell<HashMap<String, KnownGitHub>>,
     github_asked: RefCell<HashSet<String>>,
     code: RefCell<HashMap<String, CodePreviewAnswer>>,
@@ -280,9 +281,33 @@ pub fn trigger_entered(owner: ViewId, target: &Target) -> bool {
     false
 }
 
+/// Retire account-scoped cards and their in-flight requests when forge state
+/// is republished. The next request has a fresh key, even for the same URL.
+pub fn reset_remote_previews() {
+    let store = cache();
+    store
+        .account_revision
+        .set(store.account_revision.get().wrapping_add(1));
+    store.github.borrow_mut().clear();
+    store.github_asked.borrow_mut().clear();
+    let remote = ACTIVE.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|a| {
+            Rc::ptr_eq(&a.cache, &store)
+                && (matches!(a.waiting.borrow().as_ref(), Some(WaitingFor::GitHub(_)))
+                    || matches!(a.content.get_untracked(), CardContent::GitHub(_)))
+        })
+    });
+    if remote {
+        close_active();
+    }
+}
+
 /// Receive a GitHub preview response from the engine.
 pub fn github_arrived(key: String, answer: LinkPreviewAnswer) {
     let store = cache();
+    if !store.github_asked.borrow().contains(&key) {
+        return;
+    }
     let known = match answer {
         LinkPreviewAnswer::Found(preview) => KnownGitHub::Found(Rc::from(preview)),
         LinkPreviewAnswer::NotFound => KnownGitHub::NotFound,
@@ -574,7 +599,36 @@ pub fn with_link_preview<V: IntoView + 'static>(view: V, target: Target) -> impl
 // Resolving initial content and issuing requests
 // ---------------------------------------------------------------------
 
-fn parse_github_url(state: Option<AppState>, url: &str) -> Option<GitHubLink> {
+fn parse_forge_url(state: Option<AppState>, url: &str) -> Option<GitHubLink> {
+    if let Some(subject) = state.and_then(|state| {
+        state.forges.with_untracked(|forges| {
+            forges
+                .iter()
+                .filter(|f| f.kind == perch_core::ForgeKind::GitLab)
+                .filter_map(|f| {
+                    let endpoint = perch_forge::GitRemoteUrls::new(
+                        &f.host,
+                        f.web_base_path.as_deref(),
+                        None,
+                        None,
+                    )?;
+                    let parsed = perch_forge::preview::parse_gitlab_subject(&endpoint, url)?;
+                    Some((
+                        f.web_base_path.as_ref().map_or(0, String::len),
+                        parsed.subject,
+                    ))
+                })
+                .max_by_key(|(prefix, _)| *prefix)
+                .map(|(_, key)| key)
+        })
+    }) {
+        let repo = subject.repo.as_str().to_owned();
+        let number = subject.number;
+        return Some(match subject.kind {
+            perch_core::ItemKind::Issue => GitHubLink::Subject { repo, number },
+            perch_core::ItemKind::PullRequest => GitHubLink::ChangeRequest { repo, number },
+        });
+    }
     let hosts = state
         .map(|app| app.github_hosts.get_untracked())
         .unwrap_or_default();
@@ -584,14 +638,34 @@ fn parse_github_url(state: Option<AppState>, url: &str) -> Option<GitHubLink> {
 /// Seed a GitHub subject preview from `AppState.items` if the item is
 /// already known in the sidebar, so hovering it feels instantaneous.
 fn seed_from_items(state: Option<AppState>, link: &GitHubLink) -> Option<GitHubPreview> {
-    let GitHubLink::Subject { repo, number } = link else {
-        return None;
-    };
     let app = state?;
+    let (repo, number, kind) = match link {
+        GitHubLink::ChangeRequest { repo, number } => {
+            (repo, *number, Some(perch_core::ItemKind::PullRequest))
+        }
+        GitHubLink::Subject { repo, number } => {
+            let key = perch_core::RepoKey::parse_identity(repo).ok()?;
+            let issue_only = app.forges.with_untracked(|forges| {
+                forges
+                    .iter()
+                    .any(|f| f.kind == perch_core::ForgeKind::GitLab && f.host == key.host())
+            });
+            (
+                repo,
+                *number,
+                issue_only.then_some(perch_core::ItemKind::Issue),
+            )
+        }
+        _ => return None,
+    };
+    let repo = perch_core::RepoKey::parse_identity(repo).ok()?;
     app.items.with_untracked(|items| {
         items.iter().find_map(|item| {
             let subject = item.subject.as_ref()?;
-            if subject.number() != *number || subject.repo() != &repo.parse().ok()? {
+            if subject.number() != number
+                || subject.repo() != &repo
+                || kind.is_some_and(|kind| kind != subject.kind())
+            {
                 return None;
             }
             match subject {
@@ -867,7 +941,7 @@ fn resolve_initial(
                 }
                 let link = url
                     .as_deref()
-                    .and_then(|u| parse_github_url(state, u))
+                    .and_then(|u| parse_forge_url(state, u))
                     .unwrap_or_else(|| GitHubLink::Commit {
                         repo: repo.clone(),
                         sha: sha.to_ascii_lowercase(),
@@ -879,7 +953,7 @@ fn resolve_initial(
             link: Some(url), ..
         }
         | Target::Url(url) => {
-            let link = parse_github_url(state, url)?;
+            let link = parse_forge_url(state, url)?;
             Some(resolve_github(store, link, target, state))
         }
         Target::Local { .. } => None,
@@ -892,7 +966,10 @@ fn resolve_github(
     target: &Target,
     state: Option<AppState>,
 ) -> (CardContent, Option<WaitingFor>, bool) {
-    let key = link.cache_key();
+    let mut key = link.cache_key();
+    if store.account_revision.get() != 0 {
+        key = format!("{}:{key}", store.account_revision.get());
+    }
     let is_code = matches!(link, GitHubLink::Blob { .. });
     if let Some(known) = store.github.borrow().get(&key).cloned() {
         return match known {
@@ -1381,6 +1458,7 @@ fn subject_card_view(
     let labels_view = labels_row(card.labels);
     let footer = meta_footer(
         state,
+        card.repo,
         card.author_login,
         card.author_avatar_url,
         card.comments,
@@ -1436,6 +1514,7 @@ fn labels_row(labels: Vec<GhLabel>) -> AnyView {
 
 fn meta_footer(
     state: Option<AppState>,
+    repo: String,
     author_login: String,
     author_avatar_url: String,
     comments: u32,
@@ -1451,9 +1530,15 @@ fn meta_footer(
                 let url = author_avatar_url.clone();
                 let seed = author_login.clone();
                 items.push(
-                    avatar(app, move || url.clone(), 16.0, seed)
-                        .style(|s| s.flex_shrink(0.0_f32))
-                        .into_any(),
+                    crate::ui::widgets::avatar_for_repo(
+                        app,
+                        move || url.clone(),
+                        16.0,
+                        seed,
+                        Some(repo),
+                    )
+                    .style(|s| s.flex_shrink(0.0_f32))
+                    .into_any(),
                 );
             }
         }
@@ -1532,6 +1617,7 @@ fn commit_card_view(
     state: Option<AppState>,
     close: impl Fn() + Clone + 'static,
 ) -> AnyView {
+    let avatar_repo = repo.clone();
     let when_text = committed_at.map(|at| {
         let now = state
             .map(|app| app.now.get_untracked())
@@ -1636,9 +1722,15 @@ fn commit_card_view(
                     let url = author_avatar_url.clone();
                     let seed = author_label.clone();
                     items.push(
-                        avatar(app, move || url.clone(), 16.0, seed)
-                            .style(|s| s.flex_shrink(0.0_f32))
-                            .into_any(),
+                        crate::ui::widgets::avatar_for_repo(
+                            app,
+                            move || url.clone(),
+                            16.0,
+                            seed,
+                            Some(avatar_repo),
+                        )
+                        .style(|s| s.flex_shrink(0.0_f32))
+                        .into_any(),
                     );
                 }
             }
@@ -1805,7 +1897,7 @@ fn discussion_card_view(
             .into_any()
     };
 
-    let footer = meta_footer(state, author_login, author_avatar_url, comments, None);
+    let footer = meta_footer(state, repo, author_login, author_avatar_url, comments, None);
 
     Stack::vertical((
         header,
@@ -1837,6 +1929,7 @@ fn release_card_view(
     state: Option<AppState>,
     close: impl Fn() + Clone + 'static,
 ) -> AnyView {
+    let avatar_repo = repo.clone();
     let when_text = published_at.map(|at| {
         let now = state
             .map(|app| app.now.get_untracked())
@@ -1943,7 +2036,7 @@ fn release_card_view(
             .into_any()
     };
 
-    let footer = meta_footer(state, author_login, author_avatar_url, 0, None);
+    let footer = meta_footer(state, avatar_repo, author_login, author_avatar_url, 0, None);
 
     Stack::vertical((
         header,
@@ -2583,10 +2676,84 @@ mod tests {
         WANTED_GITHUB.with(|w| w.borrow_mut().clear());
         WANTED_CODE.with(|w| w.borrow_mut().clear());
         let store = cache();
+        store.account_revision.set(0);
         store.github.borrow_mut().clear();
         store.github_asked.borrow_mut().clear();
         store.code.borrow_mut().clear();
         store.code_asked.borrow_mut().clear();
+    }
+
+    #[test]
+    fn gitlab_hover_routes_the_mounted_nested_project_and_seeds_the_requested_kind() {
+        let app = AppState::new();
+        let repo: perch_core::RepoKey = "lab.example:8443/Team/Sub/Widget".parse().unwrap();
+        app.forges.set(vec![perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("company").unwrap(),
+            kind: perch_core::ForgeKind::GitLab,
+            host: repo.host().into(),
+            web_base_path: Some("/apps/git".into()),
+            experimental: false,
+            capabilities: perch_forge::ForgeCapabilities::empty(),
+            auth_status: perch_forge::ForgeAuthStatus::Connected {
+                viewer: Some("reader".into()),
+            },
+            viewer_identity: None,
+        }]);
+        let issue = ItemSubject::Issue(serde_json::from_value(serde_json::json!({
+            "repo":repo,"number":7,"title":"Issue seven","state":"open","updated_at":"2026-10-01T00:00:00Z"
+        })).unwrap());
+        let pr = ItemSubject::PullRequest(serde_json::from_value(serde_json::json!({
+            "repo":repo,"number":7,"title":"MR seven","state":"open","author_login":"writer","author_avatar_url":"",
+            "head_sha":"head","head_ref":"topic","base_sha":"base","base_ref":"main","draft":false,"merged":false,
+            "additions":0,"deletions":0,"changed_files":0
+        })).unwrap());
+        let item = |subject| {
+            let mut item = perch_core::Item::new(&repo, jiff::Timestamp::UNIX_EPOCH);
+            item.subject = Some(subject);
+            item
+        };
+        let issues_first = vec![item(issue.clone()), item(pr.clone())];
+        let mrs_first = vec![item(pr), item(issue)];
+        let store = LinkPreviews::default();
+        for (path, items, expected) in [
+            (
+                "issues",
+                mrs_first,
+                "subject:lab.example:8443/team/sub/widget#7",
+            ),
+            (
+                "merge_requests",
+                issues_first,
+                "change:lab.example:8443/team/sub/widget!7",
+            ),
+        ] {
+            app.items.set(items);
+            let target = Target::Url(format!(
+                "https://LAB.example:8443/apps/git/Team/Sub/Widget/-/{path}/7#note_123"
+            ));
+            let (content, Some(WaitingFor::GitHub(key)), _) =
+                resolve_initial(&store, &target, Some(app)).unwrap()
+            else {
+                panic!("missing hover request")
+            };
+            assert_eq!(key, expected);
+            let CardContent::GitHub(preview) = content else {
+                panic!("missing cached subject preview")
+            };
+            assert!(match preview.as_ref() {
+                GitHubPreview::Issue { title, .. } => path == "issues" && title == "Issue seven",
+                GitHubPreview::PullRequest { title, .. } =>
+                    path == "merge_requests" && title == "MR seven",
+                _ => false,
+            });
+        }
+        for url in [
+            "https://lab.example:8443/sibling/Team/Sub/Widget/-/issues/7",
+            "https://lab.example/Team/Sub/Widget/-/issues/7",
+            "https://other.example:8443/apps/git/Team/Sub/Widget/-/issues/7",
+        ] {
+            assert!(parse_forge_url(Some(app), url).is_none());
+        }
     }
 
     #[test]

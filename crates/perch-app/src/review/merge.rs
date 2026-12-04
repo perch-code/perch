@@ -1301,9 +1301,7 @@ fn conflicts_detail(snapshot: &MergeSnapshot, base: &str) -> String {
 /// it makes: Claude or Codex, whichever was last asked, as Write with
 /// does.
 fn conflicts_agent(app: AppState, state: ReviewState) -> Option<AgentChoice> {
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
+    let viewer = app.review_viewer(state).map(|(login, _)| login);
     let may = state.item.with(|item| {
         state.pull_request_overview.with(|overview| {
             item.as_ref().is_some_and(|item| {

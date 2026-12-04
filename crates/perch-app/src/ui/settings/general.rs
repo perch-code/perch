@@ -66,10 +66,11 @@ fn source_forges_group(page: &Page) -> Group {
                                 }
                             };
                             format!(
-                                "{} on {} ({}, {})",
+                                "{} on {} ({}{}, {})",
                                 forge.id,
                                 forge.host,
                                 forge.kind.as_str(),
+                                if forge.experimental || forge.kind.experimental() { ", Experimental" } else { "" },
                                 status
                             )
                         })

@@ -443,9 +443,86 @@ impl GitLabForge {
         if !self.can_update_change(key).await? {
             return Ok(None);
         }
+        self.project_users(&key.repo, limit).await.map(Some)
+    }
+
+    pub(super) async fn set_assignee(
+        &self,
+        key: &SubjectKey,
+        login: &str,
+        assign: bool,
+    ) -> Result<perch_core::Assigned, ForgeError> {
+        self.validate_repo(&key.repo)?;
+        let (operation, input, subject) = match key.kind {
+            ItemKind::Issue => ("issueSetAssignees", "IssueSetAssigneesInput", "issue"),
+            ItemKind::PullRequest => (
+                "mergeRequestSetAssignees",
+                "MergeRequestSetAssigneesInput",
+                "mergeRequest",
+            ),
+        };
+        // APPEND/REMOVE changes only this user, including when another client is editing.
+        let query = format!(
+            "mutation PerchAssignee($input: {input}!) {{
+                result: {operation}(input: $input) {{ errors subject: {subject} {{
+                    iid updatedAt assignees {{ nodes {{ username }} }} }} }}
+            }}"
+        );
+        let variables = json!({ "input": {
+            "projectPath": key.repo.path(), "iid": key.number.to_string(),
+            "assigneeUsernames": [login], "operationMode": if assign { "APPEND" } else { "REMOVE" },
+        }});
+        let data = self.graphql(&query, variables, None).await?;
+        let result = &data["result"];
+        if let Some(errors) = result["errors"]
+            .as_array()
+            .filter(|errors| !errors.is_empty())
+        {
+            return Err(ForgeError::Graphql(
+                errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Receipt {
+            iid: String,
+            updated_at: jiff::Timestamp,
+            assignees: Assignees,
+        }
+        #[derive(Deserialize)]
+        struct Assignees {
+            nodes: Vec<GitLabUser>,
+        }
+        let receipt: Receipt = serde_json::from_value(result["subject"].clone())
+            .map_err(|e| ForgeError::Decode(format!("GitLab assignee response: {e}")))?;
+        if receipt.iid.parse::<u64>().ok() != Some(key.number) {
+            return Err(ForgeError::Conflict(
+                "GitLab returned another subject's assignees".into(),
+            ));
+        }
+        Ok(perch_core::Assigned {
+            assignees: receipt
+                .assignees
+                .nodes
+                .into_iter()
+                .map(|user| user.username)
+                .collect(),
+            updated_at: receipt.updated_at,
+        })
+    }
+
+    pub(super) async fn project_users(
+        &self,
+        repo: &RepoKey,
+        limit: usize,
+    ) -> Result<Vec<MentionableUser>, ForgeError> {
         let mut members = Vec::new();
         let mut page = Some(1);
-        let url = self.project_url(&key.repo, "/users")?;
+        let url = self.project_url(repo, "/users")?;
         while let Some(n) = page.filter(|_| members.len() < limit) {
             let (users, next) = self.page::<GitLabUser>(&url, n).await?;
             members.extend(users.into_iter().take(limit - members.len()).map(|u| {
@@ -457,6 +534,6 @@ impl GitLabForge {
             }));
             page = next;
         }
-        Ok(Some(members))
+        Ok(members)
     }
 }

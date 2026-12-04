@@ -189,7 +189,8 @@ impl GitLabMergeRequest {
             merged: self.state.eq_ignore_ascii_case("merged") || self.merged_at.is_some(),
             author_login,
             author_avatar_url,
-            updated_at: parse_ts(self.updated_at.as_deref()).unwrap_or_else(Timestamp::now),
+            created_at: parse_ts(self.created_at.as_deref()),
+            updated_at: parse_ts(self.updated_at.as_deref()).unwrap_or(Timestamp::UNIX_EPOCH),
             html_url: self.web_url,
         })
     }
@@ -560,12 +561,23 @@ pub struct GitLabTodo {
 
 #[derive(Debug, Deserialize)]
 pub struct GitLabProject {
+    pub id: Option<u64>,
     #[serde(default)]
     pub path_with_namespace: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct GitLabTodoTarget {
+    pub state: Option<String>,
+    pub author: Option<GitLabUser>,
+    pub merged_by: Option<GitLabUser>,
+    pub closed_by: Option<GitLabUser>,
+    pub merged_at: Option<String>,
+    pub closed_at: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub reviewers: Vec<GitLabUser>,
     #[serde(default)]
     pub iid: Option<u64>,
     #[serde(default)]
@@ -573,10 +585,22 @@ pub struct GitLabTodoTarget {
 }
 
 impl GitLabTodo {
+    pub fn item_kind(&self) -> Option<ItemKind> {
+        match self.target_type.as_str() {
+            "Issue" | "WorkItem" => Some(ItemKind::Issue),
+            "MergeRequest" => Some(ItemKind::PullRequest),
+            _ => None,
+        }
+    }
+
+    pub fn target_iid(&self) -> Option<u64> {
+        self.target.as_ref()?.iid.filter(|id| *id > 0)
+    }
+
     pub fn into_thread(self, host: &str) -> Result<Thread, perch_forge::ForgeError> {
         let kind = match self.target_type.as_str() {
             "MergeRequest" => SubjectKind::PullRequest,
-            "Issue" => SubjectKind::Issue,
+            "Issue" | "WorkItem" => SubjectKind::Issue,
             other => SubjectKind::Other(other.to_string()),
         };
         let reason = match self.action_name.as_str() {
@@ -586,6 +610,40 @@ impl GitLabTodo {
             "build_failed" | "unmergeable" => Reason::CiActivity,
             other => Reason::Other(other.to_string()),
         };
+        let updated_at = parse_ts(self.updated_at.as_deref().or(self.created_at.as_deref()))
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        let subject_snapshot = self.target.as_ref().and_then(|target| {
+            use perch_core::{SubjectSnapshot, SubjectState};
+            let state = match (self.item_kind()?, target.state.as_deref()?) {
+                (ItemKind::Issue, "opened" | "open") => SubjectState::IssueOpen,
+                (ItemKind::Issue, "closed") => SubjectState::IssueClosed,
+                (ItemKind::PullRequest, "merged") => SubjectState::PrMerged,
+                (ItemKind::PullRequest, "closed") => SubjectState::PrClosed,
+                (ItemKind::PullRequest, "opened" | "open") if target.draft => SubjectState::PrDraft,
+                (ItemKind::PullRequest, "opened" | "open") => SubjectState::PrOpen,
+                _ => return None,
+            };
+            let (author_login, author_avatar_url) = target
+                .author
+                .as_ref()
+                .map(|u| (u.username.clone(), u.avatar_url.clone().unwrap_or_default()))
+                .unwrap_or_default();
+            Some(SubjectSnapshot {
+                author_login,
+                author_avatar_url,
+                state,
+                churn: None,
+                review_requested: !target.reviewers.is_empty(),
+                participants: None,
+                closed_at: parse_ts(target.merged_at.as_deref().or(target.closed_at.as_deref())),
+                closed_by: target
+                    .merged_by
+                    .as_ref()
+                    .or(target.closed_by.as_ref())
+                    .map(|u| u.username.clone()),
+                at: updated_at,
+            })
+        });
         let path = self
             .project
             .ok_or_else(|| perch_forge::ForgeError::Decode("GitLab to-do has no project".into()))?
@@ -597,12 +655,14 @@ impl GitLabTodo {
             .as_ref()
             .and_then(|t| t.title.clone())
             .unwrap_or_else(|| self.body.clone());
-        let subject_url = self
-            .target
-            .as_ref()
-            .and_then(|t| t.iid)
-            .map(|iid| format!("{}/{iid}", self.target_url.trim_end_matches('/')))
-            .or_else(|| (!self.target_url.is_empty()).then_some(self.target_url));
+        let subject_url = (!self.target_url.is_empty()).then(|| {
+            self.target_url
+                .split(['#', '?'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned()
+        });
 
         Ok(Thread {
             id: format!("gl:todo:{}", self.id),
@@ -611,8 +671,7 @@ impl GitLabTodo {
             local_read: false,
             restored_at: None,
             reason,
-            updated_at: parse_ts(self.updated_at.as_deref().or(self.created_at.as_deref()))
-                .unwrap_or_else(Timestamp::now),
+            updated_at,
             last_read_at: None,
             subject: Subject {
                 title,
@@ -624,7 +683,7 @@ impl GitLabTodo {
                 key,
                 owner_avatar_url: String::new(),
             },
-            subject_snapshot: None,
+            subject_snapshot,
             run_snapshot: None,
             snoozed_until: None,
         })
@@ -721,6 +780,7 @@ pub fn build_checks(pipeline: Option<GitLabPipeline>, jobs: Vec<GitLabJob>) -> C
 
 #[derive(Debug, Deserialize)]
 pub struct GitLabIssue {
+    pub references: Option<GitLabReferences>,
     pub iid: u64,
     #[serde(default)]
     pub title: String,
@@ -747,6 +807,43 @@ pub struct GitLabIssue {
 }
 
 impl GitLabIssue {
+    pub fn into_search_hit(
+        self,
+        host: &str,
+        project: Option<&RepoKey>,
+    ) -> Result<SearchHit, perch_forge::ForgeError> {
+        let repo = match self
+            .references
+            .as_ref()
+            .and_then(|r| r.full.rsplit_once('#'))
+        {
+            Some((path, _)) => RepoKey::new(host, path)
+                .map_err(|e| perch_forge::ForgeError::Decode(e.to_string()))?,
+            None => project.cloned().ok_or_else(|| {
+                perch_forge::ForgeError::Decode("GitLab issue has no repository identity".into())
+            })?,
+        };
+        let (author_login, author_avatar_url) = self
+            .author
+            .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
+            .unwrap_or_default();
+        Ok(SearchHit {
+            repo,
+            kind: ItemKind::Issue,
+            number: self.iid,
+            title: self.title,
+            state: normalize_state(&self.state),
+            state_reason: None,
+            draft: false,
+            merged: false,
+            author_login,
+            author_avatar_url,
+            created_at: parse_ts(self.created_at.as_deref()),
+            updated_at: parse_ts(self.updated_at.as_deref()).unwrap_or(Timestamp::UNIX_EPOCH),
+            html_url: self.web_url,
+        })
+    }
+
     pub fn into_issue(self, repo: &RepoKey) -> Issue {
         let (author_login, author_avatar_url) = self
             .author

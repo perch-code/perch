@@ -138,7 +138,7 @@ mod tests {
         let conn = Connection::open(db).unwrap();
         conn.execute_batch(
             "UPDATE meta SET value='41' WHERE key='schema_version';
-             ALTER TABLE threads DROP COLUMN forge_id;",
+             DROP TABLE threads; CREATE TABLE threads(position INTEGER NOT NULL UNIQUE, id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, json TEXT NOT NULL);",
         )
         .unwrap();
         conn

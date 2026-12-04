@@ -21,12 +21,14 @@ use tokio::sync::Notify;
 use super::Ctx;
 use crate::context_cli::{gather_archive, gather_history, render, Mode};
 
-const ITEM_KINDS: [&str; 5] = [
+const ITEM_KINDS: [&str; 7] = [
     "pulls",
     "issues",
     "worktrees",
     "github/pulls",
     "github/issues",
+    "history/pulls",
+    "history/issues",
 ];
 const HISTORY_EXPORT_BATCH: usize = 32;
 const HISTORY_INDEX_INTERVAL: Duration = Duration::from_secs(30);
@@ -51,7 +53,7 @@ impl Place {
     }
 }
 
-fn repo_place(root: &Path, key: &RepoKey) -> PathBuf {
+pub(super) fn repo_place(root: &Path, key: &RepoKey) -> PathBuf {
     let repos = root.join("knowledge/perch/repos");
     if key.is_local() || key.as_str() != key.display_name() {
         // Preserve the conventional owner/repo and local/name directories.
@@ -96,7 +98,12 @@ fn history_place(key: &RepoKey, repo: PathBuf, kind: ItemKind, number: u64) -> P
         ItemKind::PullRequest => "pulls",
         ItemKind::Issue => "issues",
     };
-    let item = Path::new("github").join(kind).join(number.to_string());
+    let prefix = if key.host() == perch_core::GITHUB_COM {
+        "github"
+    } else {
+        "history"
+    };
+    let item = Path::new(prefix).join(kind).join(number.to_string());
     Place {
         key: key.clone(),
         repo,
@@ -502,8 +509,11 @@ impl Archive {
     }
 
     fn write_history(&self, cache: &Cache, id: &str) -> Result<bool, String> {
-        let Some((subject, discussion)) =
-            cache.load_history_subject(id).map_err(|e| e.to_string())?
+        let Some(perch_cache::HistoryEntry {
+            subject,
+            discussion,
+            web_url,
+        }) = cache.load_history_entry(id).map_err(|e| e.to_string())?
         else {
             return Ok(false);
         };
@@ -520,7 +530,10 @@ impl Archive {
             Some(subject.subject_state()),
             false,
         );
-        let files = render(&gather_history(id, subject, &discussion), Mode::Archive);
+        let files = render(
+            &gather_history(id, subject, &discussion, web_url),
+            Mode::Archive,
+        );
         self.shared
             .catalog
             .lock()
@@ -883,6 +896,7 @@ fn prune_repo(root: &Path, repo: &Path) -> io::Result<()> {
         remove_empty_dir(&repo.join(kind))?;
     }
     remove_empty_dir(&repo.join("github"))?;
+    remove_empty_dir(&repo.join("history"))?;
     // The only file at this level is the generated index. Keep it when
     // any item directories (including ones still being rebuilt) remain.
     let index = repo.join("INDEX.md");

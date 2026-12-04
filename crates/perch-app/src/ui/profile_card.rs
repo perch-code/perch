@@ -28,7 +28,7 @@ use crate::backend::ProfileAnswer;
 use crate::icons::SidebarIcon;
 use crate::review::cards::within_window;
 use crate::theme;
-use crate::ui::widgets::{avatar, sidebar_glyph};
+use crate::ui::widgets::sidebar_glyph;
 
 /// How long the pointer rests on a login before its card is asked for.
 const REST: Duration = Duration::from_millis(400);
@@ -48,6 +48,7 @@ enum Known {
 
 #[derive(Default)]
 pub(crate) struct Profiles {
+    generation: Cell<u64>,
     profiles: RefCell<HashMap<String, Known>>,
     asked: RefCell<HashSet<String>>,
 }
@@ -63,17 +64,31 @@ thread_local! {
     static RESTED: RefCell<Option<Rc<Hover>>> = const { RefCell::new(None) };
 }
 
+/// Retire requests and visible profile content from the prior account set.
+pub(crate) fn reset() {
+    let cache = profiles();
+    cache.generation.set(cache.generation.get().wrapping_add(1));
+    cache.asked.borrow_mut().clear();
+    cache.profiles.borrow_mut().clear();
+    let hover = RESTED.with(|rested| rested.borrow().clone());
+    if let Some(hover) =
+        hover.filter(|h| Rc::ptr_eq(&h.profiles, &cache) && matches!(h.subject, Subject::Login(_)))
+    {
+        hover.close();
+    }
+}
+
 /// Whether a login has a profile to show: an app's has none.
 fn carded(login: &str) -> bool {
     !login.is_empty() && login != "Copilot" && !login.ends_with("[bot]")
 }
 
 /// Ask GitHub who `login` is, unless it has been asked.
-fn want(hover: &Hover, login: &str) {
-    if hover.profiles.asked.borrow_mut().insert(login.to_string()) {
+fn want(hover: &Hover, login: &str, key: &str) {
+    if hover.profiles.asked.borrow_mut().insert(key.to_owned()) {
         #[cfg(test)]
         tests::WANTED.with(|wanted| wanted.borrow_mut().push(login.to_string()));
-        crate::windows::want_profile(hover.state, login);
+        crate::windows::want_profile(hover.state, login, hover.repo.clone(), key.to_owned());
     }
 }
 
@@ -82,6 +97,9 @@ fn want(hover: &Hover, login: &str) {
 /// could not be asked is forgotten, to be asked again on the next rest.
 pub fn arrived(login: String, answer: ProfileAnswer) {
     let cache = profiles();
+    if !cache.asked.borrow().contains(&login) {
+        return;
+    }
     let known = match answer {
         ProfileAnswer::Found(profile) => Known::Found(Rc::new(profile)),
         ProfileAnswer::NoAccount => Known::NoAccount,
@@ -117,6 +135,7 @@ enum Subject {
 /// One login or face, and its card.
 struct Hover {
     profiles: Rc<Profiles>,
+    repo: Option<perch_core::RepoKey>,
     state: Option<crate::state::AppState>,
     /// What the pointer rests on, which the card hangs under.
     trigger: ViewId,
@@ -169,22 +188,32 @@ impl Hover {
         if let Some(last) = last.filter(|last| !Rc::ptr_eq(last, self)) {
             last.close();
         }
-        *self.rested.borrow_mut() = Some(login.clone());
+        let key = match &self.repo {
+            Some(repo) => format!(
+                "{}\0{}\0{login}",
+                self.profiles.generation.get(),
+                repo.canonical()
+            ),
+            None if self.profiles.generation.get() == 0 => login.clone(),
+            None => format!("{}::{login}", self.profiles.generation.get()),
+        };
+        *self.rested.borrow_mut() = Some(key.clone());
         if let Subject::Local(body) = &self.subject {
             self.show("hover-card", body);
             return;
         }
-        let known = self.profiles.profiles.borrow().get(&login).cloned();
+        let known = self.profiles.profiles.borrow().get(&key).cloned();
         match known {
             Some(Known::Found(profile)) => self.show_profile(profile),
             Some(Known::NoAccount) => {}
-            None => want(self, &login),
+            None => want(self, &login, &key),
         }
     }
 
     fn show_profile(self: &Rc<Self>, profile: Rc<Profile>) {
         let state = self.state;
-        self.show("profile-card", move || profile_body(state, &profile));
+        let repo = self.repo.as_ref().map(|r| r.as_str().to_owned());
+        self.show("profile-card", move || profile_body(state, &profile, repo));
     }
 
     /// Open the card, `name`d for tests, with `body` in it, unless it is
@@ -242,11 +271,21 @@ fn after(wait: Duration, action: impl FnOnce() + 'static) {
 ///
 /// Whether the pointer is over the view is read from floem's hover path,
 /// as `track_hover` reads it, rather than taken from which event came.
+#[cfg(test)]
 pub fn with_profile_card<V: IntoView + 'static>(
     view: V,
     login: impl Fn() -> Option<String> + 'static,
 ) -> impl IntoView {
-    hovered(view, Subject::Login(Box::new(login)))
+    let state: Option<crate::state::AppState> = floem::reactive::Context::get();
+    with_profile_card_for(view, state.and_then(|s| s.current_repo()), login)
+}
+
+pub(crate) fn with_profile_card_for<V: IntoView + 'static>(
+    view: V,
+    repo: Option<perch_core::RepoKey>,
+    login: impl Fn() -> Option<String> + 'static,
+) -> impl IntoView {
+    hovered(view, Subject::Login(Box::new(login)), repo)
 }
 
 /// `view` with a card of what Perch already knows, built by `body` each
@@ -255,14 +294,19 @@ pub fn with_card<V: IntoView + 'static>(
     view: V,
     body: impl Fn() -> AnyView + 'static,
 ) -> impl IntoView {
-    hovered(view, Subject::Local(Box::new(body)))
+    hovered(view, Subject::Local(Box::new(body)), None)
 }
 
-fn hovered<V: IntoView + 'static>(view: V, subject: Subject) -> impl IntoView {
+fn hovered<V: IntoView + 'static>(
+    view: V,
+    subject: Subject,
+    repo: Option<perch_core::RepoKey>,
+) -> impl IntoView {
     let view = view.into_intermediate();
     let id = view.view_id();
     let hover = Rc::new(Hover {
         profiles: profiles(),
+        repo,
         state: floem::reactive::Context::get(),
         trigger: id,
         subject,
@@ -338,11 +382,18 @@ pub fn card_line(icon: SidebarIcon, said: impl IntoView + 'static, name: &'stati
 
 /// A login's card: the face, the name beside the login, then a line each
 /// for where they work and where they are, when they say.
-fn profile_body(state: Option<crate::state::AppState>, profile: &Profile) -> AnyView {
+fn profile_body(
+    state: Option<crate::state::AppState>,
+    profile: &Profile,
+    repo: Option<String>,
+) -> AnyView {
     let face = {
         let (url, seed) = (profile.avatar_url.clone(), profile.login.clone());
         match state {
-            Some(app) => avatar(app, move || url.clone(), FACE, seed).into_any(),
+            Some(app) => {
+                crate::ui::widgets::avatar_for_repo(app, move || url.clone(), FACE, seed, repo)
+                    .into_any()
+            }
             None => Empty::new().into_any(),
         }
     };
@@ -488,6 +539,23 @@ mod tests {
     }
 
     #[test]
+    fn a_reload_discards_stale_profile_replies_and_releases_pending_requests() {
+        let cache = profiles();
+        let old = String::from("old-account-key");
+        let current = String::from("new-account-key");
+        cache.asked.borrow_mut().insert(old.clone());
+        reset();
+        cache.asked.borrow_mut().insert(current.clone());
+        arrived(old.clone(), profile("sam", ""));
+        assert!(!cache.profiles.borrow().contains_key(&old));
+        arrived(current.clone(), ProfileAnswer::Failed);
+        assert!(!cache.asked.borrow().contains(&current));
+        cache.asked.borrow_mut().insert(current.clone());
+        arrived(current.clone(), profile("sam", ""));
+        assert!(cache.profiles.borrow().contains_key(&current));
+    }
+
+    #[test]
     fn a_pointer_that_only_passes_over_asks_nothing() {
         let mut harness = window("passes");
         harness.pointer_move(50.0, 38.0);
@@ -501,6 +569,7 @@ mod tests {
     #[test]
     fn the_card_stays_under_the_pointer_and_goes_when_it_leaves_both() {
         let mut harness = window("stays");
+        profiles().asked.borrow_mut().insert("stays".into());
         arrived("stays".into(), profile("stays", ""));
         harness.pointer_move(50.0, 38.0);
         wait(&mut harness);
@@ -526,6 +595,7 @@ mod tests {
         assert_eq!(wanted(), Vec::<String>::new());
 
         let mut harness = window("ghost-of");
+        profiles().asked.borrow_mut().insert("ghost-of".into());
         arrived("ghost-of".into(), ProfileAnswer::NoAccount);
         harness.pointer_move(50.0, 38.0);
         wait(&mut harness);

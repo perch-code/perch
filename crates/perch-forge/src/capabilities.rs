@@ -9,12 +9,11 @@ use serde::{Deserialize, Serialize};
 
 bitflags! {
     /// Operations a forge implementation supports.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct ForgeCapabilities: u32 {
         /// Native inbox / notifications / To-Dos feed.
         const NOTIFICATIONS        = 1 << 0;
-        /// Native unread/read toggle on notifications.
+        /// Mark a notification read independently of dismissing it from the inbox.
         const NOTIFICATION_UNREAD  = 1 << 1;
         /// Pending review batching (GitHub reviews or GitLab draft notes).
         const BATCH_REVIEWS        = 1 << 2;
@@ -34,12 +33,41 @@ bitflags! {
         const DRAFT_TOGGLE         = 1 << 9;
         /// Repository starring.
         const STARS                = 1 << 10;
-        /// Release listings and downloadable assets.
+        /// Fetching release metadata and assets for a repository.
         const RELEASES             = 1 << 11;
         /// Repository-wide history archive synchronization.
         const HISTORY_SYNC         = 1 << 12;
         /// Committing a single file change via the forge API (e.g. applying suggestions).
         const REMOTE_FILE_COMMIT   = 1 << 13;
+        /// Queue a reviewed head for merge after the forge checks pass.
+        const AUTO_MERGE           = 1 << 14;
+    }
+}
+
+// Keep the established uppercase names and separators used by older daemons.
+impl Serialize for ForgeCapabilities {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        bitflags::serde::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ForgeCapabilities {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        if !de.is_human_readable() {
+            return bitflags::serde::deserialize(de);
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Names(String),
+            Bits(u32),
+        }
+        match Wire::deserialize(de)? {
+            Wire::Bits(bits) => Ok(Self::from_bits_retain(bits)),
+            Wire::Names(names) => {
+                bitflags::parser::from_str(&names).map_err(serde::de::Error::custom)
+            }
+        }
     }
 }
 
@@ -61,6 +89,35 @@ pub struct ForgeSummary {
     pub id: ForgeId,
     pub kind: ForgeKind,
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_base_path: Option<String>,
     pub capabilities: ForgeCapabilities,
+    #[serde(default)]
+    pub experimental: bool,
     pub auth_status: ForgeAuthStatus,
+    #[serde(default)]
+    pub viewer_identity: Option<crate::ViewerIdentity>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stable_wire_capabilities_accept_historical_bitsets_and_names() {
+        let flags = ForgeCapabilities::CI_CHECKS | ForgeCapabilities::AUTO_MERGE;
+        assert_eq!(
+            serde_json::to_string(&flags).unwrap(),
+            r#""CI_CHECKS | AUTO_MERGE""#
+        );
+        assert_eq!(
+            serde_json::from_value::<ForgeCapabilities>(serde_json::json!(flags.bits())).unwrap(),
+            flags
+        );
+        assert_eq!(
+            serde_json::from_str::<ForgeCapabilities>(r#""NOTIFICATION_UNREAD | RELEASES""#)
+                .unwrap()
+                .bits(),
+            (1 << 1) | (1 << 11)
+        );
+    }
 }

@@ -43,6 +43,11 @@ pub fn assert_url_and_identity_contract(forge: &dyn Forge, repo: &RepoKey, chang
 pub fn assert_capability_consistency(forge: &dyn Forge) {
     let caps = forge.capabilities();
     assert_eq!(
+        caps.contains(ForgeCapabilities::RELEASES),
+        forge.releases().is_some(),
+        "RELEASES bit must match releases()"
+    );
+    assert_eq!(
         caps.contains(ForgeCapabilities::NOTIFICATIONS),
         forge.notifications().is_some(),
         "NOTIFICATIONS bit must match notifications()"
@@ -105,7 +110,7 @@ pub async fn assert_core_read_contract(forge: &dyn Forge, subject: &SubjectKey) 
                 repos: vec![subject.repo.clone()],
                 kind: Some(ItemKind::PullRequest),
                 involvement: Involvement::Any,
-                limit: 10,
+                limit: Some(10),
                 ..Default::default()
             },
             None,
@@ -229,4 +234,35 @@ pub async fn assert_merge_contract(
         .as_ref()
         .is_some_and(|s| perch_core::ChangeRefSpec::sha_only(s).is_ok()));
     result
+}
+
+/// Follow the provider's continuation on a fixture with an exact expected order.
+/// The subjects may span projects or kinds and the supplied page limit should
+/// force at least two pages.
+pub async fn assert_browse_pagination(
+    forge: &dyn Forge,
+    query: &BrowseQuery,
+    expected: &[perch_core::SubjectKey],
+) {
+    let mut cursor = None;
+    let mut visited = std::collections::HashSet::new();
+    let mut actual = Vec::new();
+    loop {
+        let page = forge
+            .browse(query, cursor.as_deref())
+            .await
+            .expect("browse fixture");
+        assert!(page.hits.len() <= query.page_size().unwrap() as usize);
+        actual.extend(
+            page.hits
+                .into_iter()
+                .map(|row| perch_core::SubjectKey::new(row.repo, row.kind, row.number)),
+        );
+        cursor = page.next_cursor;
+        let Some(value) = &cursor else { break };
+        assert!(visited.insert(value.clone()), "browse cursor cycle");
+        assert!(visited.len() <= expected.len(), "too many pages");
+    }
+    assert!(!visited.is_empty(), "fixture must exercise continuation");
+    assert_eq!(actual, expected);
 }

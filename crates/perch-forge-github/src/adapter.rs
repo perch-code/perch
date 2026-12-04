@@ -465,19 +465,14 @@ impl Forge for GitHubForge {
         &self.host
     }
 
-    fn capabilities(&self) -> ForgeCapabilities {
-        ForgeCapabilities::NOTIFICATIONS
+    fn additional_capabilities(&self) -> ForgeCapabilities {
+        ForgeCapabilities::NOTIFICATION_UNREAD
             | ForgeCapabilities::BATCH_REVIEWS
             | ForgeCapabilities::THREAD_RESOLUTION
             | ForgeCapabilities::SUGGESTIONS
-            | ForgeCapabilities::REACTIONS
-            | ForgeCapabilities::ISSUES
-            | ForgeCapabilities::CI_CHECKS
             | ForgeCapabilities::MERGE_ADMIN_BYPASS
             | ForgeCapabilities::DRAFT_TOGGLE
-            | ForgeCapabilities::STARS
-            | ForgeCapabilities::HISTORY_SYNC
-            | ForgeCapabilities::REMOTE_FILE_COMMIT
+            | ForgeCapabilities::AUTO_MERGE
     }
 
     fn parse_remote_url(&self, url: &str) -> Option<RepoKey> {
@@ -643,9 +638,21 @@ impl Forge for GitHubForge {
             let user = self.client.viewer().await.map_err(|e| self.map_err(e))?;
             Ok(ViewerIdentity {
                 login: user.login,
-                name: None,
+                name: user.name,
                 avatar_url: (!user.avatar_url.is_empty()).then_some(user.avatar_url),
             })
+        })
+    }
+
+    fn link_preview<'a>(
+        &'a self,
+        target: &'a perch_forge::preview::Target,
+    ) -> BoxFuture<'a, Result<Option<perch_forge::preview::Preview>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .link_preview(target)
+                .await
+                .map_err(|e| self.map_err(e))
         })
     }
 
@@ -707,6 +714,19 @@ impl Forge for GitHubForge {
         Box::pin(async move {
             self.client
                 .fetch_pull_request_conditional(key.repo.as_str(), key.number, validator)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
+    fn subject_kind<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        number: u64,
+    ) -> BoxFuture<'a, Result<ItemKind, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .subject_kind(repo.as_str(), number)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1370,15 +1390,102 @@ impl Forge for GitHubForge {
         cursor: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>> {
         Box::pin(async move {
-            let compiled = browse::compile_search_query(query);
-            let page: u32 = cursor.and_then(|c| c.parse().ok()).unwrap_or(1);
-            let per_page = if query.limit == 0 {
-                30
-            } else {
-                query.limit.min(100)
-            };
+            if query
+                .repos
+                .iter()
+                .any(|repo| repo.host() != self.host() || repo.path().split('/').count() != 2)
+            {
+                return Err(ForgeError::InvalidRequest(
+                    "repository outside this GitHub provider".into(),
+                ));
+            }
+            let per_page = query.page_size()?;
+            self.git_http_credentials().await?;
+            let version = self.credential_version();
+            let batches = browse::search_batches(query);
+            let binding = (&self.id, &self.host, version);
+            let found = perch_forge::merge_browse_pages(
+                query,
+                cursor,
+                &binding,
+                batches.len(),
+                |index, native| {
+                    let compiled = &batches[index];
+                    async move {
+                        let page = match native {
+                            None => 1,
+                            Some(raw) => raw
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|n| {
+                                    *n > 0
+                                        && n.to_string() == raw
+                                        && u64::from(n - 1) * u64::from(per_page) < 1000
+                                })
+                                .ok_or_else(|| {
+                                    ForgeError::InvalidRequest(
+                                        "invalid GitHub browse cursor".into(),
+                                    )
+                                })?,
+                        };
+                        let (result, next_cursor) = self
+                            .client
+                            .search_page(compiled, page, per_page)
+                            .await
+                            .map_err(|e| self.map_err(e))?;
+                        Ok(BrowsePage {
+                            hits: result.hits,
+                            next_cursor,
+                        })
+                    }
+                },
+            )
+            .await?;
+            if self.credential_version() != version {
+                return Err(ForgeError::Conflict(
+                    "GitHub account changed during search".into(),
+                ));
+            }
+            Ok(found)
+        })
+    }
+
+    fn assignable_users<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
+        Box::pin(async move {
             self.client
-                .search_issues(&compiled, page, per_page)
+                .assignable_users(key.repo.as_str(), key.number, limit)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
+    fn change_assignee<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        login: &'a str,
+        assign: bool,
+    ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .set_assignees(key.repo.as_str(), key.number, &[login.to_owned()], assign)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
+    fn issue_references<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        text: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .fetch_issue_references(repo.as_str(), text, limit)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1415,8 +1522,114 @@ impl Forge for GitHubForge {
     fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
         Some(self)
     }
+    fn participants<'a>(
+        &'a self,
+        subjects: &'a [(RepoKey, u64)],
+    ) -> BoxFuture<'a, Result<perch_forge::SubjectParticipants, ForgeError>> {
+        Box::pin(async move {
+            if subjects
+                .iter()
+                .any(|(r, n)| r.host() != self.host || *n == 0)
+            {
+                return Err(ForgeError::InvalidRequest(
+                    "invalid repository for participant lookup".into(),
+                ));
+            }
+            self.client
+                .look_at_participants(subjects)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+    fn releases(&self) -> Option<&dyn perch_forge::ReleaseForge> {
+        Some(self)
+    }
     fn stars(&self) -> Option<&dyn StarForge> {
         Some(self)
+    }
+}
+
+impl crate::GitHubForge {
+    async fn notification_runs(
+        &self,
+        rows: &[perch_core::Thread],
+    ) -> Result<Vec<perch_forge::NotificationRun>, perch_forge::ForgeError> {
+        use perch_core::RepoKey;
+        use perch_forge::Forge;
+        // One listing per branch and days, shared by the notifications that
+        // fall in it, and one of the newest runs per repository; one that
+        // failed is not asked for again this look.
+        let mut listings: std::collections::HashMap<
+            (RepoKey, String, String),
+            Vec<crate::wire::workflow_runs::WorkflowRunPayload>,
+        > = std::collections::HashMap::new();
+        let mut failed: std::collections::HashSet<(RepoKey, String, String)> =
+            std::collections::HashSet::new();
+        let mut recent: std::collections::HashMap<
+            RepoKey,
+            Vec<crate::wire::workflow_runs::WorkflowRunPayload>,
+        > = std::collections::HashMap::new();
+        let mut found = Vec::new();
+        for thread in rows {
+            if thread.repository.key.host() != self.host() {
+                return Err(perch_forge::ForgeError::InvalidRequest(
+                    "notification belongs to another provider".into(),
+                ));
+            }
+            let Some(query) = crate::wire::workflow_runs::WorkflowRunQuery::from_thread(thread)
+            else {
+                continue;
+            };
+            let created = query.created();
+            let key = (query.repo.clone(), query.branch.clone(), created.clone());
+            if failed.contains(&key) {
+                continue;
+            }
+            if !listings.contains_key(&key) {
+                match self
+                    .client()
+                    .list_workflow_runs_for_branch(query.repo.as_str(), &query.branch, &created)
+                    .await
+                {
+                    Ok(runs) => {
+                        listings.insert(key.clone(), runs);
+                    }
+                    Err(e) => {
+                        tracing::info!(
+                            error = %e,
+                            repo = %query.repo,
+                            branch = %query.branch,
+                            "could not list the branch's workflow runs"
+                        );
+                        failed.insert(key);
+                        continue;
+                    }
+                }
+            }
+            if !recent.contains_key(&query.repo) {
+                // Without it the branch's listing is all there is to go on.
+                let runs = self
+                    .client()
+                    .list_recent_workflow_runs(query.repo.as_str())
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::info!(
+                            error = %e,
+                            repo = %query.repo,
+                            "could not list the repository's newest workflow runs"
+                        );
+                        Vec::new()
+                    });
+                recent.insert(query.repo.clone(), runs);
+            }
+            let runs = listings[&key].iter().chain(recent[&query.repo].iter());
+            let snapshot = query.pick(runs).map(|run| perch_core::RunSnapshot {
+                html_url: run.html_url.clone(),
+                at: thread.updated_at,
+            });
+            found.push((thread.id.clone(), thread.updated_at, snapshot));
+        }
+        Ok(found)
     }
 }
 
@@ -1424,24 +1637,46 @@ impl NotificationForge for GitHubForge {
     fn poll_notifications<'a>(
         &'a self,
         cursor: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Conditional<NotificationPoll>, ForgeError>> {
+    ) -> BoxFuture<'a, Result<NotificationPoll, ForgeError>> {
         Box::pin(async move {
             let list = self
                 .client
                 .list_threads_if_changed(cursor)
                 .await
                 .map_err(|e| self.map_err(e))?;
-            if list.unchanged {
-                return Ok(Conditional::Unchanged);
-            }
-            Ok(Conditional::Changed {
-                value: NotificationPoll {
-                    threads: list.threads,
-                    cursor: list.etag.clone(),
-                    poll_interval_secs: Some(list.poll_interval.as_secs()),
+            Ok(NotificationPoll {
+                legacy_ids: Default::default(),
+                poll_interval_secs: Some(list.poll_interval.as_secs()),
+                threads: if list.unchanged {
+                    Conditional::Unchanged
+                } else {
+                    Conditional::Changed {
+                        value: list.threads,
+                        validator: list.etag,
+                    }
                 },
-                validator: list.etag,
             })
+        })
+    }
+
+    fn wants_run(&self, t: &perch_core::Thread) -> bool {
+        crate::wire::workflow_runs::wants_run(t)
+    }
+    fn run_snapshots<'a>(
+        &'a self,
+        rows: &'a [perch_core::Thread],
+    ) -> BoxFuture<'a, Result<Vec<perch_forge::NotificationRun>, ForgeError>> {
+        Box::pin(self.notification_runs(rows))
+    }
+    fn subject_snapshots<'a>(
+        &'a self,
+        rows: &'a [perch_core::Thread],
+    ) -> BoxFuture<'a, Result<Vec<(String, perch_core::SubjectSnapshot)>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .look_at_subjects(rows)
+                .await
+                .map_err(|e| self.map_err(e))
         })
     }
 
@@ -1488,6 +1723,76 @@ impl NotificationForge for GitHubForge {
 }
 
 impl IssueForge for GitHubForge {
+    fn search_open_titles<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        words: &'a [String],
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::SearchHit>, ForgeError>> {
+        Box::pin(async move {
+            if repo.host() != self.host
+                || words.is_empty()
+                || words.iter().any(|w| {
+                    w.is_empty()
+                        || !w
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '\''))
+                })
+                || !(1..=100).contains(&limit)
+            {
+                return Err(ForgeError::InvalidRequest(
+                    "invalid issue title query".into(),
+                ));
+            }
+            let query = format!(
+                "repo:{} is:issue is:open in:title {}",
+                repo.path(),
+                words.join(" ")
+            );
+            let hits = self
+                .client
+                .search_issues(&query, 1, limit)
+                .await
+                .map_err(|e| self.map_err(e))?
+                .hits;
+            Ok(hits
+                .into_iter()
+                .filter(|h| &h.repo == repo && h.kind == ItemKind::Issue && h.is_open())
+                .collect())
+        })
+    }
+    fn issue_engagement<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        numbers: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueViewerState>, ForgeError>> {
+        Box::pin(async move {
+            if repo.host() != self.host {
+                return Err(ForgeError::InvalidRequest(
+                    "repository belongs to another provider".into(),
+                ));
+            }
+            self.client
+                .issue_viewer_states(repo.as_str(), numbers)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+    fn subscribe<'a>(
+        &'a self,
+        subject: &'a SubjectKey,
+        node: &'a RemoteId,
+    ) -> BoxFuture<'a, Result<bool, ForgeError>> {
+        Box::pin(async move {
+            self.check_subject(subject)?;
+            self.client
+                .set_subscription(node.as_str(), "SUBSCRIBED")
+                .await
+                .map(|v| v == "SUBSCRIBED")
+                .map_err(|e| self.map_err(e))
+        })
+    }
+
     fn fetch_issue_view<'a>(
         &'a self,
         key: &'a SubjectKey,
@@ -1681,6 +1986,19 @@ impl ReactionForge for GitHubForge {
 }
 
 impl HistoryForge for GitHubForge {
+    fn history_repository<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        Box::pin(async move {
+            let identity = self
+                .client
+                .history_repo_name(repo.as_str())
+                .await
+                .map_err(|e| self.map_err(e))?;
+            RepoKey::parse_identity(&identity).map_err(|e| ForgeError::Decode(e.to_string()))
+        })
+    }
     fn history_page<'a>(
         &'a self,
         repo: &'a RepoKey,
@@ -1699,11 +2017,12 @@ impl HistoryForge for GitHubForge {
     fn fetch_history_subject<'a>(
         &'a self,
         repo: &'a RepoKey,
+        canonical: &'a RepoKey,
         subject: HistorySubject,
     ) -> BoxFuture<'a, Result<Option<(ItemSubject, Discussion)>, ForgeError>> {
         Box::pin(async move {
             self.client
-                .fetch_history_subject(repo.as_str(), repo.as_str(), subject)
+                .fetch_history_subject(repo.as_str(), canonical.as_str(), subject)
                 .await
                 .map_err(|e| self.map_err(e))
         })
@@ -1779,6 +2098,42 @@ impl StarForge for GitHubForge {
             }
             self.client
                 .add_star(&node_id)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+}
+
+impl perch_forge::ReleaseForge for GitHubForge {
+    fn latest<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<Option<perch_core::Release>, ForgeError>> {
+        Box::pin(async move {
+            if repo.host() != self.host {
+                return Err(ForgeError::InvalidRequest(
+                    "repository belongs to another provider".into(),
+                ));
+            }
+            self.client
+                .latest_release(repo.as_str())
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+    fn download<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        asset: &'a perch_core::ReleaseAsset,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
+        Box::pin(async move {
+            if repo.host() != self.host {
+                return Err(ForgeError::InvalidRequest(
+                    "repository belongs to another provider".into(),
+                ));
+            }
+            self.client
+                .download_release_asset(asset)
                 .await
                 .map_err(|e| self.map_err(e))
         })

@@ -609,9 +609,7 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     // The repository's grants, on an item that takes Work runs: asked for
     // as the item opens, and kept as the backend sends them.
     let work_repo = Memo::new(move |_| {
-        let viewer = app
-            .viewer
-            .with(|v| v.as_ref().map(|(login, _)| login.clone()));
+        let viewer = app.review_viewer(state).map(|(login, _)| login);
         state.item.with(|item| {
             item.as_ref()
                 .filter(|item| crate::items::work_allowed(item, viewer.as_deref()))
@@ -642,16 +640,20 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     let assign_item = Memo::new(move |_| {
         state.item.with(|item| {
             item.as_ref().and_then(|item| {
-                let number = item.subject.as_ref()?.number();
-                Some((item.subject_repo().clone(), number))
+                let subject = item.subject.as_ref()?;
+                Some(perch_core::SubjectKey::new(
+                    subject.repo().clone(),
+                    subject.kind(),
+                    subject.number(),
+                ))
             })
         })
     });
     {
         let backend = backend.clone();
         floem::reactive::Effect::new(move |_| {
-            if let Some((repo, number)) = assign_item.get() {
-                backend.assignable_users(&repo, number);
+            if let Some(key) = assign_item.get() {
+                backend.assignable_users(&key.repo, key.number, key.kind);
             }
         });
     }
@@ -1665,39 +1667,12 @@ fn state_word(state: SubjectState) -> &'static str {
 /// The legacy viewer belongs to the ambient public GitHub session. A named
 /// account (including on github.com) must use its own verified identity.
 fn viewer_authored(app: AppState, repo: &perch_core::RepoKey, author: &str) -> bool {
-    let configured = app.settings_file.with(|settings| {
-        settings
-            .as_ref()
-            .and_then(|entry| entry.config.as_ref())
-            .map(|config| {
-                let provider = config.forge_for_repo(repo);
-                let ambient = provider.as_ref().is_some_and(|p| {
-                    repo.host() == perch_core::GITHUB_COM
-                        && config.public_auth_provider() == Some(p.id.as_str())
-                });
-                (provider, ambient)
-            })
-    });
-    if let Some((provider, ambient)) = configured {
-        let Some(provider) = provider else {
-            return false;
-        };
-        if provider.kind == perch_core::ForgeKind::GitLab {
-            return false;
-        }
-        if !ambient {
-            return app.forges.with(|forges| {
-                let status=forges.iter().find(|f|f.id==provider.id).map(|f|&f.auth_status);
-                matches!(status,Some(perch_forge::ForgeAuthStatus::Connected{viewer:Some(login)}) if login.eq_ignore_ascii_case(author))
-            });
-        }
-    }
-    repo.host() == perch_core::GITHUB_COM
-        && app.viewer.with(|viewer| {
-            viewer
-                .as_ref()
-                .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
-        })
+    // GitLab's target-project permissions take precedence over authorship on forks.
+    !app.forge_for_repo(repo)
+        .is_some_and(|f| f.kind == perch_core::ForgeKind::GitLab)
+        && app
+            .viewer_for_repo(repo)
+            .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
 }
 
 fn may_update_pull(
@@ -2938,9 +2913,7 @@ fn divergence(state: ReviewState) -> impl IntoView {
 /// lacks, and nothing the pull request has that the worktree doesn't: a
 /// push that needs no force.
 pub(crate) fn can_push(app: AppState, state: ReviewState) -> bool {
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
+    let viewer = app.review_viewer(state).map(|(login, _)| login);
     state.item.with(|item| {
         item.as_ref().is_some_and(|item| {
             state.pull_request_overview.with(|overview| {
@@ -3796,9 +3769,7 @@ fn assign_button(
 ) -> impl IntoView {
     menu_chip(None, "Assign", "assign menu", move || {
         let users = assignable.get_untracked().unwrap_or_default();
-        let viewer = app
-            .viewer
-            .with_untracked(|v| v.as_ref().map(|(login, _)| login.clone()));
+        let viewer = app.review_viewer(state).map(|(login, _)| login);
         let item_id = state
             .item
             .with_untracked(|i| i.as_ref().map(|i| i.id.clone()))
@@ -4578,7 +4549,14 @@ pub(crate) mod tests {
         );
         // Read access: still no row.
         state.assignable.update(|all| {
-            all.insert(("slatedb/slatedb".parse().unwrap(), 400), None);
+            all.insert(
+                perch_core::SubjectKey::new(
+                    "slatedb/slatedb".parse().unwrap(),
+                    perch_core::ItemKind::Issue,
+                    400,
+                ),
+                None,
+            );
         });
         harness.rebuild();
         harness.paint();
@@ -4586,7 +4564,11 @@ pub(crate) mod tests {
 
         state.assignable.update(|all| {
             all.insert(
-                ("slatedb/slatedb".parse().unwrap(), 400),
+                perch_core::SubjectKey::new(
+                    "slatedb/slatedb".parse().unwrap(),
+                    perch_core::ItemKind::Issue,
+                    400,
+                ),
                 Some(Arc::new(vec![user("criccomini", None)])),
             );
         });
@@ -4627,7 +4609,11 @@ pub(crate) mod tests {
         rohan.avatar_url = "https://avatars/rohan".into();
         state.assignable.update(|all| {
             all.insert(
-                ("slatedb/slatedb".parse().unwrap(), 812),
+                perch_core::SubjectKey::new(
+                    "slatedb/slatedb".parse().unwrap(),
+                    perch_core::ItemKind::PullRequest,
+                    812,
+                ),
                 Some(Arc::new(vec![rohan])),
             );
         });
@@ -4678,7 +4664,7 @@ pub(crate) mod tests {
         while let Ok(command) = commands.try_recv() {
             asked |= matches!(
                 command,
-                crate::backend::Command::AssignableUsers { ref repo, number }
+                crate::backend::Command::AssignableUsers { ref repo, number, .. }
                     if repo.display_name() == "slatedb/slatedb" && number == 2144
             );
         }

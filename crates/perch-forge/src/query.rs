@@ -1,6 +1,6 @@
 //! Forge-neutral browse queries and conditional fetch envelopes.
 
-use perch_core::{ItemKind, RepoKey, SearchPage};
+use perch_core::{ItemKind, RepoKey, SearchHit};
 use serde::{Deserialize, Serialize};
 
 /// Filter on open/closed/merged state.
@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub enum FilterState {
     Open,
     Closed,
+    /// Both closed issues and closed or merged change requests, as in the Browse menu.
+    ClosedOrMerged,
     Merged,
     All,
 }
@@ -32,6 +34,8 @@ pub enum BrowseSort {
     #[default]
     UpdatedDesc,
     CreatedDesc,
+    UpdatedAsc,
+    CreatedAsc,
 }
 
 /// Structured query compiled by each forge into its native search or list API.
@@ -49,7 +53,7 @@ pub struct BrowseQuery {
     pub involvement: Involvement,
     pub text: Option<String>,
     pub sort: BrowseSort,
-    pub limit: u32,
+    pub limit: Option<u32>,
 }
 
 /// Result of a conditional fetch (`If-None-Match` / `ETag` or cursor).
@@ -82,4 +86,36 @@ impl<T: Serialize> Conditional<T> {
 }
 
 /// Paginated browse response.
-pub type BrowsePage = SearchPage;
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowsePage {
+    pub hits: Vec<SearchHit>,
+    pub next_cursor: Option<String>,
+}
+
+impl BrowseQuery {
+    pub fn page_size(&self) -> Result<u32, crate::ForgeError> {
+        match self.limit {
+            Some(0) => Err(crate::ForgeError::InvalidRequest(
+                "browse limit must be positive".into(),
+            )),
+            limit => Ok(limit.unwrap_or(30).min(100)),
+        }
+    }
+}
+
+impl BrowseSort {
+    pub fn compare(self, a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
+        let time = |hit: &SearchHit| match self {
+            Self::CreatedAsc | Self::CreatedDesc => hit.created_at.unwrap_or(hit.updated_at),
+            _ => hit.updated_at,
+        };
+        let order = time(a).cmp(&time(b));
+        (match self {
+            Self::CreatedDesc | Self::UpdatedDesc => order.reverse(),
+            _ => order,
+        })
+        .then_with(|| a.repo.cmp(&b.repo))
+        .then_with(|| a.number.cmp(&b.number))
+        .then_with(|| (a.kind == ItemKind::Issue).cmp(&(b.kind == ItemKind::Issue)))
+    }
+}

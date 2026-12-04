@@ -208,8 +208,7 @@ impl BrowseView {
     /// as it always has.
     ///
     /// `None` when there is nothing to search: a repository that is not
-    /// on GitHub, All with no repositories, or a search longer than the
-    /// 256 characters GitHub takes.
+    /// on a remote forge, or All with no declared repositories.
     pub fn query(
         self,
         repository: Option<&str>,
@@ -258,7 +257,7 @@ impl BrowseView {
                 order.direction.search_key()
             ));
         }
-        Some(parts.join(" ")).filter(|query| query.len() <= 256)
+        Some(parts.join(" "))
     }
 
     fn key(self) -> &'static str {
@@ -2298,11 +2297,10 @@ mod tests {
         let many: Vec<String> = (0..20)
             .map(|n| format!("organisation/repository-{n}"))
             .collect();
-        assert_eq!(
-            BrowseView::All.query(None, &many, open, Order::BROWSE),
-            None,
-            "too long"
-        );
+        assert!(BrowseView::All
+            .query(None, &many, open, Order::BROWSE)
+            .unwrap()
+            .contains("repo:organisation/repository-19"));
 
         let mut filters = ItemFilters::default();
         assert_eq!(

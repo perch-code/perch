@@ -269,6 +269,7 @@ pub(crate) fn glyph(item: &Item) -> impl IntoView {
 /// the issue once a look has found them, most recent first; its author
 /// until then; the reader's own on a worktree of their own.
 fn faces(state: AppState, item: &Item) -> impl Fn() -> Vec<nav_row::Face> + 'static {
+    let repo = item.repo.clone();
     let subject = item.subject.as_ref().map(|subject| {
         let author = match subject {
             ItemSubject::PullRequest(pr) => {
@@ -291,11 +292,11 @@ fn faces(state: AppState, item: &Item) -> impl Fn() -> Vec<nav_row::Face> + 'sta
             })
             .unwrap_or_else(|| vec![author.clone()]),
         // The viewer arrives after the rows do, so the face follows it.
-        None => state.viewer.with(|v| {
-            v.as_ref()
-                .map(|(login, url)| vec![nav_row::Face::new(url.clone(), login.clone())])
-                .unwrap_or_else(|| vec![nav_row::Face::new("", "")])
-        }),
+        None => state
+            .viewer_for_repo(&repo)
+            .as_ref()
+            .map(|(login, url)| vec![nav_row::Face::new(url.clone(), login.clone())])
+            .unwrap_or_else(|| vec![nav_row::Face::new("", "")]),
     }
 }
 

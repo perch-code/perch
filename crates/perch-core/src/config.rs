@@ -213,6 +213,9 @@ pub struct ForgeConfig {
 
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ForgeAuthConfig {
+    /// Bitbucket Cloud API email (or app-password account), selecting HTTP Basic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic_username: Option<String>,
     /// Ordered environment variable names to check for a token.
     #[serde(default)]
     pub token_env: Vec<String>,
@@ -295,6 +298,7 @@ impl ForgeProviderConfig {
         if (self.host == crate::id::LOCAL_HOST) != (self.kind == ForgeKind::Local) {
             return Err("the host local is reserved for local repositories".into());
         }
+        self.auth.validate(self.kind)?;
         validate_forge_paths(
             self.web_base_path.as_deref(),
             self.ssh_user.as_deref(),
@@ -329,9 +333,25 @@ impl ForgeProviderConfig {
     }
 }
 
+impl ForgeAuthConfig {
+    pub fn validate(&self, kind: ForgeKind) -> Result<(), String> {
+        if let Some(name) = &self.basic_username {
+            if kind != ForgeKind::BitbucketCloud
+                || name.is_empty()
+                || name.contains(':')
+                || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("auth.basic_username requires a Bitbucket Cloud account without whitespace or colons".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl std::fmt::Debug for ForgeAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ForgeAuthConfig")
+            .field("basic_username", &self.basic_username)
             .field("token_env", &self.token_env)
             .field("token_command", &self.token_command)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
@@ -1926,6 +1946,7 @@ impl Config {
     /// `github_host` when set) if not already declared under `[forge.providers.*]`.
     pub fn resolved_forges(&self) -> Vec<ForgeConfig> {
         let public_auth = || ForgeAuthConfig {
+            basic_username: None,
             token_env: vec!["GITHUB_TOKEN".to_string(), "GH_TOKEN".to_string()],
             token_command: vec![
                 "gh".to_string(),

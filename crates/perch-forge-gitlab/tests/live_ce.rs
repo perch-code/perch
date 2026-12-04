@@ -752,3 +752,168 @@ async fn auto_merge_confirms_the_request_while_a_pipeline_remains_pending() {
     let receipt = receipt.unwrap();
     assert!(!receipt.merged && receipt.sha.is_none());
 }
+
+#[path = "live_ce/history.rs"]
+mod history;
+
+#[tokio::test]
+#[ignore = "requires the dedicated private CE owner and reviewer"]
+async fn browse_and_todos_honor_repositories_mentions_cursors_and_stable_targets() {
+    use perch_core::RemoteId;
+    use perch_forge::{BrowseQuery, BrowseSort, Involvement};
+    let (owner, reviewer, existing, _) = writes_fixture();
+    let output = std::process::Command::new("python3")
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_ce/browse.py"))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let repo = existing.repo;
+    let sibling = RepoKey::new(repo.host(), seed["sibling"].as_str().unwrap()).unwrap();
+    let issue = SubjectKey::new(
+        repo.clone(),
+        ItemKind::Issue,
+        seed["issue"].as_u64().unwrap(),
+    );
+    let mr = SubjectKey::new(
+        repo.clone(),
+        ItemKind::PullRequest,
+        seed["mr"].as_u64().unwrap(),
+    );
+    let other = SubjectKey::new(
+        sibling.clone(),
+        ItemKind::Issue,
+        seed["second"].as_u64().unwrap(),
+    );
+    let mut query = BrowseQuery {
+        repos: vec![repo.clone(), sibling],
+        text: Some(seed["tag"].as_str().unwrap().into()),
+        sort: BrowseSort::CreatedAsc,
+        limit: Some(1),
+        ..Default::default()
+    };
+    perch_forge_conformance::assert_browse_pagination(
+        &owner,
+        &query,
+        &[issue.clone(), mr.clone(), other],
+    )
+    .await;
+    query.repos = vec![repo.clone()];
+    query.involvement = Involvement::ReviewRequestedFromMe;
+    let reviewed = reviewer.browse(&query, None).await.unwrap();
+    assert_eq!(reviewed.hits.len(), 1);
+    assert_eq!(
+        (reviewed.hits[0].kind, reviewed.hits[0].number),
+        (ItemKind::PullRequest, mr.number)
+    );
+    query.involvement = Involvement::MentioningMe;
+    let id = format!(
+        "gl:todo:{}:issue:{}",
+        seed["project"].as_u64().unwrap(),
+        issue.number
+    );
+    let group = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let poll = reviewer
+                .notifications()
+                .unwrap()
+                .poll_notifications(None)
+                .await
+                .unwrap();
+            let Conditional::Changed { value, .. } = poll.threads else {
+                panic!("initial poll")
+            };
+            if let Some(row) = value.into_iter().find(|row| row.id == id) {
+                break row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("mentioned issue has a To-Do");
+    assert_eq!(group.number_hint(), Some(issue.number));
+    assert!(!group.subject_snapshot.unwrap().author_login.is_empty());
+    let mentions = reviewer.browse(&query, None).await.unwrap();
+    assert_eq!(
+        mentions
+            .hits
+            .iter()
+            .map(|h| (h.kind, h.number))
+            .collect::<Vec<_>>(),
+        [(ItemKind::Issue, issue.number)]
+    );
+    let (_, restarted, _, _) = writes_fixture();
+    restarted
+        .notifications()
+        .unwrap()
+        .mark_done(&RemoteId::new(&id))
+        .await
+        .unwrap();
+    let poll = restarted
+        .notifications()
+        .unwrap()
+        .poll_notifications(None)
+        .await
+        .unwrap();
+    let Conditional::Changed { value, .. } = poll.threads else {
+        panic!("initial poll after restart")
+    };
+    assert!(value.iter().all(|row| row.id != id));
+    assert!(
+        value
+            .iter()
+            .any(|row| row.is_about(&repo, ItemKind::PullRequest, mr.number)),
+        "unrelated review request stays pending"
+    );
+    assert_eq!(
+        restarted.browse(&query, None).await.unwrap().hits[0].number,
+        issue.number,
+        "completed mention remains in Browse"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the dedicated writable GitLab CE fixture"]
+async fn finished_browse_returns_closed_issues_and_both_kinds_of_finished_mr() {
+    use perch_forge::{BrowseQuery, BrowseSort, FilterState};
+    let (forge, mr, _) = fixture();
+    let result = std::process::Command::new("python3")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/live_ce/finished_browse.py"),
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let seed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let repo = RepoKey::new(mr.repo.host(), seed["repo"].as_str().unwrap()).unwrap();
+    let query = BrowseQuery {
+        repos: vec![repo.clone()],
+        state: Some(FilterState::ClosedOrMerged),
+        text: Some(seed["tag"].as_str().unwrap().into()),
+        sort: BrowseSort::CreatedAsc,
+        limit: Some(1),
+        ..Default::default()
+    };
+    let key = |name: &str, kind| SubjectKey::new(repo.clone(), kind, seed[name].as_u64().unwrap());
+    perch_forge_conformance::assert_browse_pagination(
+        &forge,
+        &query,
+        &[
+            key("issue", ItemKind::Issue),
+            key("merged", ItemKind::PullRequest),
+            key("closed", ItemKind::PullRequest),
+        ],
+    )
+    .await;
+}

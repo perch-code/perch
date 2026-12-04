@@ -3,12 +3,16 @@
 Perch is a native app for macOS and Linux. Use it to work on GitHub issues,
 browse code, and review pull requests with your team and coding agents.
 
-## GitHub inbox
+<a id="github-inbox"></a>
+
+## Forge inbox
 
 ### When the inbox refreshes
 
-Open **Inbox** for your GitHub notifications in GitHub’s order. Perch shows cached threads immediately, including ones you’ve read,
-and remembers Done and Snooze even if it can’t update the cache.
+Open **Inbox** to see GitHub notifications and GitLab To-Dos from connected
+accounts in activity order. Perch shows cached threads immediately and remembers
+Done and Snooze per account. GitLab groups pending To-Dos for the same issue or
+merge request. Marking the row done completes each To-Do in that group.
 
 ![Inbox with thread titles, unread dots, repositories, and diff counts](../website/img/guide/inbox-light.png)
 
@@ -64,13 +68,17 @@ Use the filter beside the search box to choose a view, repository, state, or sor
 - **Worktrees** lists your worktrees. **Recent** lists everything you’ve
   opened. Each view remembers its sort order (last activity, last opened, or
   created). Both have an unread filter.
-- **Browse** searches GitHub for items you own, need to review, were assigned,
-  or were mentioned in. **All** searches the selected repository or all
-  configured GitHub repositories. Sort by last activity or creation date.
+- **Browse** searches connected forges for items you own, need to review, were
+  assigned, or were mentioned in. **All** searches the selected repository or
+  all configured remote repositories. Sort by last activity or creation date.
 
 The repository filter applies across tabs and includes repositories known from
 Inbox or Worktrees. State defaults to **Any** in Inbox and Worktrees and
 **Open** in Browse. Choose **Merged or Closed** for finished items.
+
+GitLab’s **Mentioned** view reads up to 1,000 pending and 500 completed To-Dos for each mention
+action, per selected project or across the account when no project is selected.
+A continuation keeps its original set of mentioned subjects for up to 15 minutes.
 
 Clearing a notification keeps its worktree and conversation. GitHub’s API can
 return Done history without identifying which threads are in its web inbox, so
@@ -97,7 +105,7 @@ finishes.
 
 Perch fetches a pull request or issue when you open a notification or open
 the item by repository and number. For agents, you can also enable
-[GitHub history sync](configuration.md#github-history) per repository.
+[repository history sync](configuration.md#repository-history) per repository.
 
 ## Conversation and Code
 
@@ -1017,17 +1025,19 @@ item's files. At startup Perch rebuilds missing files from `perch.db` and
 cleans up files for deleted items. It also removes the old `knowledge/reviews/`
 export, whose contents are now in each item's `findings.md`.
 
-With [GitHub history sync](configuration.md#github-history) enabled, the
+With [repository history sync](configuration.md#repository-history) enabled, the
 engine also imports the repository's open and closed issues and pull
 requests, including conversation comments, submitted reviews, and inline
 review comments. These entries are listed in the same repository index
-under `github/issues/` and `github/pulls/`. GitHub history is available to
-agents and stays out of the Inbox and Worktrees views.
+under `github/issues/` and `github/pulls/` for github.com. Other hosts use
+`history/issues/` and `history/pulls/`. A GitLab issue and merge request can
+share a number and have separate archive entries. Agents can search both.
 
 The first import saves its progress in `perch.db` and can resume after an
-interruption. Subsequent passes run at startup and about once an hour, using
-GitHub's issue and comment update listings to choose which discussions to
-refresh. Sync pauses when API capacity is low. Turning it off stops future
+interruption. Subsequent passes run at startup and about once an hour. GitHub uses issue and comment update listings. GitLab
+revisits each issue and merge request to pick up edits to older notes. When a
+GitLab subject disappears, Perch checks that the project is still readable
+before removing that subject from the archive. Sync pauses when API capacity is low. Turning it off stops future
 syncs and leaves the downloaded history available.
 
 GitHub's update listings may omit a deletion that leaves the parent item's

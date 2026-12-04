@@ -19,6 +19,8 @@ pub struct SearchHit {
     pub merged: bool,
     pub author_login: String,
     pub author_avatar_url: String,
+    #[serde(default)]
+    pub created_at: Option<Timestamp>,
     pub updated_at: Timestamp,
     pub html_url: String,
 }

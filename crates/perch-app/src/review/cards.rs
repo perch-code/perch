@@ -52,9 +52,9 @@ use crate::review::{linked_text, markdown};
 use crate::state::AppState;
 use crate::theme;
 use crate::timefmt;
-use crate::ui::profile_card::with_profile_card;
+use crate::ui::profile_card::with_profile_card_for;
 use crate::ui::widgets::{
-    avatar, clickable, confirmation, copy_to_clipboard, name_label, open_in_browser, sidebar_glyph,
+    avatar, clickable, confirmation, copy_to_clipboard, open_in_browser, sidebar_glyph,
     underlined_link, Name,
 };
 
@@ -211,7 +211,12 @@ pub(crate) struct Byline {
 
 /// Avatar, login, what they did and when, and whatever the caller puts at
 /// the right: its actions.
-pub(crate) fn byline(app: AppState, who: Byline, trailing: floem::AnyView) -> impl IntoView {
+pub(crate) fn byline(
+    app: AppState,
+    state: ReviewState,
+    who: Byline,
+    trailing: floem::AnyView,
+) -> impl IntoView {
     let Byline {
         login,
         avatar_url,
@@ -233,9 +238,10 @@ pub(crate) fn byline(app: AppState, who: Byline, trailing: floem::AnyView) -> im
             .unwrap_or_default()
     });
     Stack::horizontal((
-        with_profile_card(
+        with_profile_card_for(
             avatar(app, avatar_url, avatar_size, seed)
                 .style(|s| s.margin_right(9.0).flex_shrink(0.0_f32)),
+            app.review_repo(state),
             move || Some(faced.clone()),
         ),
         match glyph {
@@ -244,7 +250,9 @@ pub(crate) fn byline(app: AppState, who: Byline, trailing: floem::AnyView) -> im
                 .into_any(),
             None => Empty::new().into_any(),
         },
-        name_label(
+        crate::ui::widgets::name_label_for(
+            Some(app),
+            app.review_repo(state),
             move || Name::Login(login.clone()),
             |s| {
                 s.font_size(theme::TEXT_META)
@@ -753,8 +761,7 @@ pub(crate) fn delete_comment_confirmation(
                         return;
                     };
                     let actor = app
-                        .viewer
-                        .get_untracked()
+                        .review_viewer(state)
                         .map(|(login, _)| login)
                         .unwrap_or_default();
                     if let Some(place) = state.take_out_github_comment(&node_id, &actor) {
@@ -1295,7 +1302,7 @@ fn reaction_pill(
                 })
         }),
         move || {
-            let viewer = app.viewer.get_untracked().map(|(login, _)| login);
+            let viewer = app.review_viewer(state).map(|(login, _)| login);
             reacted_tip(&who, viewer.as_deref().filter(|l| !l.is_empty()))
         },
     )
@@ -2124,6 +2131,7 @@ pub fn comment_card(
         card(
             byline_strip(byline(
                 app,
+                state,
                 who,
                 actions(state, backend, hovered, react, more),
             )),
@@ -2263,7 +2271,7 @@ pub fn review_card(
     };
     let trailing = actions(state, backend, hovered, react, more);
     track_hover(
-        card(byline_strip(byline(app, who, trailing)), body),
+        card(byline_strip(byline(app, state, who, trailing)), body),
         hovered,
     )
 }
@@ -2796,11 +2804,11 @@ fn event_parts(
     match who {
         Some(Name::Login(login)) => add(
             &mut text,
-            vec![Run::new(
-                login.clone(),
-                Face::Strong,
-                crate::ui::widgets::profile_url(login).map(Goes::Browser),
-            )],
+            vec![Run::new(login.clone(), Face::Strong, {
+                let app: Option<AppState> = floem::reactive::Context::get();
+                let repo = app.and_then(|a| a.review_repo(state));
+                crate::ui::widgets::profile_url_for(app, repo.as_ref(), login).map(Goes::Browser)
+            })],
         ),
         Some(Name::Plain(name)) => add(&mut text, vec![Run::new(name.clone(), Face::Strong, None)]),
         None => {}

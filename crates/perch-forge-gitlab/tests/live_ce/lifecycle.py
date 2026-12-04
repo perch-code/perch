@@ -174,6 +174,22 @@ if __name__ == "__main__":
         print(json.dumps(prepare_ff(project)))
     elif sys.argv[1] == "check-ff":
         check_ff(project,*sys.argv[2:])
+    elif sys.argv[1] == "prepare-issue":
+        path = f"/projects/{project['id']}/issues"
+        issue = api(path, {"title": "Perch inbox " + uuid.uuid4().hex, "description": "Perch CE issue workflow"})
+        todo = api(f"{path}/{issue['iid']}/todo", {})
+        print(issue["iid"], todo["id"])
+    elif sys.argv[1] == "check-todo":
+        state = sys.argv[2]
+        assert state in ("pending", "done")
+        target = int(sys.argv[3])
+        for _ in range(40):
+            rows = api(f"/todos?state={state}&project_id={project['id']}&per_page=100")
+            if any(row["id"] == target for row in rows):
+                break
+            time.sleep(0.25)
+        else:
+            raise ValueError(f"the fixture To-Do was not {state}")
     elif sys.argv[1] == "prepare-engine":
         print(prepare_engine(project))
     elif sys.argv[1] == "wait":

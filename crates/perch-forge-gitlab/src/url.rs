@@ -1,8 +1,8 @@
 //! GitLab URL, remote, and nested-group project-path encoding helpers.
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use perch_core::{GitProtocol, ItemKind, RemoteId, RepoKey, SubjectKey};
-use perch_forge::{decode_url_path, encode_url_path, ParsedForgeUrl, WebUrlTarget};
+use perch_core::{GitProtocol, ItemKind, RepoKey};
+use perch_forge::{encode_url_path, ParsedForgeUrl, WebUrlTarget};
 
 /// URL-encode a nested GitLab project path for REST API v4 `/projects/:id/...`
 /// (e.g. `org/storage/r2/worker` → `org%2Fstorage%2Fr2%2Fworker`).
@@ -21,7 +21,10 @@ const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-pub(super) struct GitLabUrls(perch_forge::GitRemoteUrls);
+pub(super) struct GitLabUrls {
+    remote: perch_forge::GitRemoteUrls,
+    web_base: String,
+}
 
 impl GitLabUrls {
     pub fn new(
@@ -30,23 +33,39 @@ impl GitLabUrls {
         ssh_user: Option<&str>,
         ssh_port: Option<u16>,
     ) -> Option<Self> {
-        perch_forge::GitRemoteUrls::new(host, web_path, ssh_user, ssh_port).map(Self)
+        perch_forge::GitRemoteUrls::new(host, web_path, ssh_user, ssh_port).map(|remote| Self {
+            web_base: remote.web_base(),
+            remote,
+        })
     }
 
     pub fn host(&self) -> &str {
-        self.0.host()
+        self.remote.host()
     }
 
     pub fn web_base(&self) -> String {
-        self.0.web_base()
+        self.web_base.clone()
+    }
+
+    /// An explicit plaintext API on this same web authority also serves the
+    /// instance's issue links. An HTTP reverse proxy on another host does not.
+    pub fn with_api_origin(mut self, api: Option<&str>) -> Self {
+        let local = url::Url::parse(&format!("http://{}", self.host())).ok();
+        let api = api.and_then(|raw| url::Url::parse(raw).ok());
+        if api.zip(local).is_some_and(|(api, web)| {
+            api.username().is_empty() && api.password().is_none() && api.origin() == web.origin()
+        }) {
+            self.web_base = self.web_base.replacen("https://", "http://", 1);
+        }
+        self
     }
 
     pub fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
-        self.0.parse_remote_url(raw, "")
+        self.remote.parse_remote_url(raw, "")
     }
 
     pub fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
-        self.0.clone_url(repo, protocol, "")
+        self.remote.clone_url(repo, protocol, "")
     }
 
     pub fn web_url(&self, target: &WebUrlTarget) -> String {
@@ -98,45 +117,7 @@ impl GitLabUrls {
     }
 
     pub fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
-        let url = url::Url::parse(raw.trim()).ok()?;
-        if !url.username().is_empty() || url.password().is_some() {
-            return None;
-        }
-        let path = self.0.web_path(&url)?;
-        fn subject(route: &str) -> Option<(ItemKind, u64)> {
-            let (kind, tail) = route.split_once('/')?;
-            let kind = match kind {
-                "merge_requests" => ItemKind::PullRequest,
-                "issues" => ItemKind::Issue,
-                _ => return None,
-            };
-            let number = tail
-                .split('/')
-                .next()?
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)?;
-            Some((kind, number))
-        }
-        let (repo, (kind, number)) = if let Some((repo, route)) = path.split_once("/-/") {
-            (repo, subject(route)?)
-        } else {
-            // Old GitLab links omitted /-/. Take the last numbered subject
-            // route so a subgroup named "issues" remains part of the project.
-            path.rmatch_indices('/')
-                .find_map(|(index, _)| Some((&path[..index], subject(&path[index + 1..])?)))?
-        };
-        let repo = RepoKey::new(self.host(), &decode_url_path(repo)?).ok()?;
-        let comment_id = url
-            .fragment()
-            .and_then(|f| f.strip_prefix("note_"))
-            .and_then(|id| id.parse::<u64>().ok())
-            .filter(|id| *id > 0)
-            .map(|id| RemoteId::new(format!("gl:note:{id}")));
-        Some(ParsedForgeUrl {
-            subject: SubjectKey::new(repo, kind, number),
-            comment_id,
-        })
+        perch_forge::preview::parse_gitlab_subject(&self.remote, raw)
     }
 }
 
@@ -163,6 +144,7 @@ pub fn clone_url(host: &str, repo: &RepoKey, protocol: GitProtocol) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use perch_core::{RemoteId, SubjectKey};
 
     #[test]
     fn encodes_nested_group_paths_for_gitlab_v4() {

@@ -186,6 +186,57 @@ pub fn profile_url(login: &str) -> Option<String> {
     })
 }
 
+/// Profile links on a repository row use that provider's web mount.
+pub(crate) fn profile_url_for(
+    app: Option<AppState>,
+    repo: Option<&perch_core::RepoKey>,
+    login: &str,
+) -> Option<String> {
+    if login.is_empty() || login.contains('/') {
+        return None;
+    }
+    let Some((app, repo)) = app.zip(repo) else {
+        return profile_url(login);
+    };
+    let Some(forge) = app.forge_for_repo(repo) else {
+        return (repo.host() == perch_core::GITHUB_COM)
+            .then(|| profile_url(login))
+            .flatten();
+    };
+    let endpoint =
+        perch_forge::GitRemoteUrls::new(&forge.host, forge.web_base_path.as_deref(), None, None)?;
+    let base = endpoint.web_base();
+    let http = app.settings_file.with(|s| {
+        s.as_ref()
+            .and_then(|s| s.config.as_ref())
+            .and_then(|c| c.forge_for_repo(repo))
+            .and_then(|f| f.api_url)
+            .is_some_and(|api| {
+                api.strip_prefix("http://")
+                    .and_then(|s| s.split('/').next())
+                    == Some(repo.host())
+            })
+    });
+    let base = if http {
+        base.replacen("https://", "http://", 1)
+    } else {
+        base
+    };
+    Some(match forge.kind {
+        perch_core::ForgeKind::GitHub => format!(
+            "{base}{}",
+            profile_url(login)?.strip_prefix("https://github.com")?
+        ),
+        perch_core::ForgeKind::GitLab | perch_core::ForgeKind::BitbucketCloud => {
+            format!("{base}/{}", perch_forge::encode_url_path(login))
+        }
+        perch_core::ForgeKind::BitbucketDataCenter => {
+            format!("{base}/users/{}", perch_forge::encode_url_path(login))
+        }
+        perch_core::ForgeKind::Local => return None,
+    })
+}
+
 /// What a row calls someone: a login, which leads to their page on
 /// GitHub, or a name that leads nowhere, an agent's model or "You"
 /// before GitHub has said who the reader is.
@@ -202,6 +253,7 @@ impl Name {
         }
     }
 
+    #[cfg(test)]
     fn profile_url(&self) -> Option<String> {
         match self {
             Name::Login(login) => profile_url(login),
@@ -226,6 +278,16 @@ pub fn name_label(
     name: impl Fn() -> Name + 'static,
     style: impl Fn(Style) -> Style + 'static,
 ) -> impl IntoView {
+    let app: Option<AppState> = floem::reactive::Context::get();
+    name_label_for(app, app.and_then(|s| s.current_repo()), name, style)
+}
+
+pub(crate) fn name_label_for(
+    app: Option<AppState>,
+    repo: Option<perch_core::RepoKey>,
+    name: impl Fn() -> Name + 'static,
+    style: impl Fn(Style) -> Style + 'static,
+) -> impl IntoView {
     let name = std::rc::Rc::new(name);
     let text = {
         let name = name.clone();
@@ -233,8 +295,13 @@ pub fn name_label(
     };
     let url = {
         let name = name.clone();
-        move || name().profile_url()
+        let repo = repo.clone();
+        std::rc::Rc::new(move || match name() {
+            Name::Login(login) => profile_url_for(app, repo.as_ref(), &login),
+            Name::Plain(_) => None,
+        })
     };
+    let click_url = url.clone();
     let login = {
         let name = name.clone();
         move || match name() {
@@ -243,7 +310,7 @@ pub fn name_label(
         }
     };
     let label = Label::derived(text)
-        .on_event(el::Click, move |_, _| match url() {
+        .on_event(el::Click, move |_, _| match click_url() {
             Some(url) => {
                 open_in_browser(&url);
                 EventPropagation::Stop
@@ -255,14 +322,14 @@ pub fn name_label(
                 .padding_top(1.0)
                 .border_bottom(1.0)
                 .border_color(Color::TRANSPARENT);
-            if name().profile_url().is_some() {
+            if url().is_some() {
                 clickable(s).hover(|s| s.border_color(theme::fg_muted()))
             } else {
                 s
             }
         })
         .debug_name("name label");
-    super::profile_card::with_profile_card(label, login)
+    super::profile_card::with_profile_card_for(label, repo, login)
 }
 
 /// What a menu calls showing one of the engine's paths: the file manager
@@ -1372,6 +1439,7 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
         app.apply(crate::backend::Event::Avatar {
+            account: None,
             repo: None,
             url: "face".into(),
             bytes: png,
@@ -1407,6 +1475,7 @@ mod tests {
         let app = crate::state::AppState::new();
         for (repo, byte) in [("team/app", 1), ("other/app", 2)] {
             app.apply(crate::backend::Event::Avatar {
+                account: None,
                 repo: Some(repo.into()),
                 url: "same".into(),
                 bytes: vec![byte],
@@ -1460,6 +1529,7 @@ mod tests {
 
         // Someone else's face changes nothing here.
         app.apply(crate::backend::Event::Avatar {
+            account: None,
             repo: None,
             url: "someone-else".into(),
             bytes: png(),
@@ -1469,6 +1539,7 @@ mod tests {
 
         // Its own swaps the initial for the picture.
         app.apply(crate::backend::Event::Avatar {
+            account: None,
             repo: None,
             url: "face".into(),
             bytes: png(),
@@ -1484,6 +1555,7 @@ mod tests {
         // And the picture stays put while others keep arriving.
         for n in 0..3 {
             app.apply(crate::backend::Event::Avatar {
+                account: None,
                 repo: None,
                 url: format!("other-{n}"),
                 bytes: png(),

@@ -1,0 +1,397 @@
+//! Resources and presentation data shared by forge link previews.
+use jiff::Timestamp;
+use perch_core::{Label, SubjectState};
+use serde::{Deserialize, Serialize};
+/// Default number of code lines shown in a hover preview snippet.
+pub const PREVIEW_CODE_LINES: usize = 10;
+
+/// Maximum length of a preview body excerpt, in characters.
+pub const EXCERPT_CHARS: usize = 180;
+
+/// The remote resource a hover card requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Target {
+    /// An issue or pull request (`owner/repo#number`). GitHub numbers
+    /// both in one space, so `/issues/N` may resolve to a pull request.
+    Subject { repo: String, number: u64 },
+    /// A change request on a forge with separate issue and change request numbers.
+    ChangeRequest { repo: String, number: u64 },
+    /// A commit on GitHub (`/commit/<sha>` or `/pull/N/commits/<sha>`).
+    Commit { repo: String, sha: String },
+    /// A GitHub Discussion (`/discussions/<number>`).
+    Discussion { repo: String, number: u64 },
+    /// A tagged release (`/releases/tag/<tag>`).
+    Release { repo: String, tag: String },
+    /// A file blob (`/blob/<rev>/<path>` with optional `#L10` / `#L10-L20`).
+    Blob {
+        repo: String,
+        rev: String,
+        path: String,
+        line: Option<usize>,
+        end_line: Option<usize>,
+    },
+    /// A repository root (`/owner/repo`).
+    Repository { repo: String },
+}
+
+impl Target {
+    /// Canonical cache key for this link, case-folded on repository and SHA.
+    pub fn cache_key(&self) -> String {
+        match self {
+            Target::Subject { repo, number } => {
+                format!("subject:{}#{number}", repo.to_ascii_lowercase())
+            }
+            Target::ChangeRequest { repo, number } => {
+                format!("change:{}!{number}", repo.to_ascii_lowercase())
+            }
+            Target::Commit { repo, sha } => {
+                format!(
+                    "commit:{}@{}",
+                    repo.to_ascii_lowercase(),
+                    sha.to_ascii_lowercase()
+                )
+            }
+            Target::Discussion { repo, number } => {
+                format!("discussion:{}#{number}", repo.to_ascii_lowercase())
+            }
+            Target::Release { repo, tag } => {
+                format!("release:{}@{tag}", repo.to_ascii_lowercase())
+            }
+            Target::Blob {
+                repo,
+                rev,
+                path,
+                line,
+                end_line,
+            } => format!(
+                "blob:{}@{rev}:{path}:{:?}:{:?}",
+                repo.to_ascii_lowercase(),
+                line,
+                end_line
+            ),
+            Target::Repository { repo } => {
+                format!("repo:{}", repo.to_ascii_lowercase())
+            }
+        }
+    }
+
+    /// The `owner/repo` string for this link.
+    pub fn repo(&self) -> &str {
+        match self {
+            Target::ChangeRequest { repo, .. }
+            | Target::Subject { repo, .. }
+            | Target::Commit { repo, .. }
+            | Target::Discussion { repo, .. }
+            | Target::Release { repo, .. }
+            | Target::Blob { repo, .. }
+            | Target::Repository { repo } => repo,
+        }
+    }
+
+    /// Short header label shown while loading (e.g. `slatedb/slatedb #2245`).
+    pub fn header_label(&self) -> String {
+        match self {
+            Target::ChangeRequest { repo, number } => format!("{repo} !{number}"),
+            Target::Subject { repo, number } | Target::Discussion { repo, number } => {
+                format!("{repo} #{number}")
+            }
+            Target::Commit { repo, sha } => {
+                let short: String = sha.chars().take(7).collect();
+                format!("{repo}@{short}")
+            }
+            Target::Release { repo, tag } => format!("{repo} · {tag}"),
+            Target::Blob {
+                repo,
+                path,
+                line,
+                end_line,
+                ..
+            } => match (line, end_line) {
+                (Some(s), Some(e)) if e > s => format!("{repo} · {path}:{s}-{e}"),
+                (Some(s), _) => format!("{repo} · {path}:{s}"),
+                (None, _) => format!("{repo} · {path}"),
+            },
+            Target::Repository { repo } => repo.clone(),
+        }
+    }
+}
+
+/// Parse a modern or historical GitLab subject URL against the configured web mount.
+pub fn parse_gitlab_subject(
+    urls: &crate::GitRemoteUrls,
+    raw: &str,
+) -> Option<crate::ParsedForgeUrl> {
+    use crate::{decode_url_path, ParsedForgeUrl};
+    use perch_core::{ItemKind, RemoteId, RepoKey, SubjectKey};
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let path = urls.web_path(&url)?;
+    fn subject(route: &str) -> Option<(ItemKind, u64)> {
+        let (kind, tail) = route.split_once('/')?;
+        let kind = match kind {
+            "merge_requests" => ItemKind::PullRequest,
+            "issues" | "work_items" => ItemKind::Issue,
+            _ => return None,
+        };
+        let number = tail
+            .split('/')
+            .next()?
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)?;
+        Some((kind, number))
+    }
+    let (repo, (kind, number)) = if let Some((repo, route)) = path.split_once("/-/") {
+        (repo, subject(route)?)
+    } else {
+        // Old GitLab links omitted /-/. Take the last numbered subject
+        // route so a subgroup named "issues" remains part of the project.
+        path.rmatch_indices('/')
+            .find_map(|(index, _)| Some((&path[..index], subject(&path[index + 1..])?)))?
+    };
+    let repo = RepoKey::new(urls.host(), &decode_url_path(repo)?).ok()?;
+    let comment_id = url
+        .fragment()
+        .and_then(|f| f.strip_prefix("note_"))
+        .and_then(|id| id.parse::<u64>().ok())
+        .filter(|id| *id > 0)
+        .map(|id| RemoteId::new(format!("gl:note:{id}")));
+    Some(ParsedForgeUrl {
+        subject: SubjectKey::new(repo, kind, number),
+        comment_id,
+    })
+}
+
+/// The information displayed by a remote hover card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Preview {
+    Issue {
+        repo: String,
+        number: u64,
+        title: String,
+        state: SubjectState,
+        author_login: String,
+        author_avatar_url: String,
+        created_at: Option<Timestamp>,
+        closed_at: Option<Timestamp>,
+        body_excerpt: String,
+        labels: Vec<Label>,
+        comments: u32,
+    },
+    PullRequest {
+        repo: String,
+        number: u64,
+        title: String,
+        state: SubjectState,
+        author_login: String,
+        author_avatar_url: String,
+        created_at: Option<Timestamp>,
+        merged_at: Option<Timestamp>,
+        closed_at: Option<Timestamp>,
+        body_excerpt: String,
+        labels: Vec<Label>,
+        additions: u32,
+        deletions: u32,
+        changed_files: u32,
+        comments: u32,
+        head_ref: String,
+        base_ref: String,
+    },
+    Commit {
+        repo: String,
+        sha: String,
+        short_sha: String,
+        subject: String,
+        body_excerpt: String,
+        author_login: String,
+        author_name: String,
+        author_avatar_url: String,
+        committed_at: Option<Timestamp>,
+        additions: Option<u32>,
+        deletions: Option<u32>,
+        changed_files: Option<u32>,
+    },
+    Discussion {
+        repo: String,
+        number: u64,
+        title: String,
+        category: String,
+        answered: bool,
+        author_login: String,
+        author_avatar_url: String,
+        created_at: Option<Timestamp>,
+        body_excerpt: String,
+        comments: u32,
+    },
+    Release {
+        repo: String,
+        tag: String,
+        name: String,
+        prerelease: bool,
+        draft: bool,
+        author_login: String,
+        author_avatar_url: String,
+        published_at: Option<Timestamp>,
+        body_excerpt: String,
+    },
+    Repository {
+        repo: String,
+        description: String,
+        language: Option<(String, Option<String>)>,
+        stars: u32,
+        is_private: bool,
+        is_archived: bool,
+    },
+    Blob {
+        repo: String,
+        rev: String,
+        path: String,
+        start_line: usize,
+        focus_start: Option<usize>,
+        focus_end: Option<usize>,
+        lines: Vec<String>,
+        total_lines: usize,
+        binary: bool,
+    },
+}
+
+impl Preview {
+    /// The author avatar URL to prefetch, if any.
+    pub fn avatar_url(&self) -> Option<&str> {
+        let url = match self {
+            Preview::Issue {
+                author_avatar_url, ..
+            }
+            | Preview::PullRequest {
+                author_avatar_url, ..
+            }
+            | Preview::Commit {
+                author_avatar_url, ..
+            }
+            | Preview::Discussion {
+                author_avatar_url, ..
+            }
+            | Preview::Release {
+                author_avatar_url, ..
+            } => author_avatar_url.as_str(),
+            Preview::Repository { .. } | Preview::Blob { .. } => return None,
+        };
+        (!url.is_empty()).then_some(url)
+    }
+}
+
+/// Slice a compact window of lines from `text` around `line..=end_line`
+/// (1-based), returning `(start_line, focus_start, focus_end, lines, total_lines)`.
+pub fn slice_lines(
+    text: &str,
+    line: Option<usize>,
+    end_line: Option<usize>,
+    max_lines: usize,
+) -> (usize, Option<usize>, Option<usize>, Vec<String>, usize) {
+    let all: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    // Ignore a lone trailing empty line from a final newline.
+    let total = if all.len() > 1 && all.last() == Some(&"") {
+        all.len() - 1
+    } else if all.len() == 1 && all[0].is_empty() {
+        0
+    } else {
+        all.len()
+    };
+    if total == 0 || max_lines == 0 {
+        return (1, None, None, Vec::new(), 0);
+    }
+    let all = &all[..total];
+    match line {
+        Some(target) => {
+            let focus_start = target.clamp(1, total);
+            let focus_end = end_line.unwrap_or(focus_start).clamp(focus_start, total);
+            let span = focus_end - focus_start + 1;
+            let context_before = if span >= max_lines {
+                0
+            } else if span > 1 {
+                1
+            } else {
+                2
+            };
+            let start_line = focus_start.saturating_sub(context_before).max(1);
+            let end = (start_line + max_lines - 1).min(total);
+            // If we hit the bottom of the file, pull start_line up to fill context.
+            let start_line = if end == total && end - start_line + 1 < max_lines {
+                total.saturating_sub(max_lines - 1).max(1)
+            } else {
+                start_line
+            };
+            let lines = all[start_line - 1..end]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            (start_line, Some(focus_start), Some(focus_end), lines, total)
+        }
+        None => {
+            let end = max_lines.min(total);
+            let lines = all[..end].iter().map(|s| (*s).to_string()).collect();
+            (1, None, None, lines, total)
+        }
+    }
+}
+
+/// Produce a clean single-paragraph excerpt from plain or markdown text,
+/// stripping HTML comments and collapsing whitespace.
+pub fn excerpt(text: &str, max_chars: usize) -> String {
+    // Strip HTML comments (commonly found in PR templates).
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        match rest[start + 4..].find("-->") {
+            Some(end) => rest = &rest[start + 4 + end + 3..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    cleaned.push_str(rest);
+
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for ch in cleaned.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                chars += 1;
+                prev_space = true;
+            }
+        } else {
+            if chars >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim_end();
+    if !truncated {
+        return trimmed.to_string();
+    }
+    // Back off to the last word boundary only when we stopped mid-word.
+    let cut = if prev_space {
+        trimmed
+    } else {
+        match trimmed.rfind(' ') {
+            Some(pos) if pos > trimmed.len() / 2 => &trimmed[..pos],
+            _ => trimmed,
+        }
+    };
+    let cut = cut.trim_end_matches(['.', ',', ';', ':', '-', ' ']);
+    format!("{cut}\u{2026}")
+}

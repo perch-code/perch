@@ -666,7 +666,7 @@ fn log_block(log: &[String], cut: usize) -> String {
 
 /// The words of a title worth searching on: the longest few, as GitHub's
 /// search wants every word it's given.
-pub fn search_query(title: &str) -> Option<String> {
+pub fn search_words(title: &str) -> Option<Vec<String>> {
     const STOP: &[&str] = &[
         "the", "and", "for", "not", "with", "when", "this", "that", "from", "into", "does", "did",
         "has", "have", "was", "are", "can", "can't", "cannot", "doesn't", "didn't", "isn't", "its",
@@ -690,10 +690,7 @@ pub fn search_query(title: &str) -> Option<String> {
         .into_iter()
         .filter(|w| by_length.contains(w))
         .collect();
-    Some(format!(
-        "repo:{REPO} is:issue is:open in:title {}",
-        picked.join(" ")
-    ))
+    Some(picked)
 }
 
 /// The question the agent is asked.
@@ -908,11 +905,14 @@ repo ACME/rocket and perch-code/perch";
     #[test]
     fn the_search_takes_the_titles_longest_words() {
         assert_eq!(
-            search_query("rust-analyzer failed: the language server did not answer in time")
-                .as_deref(),
-            Some("repo:perch-code/perch is:issue is:open in:title rust-analyzer failed language")
+            search_words("rust-analyzer failed: the language server did not answer in time"),
+            Some(vec![
+                "rust-analyzer".into(),
+                "failed".into(),
+                "language".into()
+            ])
         );
-        assert_eq!(search_query("a b"), None);
+        assert_eq!(search_words("a b"), None);
     }
 
     #[test]

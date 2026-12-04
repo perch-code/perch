@@ -4,6 +4,7 @@
 pub mod capabilities;
 pub mod error;
 mod git_remote;
+pub mod preview;
 pub mod query;
 pub mod registry;
 pub mod traits;
@@ -15,12 +16,15 @@ pub use perch_http::{
     AccessHeaderProvider, AuthScheme, CredentialVersion, HttpClient, HttpError, HttpResponse,
     ResolvedCredentials, SecretString, TokenProvider, MAX_MEDIA_BYTES,
 };
+mod browse_merge;
+pub use browse_merge::merge_browse_pages;
 pub use query::{BrowsePage, BrowseQuery, BrowseSort, Conditional, FilterState, Involvement};
 pub use registry::ForgeRegistry;
 pub use traits::{
     BoxFuture, ChangeStateAction, CheckProbe, CiForge, CreateChangeRequest, CreateIssueRequest,
     DiffAnchor, Forge, HistoryForge, InlineCommentDraft, IssueForge, IssueRead, MergeOptions,
-    NotificationForge, NotificationPoll, ParsedForgeUrl, PostedComment, PostedCommentData,
-    ReactionForge, RemoteFileForge, ReviewSubmission, ReviewVerdict, StarForge, SubjectRead,
-    SubmittedReview, UpdatedDescription, ViewerIdentity, WebUrlTarget,
+    NotificationForge, NotificationPoll, NotificationRun, ParsedForgeUrl, PostedComment,
+    PostedCommentData, ReactionForge, ReleaseForge, RemoteFileForge, ReviewSubmission,
+    ReviewVerdict, StarForge, SubjectParticipants, SubjectRead, SubmittedReview,
+    UpdatedDescription, ViewerIdentity, WebUrlTarget,
 };

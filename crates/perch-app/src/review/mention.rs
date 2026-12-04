@@ -929,9 +929,7 @@ fn people_and_files(
         (found, exact, known(f))
     });
     let own = named(&participants(state), &known);
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
+    let viewer = app.review_viewer(state).map(|(login, _)| login);
     let mut suggestions: Vec<Suggestion> = people(query, &own, &found, exact, viewer.as_deref())
         .into_iter()
         .map(Suggestion::Person)

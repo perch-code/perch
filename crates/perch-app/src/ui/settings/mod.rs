@@ -1428,6 +1428,16 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<Command>,
     ) {
         let state = AppState::new();
+        state.forges.set(vec![perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new("github").unwrap(),
+            kind: perch_core::ForgeKind::GitHub,
+            host: "github.com".into(),
+            web_base_path: None,
+            capabilities: perch_forge::ForgeCapabilities::HISTORY_SYNC,
+            experimental: false,
+            auth_status: perch_forge::ForgeAuthStatus::Unconfigured,
+            viewer_identity: None,
+        }]);
         let review = ReviewState::new();
         state.review.set(Some(review));
         state.settings_file.set(Some(file(text)));

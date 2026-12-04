@@ -72,6 +72,7 @@ async fn access_header_is_cached_and_sent_with_gitlab_private_token() {
         ssh_user: None,
         web_base_path: None,
         auth: ForgeAuthConfig {
+            basic_username: None,
             token_env: vec![],
             token_command: vec![],
             token: Some("glpat-123".into()),
@@ -142,6 +143,7 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
         ssh_user: None,
         web_base_path: None,
         auth: ForgeAuthConfig {
+            basic_username: None,
             token_env: vec![],
             token_command: vec![],
             token: Some("glpat-123".into()),

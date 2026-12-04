@@ -180,6 +180,7 @@ fn events_cross_the_wire_whole() {
 
     // Bytes go as base64, not as a list of numbers.
     let avatar = Event::Avatar {
+        account: None,
         repo: None,
         url: "u".into(),
         bytes: vec![0, 255, 7],

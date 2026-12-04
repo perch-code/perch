@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use super::{Ctx, Event};
 use crate::feedback::{
     self, FeedbackContext, FeedbackKind, Notes, PrepareRequest, Prepared, Problem, Secrets,
-    Section, SendError, Sent, SimilarIssue, Step, Subscribed, Subscription, REPO,
+    Section, SendError, Sent, SimilarIssue, Step, Subscribed, Subscription, REPO, REPO_KEY,
 };
 
 /// A command Diagnostics runs is given this long.
@@ -111,19 +111,30 @@ pub(super) async fn file(
             return;
         }
     }
-    let Some(github) = ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY) else {
+    let Some((forge, repo)) = ctx.forge_for_repo(&REPO_KEY) else {
         failed(offline());
         return;
     };
     let result = match comment_on {
-        Some(number) => github
-            .create_issue_comment(REPO, number, body)
+        Some(number) => forge
+            .create_conversation_comment(
+                &perch_core::SubjectKey::new(repo, perch_core::ItemKind::Issue, number),
+                body,
+            )
             .await
             .map(|_| (number, Sent::Commented)),
-        None => github
-            .create_issue_labeled(REPO, title.trim(), body, &[kind.issue_label()])
-            .await
-            .map(|issue| (issue.number, Sent::Filed)),
+        None => match forge.issues() {
+            Some(issues) => issues
+                .create_issue(perch_forge::CreateIssueRequest {
+                    repo,
+                    title: title.trim().into(),
+                    body: body.into(),
+                    labels: vec![kind.issue_label().into()],
+                })
+                .await
+                .map(|issue| (issue.number, Sent::Filed)),
+            None => Err(perch_forge::ForgeError::Unsupported("file feedback")),
+        },
     };
     match result {
         Ok((number, outcome)) => {
@@ -137,34 +148,54 @@ pub(super) async fn file(
 /// the reader ignores it. A refused 👍 stops there; a refused subscribe
 /// keeps the 👍 and says so.
 pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool) {
-    let Some(github) = ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY) else {
+    let Some((forge, repo)) = ctx.forge_for_repo(&REPO_KEY) else {
+        let _ = ctx.events.send(Event::FeedbackFailed(offline()));
+        return;
+    };
+    let key = perch_core::SubjectKey::new(repo.clone(), perch_core::ItemKind::Issue, number);
+    let node = perch_core::RemoteId::new(node_id);
+    let Some(issues) = forge.issues() else {
         let _ = ctx.events.send(Event::FeedbackFailed(offline()));
         return;
     };
     if react {
-        if let Err(e) = github
-            .set_reaction(node_id, perch_github::ReactionKind::ThumbsUp, true)
-            .await
-        {
+        let target = perch_core::CommentRef {
+            subject: key.clone(),
+            discussion: None,
+            comment_id: node.clone(),
+            native_id: None,
+            kind: perch_core::CommentKind::IssueBody,
+        };
+        let result = match forge.reactions() {
+            Some(r) => r
+                .set_reaction(&target, perch_core::ReactionKind::ThumbsUp, true)
+                .await
+                .map(|_| ()),
+            None => Err(perch_forge::ForgeError::Unsupported("issue reactions")),
+        };
+        if let Err(e) = result {
             let _ = ctx
                 .events
                 .send(Event::FeedbackFailed(send_error(&e, "react to issues on")));
             return;
         }
     }
-    // Read again: the reader may have ignored it since the preview.
-    let now = github
-        .issue_viewer_states(REPO, &[number])
+    let now = issues
+        .issue_engagement(&repo, &[number])
         .await
         .ok()
-        .and_then(|states| states.into_iter().next())
-        .map(|state| Subscription::parse(&state.viewer_subscription));
+        .and_then(|states| {
+            states
+                .into_iter()
+                .find(|s| s.number == number && s.node_id == node_id)
+        })
+        .map(|s| Subscription::parse(&s.viewer_subscription));
     let subscription = match now {
         Some(Subscription::Ignored) => Subscribed::Ignored,
         Some(Subscription::Subscribed) => Subscribed::Yes,
-        _ => match github.set_subscription(node_id, "SUBSCRIBED").await {
-            Ok(state) if state == "SUBSCRIBED" => Subscribed::Yes,
-            Ok(_) => Subscribed::Failed,
+        _ => match issues.subscribe(&key, &node).await {
+            Ok(true) => Subscribed::Yes,
+            Ok(false) => Subscribed::Failed,
             Err(e) => {
                 tracing::warn!("subscribing to {REPO}#{number}: {e}");
                 Subscribed::Failed
@@ -187,20 +218,18 @@ fn offline() -> SendError {
     }
 }
 
-fn send_error(e: &perch_github::Error, verb: &str) -> SendError {
+fn send_error(e: &perch_forge::ForgeError, verb: &str) -> SendError {
     match e {
-        perch_github::Error::Status {
-            status: 403 | 404, ..
-        } => SendError {
+        perch_forge::ForgeError::Forbidden(_) | perch_forge::ForgeError::NotFound(_) => SendError {
             message: format!("Your token can't {verb} {REPO}."),
             forbidden: true,
         },
-        perch_github::Error::Network(_) => offline(),
-        perch_github::Error::Unauthorized => SendError {
+        perch_forge::ForgeError::Network(_) => offline(),
+        perch_forge::ForgeError::Unauthorized { .. } => SendError {
             message: "GitHub didn't accept your token.".into(),
             forbidden: false,
         },
-        perch_github::Error::RateLimited { .. } => SendError {
+        perch_forge::ForgeError::RateLimited { .. } => SendError {
             message: "GitHub's rate limit is in force. Try again in a few minutes.".into(),
             forbidden: false,
         },
@@ -215,14 +244,16 @@ fn send_error(e: &perch_github::Error, verb: &str) -> SendError {
 /// whether the reader gave each a 👍 and hears about it. Nothing on any
 /// failure.
 async fn similar_issues(ctx: &Ctx, title: &str) -> Vec<SimilarIssue> {
-    let (Some(github), Some(query)) = (
-        ctx.legacy_github_for_repo(&crate::feedback::REPO_KEY),
-        feedback::search_query(title),
-    ) else {
+    let (Some((forge, repo)), Some(words)) =
+        (ctx.forge_for_repo(&REPO_KEY), feedback::search_words(title))
+    else {
         return Vec::new();
     };
-    let hits = match github.search_issues(&query, 1, 3).await {
-        Ok(page) => page.hits,
+    let Some(issues) = forge.issues() else {
+        return Vec::new();
+    };
+    let hits = match issues.search_open_titles(&repo, &words, 3).await {
+        Ok(hits) => hits,
         Err(e) => {
             tracing::warn!("searching for similar issues: {e}");
             return Vec::new();
@@ -234,8 +265,8 @@ async fn similar_issues(ctx: &Ctx, title: &str) -> Vec<SimilarIssue> {
         .take(3)
         .collect();
     let numbers: Vec<u64> = hits.iter().map(|hit| hit.number).collect();
-    let states = github
-        .issue_viewer_states(REPO, &numbers)
+    let states = issues
+        .issue_engagement(&repo, &numbers)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("reading similar issues' reactions: {e}");
@@ -355,6 +386,12 @@ fn secrets(ctx: &Ctx) -> Secrets {
         exact.push(session.token);
     }
     let config = ctx.config();
+    exact.extend(
+        config
+            .resolved_forges()
+            .into_iter()
+            .filter_map(|p| p.auth.token),
+    );
     if let Some(token) = config.token.clone() {
         exact.push(token);
     }

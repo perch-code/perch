@@ -8,6 +8,13 @@ use perch_core::history::HistorySubject;
 use perch_core::items::{Subject, SubjectKind};
 use perch_core::RepoKey;
 
+/// A complete archived subject and its address on the owning forge.
+pub struct HistoryEntry {
+    pub subject: Subject,
+    pub discussion: Discussion,
+    pub web_url: Option<String>,
+}
+
 pub(super) const HISTORY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS history_subjects (
     id              TEXT PRIMARY KEY NOT NULL,
@@ -15,97 +22,154 @@ CREATE TABLE IF NOT EXISTS history_subjects (
     number          INTEGER NOT NULL,
     kind            TEXT NOT NULL CHECK (kind IN ('issue', 'pr')),
     subject_json    TEXT NOT NULL,
-    discussion_json TEXT NOT NULL
+    discussion_json TEXT NOT NULL,
+    web_url         TEXT
 );
 "#;
 
-/// Distinguishes archived GitHub subject keys from interactive item IDs.
-pub const HISTORY_SUBJECT_ID_PREFIX: &str = "github-history:";
+/// Distinguishes repository history from interactive worktree IDs.
+pub const HISTORY_SUBJECT_ID_PREFIX: &str = "history:";
 
-/// Stable archive change key for an imported issue or pull request.
-/// GitHub numbers issues and pull requests in a single sequence.
+/// Compatibility lookup key for old GitHub exports without a kind.
 pub fn history_subject_id(repo: &str, number: u64) -> String {
-    // Preserve keys written before repository names acquired a host. Both
-    // public GitHub spellings must still open the same archive snapshot.
-    let parsed = RepoKey::parse_identity(repo).ok();
-    let repo = parsed.as_ref().map_or(repo, RepoKey::display_name);
-    format!(
-        "{HISTORY_SUBJECT_ID_PREFIX}{}:{number}",
-        repo.to_ascii_lowercase()
-    )
+    format!("github-history:{}:{number}", repo.to_ascii_lowercase())
 }
 
-/// An older build could archive a public GitHub repository under either
-/// spelling. Keep both IDs usable until the archive itself is migrated.
-fn history_alias(id: &str) -> Option<String> {
-    let (name, number) = id
-        .strip_prefix(HISTORY_SUBJECT_ID_PREFIX)?
-        .rsplit_once(':')?;
-    let key = RepoKey::parse_identity(name).ok()?;
-    if key.display_name() == key.as_str() {
-        return None;
-    }
-    let alias = if name.eq_ignore_ascii_case(key.display_name()) {
-        key.as_str()
-    } else {
-        key.display_name()
-    };
-    Some(format!(
-        "{HISTORY_SUBJECT_ID_PREFIX}{}:{number}",
-        alias.to_ascii_lowercase()
-    ))
-}
-
-/// Forge-neutral archive key that separates issues and change requests with
-/// the same number (required by GitLab and Bitbucket).
 pub fn history_subject_id_for_kind(repo: &str, kind: SubjectKind, number: u64) -> String {
+    let canonical = RepoKey::parse_identity(repo)
+        .map(|key| key.canonical())
+        .unwrap_or_else(|_| repo.to_ascii_lowercase());
     format!(
-        "history:{}:{}:{number}",
-        repo.to_ascii_lowercase(),
+        "{HISTORY_SUBJECT_ID_PREFIX}{canonical}:{}:{number}",
         kind.column()
     )
 }
 
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), CacheError> {
+    if !super::has_column(tx, "history_subjects", "web_url")? {
+        tx.execute("ALTER TABLE history_subjects ADD COLUMN web_url TEXT", [])?;
+    }
+    let mut stmt =
+        tx.prepare("SELECT id,repo,kind,number,subject_json FROM history_subjects ORDER BY rowid")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut winners = std::collections::HashMap::new();
+    for (old, repo, kind, n, json) in rows {
+        let repo = RepoKey::parse_identity(&repo)
+            .map_err(|e| CacheError::Corrupt(format!("invalid history repository {repo}: {e}")))?;
+        let kind = if kind == "issue" {
+            SubjectKind::Issue
+        } else {
+            SubjectKind::PullRequest
+        };
+        let id = history_subject_id_for_kind(repo.as_str(), kind, n);
+        let stamp = serde_json::from_str::<Subject>(&json)
+            .ok()
+            .and_then(|s| s.updated_at());
+        if let Some((prev, _, prevstamp)) = winners.get(&id) {
+            if *prevstamp > stamp {
+                tx.execute("DELETE FROM history_subjects WHERE id=?1", [old])?;
+                continue;
+            }
+            tx.execute("DELETE FROM history_subjects WHERE id=?1", [prev])?;
+        }
+        winners.insert(id, (old, repo.canonical(), stamp));
+    }
+    for (next, (old, repo, _)) in winners {
+        tx.execute(
+            "UPDATE history_subjects SET id=?1,repo=?2 WHERE id=?3",
+            params![next, repo, old],
+        )?;
+    }
+    Ok(())
+}
+
 impl Cache {
-    /// Keep the GitHub conversation and subject together. Imported
-    /// history has no item lifecycle, checkout, or local comment threads.
+    pub fn history_transaction<T, E>(
+        &self,
+        current: impl Fn() -> bool,
+        run: impl FnOnce(&Cache) -> Result<T, E>,
+    ) -> Result<Option<T>, E>
+    where
+        E: From<CacheError>,
+    {
+        if !current() {
+            return Ok(None);
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(CacheError::from)?;
+        let value = run(self)?;
+        if !current() {
+            return Ok(None);
+        }
+        tx.commit().map_err(CacheError::from)?;
+        Ok(Some(value))
+    }
+
+    pub fn clear_history_meta(&self, key: &str) -> Result<(), CacheError> {
+        self.conn.execute("DELETE FROM meta WHERE key=?1", [key])?;
+        Ok(())
+    }
     pub fn store_history_subject(
         &self,
         subject: &Subject,
         discussion: &Discussion,
     ) -> Result<(), CacheError> {
-        let id = history_subject_id(subject.repo().display_name(), subject.number());
+        self.store_history_subject_with_url(subject, discussion, None)
+    }
+
+    pub fn store_history_subject_with_url(
+        &self,
+        subject: &Subject,
+        discussion: &Discussion,
+        web_url: Option<&str>,
+    ) -> Result<(), CacheError> {
+        let id =
+            perch_core::SubjectKey::new(subject.repo().clone(), subject.kind(), subject.number())
+                .history_id();
         self.conn.execute(
-            "WITH existing(id) AS (SELECT id FROM history_subjects WHERE id IN (?1, ?7)),
-                  targets(id) AS (SELECT id FROM existing UNION ALL SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM existing))
-             INSERT INTO history_subjects (id, repo, number, kind, subject_json, discussion_json)
-             SELECT id, ?2, ?3, ?4, ?5, ?6 FROM targets WHERE true
-             ON CONFLICT(id) DO UPDATE SET
-                 repo = excluded.repo,
-                 kind = excluded.kind,
-                 subject_json = excluded.subject_json,
-                 discussion_json = excluded.discussion_json
-             WHERE history_subjects.subject_json != excluded.subject_json
-                OR history_subjects.discussion_json != excluded.discussion_json",
-            params![
-                id,
-                subject.repo().display_name(),
-                subject.number(),
-                subject.kind().column(),
-                serde_json::to_string(subject)?,
-                serde_json::to_string(discussion)?,
-                history_alias(&id),
-            ],
+            "INSERT INTO history_subjects(id,repo,number,kind,subject_json,discussion_json,web_url)
+             VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET
+             subject_json=excluded.subject_json,discussion_json=excluded.discussion_json,
+             web_url=COALESCE(excluded.web_url, history_subjects.web_url)
+             WHERE history_subjects.subject_json!=excluded.subject_json OR history_subjects.discussion_json!=excluded.discussion_json
+             OR (excluded.web_url IS NOT NULL AND excluded.web_url IS NOT history_subjects.web_url)",
+            params![id,subject.repo().canonical(),subject.number(),subject.kind().column(),serde_json::to_string(subject)?,serde_json::to_string(discussion)?,web_url],
         )?;
         Ok(())
     }
 
-    /// Remove an imported snapshot for a GitHub item that has gone.
+    fn resolve_history_id(&self, id: &str) -> Result<Option<String>, CacheError> {
+        let Some(legacy) = id.strip_prefix("github-history:") else {
+            return Ok(Some(id.to_owned()));
+        };
+        let Some((name, number)) = legacy.rsplit_once(':') else {
+            return Ok(None);
+        };
+        let (Ok(repo), Ok(number)) = (RepoKey::parse_identity(name), number.parse::<u64>()) else {
+            return Ok(None);
+        };
+        // A legacy ID has no kind. It cannot designate one of two same-number subjects.
+        Ok(self.conn.query_row("SELECT MIN(id) FROM history_subjects WHERE repo=?1 AND number=?2 HAVING count(*)=1",params![repo.canonical(), number],|r|r.get(0)).optional()?)
+    }
+
     pub fn delete_history_subject(&self, id: &str) -> Result<(), CacheError> {
-        self.conn.execute(
-            "DELETE FROM history_subjects WHERE id IN (?1, ?2)",
-            params![id, history_alias(id)],
-        )?;
+        if let Some(id) = self.resolve_history_id(id)? {
+            self.conn
+                .execute("DELETE FROM history_subjects WHERE id=?1", [id])?;
+        }
         Ok(())
     }
 
@@ -113,20 +177,33 @@ impl Cache {
         &self,
         id: &str,
     ) -> Result<Option<(Subject, Discussion)>, CacheError> {
-        let row: Option<(String, String)> = self
-            .conn
-            .query_row(
-                "SELECT subject_json, discussion_json FROM history_subjects WHERE id IN (?1, ?2) ORDER BY id=?1 DESC LIMIT 1",
-                params![id, history_alias(id)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((subject, discussion)) = row else {
+        Ok(self
+            .load_history_entry(id)?
+            .map(|entry| (entry.subject, entry.discussion)))
+    }
+
+    pub fn load_history_entry(&self, id: &str) -> Result<Option<HistoryEntry>, CacheError> {
+        let Some(id) = self.resolve_history_id(id)? else {
             return Ok(None);
         };
-        let subject = read_snapshot_json(id, &subject);
-        let discussion = read_snapshot_json(id, &discussion);
-        Ok(subject.zip(discussion))
+        let Some((subject, discussion, web_url)) = self
+            .conn
+            .query_row(
+                "SELECT subject_json,discussion_json,web_url FROM history_subjects WHERE id=?1",
+                [&id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Ok(read_snapshot_json(&id, &subject)
+            .zip(read_snapshot_json(&id, &discussion))
+            .map(|(subject, discussion)| HistoryEntry {
+                subject,
+                discussion,
+                web_url,
+            }))
     }
 
     /// Locate archived subjects without reading their descriptions or conversations.
@@ -151,6 +228,26 @@ impl Cache {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    pub fn history_subjects_for_repo(
+        &self,
+        repo: &RepoKey,
+    ) -> Result<Vec<HistorySubject>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT number, kind = 'pr' FROM history_subjects WHERE repo = ?1")?;
+        let rows = stmt.query_map([repo.canonical()], |r| {
+            Ok(HistorySubject {
+                number: r.get(0)?,
+                kind: if r.get::<_, bool>(1)? {
+                    SubjectKind::PullRequest
+                } else {
+                    SubjectKind::Issue
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn load_history_ids(&self) -> Result<Vec<String>, CacheError> {
         let mut stmt = self.conn.prepare("SELECT id FROM history_subjects")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
@@ -162,7 +259,7 @@ fn read_snapshot_json<T: serde::de::DeserializeOwned>(id: &str, json: &str) -> O
     match serde_json::from_str(json) {
         Ok(value) => Some(value),
         Err(error) => {
-            tracing::warn!(id, %error, "skipping unreadable GitHub history snapshot");
+            tracing::warn!(id, %error, "skipping unreadable repository history snapshot");
             None
         }
     }

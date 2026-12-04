@@ -276,6 +276,7 @@ pub struct AppState {
     pub settings: crate::ui::settings::SettingsState,
     /// What Browse's GitHub views have found, by search, until Perch
     /// quits.
+    pub browse_revision: RwSignal<u64>,
     pub browse: RwSignal<HashMap<String, BrowsePage>>,
     /// Rises with every poll that goes through, for the Browse view on
     /// screen to be asked for again.
@@ -554,6 +555,7 @@ impl AppState {
             place: RwSignal::new(Default::default()),
             open_box: crate::ui::open_box::OpenBox::new(),
             settings: crate::ui::settings::SettingsState::new(),
+            browse_revision: RwSignal::new(0),
             browse: RwSignal::new(HashMap::new()),
             polls: RwSignal::new(0),
             items: RwSignal::new(Vec::new()),
@@ -663,6 +665,7 @@ impl AppState {
         copy(self.link, data.link);
         copy(self.host_checks, data.host_checks);
         copy(self.browse, data.browse);
+        copy(self.browse_revision, data.browse_revision);
         copy(self.items, data.items);
         copy(self.notifications, data.notifications);
         copy(self.done_notifications, data.done_notifications);
@@ -3600,10 +3603,20 @@ impl AppState {
                 self.drop_offers(kind);
                 self.complain(format!("Couldn't install {}: {error}", kind.name()));
             }
-            Event::Avatar { url, repo, bytes } => {
-                let url = avatar_key(repo.as_deref(), &url);
+            Event::Avatar {
+                url,
+                repo,
+                account,
+                bytes,
+            } => {
+                let bytes = Arc::new(bytes);
                 self.avatars.update(|m| {
-                    m.insert(url, Arc::new(bytes));
+                    if repo.is_some() || account.is_none() {
+                        m.insert(avatar_key(repo.as_deref(), &url), bytes.clone());
+                    }
+                    if let Some(account) = account {
+                        m.insert(format!("account:{account}\0{url}"), bytes);
+                    }
                 });
             }
             Event::Picture {
@@ -3611,7 +3624,9 @@ impl AppState {
                 item_id,
                 downloaded,
             } => crate::review::images::received(url, item_id.as_deref(), downloaded),
-            Event::Profile { login, answer } => crate::ui::profile_card::arrived(login, answer),
+            Event::Profile { login, key, answer } => {
+                crate::ui::profile_card::arrived(if key.is_empty() { login } else { key }, answer)
+            }
             Event::GitHubPreview { key, answer } => {
                 crate::ui::link_preview::github_arrived(key, answer)
             }
@@ -3743,6 +3758,11 @@ impl AppState {
             Event::TrustedServers(trusted) => self.trusted_servers.set(trusted),
             Event::GithubHosts(hosts) => self.github_hosts.set(hosts),
             Event::Forges(forges) => {
+                self.browse.update(|pages| pages.clear());
+                self.browse_revision
+                    .update(|revision| *revision = revision.wrapping_add(1));
+                crate::ui::link_preview::reset_remote_previews();
+                crate::ui::profile_card::reset();
                 for forge in &forges {
                     if let perch_forge::ForgeAuthStatus::AccessExpired { remediation } =
                         &forge.auth_status
@@ -3753,6 +3773,20 @@ impl AppState {
                         ));
                     }
                 }
+                // A host-wide avatar can represent the reader when one account is signed in.
+                let mut viewers = forges
+                    .iter()
+                    .filter_map(|forge| forge.viewer_identity.as_ref());
+                let viewer = viewers
+                    .next()
+                    .filter(|_| viewers.next().is_none())
+                    .map(|identity| {
+                        (
+                            identity.login.clone(),
+                            identity.avatar_url.clone().unwrap_or_default(),
+                        )
+                    });
+                self.viewer.set(viewer);
                 self.forges.set(forges);
             }
             Event::Settings(mut file) => {
@@ -3774,13 +3808,25 @@ impl AppState {
                 message,
             } => crate::ui::open_box::failed(*self, navigation_id, message),
             Event::BrowseResults {
+                account_revision,
+                cursor,
                 query,
                 page,
                 poll,
                 result,
-            } => self
-                .browse
-                .update(|all| all.entry(query).or_default().take(page, poll, result)),
+            } => self.browse.update(|all| {
+                if account_revision != self.browse_revision.get_untracked() {
+                    return;
+                }
+                let shown = all.entry(query).or_default();
+                if page == 1
+                    || cursor
+                        .as_ref()
+                        .is_some_and(|c| Some(c) == shown.next_cursor.as_ref())
+                {
+                    shown.take(page, poll, result)
+                }
+            }),
             Event::Meta { key, value } => self.take_meta(&key, value),
             // An empty notice is the backend saying the last one has been
             // read: the reader has moved on to something else.
@@ -3850,13 +3896,16 @@ impl AppState {
                 }
             }
             Event::AssignableUsers {
+                kind,
                 repo,
                 number,
                 users,
             } => {
                 if let Some(review) = self.review.get_untracked() {
                     review.assignable.update(|all| {
-                        all.insert((repo, number), users);
+                        if let Some(kind) = kind {
+                            all.insert(perch_core::SubjectKey::new(repo, kind, number), users);
+                        }
                     });
                 }
             }
@@ -4303,13 +4352,16 @@ impl AppState {
             .item_filters
             .with(|f| (f.inbox.clone(), f.repository.clone()));
         let query = self.item_query.get();
-        let viewer = self
-            .viewer
-            .with(|viewer| viewer.as_ref().map(|(login, _)| login.clone()));
-        crate::inbox::filter_rows(
+        let mut viewers = HashMap::new();
+        crate::inbox::filter_rows_for(
             &self.inbox_rows(inbox.view),
             &inbox,
-            viewer.as_deref(),
+            |repo| {
+                viewers
+                    .entry(repo.clone())
+                    .or_insert_with(|| self.viewer_for_repo(repo).map(|v| v.0))
+                    .clone()
+            },
             repository.as_deref(),
             &query,
         )
@@ -4358,16 +4410,19 @@ impl AppState {
             return Vec::new();
         }
         let query = self.item_query.get_untracked();
-        let viewer = self
-            .viewer
-            .with_untracked(|viewer| viewer.as_ref().map(|(login, _)| login.clone()));
+        let mut viewers = HashMap::new();
         let rows = self
             .items
             .with_untracked(|items| crate::inbox::rows(threads, activity, items));
-        crate::inbox::filter_rows(
+        crate::inbox::filter_rows_for(
             &rows,
             &inbox,
-            viewer.as_deref(),
+            |repo| {
+                viewers
+                    .entry(repo.clone())
+                    .or_insert_with(|| self.viewer_for_repo(repo).map(|v| v.0))
+                    .clone()
+            },
             repository.as_deref(),
             &query,
         )
@@ -4525,13 +4580,128 @@ impl AppState {
             .with(|items| crate::items::local_items(items, &filters, &unread))
     }
 
-    pub fn avatar_for(&self, url: &str) -> Option<Arc<Vec<u8>>> {
-        let repo = self
-            .open_item
+    /// Pick the same configured account as the engine. Before Settings arrives,
+    /// only a unique account on this host can identify the repository's viewer.
+    pub(crate) fn forge_for_repo(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> Option<perch_forge::ForgeSummary> {
+        let settings = self.settings_file.with(|entry| {
+            entry
+                .as_ref()
+                .and_then(|s| s.config.as_ref())
+                .map(|c| c.forge_for_repo(repo).map(|p| p.id))
+        });
+        self.forges.with(|forges| {
+            if let Some(id) = settings {
+                let id = id?;
+                return forges.iter().find(|f| f.id == id).cloned();
+            }
+            let mut matching = forges
+                .iter()
+                .filter(|f| f.host.eq_ignore_ascii_case(repo.host()));
+            let first = matching.next()?;
+            matching.next().is_none().then(|| first.clone())
+        })
+    }
+
+    pub(crate) fn viewer_for_repo(&self, repo: &perch_core::RepoKey) -> Option<(String, String)> {
+        if let Some(forge) = self.forge_for_repo(repo) {
+            let perch_forge::ForgeAuthStatus::Connected {
+                viewer: Some(login),
+            } = forge.auth_status
+            else {
+                return None;
+            };
+            let avatar = forge
+                .viewer_identity
+                .filter(|v| v.login.eq_ignore_ascii_case(&login))
+                .and_then(|v| v.avatar_url)
+                .unwrap_or_default();
+            return Some((login, avatar));
+        }
+        if repo.host() == perch_core::GITHUB_COM
+            && self.forges.with(Vec::is_empty)
+            && self.settings_file.with(|s| {
+                s.as_ref().and_then(|s| s.config.as_ref()).is_none_or(|c| {
+                    c.forge_for_repo(repo)
+                        .is_some_and(|f| c.public_auth_provider() == Some(f.id.as_str()))
+                })
+            })
+        {
+            self.viewer.get()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn review_repo(
+        &self,
+        state: crate::review::model::ReviewState,
+    ) -> Option<perch_core::RepoKey> {
+        state
+            .item
+            .with(|item| item.as_ref().map(|item| item.subject_repo().clone()))
+            .or_else(|| {
+                state
+                    .pull_request
+                    .with(|pr| pr.as_ref().map(|pr| pr.repo.clone()))
+            })
+            .or_else(|| {
+                state
+                    .issue
+                    .with(|issue| issue.as_ref().map(|issue| issue.repo.clone()))
+            })
+    }
+
+    pub(crate) fn current_repo(&self) -> Option<perch_core::RepoKey> {
+        self.open_item
             .get()
             .and_then(|id| self.item(&id))
-            .map(|item| item.subject_repo().to_owned());
-        self.avatar_for_repo(repo.as_ref().map(perch_core::RepoKey::as_str), url)
+            .map(|item| item.subject_repo().clone())
+            .or_else(|| self.review.get().and_then(|state| self.review_repo(state)))
+    }
+
+    pub(crate) fn review_viewer(
+        &self,
+        state: crate::review::model::ReviewState,
+    ) -> Option<(String, String)> {
+        self.review_repo(state).map_or_else(
+            || self.unscoped_viewer(),
+            |repo| self.viewer_for_repo(&repo),
+        )
+    }
+
+    pub(crate) fn current_viewer(&self) -> Option<(String, String)> {
+        self.current_repo().map_or_else(
+            || self.unscoped_viewer(),
+            |repo| self.viewer_for_repo(&repo),
+        )
+    }
+
+    fn unscoped_viewer(&self) -> Option<(String, String)> {
+        self.forges.with(|forges| {
+            if forges.is_empty() {
+                return self.viewer.get();
+            }
+            let mut verified = forges.iter().filter_map(|f| f.viewer_identity.as_ref());
+            let viewer = verified.next()?;
+            verified.next().is_none().then(|| {
+                (
+                    viewer.login.clone(),
+                    viewer.avatar_url.clone().unwrap_or_default(),
+                )
+            })
+        })
+    }
+
+    pub fn avatar_for(&self, url: &str) -> Option<Arc<Vec<u8>>> {
+        self.avatar_for_repo(
+            self.current_repo()
+                .as_ref()
+                .map(perch_core::RepoKey::as_str),
+            url,
+        )
     }
 
     pub fn avatar_for_repo(&self, repo: Option<&str>, url: &str) -> Option<Arc<Vec<u8>>> {
@@ -4539,8 +4709,27 @@ impl AppState {
             return None;
         }
         let key = avatar_key(repo, url);
-        self.avatars
-            .with(|m| m.get(&key).or_else(|| m.get(url)).cloned())
+        let account = match repo {
+            Some(raw) => perch_core::RepoKey::parse_identity(raw)
+                .ok()
+                .and_then(|r| self.forge_for_repo(&r))
+                .map(|f| f.id),
+            None => self.forges.with(|forges| {
+                let mut viewers = forges.iter().filter(|f| {
+                    f.viewer_identity
+                        .as_ref()
+                        .is_some_and(|v| v.avatar_url.as_deref() == Some(url))
+                });
+                let first = viewers.next()?;
+                viewers.next().is_none().then(|| first.id.clone())
+            }),
+        };
+        self.avatars.with(|m| {
+            m.get(&key)
+                .or_else(|| m.get(&format!("account:{}\0{url}", account.as_ref()?)))
+                .or_else(|| m.get(url))
+                .cloned()
+        })
     }
 }
 
@@ -4556,14 +4745,14 @@ fn avatar_key(repo: Option<&str>, url: &str) -> String {
 pub struct BrowsePage {
     pub hits: Vec<perch_core::SearchHit>,
     /// Whether Show more has anything to show.
-    pub more: bool,
+    pub next_cursor: Option<String>,
     /// How many pages `hits` is.
     pub pages: u32,
     /// Why the last search didn't answer. The results before it stay.
     pub error: Option<String>,
     /// A refetch's first page that would move the rows, and its `more`,
     /// until the reader asks for it.
-    pub held: Option<(Vec<perch_core::SearchHit>, bool)>,
+    pub held: Option<(Vec<perch_core::SearchHit>, Option<String>)>,
 }
 
 impl BrowsePage {
@@ -4571,10 +4760,18 @@ impl BrowsePage {
     /// shown, unless a poll's refetch would add, remove or reorder the
     /// rows, which waits behind the pill; a change inside a row goes
     /// straight in. A later page is added when it is the next one.
-    fn take(&mut self, page: u32, poll: bool, result: Result<perch_core::SearchPage, String>) {
+    fn take(&mut self, page: u32, poll: bool, result: Result<perch_forge::BrowsePage, String>) {
         let found = match result {
             Ok(found) => found,
             Err(message) => {
+                if page > 1
+                    && (message.contains("cursor")
+                        || message.to_ascii_lowercase().contains("account changed"))
+                {
+                    self.next_cursor = None;
+                    self.pages = 0;
+                    self.held = None;
+                }
                 self.error = Some(message);
                 return;
             }
@@ -4588,13 +4785,13 @@ impl BrowsePage {
                     .map(hit_key)
                     .eq(found.hits.iter().map(hit_key));
             if poll && self.pages > 0 && !same_rows {
-                self.held = Some((found.hits, found.more));
+                self.held = Some((found.hits, found.next_cursor));
             } else if poll && same_rows && self.pages > 1 {
                 self.hits.splice(..first, found.hits);
                 self.held = None;
             } else {
                 self.hits = found.hits;
-                self.more = found.more;
+                self.next_cursor = found.next_cursor;
                 self.pages = 1;
                 self.held = None;
             }
@@ -4606,7 +4803,7 @@ impl BrowsePage {
                     .into_iter()
                     .filter(|hit| !known.contains(&hit_key(hit))),
             );
-            self.more = found.more;
+            self.next_cursor = found.next_cursor;
             self.pages = page;
         }
     }
@@ -4615,7 +4812,7 @@ impl BrowsePage {
     fn show_held(&mut self) {
         if let Some((hits, more)) = self.held.take() {
             self.hits = hits;
-            self.more = more;
+            self.next_cursor = more;
             self.pages = 1;
         }
     }
@@ -4820,6 +5017,72 @@ mod tests {
                 [(key, reveals)].into_iter().collect()
             })),
         }
+    }
+
+    #[test]
+    fn verified_viewers_and_their_avatars_follow_the_repository_owner_on_a_shared_host() {
+        let state = AppState::new();
+        let config=perch_core::Config::parse("[forge.providers.personal]\nkind='github'\nhost='github.com'\ndefault=true\n[forge.providers.company]\nkind='github'\nhost='github.com'\nowners=['team']").unwrap();
+        state.settings_file.set(Some(crate::backend::SettingsFile {
+            path: Default::default(),
+            config: Some(Arc::new(config)),
+            error: None,
+            present: Default::default(),
+            warnings: vec![],
+            knowledge_problems: Default::default(),
+        }));
+        let account = |id: &str, login: &str| perch_forge::ForgeSummary {
+            id: perch_core::ForgeId::new(id).unwrap(),
+            kind: perch_core::ForgeKind::GitHub,
+            host: "github.com".into(),
+            web_base_path: None,
+            capabilities: perch_forge::ForgeCapabilities::empty(),
+            experimental: false,
+            auth_status: perch_forge::ForgeAuthStatus::Connected {
+                viewer: Some(login.into()),
+            },
+            viewer_identity: Some(perch_forge::ViewerIdentity {
+                login: login.into(),
+                name: None,
+                avatar_url: Some("https://avatar/me".into()),
+            }),
+        };
+        let personal = account("personal", "outside");
+        let company = account("company", "inside");
+        state.apply(Event::Forges(vec![personal.clone(), company.clone()]));
+        for (account, repo, login, bytes) in [
+            (personal, "mars/app", "outside", vec![1]),
+            (company, "team/app", "inside", vec![2]),
+        ] {
+            state.apply(Event::Avatar {
+                repo: None,
+                account: Some(account.id),
+                url: "https://avatar/me".into(),
+                bytes: bytes.clone(),
+            });
+            assert_eq!(
+                state.viewer_for_repo(&repo.parse().unwrap()).unwrap().0,
+                login
+            );
+            assert_eq!(
+                state
+                    .avatar_for_repo(Some(repo), "https://avatar/me")
+                    .unwrap()
+                    .as_ref(),
+                &bytes
+            );
+        }
+        assert_eq!(
+            state
+                .avatar_for_repo(Some("mars/app"), "https://avatar/me")
+                .unwrap()
+                .as_slice(),
+            &[1]
+        );
+        assert!(state.avatar_for_repo(None, "https://avatar/me").is_none());
+        assert!(state
+            .viewer_for_repo(&"elsewhere.example/team/app".parse().unwrap())
+            .is_none());
     }
 
     fn notification(id: &str, unread: bool) -> Thread {
@@ -5037,6 +5300,7 @@ mod tests {
             merged: false,
             author_login: "u".into(),
             author_avatar_url: String::new(),
+            created_at: None,
             updated_at: "2026-09-20T10:00:00Z".parse().unwrap(),
             html_url: String::new(),
         }
@@ -5045,8 +5309,11 @@ mod tests {
     fn found(
         hits: Vec<perch_core::SearchHit>,
         more: bool,
-    ) -> Result<perch_core::SearchPage, String> {
-        Ok(perch_core::SearchPage { hits, more })
+    ) -> Result<perch_forge::BrowsePage, String> {
+        Ok(perch_forge::BrowsePage {
+            hits,
+            next_cursor: more.then(|| "next".to_owned()),
+        })
     }
 
     fn numbers(page: &BrowsePage) -> Vec<u64> {
@@ -5062,7 +5329,7 @@ mod tests {
         let mut page = BrowsePage::default();
         page.take(1, false, found(vec![hit(1, "one"), hit(2, "two")], true));
         assert_eq!(numbers(&page), [1, 2]);
-        assert!(page.more);
+        assert!(page.next_cursor.is_some());
 
         page.take(2, false, found(vec![hit(3, "three")], false));
         assert_eq!(numbers(&page), [1, 2, 3]);
@@ -5110,6 +5377,34 @@ mod tests {
     }
 
     #[test]
+    fn browse_pages_and_pending_responses_are_retired_on_account_changes() {
+        let app = AppState::new();
+        let result = |revision| Event::BrowseResults {
+            account_revision: revision,
+            query: "search".into(),
+            page: 1,
+            poll: false,
+            cursor: None,
+            result: found(vec![hit(2, "old account")], true),
+        };
+        app.apply(result(0));
+        assert_eq!(app.browse.get_untracked().len(), 1);
+        app.apply(Event::Forges(vec![]));
+        app.apply(result(0));
+        assert!(app.browse.get_untracked().is_empty());
+        app.apply(result(1));
+        let mut shown = app.browse.get_untracked().remove("search").unwrap();
+        shown.take(
+            2,
+            false,
+            Err("invalid request: expired GitLab mention browse cursor".into()),
+        );
+        assert!(shown.next_cursor.is_none());
+        shown.take(1, true, found(vec![hit(3, "current")], true));
+        assert_eq!(numbers(&shown), [3]);
+    }
+
+    #[test]
     fn the_pill_counts_new_browse_results() {
         let app = AppState::new();
         app.item_filters.update(|f| {
@@ -5118,6 +5413,8 @@ mod tests {
         });
         let query = app.browse_query().unwrap();
         let result = |hits, poll| Event::BrowseResults {
+            account_revision: 0,
+            cursor: None,
             query: query.clone(),
             page: 1,
             poll,

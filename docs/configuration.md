@@ -115,9 +115,12 @@ worktrees_dir = "~/.herdr/worktrees"
 Existing checkouts stay where they are, and Perch leaves unrelated directories
 alone.
 
-## GitHub history
+<a id="github-history"></a>
 
-Turn on **Sync GitHub history** in a GitHub repository's card under
+## Repository history
+
+GitHub and GitLab repositories support history sync. Turn on **Sync repository
+history** in the repository’s card under
 **Settings → Repositories**, or set `sync_history = true` in its `[[repo]]`
 entry on the engine's machine.
 
@@ -241,6 +244,33 @@ forge = "work-gitlab"
 path = "org/group/subgroup/service" # arbitrary subgroup depth supported
 root = "~/Workspace/service"
 ```
+
+### Bitbucket Cloud and Data Center
+
+Both providers are **Tier 2 (Experimental)**. Perch tests their request formats
+against mock servers. The Cloud adapter supports pull requests, paginated
+discussions and commit build statuses. Data Center supports pull-request
+metadata and build statuses. Its discussion view includes the description.
+Versioned edits, participant verdicts and the full activity feed on Data Center,
+and guarded merges on either provider, are unavailable.
+
+Bitbucket Cloud supports HTTP Basic authentication with an Atlassian account
+email and API token. Set the username separately so the existing token command
+or environment lookup can supply the secret.
+
+```toml
+[forge.providers.bitbucket]
+kind = "bitbucket_cloud"
+host = "bitbucket.org"
+
+[forge.providers.bitbucket.auth]
+basic_username = "you@example.com"
+token_env = ["BITBUCKET_API_TOKEN"]
+```
+
+Omit `basic_username` for a bearer access token. For a service using legacy
+username and app-password credentials, set `basic_username` to that username.
+[Atlassian API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/)
 
 ### Multiple accounts on one host
 

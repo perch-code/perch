@@ -29,7 +29,14 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
             let identity = identity_of(repo);
             let mut rows = vec![name(page, repo, &identity)];
             rows.extend([root(page, &identity), base(page, &identity)]);
-            if !perch_core::is_local(&identity) {
+            if page
+                .with_config(|config| repo.repo_key(config))
+                .and_then(|r| page.state.forge_for_repo(&r))
+                .is_some_and(|f| {
+                    f.capabilities
+                        .contains(perch_forge::ForgeCapabilities::HISTORY_SYNC)
+                })
+            {
                 rows.push(sync_history(page, &identity));
             }
             rows.extend([
@@ -422,7 +429,7 @@ fn work_trust(page: &Page, identity: &str) -> Row {
 fn sync_history(page: &Page, identity: &str) -> Row {
     Row::new(
         row_name(identity, "sync-history"),
-        "Sync GitHub history",
+        "Sync repository history",
         || {
             "Keep issues, pull requests and their discussions available for agents to search."
                 .into()
@@ -435,7 +442,14 @@ fn sync_history(page: &Page, identity: &str) -> Row {
             RepoSetting::SyncHistory,
         ),
     )
-    .keywords(&["github", "history", "knowledge", "archive", "sync_history"])
+    .keywords(&[
+        "github",
+        "gitlab",
+        "history",
+        "knowledge",
+        "archive",
+        "sync_history",
+    ])
 }
 
 fn lsp_trust(page: &Page, identity: &str) -> Row {
@@ -991,6 +1005,18 @@ mod tests {
                 RepoSetting::Name(Some("Perch".into()))
             )]
         );
+    }
+
+    #[test]
+    fn a_host_without_the_history_capability_has_no_history_setting() {
+        let (mut harness, state, _) = window(1400.0, 2600.0, FILE);
+        state.forges.update(|providers| {
+            providers[0]
+                .capabilities
+                .remove(perch_forge::ForgeCapabilities::HISTORY_SYNC)
+        });
+        open_on(&mut harness, state, Section::Repositories);
+        assert!(!shown(&harness, "settings-repo:acme/widgets:sync-history"));
     }
 
     #[test]

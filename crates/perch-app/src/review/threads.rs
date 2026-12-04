@@ -1233,9 +1233,7 @@ fn work_offered(app: AppState, state: ReviewState) -> bool {
     if state.historical_review.with(Option::is_some) {
         return false;
     }
-    let viewer = app
-        .viewer
-        .with(|v| v.as_ref().map(|(login, _)| login.clone()));
+    let viewer = app.review_viewer(state).map(|(login, _)| login);
     state.item.with(|item| {
         item.as_ref()
             .is_some_and(|item| crate::items::work_allowed(item, viewer.as_deref()))
@@ -2470,8 +2468,7 @@ pub(crate) fn collapsed_card_row(
 fn author_name(app: AppState, author: &Author, run: Option<&RunRecord>) -> Name {
     match author {
         Author::User => app
-            .viewer
-            .get()
+            .current_viewer()
             .map(|(login, _)| login)
             .filter(|l| !l.is_empty())
             .map(Name::Login)
@@ -2522,7 +2519,7 @@ pub(crate) fn author_avatar(
 /// their initial on a tint until then. Read live, since that answer can
 /// land after the view is built.
 fn viewer_avatar(app: AppState, size: f64) -> impl IntoView {
-    let viewer = move || app.viewer.get().filter(|(l, _)| !l.is_empty());
+    let viewer = move || app.current_viewer().filter(|(l, _)| !l.is_empty());
     let seed = viewer().map(|(l, _)| l).unwrap_or_else(|| "you".into());
     crate::ui::widgets::avatar(
         app,
@@ -2534,8 +2531,7 @@ fn viewer_avatar(app: AppState, size: f64) -> impl IntoView {
 
 /// The reader's login, once GitHub has said it.
 fn viewer_login(app: AppState) -> Option<String> {
-    app.viewer
-        .get()
+    app.current_viewer()
         .map(|(login, _)| login)
         .filter(|l| !l.is_empty())
 }
