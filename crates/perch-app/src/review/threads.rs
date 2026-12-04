@@ -133,7 +133,7 @@ fn default_choice(agent: &perch_core::AgentConfig) -> AgentChoice {
     (
         backend,
         model.clone(),
-        nearest_effort(agent, &model, effort),
+        nearest_effort(agent, backend, &model, effort),
     )
 }
 
@@ -1485,7 +1485,10 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
     };
     let effort = move || {
         choice()
-            .filter(|(_, model, _)| app.agent.with(|agent| agent.has_efforts(model)))
+            .filter(|(backend, model, _)| {
+                app.agent
+                    .with(|agent| agent.has_efforts_for(backend.name(), model))
+            })
             .map(|(_, _, effort)| effort.label().to_string())
             .unwrap_or_default()
     };
@@ -1503,7 +1506,9 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
             .unwrap_or_else(|| defaults(app).2);
         let menu = agent_menu(
             &app.agent.get_untracked(),
-            chosen.as_ref().map(|(_, model, _)| model.as_str()),
+            chosen
+                .as_ref()
+                .map(|(backend, model, _)| (*backend, model.as_str())),
             effort,
             composer.editing.is_none(),
             move |backend, model, effort| {
@@ -1571,10 +1576,8 @@ fn composer_original(
     Some((anchor, original))
 }
 
-/// The picker's sections: one per backend that has models, Claude Code
-/// first. Each entry names the backend the model runs on, which is
-/// config's call, not the section's, so a model listed under both stays
-/// with Claude Code wherever it appears.
+/// Settings that persist just a model name use the implicit backend routing.
+/// A menu that stores an explicit CLI uses `model_sections` instead.
 pub(crate) fn model_groups(
     agent: &perch_core::AgentConfig,
 ) -> Vec<Vec<(perch_agent::Backend, String)>> {
@@ -1633,7 +1636,7 @@ pub(crate) fn model_sections(
                     }
                 }
                 let name = model_family(model).0;
-                let entry = (crate::ask::backend_for(agent, model), model.clone());
+                let entry = (maker, model.clone());
                 match families.iter_mut().find(|f| f.name == name) {
                     Some(family) => family.versions.push(entry),
                     None => families.push(ModelFamily {
@@ -1672,34 +1675,33 @@ pub(crate) fn model_sections(
 /// greyed.
 pub(crate) fn agent_menu(
     agent: &perch_core::AgentConfig,
-    selected: Option<&str>,
+    selected: Option<(perch_agent::Backend, &str)>,
     effort: perch_agent::Effort,
     models_enabled: bool,
     pick: impl Fn(perch_agent::Backend, String, perch_agent::Effort) + Clone + 'static,
 ) -> crate::ui::menu::Menu {
     use crate::ui::menu::Menu;
 
-    let selected_base = selected.map(|model| {
-        let backend = crate::ask::backend_for(agent, model);
+    let selected_base = selected.map(|(backend, model)| {
         if matches!(
             backend,
             perch_agent::Backend::ClaudeCode | perch_agent::Backend::Codex
         ) {
             let (base, _) = perch_agent::ModelSpeed::split(model);
             if agent.models_for(backend.name()).iter().any(|m| m == base) {
-                return base;
+                return (backend, base);
             }
         }
-        model
+        (backend, model)
     });
     let model_row = |menu: Menu, backend: perch_agent::Backend, model: &str| {
-        let checked = selected_base == Some(model);
+        let checked = selected_base == Some((backend, model));
         let chosen_model = if checked {
-            selected.unwrap_or(model)
+            selected.map_or(model, |(_, selected_model)| selected_model)
         } else {
             model
         };
-        let effort = nearest_effort(agent, chosen_model, effort);
+        let effort = nearest_effort(agent, backend, chosen_model, effort);
         let pick = pick.clone();
         let label = model_label(model);
         let chosen_model = chosen_model.to_string();
@@ -1726,20 +1728,19 @@ pub(crate) fn agent_menu(
             let chosen = families
                 .iter()
                 .flat_map(|f| &f.versions)
-                .find(|(_, model)| selected_base == Some(model.as_str()));
+                .find(|(backend, model)| selected_base == Some((*backend, model.as_str())));
             if let Some((_, model)) = chosen {
                 sub = sub.detail(model_label(model));
             }
             sub.enabled(models_enabled)
         });
     }
-    if let Some(model) = selected {
-        let backend = crate::ask::backend_for(agent, model);
+    if let Some((backend, model)) = selected {
         let offered = agent.models_for(backend.name());
         if !offered.iter().any(|choice| choice == model) {
             return menu;
         }
-        let show_effort = agent.has_efforts(model);
+        let show_effort = agent.has_efforts_for(backend.name(), model);
         let (base, current, speed_choices) = if matches!(
             backend,
             perch_agent::Backend::Codex | perch_agent::Backend::ClaudeCode
@@ -1787,7 +1788,7 @@ pub(crate) fn agent_menu(
             let pick = pick.clone();
             menu = menu.submenu("Effort", move |mut sub| {
                 for level in perch_agent::Effort::ALL {
-                    let takes = agent.effort_supported(&model, level.name());
+                    let takes = agent.effort_supported_for(backend.name(), &model, level.name());
                     let pick = pick.clone();
                     let model = model.clone();
                     sub = sub.item(level.label(), move |item| {
@@ -1809,16 +1810,17 @@ pub(crate) fn agent_menu(
 /// running Max under the name Ultra.
 pub(crate) fn nearest_effort(
     agent: &perch_core::AgentConfig,
+    backend: perch_agent::Backend,
     model: &str,
     wanted: perch_agent::Effort,
 ) -> perch_agent::Effort {
-    if agent.effort_supported(model, wanted.name()) {
+    if agent.effort_supported_for(backend.name(), model, wanted.name()) {
         return wanted;
     }
     perch_agent::Effort::ALL
         .into_iter()
         .rev()
-        .find(|e| agent.effort_supported(model, e.name()))
+        .find(|e| agent.effort_supported_for(backend.name(), model, e.name()))
         .unwrap_or(wanted)
 }
 
@@ -1977,7 +1979,7 @@ fn approvals_note(approvals: perch_core::Approvals, agent: Option<&AgentChoice>)
 /// A pop-up button under the composer's box: its face and a chevron in
 /// a bordered white pill as tall as Send, so it reads as a control on
 /// the card's grey and on a thread's white alike.
-fn quiet_menu_button(
+pub(super) fn quiet_menu_button(
     face: impl IntoView + 'static,
     menu: impl Fn() -> crate::ui::menu::Menu + 'static,
 ) -> impl IntoView {
@@ -6164,21 +6166,31 @@ mod tests {
             .efforts
             .insert("odd".into(), vec!["medium".into()]);
         assert_eq!(
-            nearest_effort(&agent, "gpt-5.5", Effort::Ultra),
+            nearest_effort(
+                &agent,
+                perch_agent::Backend::Codex,
+                "gpt-5.5",
+                Effort::Ultra
+            ),
             Effort::XHigh
         );
         assert_eq!(
-            nearest_effort(&agent, "gpt-5.5", Effort::High),
+            nearest_effort(&agent, perch_agent::Backend::Codex, "gpt-5.5", Effort::High),
             Effort::High,
             "a level it takes is kept"
         );
         assert_eq!(
-            nearest_effort(&agent, "odd", Effort::Low),
+            nearest_effort(&agent, perch_agent::Backend::Codex, "odd", Effort::Low),
             Effort::Medium,
             "even upward, to the one it has"
         );
         assert_eq!(
-            nearest_effort(&agent, "sonnet", Effort::Ultra),
+            nearest_effort(
+                &agent,
+                perch_agent::Backend::ClaudeCode,
+                "sonnet",
+                Effort::Ultra
+            ),
             Effort::Ultra,
             "no catalog, no doubt"
         );
@@ -6229,7 +6241,7 @@ mod tests {
         assert_eq!(
             model_groups(&shared)[1],
             vec![(Backend::ClaudeCode, "shared".to_string())],
-            "config decides, not the section"
+            "name-only settings use implicit routing"
         );
     }
 
@@ -6306,6 +6318,83 @@ mod tests {
     }
 
     #[test]
+    fn shared_models_keep_the_picked_cli_for_speed_effort_and_draft_commands() {
+        use crate::backend::Command;
+        use perch_agent::{Backend as Cli, Effort};
+        let mut agent = perch_core::AgentConfig {
+            models: vec!["shared".into(), "shared (Fast)".into()],
+            ..Default::default()
+        };
+        agent.codex.models = agent.models.clone();
+        agent
+            .codex
+            .efforts
+            .insert("shared".into(), vec!["low".into(), "high".into()]);
+        let chosen = Rc::new(std::cell::RefCell::new((
+            Cli::ClaudeCode,
+            "shared (Fast)".to_owned(),
+            Effort::Ultra,
+        )));
+        let menu = || {
+            let (backend, model, effort) = chosen.borrow().clone();
+            let picked = chosen.clone();
+            agent_menu(
+                &agent,
+                Some((backend, &model)),
+                effort,
+                true,
+                move |cli, name, level| *picked.borrow_mut() = (cli, name, level),
+            )
+        };
+        let from_claude = menu();
+        assert_eq!(
+            from_claude.submenu_named("Claude").unwrap().outline(),
+            ["✓ Shared"]
+        );
+        assert_eq!(
+            from_claude.submenu_named("Codex").unwrap().outline(),
+            ["Shared"]
+        );
+        from_claude.submenu_named("Codex").unwrap().choose("Shared");
+        assert_eq!(
+            *chosen.borrow(),
+            (Cli::Codex, "shared".into(), Effort::High)
+        );
+        let from_codex = menu();
+        assert_eq!(
+            from_codex.submenu_named("Claude").unwrap().outline(),
+            ["Shared"]
+        );
+        assert_eq!(
+            from_codex.submenu_named("Codex").unwrap().outline(),
+            ["✓ Shared"]
+        );
+        from_codex.submenu_named("Speed").unwrap().choose("Fast");
+        assert_eq!(
+            *chosen.borrow(),
+            (Cli::Codex, "shared (Fast)".into(), Effort::High)
+        );
+        let fast = menu();
+        assert!(fast
+            .submenu_named("Effort")
+            .unwrap()
+            .outline()
+            .contains(&"(Ultra)".to_string()));
+        fast.submenu_named("Effort").unwrap().choose("Low");
+        assert_eq!(
+            *chosen.borrow(),
+            (Cli::Codex, "shared (Fast)".into(), Effort::Low)
+        );
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        backend.write_issue_draft("issue", chosen.borrow().clone());
+        assert!(
+            matches!(commands.try_recv().unwrap(), Command::WriteIssueDraft {
+            backend: Cli::Codex, model, effort: Effort::Low, ..
+        } if model == "shared (Fast)")
+        );
+    }
+
+    #[test]
     fn one_menu_picks_the_model_the_effort_and_the_older_versions() {
         use perch_agent::{Backend, Effort};
         let mut agent = versioned_agent();
@@ -6323,7 +6412,13 @@ mod tests {
             }
         };
 
-        let menu = agent_menu(&agent, Some("gpt-6-luna"), Effort::High, true, pick.clone());
+        let menu = agent_menu(
+            &agent,
+            Some((Backend::Codex, "gpt-6-luna")),
+            Effort::High,
+            true,
+            pick.clone(),
+        );
         assert_eq!(menu.outline(), ["Claude ▸", "Codex ▸", "—", "Effort ▸"]);
         let claude = menu.submenu_named("Claude").unwrap();
         assert_eq!(
@@ -6369,7 +6464,7 @@ mod tests {
         // it does not take is greyed.
         let menu = agent_menu(
             &agent,
-            Some("gpt-5.6-sol"),
+            Some((Backend::Codex, "gpt-5.6-sol")),
             Effort::Medium,
             true,
             pick.clone(),
@@ -6387,7 +6482,7 @@ mod tests {
         agent.codex.models.push("gpt-6-luna (Ultrafast)".into());
         let menu = agent_menu(
             &agent,
-            Some("gpt-6-luna (Fast)"),
+            Some((Backend::Codex, "gpt-6-luna (Fast)")),
             Effort::High,
             true,
             pick.clone(),
@@ -6416,7 +6511,13 @@ mod tests {
         assert_eq!(picked.borrow().last().unwrap(), "codex gpt-6.1-sol high");
 
         // A model without advertised speed tiers omits the Speed submenu.
-        let no_speed = agent_menu(&agent, Some("opus"), Effort::High, true, pick.clone());
+        let no_speed = agent_menu(
+            &agent,
+            Some((Backend::ClaudeCode, "opus")),
+            Effort::High,
+            true,
+            pick.clone(),
+        );
         assert_eq!(no_speed.outline(), ["Claude ▸", "Codex ▸", "—", "Effort ▸"]);
 
         // Pinning only a speed-suffixed model without its base still shows it
@@ -6428,7 +6529,7 @@ mod tests {
         pinned_fast_only.codex.models.clear();
         let pinned_menu = agent_menu(
             &pinned_fast_only,
-            Some("opus (Fast)"),
+            Some((Backend::ClaudeCode, "opus (Fast)")),
             Effort::High,
             true,
             pick.clone(),
@@ -6459,13 +6560,19 @@ mod tests {
         );
         let orch_menu = agent_menu(
             &agent,
-            Some("gemini-pro-orchestrator-neon"),
+            Some((Backend::Gemini, "gemini-pro-orchestrator-neon")),
             Effort::Medium,
             true,
             pick.clone(),
         );
         assert_eq!(orch_menu.outline(), ["Claude ▸", "Codex ▸", "Gemini ▸"]);
-        let neon_menu = agent_menu(&agent, Some("gemini-4-neon"), Effort::High, true, pick);
+        let neon_menu = agent_menu(
+            &agent,
+            Some((Backend::Gemini, "gemini-4-neon")),
+            Effort::High,
+            true,
+            pick,
+        );
         assert_eq!(
             neon_menu.outline(),
             ["Claude ▸", "Codex ▸", "Gemini ▸", "—", "Effort ▸"]

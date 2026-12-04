@@ -333,18 +333,21 @@ fn agent_chips(state: AppState) -> impl IntoView {
     let nw = state.new_work;
     menu_button(
         move || {
-            let (_, model, effort) = chosen_agent(state);
-            if state.agent.with(|agent| agent.has_efforts(&model)) {
+            let (backend, model, effort) = chosen_agent(state);
+            if state
+                .agent
+                .with(|agent| agent.has_efforts_for(backend.name(), &model))
+            {
                 format!("{} \u{b7} {}", threads::model_label(&model), effort.label())
             } else {
                 threads::model_label(&model)
             }
         },
         move || {
-            let (_, model, effort) = floem::reactive::Effect::untrack(|| chosen_agent(state));
+            let (backend, model, effort) = floem::reactive::Effect::untrack(|| chosen_agent(state));
             threads::agent_menu(
                 &state.agent.get_untracked(),
-                Some(&model),
+                Some((backend, &model)),
                 effort,
                 true,
                 move |backend, model, effort| nw.agent.set(Some((backend, model, effort))),

@@ -939,6 +939,12 @@ impl AgentConfig {
             None => true,
         }
     }
+
+    /// Validate an effort against the selected CLI's own model catalog.
+    pub fn effort_supported_for(&self, backend: &str, model: &str, effort: &str) -> bool {
+        self.listed_efforts_for(backend, model)
+            .is_none_or(|levels| levels.iter().any(|level| level == effort))
+    }
 }
 
 /// The owner reserved for repositories with no GitHub remote. Their

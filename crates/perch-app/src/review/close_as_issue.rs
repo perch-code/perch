@@ -20,7 +20,8 @@ use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, Te
 use floem::AnyView;
 
 use crate::backend::Backend;
-use crate::review::model::ReviewState;
+use crate::review::draft_writer;
+use crate::review::model::{AgentChoice, ReviewState};
 use crate::review::threads::{resizable_editor_box, resize_cursor_sheet, Grip};
 use crate::state::AppState;
 use crate::theme;
@@ -57,6 +58,8 @@ pub struct IssueDraft {
     pub title: String,
     pub body: String,
     pub comment: String,
+    /// A model and effort explicitly picked for this item's issue draft.
+    pub writer: Option<AgentChoice>,
     pub unfolded: bool,
     /// The form closes the pull request as the issue opens. It doesn't
     /// for one closed already, which it was unfolded on.
@@ -503,38 +506,47 @@ fn body_grip(state: ReviewState) -> Grip {
     }
 }
 
-/// Write with Claude or Codex, whichever was last asked here, and Stop
-/// while it writes.
+/// The item's writing model and the running draft's Stop control.
 fn writer(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
     item_id: String,
 ) -> impl IntoView {
-    let choice = move || {
-        state
-            .agent_last
-            .get()
-            .unwrap_or_else(|| crate::review::threads::defaults(app))
-    };
+    let read_id = item_id.clone();
+    let selected = Memo::new(move |_| {
+        let writer = app
+            .issue_drafts
+            .with(|drafts| drafts.get(&read_id).and_then(|d| d.writer.clone()));
+        draft_writer::choice(app, state, writer)
+    });
+    let choose_id = item_id.clone();
+    let enabled = move || !state.issue_drafting.get() && !state.issue_closing.get();
     let stop_backend = backend.clone();
     let stop_id = item_id.clone();
     Stack::horizontal((
+        draft_writer::picker(
+            app,
+            "close-as-issue-write-model",
+            selected,
+            move |choice| update_draft(app, &choose_id, |d| d.writer = Some(choice)),
+            enabled,
+        ),
         action_button(
             move || {
                 if state.issue_drafting.get() {
                     return "Writing…".to_string();
                 }
-                format!("Write with {}", choice().0.label())
+                format!("Write with {}", selected.get().0.label())
             },
             "close-as-issue-write",
             false,
-            move || !state.issue_drafting.get() && !state.issue_closing.get(),
+            enabled,
             move || {
                 state.issue_drafting.set(true);
                 state.issue_draft_error.set(None);
                 state.issue_draft_offer.set(None);
-                backend.write_issue_draft(&item_id, choice());
+                backend.write_issue_draft(&item_id, selected.get_untracked());
             },
         ),
         action_button(
@@ -980,6 +992,76 @@ mod tests {
                 body: body.into(),
             },
         }
+    }
+
+    #[test]
+    fn the_issue_writer_uses_its_own_model_and_effort_after_reopening() {
+        use perch_agent::{Backend as Cli, Effort};
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_on_pull();
+        let config = perch_core::AgentConfig {
+            codex: perch_core::CodexConfig {
+                models: vec!["gpt-6.1-sol".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        app.agent.set(config.clone());
+        let last = (Cli::ClaudeCode, "sonnet".to_string(), Effort::Medium);
+        state.agent_last.set(Some(last.clone()));
+        let (backend, mut commands) = Backend::recording();
+        let view = surface(app, state, Rc::new(backend));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 900.0, 900.0);
+        unfold(app, state, "item-7");
+        settle(&mut harness);
+        let open_picker = |harness: &mut HeadlessHarness| {
+            let button = named(harness.root_id(), "close-as-issue-write-model").unwrap();
+            let at = button.get_visual_rect_no_clip().center();
+            harness.pointer_down(at.x, at.y);
+            settle(harness);
+            harness.pointer_up(1.0, 1.0);
+            settle(harness);
+        };
+        let row = |harness: &mut HeadlessHarness, text: &str| {
+            let id = find(harness.root_id(), text).unwrap_or_else(|| panic!("no menu row {text}"));
+            let at = id.get_visual_rect_no_clip().center();
+            harness.click(at.x, at.y);
+            settle(harness);
+        };
+        open_picker(&mut harness);
+        row(&mut harness, "menu-row:Codex");
+        row(&mut harness, "menu-row:Sol 6.1");
+        open_picker(&mut harness);
+        row(&mut harness, "menu-row:Effort");
+        row(&mut harness, "menu-row:High");
+
+        click(&mut harness, "close-as-issue-cancel");
+        unfold(app, state, "item-7");
+        settle(&mut harness);
+        assert!(find(harness.root_id(), "Write with Codex").is_some());
+        click(&mut harness, "close-as-issue-write");
+        assert!(commands_of(&mut commands).iter().any(|c| matches!(
+            c,
+            Command::WriteIssueDraft { item_id, backend: Cli::Codex, model, effort: Effort::High }
+                if item_id == "item-7" && model == "gpt-6.1-sol"
+        )));
+        app.apply_with_review(written("Issue", "Details"), state);
+        let mut next = state.item.get_untracked().unwrap().as_ref().clone();
+        next.id = "item-8".into();
+        state.item.set(Some(Arc::new(next)));
+        unfold(app, state, "item-8");
+        settle(&mut harness);
+        assert!(find(harness.root_id(), "Write with Claude").is_some());
+        click(&mut harness, "close-as-issue-write");
+        assert!(commands_of(&mut commands).iter().any(|c| matches!(
+            c,
+            Command::WriteIssueDraft { item_id, backend: Cli::ClaudeCode, model, effort: Effort::Medium }
+                if item_id == "item-8" && model == "sonnet"
+        )));
+        assert_eq!(state.agent_last.get_untracked(), Some(last));
+        assert_eq!(app.agent.get_untracked(), config);
     }
 
     #[test]

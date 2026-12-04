@@ -366,9 +366,9 @@ Perch looks for Gemini Neon, Claude Opus, then Codex Astra, in that order.
 If you select a specific CLI and it is unavailable, Perch reports that it
 could not generate the summary.
 
-When you click **Write with…** to draft a PR or issue, Perch uses the model
-and effort you last used to ask an agent in that review. On first use, it
-uses your default agent settings.
+To draft a PR or issue, use the model picker beside **Write with…**. It
+starts with the model and effort you last used to ask an agent in that review,
+or your default agent settings on first use. Your choice applies to that draft.
 
 For example, to use a model served by your company’s OpenCode gateway, use
 its ID from `opencode models` and enable your existing OpenCode configuration.

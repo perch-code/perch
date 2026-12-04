@@ -21,7 +21,8 @@ use perch_core::Item;
 
 use crate::backend::{Backend, OpenStep, PullRequestReadiness};
 use crate::icons::SidebarIcon;
-use crate::review::model::ReviewState;
+use crate::review::draft_writer;
+use crate::review::model::{AgentChoice, ReviewState};
 use crate::review::threads::{resizable_editor_box, resize_cursor_sheet, Grip};
 use crate::review::timeline::count_of;
 use crate::state::{AppState, Checked};
@@ -36,6 +37,8 @@ pub struct PullRequestDraft {
     pub body: String,
     /// The base picked from the chip; `None` goes into the branch's own.
     pub base: Option<String>,
+    /// An explicit writer for this branch, retained when the form is folded.
+    pub writer: Option<AgentChoice>,
     pub draft: bool,
     /// The reader unticked committing the uncommitted files.
     pub leave_uncommitted: bool,
@@ -544,33 +547,44 @@ fn pull_body_grip(state: ReviewState) -> Grip {
     }
 }
 
-/// Write with Claude or Codex, whichever was last asked here, and Stop
-/// while it writes.
+/// Select a writer for this draft, start generation, or stop an ongoing run.
 fn writer(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
     item_id: String,
 ) -> impl IntoView {
-    let choice = move || {
-        state
-            .agent_last
-            .get()
-            .unwrap_or_else(|| crate::review::threads::defaults(app))
-    };
+    let selected_id = item_id.clone();
+    let selected = Memo::new(move |_| {
+        let explicit = app.pull_request_drafts.with(|drafts| {
+            drafts
+                .get(&selected_id)
+                .and_then(|draft| draft.writer.clone())
+        });
+        draft_writer::choice(app, state, explicit)
+    });
+    let choose_id = item_id.clone();
+    let enabled = move || !state.describing.get() && state.pull_step.with(Option::is_none);
     let stop_backend = backend.clone();
     let stop_id = item_id.clone();
     Stack::horizontal((
+        draft_writer::picker(
+            app,
+            "open-pull-request-write-model",
+            selected,
+            move |choice| update_draft(app, &choose_id, |draft| draft.writer = Some(choice)),
+            enabled,
+        ),
         action_button(
             move || {
                 if state.describing.get() {
                     return "Writing…".to_string();
                 }
-                format!("Write with {}", choice().0.label())
+                format!("Write with {}", selected.with(|choice| choice.0.label()))
             },
             "open-pull-request-write",
             false,
-            move || !state.describing.get() && state.pull_step.with(Option::is_none),
+            enabled,
             move || {
                 let Some(base) = base_of(app, state, &item_id) else {
                     return;
@@ -578,7 +592,7 @@ fn writer(
                 state.describing.set(true);
                 state.description_error.set(None);
                 state.description_offer.set(None);
-                backend.write_pull_request_description(&item_id, &base, choice());
+                backend.write_pull_request_description(&item_id, &base, selected.get_untracked());
             },
         ),
         action_button(
@@ -1244,6 +1258,70 @@ mod tests {
     }
 
     #[test]
+    fn the_draft_writer_uses_the_local_model_and_effort_after_reopening() {
+        use perch_agent::{Backend as Cli, Effort};
+        let root = TestRoot::new();
+        let app = AppState::new();
+        app.agent
+            .update(|agent| agent.codex.models = vec!["gpt-6.1-sol".into()]);
+        let state = state_on(branch());
+        let last = (Cli::ClaudeCode, "sonnet".to_owned(), Effort::Low);
+        state.agent_last.set(Some(last.clone()));
+        let (backend, mut commands) = Backend::recording();
+        let mut ui = HeadlessHarness::new_with_size(
+            root,
+            surface(app, state, Rc::new(backend)),
+            1100.,
+            800.,
+        );
+        state.pull_readiness.set(Some(Ok(readiness(1))));
+        settle(&mut ui);
+        click(&mut ui, "open-pull-request-unfold");
+        let picker =
+            |ui: &HeadlessHarness| named(ui.root_id(), "open-pull-request-write-model").unwrap();
+        assert!(find(picker(&ui), "Label: \"Sonnet\"").is_some());
+        let open_menu = |ui: &mut HeadlessHarness| {
+            let at = picker(ui).get_visual_rect_no_clip().center();
+            ui.pointer_down(at.x, at.y);
+            settle(ui);
+            ui.pointer_up(1., 1.);
+            settle(ui);
+        };
+        let choose = |ui: &mut HeadlessHarness, row: &str| {
+            let at = find(ui.root_id(), &format!("menu-row:{row}"))
+                .unwrap()
+                .get_visual_rect_no_clip()
+                .center();
+            ui.click(at.x, at.y);
+            settle(ui);
+        };
+        open_menu(&mut ui);
+        choose(&mut ui, "Codex");
+        choose(&mut ui, "Sol 6.1");
+        open_menu(&mut ui);
+        choose(&mut ui, "Effort");
+        choose(&mut ui, "High");
+        assert_eq!(state.agent_last.get_untracked(), Some(last));
+        assert!(draft_of(app, "other-item").writer.is_none());
+        click(&mut ui, "open-pull-request-cancel");
+        state.agent_last.set(None);
+        click(&mut ui, "open-pull-request-unfold");
+        assert!(find(picker(&ui), "Label: \"Sol 6.1\"").is_some());
+        assert!(find(picker(&ui), "Label: \"High\"").is_some());
+        click(&mut ui, "open-pull-request-write");
+        assert!(commands_of(&mut commands).iter().any(|c| matches!(
+            c, Command::WritePullRequestDescription {
+                item_id, base, backend: Cli::Codex, model, effort: Effort::High,
+            } if item_id == "item-7" && base == "main" && model == "gpt-6.1-sol"
+        )));
+        open_menu(&mut ui);
+        assert!(
+            !crate::ui::menu::is_open(),
+            "the writer is locked during generation"
+        );
+    }
+
+    #[test]
     fn an_agents_description_fills_an_untouched_form_and_asks_over_typed_text() {
         let root = TestRoot::new();
         let app = AppState::new();
@@ -1324,6 +1402,7 @@ mod tests {
                 "open-pull-request-base",
                 "open-pull-request-draft",
                 "open-pull-request-write",
+                "open-pull-request-write-model",
                 "open-pull-request-cancel",
                 "open-pull-request-submit",
                 "open-pull-request-title",

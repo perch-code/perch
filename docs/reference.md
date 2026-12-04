@@ -226,9 +226,9 @@ the confirmation. The button remembers your choice until you switch items.
 To keep track of a bug from a PR you’re closing, choose **Close as issue…**.
 Edit the proposed issue title and body and the closing comment. The body
 includes a reference such as `Found in #12.` and `{issue}` in the comment
-becomes the new issue number. **Write with Claude** or **Codex** can draft a
-description of the bug on the base branch. Perch asks before replacing your
-edits.
+becomes the new issue number. Choose a model beside **Write with…**, then
+click the button to draft a title and description of the bug on the base
+branch. Perch asks before replacing your edits.
 
 Choose **Open issue and close** to create the issue, comment on the PR, and
 close it. If GitHub refuses the comment or close after creating the issue, Perch
@@ -785,9 +785,10 @@ Once you have a commit ahead of the base, click **Open pull request…**.
   code.
 - **Base** starts with the branch you worked from. You can choose another GitHub branch.
 - **Draft** is off by default. Turn it on to open a draft PR.
-- **Write with Claude** or **Codex** drafts a title and description from a
-  read-only inspection of the branch. Perch asks before replacing your edits.
-  **Stop** cancels the request. These runs stay out of the item’s run history.
+- Choose a model beside **Write with…**, then click the button to draft a
+  title and description from a read-only inspection of the branch. Perch asks
+  before replacing your edits. **Stop** cancels the request. These runs stay
+  out of the item’s run history.
 
 ### Push the branch and open the PR
 

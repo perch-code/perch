@@ -11,6 +11,7 @@ pub mod conversation;
 pub mod conversation_find;
 pub mod diagram;
 pub mod doc;
+mod draft_writer;
 pub mod editor;
 pub mod emoji;
 pub mod find;

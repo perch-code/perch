@@ -638,13 +638,13 @@ pub fn default_destination(
             (Author::RemoteUser(_), _) => Destination::GitHub,
             (Author::User, ThreadOrigin::Remote) => Destination::GitHub,
             (Author::Agent { backend, model }, _) => {
+                let Some(backend) = perch_agent::Backend::parse(backend) else {
+                    return last_agent();
+                };
                 let is_offered = |candidate: &str| {
                     agent
-                        .models
+                        .models_for(backend.name())
                         .iter()
-                        .chain(agent.codex_models())
-                        .chain(agent.gemini_models())
-                        .chain(&agent.opencode.models)
                         .any(|m| m == candidate)
                 };
                 let chosen_model = if is_offered(model) {
@@ -657,9 +657,7 @@ pub fn default_destination(
                         .filter(|requested| !requested.is_empty() && is_offered(requested))
                         .map(str::to_string)
                 };
-                let (Some(backend), Some(chosen_model)) =
-                    (perch_agent::Backend::parse(backend), chosen_model)
-                else {
+                let Some(chosen_model) = chosen_model else {
                     return last_agent();
                 };
                 let effort = message
@@ -669,7 +667,12 @@ pub fn default_destination(
                     .unwrap_or(defaults.2);
                 Destination::Agent {
                     backend,
-                    effort: crate::review::threads::nearest_effort(agent, &chosen_model, effort),
+                    effort: crate::review::threads::nearest_effort(
+                        agent,
+                        backend,
+                        &chosen_model,
+                        effort,
+                    ),
                     model: chosen_model,
                 }
             }
