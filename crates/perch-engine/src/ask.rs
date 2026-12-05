@@ -1982,12 +1982,38 @@ This replaces what you were told about commits when the session began."
         assert_eq!(codex.effort, Some(perch_agent::Effort::Ultra));
     }
 
+    /// Writes a fake CLI script at `dir/name`, and returns once it can be run.
+    ///
+    /// On Linux a file open for writing can't be executed ("Text file busy"),
+    /// and a process another test forks while the script is being written
+    /// holds the write handle until it execs. Discovery swallows a failed
+    /// spawn, so a busy script would quietly read as a missing version. So the
+    /// script is run once with `PERCH_FAKE_PROBE` set, which ends it at once,
+    /// until that works.
     fn fake(dir: &std::path::Path, name: &str, script: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ -n \"$PERCH_FAKE_PROBE\" ] && exit 0\n{script}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_string_lossy().into_owned()
+        for _ in 0..200 {
+            match std::process::Command::new(&path)
+                .env("PERCH_FAKE_PROBE", "1")
+                .status()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => {
+                    assert!(result.unwrap().success());
+                    return path.to_string_lossy().into_owned();
+                }
+            }
+        }
+        panic!("{} stayed busy", path.display());
     }
 
     const CATALOG: &str = r#"{"models":[{"slug":"gpt-6-astra","service_tiers":[{"id":"priority"}],"display_name":"GPT-6-Astra","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"}]},{"slug":"gpt-5.5","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
@@ -2404,7 +2430,7 @@ EOF"#,
     fn an_issue_takes_the_pull_request_block_s_place() {
         let issue = perch_core::Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 42,
@@ -2485,7 +2511,7 @@ EOF"#,
     fn an_issue_with_a_discussion_drops_its_last_comments_for_it() {
         let issue = perch_core::Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 42,

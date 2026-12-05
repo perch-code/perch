@@ -472,6 +472,7 @@ pub(crate) fn build_discussion(
                     id: note.id,
                     remote_id: Some(RemoteId::new(&node_id)),
                     handle: Some(RemoteHandle::new(&node_id)),
+                    reply_handle: None,
                     in_reply_to_id: root_id.filter(|id| *id != note.id),
                     pull_request_review_id: None,
                     path,
@@ -849,10 +850,13 @@ impl GitLabIssue {
             .author
             .map(|u| (u.username, u.avatar_url.unwrap_or_default()))
             .unwrap_or_default();
+        // The description's `RemoteId` and handle are both `gl:issue:<iid>`,
+        // as the issue's discussion names it.
+        let body_id = format!("gl:issue:{}", self.iid);
         Issue {
             number: self.iid,
-            node_id: format!("gl:issue:{}", self.iid),
-            handle: None,
+            remote_id: Some(perch_core::RemoteId::new(&body_id)),
+            handle: Some(perch_core::RemoteHandle::new(body_id)),
             html_url: (!self.web_url.trim().is_empty()).then_some(self.web_url),
             title: self.title,
             body: self.description.unwrap_or_default(),

@@ -1163,7 +1163,7 @@ mod tests {
             perch_core::RemoteThread {
                 id: rid.clone(),
                 root_comment_id: rid,
-                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{id}")),
+                reply_handle: Some(perch_core::RemoteHandle::new(format!("gh:rc:{id}"))),
                 remote_state: None,
             }
         });

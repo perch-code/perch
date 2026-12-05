@@ -4682,7 +4682,7 @@ pub(crate) mod tests {
         let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
         item.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 2144,
@@ -6853,7 +6853,7 @@ pub(crate) mod tests {
         );
         let issue = perch_core::Issue {
             viewer_can_update: true,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 4,

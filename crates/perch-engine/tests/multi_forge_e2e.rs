@@ -260,9 +260,9 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     assert_eq!(bb_spec.source_repo(), Some(&bb_key));
     assert_eq!(bb_spec.source_branch(), Some("feat"));
     assert_eq!(bb_pr.head_sha, "bbb222bbb2220000000000000000000000000000");
-    assert!(!bb_forge
-        .capabilities()
-        .contains(ForgeCapabilities::NOTIFICATIONS));
+    assert!(
+        !perch_forge::capabilities(bb_forge.as_ref()).contains(ForgeCapabilities::NOTIFICATIONS)
+    );
 
     // 3. Same leaf name (`service`) on three hosts never collides in `perch-git` `Store`.
     let dir = tempfile::tempdir().unwrap();
@@ -1004,7 +1004,7 @@ fn live_review_actions(
     }
     assert_ne!(created[0].id, created[1].id);
     let first = &created[0];
-    let first_key = first.target_key().unwrap().to_owned();
+    let first_key = first.remote_id.clone().unwrap();
     let edited = format!("{unique} edited");
     window.update_remote_comment(id, &first_key, CommentPlace::Conversation, &edited);
     next(events, "editing a comment", |e| match e {
@@ -1023,8 +1023,8 @@ fn live_review_actions(
         window.set_reaction(id, &first_key, ReactionKind::Heart, add);
         next(events, "changing a reaction", |e| match e {
             Event::ReactionsUpdated {
-                node_id, reactions, ..
-            } if node_id == first_key => {
+                target, reactions, ..
+            } if target == first_key => {
                 assert_eq!(reactions.viewer_reacted(ReactionKind::Heart), add);
                 Some(())
             }
@@ -1123,7 +1123,7 @@ fn live_review_actions(
                 .map(|k| (k.to_owned(), CommentPlace::Conversation))
         }))
     {
-        window.delete_remote_comment(id, &node, kind);
+        window.delete_remote_comment(id, &perch_core::RemoteId::new(&node), kind);
         next(events, "deleting the fixture note", |e| match e {
             Event::DiscussionReady {
                 discussion,

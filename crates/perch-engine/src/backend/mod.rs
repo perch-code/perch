@@ -337,27 +337,28 @@ pub enum Command {
         query: String,
     },
     /// Leave the reader's reaction on a comment, a review, or the item's
-    /// own description, or take it back. `node_id` is the subject's
-    /// GraphQL id, which is how GitHub names a reactable thing.
+    /// own description, or take it back. `target` is the subject's
+    /// `RemoteId`; the backend finds what the forge acts on from it.
     SetReaction {
         item_id: String,
-        node_id: String,
+        target: perch_core::RemoteId,
         kind: ReactionKind,
         add: bool,
     },
-    /// Edit a comment on a remote forge, in the conversation or on a line.
-    /// The view already shows the new body.
+    /// Edit a comment on a remote forge, in the conversation or on a line,
+    /// or a description or review summary, named by its `RemoteId`. The
+    /// view already shows the new body.
     UpdateRemoteComment {
         item_id: String,
-        node_id: String,
+        target: perch_core::RemoteId,
         place: CommentPlace,
         body: String,
     },
-    /// Delete a comment on a remote forge, in the conversation or on a line.
-    /// The view has already taken it out.
+    /// Delete a comment on a remote forge, in the conversation or on a line,
+    /// named by its `RemoteId`. The view has already taken it out.
     DeleteRemoteComment {
         item_id: String,
-        node_id: String,
+        target: perch_core::RemoteId,
         place: CommentPlace,
     },
     /// Resolve a thread on the item, or unresolve it: on GitHub for one
@@ -927,10 +928,13 @@ pub enum Command {
         kind: crate::feedback::FeedbackKind,
         comment_on: Option<u64>,
     },
-    /// +1 a similar issue: the 👍 when `react`, then subscribe.
+    /// +1 a similar issue: the 👍 when `react`, then subscribe. `target`
+    /// names the issue's description, which the 👍 goes on, and `handle` is
+    /// what the forge acts on, as the similar issue gave them.
     PlusOneFeedback {
         number: u64,
-        node_id: String,
+        target: perch_core::RemoteId,
+        handle: perch_core::RemoteHandle,
         react: bool,
     },
     /// Swap the downloaded `version` in for the running app and reopen it.
@@ -1633,20 +1637,20 @@ pub enum Event {
         query: String,
         references: Vec<perch_core::IssueReference>,
     },
-    /// GitHub took the reader's reaction: the subject's reactions as they
-    /// stand now.
+    /// The forge took the reader's reaction on `target`, the subject's
+    /// `RemoteId`: the subject's reactions as they stand now.
     ReactionsUpdated {
         item_id: String,
-        node_id: String,
+        target: perch_core::RemoteId,
         kind: ReactionKind,
         reactions: Reactions,
     },
-    /// GitHub did not take the reader's reaction. `add` is what was asked,
-    /// so the view can put back what it showed before asking; why is a
-    /// notice of its own.
+    /// The forge did not take the reader's reaction on `target`. `add` is
+    /// what was asked, so the view can put back what it showed before
+    /// asking; why is a notice of its own.
     ReactionFailed {
         item_id: String,
-        node_id: String,
+        target: perch_core::RemoteId,
         kind: ReactionKind,
         add: bool,
     },
@@ -3549,10 +3553,17 @@ impl Backend {
         let _ = self.commands.send(Command::Star);
     }
 
-    pub fn plus_one_feedback(&self, number: u64, node_id: &str, react: bool) {
+    pub fn plus_one_feedback(
+        &self,
+        number: u64,
+        target: &perch_core::RemoteId,
+        handle: &perch_core::RemoteHandle,
+        react: bool,
+    ) {
         let _ = self.commands.send(Command::PlusOneFeedback {
             number,
-            node_id: node_id.to_string(),
+            target: target.clone(),
+            handle: handle.clone(),
             react,
         });
     }
@@ -3654,10 +3665,16 @@ impl Backend {
     /// Leave a reaction on a subject of the open item, or take it back.
     /// The view has already toggled what it shows; `ReactionsUpdated` or
     /// `ReactionFailed` settles it.
-    pub fn set_reaction(&self, item_id: &str, node_id: &str, kind: ReactionKind, add: bool) {
+    pub fn set_reaction(
+        &self,
+        item_id: &str,
+        target: &perch_core::RemoteId,
+        kind: ReactionKind,
+        add: bool,
+    ) {
         let _ = self.commands.send(Command::SetReaction {
             item_id: item_id.to_string(),
-            node_id: node_id.to_string(),
+            target: target.clone(),
             kind,
             add,
         });
@@ -3669,13 +3686,13 @@ impl Backend {
     pub fn update_remote_comment(
         &self,
         item_id: &str,
-        node_id: &str,
+        target: &perch_core::RemoteId,
         place: CommentPlace,
         body: &str,
     ) {
         let _ = self.commands.send(Command::UpdateRemoteComment {
             item_id: item_id.to_string(),
-            node_id: node_id.to_string(),
+            target: target.clone(),
             place,
             body: body.to_string(),
         });
@@ -3684,10 +3701,15 @@ impl Backend {
     /// Delete a comment of the open item on the remote forge, for good. The
     /// view has already taken it out and put the deletion in the timeline; the
     /// item is read again after, which puts back a comment the forge kept.
-    pub fn delete_remote_comment(&self, item_id: &str, node_id: &str, place: CommentPlace) {
+    pub fn delete_remote_comment(
+        &self,
+        item_id: &str,
+        target: &perch_core::RemoteId,
+        place: CommentPlace,
+    ) {
         let _ = self.commands.send(Command::DeleteRemoteComment {
             item_id: item_id.to_string(),
-            node_id: node_id.to_string(),
+            target: target.clone(),
             place,
         });
     }
@@ -5723,34 +5745,34 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             }
             Command::SetReaction {
                 item_id,
-                node_id,
+                target,
                 kind,
                 add,
             } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    set_reaction(&ctx, &item_id, &node_id, kind, add).await;
+                    set_reaction(&ctx, &item_id, &target, kind, add).await;
                 });
             }
             Command::UpdateRemoteComment {
                 item_id,
-                node_id,
+                target,
                 place,
                 body,
             } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    update_remote_comment(&ctx, &item_id, &node_id, place, &body).await;
+                    update_remote_comment(&ctx, &item_id, &target, place, &body).await;
                 });
             }
             Command::DeleteRemoteComment {
                 item_id,
-                node_id,
+                target,
                 place,
             } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    delete_remote_comment(&ctx, &item_id, &node_id, place).await;
+                    delete_remote_comment(&ctx, &item_id, &target, place).await;
                 });
             }
             Command::ResolveThread {
@@ -6363,13 +6385,14 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             }
             Command::PlusOneFeedback {
                 number,
-                node_id,
+                target,
+                handle,
                 react,
             } => {
                 let ctx = ctx.clone();
-                tokio::spawn(
-                    async move { feedback::plus_one(&ctx, number, &node_id, react).await },
-                );
+                tokio::spawn(async move {
+                    feedback::plus_one(&ctx, number, &target, &handle, react).await
+                });
             }
             Command::InstallUpdate { version } => {
                 let ctx = ctx.clone();
@@ -8922,7 +8945,7 @@ impl Ctx {
                 let Some(forge) = connections
                     .registry
                     .for_repo(&subject.0)
-                    .filter(|forge| forge.supports_participants())
+                    .filter(|forge| forge.participants().is_some())
                 else {
                     continue;
                 };
@@ -8938,6 +8961,10 @@ impl Ctx {
                 continue;
             };
             tokio::spawn(async move {
+                // Only forges that hand out participants were grouped above.
+                let Some(participants) = forge.participants() else {
+                    return;
+                };
                 for (i, batch) in wanted.chunks(SUBJECTS_PER_LOOK).enumerate() {
                     let pairs = batch
                         .iter()
@@ -8946,7 +8973,7 @@ impl Ctx {
                     let credentials = forge.git_http_credentials().await;
                     let version = forge.credential_version();
                     let result = match credentials {
-                        Ok(_) => forge.participants(&pairs).await,
+                        Ok(_) => participants.fetch_participants(&pairs).await,
                         Err(e) => Err(e),
                     };
                     if let Ok(rows) = &result {
@@ -12934,6 +12961,14 @@ fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
 }
 
+/// The error for an operation whose optional sub-trait the forge does not
+/// hand out. The engine cannot name a forge, so `what` names the operation;
+/// the texts predate this helper and are kept because notices show them. The
+/// app offers each operation only when the matching capability bit is set.
+fn not_offered(what: &'static str) -> perch_forge::ForgeError {
+    perch_forge::ForgeError::Unsupported(what)
+}
+
 /// Merge only the exact live snapshot the reader confirmed. The REST merge
 /// endpoint remains the final authority, but these checks keep a stale view,
 /// a historical review, or an accidental bypass from ever reaching it.
@@ -13000,11 +13035,27 @@ async fn merge_open_pull_request(
         );
         return;
     };
-    let capabilities = reader.forge.capabilities();
-    if let Err(reason) = validate_merge_mode(capabilities, bypass_requirements, auto_merge) {
+    let merges = reader.forge.merges();
+    if let Err(reason) = validate_merge_mode(
+        merges.map(|m| m.features()),
+        bypass_requirements,
+        auto_merge,
+    ) {
         send_merge_failure(reason.to_owned(), None);
         return;
     }
+    // A forge that does not merge through its API is refused before any
+    // read, as an auto-merge it does not offer is.
+    let Some(merges) = merges else {
+        send_merge_failure(
+            format!(
+                "Could not merge this pull request: {}",
+                not_offered("merging a verified head")
+            ),
+            None,
+        );
+        return;
+    };
     let account = reader.forge.credential_version();
     let overview_result = reader
         .stable(|| reader.forge.fetch_change_overview(&reader.key))
@@ -13039,8 +13090,7 @@ async fn merge_open_pull_request(
         );
         return;
     }
-    let merge_result = reader
-        .forge
+    let merge_result = merges
         .merge_change_request(
             &reader.key,
             perch_forge::MergeOptions {
@@ -13224,10 +13274,7 @@ async fn submit_open_pull_request_review(
             return false;
         }
     };
-    let drafts = ctx
-        .with_cache(|cache| cache.load_drafts(item_id))
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let drafts = drafts_to_post(ctx, item_id).await;
     let mut drafts = split_drafts(drafts, expected_head_sha);
     if let Err(message) = validate_pull_request_review_attempt(
         forge.kind(),
@@ -13333,7 +13380,16 @@ async fn submit_open_pull_request_review(
                 upsert_cached_review(ctx, item_id, repo, number, review);
             }
             if let Some(summary) = submitted.summary {
-                if let Some(perch_forge::PostedCommentData::Conversation(comment)) = summary.data {
+                if let Some(perch_forge::PostedCommentData::Conversation(mut comment)) =
+                    summary.data
+                {
+                    // A summary kept from a bare receipt names no author;
+                    // the reader posted it, as a conversation comment does.
+                    if comment.user.is_empty() {
+                        if let Some(login) = ctx.forges().verified_login(forge.id()) {
+                            comment.user = login.to_owned();
+                        }
+                    }
                     append_cached_issue_comment(ctx, item_id, &comment, Some(&summary.target));
                 }
             }
@@ -13360,10 +13416,16 @@ async fn submit_open_pull_request_review(
         );
     }
     for draft in &drafts.after_review {
-        let thread = draft_handle(subject, draft);
-        let opens_thread = thread.is_none();
-        let result = if let Some(handle) = thread {
-            forge.reply_to_discussion(&handle, &draft.body).await
+        let opens_thread = !replies_on_remote(draft);
+        let result = if !opens_thread {
+            let Some(thread) = draft_thread(subject, draft) else {
+                failed.push((
+                    draft.message_id.clone(),
+                    "its thread on the remote forge has no id or handle to reply under".into(),
+                ));
+                continue;
+            };
+            forge.reply_to_discussion(&thread, &draft.body).await
         } else if draft.anchor.is_some() {
             forge
                 .create_inline_comment(subject, prepare_comment(draft))
@@ -13455,7 +13517,7 @@ async fn submit_open_pull_request_review(
             .and_then(Result::ok)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|d| draft_handle(subject, &d).map(|h| (d.message_id, h)))
+            .filter_map(|d| draft_thread(subject, &d).map(|t| (d.message_id, t)))
             .collect();
         for draft in &drafts.follow_ups {
             let Some(handle) = roots.get(&draft.message_id) else {
@@ -13536,27 +13598,114 @@ async fn submit_open_pull_request_review(
     true
 }
 
-fn handle_numeric_id(id: &perch_core::RemoteId) -> Option<u64> {
-    id.as_str().rsplit(':').next()?.parse().ok()
+/// What the cache holds of a row the engine is about to act on.
+enum Kept<T> {
+    /// Ready to act on: the row with the handle its forge acts on it by,
+    /// or the caller's answer when there is no such row.
+    Ready(T),
+    /// A row kept without that handle: by an older build, or one whose
+    /// handle schema 47 cleared.
+    Unhandled,
+}
+
+/// Look up a cached row to act on, with `lookup`. A row kept without the
+/// handle its forge acts on it by is never acted on by its id instead: the
+/// item's discussion is read again, once, through the forge that owns the
+/// item and kept, which gives every row the handle a fresh read carries, and
+/// `lookup` is asked again. An error says why the row still has none: Perch
+/// is offline, the read did not go through, or it did and gave no handle.
+async fn with_handles<T>(
+    ctx: &Ctx,
+    item_id: &str,
+    lookup: impl Fn() -> Kept<T>,
+) -> Result<T, String> {
+    if let Kept::Ready(found) = lookup() {
+        return Ok(found);
+    }
+    if ctx.forge_for_item(item_id).is_none() {
+        return Err("The remote forge is unavailable while Perch is offline".into());
+    }
+    tracing::info!(
+        item = item_id,
+        "a kept row has no handle; reading the item again"
+    );
+    // Looked up again either way: a read that lost to a later one leaves
+    // the later one's handles.
+    let read = reread_discussion(ctx, item_id).await;
+    match lookup() {
+        Kept::Ready(found) => Ok(found),
+        Kept::Unhandled if read => Err(
+            "The forge gave Perch no handle to act on this by, even after reading the item again"
+                .into(),
+        ),
+        Kept::Unhandled => {
+            Err("Perch could not read the item again for the handle to act on this by".into())
+        }
+    }
+}
+
+/// Read an item's discussion again through the forge that owns it and keep
+/// it, as opening the item does. Whether it was read and kept.
+async fn reread_discussion(ctx: &Ctx, item_id: &str) -> bool {
+    let Some(subject) = ctx.item(item_id).and_then(|item| item.subject) else {
+        return false;
+    };
+    let generation = ctx.discussion_requests.begin(item_id);
+    match &subject {
+        ItemSubject::PullRequest(pr) => fetch_discussion(ctx, item_id, pr, generation).await,
+        ItemSubject::Issue(issue) => {
+            refresh_open_issue(ctx, item_id, issue, generation).await == Some(true)
+        }
+    }
+}
+
+/// Whether a draft replies under a thread already on the remote forge.
+fn replies_on_remote(draft: &DraftRow) -> bool {
+    draft.thread_remote_id.is_some() || draft.thread_reply_handle.is_some()
+}
+
+/// The remote thread a draft replies under, by its reply handle. `None`
+/// for a draft that opens its thread, and for one whose thread was kept
+/// without a `RemoteId` to name it by or a reply handle to reply by.
+fn draft_thread(
+    subject: &perch_core::SubjectKey,
+    draft: &DraftRow,
+) -> Option<perch_core::ThreadRef> {
+    Some(perch_core::ThreadRef {
+        subject: subject.clone(),
+        id: draft.thread_remote_id.clone()?,
+        handle: draft.thread_reply_handle.clone()?,
+    })
+}
+
+/// The drafts of an item, as they post, once every thread a draft replies
+/// under has its reply handle: a thread kept without one is read again
+/// first. A draft whose thread still has none is listed all the same, and
+/// is told it did not post.
+async fn drafts_to_post(ctx: &Ctx, item_id: &str) -> Vec<DraftRow> {
+    let load = || {
+        ctx.with_cache(|cache| cache.load_drafts(item_id))
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    with_handles(ctx, item_id, || {
+        let drafts = load();
+        if drafts
+            .iter()
+            .any(|d| d.thread_remote_id.is_some() && d.thread_reply_handle.is_none())
+        {
+            Kept::Unhandled
+        } else {
+            Kept::Ready(drafts)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| load())
 }
 
 /// A draft is on GitHub as `comment`; the cache says so. A cache that
 /// cannot is a warning: the comment is up, and the next refresh lists it
 /// beside the draft rather than losing either.
-fn draft_handle(
-    subject: &perch_core::SubjectKey,
-    draft: &DraftRow,
-) -> Option<perch_core::DiscussionHandle> {
-    (draft.thread_remote_id.is_some() || draft.thread_reply_handle.is_some()).then(|| {
-        perch_core::DiscussionHandle {
-            subject: subject.clone(),
-            discussion_id: draft.thread_remote_id.clone(),
-            handle: draft.thread_reply_handle.clone(),
-            root_comment_id: draft.thread_remote_id.as_ref().and_then(handle_numeric_id),
-        }
-    })
-}
-
 fn record_posted(
     ctx: &Ctx,
     item_id: &str,
@@ -13673,7 +13822,7 @@ fn split_drafts(drafts: Vec<DraftRow>, head_sha: &str) -> SplitDrafts {
     let mut split = SplitDrafts::default();
     let mut opened: std::collections::HashSet<String> = std::collections::HashSet::new();
     for draft in drafts {
-        if draft.thread_remote_id.is_some() || draft.thread_reply_handle.is_some() {
+        if replies_on_remote(&draft) {
             split.after_review.push(draft);
         } else if opened.contains(&draft.thread_id) {
             split.follow_ups.push(draft);
@@ -13733,7 +13882,7 @@ async fn hold_back_outside_diff(
     // A reply goes under its thread wherever that is; only a draft that
     // opens one has lines GitHub checks.
     for draft in std::mem::take(&mut drafts.after_review) {
-        let outside = if draft.thread_remote_id.is_some() || draft.thread_reply_handle.is_some() {
+        let outside = if replies_on_remote(&draft) {
             None
         } else {
             diffs
@@ -14020,7 +14169,10 @@ async fn assignable_users(ctx: &Ctx, repo: &RepoKey, number: u64, kind: Option<I
         return;
     };
     match reader
-        .stable(|| reader.forge.assignable_users(&reader.key, ASSIGNABLE_USERS))
+        .stable(|| match reader.forge.assignees() {
+            Some(assignees) => assignees.assignable_users(&reader.key, ASSIGNABLE_USERS),
+            None => Box::pin(async { Ok(None) }),
+        })
         .await
     {
         Ok(users) => {
@@ -14057,11 +14209,11 @@ async fn set_assigned(ctx: &Ctx, item_id: &str, login: &str, assign: bool) {
         return ctx.notice("The forge is unavailable while Perch is offline");
     };
     let provider = reader.forge.kind().display_name();
-    let assigned = match reader
-        .forge
-        .change_assignee(&reader.key, login, assign)
-        .await
-    {
+    let changed = match reader.forge.assignees() {
+        Some(assignees) => assignees.change_assignee(&reader.key, login, assign).await,
+        None => Err(not_offered("assignees")),
+    };
+    let assigned = match changed {
         Ok(assigned) => assigned,
         Err(error) => {
             let doing = if assign { "assign" } else { "unassign" };
@@ -14121,10 +14273,9 @@ async fn requestable_reviewers(ctx: &Ctx, repo: &RepoKey, number: u64) {
         return;
     };
     match reader
-        .stable(|| {
-            reader
-                .forge
-                .requestable_reviewers(&reader.key, ASSIGNABLE_USERS)
+        .stable(|| match reader.forge.reviewers() {
+            Some(reviewers) => reviewers.requestable_reviewers(&reader.key, ASSIGNABLE_USERS),
+            None => Box::pin(async { Ok(None) }),
         })
         .await
     {
@@ -14165,11 +14316,17 @@ async fn set_requested_reviewer(ctx: &Ctx, item_id: &str, login: &str, request: 
         return ctx.notice("The remote forge is unavailable while Perch is offline");
     };
     let provider = reader.forge.kind().display_name();
-    let requested = match reader
-        .forge
-        .change_requested_reviewer(&reader.key, login, request)
-        .await
-    {
+    let changed = match reader.forge.reviewers() {
+        Some(reviewers) => {
+            reviewers
+                .change_requested_reviewer(&reader.key, login, request)
+                .await
+        }
+        // Refused before any read, even when the change would be a no-op:
+        // the app never offers the menu without `REQUEST_REVIEWERS`.
+        None => Err(not_offered("set_requested_reviewers")),
+    };
+    let requested = match changed {
         Ok(requested) => requested,
         Err(error) => {
             let doing = if request {
@@ -14250,65 +14407,88 @@ async fn issue_references(ctx: &Ctx, item_id: &str, repo: &RepoKey, query: &str)
     }
 }
 
-/// Use the read representation to recover both the mutation target and its thread.
-fn comment_target(
+/// Use the read representation to recover both the mutation target and its
+/// thread, by the target's `RemoteId`, with the handle its forge acts on it
+/// by. An issue's description is named by the issue's own `RemoteId`, which
+/// its item keeps. A target kept without a handle is read again first (see
+/// `with_handles`). `Ok(None)` when nothing on the item has that id.
+async fn comment_target(
     ctx: &Ctx,
     item_id: &str,
     subject: perch_core::SubjectKey,
-    node_id: &str,
+    target: &perch_core::RemoteId,
     explicit: Option<CommentPlace>,
-) -> Option<perch_core::CommentRef> {
+) -> Result<Option<perch_core::CommentRef>, String> {
+    with_handles(ctx, item_id, || {
+        kept_comment_target(ctx, item_id, &subject, target, explicit)
+    })
+    .await
+}
+
+/// `comment_target` as the cache holds it now.
+fn kept_comment_target(
+    ctx: &Ctx,
+    item_id: &str,
+    subject: &perch_core::SubjectKey,
+    target: &perch_core::RemoteId,
+    explicit: Option<CommentPlace>,
+) -> Kept<Option<perch_core::CommentRef>> {
     let discussion = kept_discussion(ctx, item_id).unwrap_or_default();
-    let issue_body = || {
-        subject.kind == ItemKind::Issue
-            && !node_id.is_empty()
-            && ctx.item(item_id).is_some_and(|item| {
-                item.issue().is_some_and(|issue| {
-                    issue.handle.as_ref().is_some_and(|h| h.as_str() == node_id)
-                        || issue.node_id == node_id
-                })
-            })
+    let issue = || {
+        if subject.kind != ItemKind::Issue {
+            return None;
+        }
+        ctx.item(item_id)
+            .and_then(|item| item.issue().cloned())
+            .filter(|issue| issue.matches_target(target.as_str()))
     };
     let kind = explicit
         .or_else(|| {
             discussion
-                .place_of(node_id)
+                .place_of(target.as_str())
                 .map(|place| match (place, subject.kind) {
                     (CommentPlace::PullRequestBody, ItemKind::Issue) => CommentPlace::IssueBody,
                     _ => place,
                 })
         })
-        .or_else(|| issue_body().then_some(CommentPlace::IssueBody))?;
-    if let Some(target) = discussion.comment_ref(&subject, node_id, kind) {
-        return Some(target);
-    }
-    (kind == CommentPlace::IssueBody && issue_body()).then(|| {
-        let handle = ctx.item(item_id).and_then(|item| {
-            item.issue().and_then(|issue| {
-                issue.handle.clone().or_else(|| {
-                    (!issue.node_id.is_empty())
-                        .then(|| perch_core::RemoteHandle::new(&issue.node_id))
-                })
-            })
-        });
-        perch_core::CommentRef {
-            subject,
-            discussion: None,
-            comment_id: perch_core::RemoteId::new(node_id),
-            handle: handle.or_else(|| Some(perch_core::RemoteHandle::new(node_id))),
-            native_id: None,
+        .or_else(|| issue().map(|_| CommentPlace::IssueBody));
+    let Some(kind) = kind else {
+        return Kept::Ready(None);
+    };
+    let otherwise = match discussion.row_ref(subject, target.as_str(), kind) {
+        Some(perch_core::RowRef::Handled(found)) => return Kept::Ready(Some(found)),
+        Some(perch_core::RowRef::Unhandled) => Kept::Unhandled,
+        None => Kept::Ready(None),
+    };
+    // An issue's description is acted on by the handle its item keeps.
+    let Some(issue) = issue().filter(|_| kind == CommentPlace::IssueBody) else {
+        return otherwise;
+    };
+    match issue.handle.filter(|handle| !handle.is_empty()) {
+        Some(handle) => Kept::Ready(Some(perch_core::CommentRef {
+            subject: subject.clone(),
             kind,
-        }
-    })
+            id: target.clone(),
+            handle,
+            thread: None,
+        })),
+        None => Kept::Unhandled,
+    }
 }
 
-async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKind, add: bool) {
+async fn set_reaction(
+    ctx: &Ctx,
+    item_id: &str,
+    target: &perch_core::RemoteId,
+    kind: ReactionKind,
+    add: bool,
+) {
     let refuse = |message: String| {
-        tracing::info!(item = item_id, node_id, %message, "reaction not taken");
+        tracing::info!(item = item_id, %target, %message, "reaction not taken");
         if ctx.is_open(item_id) {
             let _ = ctx.events.send(Event::ReactionFailed {
                 item_id: item_id.to_string(),
-                node_id: node_id.to_string(),
+                target: target.clone(),
                 kind,
                 add,
             });
@@ -14323,11 +14503,18 @@ async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKin
         refuse("Reactions are not supported by this forge".into());
         return;
     };
-    let Some(target) = comment_target(ctx, item_id, subject, node_id, None) else {
-        refuse("This reaction target is no longer available on the item".into());
-        return;
+    let found = match comment_target(ctx, item_id, subject, target, None).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            refuse("This reaction target is no longer available on the item".into());
+            return;
+        }
+        Err(message) => {
+            refuse(message);
+            return;
+        }
     };
-    let reactions = match react_forge.set_reaction(&target, kind, add).await {
+    let reactions = match react_forge.set_reaction(&found, kind, add).await {
         Ok(reactions) => reactions,
         Err(error) => {
             let verb = if add { "leave" } else { "take back" };
@@ -14337,12 +14524,12 @@ async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKin
     };
     ctx.forget_item_reads(item_id);
     let _ = ctx.discussion_requests.fence_with(item_id, || {
-        upsert_cached_reactions(ctx, item_id, node_id, &reactions)
+        upsert_cached_reactions(ctx, item_id, target, &reactions)
     });
     if ctx.is_open(item_id) {
         let _ = ctx.events.send(Event::ReactionsUpdated {
             item_id: item_id.to_string(),
-            node_id: node_id.to_string(),
+            target: target.clone(),
             kind,
             reactions,
         });
@@ -14353,16 +14540,29 @@ async fn set_reaction(ctx: &Ctx, item_id: &str, node_id: &str, kind: ReactionKin
 /// discussion too. Either way the open item is read again: the timeline then
 /// has the deletion, and a comment refused to delete comes back where the view
 /// took it out. Offline, nothing can be read, and what was kept is shown again.
-async fn delete_remote_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: CommentPlace) {
+async fn delete_remote_comment(
+    ctx: &Ctx,
+    item_id: &str,
+    target: &perch_core::RemoteId,
+    place: CommentPlace,
+) {
     let deleted = match ctx.forge_for_item(item_id) {
         Some((forge, subject)) => {
-            let Some(target) = comment_target(ctx, item_id, subject, node_id, Some(place)) else {
-                ctx.notice("This comment is no longer available on the item");
-                read_after_comment_change(ctx, item_id).await;
-                return;
+            let found = match comment_target(ctx, item_id, subject, target, Some(place)).await {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    ctx.notice("This comment is no longer available on the item");
+                    read_after_comment_change(ctx, item_id).await;
+                    return;
+                }
+                Err(message) => {
+                    ctx.notice(message);
+                    read_after_comment_change(ctx, item_id).await;
+                    return;
+                }
             };
             forge
-                .delete_comment(&target)
+                .delete_comment(&found)
                 .await
                 .map_err(|error| format!("Could not delete the comment: {error}"))
         }
@@ -14370,11 +14570,11 @@ async fn delete_remote_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: C
     };
     match deleted {
         Ok(()) => {
-            tracing::info!(item = item_id, node_id, ?place, "deleted a remote comment");
-            forget_cached_comment(ctx, item_id, node_id);
+            tracing::info!(item = item_id, %target, ?place, "deleted a remote comment");
+            forget_cached_comment(ctx, item_id, target);
         }
         Err(message) => {
-            tracing::info!(item = item_id, node_id, %message, "comment not deleted");
+            tracing::info!(item = item_id, %target, %message, "comment not deleted");
             ctx.notice(message);
         }
     }
@@ -14390,25 +14590,33 @@ async fn delete_remote_comment(ctx: &Ctx, item_id: &str, node_id: &str, place: C
 async fn update_remote_comment(
     ctx: &Ctx,
     item_id: &str,
-    node_id: &str,
+    target: &perch_core::RemoteId,
     place: CommentPlace,
     body: &str,
 ) {
     let updated = match ctx.forge_for_item(item_id) {
         Some((forge, subject)) => {
-            let Some(target) = comment_target(ctx, item_id, subject.clone(), node_id, Some(place))
-            else {
-                ctx.notice("This comment is no longer available on the item");
-                read_after_comment_change(ctx, item_id).await;
-                return;
-            };
+            let found =
+                match comment_target(ctx, item_id, subject.clone(), target, Some(place)).await {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        ctx.notice("This comment is no longer available on the item");
+                        read_after_comment_change(ctx, item_id).await;
+                        return;
+                    }
+                    Err(message) => {
+                        ctx.notice(message);
+                        read_after_comment_change(ctx, item_id).await;
+                        return;
+                    }
+                };
             match place {
                 CommentPlace::PullRequestBody => forge.update_change_request(&subject, body).await,
                 CommentPlace::IssueBody => match forge.issues() {
                     Some(issues) => issues.update_issue(&subject, body).await,
                     None => Err(perch_forge::ForgeError::Unsupported("update issue")),
                 },
-                _ => forge.update_comment(&target, body).await.map(|posted| {
+                _ => forge.update_comment(&found, body).await.map(|posted| {
                     perch_forge::UpdatedDescription {
                         body: posted.body,
                         updated_at: posted.subject_updated_at,
@@ -14427,11 +14635,11 @@ async fn update_remote_comment(
     let edited = updated.is_ok();
     match updated {
         Ok(kept) => {
-            tracing::info!(item = item_id, node_id, ?place, "edited a remote comment");
-            rewrite_cached_comment(ctx, item_id, node_id, place, &kept);
+            tracing::info!(item = item_id, %target, ?place, "edited a remote comment");
+            rewrite_cached_comment(ctx, item_id, target, place, &kept);
         }
         Err(message) => {
-            tracing::info!(item = item_id, node_id, %message, "comment not edited");
+            tracing::info!(item = item_id, %target, %message, "comment not edited");
             ctx.notice(message);
         }
     }
@@ -14478,6 +14686,13 @@ async fn read_after_comment_change(ctx: &Ctx, item_id: &str) {
     }
 }
 
+/// The comment thread kept as `thread_id` on `item_id`, when there is one.
+fn kept_thread(ctx: &Ctx, item_id: &str, thread_id: &str) -> Option<CommentThread> {
+    ctx.with_cache(|c| c.load_comment_threads(item_id))
+        .and_then(Result::ok)
+        .and_then(|all| all.into_iter().find(|t| t.id == thread_id))
+}
+
 /// The discussion kept for `item_id`, when one was kept and still reads.
 fn kept_discussion(ctx: &Ctx, item_id: &str) -> Option<perch_core::Discussion> {
     ctx.with_cache(|cache| cache.load_discussion(item_id))
@@ -14511,14 +14726,13 @@ fn edit_kept_discussion(
 }
 
 /// Put `comment` at the end of the conversation unless it is there
-/// already. Whether it was put.
+/// already, by its `RemoteId` or its number. Whether it was put.
 fn push_new_comment(
     discussion: &mut perch_core::Discussion,
     comment: &perch_core::IssueComment,
 ) -> bool {
     let new = !discussion.comments.iter().any(|c| {
         (c.remote_id.is_some() && c.remote_id == comment.remote_id)
-            || (c.handle.is_some() && c.handle == comment.handle)
             || (comment.id != 0 && c.id == comment.id)
     });
     if new {
@@ -14553,7 +14767,7 @@ async fn refresh_open_overview(ctx: &Ctx, item_id: &str) {
 fn rewrite_cached_comment(
     ctx: &Ctx,
     item_id: &str,
-    node_id: &str,
+    target: &perch_core::RemoteId,
     place: CommentPlace,
     edited: &perch_forge::UpdatedDescription,
 ) {
@@ -14561,7 +14775,7 @@ fn rewrite_cached_comment(
     ctx.forget_item_reads(item_id);
     let _ = ctx.discussion_requests.fence_with(item_id, || {
         edit_kept_discussion(ctx, item_id, "could not keep the edited comment", |d| {
-            d.set_body(node_id, body)
+            d.set_body(target, body)
         })
     });
     if place == CommentPlace::PullRequestBody {
@@ -14577,7 +14791,7 @@ fn rewrite_cached_comment(
     let Some(ItemSubject::Issue(issue)) = item.subject.as_mut() else {
         return;
     };
-    if node_id.is_empty() || issue.node_id != node_id {
+    if !issue.matches_target(target.as_str()) {
         return;
     }
     let updated_at = edited
@@ -14606,13 +14820,14 @@ fn rewrite_cached_comment(
 /// open does not paint it before the network answers, under the fence a
 /// reaction uses. The threads made of line comments are left to the next
 /// fetch, which knows what replaces a deleted root.
-fn forget_cached_comment(ctx: &Ctx, item_id: &str, node_id: &str) {
+fn forget_cached_comment(ctx: &Ctx, item_id: &str, target: &perch_core::RemoteId) {
     ctx.forget_item_reads(item_id);
     let _ = ctx.discussion_requests.fence_with(item_id, || {
         edit_kept_discussion(ctx, item_id, "could not forget the deleted comment", |d| {
             let before = d.comments.len() + d.review_comments.len();
-            d.comments.retain(|c| !c.matches_target(node_id));
-            d.review_comments.retain(|c| !c.matches_target(node_id));
+            d.comments.retain(|c| !c.matches_target(target.as_str()));
+            d.review_comments
+                .retain(|c| !c.matches_target(target.as_str()));
             d.comments.len() + d.review_comments.len() != before
         })
     });
@@ -14685,22 +14900,39 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
         settle();
         ctx.notice(message);
     };
-    let kept = ctx.with_cache(|cache| -> Result<_, CacheError> {
-        let thread = cache
-            .load_comment_threads(item_id)?
-            .into_iter()
-            .find(|t| t.id == thread_id);
-        let finding = cache
-            .list_findings(item_id, None)?
-            .iter()
-            .any(|f| f.thread_id == thread_id);
-        Ok((thread, finding))
-    });
-    let Some(Ok((Some(thread), finding))) = kept else {
-        refuse(format!("There is no thread here to {verb}"));
-        return;
+    // One the forge lets the reader resolve, kept without the handle to
+    // resolve it by, is read again first.
+    let kept = with_handles(ctx, item_id, || {
+        let kept = ctx.with_cache(|cache| -> Result<_, CacheError> {
+            let thread = cache
+                .load_comment_threads(item_id)?
+                .into_iter()
+                .find(|t| t.id == thread_id);
+            let finding = cache
+                .list_findings(item_id, None)?
+                .iter()
+                .any(|f| f.thread_id == thread_id);
+            Ok((thread, finding))
+        });
+        match kept {
+            Some(Ok((Some(thread), _))) if thread.lacks_resolve_handle() => Kept::Unhandled,
+            Some(Ok((Some(thread), finding))) => Kept::Ready(Some((thread, finding))),
+            _ => Kept::Ready(None),
+        }
+    })
+    .await;
+    let (thread, finding) = match kept {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            refuse(format!("There is no thread here to {verb}"));
+            return;
+        }
+        Err(message) => {
+            refuse(format!("Could not {verb} the thread: {message}"));
+            return;
+        }
     };
-    let resolve_handle = match resolved_in(&thread, finding, verb) {
+    let (id, resolve_handle) = match resolved_in(&thread, finding, verb) {
         Err(message) => {
             refuse(message);
             return;
@@ -14718,22 +14950,22 @@ async fn resolve_thread(ctx: &Ctx, item_id: &str, thread_id: &str, resolve: bool
             settle();
             return;
         }
-        Ok(ResolvedIn::Remote { handle }) => handle,
+        Ok(ResolvedIn::Remote { id, handle }) => (id, handle),
     };
     let Some((forge, subject)) = ctx.forge_for_item(item_id) else {
         refuse("The remote forge is unavailable while Perch is offline".into());
         return;
     };
-    let handle = perch_core::DiscussionHandle {
+    let target = perch_core::ThreadRef {
         subject,
-        discussion_id: thread.remote.as_ref().map(|r| r.id.clone()),
-        handle: Some(resolve_handle),
-        root_comment_id: thread
-            .remote
-            .as_ref()
-            .and_then(|r| handle_numeric_id(&r.root_comment_id)),
+        id,
+        handle: resolve_handle,
     };
-    let resolved = match forge.set_discussion_resolved(&handle, resolve).await {
+    let answer = match forge.thread_resolution() {
+        Some(resolution) => resolution.set_discussion_resolved(&target, resolve).await,
+        None => Err(not_offered("thread resolution")),
+    };
+    let resolved = match answer {
         Ok(resolved) => resolved,
         Err(error) => {
             refuse(format!("Could not {verb} the thread: {error}"));
@@ -14760,7 +14992,10 @@ enum ResolvedIn {
     /// the remote forge with a draft.
     Perch,
     /// On the remote forge, asked by the thread's opaque resolve handle.
-    Remote { handle: perch_core::RemoteHandle },
+    Remote {
+        id: perch_core::RemoteId,
+        handle: perch_core::RemoteHandle,
+    },
 }
 
 /// Where a thread's resolution goes, or why it cannot be resolved: one on
@@ -14768,13 +15003,13 @@ enum ResolvedIn {
 /// which is dismissed and reopened instead.
 fn resolved_in(thread: &CommentThread, finding: bool, verb: &str) -> Result<ResolvedIn, String> {
     if thread.on_github() {
-        let resolve_handle = thread
+        let remote = thread
             .remote
             .as_ref()
-            .and_then(|r| r.remote_state.as_ref())
-            .and_then(|s| s.resolve_handle.clone());
-        return match (thread.can_resolve, resolve_handle) {
-            (true, Some(handle)) => Ok(ResolvedIn::Remote { handle }),
+            .zip(thread.resolve_handle())
+            .map(|(r, handle)| (r.id.clone(), handle.clone()));
+        return match (thread.can_resolve, remote) {
+            (true, Some((id, handle))) => Ok(ResolvedIn::Remote { id, handle }),
             _ => Err(format!("GitHub does not let you {verb} this thread")),
         };
     }
@@ -14861,37 +15096,16 @@ async fn post_conversation(
             // presentation row through that same connection before publishing it.
             ctx.forget_subject_reads(&reader.key);
             let row = reader.discussion().await.ok().and_then(|d| {
-                d.comments.into_iter().find(|c| {
-                    Some(c.id) == target.native_id || c.matches_target(target.comment_id.as_str())
-                })
+                d.comments
+                    .into_iter()
+                    .find(|c| c.matches_target(target.id.as_str()))
             });
-            match (row, target.native_id) {
-                (Some(comment), _) => comment,
-                (None, Some(id)) => {
-                    // The create succeeded. Settle the composer with the observed
-                    // receipt, even when the subsequent read is unavailable.
-                    perch_core::IssueComment {
-                        id,
-                        remote_id: Some(target.comment_id.clone()),
-                        handle: target.handle.clone(),
-                        body: posted.body,
-                        created_at: Timestamp::now(),
-                        html_url: posted.html_url.unwrap_or_default(),
-                        user: String::new(),
-                        user_avatar_url: String::new(),
-                        updated_at: None,
-                        reactions: Default::default(),
-                        viewer_can_update: false,
-                        viewer_can_delete: false,
-                    }
-                }
-                (None, None) => {
-                    return Err(
-                        "The forge accepted the comment. Its details could not be read back."
-                            .into(),
-                    )
-                }
-            }
+            // An adapter that knows the comment's number from its receipt
+            // returns the row itself. The engine invents no number for a row
+            // it cannot read back.
+            row.ok_or_else(|| {
+                String::from("The forge accepted the comment. Its details could not be read back.")
+            })?
         }
     };
     if comment.user.is_empty() {
@@ -14932,28 +15146,34 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
     let Some(stored) = &item.subject else {
         return answer(Err("Only a remote discussion takes a reply".into()));
     };
-    let found_thread = ctx
-        .with_cache(|c| c.load_comment_threads(item_id))
-        .and_then(Result::ok)
-        .and_then(|all| all.into_iter().find(|t| t.id == thread_id));
     let Some((forge, subject)) = ctx.forge_for_item(item_id) else {
         return answer(Err(
             "The remote forge is unavailable while Perch is offline".into(),
         ));
     };
-    let Some(thread) = found_thread else {
-        return answer(Err("That discussion is no longer on this item".into()));
+    let found = with_handles(ctx, item_id, || {
+        let Some(thread) = kept_thread(ctx, item_id, thread_id) else {
+            return Kept::Ready(Err("That discussion is no longer on this item"));
+        };
+        let Some(remote) = thread.remote else {
+            return Kept::Ready(Err("That thread is not on the remote forge"));
+        };
+        match remote.reply_handle {
+            Some(handle) => Kept::Ready(Ok(perch_core::ThreadRef {
+                subject: subject.clone(),
+                id: remote.id,
+                handle,
+            })),
+            None => Kept::Unhandled,
+        }
+    })
+    .await;
+    let target = match found {
+        Ok(Ok(target)) => target,
+        Ok(Err(message)) => return answer(Err(message.into())),
+        Err(message) => return answer(Err(message)),
     };
-    let Some(remote) = &thread.remote else {
-        return answer(Err("That thread is not on the remote forge".into()));
-    };
-    let handle = perch_core::DiscussionHandle {
-        subject,
-        discussion_id: Some(remote.id.clone()),
-        handle: Some(remote.reply_handle.clone()),
-        root_comment_id: handle_numeric_id(&remote.root_comment_id),
-    };
-    let posted = match forge.reply_to_discussion(&handle, body).await {
+    let posted = match forge.reply_to_discussion(&target, body).await {
         Ok(p) => p,
         Err(e) => {
             return answer(Err(format!(
@@ -15015,7 +15235,10 @@ async fn reply_to_thread(ctx: &Ctx, item_id: &str, token: u64, thread_id: &str, 
 /// still read as they did, and the whole file committed on the head
 /// branch, which GitHub refuses if it has moved since. Its thread is then
 /// resolved, as github.com resolves it, where GitHub lets the reader, and
-/// the pull request fetched again for its new head.
+/// the pull request fetched again for its new head. A thread GitHub lets
+/// the reader resolve that was kept without the handle to resolve it by is
+/// resolved too: `resolve_thread` reads the item again for the handle, or
+/// says why it could not.
 async fn commit_suggestion(
     ctx: &Ctx,
     item_id: &str,
@@ -15034,10 +15257,11 @@ async fn commit_suggestion(
             .and_then(|threads| threads.into_iter().find(|t| t.id == thread_id))
             .is_some_and(|t| {
                 !t.resolved
-                    && matches!(
-                        resolved_in(&t, false, "resolve"),
-                        Ok(ResolvedIn::Remote { .. })
-                    )
+                    && (t.lacks_resolve_handle()
+                        || matches!(
+                            resolved_in(&t, false, "resolve"),
+                            Ok(ResolvedIn::Remote { .. })
+                        ))
             });
     let committed = result.is_ok();
     let _ = ctx.events.send(Event::SuggestionCommitted {
@@ -15327,7 +15551,11 @@ async fn change_draft(ctx: &Ctx, item_id: &str, draft: bool) -> bool {
         return false;
     };
     let subject = perch_core::SubjectKey::new(key, ItemKind::PullRequest, number);
-    if let Err(error) = forge.set_change_draft(&subject, draft).await {
+    let changed = match forge.change_state() {
+        Some(state) => state.set_change_draft(&subject, draft).await,
+        None => Err(not_offered("draft toggle")),
+    };
+    if let Err(error) = changed {
         tracing::info!(item=item_id,draft,%error,"draft state not changed");
         ctx.notice(format!(
             "{} could not {doing}: {error}",
@@ -15593,16 +15821,21 @@ async fn change_state_on_github(
             if pull.is_open() || pull.merged {
                 return Err("This pull request is not closed".into());
             }
-            let reopened = forge
-                .set_change_state(&subject, perch_forge::ChangeStateAction::Reopen)
-                .await
-                .map_err(|error| format!("{provider} could not reopen the pull request: {error}"))?
-                .unwrap_or_else(|| {
-                    let mut reopened = pull.clone();
-                    reopened.state = "open".into();
-                    reopened.closed_at = None;
-                    reopened
-                });
+            let reopened = match forge.change_state() {
+                Some(state) => {
+                    state
+                        .set_change_state(&subject, perch_forge::ChangeStateAction::Reopen)
+                        .await
+                }
+                None => Err(not_offered("reopening a change request")),
+            }
+            .map_err(|error| format!("{provider} could not reopen the pull request: {error}"))?
+            .unwrap_or_else(|| {
+                let mut reopened = pull.clone();
+                reopened.state = "open".into();
+                reopened.closed_at = None;
+                reopened
+            });
             ctx.forget_item_reads(item_id);
             let installed = install_pull_request_snapshot(ctx, item_id, reopened, None);
             refetch_closed_discussion(ctx, item_id, installed).await;
@@ -15870,18 +16103,22 @@ async fn comment_and_close(
             ));
         }
     }
-    let closed = reader
-        .forge
-        .set_change_state(&reader.key, perch_forge::ChangeStateAction::Close)
-        .await
-        .map_err(|e| {
-            CloseFailure::Close(format!("{provider} could not close the pull request: {e}"))
-        })?
-        .unwrap_or_else(|| {
-            let mut closed = pull_request.clone();
-            closed.state = "closed".into();
-            closed
-        });
+    // Refused only here, after any comment went up, as an adapter's own
+    // refusal would be: the app never offers Close without `CHANGE_CLOSE`.
+    let closed = match reader.forge.change_state() {
+        Some(state) => {
+            state
+                .set_change_state(&reader.key, perch_forge::ChangeStateAction::Close)
+                .await
+        }
+        None => Err(not_offered("closing a change request")),
+    }
+    .map_err(|e| CloseFailure::Close(format!("{provider} could not close the pull request: {e}")))?
+    .unwrap_or_else(|| {
+        let mut closed = pull_request.clone();
+        closed.state = "closed".into();
+        closed
+    });
     ctx.forget_item_reads(item_id);
     Ok(install_pull_request_snapshot(ctx, item_id, closed, None))
 }
@@ -15923,9 +16160,14 @@ fn append_cached_issue_comment(
 
 /// Put the reactions GitHub answered with on the kept discussion's copy
 /// of the subject, so the next open paints them before the network does.
-fn upsert_cached_reactions(ctx: &Ctx, item_id: &str, node_id: &str, reactions: &Reactions) {
+fn upsert_cached_reactions(
+    ctx: &Ctx,
+    item_id: &str,
+    target: &perch_core::RemoteId,
+    reactions: &Reactions,
+) {
     let kept = edit_kept_discussion(ctx, item_id, "could not cache the reaction", |d| {
-        d.set_reactions(node_id, reactions)
+        d.set_reactions(target, reactions)
     });
     if kept.is_some_and(|(_, changed)| changed) && ctx.is_open(item_id) {
         ctx.send_threads(item_id);
@@ -15986,19 +16228,21 @@ fn send_pull_request_review_failure(
     }
 }
 
+/// Refuse a merge mode the forge does not offer before any network read.
+/// `features` is None for a forge that does not merge through its API.
 fn validate_merge_mode(
-    caps: perch_forge::ForgeCapabilities,
+    features: Option<perch_forge::MergeFeatures>,
     bypass: bool,
     auto_merge: bool,
 ) -> Result<(), &'static str> {
-    use perch_forge::ForgeCapabilities as Cap;
     if bypass && auto_merge {
         return Err("Auto-merge cannot bypass repository requirements");
     }
-    if auto_merge && !caps.contains(Cap::AUTO_MERGE) {
+    let features = features.unwrap_or_default();
+    if auto_merge && !features.auto_merge {
         return Err("This forge does not support auto-merge");
     }
-    if bypass && !caps.contains(Cap::MERGE_ADMIN_BYPASS) {
+    if bypass && !features.admin_bypass {
         return Err("This forge does not allow bypassing merge requirements");
     }
     Ok(())
@@ -18695,6 +18939,7 @@ async fn fork_root(ctx: &Ctx, account: &ForkAccount, repo: &RepoKey) -> Option<R
         return Some(root);
     }
     let root = forge
+        .repositories()?
         .fork_root_within(repo, &|key| {
             account.owns(key) && account.current(ctx).is_ok()
         })
@@ -18946,8 +19191,14 @@ async fn browse(
     for (i, (forge, query)) in streams.iter_mut().enumerate() {
         query.repos.sort();
         query.repos.dedup();
-        if let Err(error) = forge.validate_browse(query) {
-            failures.push(browse_failure(error));
+        // The shared check cannot name the forge, and with several accounts
+        // searched at once the notice has to say which one refused.
+        if let Err(error) = perch_forge::validate_browse(forge.as_ref(), query) {
+            failures.push(format!(
+                "{} could not search: {}",
+                forge.kind().display_name(),
+                browse_failure(error)
+            ));
             continue;
         }
         let forge = forge.clone();
@@ -19455,18 +19706,10 @@ async fn read_subject_notifications(ctx: &Ctx, repo: &RepoKey, kind: ItemKind, n
 /// A remote thread id is meaningful only at its originating forge.
 async fn send_notification_read(ctx: &Ctx, thread: &Thread) -> Result<(), perch_forge::ForgeError> {
     let (forge, id) = notification_forge(ctx, thread)?;
-    if !forge
-        .capabilities()
-        .contains(perch_forge::ForgeCapabilities::NOTIFICATION_UNREAD)
-    {
+    let Some(notifications) = forge.notifications().filter(|n| n.features().unread) else {
         return Ok(());
-    }
-
-    forge
-        .notifications()
-        .ok_or(perch_forge::ForgeError::Unsupported("notifications"))?
-        .mark_read(&id)
-        .await
+    };
+    notifications.mark_read(&id).await
 }
 
 /// Update a claimed thread and release the claim even if its provider disappeared.
@@ -20139,13 +20382,14 @@ async fn clone_while_wanted(
     }
 }
 
-/// Repositories GitHub counts larger than this, in kilobytes, are cloned
-/// partially: half a gigabyte is minutes on a fast line.
+/// Repositories their forge counts larger than this, in kilobytes, are
+/// cloned partially: half a gigabyte is minutes on a fast line.
 const PARTIAL_CLONE_OVER_KB: u64 = 500 * 1024;
 
-/// Before a repository's first clone, ask GitHub how large it is, and have
+/// Before a repository's first clone, ask its forge how large it is, and have
 /// a large one cloned without its history's file contents. A clone that is
-/// already there stays as it was made.
+/// already there stays as it was made, and one whose forge cannot say how
+/// large it is is cloned whole.
 async fn size_up_clone(ctx: &Ctx, repo: &RepoKey) {
     if ctx.preparer.store().has_bare_clone(repo) {
         return;
@@ -20153,7 +20397,10 @@ async fn size_up_clone(ctx: &Ctx, repo: &RepoKey) {
     let Some((forge, _)) = ctx.forge_for_repo(repo) else {
         return;
     };
-    match forge.repository_size_kb(repo).await {
+    let Some(meta) = forge.repositories() else {
+        return;
+    };
+    match meta.repository_size_kb(repo).await {
         Ok(size_kb) if size_kb > PARTIAL_CLONE_OVER_KB => {
             tracing::info!(repo = %repo.display_name(), size_kb, "cloning a large repository partially");
             ctx.preparer.clone_partially(repo);
@@ -29005,6 +29252,63 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
     }
 
+    /// A forge that does not merge through its API (Bitbucket hands out no
+    /// merges) refuses a plain merge too before any network IO: its
+    /// overview is not read for a merge that cannot go.
+    #[tokio::test]
+    async fn a_forge_without_merges_refuses_a_merge_before_network_io() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, calls) = serve_by_method(|_, _, _| ("500 Unexpected", String::new()));
+        let (ctx, events) = ctx(temp.path(), &base, &[]);
+        let cfg = Config::parse(&format!(
+            r#"
+            [forge.providers.bb]
+            kind="bitbucket_cloud"
+            host="bitbucket.org"
+            api_url="{base}"
+            [forge.providers.bb.auth]
+            token="fixture"
+        "#
+        ))
+        .unwrap();
+        ctx.replace_config(cfg);
+        let mut pull = pull_request(7);
+        pull.repo = "bitbucket.org/team/r".parse().unwrap();
+        let mut item = Item::new(&pull.repo, Timestamp::now());
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pull.clone()));
+        open_in_slot_at(&ctx, &item, &pull.head_sha);
+        merge_open_pull_request(
+            &ctx,
+            12,
+            &item.id,
+            &pull.repo,
+            7,
+            &pull.head_sha,
+            MergeMethod::Merge,
+            false,
+            false,
+            None,
+        )
+        .await;
+        let failures: Vec<String> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::PullRequestMergeFailed {
+                    attempt_id: 12,
+                    message,
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            ["Could not merge this pull request: operation not supported by this forge: merging a verified head"]
+        );
+        let calls = calls.lock().unwrap();
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
     #[test]
     fn blocked_merge_requires_explicit_authorized_bypass() {
         let pull = pull_request(7);
@@ -29468,6 +29772,34 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_draft_names_its_thread_by_its_id_and_reply_handle() {
+        let subject = perch_core::SubjectKey::new("a/b".parse().unwrap(), ItemKind::PullRequest, 7);
+        let mut reply = draft_row("reply", "remote", "head", Some(31), 0);
+        reply.thread_reply_handle = Some(perch_core::RemoteHandle::new("PRRT_31"));
+        reply.thread_resolve_handle = Some(perch_core::RemoteHandle::new("PRRT_resolve"));
+        let thread = draft_thread(&subject, &reply).unwrap();
+        assert_eq!(thread.subject, subject);
+        assert_eq!(thread.id, perch_core::RemoteId::new("gh:rc:31"));
+        assert_eq!(thread.handle, perch_core::RemoteHandle::new("PRRT_31"));
+
+        // A thread kept without its reply handle is never replied to by its
+        // id: the submission reads the item again first.
+        reply.thread_reply_handle = None;
+        assert!(replies_on_remote(&reply));
+        assert_eq!(draft_thread(&subject, &reply), None);
+
+        // One kept without an id still replies, so it is not taken for a
+        // draft that opens a thread, but has nothing to name its thread by.
+        reply.thread_remote_id = None;
+        reply.thread_reply_handle = Some(perch_core::RemoteHandle::new("PRRT_31"));
+        assert!(replies_on_remote(&reply));
+        assert_eq!(draft_thread(&subject, &reply), None);
+        assert!(!replies_on_remote(&draft_row(
+            "opens", "new", "head", None, 0
+        )));
+    }
+
+    #[test]
     fn a_partial_sequential_review_keeps_unsent_drafts_distinct_from_confirmed_writes() {
         let mut drafts = split_drafts(
             vec![
@@ -29892,6 +30224,11 @@ mod tests {
         );
     }
 
+    /// A `RemoteId`, as a forge names what a test acts on.
+    fn rid(id: &str) -> perch_core::RemoteId {
+        perch_core::RemoteId::new(id)
+    }
+
     /// An item that is an issue, `a/b#number`, in the cache.
     pub(super) fn store_issue(ctx: &Ctx, number: u64) -> Item {
         let mut item = Item::new(
@@ -29900,7 +30237,7 @@ mod tests {
         );
         item.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number,
@@ -29927,7 +30264,8 @@ mod tests {
     fn store_editable_issue(ctx: &Ctx, number: u64) -> Item {
         let mut item = store_issue(ctx, number);
         if let Some(ItemSubject::Issue(issue)) = item.subject.as_mut() {
-            issue.node_id = format!("I_{number}");
+            issue.remote_id = Some(rid("gh:body"));
+            issue.handle = Some(perch_core::RemoteHandle::new(format!("I_{number}")));
             issue.body = "As written".into();
             issue.viewer_can_update = true;
             issue.reactions.toggle(ReactionKind::ThumbsUp, true);
@@ -29942,15 +30280,69 @@ mod tests {
         let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
         let issue = store_editable_issue(&ctx, 8);
         let (_, subject) = ctx.forge_for_item(&issue.id).unwrap();
-        let target = comment_target(&ctx, &issue.id, subject.clone(), "I_8", None).unwrap();
+        // The description is named by the issue's `RemoteId`, and acted on
+        // by its handle; the handle itself names nothing.
+        let target = comment_target(&ctx, &issue.id, subject.clone(), &rid("gh:body"), None).await;
+        let target = target.unwrap().unwrap();
         assert_eq!(target.kind, CommentPlace::IssueBody);
-        assert!(comment_target(&ctx, &issue.id, subject.clone(), "gh:node:I_8", None).is_none());
-        assert!(comment_target(&ctx, &issue.id, subject.clone(), "I_9", None).is_none());
+        assert_eq!(target.handle, perch_core::RemoteHandle::new("I_8"));
+        for named in ["I_8", "gh:node:I_8", "I_9"] {
+            assert_eq!(
+                comment_target(&ctx, &issue.id, subject.clone(), &rid(named), None).await,
+                Ok(None)
+            );
+        }
         store_commented_discussion(&ctx, &issue);
-        let target = comment_target(&ctx, &issue.id, subject.clone(), "IC_1", None).unwrap();
+        let target = comment_target(&ctx, &issue.id, subject.clone(), &rid("gh:ic:1"), None).await;
+        let target = target.unwrap().unwrap();
         assert_eq!(target.kind, CommentPlace::Conversation);
-        assert_eq!(target.native_id, Some(1));
-        assert!(comment_target(&ctx, &issue.id, subject, "gh:node:IC_1", None).is_none());
+        assert_eq!(target.id, perch_core::RemoteId::new("gh:ic:1"));
+        assert_eq!(target.handle, perch_core::RemoteHandle::new("IC_1"));
+        for named in ["IC_1", "gh:node:IC_1"] {
+            assert_eq!(
+                comment_target(&ctx, &issue.id, subject.clone(), &rid(named), None).await,
+                Ok(None)
+            );
+        }
+    }
+
+    /// An issue whose forge keeps no GraphQL node, as GitLab's does not, is
+    /// still named by its `RemoteId`: an edit of its description resolves and
+    /// is kept on its row.
+    #[tokio::test]
+    async fn an_issue_without_a_node_is_named_and_kept_by_its_remote_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx(dir.path(), &nowhere(), &[]);
+        let mut item = store_issue(&ctx, 8);
+        if let Some(ItemSubject::Issue(issue)) = item.subject.as_mut() {
+            issue.remote_id = Some(rid("test:issue:8"));
+            issue.handle = Some(perch_core::RemoteHandle::new("test-issue-8"));
+            issue.body = "As written".into();
+        }
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        let (_, subject) = ctx.forge_for_item(&item.id).unwrap();
+        let target = comment_target(&ctx, &item.id, subject, &rid("test:issue:8"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.kind, CommentPlace::IssueBody);
+        assert_eq!(target.handle, perch_core::RemoteHandle::new("test-issue-8"));
+
+        let edited = perch_forge::UpdatedDescription {
+            body: "Rewritten".into(),
+            updated_at: None,
+        };
+        rewrite_cached_comment(
+            &ctx,
+            &item.id,
+            &rid("test:issue:8"),
+            CommentPlace::IssueBody,
+            &edited,
+        );
+        assert_eq!(
+            ctx.item(&item.id).unwrap().issue().unwrap().body,
+            "Rewritten"
+        );
     }
 
     /// What GitHub answers `GET /repos/a/b/issues/<number>` with for the
@@ -30002,8 +30394,14 @@ mod tests {
             let item = store_editable_issue(&ctx, 8);
             open_issue_in_slot(&ctx, &item);
 
-            update_remote_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten")
-                .await;
+            update_remote_comment(
+                &ctx,
+                &item.id,
+                &rid("gh:body"),
+                CommentPlace::IssueBody,
+                "Rewritten",
+            )
+            .await;
 
             let events: Vec<Event> = received.try_iter().collect();
             assert!(
@@ -30042,7 +30440,14 @@ mod tests {
         let item = store_editable_issue(&ctx, 8);
         open_issue_in_slot(&ctx, &item);
 
-        update_remote_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
+        update_remote_comment(
+            &ctx,
+            &item.id,
+            &rid("gh:body"),
+            CommentPlace::IssueBody,
+            "Rewritten",
+        )
+        .await;
 
         assert_eq!(
             ctx.item(&item.id).unwrap().issue().unwrap().body,
@@ -30142,12 +30547,18 @@ mod tests {
             body: "fixed".into(),
             updated_at: None,
         };
-        rewrite_cached_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, &fixed);
+        rewrite_cached_comment(
+            &ctx,
+            &item.id,
+            &rid("gh:ic:1"),
+            CommentPlace::Conversation,
+            &fixed,
+        );
         assert_eq!(kept().comments[0].body, "fixed");
         assert!(!ctx.discussion_requests.is_current(&item.id, older_read));
 
         let older_read = ctx.discussion_requests.begin(&item.id);
-        forget_cached_comment(&ctx, &item.id, "IC_1");
+        forget_cached_comment(&ctx, &item.id, &rid("gh:ic:1"));
         assert!(kept().comments.is_empty());
         assert!(!ctx.discussion_requests.is_current(&item.id, older_read));
 
@@ -30210,8 +30621,15 @@ mod tests {
         store_commented_discussion(&ctx, &item);
         open_issue_in_slot(&ctx, &item);
         let older_read = ctx.discussion_requests.begin(&item.id);
-        update_remote_comment(&ctx, &item.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
-        delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
+        update_remote_comment(
+            &ctx,
+            &item.id,
+            &rid("gh:body"),
+            CommentPlace::IssueBody,
+            "Rewritten",
+        )
+        .await;
+        delete_remote_comment(&ctx, &item.id, &rid("gh:ic:1"), CommentPlace::Conversation).await;
         let _: Vec<Event> = received.try_iter().collect();
         stale.store(true, std::sync::atomic::Ordering::SeqCst);
         let read = refresh_open_issue(&ctx, &item.id, item.issue().unwrap(), older_read).await;
@@ -30233,7 +30651,7 @@ mod tests {
             .clone()
             .unwrap();
         assert!(
-            open.1.iter().all(|c| !c.matches_target("IC_1")),
+            open.1.iter().all(|c| !c.matches_target("gh:ic:1")),
             "{:?}",
             open.1
         );
@@ -30272,7 +30690,14 @@ mod tests {
         open_issue_in_slot(&ctx, &item);
         ctx.refreshing.lock().unwrap().insert(item.id.clone());
 
-        update_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
+        update_remote_comment(
+            &ctx,
+            &item.id,
+            &rid("gh:ic:1"),
+            CommentPlace::Conversation,
+            "fixed",
+        )
+        .await;
 
         let asked = paths.lock().unwrap().clone();
         assert!(
@@ -30324,11 +30749,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("the view is not told: {events:?}"))
         };
 
-        update_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
+        update_remote_comment(
+            &ctx,
+            &item.id,
+            &rid("gh:ic:1"),
+            CommentPlace::Conversation,
+            "fixed",
+        )
+        .await;
         assert_eq!(shown()[0].body, "q");
 
-        delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
-        assert_eq!(shown()[0].target_key(), Some("IC_1"));
+        delete_remote_comment(&ctx, &item.id, &rid("gh:ic:1"), CommentPlace::Conversation).await;
+        assert_eq!(shown()[0].target_key(), Some("gh:ic:1"));
     }
 
     /// An edit of a pull request's description, or the deletion of one of
@@ -30363,15 +30795,15 @@ mod tests {
         update_remote_comment(
             &ctx,
             &item.id,
-            "PR_7",
+            &rid("gh:body"),
             CommentPlace::PullRequestBody,
             "New words",
         )
         .await;
         assert_eq!(shown().body, "As written");
 
-        delete_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation).await;
-        assert_eq!(shown().comments[0].target_key(), Some("IC_1"));
+        delete_remote_comment(&ctx, &item.id, &rid("gh:ic:1"), CommentPlace::Conversation).await;
+        assert_eq!(shown().comments[0].target_key(), Some("gh:ic:1"));
     }
 
     /// A question is prompted with the open item's description as the open
@@ -30393,7 +30825,14 @@ mod tests {
 
         let issue = store_editable_issue(&ctx, 8);
         open_issue_in_slot(&ctx, &issue);
-        update_remote_comment(&ctx, &issue.id, "I_8", CommentPlace::IssueBody, "Rewritten").await;
+        update_remote_comment(
+            &ctx,
+            &issue.id,
+            &rid("gh:body"),
+            CommentPlace::IssueBody,
+            "Rewritten",
+        )
+        .await;
         let open = ctx
             .slot
             .lock()
@@ -30411,7 +30850,7 @@ mod tests {
         update_remote_comment(
             &ctx,
             &pull.id,
-            "PR_7",
+            &rid("gh:body"),
             CommentPlace::PullRequestBody,
             "New words",
         )
@@ -30482,7 +30921,7 @@ mod tests {
         assert_eq!(read, Some(true));
         let kept = kept_discussion(&ctx, &item.id).unwrap();
         assert!(
-            kept.comments.iter().any(|c| c.matches_target("IC_2")),
+            kept.comments.iter().any(|c| c.matches_target("gh:ic:2")),
             "{:?}",
             kept.comments
         );
@@ -30537,7 +30976,7 @@ mod tests {
             .is_current(&item.id, refresh_under_way));
         let kept = kept_discussion(&ctx, &item.id).unwrap();
         assert!(
-            kept.comments.iter().any(|c| c.matches_target("IC_2")),
+            kept.comments.iter().any(|c| c.matches_target("gh:ic:2")),
             "{:?}",
             kept.comments
         );
@@ -30547,7 +30986,10 @@ mod tests {
             _ => None,
         });
         let shown = shown.unwrap_or_else(|| panic!("the view is not told: {events:?}"));
-        assert!(shown.iter().any(|c| c.matches_target("IC_2")), "{shown:?}");
+        assert!(
+            shown.iter().any(|c| c.matches_target("gh:ic:2")),
+            "{shown:?}"
+        );
     }
 
     /// A comment posted on an issue with no conversation kept is read
@@ -30595,7 +31037,7 @@ mod tests {
         );
         let kept = kept_discussion(&ctx, &item.id).unwrap();
         assert!(
-            kept.comments.iter().any(|c| c.matches_target("IC_2")),
+            kept.comments.iter().any(|c| c.matches_target("gh:ic:2")),
             "{:?}",
             kept.comments
         );
@@ -30627,14 +31069,21 @@ mod tests {
         let (ctx, received) = ctx(dir.path(), &base, &[]);
         let has_the_post = |item: &Item| {
             let kept = kept_discussion(&ctx, &item.id).unwrap();
-            kept.comments.iter().any(|c| c.matches_target("IC_2"))
+            kept.comments.iter().any(|c| c.matches_target("gh:ic:2"))
         };
 
         let pull = store_pull(&ctx, 7);
         store_commented_discussion(&ctx, &pull);
         open_in_slot(&ctx, &pull);
         let older_read = ctx.discussion_requests.begin(&pull.id);
-        set_reaction(&ctx, &pull.id, "IC_1", ReactionKind::ThumbsUp, true).await;
+        set_reaction(
+            &ctx,
+            &pull.id,
+            &rid("gh:ic:1"),
+            ReactionKind::ThumbsUp,
+            true,
+        )
+        .await;
         let read = fetch_discussion(&ctx, &pull.id, pull.pull_request().unwrap(), older_read).await;
         assert!(read);
         assert!(has_the_post(&pull));
@@ -30644,7 +31093,14 @@ mod tests {
         open_issue_in_slot(&ctx, &issue);
         let _: Vec<Event> = received.try_iter().collect();
         let older_read = ctx.discussion_requests.begin(&issue.id);
-        set_reaction(&ctx, &issue.id, "IC_1", ReactionKind::ThumbsUp, true).await;
+        set_reaction(
+            &ctx,
+            &issue.id,
+            &rid("gh:ic:1"),
+            ReactionKind::ThumbsUp,
+            true,
+        )
+        .await;
         let read = refresh_open_issue(&ctx, &issue.id, issue.issue().unwrap(), older_read).await;
         assert_eq!(read, Some(true));
         assert!(has_the_post(&issue));
@@ -30652,7 +31108,7 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                Event::IssueComments { comments, .. } if comments.iter().any(|c| c.matches_target("IC_2"))
+                Event::IssueComments { comments, .. } if comments.iter().any(|c| c.matches_target("gh:ic:2"))
             )),
             "{events:?}"
         );
@@ -30708,7 +31164,13 @@ mod tests {
             body: "fixed".into(),
             updated_at: None,
         };
-        rewrite_cached_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, &fixed);
+        rewrite_cached_comment(
+            &ctx,
+            &item.id,
+            &rid("gh:ic:1"),
+            CommentPlace::Conversation,
+            &fixed,
+        );
         answer.send(()).unwrap();
         refresh.await.unwrap();
 
@@ -30770,7 +31232,7 @@ mod tests {
         .unwrap();
         let mut review = Review {
             viewer_can_update: false,
-            remote_id: None,
+            remote_id: Some(rid("gh:rev:9")),
             handle: None,
             reactions: Default::default(),
             id: 9,
@@ -31844,9 +32306,11 @@ while True:
     fn store_commented_discussion(ctx: &Ctx, item: &Item) {
         let handle = match &item.subject {
             Some(ItemSubject::PullRequest(pr)) => Some(format!("PR_{}", pr.number)),
-            Some(ItemSubject::Issue(issue)) => {
-                (!issue.node_id.is_empty()).then(|| issue.node_id.clone())
-            }
+            Some(ItemSubject::Issue(issue)) => issue
+                .handle
+                .as_ref()
+                .map(|h| h.as_str().to_owned())
+                .filter(|h| !h.is_empty()),
             _ => None,
         };
         let discussion = perch_core::Discussion {
@@ -34121,6 +34585,9 @@ read eof || true
                 id: 31,
                 remote_id: Some(perch_core::RemoteId::new("gh:rc:31")),
                 handle: Some(perch_core::RemoteHandle::new("PRRC_31")),
+                // As GitHub's REST API, read without the threads' state,
+                // names what a reply to the thread goes by.
+                reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:31")),
                 pull_request_review_id: Some(9),
                 in_reply_to_id: None,
                 user: "rohan".into(),
@@ -34528,7 +34995,14 @@ read eof || true
         open_in_slot(&ctx, &item);
         let older_read = ctx.discussion_requests.begin(&item.id);
 
-        set_reaction(&ctx, &item.id, "IC_1", ReactionKind::ThumbsUp, true).await;
+        set_reaction(
+            &ctx,
+            &item.id,
+            &rid("gh:ic:1"),
+            ReactionKind::ThumbsUp,
+            true,
+        )
+        .await;
 
         assert_eq!(paths.lock().unwrap().as_slice(), ["/graphql"]);
         let events: Vec<Event> = received.try_iter().collect();
@@ -34539,11 +35013,11 @@ read eof || true
                 &events[..],
                 [
                     Event::CommentThreads { item_id: threads_item, .. },
-                    Event::ReactionsUpdated { item_id, node_id, kind: ReactionKind::ThumbsUp, reactions },
+                    Event::ReactionsUpdated { item_id, target, kind: ReactionKind::ThumbsUp, reactions },
                 ]
                     if threads_item == &item.id
                         && item_id == &item.id
-                        && node_id == "IC_1"
+                        && target.as_str() == "gh:ic:1"
                         && reactions.count(ReactionKind::ThumbsUp) == 2
                         && reactions.viewer_reacted(ReactionKind::ThumbsUp)
                         && reactions.groups.len() == 1
@@ -34749,7 +35223,7 @@ read eof || true
                 perch_core::RemoteThread {
                     id: id.clone(),
                     root_comment_id: id,
-                    reply_handle: perch_core::RemoteHandle::new("gh:rc:reply"),
+                    reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:reply")),
                     remote_state: Some(perch_core::ThreadRemoteState {
                         resolve_handle: resolve_handle.map(perch_core::RemoteHandle::new),
                         outdated: false,
@@ -34789,6 +35263,7 @@ read eof || true
         assert_eq!(
             resolved_in(&thread(Some(31), Some("PRRT_31"), true), false, "resolve"),
             Ok(ResolvedIn::Remote {
+                id: perch_core::RemoteId::new("gh:rc:31"),
                 handle: perch_core::RemoteHandle::new("PRRT_31")
             })
         );
@@ -34963,6 +35438,829 @@ read eof || true
             "{events:?}"
         );
         assert_eq!(threads_of(&ctx, &item), before);
+    }
+
+    /// GitHub's thread rooted at comment 31, kept as schema 47 leaves a
+    /// row an older build wrote: its ids, and no handle to act on it by.
+    fn store_thread_without_handles(ctx: &Ctx, item: &Item) -> String {
+        let id = perch_core::RemoteId::new("gh:rc:31");
+        let row = perch_core::comments::remote_row_id(&item.id, &id);
+        let at: Timestamp = "2026-09-20T18:00:00Z".parse().unwrap();
+        let kept = CommentThread {
+            id: row.clone(),
+            worktree_id: item.id.clone(),
+            origin: ThreadOrigin::Remote,
+            remote: Some(perch_core::RemoteThread {
+                id: id.clone(),
+                root_comment_id: id.clone(),
+                reply_handle: None,
+                remote_state: None,
+            }),
+            anchor: Some(lines(41, 41)),
+            outdated: false,
+            resolved: false,
+            can_resolve: false,
+            created_at: at,
+            messages: vec![CommentMessage {
+                id: row.clone(),
+                thread_id: row.clone(),
+                origin: ThreadOrigin::Remote,
+                author: Author::RemoteUser("rohan".into()),
+                body: "epoch".into(),
+                created_at: at,
+                run: None,
+                remote_id: Some(id),
+                handle: None,
+                html_url: None,
+                diff_hunk: None,
+                reactions: Default::default(),
+            }],
+        };
+        ctx.with_cache(|c| c.insert_comment_thread(&kept))
+            .unwrap()
+            .unwrap();
+        row
+    }
+
+    /// GitHub's answer to the review threads query: the thread rooted at
+    /// comment 31, which the reader may resolve, as `PRRT_31`.
+    const REVIEW_THREAD_31: &str = r#"{"data":{"repository":{"pull_request":{"review_threads":{
+        "page_info":{"has_next_page":false,"end_cursor":null},
+        "nodes":[{"id":"PRRT_31","is_resolved":false,"is_outdated":false,
+                  "viewer_can_resolve":true,"viewer_can_unresolve":false,
+                  "comments":{"nodes":[{"database_id":31}]}}]}}}}}"#;
+
+    /// A thread kept without its reply handle is never replied to by its
+    /// id: the item's discussion is read again first, which gives the
+    /// thread the handle GitHub's read carries, and the reply goes under it.
+    #[tokio::test]
+    async fn a_reply_under_a_thread_kept_without_its_handle_reads_the_item_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = review_comment_json(31, None, "rohan", "epoch");
+        let reply = review_comment_json(602, Some(31), "chris", "I will fix it");
+        let before = format!("[{root}]");
+        let after = format!("[{root},{reply}]");
+        let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let seen = asked.clone();
+        let (base, _) = serve_by_body(move |method, path, _, body| {
+            let path = path.split('?').next().unwrap_or(path).to_string();
+            let mut log = seen.lock().unwrap();
+            let posted = log
+                .iter()
+                .any(|(m, p)| m == "POST" && p == "/repos/a/b/pulls/7/comments");
+            log.push((method.to_string(), path.clone()));
+            drop(log);
+            match (method, path.as_str()) {
+                ("GET", "/repos/a/b/pulls/7") => ("200 OK", PULL_7.to_string()),
+                ("POST", "/graphql") if body.contains("reviewThreads") => {
+                    ("200 OK", REVIEW_THREAD_31.to_string())
+                }
+                ("POST", "/repos/a/b/pulls/7/comments") => {
+                    let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(sent["in_reply_to"], 31, "{body}");
+                    ("201 Created", reply.clone())
+                }
+                ("GET", "/repos/a/b/pulls/7/comments") => (
+                    "200 OK",
+                    if posted {
+                        after.clone()
+                    } else {
+                        before.clone()
+                    },
+                ),
+                ("GET", _) => ("200 OK", "[]".to_string()),
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        let row = store_thread_without_handles(&ctx, &item);
+        open_in_slot_at(&ctx, &item, "h7");
+
+        reply_to_thread(&ctx, &item.id, 4, &row, "I will fix it").await;
+
+        let asked = asked.lock().unwrap().clone();
+        let read = asked
+            .iter()
+            .position(|(m, p)| m == "GET" && p == "/repos/a/b/pulls/7/comments")
+            .expect("the discussion is read again");
+        let posted = asked
+            .iter()
+            .position(|(m, p)| m == "POST" && p == "/repos/a/b/pulls/7/comments")
+            .expect("the reply posts");
+        assert!(read < posted, "{asked:?}");
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ReplyPosted {
+                    token: 4,
+                    result: Ok(()),
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        let threads = threads_of(&ctx, &item);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, row);
+        assert_eq!(
+            threads[0].remote.as_ref().unwrap().reply_handle,
+            Some(perch_core::RemoteHandle::new("PRRT_31")),
+            "the handle GitHub's read gave"
+        );
+        assert!(threads[0].messages.iter().any(|m| m.author == Author::User
+            && m.remote_id.as_ref().map(|r| r.as_str()) == Some("gh:rc:602")));
+    }
+
+    /// When the item cannot be read again, a thread kept without its handle
+    /// still has none: the reply fails saying the read did not go through,
+    /// and nothing is asked of GitHub's thread.
+    #[tokio::test]
+    async fn a_reply_under_a_thread_still_without_a_handle_fails_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let (base, _) = serve_by_method(move |method, path, _| {
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            match method {
+                "POST" => ("201 Created", "{}".to_string()),
+                _ => ("500 Internal Server Error", "{}".to_string()),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        let row = store_thread_without_handles(&ctx, &item);
+
+        reply_to_thread(&ctx, &item.id, 5, &row, "I will fix it").await;
+
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|r| r.starts_with("GET ")),
+            "the discussion is read again: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|r| r.starts_with("POST ")),
+            "nothing is posted: {asked:?}"
+        );
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ReplyPosted { token: 5, result: Err(message), .. }
+                    if message.contains("could not read the item again")
+            )),
+            "{events:?}"
+        );
+        assert_eq!(
+            threads_of(&ctx, &item)[0]
+                .remote
+                .as_ref()
+                .unwrap()
+                .reply_handle,
+            None
+        );
+    }
+
+    /// A comment or a description kept without its handle is looked up again
+    /// after a read, and is an error, not its id, when the item cannot be
+    /// read again for one: the error says the read did not go through.
+    #[tokio::test]
+    async fn a_target_kept_without_its_handle_is_an_error_when_the_item_cannot_be_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        // The reads again go to a GitHub that fails them, not to `nowhere()`:
+        // a refused read is retried for a while, and by then the port
+        // `nowhere()` let go of can belong to another test's server.
+        let (base, paths) = serve("500 Internal Server Error", "{}");
+        let (ctx, _) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_commented_discussion(&ctx, &item);
+        let (_, subject) = ctx.forge_for_item(&item.id).unwrap();
+        let found = comment_target(&ctx, &item.id, subject.clone(), &rid("gh:ic:1"), None).await;
+        assert_eq!(found.unwrap().unwrap().handle.as_str(), "IC_1");
+        assert!(
+            paths.lock().unwrap().is_empty(),
+            "a kept handle reads nothing"
+        );
+
+        let edit = |discussion: &mut perch_core::Discussion| {
+            discussion.comments[0].handle = None;
+            true
+        };
+        edit_kept_discussion(&ctx, &item.id, "test", edit).unwrap();
+        let found = comment_target(&ctx, &item.id, subject.clone(), &rid("gh:ic:1"), None).await;
+        assert!(
+            found
+                .as_ref()
+                .is_err_and(|message| message.contains("could not read the item again")),
+            "{found:?}"
+        );
+        assert!(
+            paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/repos/a/b/")),
+            "the item is read again: {:?}",
+            paths.lock().unwrap()
+        );
+        assert_eq!(
+            comment_target(&ctx, &item.id, subject, &rid("gh:ic:2"), None).await,
+            Ok(None),
+            "nothing has that id"
+        );
+
+        let mut issue = store_issue(&ctx, 8);
+        if let Some(ItemSubject::Issue(kept)) = issue.subject.as_mut() {
+            kept.remote_id = Some(rid("gh:body"));
+        }
+        ctx.with_cache(|c| c.update_item(&issue)).unwrap().unwrap();
+        let (_, subject) = ctx.forge_for_item(&issue.id).unwrap();
+        paths.lock().unwrap().clear();
+        let found = comment_target(&ctx, &issue.id, subject, &rid("gh:body"), None).await;
+        assert!(
+            found
+                .as_ref()
+                .is_err_and(|message| message.contains("could not read the item again")),
+            "{found:?}"
+        );
+        assert!(
+            paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/repos/a/b/issues/8")),
+            "the issue is read again: {:?}",
+            paths.lock().unwrap()
+        );
+    }
+
+    /// A read again that goes through but gives a comment no handle either
+    /// leaves it an error, not its id, that says so.
+    #[tokio::test]
+    async fn a_target_a_read_again_gives_no_handle_is_an_error_that_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        // GitHub lists comment 1 without its node.
+        let mut comment: serde_json::Value =
+            serde_json::from_str(&issue_comment_json(1, "q")).unwrap();
+        comment.as_object_mut().unwrap().remove("node_id");
+        let comments = format!("[{comment}]");
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let (base, _) = serve_by_method(move |method, path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            match (method, path) {
+                ("GET", "/repos/a/b/pulls/7") => ("200 OK", PULL_7.to_string()),
+                ("GET", "/repos/a/b/issues/7/comments") => ("200 OK", comments.clone()),
+                ("GET", _) => ("200 OK", "[]".to_string()),
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, _) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_commented_discussion(&ctx, &item);
+        let edit = |discussion: &mut perch_core::Discussion| {
+            discussion.comments[0].handle = None;
+            true
+        };
+        edit_kept_discussion(&ctx, &item.id, "test", edit).unwrap();
+        let (_, subject) = ctx.forge_for_item(&item.id).unwrap();
+
+        let found = comment_target(&ctx, &item.id, subject, &rid("gh:ic:1"), None).await;
+
+        assert!(
+            found
+                .as_ref()
+                .is_err_and(|message| message.contains("even after reading the item again")),
+            "{found:?}"
+        );
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r == "GET /repos/a/b/issues/7/comments"),
+            "the item is read again: {:?}",
+            asked.lock().unwrap()
+        );
+    }
+
+    /// With no forge for the item, as when Perch is offline, a row kept
+    /// without its handle is not read again, as there is nothing to read it
+    /// through: acting on it is an error that says Perch is offline, and
+    /// nothing is asked. Resolving a thread kept without its resolve handle,
+    /// which looks for the handle before it looks for the forge, says so
+    /// too.
+    #[tokio::test]
+    async fn a_row_kept_without_its_handle_is_an_offline_error_and_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, paths) = serve("500 Internal Server Error", "{}");
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_commented_discussion(&ctx, &item);
+        let edit = |discussion: &mut perch_core::Discussion| {
+            discussion.comments[0].handle = None;
+            true
+        };
+        edit_kept_discussion(&ctx, &item.id, "test", edit).unwrap();
+        let (_, subject) = ctx.forge_for_item(&item.id).unwrap();
+        open_in_slot(&ctx, &item);
+        // No forge is built for the item's repository, as without a token.
+        ctx.forges.write().unwrap().registry = Arc::new(perch_forge::ForgeRegistry::default());
+        assert!(ctx.forge_for_item(&item.id).is_none());
+
+        let found = comment_target(&ctx, &item.id, subject, &rid("gh:ic:1"), None).await;
+
+        assert!(
+            found
+                .as_ref()
+                .is_err_and(|message| message.contains("offline")),
+            "{found:?}"
+        );
+
+        store_thread_without_resolve_handle(&ctx, &item);
+        let row = threads_of(&ctx, &item)[0].id.clone();
+        received.try_iter().for_each(drop);
+
+        resolve_thread(&ctx, &item.id, &row, true).await;
+
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice(m) if m.contains("Could not resolve the thread")
+                    && m.contains("offline")
+            )),
+            "{events:?}"
+        );
+        let kept = threads_of(&ctx, &item);
+        assert!(!kept[0].resolved);
+        assert!(kept[0].lacks_resolve_handle());
+        assert!(
+            paths.lock().unwrap().is_empty(),
+            "the forge was not asked: {:?}",
+            paths.lock().unwrap()
+        );
+    }
+
+    /// A comment kept without its handle takes the one a read again gives
+    /// it, and so does an issue's description; neither is acted on by its id.
+    #[tokio::test]
+    async fn a_target_kept_without_its_handle_takes_the_one_a_read_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let (base, _) = serve_by_method(move |method, path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            match (method, path) {
+                ("GET", "/repos/a/b/pulls/7") => ("200 OK", PULL_7.to_string()),
+                ("GET", "/repos/a/b/issues/7/comments") => {
+                    ("200 OK", format!("[{}]", issue_comment_json(1, "q")))
+                }
+                ("GET", "/repos/a/b/issues/8") => ("200 OK", editable_issue_json(8)),
+                ("GET", _) => ("200 OK", "[]".to_string()),
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, _) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_commented_discussion(&ctx, &item);
+        let edit = |discussion: &mut perch_core::Discussion| {
+            discussion.comments[0].handle = None;
+            true
+        };
+        edit_kept_discussion(&ctx, &item.id, "test", edit).unwrap();
+        let (_, subject) = ctx.forge_for_item(&item.id).unwrap();
+
+        let found = comment_target(&ctx, &item.id, subject, &rid("gh:ic:1"), None).await;
+
+        assert_eq!(found.unwrap().unwrap().handle.as_str(), "IC_1");
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r == "GET /repos/a/b/issues/7/comments"),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+
+        let mut issue = store_issue(&ctx, 8);
+        if let Some(ItemSubject::Issue(kept)) = issue.subject.as_mut() {
+            kept.remote_id = Some(rid("gh:body"));
+        }
+        ctx.with_cache(|c| c.update_item(&issue)).unwrap().unwrap();
+        let (_, subject) = ctx.forge_for_item(&issue.id).unwrap();
+
+        let found = comment_target(&ctx, &issue.id, subject, &rid("gh:body"), None).await;
+
+        let found = found.unwrap().unwrap();
+        assert_eq!(found.kind, CommentPlace::IssueBody);
+        assert_eq!(found.handle.as_str(), "I_8");
+        assert!(asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r == "GET /repos/a/b/issues/8"));
+    }
+
+    /// rohan's thread on `src/x.rs:41`, which GitHub lets the reader
+    /// resolve, kept as schema 47 leaves one: GitHub's word on it, and no
+    /// handle to resolve it by.
+    fn store_thread_without_resolve_handle(ctx: &Ctx, item: &Item) {
+        store_line_commented_discussion(ctx, item);
+        ctx.with_cache(|c| {
+            let mut kept = c.load_discussion(&item.id).unwrap().unwrap().1;
+            kept.review_threads = vec![perch_core::ReviewThreadState {
+                remote_id: Some(perch_core::RemoteId::new("gh:rc:31")),
+                handle: None,
+                root_comment_id: 31,
+                note_ids: Vec::new(),
+                resolved: false,
+                outdated: false,
+                can_resolve: true,
+            }];
+            c.store_discussion(&item.id, &kept)
+        })
+        .unwrap()
+        .unwrap();
+        let kept = threads_of(ctx, item);
+        assert!(kept[0].lacks_resolve_handle(), "{kept:?}");
+    }
+
+    /// A GitHub for a thread kept without its resolve handle: pull request
+    /// 7 with comment 31, GitHub's review threads when `threads` (otherwise
+    /// a read over REST alone), a file to commit a suggestion over, and
+    /// resolving. What was asked is written down in order, the GraphQL ones
+    /// by what they ask.
+    fn serve_thread_to_resolve(threads: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listed = format!("[{}]", review_comment_json(31, None, "rohan", "epoch"));
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let (base, _) = serve_by_body(move |method, path, _, body| {
+            let path = path.split('?').next().unwrap_or(path);
+            let (asked, answer) = match (method, path) {
+                ("GET", "/repos/a/b/pulls/7") => (None, ("200 OK", PULL_7.to_string())),
+                ("GET", "/repos/a/b/pulls/7/comments") => (None, ("200 OK", listed.clone())),
+                ("GET", _) => (None, ("200 OK", "[]".to_string())),
+                ("POST", "/graphql") if body.contains("reviewThreads") => (
+                    Some("review threads".to_string()),
+                    if threads {
+                        ("200 OK", REVIEW_THREAD_31.to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    },
+                ),
+                ("POST", "/graphql") if body.contains("resolveReviewThread") => {
+                    let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                    (
+                        Some(format!("resolve {}", sent["variables"]["thread"])),
+                        (
+                            "200 OK",
+                            r#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#
+                                .to_string(),
+                        ),
+                    )
+                }
+                ("POST", "/graphql") if body.contains("object(expression") => (
+                    Some("read the file".to_string()),
+                    (
+                        "200 OK",
+                        r#"{"data":{"repository":{"object":{"text":"a\nb\nc\n","isBinary":false,"isTruncated":false}}}}"#.to_string(),
+                    ),
+                ),
+                ("POST", "/graphql") if body.contains("createCommitOnBranch") => (
+                    Some("commit".to_string()),
+                    (
+                        "200 OK",
+                        r#"{"data":{"createCommitOnBranch":{"commit":{"oid":"c8"}}}}"#.to_string(),
+                    ),
+                ),
+                _ => (None, ("404 Not Found", "{}".to_string())),
+            };
+            seen.lock()
+                .unwrap()
+                .push(asked.unwrap_or_else(|| format!("{method} {path}")));
+            answer
+        });
+        (base, asked)
+    }
+
+    /// Resolving a thread kept without its resolve handle reads the item
+    /// again first, and resolves it by the handle that read gives.
+    #[tokio::test]
+    async fn a_resolve_of_a_thread_kept_without_its_handle_reads_the_item_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, asked) = serve_thread_to_resolve(true);
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_thread_without_resolve_handle(&ctx, &item);
+        let row = threads_of(&ctx, &item)[0].id.clone();
+        open_in_slot(&ctx, &item);
+
+        resolve_thread(&ctx, &item.id, &row, true).await;
+
+        let asked = asked.lock().unwrap().clone();
+        let read = asked
+            .iter()
+            .position(|r| r == "review threads")
+            .expect("the item is read again");
+        let resolved = asked
+            .iter()
+            .position(|r| r == r#"resolve "PRRT_31""#)
+            .expect("resolved by the handle the read gave");
+        assert!(read < resolved, "{asked:?}");
+        assert!(threads_of(&ctx, &item)[0].resolved);
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::ThreadResolveSettled { thread_id, .. } if thread_id == &row)
+            ),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Notice(_))),
+            "{events:?}"
+        );
+    }
+
+    /// A read again that gives the thread no resolve handle, as one over
+    /// GitHub's REST API alone does not, leaves it unresolved, says so, and
+    /// asks GitHub nothing of the thread.
+    #[tokio::test]
+    async fn a_resolve_a_read_gives_no_handle_for_fails_clearly_and_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, asked) = serve_thread_to_resolve(false);
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_thread_without_resolve_handle(&ctx, &item);
+        let row = threads_of(&ctx, &item)[0].id.clone();
+        open_in_slot(&ctx, &item);
+
+        resolve_thread(&ctx, &item.id, &row, true).await;
+
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|r| r == "GET /repos/a/b/pulls/7/comments"),
+            "the item is read again: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|r| r.starts_with("resolve ")),
+            "{asked:?}"
+        );
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::ThreadResolveSettled { thread_id, .. } if thread_id == &row)
+            ),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice(m) if m.contains("Could not resolve the thread")
+                    && m.contains("even after reading the item again")
+            )),
+            "{events:?}"
+        );
+        let kept = threads_of(&ctx, &item);
+        assert!(!kept[0].resolved);
+        assert!(kept[0].lacks_resolve_handle());
+    }
+
+    /// Committing a suggestion resolves its thread even when the thread
+    /// was kept without its resolve handle: the item is read again for it.
+    #[tokio::test]
+    async fn a_suggestion_resolves_a_thread_kept_without_its_resolve_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, asked) = serve_thread_to_resolve(true);
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        store_thread_without_resolve_handle(&ctx, &item);
+        let row = threads_of(&ctx, &item)[0].id.clone();
+        let commit = crate::review::suggestion::Commit {
+            thread_id: row.clone(),
+            path: "src/x.rs".into(),
+            original: crate::review::suggestion::Original {
+                first: 2,
+                lines: vec!["b".into()],
+            },
+            lines: vec!["B".into()],
+            headline: "Update src/x.rs".into(),
+            body: String::new(),
+        };
+
+        commit_suggestion(&ctx, &item.id, 5, commit).await;
+
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            matches!(
+                events.first(),
+                Some(Event::SuggestionCommitted { token: 5, thread_id, result: Ok(true), .. }) if thread_id == &row
+            ),
+            "{events:?}"
+        );
+        let asked = asked.lock().unwrap().clone();
+        let committed = asked.iter().position(|r| r == "commit").expect("commits");
+        let read = asked
+            .iter()
+            .position(|r| r == "review threads")
+            .expect("the item is read again");
+        let resolved = asked
+            .iter()
+            .position(|r| r == r#"resolve "PRRT_31""#)
+            .expect("the thread is resolved");
+        assert!(committed < read && read < resolved, "{asked:?}");
+        assert!(threads_of(&ctx, &item)[0].resolved);
+    }
+
+    /// A reply draft under a thread kept without its reply handle: the
+    /// submission reads the item again before it holds the discussion, and
+    /// the reply goes under the handle that read gives.
+    #[tokio::test]
+    async fn a_submission_reads_the_item_again_for_a_reply_drafts_thread_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = review_comment_json(31, None, "rohan", "epoch");
+        let reply = review_comment_json(602, Some(31), "chris", "I will fix it");
+        let before = format!("[{root}]");
+        let after = format!("[{root},{reply}]");
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let (base, _) = serve_by_body(move |method, path, _, body| {
+            let path = path.split('?').next().unwrap_or(path);
+            let mut log = seen.lock().unwrap();
+            let posted = log.iter().any(|r| r == "POST /repos/a/b/pulls/7/comments");
+            log.push(format!("{method} {path}"));
+            drop(log);
+            match (method, path) {
+                ("GET", "/repos/a/b/pulls/7") => ("200 OK", PULL_7.to_string()),
+                ("POST", "/graphql") if body.contains("reviewThreads") => {
+                    ("200 OK", REVIEW_THREAD_31.to_string())
+                }
+                ("POST", "/repos/a/b/pulls/7/comments") => {
+                    let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(sent["in_reply_to"], 31, "{body}");
+                    ("201 Created", reply.clone())
+                }
+                ("GET", "/repos/a/b/pulls/7/comments") => (
+                    "200 OK",
+                    if posted {
+                        after.clone()
+                    } else {
+                        before.clone()
+                    },
+                ),
+                ("GET", _) => ("200 OK", "[]".to_string()),
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        let row = store_thread_without_handles(&ctx, &item);
+        open_in_slot_at(&ctx, &item, "h7");
+        let draft = CommentMessage {
+            id: "d1".into(),
+            thread_id: row.clone(),
+            origin: ThreadOrigin::Remote,
+            author: Author::User,
+            body: "I will fix it".into(),
+            created_at: "2026-09-20T12:00:00Z".parse().unwrap(),
+            run: None,
+            remote_id: None,
+            handle: None,
+            html_url: None,
+            diff_hunk: None,
+            reactions: Default::default(),
+        };
+        ctx.with_cache(|c| c.insert_draft(&draft)).unwrap().unwrap();
+
+        let submitted = submit_open_pull_request_review(
+            &ctx,
+            1,
+            &item.id,
+            &"a/b".parse().unwrap(),
+            7,
+            "h7",
+            "",
+            PullReviewEvent::Comment,
+        )
+        .await;
+
+        assert!(submitted);
+        let asked = asked.lock().unwrap().clone();
+        let read = asked
+            .iter()
+            .position(|r| r == "GET /repos/a/b/pulls/7/comments")
+            .expect("the item is read again");
+        let posted = asked
+            .iter()
+            .position(|r| r == "POST /repos/a/b/pulls/7/comments")
+            .expect("the reply posts");
+        assert!(read < posted, "{asked:?}");
+        let events: Vec<Event> = received.try_iter().collect();
+        let outcome = events.iter().find_map(|e| match e {
+            Event::PullRequestReviewSubmitted { posted, failed, .. } => {
+                Some((*posted, failed.len()))
+            }
+            _ => None,
+        });
+        assert_eq!(outcome, Some((1, 0)), "{events:?}");
+        assert!(ctx
+            .with_cache(|c| c.load_drafts(&item.id))
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        let threads = threads_of(&ctx, &item);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(
+            threads[0].remote.as_ref().unwrap().reply_handle,
+            Some(perch_core::RemoteHandle::new("PRRT_31"))
+        );
+    }
+
+    /// When the submission cannot read the item again, a reply draft under
+    /// a thread kept without its handle stays a draft and says why, and
+    /// nothing is posted under the thread.
+    #[tokio::test]
+    async fn a_reply_draft_whose_thread_still_has_no_handle_stays_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let (base, _) = serve_by_method(move |method, path, _| {
+            let path = path.split('?').next().unwrap_or(path);
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            match (method, path) {
+                ("GET", "/repos/a/b/pulls/7") => ("200 OK", PULL_7.to_string()),
+                ("GET", _) => ("500 Internal Server Error", "{}".to_string()),
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &[]);
+        let item = store_pull(&ctx, 7);
+        let row = store_thread_without_handles(&ctx, &item);
+        open_in_slot_at(&ctx, &item, "h7");
+        let draft = CommentMessage {
+            id: "d1".into(),
+            thread_id: row,
+            origin: ThreadOrigin::Remote,
+            author: Author::User,
+            body: "I will fix it".into(),
+            created_at: "2026-09-20T12:00:00Z".parse().unwrap(),
+            run: None,
+            remote_id: None,
+            handle: None,
+            html_url: None,
+            diff_hunk: None,
+            reactions: Default::default(),
+        };
+        ctx.with_cache(|c| c.insert_draft(&draft)).unwrap().unwrap();
+
+        submit_open_pull_request_review(
+            &ctx,
+            1,
+            &item.id,
+            &"a/b".parse().unwrap(),
+            7,
+            "h7",
+            "",
+            PullReviewEvent::Comment,
+        )
+        .await;
+
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|r| r == "GET /repos/a/b/pulls/7/comments"),
+            "the item is read again: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|r| r.starts_with("POST /repos/")),
+            "nothing is posted: {asked:?}"
+        );
+        let events: Vec<Event> = received.try_iter().collect();
+        let failed = events.iter().find_map(|e| match e {
+            Event::PullRequestReviewSubmitted { posted, failed, .. } => {
+                Some((*posted, failed.clone()))
+            }
+            _ => None,
+        });
+        assert!(
+            matches!(
+                &failed,
+                Some((0, failed)) if failed.len() == 1
+                    && failed[0].0 == "d1"
+                    && failed[0].1.contains("no id or handle")
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            ctx.with_cache(|c| c.load_drafts(&item.id))
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -35334,15 +36632,15 @@ read eof || true
         store_commented_discussion(&ctx, &item);
         open_in_slot(&ctx, &item);
 
-        set_reaction(&ctx, &item.id, "IC_1", ReactionKind::Heart, false).await;
+        set_reaction(&ctx, &item.id, &rid("gh:ic:1"), ReactionKind::Heart, false).await;
 
         let events: Vec<Event> = received.try_iter().collect();
         assert!(
             matches!(
                 &events[..],
-                [Event::ReactionFailed { item_id, node_id, kind: ReactionKind::Heart, add: false }, Event::Notice(message)]
+                [Event::ReactionFailed { item_id, target, kind: ReactionKind::Heart, add: false }, Event::Notice(message)]
                     if item_id == &item.id
-                        && node_id == "IC_1"
+                        && target.as_str() == "gh:ic:1"
                         && message.contains("take back")
                         && message.contains("not accessible")
             ),
@@ -35374,7 +36672,7 @@ read eof || true
         .unwrap()
         .unwrap();
 
-        set_reaction(&ctx, &item.id, "IC_1", ReactionKind::Rocket, false).await;
+        set_reaction(&ctx, &item.id, &rid("gh:ic:1"), ReactionKind::Rocket, false).await;
 
         assert!(received.try_iter().next().is_none(), "nobody is looking");
         let kept = ctx
@@ -35851,7 +37149,14 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (base, asked) = plus_one_graphql("UNSUBSCRIBED", SUBSCRIBED);
         let (ctx, received) = ctx(dir.path(), &base, &[]);
-        feedback::plus_one(&ctx, 57, "I_57", true).await;
+        feedback::plus_one(
+            &ctx,
+            57,
+            &rid("gh:body"),
+            &perch_core::RemoteHandle::new("I_57"),
+            true,
+        )
+        .await;
         assert_eq!(
             asked.lock().unwrap().clone(),
             ["react", "read", "subscribe"]
@@ -35879,7 +37184,14 @@ read eof || true
         let dir = tempfile::tempdir().unwrap();
         let (base, asked) = plus_one_graphql("IGNORED", SUBSCRIBED);
         let (ctx, received) = ctx(dir.path(), &base, &[]);
-        feedback::plus_one(&ctx, 57, "I_57", true).await;
+        feedback::plus_one(
+            &ctx,
+            57,
+            &rid("gh:body"),
+            &perch_core::RemoteHandle::new("I_57"),
+            true,
+        )
+        .await;
         assert_eq!(asked.lock().unwrap().clone(), ["react", "read"]);
         let events: Vec<Event> = received.try_iter().collect();
         assert!(events.iter().any(|e| matches!(
@@ -35904,7 +37216,14 @@ read eof || true
             r#"{"errors":[{"message":"Resource not accessible"}]}"#,
         );
         let (ctx, received) = ctx(dir.path(), &base, &[]);
-        feedback::plus_one(&ctx, 57, "I_57", false).await;
+        feedback::plus_one(
+            &ctx,
+            57,
+            &rid("gh:body"),
+            &perch_core::RemoteHandle::new("I_57"),
+            false,
+        )
+        .await;
         assert_eq!(asked.lock().unwrap().clone(), ["read", "subscribe"]);
         let events: Vec<Event> = received.try_iter().collect();
         let outcome = events.iter().find_map(|e| match e {
@@ -36393,15 +37712,26 @@ read eof || true
         store_commented_discussion(&ctx, &issue);
         open_issue_in_slot(&ctx, &issue);
         post_issue_comment(&ctx, &issue.id, 9, "Thanks").await;
+        // The adapter keeps the bare receipt as the row it created, so the
+        // comment settles with its own number and identity, and the engine
+        // reads no number out of either.
+        let remote_id = perch_core::RemoteId::new("gh:ic:920");
         assert!(received.try_iter().any(|e| matches!(e,
             Event::IssueCommentPosted { token: 9, result: Ok(comment), .. }
-                if comment.id == 920 && comment.body == "Thanks"
+                if comment.id == 920
+                    && comment.remote_id.as_ref() == Some(&remote_id)
+                    && comment.handle == Some(perch_core::RemoteHandle::new("IC_920"))
+                    && comment.body == "Thanks"
         )));
-        assert!(kept_discussion(&ctx, &issue.id)
-            .unwrap()
-            .comments
-            .iter()
-            .any(|c| c.id == 920));
+        let kept = kept_discussion(&ctx, &issue.id).unwrap();
+        assert_eq!(
+            kept.comments
+                .iter()
+                .filter(|c| c.remote_id.as_ref() == Some(&remote_id))
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            [920]
+        );
     }
 
     /// A comment on an issue goes to the issue's own comments, is kept
@@ -36659,6 +37989,170 @@ read eof || true
             ]
         );
         assert!(sent[0].ends_with(r#"{"reviewers":["agavra"]}"#), "{sent:?}");
+    }
+
+    /// A forge without reviewer requests or assignees offers no menu for
+    /// either, and a change sent anyway is a notice, all before any network
+    /// IO. That holds even for a change that would change nothing: without
+    /// `reviewers()` there is nothing to read the current requests through.
+    #[tokio::test]
+    async fn a_forge_without_reviewers_or_assignees_refuses_them_before_network_io() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, calls) = serve_by_method(|_, _, _| ("500 Unexpected", String::new()));
+        let (ctx, received) = ctx(temp.path(), &base, &[]);
+        let cfg = Config::parse(&format!(
+            r#"
+            [forge.providers.bb]
+            kind="bitbucket_cloud"
+            host="bitbucket.org"
+            api_url="{base}"
+            [forge.providers.bb.auth]
+            token="fixture"
+        "#
+        ))
+        .unwrap();
+        ctx.replace_config(cfg);
+        let mut pull = pull_request(7);
+        pull.repo = "bitbucket.org/team/r".parse().unwrap();
+        let repo = pull.repo.clone();
+        let item = store_pull_snapshot(&ctx, pull);
+
+        requestable_reviewers(&ctx, &repo, 7).await;
+        assignable_users(&ctx, &repo, 7, Some(ItemKind::PullRequest)).await;
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::RequestableReviewers { repo: r, number: 7, users: None } if r == &repo
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::AssignableUsers {
+                    kind: Some(ItemKind::PullRequest),
+                    repo: r,
+                    number: 7,
+                    users: None,
+                } if r == &repo
+            )),
+            "{events:?}"
+        );
+
+        set_requested_reviewer(&ctx, &item.id, "alice", true).await;
+        set_requested_reviewer(&ctx, &item.id, "alice", false).await;
+        set_assigned(&ctx, &item.id, "alice", true).await;
+        assert_eq!(
+            notices(&received),
+            [
+                "Bitbucket could not request review from alice: operation not supported by this forge: set_requested_reviewers",
+                "Bitbucket could not remove review request for alice: operation not supported by this forge: set_requested_reviewers",
+                "Bitbucket could not assign alice: operation not supported by this forge: assignees",
+            ]
+        );
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// A forge without state changes or thread resolution (Bitbucket Data
+    /// Center hands out neither) refuses a draft toggle, a reopen, a close
+    /// and a resolve as a notice, all before any network IO. A close with a
+    /// comment still posts the comment first and is refused only after it,
+    /// as an adapter's own refusal would be.
+    #[tokio::test]
+    async fn a_forge_without_state_changes_or_thread_resolution_refuses_them_before_network_io() {
+        let temp = tempfile::tempdir().unwrap();
+        let comments = "/rest/api/1.0/projects/PROJ/repos/r/pull-requests/7/comments";
+        let (base, calls) = serve_by_method(move |method, path, _| {
+            if method == "POST" && path == comments {
+                (
+                    "201 Created",
+                    r#"{"id":17,"createdDate":1800000000000,"author":{"slug":"bob"},"text":"Closing"}"#
+                        .to_string(),
+                )
+            } else {
+                ("500 Unexpected", String::new())
+            }
+        });
+        let (ctx, received) = ctx(temp.path(), &base, &[]);
+        let cfg = Config::parse(&format!(
+            r#"
+            [forge.providers.dc]
+            kind="bitbucket_data_center"
+            host="bb.internal.example"
+            api_url="{base}/rest/api/1.0"
+            [forge.providers.dc.auth]
+            token="fixture"
+        "#
+        ))
+        .unwrap();
+        ctx.replace_config(cfg);
+        let repo: RepoKey = "bb.internal.example/PROJ/r".parse().unwrap();
+        let mut open = pull_request(7);
+        open.repo = repo.clone();
+        let item = store_pull_snapshot(&ctx, open);
+        let mut closed = pull_request(8);
+        closed.repo = repo;
+        closed.state = "closed".into();
+        let closed = store_pull_snapshot(&ctx, closed);
+        let row_id =
+            perch_core::comments::remote_row_id(&item.id, &perch_core::RemoteId::new("gh:rc:31"));
+        store_github_thread_state(&ctx, &item, false, true);
+        // The accounts are checked in the background against the same
+        // server, so only Data Center's REST API is what these commands ask.
+        let api_calls = || {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.starts_with("/rest/"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        assert!(!change_draft(&ctx, &item.id, true).await);
+        change_state(&ctx, &closed.id, StateChange::Reopen).await;
+        change_state(&ctx, &item.id, StateChange::ClosePullRequest).await;
+        resolve_thread(&ctx, &item.id, row_id.as_str(), true).await;
+        assert_eq!(
+            notices(&received),
+            [
+                "Bitbucket could not convert the pull request to a draft: operation not supported by this forge: draft toggle",
+                "Bitbucket could not reopen the pull request: operation not supported by this forge: reopening a change request",
+                "Bitbucket could not close the pull request: operation not supported by this forge: closing a change request",
+                "Could not resolve the thread: operation not supported by this forge: thread resolution",
+            ]
+        );
+        assert!(api_calls().is_empty(), "{:?}", api_calls());
+        assert!(!threads_of(&ctx, &item)[0].resolved);
+
+        close_pull_request(&ctx, &item.id, 12, "Closing").await;
+        assert_eq!(api_calls(), [comments]);
+        let events: Vec<Event> = received.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice(m) if m == "Posted the comment, but Bitbucket could not close the pull request: operation not supported by this forge: closing a change request"
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::PullRequestClosed {
+                    token: 12,
+                    result: Ok(()),
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert!(ctx
+            .item(&item.id)
+            .unwrap()
+            .pull_request()
+            .unwrap()
+            .is_open());
     }
 
     /// Marking a draft ready asks GitHub by the pull request's node id and
@@ -37743,9 +39237,12 @@ read eof || true
                 && !searches[0].contains("is%3Amerged")
                 && !searches[0].contains("unmerged")
         );
-        assert!(browse(&ctx, "repo:bitbucket.org/org/four free text", None)
-            .await
-            .is_err());
+        assert_eq!(
+            browse(&ctx, "repo:bitbucket.org/org/four free text", None)
+                .await
+                .unwrap_err(),
+            "Bitbucket could not search: operation not supported by this forge: browse text search"
+        );
         assert!(browse(&ctx, "repo:lab.example/org/three", None)
             .await
             .is_err());
@@ -39377,14 +40874,21 @@ read eof || true
         open_in_slot(&ctx, &item);
         let overview_asked = || asked.lock().unwrap().iter().any(|a| a == "overview");
 
-        update_remote_comment(&ctx, &item.id, "IC_1", CommentPlace::Conversation, "fixed").await;
+        update_remote_comment(
+            &ctx,
+            &item.id,
+            &rid("gh:ic:1"),
+            CommentPlace::Conversation,
+            "fixed",
+        )
+        .await;
         assert!(!overview_asked(), "{:?}", asked.lock().unwrap());
 
         refuse.store(true, std::sync::atomic::Ordering::SeqCst);
         update_remote_comment(
             &ctx,
             &item.id,
-            "PR_7",
+            &rid("gh:body"),
             CommentPlace::PullRequestBody,
             "New words",
         )
@@ -39396,7 +40900,7 @@ read eof || true
         update_remote_comment(
             &ctx,
             &item.id,
-            "PR_7",
+            &rid("gh:body"),
             CommentPlace::PullRequestBody,
             "New words",
         )
@@ -46157,7 +47661,7 @@ esac
             item.last_opened_at = at(opened);
             item.subject = Some(ItemSubject::Issue(perch_core::Issue {
                 viewer_can_update: false,
-                node_id: String::new(),
+                remote_id: None,
                 handle: None,
                 reactions: Default::default(),
                 number,
@@ -46857,6 +48361,7 @@ while True:
                 id: 81,
                 remote_id: Some(perch_core::RemoteId::new("gl:note:81")),
                 handle: Some(perch_core::RemoteHandle::new("gl:note:81")),
+                reply_handle: None,
                 pull_request_review_id: Some(1),
                 in_reply_to_id: None,
                 user: "alice".into(),
@@ -46917,6 +48422,7 @@ while True:
                 id: 91,
                 remote_id: Some(perch_core::RemoteId::new("gh:rc:91")),
                 handle: Some(perch_core::RemoteHandle::new("gh:rc:91")),
+                reply_handle: None,
                 pull_request_review_id: Some(1),
                 in_reply_to_id: None,
                 user: "bob".into(),

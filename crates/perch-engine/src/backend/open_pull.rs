@@ -195,11 +195,7 @@ async fn create_inner(
     let item = ctx.item(item_id).ok_or("The item is gone")?;
     let account = super::ForkAccount::new(ctx, &item.repo)?;
     let forge = &account.forge;
-    if draft
-        && !forge
-            .capabilities()
-            .contains(perch_forge::ForgeCapabilities::DRAFT_TOGGLE)
-    {
+    if draft && !forge.change_state().is_some_and(|s| s.features().draft) {
         return Err(format!(
             "{} does not support creating draft pull requests.",
             forge.kind().display_name()
@@ -236,11 +232,7 @@ async fn create_inner(
     step(ctx, item_id, OpenStep::Checking);
     let item_repo = &item.repo;
     let head_key = head_repo_of(ctx, &account, item_repo, &checkout).await?;
-    if head_key != *item_repo
-        && !forge
-            .capabilities()
-            .contains(perch_forge::ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST)
-    {
+    if head_key != *item_repo && !forge.core_features().cross_repo_change_request {
         return Err(format!(
             "{} does not support cross-repository pull requests.",
             forge.kind().display_name()

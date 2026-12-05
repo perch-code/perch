@@ -6,7 +6,7 @@ use std::sync::Arc;
 use perch_core::{ForgeId, ItemKind, RemoteId, RepoKey, SubjectKey};
 use perch_forge_conformance::{
     assert_capability_consistency, assert_core_read_contract, assert_notification_ignore_contract,
-    assert_url_and_identity_contract,
+    assert_url_and_identity_contract, assert_wrong_kinds_are_invalid_requests,
 };
 use perch_forge_github::GitHub;
 use perch_forge_github::GitHubForge;
@@ -181,8 +181,9 @@ async fn github_forge_passes_conformance_contract() {
     let repo = RepoKey::github("acme/widgets").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 7);
     assert_capability_consistency(&forge, &repo).await;
+    assert_wrong_kinds_are_invalid_requests(&forge, &repo).await;
     assert_eq!(
-        perch_forge::Forge::capabilities(&forge),
+        perch_forge::capabilities(&forge),
         perch_forge::ForgeCapabilities::github_defaults()
     );
     assert!(forge.is_app_avatar_url("https://avatars.githubusercontent.com/in/15368?v=4"));

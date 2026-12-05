@@ -210,10 +210,7 @@ fn parse_target(arg: &str) -> Option<Target> {
 fn registry_host_specs(registry: &perch_forge::ForgeRegistry) -> Vec<perch_core::HostSpec> {
     let mut specs: Vec<perch_core::HostSpec> = Vec::new();
     for forge in registry.iter() {
-        let nested = forge
-            .capabilities()
-            .contains(perch_forge::ForgeCapabilities::NESTED_REPO_PATHS)
-            || perch_forge::web::dialect(forge.kind()).allows_nested_repo_paths();
+        let nested = perch_forge::web::dialect(forge.kind()).allows_nested_repo_paths();
         if let Some(existing) = specs
             .iter_mut()
             .find(|s| s.host.eq_ignore_ascii_case(forge.host()))
@@ -287,10 +284,7 @@ fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option
         registry
             .for_repo(&repo)
             .filter(|forge| {
-                !forge.kind().descriptor().shared_issue_pr_numbers
-                    && forge
-                        .capabilities()
-                        .contains(perch_forge::ForgeCapabilities::ISSUES)
+                !forge.kind().descriptor().shared_issue_pr_numbers && forge.issues().is_some()
             })
             .map(|_| SubjectKind::Issue)
     });
@@ -3234,6 +3228,7 @@ mod tests {
                 id: 77,
                 remote_id: Some(RemoteId::new(id)),
                 handle: Some(RemoteHandle::new(id)),
+                reply_handle: None,
                 pull_request_review_id: Some(1),
                 in_reply_to_id: None,
                 user: "alice".into(),

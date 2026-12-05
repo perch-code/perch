@@ -84,16 +84,27 @@ pub fn archive(
             created_at: comment.created_at,
         })
         .collect();
-    let message_id_fallback = |row_id: &str, handle: Option<&perch_core::RemoteHandle>| {
-        row_id
-            .rsplit(':')
-            .next()
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .map(RemoteId::new)
-            .or_else(|| handle.map(|h| RemoteId::new(h.as_str())))
+    // A line comment read without a `RemoteId` is named by its number, as
+    // the reviews and comments above are, so every thread and message below
+    // has one.
+    let discussion = if discussion
+        .review_comments
+        .iter()
+        .any(|c| c.remote_id.is_none())
+    {
+        let mut named = discussion.clone();
+        for comment in &mut named.review_comments {
+            let number = comment.id;
+            comment
+                .remote_id
+                .get_or_insert_with(|| RemoteId::new(number.to_string()));
+        }
+        std::borrow::Cow::Owned(named)
+    } else {
+        std::borrow::Cow::Borrowed(discussion)
     };
     let threads = perch_core::comments::project_review_threads(
-        discussion,
+        &discussion,
         item_id,
         head_sha,
         |comment, head| {
@@ -102,18 +113,7 @@ pub fn archive(
     )
     .into_iter()
     .filter_map(|thread| {
-        let root_id = thread
-            .remote
-            .as_ref()
-            .map(|r| r.root_comment_id.clone())
-            .or_else(|| {
-                thread.messages.iter().find_map(|m| {
-                    m.remote_id
-                        .clone()
-                        .or_else(|| message_id_fallback(&m.id, m.handle.as_ref()))
-                })
-            })
-            .or_else(|| message_id_fallback(&thread.id, None))?;
+        let root_id = thread.remote.as_ref()?.root_comment_id.clone();
         let anchor = thread.anchor.as_ref()?;
         Some(ThreadEntry {
             root_id,
@@ -136,9 +136,7 @@ pub fn archive(
                         return None;
                     };
                     Some(Post {
-                        id: message.remote_id.clone().or_else(|| {
-                            message_id_fallback(&message.id, message.handle.as_ref())
-                        })?,
+                        id: message.remote_id.clone()?,
                         author: login.clone(),
                         body: message.body.clone(),
                         created_at: message.created_at,
@@ -867,6 +865,7 @@ mod tests {
             id,
             remote_id: Some(perch_core::RemoteId::new(format!("gh:rc:{id}"))),
             handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
+            reply_handle: None,
             pull_request_review_id: Some(if user == "me" { 3 } else { 1 }),
             in_reply_to_id: reply_to,
             user: user.into(),
@@ -982,6 +981,63 @@ mod tests {
             "Rohan committed a1b2c3d Batch writes"
         );
         assert_eq!(archive.checks[0].outcome, CheckOutcome::Failing);
+    }
+
+    /// A discussion kept from before rows carried a `RemoteId`, as a
+    /// repository's history keeps one, still gives every thread on lines,
+    /// root and reply alike, named by its number as the comments and reviews
+    /// read without one are. A line comment that has one keeps it.
+    #[test]
+    fn line_comments_read_without_remote_ids_are_kept_and_named_by_their_numbers() {
+        let unnamed = |mut comment: perch_core::ReviewComment| {
+            comment.remote_id = None;
+            comment.handle = None;
+            comment
+        };
+        let discussion = Discussion {
+            reviews: vec![perch_core::Review {
+                viewer_can_update: false,
+                id: 1,
+                remote_id: None,
+                handle: None,
+                user: "alice".into(),
+                user_avatar_url: String::new(),
+                body: "Not yet.".into(),
+                state: "CHANGES_REQUESTED".into(),
+                submitted_at: Some(at("2026-09-16T12:00:00Z")),
+                html_url: String::new(),
+                reactions: Default::default(),
+            }],
+            review_comments: vec![
+                unnamed(review_comment(31, None, "alice", "Why?")),
+                unnamed(review_comment(32, Some(31), "rohan", "Because.")),
+                review_comment(40, None, "bob", "And here?"),
+            ],
+            ..Default::default()
+        };
+        let archive = archive(&discussion, "item", "h", "rohan", None, None);
+        assert_eq!(archive.reviews[0].post.id.as_str(), "1");
+        let threads: Vec<(&str, Vec<(&str, &str)>)> = archive
+            .threads
+            .iter()
+            .map(|thread| {
+                (
+                    thread.root_id.as_str(),
+                    thread
+                        .messages
+                        .iter()
+                        .map(|m| (m.id.as_str(), m.author.as_str()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            threads,
+            [
+                ("31", vec![("31", "alice"), ("32", "rohan")]),
+                ("gh:rc:40", vec![("gh:rc:40", "bob")]),
+            ]
+        );
     }
 
     #[test]

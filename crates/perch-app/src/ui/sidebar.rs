@@ -1480,7 +1480,7 @@ mod tests {
         item.id = id.into();
         item.subject = Some(ItemSubject::Issue(Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 1,

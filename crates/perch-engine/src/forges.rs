@@ -90,7 +90,7 @@ fn rebuild_registry_inner(
                 let capabilities = if confirmed_unconfigured {
                     perch_forge::ForgeCapabilities::empty()
                 } else {
-                    forge.capabilities()
+                    perch_forge::capabilities(forge.as_ref())
                 };
                 registry.register_configured(&forge_cfg, forge);
                 registry.record_verification(&forge_cfg.id, &status, version);
@@ -272,7 +272,7 @@ pub(crate) async fn probe_viewer(forge: &dyn Forge) -> ViewerProbe {
     let capabilities = if matches!(status, ForgeAuthStatus::Unconfigured) {
         perch_forge::ForgeCapabilities::empty()
     } else {
-        forge.capabilities()
+        perch_forge::capabilities(forge)
     };
     ViewerProbe {
         viewer,

@@ -1855,16 +1855,17 @@ impl GitHub {
         &self,
         discussion: &mut Discussion,
     ) -> Result<bool, Error> {
-        let ids = discussion.reactable_ids();
-        let nodes = self.read_nodes(&ids).await?;
+        use crate::wire::nodes;
+        let ids = nodes::reactable_ids(discussion);
+        let read = self.read_nodes(&ids).await?;
         let body_read = discussion
             .handle
             .as_ref()
-            .is_some_and(|h| nodes.contains_key(h.as_str()));
-        for (id, node) in nodes {
-            discussion.set_reactions(&id, &node.reactions);
-            discussion.set_deletable(&id, node.viewer_can_delete);
-            discussion.set_updatable(&id, node.viewer_can_update);
+            .is_some_and(|h| read.contains_key(h.as_str()));
+        for (id, node) in read {
+            nodes::set_reactions(discussion, &id, &node.reactions);
+            nodes::set_deletable(discussion, &id, node.viewer_can_delete);
+            nodes::set_updatable(discussion, &id, node.viewer_can_update);
         }
         Ok(body_read)
     }

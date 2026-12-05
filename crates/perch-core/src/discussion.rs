@@ -38,30 +38,26 @@ where
 }
 
 /// Canonical view key for a remote description, comment, review, or thread:
-/// prefers the forge's opaque handle and falls back to its canonical `RemoteId`.
-pub fn target_key<'a>(
-    remote_id: Option<&'a crate::RemoteId>,
-    handle: Option<&'a crate::RemoteHandle>,
-) -> Option<&'a str> {
-    handle
-        .map(crate::RemoteHandle::as_str)
+/// its `RemoteId`. A row without one has no key, whatever handle it keeps:
+/// the handle is the owning forge's to read, never an identity.
+pub fn target_key(remote_id: Option<&crate::RemoteId>) -> Option<&str> {
+    remote_id
+        .map(crate::RemoteId::as_str)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            remote_id
-                .map(crate::RemoteId::as_str)
-                .filter(|s| !s.is_empty())
-        })
 }
 
-/// True when `needle` is non-empty and matches either `handle` or `remote_id`.
-pub fn matches_target(
-    remote_id: Option<&crate::RemoteId>,
-    handle: Option<&crate::RemoteHandle>,
-    needle: &str,
-) -> bool {
-    !needle.is_empty()
-        && (handle.is_some_and(|h| h.as_str() == needle)
-            || remote_id.is_some_and(|id| id.as_str() == needle))
+/// True when `needle` is non-empty and is this row's `RemoteId`.
+pub fn matches_target(remote_id: Option<&crate::RemoteId>, needle: &str) -> bool {
+    !needle.is_empty() && remote_id.is_some_and(|id| id.as_str() == needle)
+}
+
+/// A row [`Discussion::row_ref`] found by its `RemoteId`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowRef {
+    /// The row, with the handle its forge acts on it by.
+    Handled(crate::CommentRef),
+    /// The row, kept without a handle.
+    Unhandled,
 }
 
 /// Everything said on one pull request, as the forge lists it.
@@ -107,26 +103,70 @@ pub struct Discussion {
 impl Discussion {
     /// View key for this discussion description.
     pub fn target_key(&self) -> Option<&str> {
-        target_key(self.remote_id.as_ref(), self.handle.as_ref())
+        target_key(self.remote_id.as_ref())
     }
 
-    /// True when `needle` matches this discussion description's handle or `RemoteId`.
+    /// True when `needle` is this discussion description's `RemoteId`.
     pub fn matches_target(&self, needle: &str) -> bool {
-        matches_target(self.remote_id.as_ref(), self.handle.as_ref(), needle)
+        matches_target(self.remote_id.as_ref(), needle)
     }
 
-    /// Resolve a comment, review, or description selected in this subject directly
-    /// from its `remote_id`, `handle`, and thread state.
+    /// Resolve a comment, review, or description selected in this subject by
+    /// its `RemoteId`, with its handle and thread state. Every row must carry its
+    /// handle: one without resolves to nothing, and a thread without one is left
+    /// unknown. [`Discussion::row_ref`] tells a row kept without a handle from
+    /// no row at all.
     pub fn comment_ref(
         &self,
         subject: &crate::SubjectKey,
         target_id: &str,
         place: CommentPlace,
     ) -> Option<crate::CommentRef> {
-        use crate::{CommentRef, DiscussionHandle};
+        match self.row_ref(subject, target_id, place)? {
+            RowRef::Handled(found) => Some(found),
+            RowRef::Unhandled => None,
+        }
+    }
+
+    /// [`Discussion::comment_ref`], with what it found when the row has no
+    /// handle: an older build kept the row without one, and a fresh read of
+    /// the discussion carries it. `None` when nothing here has this
+    /// `RemoteId` at this place.
+    pub fn row_ref(
+        &self,
+        subject: &crate::SubjectKey,
+        target_id: &str,
+        place: CommentPlace,
+    ) -> Option<RowRef> {
+        use crate::{CommentRef, RemoteHandle, RemoteId, ThreadRef};
         if target_id.is_empty() {
             return None;
         }
+        let kept = |handle: &Option<RemoteHandle>| handle.clone().filter(|h| !h.is_empty());
+        let thread = |id: Option<RemoteId>, handle: &Option<RemoteHandle>| {
+            Some(ThreadRef {
+                subject: subject.clone(),
+                id: id?,
+                handle: kept(handle)?,
+            })
+        };
+        // The row was found by its `RemoteId`, so it has one.
+        let comment = |id: &Option<RemoteId>,
+                       handle: &Option<RemoteHandle>,
+                       kind: CommentPlace,
+                       thread: Option<ThreadRef>| {
+            let id = id.clone()?;
+            Some(match kept(handle) {
+                Some(handle) => RowRef::Handled(CommentRef {
+                    subject: subject.clone(),
+                    kind,
+                    id,
+                    handle,
+                    thread,
+                }),
+                None => RowRef::Unhandled,
+            })
+        };
         match place {
             CommentPlace::IssueBody | CommentPlace::PullRequestBody => {
                 let expected = match subject.kind {
@@ -136,71 +176,28 @@ impl Discussion {
                 if place != expected || !self.matches_target(target_id) {
                     return None;
                 }
-                Some(CommentRef {
-                    subject: subject.clone(),
-                    discussion: None,
-                    comment_id: self.remote_id.clone().or_else(|| {
-                        self.handle
-                            .as_ref()
-                            .map(|h| crate::RemoteId::new(h.as_str()))
-                    })?,
-                    handle: self.handle.clone(),
-                    native_id: None,
-                    kind: place,
-                })
+                comment(&self.remote_id, &self.handle, place, None)
             }
             CommentPlace::Conversation => {
                 let c = self.comments.iter().find(|c| c.matches_target(target_id))?;
-                let discussion = self
+                let thread = self
                     .review_threads
                     .iter()
                     .find(|s| s.root_comment_id == c.id || s.note_ids.contains(&c.id))
-                    .map(|state| {
+                    .and_then(|state| {
                         let root_comment =
                             self.comments.iter().find(|n| n.id == state.root_comment_id);
-                        DiscussionHandle {
-                            subject: subject.clone(),
-                            discussion_id: state
-                                .remote_id
-                                .clone()
-                                .or_else(|| root_comment.and_then(|n| n.remote_id.clone())),
-                            handle: state.handle.clone().or_else(|| {
-                                state
-                                    .remote_id
-                                    .as_ref()
-                                    .map(|id| crate::RemoteHandle::new(id.as_str()))
-                            }),
-                            root_comment_id: (state.root_comment_id > 0)
-                                .then_some(state.root_comment_id),
-                        }
+                        let id = state
+                            .remote_id
+                            .clone()
+                            .or_else(|| root_comment.and_then(|n| n.remote_id.clone()));
+                        thread(id, &state.handle)
                     });
-                Some(CommentRef {
-                    subject: subject.clone(),
-                    discussion,
-                    comment_id: c
-                        .remote_id
-                        .clone()
-                        .or_else(|| (c.id > 0).then(|| crate::RemoteId::new(c.id.to_string())))
-                        .or_else(|| c.handle.as_ref().map(|h| crate::RemoteId::new(h.as_str())))?,
-                    handle: c.handle.clone(),
-                    native_id: (c.id > 0).then_some(c.id),
-                    kind: CommentPlace::Conversation,
-                })
+                comment(&c.remote_id, &c.handle, CommentPlace::Conversation, thread)
             }
             CommentPlace::Review => {
                 let r = self.reviews.iter().find(|r| r.matches_target(target_id))?;
-                Some(CommentRef {
-                    subject: subject.clone(),
-                    discussion: None,
-                    comment_id: r
-                        .remote_id
-                        .clone()
-                        .or_else(|| (r.id > 0).then(|| crate::RemoteId::new(r.id.to_string())))
-                        .or_else(|| r.handle.as_ref().map(|h| crate::RemoteId::new(h.as_str())))?,
-                    handle: r.handle.clone(),
-                    native_id: (r.id > 0).then_some(r.id),
-                    kind: CommentPlace::Review,
-                })
+                comment(&r.remote_id, &r.handle, CommentPlace::Review, None)
             }
             CommentPlace::Line | CommentPlace::FileComment => {
                 let c = self
@@ -214,93 +211,37 @@ impl Discussion {
                 };
                 let roots = review_comment_roots(&self.review_comments);
                 let root = roots.get(&c.id).copied().unwrap_or(c.id);
-                let discussion = (root > 0).then(|| {
-                    let state = self
-                        .review_threads
-                        .iter()
-                        .find(|s| s.root_comment_id == root);
-                    let root_comment = self.review_comments.iter().find(|rc| rc.id == root);
-                    let discussion_id = state
-                        .and_then(|s| s.remote_id.clone())
-                        .or_else(|| root_comment.and_then(|rc| rc.remote_id.clone()));
-                    let handle = state.and_then(|s| s.handle.clone());
-                    DiscussionHandle {
-                        subject: subject.clone(),
-                        discussion_id,
-                        handle,
-                        root_comment_id: Some(root),
-                    }
-                });
-                Some(CommentRef {
-                    subject: subject.clone(),
-                    discussion,
-                    comment_id: c
-                        .remote_id
-                        .clone()
-                        .or_else(|| (c.id > 0).then(|| crate::RemoteId::new(c.id.to_string())))
-                        .or_else(|| c.handle.as_ref().map(|h| crate::RemoteId::new(h.as_str())))?,
-                    handle: c.handle.clone(),
-                    native_id: (c.id > 0).then_some(c.id),
-                    kind,
-                })
+                let thread = (root > 0)
+                    .then(|| {
+                        let state = self
+                            .review_threads
+                            .iter()
+                            .find(|s| s.root_comment_id == root);
+                        let root_comment = self.review_comments.iter().find(|rc| rc.id == root);
+                        let handle = state
+                            .and_then(|s| s.handle.clone())
+                            .or_else(|| root_comment.and_then(|rc| rc.reply_handle.clone()));
+                        let id = state
+                            .and_then(|s| s.remote_id.clone())
+                            .or_else(|| root_comment.and_then(|rc| rc.remote_id.clone()));
+                        thread(id, &handle)
+                    })
+                    .flatten();
+                comment(&c.remote_id, &c.handle, kind, thread)
             }
         }
     }
 
-    /// The opaque handle strings of everything here a reaction can be queried
-    /// for in GraphQL: the body, each comment, and each review with a summary.
-    pub fn reactable_ids(&self) -> Vec<String> {
-        fn handle_str(h: &Option<crate::RemoteHandle>) -> Option<&str> {
-            h.as_ref()
-                .map(crate::RemoteHandle::as_str)
-                .filter(|s| !s.is_empty())
-        }
-        let reviews = self
-            .reviews
-            .iter()
-            .filter(|r| !r.body.trim().is_empty())
-            .filter_map(|r| handle_str(&r.handle));
-        handle_str(&self.handle)
-            .into_iter()
-            .chain(self.comments.iter().filter_map(|c| handle_str(&c.handle)))
-            .chain(reviews)
-            .chain(
-                self.review_comments
-                    .iter()
-                    .filter_map(|c| handle_str(&c.handle)),
-            )
-            .map(str::to_owned)
-            .collect()
+    /// Put the reactions read for `target` on the row with that `RemoteId`.
+    /// Whether anything did. An empty id names nothing.
+    pub fn set_reactions(&mut self, target: &crate::RemoteId, reactions: &Reactions) -> bool {
+        self.each_row(target.as_str(), |_, r| *r = reactions.clone())
     }
 
-    /// Put the reactions read for a node on whatever here has that id.
-    /// Whether anything did. An empty id names nothing, not the entries
-    /// an older build kept without one.
-    pub fn set_reactions(&mut self, node_id: &str, reactions: &Reactions) -> bool {
-        self.each_node(node_id, |n| *n.reactions = reactions.clone())
-    }
-
-    /// Mark whether the reader may delete the comment with this node id,
-    /// in the conversation or on a line. An empty id names nothing.
-    pub fn set_deletable(&mut self, node_id: &str, deletable: bool) {
-        self.each_node(node_id, |n| {
-            if let Some(d) = n.viewer_can_delete {
-                *d = deletable;
-            }
-        });
-    }
-
-    /// Mark whether the reader may edit what has this node id: the
-    /// description, a comment in the conversation or on a line, or a
-    /// review's summary. An empty id names nothing.
-    pub fn set_updatable(&mut self, node_id: &str, updatable: bool) {
-        self.each_node(node_id, |n| *n.viewer_can_update = updatable);
-    }
-
-    /// Put `body` on what has this node id: the description, a review's
+    /// Put `body` on the row with this `RemoteId`: the description, a review's
     /// summary, or a comment. Whether anything did.
-    pub fn set_body(&mut self, node_id: &str, body: &str) -> bool {
-        self.each_node(node_id, |n| *n.body = body.to_string())
+    pub fn set_body(&mut self, target: &crate::RemoteId, body: &str) -> bool {
+        self.each_row(target.as_str(), |b, _| *b = body.to_string())
     }
 
     /// Where what has this target key is: the description, which this calls
@@ -332,51 +273,35 @@ impl Discussion {
         }
     }
 
-    /// Run `f` on everything here matching this handle or `RemoteId`.
-    fn each_node(&mut self, target_id: &str, mut f: impl FnMut(NodeMut<'_>)) -> bool {
+    /// Run `f` on the body and reactions of every row here with this `RemoteId`.
+    fn each_row(
+        &mut self,
+        target_id: &str,
+        mut f: impl FnMut(&mut String, &mut Reactions),
+    ) -> bool {
         if target_id.is_empty() {
             return false;
         }
         let mut found = false;
         if self.matches_target(target_id) {
-            f(NodeMut {
-                body: &mut self.body,
-                reactions: &mut self.reactions,
-                viewer_can_update: &mut self.viewer_can_update,
-                viewer_can_delete: None,
-            });
+            f(&mut self.body, &mut self.reactions);
             found = true;
         }
         for c in &mut self.comments {
             if c.matches_target(target_id) {
-                f(NodeMut {
-                    body: &mut c.body,
-                    reactions: &mut c.reactions,
-                    viewer_can_update: &mut c.viewer_can_update,
-                    viewer_can_delete: Some(&mut c.viewer_can_delete),
-                });
+                f(&mut c.body, &mut c.reactions);
                 found = true;
             }
         }
         for r in &mut self.reviews {
             if r.matches_target(target_id) {
-                f(NodeMut {
-                    body: &mut r.body,
-                    reactions: &mut r.reactions,
-                    viewer_can_update: &mut r.viewer_can_update,
-                    viewer_can_delete: None,
-                });
+                f(&mut r.body, &mut r.reactions);
                 found = true;
             }
         }
         for c in &mut self.review_comments {
             if c.matches_target(target_id) {
-                f(NodeMut {
-                    body: &mut c.body,
-                    reactions: &mut c.reactions,
-                    viewer_can_update: &mut c.viewer_can_update,
-                    viewer_can_delete: Some(&mut c.viewer_can_delete),
-                });
+                f(&mut c.body, &mut c.reactions);
                 found = true;
             }
         }
@@ -404,15 +329,6 @@ impl Discussion {
                     .filter_map(|c| c.target_key().map(|k| (k, &c.reactions))),
             )
     }
-}
-
-/// What a read or an edit changes on one node of a discussion, borrowed.
-struct NodeMut<'a> {
-    body: &'a mut String,
-    reactions: &'a mut Reactions,
-    viewer_can_update: &'a mut bool,
-    /// `None` for the description and a review, which are never deleted.
-    viewer_can_delete: Option<&'a mut bool>,
 }
 
 /// A review thread as GitHub keeps it: whether someone resolved it, and
@@ -444,11 +360,11 @@ pub struct ReviewThreadState {
 
 impl ReviewThreadState {
     pub fn target_key(&self) -> Option<&str> {
-        target_key(self.remote_id.as_ref(), self.handle.as_ref())
+        target_key(self.remote_id.as_ref())
     }
 
     pub fn matches_target(&self, needle: &str) -> bool {
-        matches_target(self.remote_id.as_ref(), self.handle.as_ref(), needle)
+        matches_target(self.remote_id.as_ref(), needle)
     }
 }
 
@@ -507,11 +423,11 @@ pub struct IssueComment {
 
 impl IssueComment {
     pub fn target_key(&self) -> Option<&str> {
-        target_key(self.remote_id.as_ref(), self.handle.as_ref())
+        target_key(self.remote_id.as_ref())
     }
 
     pub fn matches_target(&self, needle: &str) -> bool {
-        matches_target(self.remote_id.as_ref(), self.handle.as_ref(), needle)
+        matches_target(self.remote_id.as_ref(), needle)
     }
 }
 
@@ -551,11 +467,11 @@ pub struct Review {
 
 impl Review {
     pub fn target_key(&self) -> Option<&str> {
-        target_key(self.remote_id.as_ref(), self.handle.as_ref())
+        target_key(self.remote_id.as_ref())
     }
 
     pub fn matches_target(&self, needle: &str) -> bool {
-        matches_target(self.remote_id.as_ref(), self.handle.as_ref(), needle)
+        matches_target(self.remote_id.as_ref(), needle)
     }
 }
 
@@ -573,6 +489,14 @@ pub struct ReviewComment {
         deserialize_with = "deserialize_opt_non_empty_handle"
     )]
     pub handle: Option<crate::RemoteHandle>,
+    /// What a reply to the thread this comment starts goes by, where its
+    /// forge names that on the comment rather than on the thread's state:
+    /// GitHub's REST API takes a reply to a thread by its first comment's
+    /// number, so a read that could not get the threads' state still gives
+    /// each one this. The thread's state, where there is one, names it
+    /// instead. Only a thread's first comment's is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_handle: Option<crate::RemoteHandle>,
     pub pull_request_review_id: Option<u64>,
     pub in_reply_to_id: Option<u64>,
     pub user: String,
@@ -665,11 +589,11 @@ pub fn review_comment_roots<'a>(
 
 impl ReviewComment {
     pub fn target_key(&self) -> Option<&str> {
-        target_key(self.remote_id.as_ref(), self.handle.as_ref())
+        target_key(self.remote_id.as_ref())
     }
 
     pub fn matches_target(&self, needle: &str) -> bool {
-        matches_target(self.remote_id.as_ref(), self.handle.as_ref(), needle)
+        matches_target(self.remote_id.as_ref(), needle)
     }
 
     /// `path:line`, with the original line standing in when the comment is
@@ -686,8 +610,11 @@ impl ReviewComment {
 mod tests {
     use super::*;
 
+    /// An older build kept rows with handles and no `RemoteId`. Matching is by
+    /// `RemoteId` alone, so a handle names nothing; the cache gives such rows
+    /// their ids when it reads them, and the same rows then resolve.
     #[test]
-    fn legacy_v45_discussion_json_resolves_comment_refs() {
+    fn rows_are_named_by_their_remote_id_never_by_their_handle() {
         let legacy_json = serde_json::json!({
             "node_id": "PR_kwDO1",
             "opened_at": "2026-09-16T10:00:00Z",
@@ -743,38 +670,163 @@ mod tests {
                 "can_resolve": true
             }]
         });
-        let discussion: Discussion = serde_json::from_value(legacy_json).unwrap();
+        let mut discussion: Discussion = serde_json::from_value(legacy_json).unwrap();
+        let subject = crate::SubjectKey::new(
+            crate::RepoKey::github("acme/widgets").unwrap(),
+            crate::ItemKind::PullRequest,
+            7,
+        );
+        for (handle, place) in [
+            ("PR_kwDO1", CommentPlace::PullRequestBody),
+            ("IC_kwDO101", CommentPlace::Conversation),
+            ("PRR_kwDO201", CommentPlace::Review),
+            ("PRRC_kwDO301", CommentPlace::Line),
+        ] {
+            assert_eq!(discussion.place_of(handle), None, "{handle}");
+            assert_eq!(discussion.comment_ref(&subject, handle, place), None);
+        }
+        assert_eq!(discussion.target_key(), None);
+        assert_eq!(discussion.reactions_by_id().count(), 0);
+
+        let id = |s: &str| Some(crate::RemoteId::new(s));
+        discussion.remote_id = id("test:body");
+        discussion.comments[0].remote_id = id("test:ic:101");
+        discussion.reviews[0].remote_id = id("test:rev:201");
+        discussion.review_comments[0].remote_id = id("test:rc:301");
+        discussion.review_threads[0].remote_id = id("test:rc:301");
+
+        let body_ref = discussion
+            .comment_ref(&subject, "test:body", CommentPlace::PullRequestBody)
+            .expect("body ref");
+        assert_eq!(body_ref.id.as_str(), "test:body");
+        assert_eq!(body_ref.handle.as_str(), "PR_kwDO1");
+
+        let conv_ref = discussion
+            .comment_ref(&subject, "test:ic:101", CommentPlace::Conversation)
+            .expect("conversation comment ref");
+        assert_eq!(conv_ref.id.as_str(), "test:ic:101");
+        assert_eq!(conv_ref.handle.as_str(), "IC_kwDO101");
+
+        let rev_ref = discussion
+            .comment_ref(&subject, "test:rev:201", CommentPlace::Review)
+            .expect("review summary ref");
+        assert_eq!(rev_ref.id.as_str(), "test:rev:201");
+        assert_eq!(rev_ref.handle.as_str(), "PRR_kwDO201");
+
+        let line_ref = discussion
+            .comment_ref(&subject, "test:rc:301", CommentPlace::Line)
+            .expect("line comment ref");
+        assert_eq!(line_ref.id.as_str(), "test:rc:301");
+        assert_eq!(line_ref.handle.as_str(), "PRRC_kwDO301");
+        let thread = line_ref.thread.expect("thread ref");
+        assert_eq!(thread.id.as_str(), "test:rc:301");
+        assert_eq!(thread.handle.as_str(), "PRRT_kwDO301");
+
+        let mut thumbs = Reactions::default();
+        thumbs.toggle(crate::ReactionKind::ThumbsUp, true);
+        assert!(!discussion.set_body(&crate::RemoteId::new("PRR_kwDO201"), "by handle"));
+        assert!(discussion.set_body(&crate::RemoteId::new("test:rev:201"), "edited"));
+        assert_eq!(discussion.reviews[0].body, "edited");
+        assert!(discussion.set_reactions(&crate::RemoteId::new("test:body"), &thumbs));
+        assert_eq!(discussion.reactions, thumbs);
+        assert!(!discussion.set_reactions(&crate::RemoteId::new(""), &thumbs));
+    }
+
+    /// A row kept without a handle names nothing to act on, and says so
+    /// apart from a row that is not there: the caller reads it again.
+    #[test]
+    fn rows_kept_without_handles_are_found_without_one() {
+        let line = |id: u64, reply_to: Option<u64>, handle: Option<&str>| {
+            serde_json::json!({
+                "id": id,
+                "remote_id": format!("test:rc:{id}"),
+                "node_id": handle,
+                "pull_request_review_id": null,
+                "in_reply_to_id": reply_to,
+                "user": "bob",
+                "user_avatar_url": "",
+                "body": "Inline comment",
+                "path": "src/lib.rs",
+                "line": 12,
+                "original_line": 12,
+                "start_line": null,
+                "original_start_line": null,
+                "diff_hunk": "",
+                "side": "right",
+                "start_side": null,
+                "commit_id": "abc123",
+                "original_commit_id": "abc123",
+                "created_at": "2026-09-16T11:31:00Z",
+                "updated_at": null,
+                "html_url": ""
+            })
+        };
+        let discussion: Discussion = serde_json::from_value(serde_json::json!({
+            "opened_at": "2026-09-16T10:00:00Z",
+            "body": "",
+            "comments": [{
+                "id": 1,
+                "remote_id": "test:ic:1",
+                "user": "alice",
+                "user_avatar_url": "",
+                "body": "Issue comment",
+                "created_at": "2026-09-16T11:00:00Z",
+                "updated_at": null,
+                "html_url": ""
+            }],
+            "reviews": [],
+            "review_comments": [line(5, None, None), line(6, Some(5), Some("N6"))],
+            "events": [],
+            "review_threads": [{
+                "remote_id": "test:rc:5",
+                "root_comment_id": 5,
+                "resolved": false,
+                "outdated": false
+            }]
+        }))
+        .unwrap();
         let subject = crate::SubjectKey::new(
             crate::RepoKey::github("acme/widgets").unwrap(),
             crate::ItemKind::PullRequest,
             7,
         );
 
-        let body_ref = discussion
-            .comment_ref(&subject, "PR_kwDO1", CommentPlace::PullRequestBody)
-            .expect("body ref from legacy handle");
-        assert_eq!(body_ref.comment_id.as_str(), "PR_kwDO1");
-        assert_eq!(body_ref.handle.unwrap().as_str(), "PR_kwDO1");
+        assert_eq!(
+            discussion.comment_ref(&subject, "test:rc:5", CommentPlace::Line),
+            None
+        );
+        assert_eq!(
+            discussion.comment_ref(&subject, "test:ic:1", CommentPlace::Conversation),
+            None
+        );
+        let reply = discussion
+            .comment_ref(&subject, "test:rc:6", CommentPlace::Line)
+            .expect("a row with its handle resolves");
+        assert_eq!(reply.handle.as_str(), "N6");
+        assert_eq!(reply.thread, None, "a thread without a handle is unknown");
 
-        let conv_ref = discussion
-            .comment_ref(&subject, "IC_kwDO101", CommentPlace::Conversation)
-            .expect("conversation comment ref from legacy id");
-        assert_eq!(conv_ref.comment_id.as_str(), "101");
-        assert_eq!(conv_ref.handle.unwrap().as_str(), "IC_kwDO101");
-
-        let rev_ref = discussion
-            .comment_ref(&subject, "PRR_kwDO201", CommentPlace::Review)
-            .expect("review summary ref from legacy id");
-        assert_eq!(rev_ref.comment_id.as_str(), "201");
-        assert_eq!(rev_ref.handle.unwrap().as_str(), "PRR_kwDO201");
-
-        let line_ref = discussion
-            .comment_ref(&subject, "PRRC_kwDO301", CommentPlace::Line)
-            .expect("line comment ref from legacy node_id");
-        assert_eq!(line_ref.comment_id.as_str(), "301");
-        assert_eq!(line_ref.handle.unwrap().as_str(), "PRRC_kwDO301");
-        let thread_handle = line_ref.discussion.expect("thread discussion handle");
-        assert_eq!(thread_handle.root_comment_id, Some(301));
-        assert_eq!(thread_handle.handle.unwrap().as_str(), "PRRT_kwDO301");
+        assert_eq!(
+            discussion.row_ref(&subject, "test:rc:5", CommentPlace::Line),
+            Some(RowRef::Unhandled)
+        );
+        assert_eq!(
+            discussion.row_ref(&subject, "test:ic:1", CommentPlace::Conversation),
+            Some(RowRef::Unhandled)
+        );
+        assert_eq!(
+            discussion.row_ref(&subject, "test:rc:6", CommentPlace::Line),
+            Some(RowRef::Handled(reply)),
+            "a kept handle resolves"
+        );
+        assert_eq!(
+            discussion.row_ref(&subject, "test:rc:7", CommentPlace::Line),
+            None,
+            "nothing has that id"
+        );
+        assert_eq!(
+            discussion.row_ref(&subject, "test:ic:1", CommentPlace::Review),
+            None,
+            "nothing has that id there"
+        );
     }
 }

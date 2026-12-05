@@ -52,15 +52,13 @@ pub use config_edit::{
 };
 pub use discussion::{
     CommentPlace, Discussion, IssueComment, PullReviewEvent, Review, ReviewComment,
-    ReviewThreadState,
+    ReviewThreadState, RowRef,
 };
 pub use history::{HistoryPage, HistoryStream, HistorySubject};
 pub use id::{
-    decode_legacy_v0, encode_legacy_v0, parse_user_repo_input, ChangeRefError, ChangeRefSpec,
-    CommentKind, CommentRef, DiffRefs, DiscussionHandle, DiscussionRef, ForgeDescriptor, ForgeId,
-    ForgeIdError, ForgeKind, GitProtocol, HostSpec, LegacyHandleV0, RemoteHandle, RemoteId,
-    RepoInputError, RepoKey, RepoKeyError, SubjectKey, GITHUB_COM, LEGACY_HANDLE_V0_PREFIX,
-    LOCAL_HOST,
+    parse_user_repo_input, ChangeRefError, ChangeRefSpec, CommentKind, CommentRef, DiffRefs,
+    ForgeDescriptor, ForgeId, ForgeIdError, ForgeKind, GitProtocol, HostSpec, RemoteHandle,
+    RemoteId, RepoInputError, RepoKey, RepoKeyError, SubjectKey, ThreadRef, GITHUB_COM, LOCAL_HOST,
 };
 pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,

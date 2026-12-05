@@ -115,6 +115,48 @@ async fn a_description_or_a_review_is_never_deleted() {
     assert!(requests.lock().unwrap().is_empty(), "nothing was asked");
 }
 
+/// The adapter takes a description's edit through its subject and deletes
+/// neither a description nor a review, so naming one to `update_comment` or
+/// `delete_comment` is a caller bug, refused as one before any request.
+#[tokio::test]
+async fn the_adapter_refuses_a_description_or_review_as_a_caller_bug() {
+    use perch_core::{CommentKind, CommentRef, ForgeId, ItemKind, RemoteHandle, RemoteId};
+    use perch_forge::{Forge, ForgeError};
+    let (base, requests) = spawn(Vec::new());
+    let forge = perch_forge_github::GitHubForge::new(
+        ForgeId::new("work").unwrap(),
+        "ghe.example",
+        std::sync::Arc::new(GitHub::with_base_uri("token", &base).unwrap()),
+    );
+    let repo = perch_core::RepoKey::new("ghe.example", "octo/perch").unwrap();
+    for (subject, kind, node) in [
+        (ItemKind::PullRequest, CommentKind::PullRequestBody, "PR_1"),
+        (ItemKind::Issue, CommentKind::IssueBody, "I_1"),
+        (ItemKind::PullRequest, CommentKind::Review, "PRR_1"),
+    ] {
+        let target = CommentRef {
+            subject: perch_core::SubjectKey::new(repo.clone(), subject, 1),
+            kind,
+            id: RemoteId::new(node),
+            handle: RemoteHandle::new(node),
+            thread: None,
+        };
+        let deleted = forge.delete_comment(&target).await;
+        assert!(
+            matches!(deleted, Err(ForgeError::InvalidRequest(_))),
+            "{kind:?}: {deleted:?}"
+        );
+        if kind != CommentKind::Review {
+            let edited = forge.update_comment(&target, "edited").await;
+            assert!(
+                matches!(edited, Err(ForgeError::InvalidRequest(_))),
+                "{kind:?}: {edited:?}"
+            );
+        }
+    }
+    assert!(requests.lock().unwrap().is_empty(), "nothing was asked");
+}
+
 #[tokio::test]
 async fn a_refused_edit_is_an_error_and_no_id_asks_nothing() {
     let (base, requests) = spawn(vec![Response::ok(

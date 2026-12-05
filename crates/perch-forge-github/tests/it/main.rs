@@ -2,6 +2,7 @@
 
 mod support;
 
+mod capabilities;
 mod comment_deletion;
 mod concurrency;
 mod conditional_reads;

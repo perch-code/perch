@@ -135,6 +135,7 @@ impl BitbucketForge {
                     id: c.id,
                     remote_id: Some(RemoteId::new(&node)),
                     handle: Some(perch_core::RemoteHandle::new(&node)),
+                    reply_handle: None,
                     in_reply_to_id: (root != c.id).then_some(root),
                     pull_request_review_id: None,
                     path: inline.path,

@@ -11,7 +11,11 @@ pub mod registry;
 pub mod traits;
 pub mod web;
 
-pub use capabilities::{ForgeAuthStatus, ForgeCapabilities, ForgeSnapshot, ForgeSummary};
+pub use capabilities::{
+    capabilities, validate_browse, ChangeStateFeatures, CoreFeatures, ForgeAuthStatus,
+    ForgeCapabilities, ForgeSnapshot, ForgeSummary, IssueFeatures, MergeFeatures,
+    NotificationFeatures, ReviewFeatures,
+};
 pub use driver::{CheckThreadInfo, ForgeDriver, ForgeDriverRegistry};
 pub use error::ForgeError;
 pub use git_remote::{decode_url_path, encode_url_path, GitRemoteUrls};
@@ -25,10 +29,11 @@ pub use browse_merge::merge_browse_pages;
 pub use query::{BrowsePage, BrowseQuery, BrowseSort, Conditional, FilterState, Involvement};
 pub use registry::ForgeRegistry;
 pub use traits::{
-    BoxFuture, ChangeStateAction, CheckProbe, CiForge, CreateChangeRequest, CreateIssueRequest,
-    DiffAnchor, Forge, HistoryForge, InlineCommentDraft, IssueForge, IssueRead, MergeOptions,
-    NotificationForge, NotificationPoll, NotificationRun, ParsedForgeUrl, PostedComment,
-    PostedCommentData, ReactionForge, ReleaseForge, RemoteFileForge, ReviewSubmission,
-    ReviewVerdict, StarForge, SubjectParticipants, SubjectRead, SubmittedReview,
-    UpdatedDescription, ViewerIdentity, WebUrlTarget,
+    AssigneeForge, BoxFuture, ChangeStateAction, ChangeStateForge, CheckProbe, CiForge,
+    CreateChangeRequest, CreateIssueRequest, DiffAnchor, Forge, HistoryForge, InlineCommentDraft,
+    IssueEngagementForge, IssueForge, IssueRead, MergeForge, MergeOptions, NotificationForge,
+    NotificationPoll, NotificationRun, ParsedForgeUrl, ParticipantForge, PostedComment,
+    PostedCommentData, ReactionForge, ReleaseForge, RemoteFileForge, RepositoryMetaForge,
+    ReviewSubmission, ReviewVerdict, ReviewerForge, StarForge, SubjectParticipants, SubjectRead,
+    SubmittedReview, ThreadResolutionForge, UpdatedDescription, ViewerIdentity, WebUrlTarget,
 };

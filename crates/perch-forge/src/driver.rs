@@ -111,8 +111,13 @@ impl ForgeDriverRegistry {
         if config.connection.kind.is_local() {
             return Ok(None);
         }
+        // A missing driver is a wiring mistake, not a feature the forge
+        // reports false, so it is not `Unsupported`.
         let Some(driver) = self.driver(config.connection.kind) else {
-            return Err(ForgeError::Unsupported("forge driver not registered"));
+            return Err(ForgeError::InvalidRequest(format!(
+                "no {} forge driver is registered",
+                config.connection.kind.descriptor().display_name
+            )));
         };
         driver.build(config)
     }

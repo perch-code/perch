@@ -1621,6 +1621,7 @@ dir = "missing"
                 id: 303,
                 remote_id: Some(perch_core::RemoteId::new("gl:note:303")),
                 handle: Some(perch_core::RemoteHandle::new("gl:note:303")),
+                reply_handle: None,
                 pull_request_review_id: Some(1),
                 in_reply_to_id: None,
                 user: "alice".into(),

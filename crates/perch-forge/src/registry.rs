@@ -175,13 +175,20 @@ mod tests {
     use crate::traits::*;
     use perch_core::{
         ChangeRefSpec, CommentRef, Discussion, ForgeKind, GitProtocol, ItemKind, MentionableUser,
-        MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, SubjectKey,
+        Profile, PullEvent, PullRequest, PullRequestOverview, SubjectKey,
     };
 
+    /// Routes by identity and URLs alone. The routing tests never ask it
+    /// for data, so each data method is unreachable rather than a claim
+    /// about what a forge supports.
     struct StubForge {
         id: ForgeId,
         kind: ForgeKind,
         host: String,
+    }
+
+    fn not_called<'a, T: Send + 'a>() -> BoxFuture<'a, Result<T, ForgeError>> {
+        Box::pin(async { unreachable!("the routing tests never call a forge") })
     }
 
     impl Forge for StubForge {
@@ -193,6 +200,9 @@ mod tests {
         }
         fn host(&self) -> &str {
             &self.host
+        }
+        fn core_features(&self) -> crate::CoreFeatures {
+            crate::CoreFeatures::default()
         }
         fn parse_remote_url(&self, url: &str) -> Option<RepoKey> {
             let prefix = format!("git@{}:", self.host);
@@ -236,28 +246,34 @@ mod tests {
             Some("oauth2".into())
         }
         fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
+        }
+        fn link_preview<'a>(
+            &'a self,
+            _target: &'a crate::preview::Target,
+        ) -> BoxFuture<'a, Result<Option<crate::preview::Preview>, ForgeError>> {
+            not_called()
         }
         fn profile<'a>(
             &'a self,
             _login: &'a str,
         ) -> BoxFuture<'a, Result<Option<Profile>, ForgeError>> {
-            Box::pin(async { Ok(None) })
+            not_called()
         }
         fn fetch_media<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn fetch_change_request<'a>(
             &'a self,
             _key: &'a SubjectKey,
         ) -> BoxFuture<'a, Result<PullRequest, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn fetch_change_overview<'a>(
             &'a self,
             _key: &'a SubjectKey,
         ) -> BoxFuture<'a, Result<PullRequestOverview, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn find_change_for_branch<'a>(
             &'a self,
@@ -266,116 +282,88 @@ mod tests {
             _branch: &'a str,
             _etag: Option<&'a str>,
         ) -> BoxFuture<'a, Result<Conditional<Option<PullRequest>>, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn create_change_request(
             &self,
             _req: CreateChangeRequest,
         ) -> BoxFuture<'_, Result<PullRequest, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
-        fn merge_change_request<'a>(
+        fn update_change_request<'a>(
             &'a self,
             _key: &'a SubjectKey,
-            _opts: MergeOptions,
-        ) -> BoxFuture<'a, Result<MergeResult, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
-        }
-        fn set_change_state<'a>(
-            &'a self,
-            _key: &'a SubjectKey,
-            _action: ChangeStateAction,
-        ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
-        }
-        fn set_change_draft<'a>(
-            &'a self,
-            _key: &'a SubjectKey,
-            _draft: bool,
-        ) -> BoxFuture<'a, Result<(), ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
-        }
-        fn set_requested_reviewers<'a>(
-            &'a self,
-            _key: &'a SubjectKey,
-            _reviewers: &'a [String],
-        ) -> BoxFuture<'a, Result<(), ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            _body: &'a str,
+        ) -> BoxFuture<'a, Result<UpdatedDescription, ForgeError>> {
+            not_called()
         }
         fn fetch_discussion<'a>(
             &'a self,
             _key: &'a SubjectKey,
         ) -> BoxFuture<'a, Result<Discussion, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn fetch_timeline<'a>(
             &'a self,
             _key: &'a SubjectKey,
             _reviews: &'a [perch_core::Review],
         ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn create_conversation_comment<'a>(
             &'a self,
             _key: &'a SubjectKey,
             _body: &'a str,
         ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn create_inline_comment<'a>(
             &'a self,
             _key: &'a SubjectKey,
             _draft: InlineCommentDraft,
         ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn reply_to_discussion<'a>(
             &'a self,
-            _discussion: &'a perch_core::DiscussionHandle,
+            _thread: &'a perch_core::ThreadRef,
             _body: &'a str,
         ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn update_comment<'a>(
             &'a self,
             _target: &'a CommentRef,
             _body: &'a str,
         ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn delete_comment<'a>(
             &'a self,
             _target: &'a CommentRef,
         ) -> BoxFuture<'a, Result<(), ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
-        }
-        fn set_discussion_resolved<'a>(
-            &'a self,
-            _discussion: &'a perch_core::DiscussionHandle,
-            _resolved: bool,
-        ) -> BoxFuture<'a, Result<bool, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn submit_review<'a>(
             &'a self,
             _key: &'a SubjectKey,
             _review: ReviewSubmission,
         ) -> BoxFuture<'a, Result<crate::SubmittedReview, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn browse<'a>(
             &'a self,
             _query: &'a BrowseQuery,
             _cursor: Option<&'a str>,
         ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>> {
-            Box::pin(async { Err(ForgeError::Unsupported("stub")) })
+            not_called()
         }
         fn mentionable_users<'a>(
             &'a self,
             _repo: &'a RepoKey,
             _prefix: &'a str,
         ) -> BoxFuture<'a, Result<Vec<MentionableUser>, ForgeError>> {
-            Box::pin(async { Ok(Vec::new()) })
+            not_called()
         }
     }
 

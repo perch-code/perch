@@ -2,13 +2,13 @@
 //! implementation (GitHub, GitLab, Bitbucket Cloud, Bitbucket Data Center).
 
 use perch_core::{
-    DiscussionHandle, GitProtocol, IssueCloseReason, ItemKind, MergeMethod, RemoteId, RepoKey,
-    Side, SubjectKey,
+    GitProtocol, IssueCloseReason, ItemKind, MergeMethod, RemoteId, RepoKey, Side, SubjectKey,
+    ThreadRef,
 };
 use perch_forge::{
     BrowseQuery, ChangeStateAction, CreateChangeRequest, DiffAnchor, Forge, ForgeCapabilities,
-    ForgeError, InlineCommentDraft, Involvement, MergeOptions, ReviewSubmission, ReviewVerdict,
-    WebUrlTarget,
+    ForgeError, InlineCommentDraft, Involvement, MergeForge, MergeOptions, ReviewSubmission,
+    ReviewVerdict, ReviewerForge, WebUrlTarget,
 };
 
 /// Verify identity, remote URL parsing, clone URL generation, and browser URL
@@ -45,90 +45,97 @@ pub fn assert_url_and_identity_contract(forge: &dyn Forge, repo: &RepoKey, chang
     assert_eq!(ref_spec.fallback_sha(), sha);
 }
 
-/// Verify absent-flag capability consistency across `ForgeCapabilities`:
-/// optional sub-trait accessors must match their bits, `validate_browse`
-/// must agree with `BROWSE_*`, and every absent capability's method must
-/// fail with `Err(ForgeError::Unsupported(_))` before touching HTTP.
-/// (This tests absent-flag behavior; positive live behavior is covered by
-/// the dialect-specific lifecycle and contract tests.)
+/// Verify what a forge's capabilities depend on beyond their derivation,
+/// which `perch_forge::capabilities`'s own tests hold bit by bit: that its
+/// `NESTED_REPO_PATHS` bit matches how it parses a nested path, that a
+/// sub-trait it returns supports something, and that every operation whose
+/// feature the forge reports false fails with `Err(ForgeError::Unsupported(_))`
+/// before touching HTTP. (This tests what a missing feature does; positive
+/// live behavior is covered by the dialect-specific lifecycle and contract
+/// tests.)
 pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
-    let caps = forge.capabilities();
+    let caps = perch_forge::capabilities(forge);
+    let core = forge.core_features();
+    let notifications = forge.notifications().map(|n| n.features());
+    let issues = forge.issues().map(|i| i.features());
+    let merges = forge.merges().map(|m| m.features());
+    let change_state = forge.change_state().map(|s| s.features());
 
-    let sub_traits: &[(ForgeCapabilities, bool, &str)] = &[
-        (
-            ForgeCapabilities::RELEASES,
-            forge.releases().is_some(),
-            "RELEASES bit must match releases()",
-        ),
-        (
-            ForgeCapabilities::NOTIFICATIONS,
-            forge.notifications().is_some(),
-            "NOTIFICATIONS bit must match notifications()",
-        ),
-        (
-            ForgeCapabilities::ISSUES,
-            forge.issues().is_some(),
-            "ISSUES bit must match issues()",
-        ),
-        (
-            ForgeCapabilities::CI_CHECKS,
-            forge.ci().is_some(),
-            "CI_CHECKS bit must match ci()",
-        ),
-        (
-            ForgeCapabilities::REACTIONS,
-            forge.reactions().is_some(),
-            "REACTIONS bit must match reactions()",
-        ),
-        (
-            ForgeCapabilities::HISTORY_SYNC,
-            forge.history().is_some(),
-            "HISTORY_SYNC bit must match history()",
-        ),
-        (
-            ForgeCapabilities::REMOTE_FILE_COMMIT,
-            forge.remote_files().is_some(),
-            "REMOTE_FILE_COMMIT bit must match remote_files()",
-        ),
-        (
-            ForgeCapabilities::STARS,
-            forge.stars().is_some(),
-            "STARS bit must match stars()",
-        ),
-    ];
-    for &(flag, present, msg) in sub_traits {
-        assert_eq!(caps.contains(flag), present, "{msg}");
-    }
+    // `perch_forge::capabilities` derives every other bit from the accessors
+    // and features read above: its sources are typed by the accessor each
+    // is read from, and its own tests hold each bit to its source.
+    // `NESTED_REPO_PATHS` alone comes from the forge kind's URL dialect, so
+    // check that this forge parses a nested path as it claims.
+    let nested_remote = format!("https://{}/group/sub/repo.git", repo.host());
+    assert_eq!(
+        caps.contains(ForgeCapabilities::NESTED_REPO_PATHS),
+        forge.parse_remote_url(&nested_remote).is_some(),
+        "NESTED_REPO_PATHS must match whether parse_remote_url accepts {nested_remote}"
+    );
+    // A forge that makes no state transition says so with `None`, not with a
+    // sub-trait whose features are all false.
+    assert_ne!(
+        change_state,
+        Some(perch_forge::ChangeStateFeatures::default()),
+        "change_state() must be None when it supports no transition"
+    );
 
     let pr = SubjectKey::new(repo.clone(), ItemKind::PullRequest, 1);
     let issue = SubjectKey::new(repo.clone(), ItemKind::Issue, 1);
     let dummy_id = RemoteId::new("1");
     let sha = "0123456789abcdef0123456789abcdef01234567";
+    let comment = perch_core::CommentRef {
+        subject: pr.clone(),
+        kind: perch_core::CommentKind::Conversation,
+        id: dummy_id.clone(),
+        handle: perch_core::RemoteHandle::new(dummy_id.as_str()),
+        thread: None,
+    };
 
-    if !forge.supports_participants() {
-        assert!(
-            matches!(
-                forge.participants(&[]).await,
-                Err(ForgeError::Unsupported(_))
-            ),
-            "supports_participants() == false must return Err(Unsupported)"
-        );
-    }
+    // `browse()` must refuse each query `perch_forge::validate_browse`
+    // refuses for this forge, which the checks below try.
+    let browse_involvement = BrowseQuery {
+        repos: vec![repo.clone()],
+        involvement: Involvement::AuthoredByMe,
+        ..Default::default()
+    };
+    let browse_text = BrowseQuery {
+        repos: vec![repo.clone()],
+        text: Some("fix".into()),
+        ..Default::default()
+    };
+    let browse_all_repos = BrowseQuery {
+        repos: Vec::new(),
+        ..Default::default()
+    };
+    // A forge without a tracker refuses an issue browse rather than quietly
+    // answering with change requests.
+    let browse_issues = BrowseQuery {
+        repos: vec![repo.clone()],
+        kind: Some(ItemKind::Issue),
+        ..Default::default()
+    };
 
-    // Table-driven check across every absent behavioral capability flag.
+    // Each operation below needs one feature, and must be refused when the
+    // forge reports that feature false. Some features have no capability
+    // bit (the app gates editing and deleting by each row's own rights), so
+    // every check is keyed on the feature itself. A check returns `None` when
+    // the forge lacks the sub-trait it calls through: there is nothing to
+    // call.
     type AbsentCheckFn<'a> =
         Box<dyn FnOnce() -> perch_forge::BoxFuture<'a, Option<Result<(), ForgeError>>> + 'a>;
 
     struct AbsentCheck<'a> {
-        flag: ForgeCapabilities,
+        /// Whether the forge reports the feature the operation needs.
+        reported: bool,
         name: &'a str,
         check: AbsentCheckFn<'a>,
     }
 
-    let mut checks: Vec<AbsentCheck<'_>> = vec![
+    let checks: Vec<AbsentCheck<'_>> = vec![
         AbsentCheck {
-            flag: ForgeCapabilities::NOTIFICATION_UNREAD,
-            name: "NOTIFICATION_UNREAD",
+            reported: notifications.is_some_and(|n| n.unread),
+            name: "mark_read without NotificationFeatures::unread",
             check: Box::new(|| {
                 let dummy = &dummy_id;
                 Box::pin(async move {
@@ -138,8 +145,8 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE,
-            name: "NOTIFICATION_UNSUBSCRIBE",
+            reported: notifications.is_some_and(|n| n.unsubscribe),
+            name: "ignore without NotificationFeatures::unsubscribe",
             check: Box::new(|| {
                 let dummy = &dummy_id;
                 Box::pin(async move {
@@ -149,34 +156,14 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::THREAD_RESOLUTION,
-            name: "THREAD_RESOLUTION",
-            check: Box::new(|| {
-                let pr = pr.clone();
-                Box::pin(async move {
-                    let handle = DiscussionHandle {
-                        subject: pr,
-                        discussion_id: Some(RemoteId::new("1")),
-                        root_comment_id: Some(1),
-                        handle: None,
-                    };
-                    Some(
-                        forge
-                            .set_discussion_resolved(&handle, true)
-                            .await
-                            .map(|_| ()),
-                    )
-                })
-            }),
-        },
-        AbsentCheck {
-            flag: ForgeCapabilities::MERGE_ADMIN_BYPASS,
-            name: "MERGE_ADMIN_BYPASS",
+            reported: merges.is_some_and(|m| m.admin_bypass),
+            name: "merge_change_request admin_bypass without MergeFeatures::admin_bypass",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
+                    let merges = forge.merges()?;
                     Some(
-                        forge
+                        merges
                             .merge_change_request(
                                 pr,
                                 MergeOptions {
@@ -195,16 +182,19 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::DRAFT_TOGGLE,
-            name: "DRAFT_TOGGLE (set_change_draft)",
+            reported: change_state.is_some_and(|s| s.draft),
+            name: "set_change_draft without ChangeStateFeatures::draft",
             check: Box::new(|| {
                 let pr = &pr;
-                Box::pin(async move { Some(forge.set_change_draft(pr, true).await) })
+                Box::pin(async move {
+                    let state = forge.change_state()?;
+                    Some(state.set_change_draft(pr, true).await)
+                })
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::DRAFT_TOGGLE,
-            name: "DRAFT_TOGGLE (create_change_request draft)",
+            reported: change_state.is_some_and(|s| s.draft),
+            name: "create_change_request draft without ChangeStateFeatures::draft",
             check: Box::new(|| {
                 let repo = repo.clone();
                 Box::pin(async move {
@@ -226,13 +216,14 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::AUTO_MERGE,
-            name: "AUTO_MERGE",
+            reported: merges.is_some_and(|m| m.auto_merge),
+            name: "merge_change_request auto_merge without MergeFeatures::auto_merge",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
+                    let merges = forge.merges()?;
                     Some(
-                        forge
+                        merges
                             .merge_change_request(
                                 pr,
                                 MergeOptions {
@@ -251,8 +242,8 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::INLINE_MULTILINE_COMMENTS,
-            name: "INLINE_MULTILINE_COMMENTS (create_inline_comment)",
+            reported: core.inline_multiline_comments,
+            name: "create_inline_comment over lines without CoreFeatures::inline_multiline_comments",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
@@ -283,8 +274,8 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::INLINE_MULTILINE_COMMENTS,
-            name: "INLINE_MULTILINE_COMMENTS (submit_review)",
+            reported: core.inline_multiline_comments,
+            name: "submit_review over lines without CoreFeatures::inline_multiline_comments",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
@@ -320,8 +311,8 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::REVIEW_APPROVE,
-            name: "REVIEW_APPROVE",
+            reported: core.review.approve,
+            name: "submit_review Approve without ReviewFeatures::approve",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
@@ -343,8 +334,8 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::REVIEW_REQUEST_CHANGES,
-            name: "REVIEW_REQUEST_CHANGES",
+            reported: core.review.request_changes,
+            name: "submit_review RequestChanges without ReviewFeatures::request_changes",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
@@ -366,33 +357,14 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::REQUEST_REVIEWERS,
-            name: "REQUEST_REVIEWERS",
-            check: Box::new(|| {
-                let pr = &pr;
-                Box::pin(
-                    async move { Some(forge.set_requested_reviewers(pr, &["alice".into()]).await) },
-                )
-            }),
-        },
-        AbsentCheck {
-            flag: ForgeCapabilities::ASSIGNEES,
-            name: "ASSIGNEES",
-            check: Box::new(|| {
-                let pr = &pr;
-                Box::pin(
-                    async move { Some(forge.change_assignee(pr, "alice", true).await.map(|_| ())) },
-                )
-            }),
-        },
-        AbsentCheck {
-            flag: ForgeCapabilities::CHANGE_CLOSE,
-            name: "CHANGE_CLOSE",
+            reported: change_state.is_some_and(|s| s.close),
+            name: "set_change_state Close without ChangeStateFeatures::close",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
+                    let state = forge.change_state()?;
                     Some(
-                        forge
+                        state
                             .set_change_state(pr, ChangeStateAction::Close)
                             .await
                             .map(|_| ()),
@@ -401,13 +373,14 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::CHANGE_REOPEN,
-            name: "CHANGE_REOPEN",
+            reported: change_state.is_some_and(|s| s.reopen),
+            name: "set_change_state Reopen without ChangeStateFeatures::reopen",
             check: Box::new(|| {
                 let pr = &pr;
                 Box::pin(async move {
+                    let state = forge.change_state()?;
                     Some(
-                        forge
+                        state
                             .set_change_state(pr, ChangeStateAction::Reopen)
                             .await
                             .map(|_| ()),
@@ -416,8 +389,8 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST,
-            name: "CROSS_REPO_CHANGE_REQUEST",
+            reported: core.cross_repo_change_request,
+            name: "create_change_request from another repository without CoreFeatures::cross_repo_change_request",
             check: Box::new(|| {
                 let repo = repo.clone();
                 Box::pin(async move {
@@ -440,33 +413,8 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::MERGE,
-            name: "MERGE",
-            check: Box::new(|| {
-                let pr = &pr;
-                Box::pin(async move {
-                    Some(
-                        forge
-                            .merge_change_request(
-                                pr,
-                                MergeOptions {
-                                    head_sha: sha.into(),
-                                    method: MergeMethod::Merge,
-                                    commit_message: None,
-                                    auto_merge: false,
-                                    delete_source_branch: false,
-                                    admin_bypass: false,
-                                },
-                            )
-                            .await
-                            .map(|_| ()),
-                    )
-                })
-            }),
-        },
-        AbsentCheck {
-            flag: ForgeCapabilities::ISSUE_CLOSE_REASONS,
-            name: "ISSUE_CLOSE_REASONS",
+            reported: issues.is_some_and(|i| i.close_reasons),
+            name: "close_issue NotPlanned without IssueFeatures::close_reasons",
             check: Box::new(|| {
                 let issue = &issue;
                 Box::pin(async move {
@@ -481,86 +429,93 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
-            flag: ForgeCapabilities::BROWSE_TEXT,
-            name: "BROWSE_TEXT (issue_references)",
+            reported: core.browse_text,
+            name: "issue_references without CoreFeatures::browse_text",
             check: Box::new(|| {
                 Box::pin(
                     async move { Some(forge.issue_references(repo, "fix", 5).await.map(|_| ())) },
                 )
             }),
         },
+        AbsentCheck {
+            reported: core.edit_description,
+            name: "update_change_request without CoreFeatures::edit_description",
+            check: Box::new(|| {
+                let pr = &pr;
+                Box::pin(async move {
+                    Some(
+                        forge
+                            .update_change_request(pr, "edited")
+                            .await
+                            .map(|_| ()),
+                    )
+                })
+            }),
+        },
+        AbsentCheck {
+            reported: core.edit_comments,
+            name: "update_comment without CoreFeatures::edit_comments",
+            check: Box::new(|| {
+                let comment = &comment;
+                Box::pin(async move {
+                    Some(forge.update_comment(comment, "edited").await.map(|_| ()))
+                })
+            }),
+        },
+        AbsentCheck {
+            reported: core.delete_comments,
+            name: "delete_comment without CoreFeatures::delete_comments",
+            check: Box::new(|| {
+                let comment = &comment;
+                Box::pin(async move { Some(forge.delete_comment(comment).await) })
+            }),
+        },
+        AbsentCheck {
+            reported: core.browse_involvement,
+            name: "browse by involvement without CoreFeatures::browse_involvement",
+            check: Box::new(|| {
+                let query = &browse_involvement;
+                Box::pin(async move { Some(forge.browse(query, None).await.map(|_| ())) })
+            }),
+        },
+        AbsentCheck {
+            reported: core.browse_text,
+            name: "browse by text without CoreFeatures::browse_text",
+            check: Box::new(|| {
+                let query = &browse_text;
+                Box::pin(async move { Some(forge.browse(query, None).await.map(|_| ())) })
+            }),
+        },
+        AbsentCheck {
+            reported: core.browse_all_repos,
+            name: "browse without a repository without CoreFeatures::browse_all_repos",
+            check: Box::new(|| {
+                let query = &browse_all_repos;
+                Box::pin(async move { Some(forge.browse(query, None).await.map(|_| ())) })
+            }),
+        },
+        AbsentCheck {
+            reported: issues.is_some(),
+            name: "an issue browse without issues()",
+            check: Box::new(|| {
+                let query = &browse_issues;
+                Box::pin(async move { Some(forge.browse(query, None).await.map(|_| ())) })
+            }),
+        },
     ];
 
-    for entry in checks.drain(..) {
-        if !caps.contains(entry.flag) {
-            if let Some(outcome) = (entry.check)().await {
-                assert!(
-                    matches!(outcome, Err(ForgeError::Unsupported(_))),
-                    "absent {} must fail with Err(ForgeError::Unsupported(_)), got {outcome:?}",
-                    entry.name
-                );
-            }
+    for entry in checks {
+        if entry.reported {
+            continue;
+        }
+        if let Some(outcome) = (entry.check)().await {
+            assert!(
+                matches!(outcome, Err(ForgeError::Unsupported(_))),
+                "{} must fail with Err(ForgeError::Unsupported(_)), got {outcome:?}",
+                entry.name
+            );
         }
     }
-
-    // Browse validation flags must agree between advertised capabilities and validate_browse().
-    let browse_involvement = BrowseQuery {
-        repos: vec![repo.clone()],
-        involvement: Involvement::AuthoredByMe,
-        ..Default::default()
-    };
-    assert_eq!(
-        caps.contains(ForgeCapabilities::BROWSE_INVOLVEMENT),
-        forge.validate_browse(&browse_involvement).is_ok(),
-        "BROWSE_INVOLVEMENT must match validate_browse()"
-    );
-    if !caps.contains(ForgeCapabilities::BROWSE_INVOLVEMENT) {
-        assert!(matches!(
-            forge.browse(&browse_involvement, None).await,
-            Err(ForgeError::Unsupported(_))
-        ));
-    }
-
-    let browse_text = BrowseQuery {
-        repos: vec![repo.clone()],
-        text: Some("fix".into()),
-        ..Default::default()
-    };
-    assert_eq!(
-        caps.contains(ForgeCapabilities::BROWSE_TEXT),
-        forge.validate_browse(&browse_text).is_ok(),
-        "BROWSE_TEXT must match validate_browse()"
-    );
-    if !caps.contains(ForgeCapabilities::BROWSE_TEXT) {
-        assert!(matches!(
-            forge.browse(&browse_text, None).await,
-            Err(ForgeError::Unsupported(_))
-        ));
-    }
-
-    let browse_all_repos = BrowseQuery {
-        repos: Vec::new(),
-        ..Default::default()
-    };
-    assert_eq!(
-        caps.contains(ForgeCapabilities::BROWSE_ALL_REPOS),
-        forge.validate_browse(&browse_all_repos).is_ok(),
-        "BROWSE_ALL_REPOS must match validate_browse()"
-    );
-    if !caps.contains(ForgeCapabilities::BROWSE_ALL_REPOS) {
-        assert!(matches!(
-            forge.browse(&browse_all_repos, None).await,
-            Err(ForgeError::Unsupported(_))
-        ));
-    }
-
-    // Repo path nesting shape must agree with NESTED_REPO_PATHS.
-    let nested_remote = format!("https://{}/group/sub/repo.git", repo.host());
-    assert_eq!(
-        caps.contains(ForgeCapabilities::NESTED_REPO_PATHS),
-        forge.parse_remote_url(&nested_remote).is_some(),
-        "NESTED_REPO_PATHS must match parse_remote_url on a 3-segment path"
-    );
 }
 
 /// Verify core read-path operations against a forge wired to a mock server:
@@ -608,35 +563,70 @@ pub use transport::assert_transport_contract;
 
 /// Exercise a provider's returned identities through a complete inline and
 /// conversation discussion, verifying receipt `RemoteId` parity with `fetch_discussion`.
+///
+/// Every mutation acts on a ref built from the rows `fetch_discussion` returns,
+/// as the engine acts on what it kept, never on the receipt the write returned:
+/// the adapter must act from the row's `RemoteId` and handle alone. Each
+/// receipt's handles must name the rows it names, since the cache keeps them
+/// and the engine acts on them until the next read; a receipt that names its
+/// thread by another handle than a read does is replied to by that handle
+/// too. Each mutation the forge supports is exercised. Thread resolution is
+/// tried only where `thread_resolution()` hands one out, and reactions only
+/// where `reactions()` does; an edit or delete the forge does not support
+/// must say so with `Unsupported`. Deleting the description, which no forge
+/// does, or editing it as a comment rather than through its subject, must be
+/// refused as `InvalidRequest`.
 pub async fn assert_discussion_write_contract(
     forge: &dyn Forge,
     key: &SubjectKey,
     anchor: perch_forge::DiffAnchor,
 ) {
-    use perch_core::{CommentRef, Discussion, RemoteHandle};
+    use perch_core::{CommentRef, Discussion};
     use perch_forge::{InlineCommentDraft, PostedCommentData, ReviewSubmission, ReviewVerdict};
-    let find_ref = |read: &Discussion, receipt: &CommentRef| {
-        let match_key = receipt
-            .handle
-            .as_ref()
-            .map(RemoteHandle::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| receipt.native_id.map(|n| n.to_string()))
+    // The row a receipt names, found by its `RemoteId`, as a ref built from
+    // that row. A receipt without the handle a read lists may stand its
+    // `RemoteId` in for it, which its adapter must then act on.
+    let fetched_ref = |read: &Discussion, receipt: &CommentRef| -> CommentRef {
+        let fetched = read
+            .comment_ref(key, receipt.id.as_str(), receipt.kind)
             .unwrap_or_else(|| {
                 panic!(
-                    "receipt for {:?} {:?} must carry native_id or handle",
-                    receipt.kind, receipt.comment_id
+                    "fetch_discussion must list {:?} {} with its handle",
+                    receipt.kind, receipt.id
                 )
             });
-        read.comment_ref(key, &match_key, receipt.kind)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing fetched ref for {:?} {} (lookup={match_key})",
-                    receipt.kind, receipt.comment_id
-                )
-            })
+        assert_eq!(
+            fetched.id, receipt.id,
+            "the fetched row must carry the receipt's RemoteId"
+        );
+        assert_eq!(fetched.subject, *key);
+        assert!(
+            fetched.handle == receipt.handle || receipt.handle.as_str() == receipt.id.as_str(),
+            "the receipt for {} must carry its row's handle {} or its RemoteId, not {}",
+            receipt.id,
+            fetched.handle,
+            receipt.handle
+        );
+        fetched
     };
+    // The thread a receipt says its write created or joined must be the
+    // fetched one, by `RemoteId` and by handle (or its `RemoteId` in its
+    // place, which `reply_by_receipt` then replies by).
+    let same_thread = |receipt: &CommentRef, fetched: &ThreadRef, write: &str| {
+        let named = receipt
+            .thread
+            .as_ref()
+            .unwrap_or_else(|| panic!("{write} receipt must carry its thread"));
+        assert_eq!(named.subject, *key);
+        assert_eq!(named.id, fetched.id, "{write} receipt names another thread");
+        assert!(
+            named.handle == fetched.handle || named.handle.as_str() == named.id.as_str(),
+            "{write} receipt must carry its thread's handle {} or its RemoteId, not {}",
+            fetched.handle,
+            named.handle
+        );
+    };
+
     let posted = forge
         .create_inline_comment(
             key,
@@ -647,72 +637,67 @@ pub async fn assert_discussion_write_contract(
         )
         .await
         .unwrap();
-    let Some(PostedCommentData::Inline(root)) = posted.data else {
+    let Some(PostedCommentData::Inline(root)) = &posted.data else {
         panic!("an inline write must return its persisted row")
     };
     assert!(root.id > 0 && !root.user.is_empty());
-    assert_eq!(posted.target.native_id, Some(root.id));
+    assert_eq!(root.remote_id.as_ref(), Some(&posted.target.id));
     assert_eq!(posted.target.subject, *key);
     let read = forge.fetch_discussion(key).await.unwrap();
-    let mut posted_lookup = posted.target.clone();
-    if posted_lookup.handle.is_none() {
-        posted_lookup.handle = root.handle.clone();
+    // A description is edited through its subject, never deleted, so
+    // deleting one, or editing it as a comment, is a caller bug rather than
+    // a missing feature.
+    if let Some(body) = read
+        .target_key()
+        .and_then(|id| read.comment_ref(key, id, perch_core::CommentKind::PullRequestBody))
+    {
+        let outcome = forge.delete_comment(&body).await;
+        assert!(
+            matches!(outcome, Err(ForgeError::InvalidRequest(_))),
+            "deleting a description must fail with InvalidRequest, got {outcome:?}"
+        );
+        let outcome = forge.update_comment(&body, "contract edit").await;
+        assert!(
+            matches!(outcome, Err(ForgeError::InvalidRequest(_))),
+            "editing a description as a comment must fail with InvalidRequest, got {outcome:?}"
+        );
     }
-    let remote = find_ref(&read, &posted_lookup);
-    assert_eq!(remote.comment_id, posted.target.comment_id);
-    let thread = remote.discussion.unwrap();
+    let remote = fetched_ref(&read, &posted.target);
+    let thread = remote
+        .thread
+        .clone()
+        .expect("an inline root's fetched row must name its thread");
     assert_eq!(thread.subject, *key);
-    assert_eq!(thread.discussion_id, Some(posted.target.comment_id.clone()));
+    assert_eq!(thread.id, posted.target.id, "a thread is named by its root");
+    same_thread(&posted.target, &thread, "an inline");
+    reply_by_receipt(forge, &posted.target, &thread, "an inline").await;
+
     let reply = forge
         .reply_to_discussion(&thread, "contract reply")
         .await
         .unwrap();
     assert_eq!(reply.target.subject, *key);
-    assert_ne!(reply.target.native_id, posted.target.native_id);
-    let reply_handle = match &reply.data {
-        Some(PostedCommentData::Inline(c)) => c.handle.clone(),
-        _ => None,
-    };
+    assert_ne!(reply.target.id, posted.target.id);
+    same_thread(&reply.target, &thread, "a reply");
+    reply_by_receipt(forge, &reply.target, &thread, "a reply").await;
     let read = forge.fetch_discussion(key).await.unwrap();
-    let mut reply_lookup = reply.target.clone();
-    if reply_lookup.handle.is_none() {
-        reply_lookup.handle = reply_handle;
-    }
-    let reply_ref = find_ref(&read, &reply_lookup);
-    assert_eq!(reply_ref.comment_id, reply.target.comment_id);
-    assert!(forge.set_discussion_resolved(&thread, true).await.unwrap());
-    let edited = forge
-        .update_comment(&reply.target, "contract edit")
-        .await
-        .unwrap();
-    assert_eq!(edited.target, reply.target);
-    assert_eq!(edited.body, "contract edit");
-    if let Some(reactions) = forge.reactions() {
-        for add in [true, false] {
-            reactions
-                .set_reaction(&reply.target, perch_core::ReactionKind::Heart, add)
-                .await
-                .unwrap();
-        }
-    }
-    forge.delete_comment(&reply.target).await.unwrap();
+    let reply_ref = fetched_ref(&read, &reply.target);
+    assert_eq!(reply_ref.thread.as_ref().map(|t| &t.id), Some(&thread.id));
+
+    assert_thread_resolution(forge, &thread).await;
+    assert_comment_mutations(forge, &reply_ref).await;
 
     let conv = forge
         .create_conversation_comment(key, "contract conversation")
         .await
         .unwrap();
     assert_eq!(conv.target.subject, *key);
-    let conv_handle = match &conv.data {
-        Some(PostedCommentData::Conversation(c)) => c.handle.clone(),
-        _ => None,
-    };
-    let read = forge.fetch_discussion(key).await.unwrap();
-    let mut conv_lookup = conv.target.clone();
-    if conv_lookup.handle.is_none() {
-        conv_lookup.handle = conv_handle;
+    if let Some(PostedCommentData::Conversation(row)) = &conv.data {
+        assert_eq!(row.remote_id.as_ref(), Some(&conv.target.id));
     }
-    let conv_ref = find_ref(&read, &conv_lookup);
-    assert_eq!(conv_ref.comment_id, conv.target.comment_id);
+    let read = forge.fetch_discussion(key).await.unwrap();
+    let conv_ref = fetched_ref(&read, &conv.target);
+    assert_comment_mutations(forge, &conv_ref).await;
 
     let submitted = forge
         .submit_review(
@@ -735,34 +720,166 @@ pub async fn assert_discussion_write_contract(
     );
     let read = forge.fetch_discussion(key).await.unwrap();
     if let Some(target) = &submitted.target {
-        let mut target_lookup = target.clone();
-        if target_lookup.handle.is_none() {
-            target_lookup.handle = submitted.review.as_ref().and_then(|r| r.handle.clone());
-        }
-        let fetched = find_ref(&read, &target_lookup);
-        assert_eq!(fetched.comment_id, target.comment_id);
+        fetched_ref(&read, target);
     }
     if let Some(summary) = &submitted.summary {
-        let mut sum_lookup = summary.target.clone();
-        if sum_lookup.handle.is_none() {
-            sum_lookup.handle = match &summary.data {
-                Some(PostedCommentData::Conversation(c)) => c.handle.clone(),
-                _ => None,
-            };
-        }
-        let fetched = find_ref(&read, &sum_lookup);
-        assert_eq!(fetched.comment_id, summary.target.comment_id);
+        fetched_ref(&read, &summary.target);
     }
     for comment in &submitted.comments {
-        let mut comment_lookup = comment.target.clone();
-        if comment_lookup.handle.is_none() {
-            comment_lookup.handle = match &comment.data {
-                Some(PostedCommentData::Inline(c)) => c.handle.clone(),
-                _ => None,
-            };
+        fetched_ref(&read, &comment.target);
+    }
+}
+
+/// Reply to the thread `receipt` names, where it names it by another handle
+/// than `fetched`, the thread as a read lists it: the cache keeps a receipt's
+/// thread handle and the engine replies by it until the next read, so the
+/// adapter must take a reply by it.
+async fn reply_by_receipt(
+    forge: &dyn Forge,
+    receipt: &perch_core::CommentRef,
+    fetched: &ThreadRef,
+    write: &str,
+) {
+    let Some(named) = receipt
+        .thread
+        .as_ref()
+        .filter(|named| named.handle != fetched.handle)
+    else {
+        return;
+    };
+    let reply = forge
+        .reply_to_discussion(named, "contract reply")
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{write} receipt's thread handle {} must take a reply: {e}",
+                named.handle
+            )
+        });
+    assert_eq!(
+        reply.target.thread.as_ref().map(|t| &t.id),
+        Some(&fetched.id),
+        "a reply by {write} receipt's thread handle must join that thread"
+    );
+}
+
+/// Edit, react to and delete `target`, a ref built from a fetched row, each
+/// as far as `forge` supports it. Reactions are tried only where
+/// `reactions()` hands them out; an edit or delete that `core_features()`
+/// says the forge does not make must answer `Unsupported`.
+pub async fn assert_comment_mutations(forge: &dyn Forge, target: &perch_core::CommentRef) {
+    let features = forge.core_features();
+    let edited = forge.update_comment(target, "contract edit").await;
+    if features.edit_comments {
+        let edited = edited.unwrap();
+        assert_eq!(
+            edited.target, *target,
+            "an edit receipt must name the comment it edited"
+        );
+        assert_eq!(edited.body, "contract edit");
+    } else {
+        assert!(matches!(edited, Err(ForgeError::Unsupported(_))));
+    }
+    if let Some(reactions) = forge.reactions() {
+        for add in [true, false] {
+            reactions
+                .set_reaction(target, perch_core::ReactionKind::Heart, add)
+                .await
+                .unwrap();
         }
-        let fetched = find_ref(&read, &comment_lookup);
-        assert_eq!(fetched.comment_id, comment.target.comment_id);
+    }
+    let deleted = forge.delete_comment(target).await;
+    if features.delete_comments {
+        deleted.unwrap();
+    } else {
+        assert!(matches!(deleted, Err(ForgeError::Unsupported(_))));
+    }
+}
+
+/// Resolve `thread` and reopen it where `forge` resolves threads. One that
+/// does not has no `thread_resolution()` to ask, so there is nothing to try.
+pub async fn assert_thread_resolution(forge: &dyn Forge, thread: &ThreadRef) {
+    let Some(resolution) = forge.thread_resolution() else {
+        return;
+    };
+    for resolved in [true, false] {
+        let answer = resolution.set_discussion_resolved(thread, resolved).await;
+        assert_eq!(answer.unwrap(), resolved);
+    }
+}
+
+/// Verify that a target of the wrong kind is refused as a caller bug, with
+/// `InvalidRequest`, whatever the forge's features say: a description named
+/// to `update_comment` (it is edited through its subject) or to
+/// `delete_comment` (it is never deleted), a review named to `delete_comment`,
+/// a comment on an issue where the forge has no issues, and an issue's thread
+/// named to `set_discussion_resolved` where the forge resolves threads. Each
+/// is a mistake the adapter can see without asking the server. The refs carry
+/// a placeholder `RemoteId`, which an adapter may refuse first instead, as the
+/// same kind of caller bug.
+pub async fn assert_wrong_kinds_are_invalid_requests(forge: &dyn Forge, repo: &RepoKey) {
+    use perch_core::{CommentKind, CommentRef, RemoteHandle};
+    let pr = SubjectKey::new(repo.clone(), ItemKind::PullRequest, 1);
+    let issue = SubjectKey::new(repo.clone(), ItemKind::Issue, 1);
+    let comment = |subject: &SubjectKey, kind: CommentKind| CommentRef {
+        subject: subject.clone(),
+        kind,
+        id: RemoteId::new("1"),
+        handle: RemoteHandle::new("1"),
+        thread: None,
+    };
+    let invalid = |what: String, outcome: Result<(), ForgeError>| {
+        assert!(
+            matches!(outcome, Err(ForgeError::InvalidRequest(_))),
+            "{what} must fail with InvalidRequest, got {outcome:?}"
+        );
+    };
+    let mut edits = vec![
+        comment(&pr, CommentKind::PullRequestBody),
+        comment(&issue, CommentKind::IssueBody),
+    ];
+    let mut deletes = vec![
+        comment(&pr, CommentKind::PullRequestBody),
+        comment(&issue, CommentKind::IssueBody),
+        comment(&pr, CommentKind::Review),
+    ];
+    if forge.issues().is_none() {
+        edits.push(comment(&issue, CommentKind::Conversation));
+        deletes.push(comment(&issue, CommentKind::Conversation));
+    }
+    for target in &edits {
+        invalid(
+            format!(
+                "update_comment of a {:?} on a {:?}",
+                target.kind, target.subject.kind
+            ),
+            forge.update_comment(target, "edited").await.map(|_| ()),
+        );
+    }
+    for target in &deletes {
+        invalid(
+            format!(
+                "delete_comment of a {:?} on a {:?}",
+                target.kind, target.subject.kind
+            ),
+            forge.delete_comment(target).await,
+        );
+    }
+    if let Some(resolution) = forge.thread_resolution() {
+        let thread = ThreadRef {
+            subject: issue,
+            id: RemoteId::new("1"),
+            handle: RemoteHandle::new("1"),
+        };
+        for resolved in [true, false] {
+            invalid(
+                format!("set_discussion_resolved({resolved}) of an issue's thread"),
+                resolution
+                    .set_discussion_resolved(&thread, resolved)
+                    .await
+                    .map(|_| ()),
+            );
+        }
     }
 }
 
@@ -777,22 +894,24 @@ pub async fn assert_change_description_update(
 }
 
 /// Request and clear reviewers on a change request (`REQUEST_REVIEWERS`).
+/// Taking the sub-trait means a forge without reviewer requests cannot be
+/// passed in at all.
 pub async fn assert_requested_reviewers_lifecycle(
-    forge: &dyn Forge,
+    reviewers: &dyn ReviewerForge,
     key: &SubjectKey,
     reviewer: &str,
 ) {
-    forge
+    reviewers
         .set_requested_reviewers(key, &[reviewer.to_owned()])
         .await
         .unwrap();
-    let pull = forge.fetch_change_request(key).await.unwrap();
+    let pull = reviewers.fetch_change_request(key).await.unwrap();
     assert_eq!(pull.requested_reviewers.len(), 1);
     assert!(pull.requested_reviewers[0]
         .login
         .eq_ignore_ascii_case(reviewer));
-    forge.set_requested_reviewers(key, &[]).await.unwrap();
-    assert!(forge
+    reviewers.set_requested_reviewers(key, &[]).await.unwrap();
+    assert!(reviewers
         .fetch_change_request(key)
         .await
         .unwrap()
@@ -803,6 +922,8 @@ pub async fn assert_requested_reviewers_lifecycle(
 /// Close an open change request and confirm it transitions to closed (`CHANGE_CLOSE`).
 pub async fn assert_change_close_lifecycle(forge: &dyn Forge, key: &SubjectKey) {
     forge
+        .change_state()
+        .expect("closing needs change_state()")
         .set_change_state(key, ChangeStateAction::Close)
         .await
         .unwrap();
@@ -812,6 +933,8 @@ pub async fn assert_change_close_lifecycle(forge: &dyn Forge, key: &SubjectKey) 
 /// Reopen a closed change request and confirm it transitions to open (`CHANGE_REOPEN`).
 pub async fn assert_change_reopen_lifecycle(forge: &dyn Forge, key: &SubjectKey) {
     forge
+        .change_state()
+        .expect("reopening needs change_state()")
         .set_change_state(key, ChangeStateAction::Reopen)
         .await
         .unwrap();
@@ -820,8 +943,11 @@ pub async fn assert_change_reopen_lifecycle(forge: &dyn Forge, key: &SubjectKey)
 
 /// Toggle draft status on an open change request and restore its non-draft state (`DRAFT_TOGGLE`).
 pub async fn assert_change_draft_toggle(forge: &dyn Forge, key: &SubjectKey) {
+    let state = forge
+        .change_state()
+        .expect("toggling drafts needs change_state()");
     for draft in [true, false] {
-        forge.set_change_draft(key, draft).await.unwrap();
+        state.set_change_draft(key, draft).await.unwrap();
         assert_eq!(forge.fetch_change_request(key).await.unwrap().draft, draft);
     }
 }
@@ -833,29 +959,32 @@ pub async fn assert_change_lifecycle(
     description: &str,
     reviewer: &str,
 ) {
-    let caps = forge.capabilities();
-    if caps.contains(ForgeCapabilities::CHANGE_CLOSE) {
+    let state = forge
+        .change_state()
+        .map(|s| s.features())
+        .unwrap_or_default();
+    if forge.core_features().edit_description {
         assert_change_description_update(forge, key, description).await;
     }
-    if caps.contains(ForgeCapabilities::REQUEST_REVIEWERS) {
-        assert_requested_reviewers_lifecycle(forge, key, reviewer).await;
+    if let Some(reviewers) = forge.reviewers() {
+        assert_requested_reviewers_lifecycle(reviewers, key, reviewer).await;
     }
-    if caps.contains(ForgeCapabilities::CHANGE_CLOSE) {
+    if state.close {
         assert_change_close_lifecycle(forge, key).await;
     }
-    if caps.contains(ForgeCapabilities::CHANGE_REOPEN) {
+    if state.reopen {
         assert_change_reopen_lifecycle(forge, key).await;
     }
 }
 
 /// Verify a confirmed immediate merge. A queued change cannot claim a merge SHA.
 pub async fn assert_merge_contract(
-    forge: &dyn Forge,
+    merges: &dyn MergeForge,
     key: &SubjectKey,
     opts: perch_forge::MergeOptions,
 ) -> perch_core::MergeResult {
     assert!(!opts.auto_merge);
-    let result = forge.merge_change_request(key, opts).await.unwrap();
+    let result = merges.merge_change_request(key, opts).await.unwrap();
     assert!(result.merged);
     assert!(result
         .sha
@@ -896,25 +1025,19 @@ pub async fn assert_browse_pagination(
 }
 
 /// Verify `NotificationForge::ignore` unsubscribes and marks `thread_id` done
-/// so it leaves the inbox when `NOTIFICATION_UNSUBSCRIBE` is advertised, and
-/// returns `Err(ForgeError::Unsupported(_))` otherwise.
+/// so it leaves the inbox when `NotificationFeatures::unsubscribe` is
+/// reported, and returns `Err(ForgeError::Unsupported(_))` otherwise.
 pub async fn assert_notification_ignore_contract(forge: &dyn Forge, thread_id: &RemoteId) {
     let Some(notifs) = forge.notifications() else {
-        assert!(!forge
-            .capabilities()
-            .contains(ForgeCapabilities::NOTIFICATIONS));
         return;
     };
-    if !forge
-        .capabilities()
-        .contains(ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE)
-    {
+    if !notifs.features().unsubscribe {
         assert!(
             matches!(
                 notifs.ignore(thread_id).await,
                 Err(ForgeError::Unsupported(_))
             ),
-            "forges without NOTIFICATION_UNSUBSCRIBE must reject ignore() with Unsupported"
+            "forges whose notifications cannot unsubscribe must reject ignore() with Unsupported"
         );
         return;
     }

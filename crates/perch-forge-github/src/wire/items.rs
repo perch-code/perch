@@ -69,7 +69,10 @@ impl IssuePayload {
         Issue {
             viewer_can_update: false,
             number: self.number,
-            node_id: self.node_id,
+            // Named as the issue's discussion names its description.
+            remote_id: handle
+                .is_some()
+                .then(|| perch_core::RemoteId::new("gh:body")),
             handle,
             html_url: self.html_url.filter(|u| !u.trim().is_empty()),
             title: self.title,
@@ -148,6 +151,27 @@ mod tests {
         assert_eq!(issue.comments, 3);
         assert_eq!(issue.created_at, Some(at("2026-09-14T14:02:00Z")));
         assert_eq!(issue.repo.path(), "slatedb/slatedb");
+    }
+
+    #[test]
+    fn an_issue_is_named_by_its_description_only_with_a_node() {
+        let repo = perch_core::RepoKey::github("slatedb/slatedb").unwrap();
+        let json = ISSUE_PAYLOAD.replace(
+            r#""number": 42,"#,
+            r#""number": 42, "node_id": "I_kwDO42","#,
+        );
+        let payload: IssuePayload = serde_json::from_str(&json).unwrap();
+        let issue = payload.into_issue(&repo);
+        // As the issue's discussion names its description.
+        assert_eq!(issue.remote_id, Some(perch_core::RemoteId::new("gh:body")));
+        assert_eq!(
+            issue.handle,
+            Some(perch_core::RemoteHandle::new("I_kwDO42"))
+        );
+
+        let payload: IssuePayload = serde_json::from_str(ISSUE_PAYLOAD).unwrap();
+        let issue = payload.into_issue(&repo);
+        assert_eq!((issue.remote_id, issue.handle), (None, None));
     }
 
     #[test]

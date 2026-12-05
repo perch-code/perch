@@ -389,18 +389,33 @@ pub fn composer_view(
             // A reviewer's words, edited, stay where they are, Perch's. A
             // comment on GitHub shows its new words at once and goes back
             // to GitHub with them, keeping the whitespace it opens with,
-            // an indented code block's.
+            // an indented code block's. One nothing placed when the box
+            // opened may be placed by now; until it is, the box keeps
+            // what was typed and says why nothing went.
+            let edit_kind = match &edit_kind {
+                Some(EditKind::Unplaced) => self::edit_kind(state, &composer),
+                kind => kind.clone(),
+            };
             match (&edit_kind, &composer.editing) {
                 (Some(EditKind::Reviewer), Some(id)) => {
                     backend.edit_reviewer_message(&item_id, id, question.trim());
                     state.composer_sent();
                     return;
                 }
-                (Some(EditKind::Posted { node_id, place }), _) => {
+                (Some(EditKind::Posted { target, place }), _) => {
                     let body = question.trim_end();
-                    state.rewrite_github_comment(node_id, body);
-                    backend.update_remote_comment(&item_id, node_id, *place, body);
+                    state.rewrite_github_comment(target, body);
+                    let id = perch_core::RemoteId::new(target);
+                    backend.update_remote_comment(&item_id, &id, *place, body);
                     state.composer_sent();
+                    return;
+                }
+                (Some(EditKind::Unplaced), _) => {
+                    state.composer_error.set(Some(
+                        "Perch does not know where this comment is on the item yet. \
+                         Try again once the item is read again"
+                            .into(),
+                    ));
                     return;
                 }
                 _ => {}
@@ -1297,11 +1312,16 @@ enum EditKind {
     Draft,
     /// What a reviewer said in a finding's thread, Perch's alone.
     Reviewer,
-    /// A comment on GitHub, by its node id.
+    /// A comment on the remote forge, by its `RemoteId`.
     Posted {
-        node_id: String,
+        target: String,
         place: perch_core::CommentPlace,
     },
+    /// A comment on the remote forge that nothing shown places yet: a
+    /// reply just posted in a thread on no line, before the discussion
+    /// has it or any other message of its thread. Its edit goes to the
+    /// forge once it is placed, and never becomes a draft.
+    Unplaced,
 }
 
 impl EditKind {
@@ -1311,7 +1331,7 @@ impl EditKind {
         match self {
             EditKind::Draft => None,
             EditKind::Reviewer => Some("Save"),
-            EditKind::Posted { .. } => Some("Update comment"),
+            EditKind::Posted { .. } | EditKind::Unplaced => Some("Update comment"),
         }
     }
 
@@ -1325,7 +1345,7 @@ impl EditKind {
                 place: perch_core::CommentPlace::Review,
                 ..
             } => Some("Leave a review…"),
-            EditKind::Posted { .. } => Some("Leave a comment…"),
+            EditKind::Posted { .. } | EditKind::Unplaced => Some("Leave a comment…"),
             EditKind::Draft | EditKind::Reviewer => None,
         }
     }
@@ -1347,7 +1367,7 @@ impl EditKind {
 }
 
 /// What `composer` edits: a message in a thread by its id, or what a card
-/// shows of GitHub's by its node id, a comment in the conversation, the
+/// shows of the forge's by its `RemoteId`, a comment in the conversation, the
 /// description or a review's summary. `None` when it edits nothing.
 fn edit_kind(state: ReviewState, composer: &Composer) -> Option<EditKind> {
     let id = composer.editing.as_deref()?;
@@ -1361,19 +1381,21 @@ fn edit_kind(state: ReviewState, composer: &Composer) -> Option<EditKind> {
     match message {
         Some(m) if matches!(m.author, Author::Agent { .. }) => Some(EditKind::Reviewer),
         Some(m) if m.from_github() => {
-            let node_id = m
-                .handle
+            let target = m
+                .remote_id
                 .as_ref()
-                .map(|h| h.as_str().to_owned())
+                .map(|id| id.as_str().to_owned())
                 .filter(|n| !n.is_empty())?;
-            let place = state.github_comment_place(&node_id)?;
-            Some(EditKind::Posted { node_id, place })
+            Some(match state.github_comment_place(&target) {
+                Some(place) => EditKind::Posted { target, place },
+                None => EditKind::Unplaced,
+            })
         }
         Some(_) => Some(EditKind::Draft),
         None => state
             .github_comment_place(id)
             .map(|place| EditKind::Posted {
-                node_id: id.to_string(),
+                target: id.to_string(),
                 place,
             }),
     }
@@ -3124,14 +3146,16 @@ pub fn follow_up(
 /// Whether a thread's foot offers Resolve: on one of GitHub's where
 /// GitHub lets the reader, a published finding's too, on any other
 /// always, and never on a finding's still in Perch, which has Dismiss and
-/// Reopen instead.
+/// Reopen instead. One GitHub lets the reader resolve that was kept without
+/// the handle to resolve it by is offered too; the engine reads the item
+/// again for the handle.
 fn resolve_offered(app: AppState, state: ReviewState, thread_id: String) -> Memo<bool> {
     Memo::new(move |_| {
         let (resolvable, on_github) = state.comment_threads.with(|threads| {
             threads
                 .iter()
                 .find(|t| t.id == thread_id)
-                .map_or((false, false), |t| (t.resolvable(), t.on_github()))
+                .map_or((false, false), |t| (t.may_resolve(), t.on_github()))
         });
         resolvable
             && if on_github {
@@ -3879,18 +3903,18 @@ fn github_message_view(
     let hovered = RwSignal::new(false);
     let text = message_body(state, thread, &message.body, Some((app, backend.clone())));
     let quote = quote_reply_action(state, thread, message.body.clone(), text.id());
-    let node_id = message
-        .handle
+    let target = message
+        .remote_id
         .as_ref()
-        .map(|h| h.as_str().to_owned())
+        .map(|id| id.as_str().to_owned())
         .unwrap_or_default();
-    let may = node_id.clone();
-    let delete = cards::delete_action(state, node_id.clone(), move || {
+    let may = target.clone();
+    let delete = cards::delete_action(state, target.clone(), move || {
         state
             .thread_comment_rights(&may)
             .is_some_and(|(_, delete)| delete)
     });
-    let may = node_id.clone();
+    let may = target.clone();
     let edit = cards::edit_action(
         move || {
             state
@@ -3899,8 +3923,8 @@ fn github_message_view(
         },
         edit_in_row(state, thread, message),
     );
-    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id.clone());
-    let react = cards::reactable(&node_id);
+    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), target.clone());
+    let react = cards::reactable(&target);
     let more = cards::More {
         quote: Some(quote),
         url: message.html_url.clone().unwrap_or_default(),
@@ -4006,19 +4030,19 @@ fn posted_message_view(
     let text = message_body(state, thread, &message.body, Some((app, backend.clone())));
     let quote = quote_reply_action(state, thread, message.body.clone(), text.id());
     // A fresh write belongs to the reader; use the forge's permissions once its row arrives.
-    let node_id = message
-        .handle
+    let target = message
+        .remote_id
         .as_ref()
-        .map(|h| h.as_str().to_owned())
+        .map(|id| id.as_str().to_owned())
         .unwrap_or_default();
-    let may = node_id.clone();
-    let delete = cards::delete_action(state, node_id.clone(), move || {
+    let may = target.clone();
+    let delete = cards::delete_action(state, target.clone(), move || {
         !may.is_empty()
             && state
                 .thread_comment_rights(&may)
                 .is_none_or(|(_, delete)| delete)
     });
-    let may = node_id.clone();
+    let may = target.clone();
     let edit = cards::edit_action(
         move || {
             !may.is_empty()
@@ -4028,8 +4052,8 @@ fn posted_message_view(
         },
         edit_in_row(state, thread, message),
     );
-    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), node_id.clone());
-    let react = cards::reactable(&node_id);
+    let confirm = cards::delete_comment_confirmation(app, state, backend.clone(), target.clone());
+    let react = cards::reactable(&target);
     let more = cards::More {
         quote: Some(quote),
         url: message.html_url.clone().unwrap_or_default(),
@@ -5180,7 +5204,7 @@ mod tests {
             remote: Some(perch_core::RemoteThread {
                 id: perch_core::RemoteId::new("gh:rc:31"),
                 root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
-                reply_handle: perch_core::RemoteHandle::new("gh:rc:31"),
+                reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:31")),
                 remote_state: None,
             }),
             anchor: Some(Anchor {
@@ -7180,11 +7204,12 @@ mod tests {
         let state = state_with_pull_request();
         let mut thread = github_thread_with_private_messages();
         thread.messages.truncate(1);
-        thread.messages[0].handle = Some(perch_core::RemoteHandle::new("PRRC_31"));
+        thread.messages[0].remote_id = Some(perch_core::RemoteId::new("PRRC_31"));
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let line = perch_core::ReviewComment {
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new("PRRC_31")),
             handle: Some(perch_core::RemoteHandle::new("PRRC_31")),
+            reply_handle: None,
             reactions: Default::default(),
             id: 31,
             pull_request_review_id: None,
@@ -7273,12 +7298,12 @@ mod tests {
         match commands.try_recv() {
             Ok(Command::UpdateRemoteComment {
                 item_id,
-                node_id,
+                target,
                 place,
                 body,
             }) => {
                 assert_eq!(item_id, "item-1");
-                assert_eq!(node_id, "PRRC_31");
+                assert_eq!(target.as_str(), "PRRC_31");
                 assert_eq!(place, perch_core::CommentPlace::Line);
                 assert_eq!(body, "epochs");
             }
@@ -7360,15 +7385,148 @@ mod tests {
             harness.dispatch_event(enter(crate::ui::OS_MOD));
             harness.rebuild();
             assert!(
-                matches!(commands.try_recv(),Ok(Command::UpdateRemoteComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
+                matches!(commands.try_recv(),Ok(Command::UpdateRemoteComment { target, place:perch_core::CommentPlace::Conversation,..}) if target.as_str() == node)
             );
             cards::more::pick(&mut harness, card, "Delete…");
             click(&mut harness, "confirm-delete-comment");
             assert!(
-                matches!(commands.try_recv(), Ok(Command::DeleteRemoteComment { node_id, place:perch_core::CommentPlace::Conversation,..}) if node_id == node)
+                matches!(commands.try_recv(), Ok(Command::DeleteRemoteComment { target, place:perch_core::CommentPlace::Conversation,..}) if target.as_str() == node)
             );
             assert!(state.comment_threads.get().is_empty());
         }
+    }
+
+    /// A reply of the reader's just posted under a comment on a file,
+    /// which the discussion does not have yet. Its Edit and Delete go to
+    /// the forge where the rest of its thread is, on the file. Before the
+    /// discussion has anything of the thread, nothing places it: Delete
+    /// says so and leaves it, and an edit keeps what was typed and says
+    /// so rather than becoming a draft, then goes once the thread is read.
+    #[test]
+    fn a_fresh_reply_on_a_file_is_edited_and_deleted_where_its_thread_is() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_pull_request();
+        let mut thread = github_thread_with_private_messages();
+        thread.anchor = None;
+        thread.messages.truncate(1);
+        let mut reply = thread.messages[0].clone();
+        reply.id = "d1".into();
+        reply.author = Author::User;
+        reply.remote_id = Some(perch_core::RemoteId::new("gh:rc:88"));
+        reply.body = "I will fix it".into();
+        thread.messages.push(reply);
+        state.comment_threads.set(Arc::new(vec![thread.clone()]));
+        let on_file = perch_core::ReviewComment {
+            remote_id: Some(perch_core::RemoteId::new("gh:rc:31")),
+            handle: Some(perch_core::RemoteHandle::new("PRRC_31")),
+            reply_handle: None,
+            reactions: Default::default(),
+            id: 31,
+            pull_request_review_id: None,
+            in_reply_to_id: None,
+            user: "rohan".into(),
+            body: "epoch".into(),
+            path: "src/x.rs".into(),
+            line: None,
+            original_line: None,
+            start_line: None,
+            original_start_line: None,
+            start_side: None,
+            commit_id: String::new(),
+            original_commit_id: String::new(),
+            user_avatar_url: String::new(),
+            diff_hunk: String::new(),
+            side: perch_core::Side::Right,
+            created_at: thread.created_at,
+            updated_at: None,
+            html_url: String::new(),
+            viewer_can_delete: false,
+            viewer_can_update: false,
+        };
+        let (backend, mut commands) = Backend::recording();
+        let view = messages_view(
+            app,
+            state,
+            Rc::new(backend),
+            thread.id.clone(),
+            ThreadFace::Card,
+        )
+        .style(|s| s.width(600.0));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+        harness.rebuild();
+        harness.paint();
+        // The reply's menu is the last: rohan's comment has its own.
+        let reply_menu = |harness: &HeadlessHarness| {
+            *find_all(harness.root_id(), "comment-more").last().unwrap()
+        };
+
+        let menu = reply_menu(&harness);
+        cards::more::pick(&mut harness, menu, "Delete\u{2026}");
+        click(&mut harness, "confirm-delete-comment");
+        assert!(commands.try_recv().is_err(), "nothing places it yet");
+        assert!(app
+            .notice()
+            .is_some_and(|n| n.contains("does not know where")));
+        assert_eq!(state.comment_threads.get()[0].messages.len(), 2);
+
+        let menu = reply_menu(&harness);
+        cards::more::pick(&mut harness, menu, "Edit");
+        let composer = state.composer.get().expect("Edit opened the composer");
+        assert_eq!(composer.editing.as_deref(), Some("d1"));
+        harness.rebuild();
+        harness.paint();
+        assert!(find(harness.root_id(), "Label: \"Update comment\"").is_some());
+        harness.dispatch_event(key(
+            Key::Character("!".into()),
+            Code::Digit1,
+            Modifiers::empty(),
+        ));
+        harness.dispatch_event(enter(crate::ui::OS_MOD));
+        harness.rebuild();
+        assert!(commands.try_recv().is_err(), "neither a draft nor an edit");
+        assert!(state.composer.get().is_some(), "what was typed stays");
+        assert!(state
+            .composer_error
+            .get()
+            .is_some_and(|e| e.contains("does not know where")));
+
+        // The thread is read: the reply is on the file, as its root is.
+        state.discussion.set(Some(Arc::new(perch_core::Discussion {
+            review_comments: vec![on_file],
+            ..Default::default()
+        })));
+        harness.rebuild();
+        harness.paint();
+        harness.dispatch_event(enter(crate::ui::OS_MOD));
+        harness.rebuild();
+        assert!(
+            matches!(
+                commands.try_recv(),
+                Ok(Command::UpdateRemoteComment { target, place: perch_core::CommentPlace::FileComment, .. })
+                    if target.as_str() == "gh:rc:88"
+            ),
+            "the edit goes to the forge"
+        );
+        assert!(state.composer.get().is_none(), "sending closes the edit");
+
+        let menu = reply_menu(&harness);
+        cards::more::pick(&mut harness, menu, "Delete\u{2026}");
+        click(&mut harness, "confirm-delete-comment");
+        assert!(
+            matches!(
+                commands.try_recv(),
+                Ok(Command::DeleteRemoteComment { target, place: perch_core::CommentPlace::FileComment, .. })
+                    if target.as_str() == "gh:rc:88"
+            ),
+            "the delete goes to the forge"
+        );
+        let left: Vec<_> = state.comment_threads.get()[0]
+            .messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(left, ["gh-31"]);
     }
 
     /// A comment of the reader's that posted: their byline with the time,
@@ -7396,7 +7554,7 @@ mod tests {
         ours.remote = Some(perch_core::RemoteThread {
             id: perch_core::RemoteId::new("gh:rc:88"),
             root_comment_id: perch_core::RemoteId::new("gh:rc:88"),
-            reply_handle: perch_core::RemoteHandle::new("gh:rc:88"),
+            reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:88")),
             remote_state: None,
         });
         ours.messages = vec![CommentMessage {
@@ -8438,7 +8596,7 @@ mod tests {
     fn issue() -> perch_core::Issue {
         perch_core::Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 43,
@@ -8737,6 +8895,54 @@ mod tests {
         assert!(shown(&harness, "thread-resolve"));
     }
 
+    /// A thread GitHub lets the reader resolve, kept without the handle to
+    /// resolve it by, as an upgrade leaves one until the item is read
+    /// again, still offers Resolve, and a click asks the engine, which
+    /// reads the item again for the handle. One kept without GitHub's word
+    /// on it at all offers none.
+    #[test]
+    fn resolve_is_offered_on_a_thread_kept_without_its_resolve_handle() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_pull_request();
+        let mut thread = resolvable_thread(false);
+        if let Some(kept) = thread.remote.as_mut().and_then(|r| r.remote_state.as_mut()) {
+            kept.resolve_handle = None;
+        }
+        assert!(!thread.resolvable() && thread.may_resolve());
+        state.comment_threads.set(Arc::new(vec![thread.clone()]));
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        let view = follow_up(
+            app,
+            state,
+            Rc::new(backend),
+            thread.id.clone(),
+            ThreadFace::Card,
+        )
+        .style(|s| s.width(600.0));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
+        harness.rebuild();
+        harness.paint();
+        assert!(shown(&harness, "thread-resolve"));
+
+        click(&mut harness, "thread-resolve");
+        match commands.try_recv() {
+            Ok(Command::ResolveThread {
+                thread_id, resolve, ..
+            }) => assert_eq!((thread_id.as_str(), resolve), ("gh-31", true)),
+            other => panic!("Resolve asked nothing: {other:?}"),
+        }
+
+        state.settle_resolution("gh-31");
+        if let Some(remote) = thread.remote.as_mut() {
+            remote.remote_state = None;
+        }
+        state.comment_threads.set(Arc::new(vec![thread]));
+        harness.rebuild();
+        harness.paint();
+        assert!(!shown(&harness, "thread-resolve"));
+    }
+
     /// A thread of Perch's own, the reader's question and an agent's
     /// answer, resolves too, in Perch. A finding's has Dismiss and Reopen
     /// instead, and no Resolve, until it is published: then it is one of
@@ -8820,7 +9026,7 @@ mod tests {
         published.remote = Some(perch_core::RemoteThread {
             id: perch_core::RemoteId::new("gh:rc:4077107818"),
             root_comment_id: perch_core::RemoteId::new("gh:rc:4077107818"),
-            reply_handle: perch_core::RemoteHandle::new("PRRT_1"),
+            reply_handle: Some(perch_core::RemoteHandle::new("PRRT_1")),
             remote_state: Some(perch_core::ThreadRemoteState {
                 resolve_handle: Some(perch_core::RemoteHandle::new("PRRT_1")),
                 outdated: false,

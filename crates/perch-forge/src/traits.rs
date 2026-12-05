@@ -1,4 +1,22 @@
 //! Core `Forge` trait and optional capability sub-traits.
+//!
+//! A forge says it cannot do something in one way. An operation a forge may
+//! lack lives on an optional sub-trait, reached through an accessor that
+//! returns `None` when the forge lacks it. The accessor sits on `Forge`, or on
+//! the sub-trait the operation extends, as `IssueForge::engagement` does.
+//! Variation inside an operation the forge has, such as a review verdict, a
+//! merge mode or a browse filter, is reported by a typed features struct
+//! (`Forge::core_features`, or the `features` of the sub-trait involved), and
+//! the operation fails with `ForgeError::Unsupported` where that struct
+//! reports false. `perch_forge::capabilities` derives the wire bitflags from
+//! both, so an adapter cannot declare a capability bit of its own.
+//!
+//! Two refusals do not come from a features flag. `browse` is a core
+//! operation, so an issue browse on a forge whose `issues()` is `None` fails
+//! with `Unsupported` there (see `perch_forge::validate_browse`). And a forge
+//! that learns a feature from its server may report it before its probe
+//! lands, so that server can still refuse it with `Unsupported` (see
+//! `ReviewFeatures::request_changes`).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -10,15 +28,17 @@ use futures_util::{stream, StreamExt};
 use jiff::Timestamp;
 use perch_core::{
     ChangeRefSpec, CheckKind, CheckRunState, Checks, CommentRef, CommitMessage, DiffRefs,
-    Discussion, DiscussionHandle, ForgeId, ForgeKind, GitProtocol, HistoryPage, HistoryStream,
-    HistorySubject, Issue, IssueCloseReason, IssueComment, IssueRights, ItemKind, ItemSubject,
-    MentionableUser, MergeMethod, MergeResult, Profile, PullEvent, PullRequest,
-    PullRequestOverview, ReactionKind, Reactions, RemoteHandle, RemoteId, RepoKey, Review,
-    ReviewComment, Side, SubjectKey, SubjectState, Thread,
+    Discussion, ForgeId, ForgeKind, GitProtocol, HistoryPage, HistoryStream, HistorySubject, Issue,
+    IssueCloseReason, IssueComment, IssueRights, ItemKind, ItemSubject, MentionableUser,
+    MergeMethod, MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind,
+    Reactions, RemoteHandle, RemoteId, RepoKey, Review, ReviewComment, Side, SubjectKey,
+    SubjectState, Thread, ThreadRef,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::capabilities::ForgeCapabilities;
+use crate::capabilities::{
+    ChangeStateFeatures, CoreFeatures, IssueFeatures, MergeFeatures, NotificationFeatures,
+};
 use crate::error::ForgeError;
 use crate::query::{BrowsePage, BrowseQuery, Conditional};
 
@@ -70,6 +90,7 @@ pub enum WebUrlTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedForgeUrl {
     pub subject: SubjectKey,
+    /// The comment the link's fragment names, as the adapter names it.
     pub comment_id: Option<RemoteId>,
 }
 
@@ -178,7 +199,7 @@ pub struct CreateIssueRequest {
 }
 
 /// A confirmed write and its complete row when the operation returns one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PostedComment {
     pub target: CommentRef,
     pub body: String,
@@ -187,7 +208,11 @@ pub struct PostedComment {
     pub data: Option<PostedCommentData>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one receipt per write, read once and dropped; a box buys nothing"
+)]
 pub enum PostedCommentData {
     Conversation(IssueComment),
     Inline(ReviewComment),
@@ -195,9 +220,8 @@ pub enum PostedCommentData {
 
 /// Confirmed parts of a review. Some forges return a review ID but list its
 /// inline comments only on the next discussion read.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubmittedReview {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<CommentRef>,
     pub review: Option<Review>,
     /// A standalone summary posted as a conversation comment.
@@ -265,37 +289,18 @@ impl CheckProbe {
 }
 
 /// Core trait implemented by every source forge (GitHub, GitLab, Bitbucket).
+/// Its required methods are what every forge does; what one may lack is on
+/// the optional sub-traits at the end, and what varies inside an operation is
+/// in `core_features` or the features of the sub-trait involved (such as
+/// `ChangeStateFeatures::draft` for `create_change_request`).
 pub trait Forge: Send + Sync {
     fn id(&self) -> &ForgeId;
     fn kind(&self) -> ForgeKind;
     fn host(&self) -> &str;
-    /// Operations without a separate sub-trait, such as automatic merges.
-    fn additional_capabilities(&self) -> ForgeCapabilities {
-        ForgeCapabilities::empty()
-    }
 
-    fn capabilities(&self) -> ForgeCapabilities {
-        let mut flags = self.additional_capabilities();
-        for (flag, enabled) in [
-            (
-                ForgeCapabilities::NOTIFICATIONS,
-                self.notifications().is_some(),
-            ),
-            (ForgeCapabilities::RELEASES, self.releases().is_some()),
-            (ForgeCapabilities::ISSUES, self.issues().is_some()),
-            (ForgeCapabilities::CI_CHECKS, self.ci().is_some()),
-            (ForgeCapabilities::REACTIONS, self.reactions().is_some()),
-            (ForgeCapabilities::HISTORY_SYNC, self.history().is_some()),
-            (
-                ForgeCapabilities::REMOTE_FILE_COMMIT,
-                self.remote_files().is_some(),
-            ),
-            (ForgeCapabilities::STARS, self.stars().is_some()),
-        ] {
-            flags.set(flag, enabled);
-        }
-        flags
-    }
+    /// What the core operations support. Computed on each call, so a server
+    /// probe that lands later (see `probe_capabilities`) is reflected here.
+    fn core_features(&self) -> CoreFeatures;
 
     // --- Identity, URLs, and Git integration ---
 
@@ -333,24 +338,6 @@ pub trait Forge: Send + Sync {
     }
     fn template_paths(&self, kind: ItemKind) -> &'static [&'static str];
     fn git_credential_username(&self) -> Option<Cow<'_, str>>;
-    fn fork_root<'a>(&'a self, _repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("fork root")) })
-    }
-    /// Check the owning connection before following a fork to another project.
-    /// Single-project endpoints may return the root directly.
-    fn fork_root_within<'a>(
-        &'a self,
-        repo: &'a RepoKey,
-        _owns: &'a (dyn Fn(&RepoKey) -> bool + Sync),
-    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
-        self.fork_root(repo)
-    }
-    fn repository_size_kb<'a>(
-        &'a self,
-        _repo: &'a RepoKey,
-    ) -> BoxFuture<'a, Result<u64, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("repository size")) })
-    }
 
     // --- Auth & Viewer ---
 
@@ -376,16 +363,17 @@ pub trait Forge: Send + Sync {
         None
     }
     fn viewer(&self) -> BoxFuture<'_, Result<ViewerIdentity, ForgeError>>;
-    /// Refresh any server-probed capability flags after viewer credentials succeed.
+    /// Refresh any features the forge learns from its server, such as
+    /// GitLab's request-changes support, after viewer credentials succeed.
     fn probe_capabilities(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+    /// A preview of the subject a pasted link names, or `None` when this
+    /// forge has nothing to show for that kind of link or the subject is gone.
     fn link_preview<'a>(
         &'a self,
-        _target: &'a crate::preview::Target,
-    ) -> BoxFuture<'a, Result<Option<crate::preview::Preview>, ForgeError>> {
-        Box::pin(async { Ok(None) })
-    }
+        target: &'a crate::preview::Target,
+    ) -> BoxFuture<'a, Result<Option<crate::preview::Preview>, ForgeError>>;
 
     fn profile<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<Profile>, ForgeError>>;
     fn fetch_media<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>>;
@@ -396,6 +384,11 @@ pub trait Forge: Send + Sync {
     }
     fn fetch_avatar<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, ForgeError>> {
         self.fetch_media(url)
+    }
+    /// Whether `url` identifies a bot or app avatar that should be drawn with
+    /// rounded-square geometry instead of a circle.
+    fn is_app_avatar_url(&self, _url: &str) -> bool {
+        false
     }
 
     // --- Change Requests (PR / MR) ---
@@ -520,37 +513,308 @@ pub trait Forge: Send + Sync {
         etag: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Conditional<Option<PullRequest>>, ForgeError>>;
 
+    /// Open a change request. A `head_repo` other than `repo` fails with
+    /// `Unsupported` when `CoreFeatures::cross_repo_change_request` is false,
+    /// and `draft: true` does when the forge has no `change_state()` or its
+    /// `ChangeStateFeatures::draft` is false.
     fn create_change_request(
         &self,
         req: CreateChangeRequest,
     ) -> BoxFuture<'_, Result<PullRequest, ForgeError>>;
 
+    /// Replace the change request's description. Fails with `Unsupported`
+    /// when `CoreFeatures::edit_description` is false.
     fn update_change_request<'a>(
         &'a self,
-        _key: &'a SubjectKey,
-        _body: &'a str,
-    ) -> BoxFuture<'a, Result<UpdatedDescription, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("update change request")) })
-    }
+        key: &'a SubjectKey,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<UpdatedDescription, ForgeError>>;
 
-    fn merge_change_request<'a>(
+    // --- Discussions & Comments ---
+
+    fn fetch_discussion<'a>(
         &'a self,
         key: &'a SubjectKey,
-        opts: MergeOptions,
-    ) -> BoxFuture<'a, Result<MergeResult, ForgeError>>;
+    ) -> BoxFuture<'a, Result<Discussion, ForgeError>>;
 
+    fn fetch_discussion_conditional<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Conditional<Discussion>, ForgeError>> {
+        Box::pin(
+            async move { Conditional::from_snapshot(self.fetch_discussion(key).await?, validator) },
+        )
+    }
+
+    fn fetch_timeline<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        reviews: &'a [Review],
+    ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>>;
+
+    fn create_conversation_comment<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    /// Post an inline diff comment. One anchored to a range of lines fails
+    /// with `Unsupported` when `CoreFeatures::inline_multiline_comments` is
+    /// false.
+    fn create_inline_comment<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        draft: InlineCommentDraft,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    /// Reply to a thread. `thread.id` is the thread's `RemoteId` and
+    /// `thread.handle` is the handle a reply goes by, the thread's
+    /// `RemoteThread::reply_handle` as this adapter last gave it (or the
+    /// thread a receipt named). It may differ from the handle
+    /// `ThreadResolutionForge::set_discussion_resolved` is given for the
+    /// same thread.
+    fn reply_to_discussion<'a>(
+        &'a self,
+        thread: &'a ThreadRef,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    /// Edit a comment. Fails with `Unsupported` when
+    /// `CoreFeatures::edit_comments` is false. A description is edited
+    /// through `update_change_request` or `IssueForge::update_issue`, so
+    /// naming one here is a caller bug, refused as `InvalidRequest` whatever
+    /// the features, as is a comment on a subject the forge never has.
+    fn update_comment<'a>(
+        &'a self,
+        target: &'a CommentRef,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
+
+    /// Delete a comment. Fails with `Unsupported` when
+    /// `CoreFeatures::delete_comments` is false. A description or a review
+    /// is never deleted, so naming one is `InvalidRequest` whatever the
+    /// features, as is a comment on a subject the forge never has.
+    fn delete_comment<'a>(
+        &'a self,
+        target: &'a CommentRef,
+    ) -> BoxFuture<'a, Result<(), ForgeError>>;
+
+    /// Submit a review. Every forge takes a comment-only review; a verdict
+    /// whose `ReviewFeatures` flag is false fails with `Unsupported`, as does
+    /// an inline draft over a range of lines without
+    /// `CoreFeatures::inline_multiline_comments`.
+    fn submit_review<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        review: ReviewSubmission,
+    ) -> BoxFuture<'a, Result<SubmittedReview, ForgeError>>;
+
+    // --- Browse & Mentions ---
+
+    /// Search change requests and issues. A query that
+    /// `perch_forge::validate_browse` refuses for this forge fails here
+    /// with `Unsupported` too.
+    fn browse<'a>(
+        &'a self,
+        query: &'a BrowseQuery,
+        cursor: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>>;
+
+    fn mentionable_users<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<MentionableUser>, ForgeError>>;
+
+    /// Up to `limit` subjects in `repo`'s native `#` namespace matching
+    /// `text`, found through `browse`. Fails with `Unsupported` when
+    /// `CoreFeatures::browse_text` is false.
+    fn issue_references<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        text: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
+        Box::pin(async move {
+            if !self.core_features().browse_text {
+                return Err(ForgeError::Unsupported("browse text search"));
+            }
+            let query = BrowseQuery {
+                repos: vec![repo.clone()],
+                // Native # references follow the same namespace as subject_kind.
+                kind: Some(if self.issues().is_some() {
+                    ItemKind::Issue
+                } else {
+                    ItemKind::PullRequest
+                }),
+                text: (!text.is_empty()).then(|| text.into()),
+                limit: Some(u32::try_from(limit).unwrap_or(u32::MAX)),
+                ..Default::default()
+            };
+            let page = self.browse(&query, None).await?;
+            Ok(page
+                .hits
+                .into_iter()
+                .filter(|hit| &hit.repo == repo)
+                .take(limit)
+                .map(|hit| perch_core::IssueReference {
+                    number: hit.number,
+                    state: hit.subject_state(),
+                    title: hit.title,
+                })
+                .collect())
+        })
+    }
+
+    // --- Optional Capability Sub-Traits ---
+    //
+    // `None` is the only way a forge says it lacks one of these operations.
+    // `perch_forge::capabilities` turns each into its bit, if it has one.
+
+    fn participants(&self) -> Option<&dyn ParticipantForge> {
+        None
+    }
+    fn releases(&self) -> Option<&dyn ReleaseForge> {
+        None
+    }
+    fn notifications(&self) -> Option<&dyn NotificationForge> {
+        None
+    }
+    fn issues(&self) -> Option<&dyn IssueForge> {
+        None
+    }
+    fn ci(&self) -> Option<&dyn CiForge> {
+        None
+    }
+    fn reactions(&self) -> Option<&dyn ReactionForge> {
+        None
+    }
+    fn history(&self) -> Option<&dyn HistoryForge> {
+        None
+    }
+    fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
+        None
+    }
+    fn stars(&self) -> Option<&dyn StarForge> {
+        None
+    }
+    fn merges(&self) -> Option<&dyn MergeForge> {
+        None
+    }
+    fn reviewers(&self) -> Option<&dyn ReviewerForge> {
+        None
+    }
+    fn assignees(&self) -> Option<&dyn AssigneeForge> {
+        None
+    }
+    fn change_state(&self) -> Option<&dyn ChangeStateForge> {
+        None
+    }
+    fn thread_resolution(&self) -> Option<&dyn ThreadResolutionForge> {
+        None
+    }
+    fn repositories(&self) -> Option<&dyn RepositoryMetaForge> {
+        None
+    }
+}
+
+/// Optional repository metadata the engine consults before cloning and when
+/// finding where a fork's change requests go. It has no capability bit: the
+/// engine asks for it in the background and goes on without it.
+pub trait RepositoryMetaForge: Send + Sync {
+    /// The root of the fork network `repo` belongs to (`repo` itself when it
+    /// is not a fork).
+    fn fork_root<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>>;
+
+    /// Check the owning connection before following a fork to another project.
+    /// Single-project endpoints may return the root directly.
+    fn fork_root_within<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        _owns: &'a (dyn Fn(&RepoKey) -> bool + Sync),
+    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        self.fork_root(repo)
+    }
+
+    /// The repository's size in kilobytes, as the forge counts it.
+    fn repository_size_kb<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<u64, ForgeError>>;
+}
+
+/// Optional closing, reopening and draft toggling of change requests.
+pub trait ChangeStateForge: Send + Sync {
+    /// Which transitions this forge makes. A forge that makes none returns
+    /// `None` from `Forge::change_state` instead.
+    fn features(&self) -> ChangeStateFeatures;
+
+    /// Close or reopen the change request, and the change request as the
+    /// forge answered when it answers with one. An action whose
+    /// `ChangeStateFeatures` flag is false fails with `Unsupported`.
     fn set_change_state<'a>(
         &'a self,
         key: &'a SubjectKey,
         action: ChangeStateAction,
     ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>>;
 
+    /// Mark the change request a draft, or ready for review. Fails with
+    /// `Unsupported` when `ChangeStateFeatures::draft` is false.
     fn set_change_draft<'a>(
         &'a self,
         key: &'a SubjectKey,
         draft: bool,
     ) -> BoxFuture<'a, Result<(), ForgeError>>;
+}
 
+/// Optional lookup of who acted last on change requests and issues.
+pub trait ParticipantForge: Send + Sync {
+    /// Most recent actors on change requests and issues, grouped by account.
+    fn fetch_participants<'a>(
+        &'a self,
+        subjects: &'a [(RepoKey, u64)],
+    ) -> BoxFuture<'a, Result<SubjectParticipants, ForgeError>>;
+}
+
+/// Optional resolving and unresolving of review threads.
+pub trait ThreadResolutionForge: Send + Sync {
+    /// Resolve a thread, or unresolve it. `thread.id` is the thread's
+    /// `RemoteId` and `thread.handle` is the handle resolving goes by, the
+    /// thread's `ThreadRemoteState::resolve_handle` as this adapter last
+    /// gave it, which may differ from the one a reply goes by. Whether the
+    /// thread is resolved after. A thread on a subject whose discussions are
+    /// never resolvable, such as an issue, is a caller bug, refused as
+    /// `InvalidRequest`.
+    fn set_discussion_resolved<'a>(
+        &'a self,
+        thread: &'a ThreadRef,
+        resolved: bool,
+    ) -> BoxFuture<'a, Result<bool, ForgeError>>;
+}
+
+/// Optional merging of change requests through the forge API.
+pub trait MergeForge: Send + Sync {
+    /// Which merge modes `merge_change_request` accepts.
+    fn features(&self) -> MergeFeatures;
+
+    /// Merge the change request at `opts.head_sha`, or queue it to merge
+    /// there once the forge's checks pass. A mode whose `MergeFeatures` flag
+    /// is false fails with `Unsupported`. An option Perch never offers, such
+    /// as GitLab's `MergeMethod::Rebase` or GitHub's `delete_source_branch`,
+    /// is `InvalidRequest`. Any other refusal, such as a method the
+    /// repository disallows, comes back as the forge's own error.
+    fn merge_change_request<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        opts: MergeOptions,
+    ) -> BoxFuture<'a, Result<MergeResult, ForgeError>>;
+}
+
+/// Optional reviewer requests on change requests. A sub-trait of `Forge`
+/// because the default `change_requested_reviewer` reads the change request
+/// through it.
+pub trait ReviewerForge: Forge {
     /// Replace the complete set of individual reviewer requests. An empty set
     /// clears them. Team requests remain untouched.
     fn set_requested_reviewers<'a>(
@@ -618,197 +882,34 @@ pub trait Forge: Send + Sync {
     /// Users eligible for the picker, or None when the viewer cannot request them.
     fn requestable_reviewers<'a>(
         &'a self,
-        _key: &'a SubjectKey,
-        _limit: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    // --- Discussions & Comments ---
-
-    fn fetch_discussion<'a>(
-        &'a self,
         key: &'a SubjectKey,
-    ) -> BoxFuture<'a, Result<Discussion, ForgeError>>;
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>>;
+}
 
-    fn fetch_discussion_conditional<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Conditional<Discussion>, ForgeError>> {
-        Box::pin(
-            async move { Conditional::from_snapshot(self.fetch_discussion(key).await?, validator) },
-        )
-    }
-
-    fn fetch_timeline<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        reviews: &'a [Review],
-    ) -> BoxFuture<'a, Result<Vec<PullEvent>, ForgeError>>;
-
-    fn create_conversation_comment<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        body: &'a str,
-    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
-
-    fn create_inline_comment<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        draft: InlineCommentDraft,
-    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
-
-    fn reply_to_discussion<'a>(
-        &'a self,
-        discussion: &'a DiscussionHandle,
-        body: &'a str,
-    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
-
-    fn update_comment<'a>(
-        &'a self,
-        target: &'a CommentRef,
-        body: &'a str,
-    ) -> BoxFuture<'a, Result<PostedComment, ForgeError>>;
-
-    fn delete_comment<'a>(
-        &'a self,
-        target: &'a CommentRef,
-    ) -> BoxFuture<'a, Result<(), ForgeError>>;
-
-    fn set_discussion_resolved<'a>(
-        &'a self,
-        discussion: &'a DiscussionHandle,
-        resolved: bool,
-    ) -> BoxFuture<'a, Result<bool, ForgeError>>;
-
-    fn submit_review<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        review: ReviewSubmission,
-    ) -> BoxFuture<'a, Result<SubmittedReview, ForgeError>>;
-
-    // --- Browse & Mentions ---
-
-    /// Check support for this search before resolving account credentials.
-    fn validate_browse(&self, _query: &BrowseQuery) -> Result<(), ForgeError> {
-        Ok(())
-    }
-
-    fn browse<'a>(
-        &'a self,
-        query: &'a BrowseQuery,
-        cursor: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>>;
-
-    fn mentionable_users<'a>(
-        &'a self,
-        repo: &'a RepoKey,
-        prefix: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<MentionableUser>, ForgeError>>;
-
+/// Optional assignees on change requests and issues.
+pub trait AssigneeForge: Send + Sync {
+    /// Users eligible for the picker, or None when the viewer cannot assign them.
     fn assignable_users<'a>(
         &'a self,
-        _key: &'a SubjectKey,
-        _limit: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
-        Box::pin(async { Ok(None) })
-    }
+        key: &'a SubjectKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>>;
 
+    /// Assign `login`, or take them off, without discarding other assignees.
     fn change_assignee<'a>(
         &'a self,
-        _key: &'a SubjectKey,
-        _login: &'a str,
-        _assign: bool,
-    ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("assignees")) })
-    }
-
-    fn issue_references<'a>(
-        &'a self,
-        repo: &'a RepoKey,
-        text: &'a str,
-        limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
-        Box::pin(async move {
-            if !self.capabilities().contains(ForgeCapabilities::BROWSE_TEXT) {
-                return Err(ForgeError::Unsupported("browse text search"));
-            }
-            let query = BrowseQuery {
-                repos: vec![repo.clone()],
-                // Native # references follow the same namespace as subject_kind.
-                kind: Some(if self.issues().is_some() {
-                    ItemKind::Issue
-                } else {
-                    ItemKind::PullRequest
-                }),
-                text: (!text.is_empty()).then(|| text.into()),
-                limit: Some(u32::try_from(limit).unwrap_or(u32::MAX)),
-                ..Default::default()
-            };
-            let page = self.browse(&query, None).await?;
-            Ok(page
-                .hits
-                .into_iter()
-                .filter(|hit| &hit.repo == repo)
-                .take(limit)
-                .map(|hit| perch_core::IssueReference {
-                    number: hit.number,
-                    state: hit.subject_state(),
-                    title: hit.title,
-                })
-                .collect())
-        })
-    }
-
-    // --- Optional Capability Sub-Traits ---
-
-    /// Whether `url` identifies a bot or app avatar that should be drawn with
-    /// rounded-square geometry instead of a circle.
-    fn is_app_avatar_url(&self, _url: &str) -> bool {
-        false
-    }
-
-    /// Whether [`Self::participants`] is supported by this forge.
-    fn supports_participants(&self) -> bool {
-        false
-    }
-
-    /// Most recent actors on change requests and issues, grouped by account.
-    fn participants<'a>(
-        &'a self,
-        _subjects: &'a [(RepoKey, u64)],
-    ) -> BoxFuture<'a, Result<SubjectParticipants, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("participants")) })
-    }
-    fn releases(&self) -> Option<&dyn ReleaseForge> {
-        None
-    }
-    fn notifications(&self) -> Option<&dyn NotificationForge> {
-        None
-    }
-    fn issues(&self) -> Option<&dyn IssueForge> {
-        None
-    }
-    fn ci(&self) -> Option<&dyn CiForge> {
-        None
-    }
-    fn reactions(&self) -> Option<&dyn ReactionForge> {
-        None
-    }
-    fn history(&self) -> Option<&dyn HistoryForge> {
-        None
-    }
-    fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
-        None
-    }
-    fn stars(&self) -> Option<&dyn StarForge> {
-        None
-    }
+        key: &'a SubjectKey,
+        login: &'a str,
+        assign: bool,
+    ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>>;
 }
 
 /// Optional inbox / notifications / To-Dos capability.
 pub trait NotificationForge: Send + Sync {
+    /// What this inbox supports beyond polling and dismissing.
+    fn features(&self) -> NotificationFeatures;
+
     fn poll_notifications<'a>(
         &'a self,
         cursor: Option<&'a str>,
@@ -833,15 +934,15 @@ pub trait NotificationForge: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Read the latest revision before a destructive dismissal when the provider
-    /// supports individual thread reads.
+    /// Read the latest revision before a destructive dismissal, or `None`
+    /// when the inbox no longer holds `thread_id`.
     fn fetch_notification<'a>(
         &'a self,
-        _thread_id: &'a RemoteId,
-    ) -> BoxFuture<'a, Result<Option<Thread>, ForgeError>> {
-        Box::pin(async { Ok(None) })
-    }
+        thread_id: &'a RemoteId,
+    ) -> BoxFuture<'a, Result<Option<Thread>, ForgeError>>;
 
+    /// Mark a notification read without dismissing it. Fails with
+    /// `Unsupported` when `NotificationFeatures::unread` is false.
     fn mark_read<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
 
     fn mark_done<'a>(&'a self, thread_id: &'a RemoteId) -> BoxFuture<'a, Result<(), ForgeError>>;
@@ -849,7 +950,7 @@ pub trait NotificationForge: Send + Sync {
     /// Unsubscribe from future activity on `thread_id` and mark the
     /// notification done so it leaves the inbox.
     ///
-    /// Forges without `ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE` must return
+    /// Forges whose `NotificationFeatures::unsubscribe` is false must return
     /// `Err(ForgeError::Unsupported(_))` without mutating notification state.
     /// Implementations that perform these as separate provider requests must
     /// return an error if either step fails; if unsubscribing succeeds and
@@ -869,28 +970,16 @@ pub struct IssueRead {
 
 /// Optional native issue tracker capability.
 pub trait IssueForge: Send + Sync {
-    fn search_open_titles<'a>(
-        &'a self,
-        _repo: &'a RepoKey,
-        _words: &'a [String],
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<perch_core::SearchHit>, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("search open issue titles")) })
+    /// What this tracker supports beyond its required operations.
+    fn features(&self) -> IssueFeatures;
+
+    /// Searching issue titles and reading and changing the viewer's
+    /// engagement with issues, which in-app feedback uses to find and +1 an
+    /// existing report.
+    fn engagement(&self) -> Option<&dyn IssueEngagementForge> {
+        None
     }
-    fn issue_engagement<'a>(
-        &'a self,
-        _repo: &'a RepoKey,
-        _numbers: &'a [u64],
-    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueViewerState>, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("issue subscriptions and reactions")) })
-    }
-    fn subscribe<'a>(
-        &'a self,
-        _subject: &'a SubjectKey,
-        _handle: &'a RemoteHandle,
-    ) -> BoxFuture<'a, Result<bool, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("subscribe to issue")) })
-    }
+
     fn fetch_issue<'a>(&'a self, key: &'a SubjectKey) -> BoxFuture<'a, Result<Issue, ForgeError>>;
 
     fn fetch_issue_view<'a>(
@@ -900,14 +989,15 @@ pub trait IssueForge: Send + Sync {
 
     fn create_issue(&self, req: CreateIssueRequest) -> BoxFuture<'_, Result<Issue, ForgeError>>;
 
+    /// Replace the issue's description.
     fn update_issue<'a>(
         &'a self,
-        _key: &'a SubjectKey,
-        _body: &'a str,
-    ) -> BoxFuture<'a, Result<UpdatedDescription, ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("update issue")) })
-    }
+        key: &'a SubjectKey,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<UpdatedDescription, ForgeError>>;
 
+    /// Close the issue. A reason other than `IssueCloseReason::Completed`
+    /// fails with `Unsupported` when `IssueFeatures::close_reasons` is false.
     fn close_issue<'a>(
         &'a self,
         key: &'a SubjectKey,
@@ -920,6 +1010,33 @@ pub trait IssueForge: Send + Sync {
         &'a self,
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<IssueRights, ForgeError>>;
+}
+
+/// Optional issue search and viewer engagement, reached through
+/// `IssueForge::engagement`.
+pub trait IssueEngagementForge: Send + Sync {
+    /// Up to `limit` open issues in `repo` whose titles match `words`.
+    fn search_open_titles<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        words: &'a [String],
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::SearchHit>, ForgeError>>;
+
+    /// The viewer's reactions and subscription on each of `numbers`.
+    fn issue_engagement<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        numbers: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueViewerState>, ForgeError>>;
+
+    /// Subscribe the viewer to the issue `handle` names, and whether they
+    /// are subscribed after.
+    fn subscribe<'a>(
+        &'a self,
+        subject: &'a SubjectKey,
+        handle: &'a RemoteHandle,
+    ) -> BoxFuture<'a, Result<bool, ForgeError>>;
 }
 
 /// Optional CI checks / pipelines / build statuses capability.

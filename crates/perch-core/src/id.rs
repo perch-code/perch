@@ -708,156 +708,31 @@ impl fmt::Display for RemoteHandle {
     }
 }
 
-/// Prefix for the `legacy_v0` handle envelope synthesized during v45 -> v46
-/// SQLite migration strictly from pre-v46 `(github_id, node_id, remote_id)`
-/// columns. Forge-neutral storage never interprets its contents; every forge
-/// crate's handle decoder accepts it alongside its native format.
-pub const LEGACY_HANDLE_V0_PREFIX: &str = "legacy_v0:";
-
-/// Legacy handle fields preserved across the v45 -> v46 SQLite migration for
-/// decoding by the owning forge crate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyHandleV0 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_id: Option<String>,
-}
-
-/// Synthesize a `legacy_v0` [`RemoteHandle`] envelope strictly from pre-v46
-/// `(github_id, node_id, remote_id)` columns. Returns `None` when all inputs
-/// are absent or empty.
-pub fn encode_legacy_v0(
-    github_id: Option<&str>,
-    node_id: Option<&str>,
-    remote_id: Option<&str>,
-) -> Option<RemoteHandle> {
-    let clean = |s: Option<&str>| {
-        s.map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
-    let payload = LegacyHandleV0 {
-        github_id: clean(github_id),
-        node_id: clean(node_id),
-        remote_id: clean(remote_id),
-    };
-    if payload.github_id.is_none() && payload.node_id.is_none() && payload.remote_id.is_none() {
-        return None;
-    }
-    let json = serde_json::to_string(&payload).ok()?;
-    Some(RemoteHandle::new(format!(
-        "{LEGACY_HANDLE_V0_PREFIX}{json}"
-    )))
-}
-
-/// Decode a `legacy_v0` [`RemoteHandle`] envelope if `handle` carries one.
-pub fn decode_legacy_v0(handle: &RemoteHandle) -> Option<LegacyHandleV0> {
-    let raw = handle.as_str().strip_prefix(LEGACY_HANDLE_V0_PREFIX)?;
-    serde_json::from_str(raw).ok()
-}
-
 /// The same comment locations used by daemon commands and forge implementations.
 pub use crate::discussion::CommentPlace as CommentKind;
 
-/// Forge-neutral handle used to edit, delete, or react to a remote comment.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawCommentRef")]
+/// A remote thread an adapter can reply to or resolve.
+///
+/// A thread keeps two handles, one to reply with and one to resolve with,
+/// and the caller builds this with whichever the write needs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThreadRef {
+    pub subject: SubjectKey,
+    pub id: RemoteId,
+    pub handle: RemoteHandle,
+}
+
+/// A remote comment an adapter can edit, delete or react to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommentRef {
     pub subject: SubjectKey,
-    pub discussion: Option<DiscussionHandle>,
-    pub comment_id: RemoteId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handle: Option<RemoteHandle>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub native_id: Option<u64>,
-    #[serde(serialize_with = "serialize_comment_kind")]
     pub kind: CommentKind,
+    pub id: RemoteId,
+    pub handle: RemoteHandle,
+    /// The thread holding this comment, when known. On a `PostedComment` receipt it is the thread
+    /// the write created or joined (GitLab's discussion, a GitHub review thread).
+    pub thread: Option<ThreadRef>,
 }
-
-// CommentRef predates the unified enum and uses snake case. The daemon's
-// command frames use CommentPlace's original PascalCase spelling.
-fn serialize_comment_kind<S: serde::Serializer>(
-    kind: &CommentKind,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(match kind {
-        CommentKind::Conversation => "conversation",
-        CommentKind::Line => "inline_diff",
-        CommentKind::FileComment => "file_comment",
-        CommentKind::Review => "review_summary",
-        CommentKind::PullRequestBody | CommentKind::IssueBody => "description",
-    })
-}
-
-#[derive(Deserialize)]
-struct RawCommentRef {
-    subject: SubjectKey,
-    discussion: Option<DiscussionHandle>,
-    native_id: Option<u64>,
-    discussion_id: Option<RemoteId>,
-    comment_id: RemoteId,
-    #[serde(default)]
-    handle: Option<RemoteHandle>,
-    kind: String,
-}
-
-impl TryFrom<RawCommentRef> for CommentRef {
-    type Error = String;
-
-    fn try_from(raw: RawCommentRef) -> Result<Self, Self::Error> {
-        let kind = match raw.kind.as_str() {
-            "conversation" => CommentKind::Conversation,
-            "inline_diff" => CommentKind::Line,
-            "file_comment" => CommentKind::FileComment,
-            "review_summary" => CommentKind::Review,
-            "description" => match raw.subject.kind {
-                SubjectKind::PullRequest => CommentKind::PullRequestBody,
-                SubjectKind::Issue => CommentKind::IssueBody,
-            },
-            unknown => return Err(format!("invalid comment kind {unknown:?}")),
-        };
-        let discussion = raw.discussion.or_else(|| {
-            raw.discussion_id.map(|id| DiscussionHandle {
-                subject: raw.subject.clone(),
-                discussion_id: Some(id),
-                handle: None,
-                root_comment_id: None,
-            })
-        });
-        if discussion
-            .as_ref()
-            .is_some_and(|d| d.subject != raw.subject)
-        {
-            return Err("comment and discussion belong to different subjects".into());
-        }
-        Ok(Self {
-            subject: raw.subject,
-            discussion,
-            native_id: raw.native_id,
-            comment_id: raw.comment_id,
-            handle: raw.handle,
-            kind,
-        })
-    }
-}
-
-/// Forge-neutral handle used to reply to or resolve a remote discussion thread.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DiscussionHandle {
-    pub subject: SubjectKey,
-    pub discussion_id: Option<RemoteId>,
-    /// Opaque forge-private handle used by the owning forge to reply or resolve.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handle: Option<RemoteHandle>,
-    /// Some providers address replies by the root comment's numeric database ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_comment_id: Option<u64>,
-}
-
-pub type DiscussionRef = DiscussionHandle;
 
 /// How `perch-git` fetches a change request's head commit from the base remote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1348,65 +1223,6 @@ mod tests {
             serde_json::json!({"primary_ref": null, "fallback_sha":sha, "source_branch":"main"})
         )
         .is_err());
-    }
-
-    #[test]
-    fn old_comment_reference_acquires_its_subject_and_new_threads_cannot_cross_subjects() {
-        let subject = SubjectKey::new(
-            RepoKey::github("octo/perch").unwrap(),
-            SubjectKind::PullRequest,
-            9,
-        );
-        let value = serde_json::json!({"subject":subject,"discussion_id":"opaque:disc:12","comment_id":"opaque:comment:15","kind":"inline_diff"});
-        let decoded: CommentRef = serde_json::from_value(value).unwrap();
-        let thread = decoded.discussion.as_ref().unwrap();
-        assert_eq!(thread.subject, subject);
-        assert_eq!(
-            thread.discussion_id.as_ref().unwrap().as_str(),
-            "opaque:disc:12"
-        );
-        assert_eq!(decoded.native_id, None);
-        let mut encoded = serde_json::to_value(decoded).unwrap();
-        encoded["discussion"]["subject"]["number"] = 10.into();
-        assert!(serde_json::from_value::<CommentRef>(encoded).is_err());
-    }
-
-    #[test]
-    fn canonical_ids_round_trip_through_json() {
-        let repo = RepoKey::new("gitlab.example.com", "a/b/c").unwrap();
-        let subject = SubjectKey::new(repo, SubjectKind::PullRequest, 9);
-        let comment = CommentRef {
-            subject: subject.clone(),
-            discussion: Some(DiscussionHandle {
-                subject: subject.clone(),
-                discussion_id: Some(RemoteId::new("opaque:disc:deadbeef")),
-                handle: Some(RemoteHandle::new("opaque:disc:deadbeef")),
-                root_comment_id: None,
-            }),
-            native_id: Some(101),
-            comment_id: RemoteId::new("opaque:note:101"),
-            handle: Some(RemoteHandle::new("opaque:note:101")),
-            kind: CommentKind::Line,
-        };
-        let encoded = serde_json::to_string(&comment).unwrap();
-        assert_eq!(
-            serde_json::to_value(&comment).unwrap()["kind"],
-            "inline_diff"
-        );
-        let decoded: CommentRef = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, comment);
-    }
-
-    #[test]
-    fn legacy_v0_handle_envelope_round_trips() {
-        assert_eq!(encode_legacy_v0(None, Some("  "), None), None);
-        let handle = encode_legacy_v0(Some("42"), Some("NODE_42"), Some("opaque:42")).unwrap();
-        assert!(handle.as_str().starts_with(LEGACY_HANDLE_V0_PREFIX));
-        let decoded = decode_legacy_v0(&handle).unwrap();
-        assert_eq!(decoded.github_id.as_deref(), Some("42"));
-        assert_eq!(decoded.node_id.as_deref(), Some("NODE_42"));
-        assert_eq!(decoded.remote_id.as_deref(), Some("opaque:42"));
-        assert_eq!(decode_legacy_v0(&RemoteHandle::new("raw-handle")), None);
     }
 
     #[test]

@@ -195,10 +195,15 @@ impl From<ReviewCommentPayload> for ReviewComment {
                     .then(|| perch_core::RemoteId::new(format!("gh:node:{}", p.node_id)))
             });
         let handle = (!p.node_id.is_empty()).then(|| perch_core::RemoteHandle::new(p.node_id));
+        // GitHub's REST API takes a reply to a thread by its first comment's
+        // number, which a read without the threads' state still knows.
+        let reply_handle =
+            (p.id > 0).then(|| perch_core::RemoteHandle::new(format!("gh:rc:{}", p.id)));
         ReviewComment {
             id: p.id,
             remote_id,
             handle,
+            reply_handle,
             pull_request_review_id: p.pull_request_review_id,
             in_reply_to_id: p.in_reply_to_id,
             user,
@@ -521,6 +526,12 @@ mod tests {
             ("head", "orig")
         );
         assert_eq!(c.diff_hunk, "@@ -40,3 +40,3 @@");
+        // A reply to the thread it starts goes by its number over REST,
+        // which a read without the threads' state still names.
+        assert_eq!(
+            c.reply_handle,
+            Some(perch_core::RemoteHandle::new("gh:rc:3"))
+        );
     }
 
     #[test]
@@ -598,26 +609,35 @@ mod tests {
         .unwrap();
         // The review with nothing to react to, and the reply an older build
         // kept without an id, are not asked about.
-        assert_eq!(d.reactable_ids(), vec!["PR_1", "IC_1", "PRR_9", "PRRC_3"]);
+        assert_eq!(
+            crate::wire::nodes::reactable_ids(&d),
+            vec!["PR_1", "IC_1", "PRR_9", "PRRC_3"]
+        );
 
         let mut hooray = Reactions::default();
         hooray.toggle(crate::wire::reactions::ReactionKind::Hooray, true);
-        assert!(d.set_reactions("PRRC_3", &hooray));
-        assert!(d.set_reactions("PR_1", &hooray));
-        assert!(!d.set_reactions("PRRC_404", &hooray));
+        assert!(crate::wire::nodes::set_reactions(&mut d, "PRRC_3", &hooray));
+        assert!(crate::wire::nodes::set_reactions(&mut d, "PR_1", &hooray));
+        assert!(!crate::wire::nodes::set_reactions(
+            &mut d, "PRRC_404", &hooray
+        ));
         assert!(
-            !d.set_reactions("", &hooray),
+            !crate::wire::nodes::set_reactions(&mut d, "", &hooray),
             "a missing id matches nothing"
         );
         assert_eq!(d.review_comments[0].reactions, hooray);
         assert_eq!(d.reactions, hooray);
         assert!(d.review_comments[1].reactions.is_empty());
+        // The view names them by `RemoteId`, never by node id.
+        assert_eq!(d.reactions_by_id().count(), 0);
+        d.remote_id = Some(perch_core::RemoteId::new("gh:body"));
+        d.review_comments[0].remote_id = Some(perch_core::RemoteId::new("gh:rc:3"));
         assert_eq!(
             d.reactions_by_id()
                 .filter(|(_, r)| !r.is_empty())
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>(),
-            vec!["PR_1", "PRRC_3"]
+            vec!["gh:body", "gh:rc:3"]
         );
     }
 
@@ -806,6 +826,7 @@ mod tests {
                 id: 3,
                 remote_id: Some(perch_core::RemoteId::new("gh:rc:3")),
                 handle: Some(perch_core::RemoteHandle::new("PRRC_3")),
+                reply_handle: None,
                 pull_request_review_id: Some(9),
                 in_reply_to_id: None,
                 user: "chris".into(),
@@ -867,7 +888,7 @@ mod tests {
         assert!(d.reactions.is_empty());
         assert_eq!(d.comments[0].handle, None);
         assert!(d.comments[0].reactions.is_empty());
-        assert!(d.reactable_ids().is_empty());
+        assert!(crate::wire::nodes::reactable_ids(&d).is_empty());
         assert!(d.review_threads.is_empty());
         let rc = &d.review_comments[0];
         assert_eq!((rc.id, rc.line, rc.side), (3, Some(41), Side::Right));
@@ -901,12 +922,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        d.set_updatable("PR_1", true);
-        d.set_updatable("PRR_9", true);
-        d.set_updatable("", false);
+        crate::wire::nodes::set_updatable(&mut d, "PR_1", true);
+        crate::wire::nodes::set_updatable(&mut d, "PRR_9", true);
+        crate::wire::nodes::set_updatable(&mut d, "", false);
         assert!(d.viewer_can_update);
         assert!(d.reviews[0].viewer_can_update);
-        d.set_updatable("PRR_9", false);
+        crate::wire::nodes::set_updatable(&mut d, "PRR_9", false);
         assert!(!d.reviews[0].viewer_can_update);
     }
 

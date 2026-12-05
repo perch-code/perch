@@ -2,35 +2,38 @@
 use super::*;
 
 impl BitbucketForge {
-    pub(super) fn discussion_root(&self, thread: &DiscussionHandle) -> Result<u64, ForgeError> {
+    /// The root comment a thread is replied to and resolved by. Its `RemoteId`
+    /// and its handle each name it and must agree.
+    pub(super) fn discussion_root(&self, thread: &ThreadRef) -> Result<u64, ForgeError> {
         self.repo_parts(&thread.subject.repo)?;
-        let from_handle = thread
-            .handle
-            .as_ref()
-            .map(|h| comment_number_str(h.as_str()))
+        let from_id = comment_number(&thread.id)?;
+        let from_handle = Some(thread.handle.as_str())
+            .filter(|s| !s.is_empty())
+            .map(comment_number_str)
             .transpose()?;
-        let from_id = thread
-            .discussion_id
-            .as_ref()
-            .map(comment_number)
-            .transpose()?;
-        let merged = match (from_handle, from_id) {
-            (Some(a), Some(b)) if a != b => {
-                return Err(ForgeError::InvalidRequest(
-                    "inconsistent Bitbucket thread IDs".into(),
-                ));
-            }
-            (a, b) => a.or(b),
-        };
-        match (merged, thread.root_comment_id) {
-            (Some(a), Some(b)) if a != b => Err(ForgeError::InvalidRequest(
+        if from_handle.is_some_and(|h| h != from_id) {
+            return Err(ForgeError::InvalidRequest(
                 "inconsistent Bitbucket thread IDs".into(),
-            )),
-            (Some(id), _) | (_, Some(id)) if id > 0 => Ok(id),
-            _ => Err(ForgeError::InvalidRequest(
-                "missing Bitbucket thread root".into(),
-            )),
+            ));
         }
+        Ok(from_id)
+    }
+
+    /// The comment a ref names, by its `RemoteId`. A handle naming another
+    /// comment is refused.
+    pub(super) fn target_comment(&self, target: &CommentRef) -> Result<u64, ForgeError> {
+        let id = comment_number(&target.id)?;
+        if comment_number_str(target.handle.as_str()).is_ok_and(|h| h != id)
+            || target
+                .thread
+                .as_ref()
+                .is_some_and(|d| d.subject != target.subject)
+        {
+            return Err(ForgeError::InvalidRequest(
+                "inconsistent Bitbucket comment identity".into(),
+            ));
+        }
+        Ok(id)
     }
 
     pub(super) async fn posted(
@@ -39,7 +42,7 @@ impl BitbucketForge {
         mut value: serde_json::Value,
         requested: &str,
         kind: CommentKind,
-        thread: Option<&DiscussionHandle>,
+        root: Option<u64>,
         anchor: Option<&perch_forge::DiffAnchor>,
     ) -> Result<PostedComment, ForgeError> {
         let id = value["id"].as_u64().filter(|&id| id > 0).ok_or_else(|| {
@@ -66,15 +69,13 @@ impl BitbucketForge {
         }
         let node = format!("bb:comment:{id}");
         let inline = matches!(kind, CommentKind::Line | CommentKind::FileComment);
-        let root = thread.and_then(|d| d.root_comment_id).unwrap_or(id);
-        let discussion = Some(thread.cloned().unwrap_or_else(|| bb_thread(key, root)));
+        let root = root.unwrap_or(id);
         let target = CommentRef {
             subject: key.clone(),
-            comment_id: RemoteId::new(&node),
-            handle: Some(perch_core::RemoteHandle::new(&node)),
-            native_id: Some(id),
             kind,
-            discussion,
+            id: RemoteId::new(&node),
+            handle: perch_core::RemoteHandle::new(&node),
+            thread: Some(bb_thread(key, root)),
         };
         let body = value
             .pointer("/content/raw")
@@ -107,7 +108,13 @@ impl BitbucketForge {
                     .as_i64()
                     .and_then(|v| Timestamp::from_millisecond(v).ok())
             });
-        let data = comment_date(&value).map(|created_at| {
+        // A conversation comment is kept as the row it created even when
+        // neither answer dated it, so the caller never invents its number.
+        let created_at = comment_date(&value).or_else(|| (!inline).then(Timestamp::now));
+        // The viewer wrote it, so whether they may change it is whether
+        // this dialect changes comments at all.
+        let features = self.core_features();
+        let data = created_at.map(|created_at| {
             if inline {
                 let position = &value["inline"];
                 let line = anchor
@@ -134,6 +141,7 @@ impl BitbucketForge {
                     id,
                     remote_id: Some(RemoteId::new(&node)),
                     handle: Some(perch_core::RemoteHandle::new(&node)),
+                    reply_handle: None,
                     user,
                     user_avatar_url: avatar,
                     body: body.clone(),
@@ -153,8 +161,8 @@ impl BitbucketForge {
                     pull_request_review_id: None,
                     diff_hunk: String::new(),
                     reactions: Default::default(),
-                    viewer_can_delete: self.dialect == Dialect::Cloud,
-                    viewer_can_update: self.dialect == Dialect::Cloud,
+                    viewer_can_delete: features.delete_comments,
+                    viewer_can_update: features.edit_comments,
                 })
             } else {
                 PostedCommentData::Conversation(IssueComment {
@@ -168,8 +176,8 @@ impl BitbucketForge {
                     updated_at,
                     html_url: html_url.clone().unwrap_or_default(),
                     reactions: Default::default(),
-                    viewer_can_delete: self.dialect == Dialect::Cloud,
-                    viewer_can_update: self.dialect == Dialect::Cloud,
+                    viewer_can_delete: features.delete_comments,
+                    viewer_can_update: features.edit_comments,
                 })
             }
         });
@@ -183,27 +191,11 @@ impl BitbucketForge {
     }
 }
 
-pub(super) fn comment_number(id: &RemoteId) -> Result<u64, ForgeError> {
+fn comment_number(id: &RemoteId) -> Result<u64, ForgeError> {
     comment_number_str(id.as_str())
 }
 
 fn comment_number_str(raw: &str) -> Result<u64, ForgeError> {
-    if let Some(v0) = perch_core::decode_legacy_v0(&perch_core::RemoteHandle::new(raw)) {
-        if let Some(id) = v0
-            .github_id
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > 0)
-        {
-            return Ok(id);
-        }
-        if let Some(remote) = v0.remote_id.as_deref() {
-            return comment_number_str(remote);
-        }
-        return Err(ForgeError::InvalidRequest(
-            "expected a numeric Bitbucket comment ID".into(),
-        ));
-    }
     raw.strip_prefix("bb:comment:")
         .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok())
@@ -211,12 +203,11 @@ fn comment_number_str(raw: &str) -> Result<u64, ForgeError> {
         .ok_or_else(|| ForgeError::InvalidRequest("expected a numeric Bitbucket comment ID".into()))
 }
 
-pub(super) fn bb_thread(key: &SubjectKey, root: u64) -> DiscussionHandle {
-    DiscussionHandle {
+fn bb_thread(key: &SubjectKey, root: u64) -> ThreadRef {
+    ThreadRef {
         subject: key.clone(),
-        discussion_id: Some(RemoteId::new(format!("bb:comment:{root}"))),
-        root_comment_id: Some(root),
-        handle: Some(perch_core::RemoteHandle::new(format!("bb:comment:{root}"))),
+        id: RemoteId::new(format!("bb:comment:{root}")),
+        handle: perch_core::RemoteHandle::new(format!("bb:comment:{root}")),
     }
 }
 fn comment_date(row: &serde_json::Value) -> Option<Timestamp> {
@@ -335,7 +326,7 @@ impl BitbucketForge {
         cursor: Option<&str>,
     ) -> Result<BrowsePage, ForgeError> {
         use perch_forge::merge_browse_pages;
-        self.validate_browse(query)?;
+        perch_forge::validate_browse(self, query)?;
         let limit = query.page_size()?;
         let mut repos = query.repos.clone();
         repos.sort();

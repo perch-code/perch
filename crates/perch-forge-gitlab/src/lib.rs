@@ -15,23 +15,28 @@ mod position;
 pub mod types;
 pub mod url;
 
+#[cfg(test)]
+mod capability_snapshot;
+
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
 use http::Method;
 use perch_core::{
-    ChangeRefSpec, Checks, CommentRef, Discussion, DiscussionHandle, ForgeConfig, ForgeId,
-    ForgeKind, GitProtocol, Issue, IssueCloseReason, IssueRights, ItemKind, MentionableUser,
-    MergeResult, Profile, PullEvent, PullRequest, PullRequestOverview, ReactionKind, Reactions,
-    RemoteId, RepoKey, Review, SubjectKey,
+    ChangeRefSpec, Checks, CommentRef, Discussion, ForgeConfig, ForgeId, ForgeKind, GitProtocol,
+    Issue, IssueCloseReason, IssueRights, ItemKind, MentionableUser, MergeResult, Profile,
+    PullEvent, PullRequest, PullRequestOverview, ReactionKind, Reactions, RemoteId, RepoKey,
+    Review, SubjectKey, ThreadRef,
 };
 use perch_forge::{
-    AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
-    CreateChangeRequest, CreateIssueRequest, FilterState, Forge, ForgeCapabilities, ForgeError,
-    HttpClient, InlineCommentDraft, Involvement, IssueForge, MergeOptions, NotificationForge,
-    NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge, RemoteFileForge,
-    ReviewSubmission, SubmittedReview, ViewerIdentity, WebUrlTarget,
+    AssigneeForge, AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction,
+    ChangeStateFeatures, ChangeStateForge, CiForge, Conditional, CoreFeatures, CreateChangeRequest,
+    CreateIssueRequest, FilterState, Forge, ForgeError, HttpClient, InlineCommentDraft,
+    Involvement, IssueFeatures, IssueForge, MergeFeatures, MergeForge, MergeOptions,
+    NotificationForge, NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge,
+    RemoteFileForge, RepositoryMetaForge, ReviewFeatures, ReviewSubmission, ReviewerForge,
+    SubmittedReview, ThreadResolutionForge, ViewerIdentity, WebUrlTarget,
 };
 
 use crate::types::{
@@ -417,27 +422,29 @@ impl Forge for GitLabForge {
         self.urls.host()
     }
 
-    fn additional_capabilities(&self) -> ForgeCapabilities {
-        let mut caps = ForgeCapabilities::THREAD_RESOLUTION
-            | ForgeCapabilities::SUGGESTIONS
-            | ForgeCapabilities::DRAFT_TOGGLE
-            | ForgeCapabilities::AUTO_MERGE
-            | ForgeCapabilities::INLINE_MULTILINE_COMMENTS
-            | ForgeCapabilities::REVIEW_APPROVE
-            | ForgeCapabilities::REQUEST_REVIEWERS
-            | ForgeCapabilities::ASSIGNEES
-            | ForgeCapabilities::CHANGE_CLOSE
-            | ForgeCapabilities::CHANGE_REOPEN
-            | ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST
-            | ForgeCapabilities::MERGE
-            | ForgeCapabilities::BROWSE_INVOLVEMENT
-            | ForgeCapabilities::BROWSE_TEXT
-            | ForgeCapabilities::BROWSE_ALL_REPOS
-            | ForgeCapabilities::NESTED_REPO_PATHS;
-        if self.probed_request_changes.load(Ordering::Acquire) != REQUEST_CHANGES_UNSUPPORTED {
-            caps |= ForgeCapabilities::REVIEW_REQUEST_CHANGES;
+    fn core_features(&self) -> CoreFeatures {
+        CoreFeatures {
+            browse_involvement: true,
+            browse_text: true,
+            browse_all_repos: true,
+            cross_repo_change_request: true,
+            // Target-project permissions govern a fork's merge request, so
+            // its author may not be able to update it.
+            author_can_update_change: false,
+            inline_multiline_comments: true,
+            suggestions: true,
+            edit_description: true,
+            edit_comments: true,
+            delete_comments: true,
+            review: ReviewFeatures {
+                approve: true,
+                // Assumed until `probe_capabilities` finds a GraphQL schema
+                // without `mergeRequestRequestChanges`, as older releases have.
+                request_changes: self.probed_request_changes.load(Ordering::Acquire)
+                    != REQUEST_CHANGES_UNSUPPORTED,
+                batch: false,
+            },
         }
-        caps
     }
 
     fn parse_remote_url(&self, raw: &str) -> Option<RepoKey> {
@@ -751,143 +758,12 @@ impl Forge for GitLabForge {
         Box::pin(self.create_mr(req))
     }
 
-    fn merge_change_request<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        opts: MergeOptions,
-    ) -> BoxFuture<'a, Result<MergeResult, ForgeError>> {
-        Box::pin(self.merge_mr(key, opts))
-    }
-
     fn update_change_request<'a>(
         &'a self,
         key: &'a SubjectKey,
         body: &'a str,
     ) -> BoxFuture<'a, Result<perch_forge::UpdatedDescription, ForgeError>> {
         Box::pin(self.description(key, body, ItemKind::PullRequest))
-    }
-
-    fn fork_root<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
-        self.fork_root_within(repo, &|_| true)
-    }
-    fn fork_root_within<'a>(
-        &'a self,
-        repo: &'a RepoKey,
-        owns: &'a (dyn Fn(&RepoKey) -> bool + Sync),
-    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
-        Box::pin(self.consistent_read(move |_| self.root_project(repo, owns)))
-    }
-    fn repository_size_kb<'a>(
-        &'a self,
-        repo: &'a RepoKey,
-    ) -> BoxFuture<'a, Result<u64, ForgeError>> {
-        Box::pin(self.repo_size(repo))
-    }
-
-    fn set_change_state<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        action: ChangeStateAction,
-    ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
-        Box::pin(async move {
-            let event = match action {
-                ChangeStateAction::Close => "close",
-                ChangeStateAction::Reopen => "reopen",
-            };
-            let value = self
-                .http
-                .put_json(
-                    &self.mr_url(key)?,
-                    &serde_json::json!({"state_event":event}),
-                )
-                .await?;
-            let mr: GitLabMergeRequest =
-                serde_json::from_value(value).map_err(|e| ForgeError::Decode(e.to_string()))?;
-            let state = if action == ChangeStateAction::Close {
-                "closed"
-            } else {
-                "opened"
-            };
-            if mr.iid != key.number || mr.state != state || mr.merged_at.is_some() {
-                return Err(ForgeError::Conflict(
-                    "GitLab did not confirm the requested merge request state".into(),
-                ));
-            }
-            self.pull_from_mr(&key.repo, mr).await.map(Some)
-        })
-    }
-
-    fn set_change_draft<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        draft: bool,
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
-        Box::pin(self.draft(key, draft))
-    }
-
-    fn requestable_reviewers<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        limit: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
-        Box::pin(self.consistent_read(move |_| self.eligible_reviewers(key, limit)))
-    }
-
-    fn set_requested_reviewers<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        reviewers: &'a [String],
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
-        Box::pin(async move {
-            let account = self.account_version()?;
-            let url = self.mr_url(key)?;
-            // Resolve usernames to numeric GitLab user IDs.
-            let mut ids = Vec::new();
-            for username in reviewers {
-                let encoded = percent_encoding::utf8_percent_encode(
-                    username,
-                    percent_encoding::NON_ALPHANUMERIC,
-                );
-                let users: Vec<GitLabUser> = self
-                    .account_json(
-                        Method::GET,
-                        &format!("{}/users?username={encoded}", self.api_base),
-                        None,
-                        account,
-                    )
-                    .await?;
-                let id = users
-                    .into_iter()
-                    .find(|u| u.username.eq_ignore_ascii_case(username))
-                    .and_then(|u| u.id)
-                    .ok_or_else(|| {
-                        ForgeError::InvalidRequest(format!("unknown GitLab reviewer {username:?}"))
-                    })?;
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            let updated: GitLabMergeRequest = self
-                .account_json(
-                    Method::PUT,
-                    &url,
-                    Some(&serde_json::json!({"reviewer_ids":ids})),
-                    account,
-                )
-                .await?;
-            if !updated
-                .reviewers
-                .iter()
-                .map(|u| u.id)
-                .all(|id| id.is_some_and(|id| ids.contains(&id)))
-                || ids.len() != updated.reviewers.len()
-            {
-                return Err(ForgeError::Conflict(
-                    "GitLab did not accept the requested reviewer set".into(),
-                ));
-            }
-            Ok(())
-        })
     }
 
     fn fetch_discussion<'a>(
@@ -1026,10 +902,10 @@ impl Forge for GitLabForge {
     }
     fn reply_to_discussion<'a>(
         &'a self,
-        handle: &'a DiscussionHandle,
+        thread: &'a ThreadRef,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
-        Box::pin(self.reply(handle, body))
+        Box::pin(self.reply(thread, body))
     }
     fn update_comment<'a>(
         &'a self,
@@ -1043,47 +919,12 @@ impl Forge for GitLabForge {
         target: &'a CommentRef,
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
-            let id = discussion::note_id(target)?.ok_or(ForgeError::Unsupported(
-                "cannot delete a GitLab description",
-            ))?;
+            let id = discussion::note_id(target)?.ok_or_else(|| {
+                ForgeError::InvalidRequest("a GitLab description is not deleted".into())
+            })?;
             let url = format!("{}/notes/{id}", self.subject_url(&target.subject)?);
             self.http.send(Method::DELETE, &url, None, &[]).await?;
             Ok(())
-        })
-    }
-    fn set_discussion_resolved<'a>(
-        &'a self,
-        handle: &'a DiscussionHandle,
-        resolved: bool,
-    ) -> BoxFuture<'a, Result<bool, ForgeError>> {
-        Box::pin(async move {
-            let url = format!(
-                "{}/discussions/{}",
-                self.subject_url(&handle.subject)?,
-                discussion::thread_hash(handle)?
-            );
-            if handle.subject.kind != ItemKind::PullRequest {
-                return Err(ForgeError::Unsupported(
-                    "GitLab issue discussions cannot be resolved",
-                ));
-            }
-            let bytes = serde_json::json!({"resolved":resolved}).to_string();
-            let response = self
-                .http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(bytes.as_bytes()),
-                    &[("content-type", "application/json")],
-                )
-                .await?;
-            let disc: GitLabDiscussion = serde_json::from_slice(&response.body)
-                .map_err(|e| ForgeError::Decode(e.to_string()))?;
-            disc.notes
-                .iter()
-                .find(|note| note.resolvable)
-                .map(|n| n.resolved)
-                .ok_or_else(|| ForgeError::Decode("GitLab returned no resolvable notes".into()))
         })
     }
     fn submit_review<'a>(
@@ -1123,6 +964,243 @@ impl Forge for GitLabForge {
         })
     }
 
+    fn history(&self) -> Option<&dyn perch_forge::HistoryForge> {
+        Some(self)
+    }
+
+    fn notifications(&self) -> Option<&dyn NotificationForge> {
+        Some(self)
+    }
+    fn issues(&self) -> Option<&dyn IssueForge> {
+        Some(self)
+    }
+    fn ci(&self) -> Option<&dyn CiForge> {
+        Some(self)
+    }
+    fn reactions(&self) -> Option<&dyn ReactionForge> {
+        Some(self)
+    }
+    fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
+        Some(self)
+    }
+    fn merges(&self) -> Option<&dyn MergeForge> {
+        Some(self)
+    }
+    fn reviewers(&self) -> Option<&dyn ReviewerForge> {
+        Some(self)
+    }
+    fn assignees(&self) -> Option<&dyn AssigneeForge> {
+        Some(self)
+    }
+    fn change_state(&self) -> Option<&dyn ChangeStateForge> {
+        Some(self)
+    }
+    fn thread_resolution(&self) -> Option<&dyn ThreadResolutionForge> {
+        Some(self)
+    }
+    fn repositories(&self) -> Option<&dyn RepositoryMetaForge> {
+        Some(self)
+    }
+}
+
+impl RepositoryMetaForge for GitLabForge {
+    fn fork_root<'a>(&'a self, repo: &'a RepoKey) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        self.fork_root_within(repo, &|_| true)
+    }
+
+    fn fork_root_within<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        owns: &'a (dyn Fn(&RepoKey) -> bool + Sync),
+    ) -> BoxFuture<'a, Result<RepoKey, ForgeError>> {
+        Box::pin(self.consistent_read(move |_| self.root_project(repo, owns)))
+    }
+
+    fn repository_size_kb<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+    ) -> BoxFuture<'a, Result<u64, ForgeError>> {
+        Box::pin(self.repo_size(repo))
+    }
+}
+
+impl ChangeStateForge for GitLabForge {
+    fn features(&self) -> ChangeStateFeatures {
+        ChangeStateFeatures {
+            close: true,
+            reopen: true,
+            draft: true,
+        }
+    }
+
+    fn set_change_state<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        action: ChangeStateAction,
+    ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
+        Box::pin(async move {
+            let event = match action {
+                ChangeStateAction::Close => "close",
+                ChangeStateAction::Reopen => "reopen",
+            };
+            let value = self
+                .http
+                .put_json(
+                    &self.mr_url(key)?,
+                    &serde_json::json!({"state_event":event}),
+                )
+                .await?;
+            let mr: GitLabMergeRequest =
+                serde_json::from_value(value).map_err(|e| ForgeError::Decode(e.to_string()))?;
+            let state = if action == ChangeStateAction::Close {
+                "closed"
+            } else {
+                "opened"
+            };
+            if mr.iid != key.number || mr.state != state || mr.merged_at.is_some() {
+                return Err(ForgeError::Conflict(
+                    "GitLab did not confirm the requested merge request state".into(),
+                ));
+            }
+            self.pull_from_mr(&key.repo, mr).await.map(Some)
+        })
+    }
+
+    fn set_change_draft<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<(), ForgeError>> {
+        Box::pin(self.draft(key, draft))
+    }
+}
+
+impl ThreadResolutionForge for GitLabForge {
+    fn set_discussion_resolved<'a>(
+        &'a self,
+        thread: &'a ThreadRef,
+        resolved: bool,
+    ) -> BoxFuture<'a, Result<bool, ForgeError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/discussions/{}",
+                self.subject_url(&thread.subject)?,
+                discussion::thread_hash(thread)?
+            );
+            // Only a merge request's discussions are resolvable; an issue's
+            // never are, so naming one is a caller bug.
+            if thread.subject.kind != ItemKind::PullRequest {
+                return Err(ForgeError::InvalidRequest(
+                    "GitLab issue discussions cannot be resolved".into(),
+                ));
+            }
+            let bytes = serde_json::json!({"resolved":resolved}).to_string();
+            let response = self
+                .http
+                .send(
+                    Method::PUT,
+                    &url,
+                    Some(bytes.as_bytes()),
+                    &[("content-type", "application/json")],
+                )
+                .await?;
+            let disc: GitLabDiscussion = serde_json::from_slice(&response.body)
+                .map_err(|e| ForgeError::Decode(e.to_string()))?;
+            disc.notes
+                .iter()
+                .find(|note| note.resolvable)
+                .map(|n| n.resolved)
+                .ok_or_else(|| ForgeError::Decode("GitLab returned no resolvable notes".into()))
+        })
+    }
+}
+
+impl MergeForge for GitLabForge {
+    fn features(&self) -> MergeFeatures {
+        MergeFeatures {
+            auto_merge: true,
+            // GitLab has no per-request bypass of its merge checks.
+            admin_bypass: false,
+        }
+    }
+
+    fn merge_change_request<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        opts: MergeOptions,
+    ) -> BoxFuture<'a, Result<MergeResult, ForgeError>> {
+        Box::pin(self.merge_mr(key, opts))
+    }
+}
+
+impl ReviewerForge for GitLabForge {
+    fn set_requested_reviewers<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        reviewers: &'a [String],
+    ) -> BoxFuture<'a, Result<(), ForgeError>> {
+        Box::pin(async move {
+            let account = self.account_version()?;
+            let url = self.mr_url(key)?;
+            // Resolve usernames to numeric GitLab user IDs.
+            let mut ids = Vec::new();
+            for username in reviewers {
+                let encoded = percent_encoding::utf8_percent_encode(
+                    username,
+                    percent_encoding::NON_ALPHANUMERIC,
+                );
+                let users: Vec<GitLabUser> = self
+                    .account_json(
+                        Method::GET,
+                        &format!("{}/users?username={encoded}", self.api_base),
+                        None,
+                        account,
+                    )
+                    .await?;
+                let id = users
+                    .into_iter()
+                    .find(|u| u.username.eq_ignore_ascii_case(username))
+                    .and_then(|u| u.id)
+                    .ok_or_else(|| {
+                        ForgeError::InvalidRequest(format!("unknown GitLab reviewer {username:?}"))
+                    })?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            let updated: GitLabMergeRequest = self
+                .account_json(
+                    Method::PUT,
+                    &url,
+                    Some(&serde_json::json!({"reviewer_ids":ids})),
+                    account,
+                )
+                .await?;
+            if !updated
+                .reviewers
+                .iter()
+                .map(|u| u.id)
+                .all(|id| id.is_some_and(|id| ids.contains(&id)))
+                || ids.len() != updated.reviewers.len()
+            {
+                return Err(ForgeError::Conflict(
+                    "GitLab did not accept the requested reviewer set".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn requestable_reviewers<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<MentionableUser>>, ForgeError>> {
+        Box::pin(self.consistent_read(move |_| self.eligible_reviewers(key, limit)))
+    }
+}
+
+impl AssigneeForge for GitLabForge {
     fn assignable_users<'a>(
         &'a self,
         key: &'a SubjectKey,
@@ -1147,29 +1225,15 @@ impl Forge for GitLabForge {
     ) -> BoxFuture<'a, Result<perch_core::Assigned, ForgeError>> {
         Box::pin(self.set_assignee(key, login, assign))
     }
-
-    fn history(&self) -> Option<&dyn perch_forge::HistoryForge> {
-        Some(self)
-    }
-
-    fn notifications(&self) -> Option<&dyn NotificationForge> {
-        Some(self)
-    }
-    fn issues(&self) -> Option<&dyn IssueForge> {
-        Some(self)
-    }
-    fn ci(&self) -> Option<&dyn CiForge> {
-        Some(self)
-    }
-    fn reactions(&self) -> Option<&dyn ReactionForge> {
-        Some(self)
-    }
-    fn remote_files(&self) -> Option<&dyn RemoteFileForge> {
-        Some(self)
-    }
 }
 
 impl IssueForge for GitLabForge {
+    fn features(&self) -> IssueFeatures {
+        IssueFeatures {
+            close_reasons: false,
+        }
+    }
+
     fn update_issue<'a>(
         &'a self,
         key: &'a SubjectKey,

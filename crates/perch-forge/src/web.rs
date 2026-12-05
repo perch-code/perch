@@ -4,12 +4,12 @@
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use perch_core::{
     comments::{anchor_from_permalink, encoded_file_path},
-    Anchor, ForgeKind, GitProtocol, ItemKind, RemoteId, RepoKey, ReviewComment, SubjectKey,
+    Anchor, ForgeKind, GitProtocol, ItemKind, RepoKey, ReviewComment, SubjectKey,
 };
 use url::Url;
 
 use crate::preview::{is_sha, parse_line_fragment, positive_u64, positive_usize, Target};
-use crate::{decode_url_path, encode_url_path, GitRemoteUrls, ParsedForgeUrl, WebUrlTarget};
+use crate::{decode_url_path, encode_url_path, GitRemoteUrls, WebUrlTarget};
 
 const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -140,7 +140,10 @@ pub trait WebDialect: Send + Sync {
         line: Option<u32>,
     ) -> Option<String>;
 
-    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<ParsedForgeUrl>;
+    /// The subject a web link names. The comment its fragment may name is
+    /// the adapter's to read (`Forge::parse_web_url`), which alone mints
+    /// its forge's `RemoteId`s.
+    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<SubjectKey>;
 
     fn parse_repository_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<RepoKey>;
 
@@ -368,7 +371,7 @@ impl WebDialect for GitHubDialect {
         }
     }
 
-    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<ParsedForgeUrl> {
+    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<SubjectKey> {
         if !url.username().is_empty() || url.password().is_some() {
             return None;
         }
@@ -389,19 +392,7 @@ impl WebDialect for GitHubDialect {
         )
         .ok()?;
         let number = positive_u64(number)?;
-        let comment_id = url.fragment().and_then(|fragment| {
-            if let Some(id) = fragment.strip_prefix("issuecomment-") {
-                positive_u64(id).map(|n| RemoteId::new(format!("gh:ic:{n}")))
-            } else if let Some(id) = fragment.strip_prefix("discussion_r") {
-                positive_u64(id).map(|n| RemoteId::new(format!("gh:rc:{n}")))
-            } else {
-                None
-            }
-        });
-        Some(ParsedForgeUrl {
-            subject: SubjectKey::new(repo, item_kind, number),
-            comment_id,
-        })
+        Some(SubjectKey::new(repo, item_kind, number))
     }
 
     fn parse_repository_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<RepoKey> {
@@ -563,7 +554,7 @@ impl WebDialect for GitLabDialect {
         }
     }
 
-    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<ParsedForgeUrl> {
+    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<SubjectKey> {
         if !url.username().is_empty() || url.password().is_some() {
             return None;
         }
@@ -585,10 +576,10 @@ impl WebDialect for GitLabDialect {
         if !url.username().is_empty() || url.password().is_some() {
             return None;
         }
-        if let Some(parsed) = crate::preview::gitlab_on_endpoint(endpoint, url) {
-            let repo = parsed.subject.repo;
-            let number = parsed.subject.number;
-            return Some(match parsed.subject.kind {
+        if let Some(subject) = crate::preview::gitlab_on_endpoint(endpoint, url) {
+            let repo = subject.repo;
+            let number = subject.number;
+            return Some(match subject.kind {
                 ItemKind::Issue => Target::Subject { repo, number },
                 ItemKind::PullRequest => Target::ChangeRequest { repo, number },
             });
@@ -752,7 +743,7 @@ impl WebDialect for BitbucketCloudDialect {
         }
     }
 
-    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<ParsedForgeUrl> {
+    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<SubjectKey> {
         if !url.username().is_empty() || url.password().is_some() {
             return None;
         }
@@ -772,10 +763,7 @@ impl WebDialect for BitbucketCloudDialect {
         )
         .ok()?;
         let number = positive_u64(number)?;
-        Some(ParsedForgeUrl {
-            subject: SubjectKey::new(repo, item_kind, number),
-            comment_id: None,
-        })
+        Some(SubjectKey::new(repo, item_kind, number))
     }
 
     fn parse_repository_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<RepoKey> {
@@ -954,7 +942,7 @@ impl WebDialect for BitbucketDataCenterDialect {
         }
     }
 
-    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<ParsedForgeUrl> {
+    fn parse_web_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<SubjectKey> {
         if !url.username().is_empty() || url.password().is_some() {
             return None;
         }
@@ -974,10 +962,7 @@ impl WebDialect for BitbucketDataCenterDialect {
         )
         .ok()?;
         let number = positive_u64(number)?;
-        Some(ParsedForgeUrl {
-            subject: SubjectKey::new(repo, item_kind, number),
-            comment_id: None,
-        })
+        Some(SubjectKey::new(repo, item_kind, number))
     }
 
     fn parse_repository_url(&self, endpoint: &GitRemoteUrls, url: &Url) -> Option<RepoKey> {
@@ -1102,7 +1087,7 @@ impl WebDialect for LocalDialect {
         None
     }
 
-    fn parse_web_url(&self, _endpoint: &GitRemoteUrls, _url: &Url) -> Option<ParsedForgeUrl> {
+    fn parse_web_url(&self, _endpoint: &GitRemoteUrls, _url: &Url) -> Option<SubjectKey> {
         None
     }
 
@@ -1222,7 +1207,7 @@ pub fn repository_url(raw: &str) -> Option<Url> {
 }
 
 /// Parse a subject within this endpoint's own web mount and dialect.
-pub fn subject(endpoint: &GitRemoteUrls, kind: ForgeKind, url: &Url) -> Option<ParsedForgeUrl> {
+pub fn subject(endpoint: &GitRemoteUrls, kind: ForgeKind, url: &Url) -> Option<SubjectKey> {
     dialect(kind).parse_web_url(endpoint, url)
 }
 
@@ -1242,6 +1227,7 @@ mod tests {
         ReviewComment {
             remote_id: None,
             handle: None,
+            reply_handle: None,
             id: 1,
             pull_request_review_id: None,
             in_reply_to_id: None,
@@ -1274,15 +1260,11 @@ mod tests {
         let repo = RepoKey::new("github.com", "acme/widgets").unwrap();
         let pr = SubjectKey::new(repo.clone(), ItemKind::PullRequest, 42);
 
+        // The comment a fragment names is the adapter's to name.
         let ic = Url::parse("https://github.com/acme/widgets/issues/42#issuecomment-99").unwrap();
-        let rc = Url::parse("https://github.com/acme/widgets/pull/42#discussion_r77").unwrap();
         assert_eq!(
-            d.parse_web_url(&ep, &ic).unwrap().comment_id,
-            Some(RemoteId::new("gh:ic:99"))
-        );
-        assert_eq!(
-            d.parse_web_url(&ep, &rc).unwrap().comment_id,
-            Some(RemoteId::new("gh:rc:77"))
+            d.parse_web_url(&ep, &ic),
+            Some(SubjectKey::new(repo.clone(), ItemKind::Issue, 42))
         );
 
         assert_eq!(

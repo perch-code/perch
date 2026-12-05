@@ -240,9 +240,6 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
                     }
                 }
             };
-            let handle =
-                perch_core::encode_legacy_v0(gh.as_deref(), node.as_deref(), old_remote.as_deref())
-                    .map(|h| h.as_str().to_owned());
             let alias = if gh.is_none() {
                 node.clone().or_else(|| {
                     old_remote
@@ -253,9 +250,11 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
             } else {
                 None
             };
+            // No handle: a read of the item gives each row the one its forge
+            // acts on it by, and the engine reads it before acting on one without.
             tx.execute(
-                "UPDATE comment_messages SET remote_id=?2, handle=?3, legacy_alias=?4 WHERE id=?1",
-                params![id, new_remote, handle, alias],
+                "UPDATE comment_messages SET remote_id=?2, handle=NULL, legacy_alias=?3 WHERE id=?1",
+                params![id, new_remote, alias],
             )?;
         }
 
@@ -291,10 +290,6 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
                     || old_remote
                         .as_deref()
                         .is_some_and(|r| !r.starts_with("gh:rest:")));
-            let v0 =
-                perch_core::encode_legacy_v0(gh.as_deref(), node.as_deref(), old_remote.as_deref())
-                    .map(|h| h.as_str().to_owned());
-            let resolve_handle = if has_state { v0.clone() } else { None };
             let alias = if gh.is_none() {
                 node.clone().or_else(|| {
                     old_remote
@@ -318,16 +313,10 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
             };
             tx.execute(
                 "UPDATE comment_threads
-                 SET reply_handle=?2, resolve_handle=?3, has_remote_state=?4, legacy_alias=?5, remote_id=?6
+                 SET reply_handle=NULL, resolve_handle=NULL, has_remote_state=?2, legacy_alias=?3,
+                     remote_id=?4
                  WHERE id=?1",
-                params![
-                    id,
-                    v0,
-                    resolve_handle,
-                    has_state as i64,
-                    alias,
-                    fallback_remote
-                ],
+                params![id, has_state as i64, alias, fallback_remote],
             )?;
         }
 
@@ -389,6 +378,149 @@ pub(super) fn migrate_45_to_46(tx: &Transaction<'_>) -> Result<(), CacheError> {
 
     create_indexes_and_triggers_v46(tx)?;
     Ok(())
+}
+
+/// The key a build before schema 47 kept a remote thread under when its
+/// root's `RemoteId` ended in a positive number: its item and that number
+/// alone. `None` where that build's key is the one a read gives the row
+/// now, the whole `RemoteId`.
+///
+/// Such a build left a thread its read no longer listed with neither a
+/// `RemoteId` nor a root, kept for what Perch put under it. A later read
+/// that lists the thread again finds that row by this key alone (see
+/// `ingest_review_threads_on`).
+pub(super) fn pre_v47_thread_key(item_id: &str, root: &perch_core::RemoteId) -> Option<String> {
+    let (_, number) = root.as_str().rsplit_once(':')?;
+    let positive = !number.is_empty()
+        && !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u64>().is_ok();
+    positive.then(|| format!("remote:{}:{item_id}:{number}", item_id.len()))
+}
+
+/// The envelope schema 46 wrapped an old row's ids in, as its handle. No
+/// forge reads it any more.
+const LEGACY_HANDLE_V0: &str = "legacy_v0:";
+
+/// Clear every handle schema 46 made a `legacy_v0:` envelope of, keeping the
+/// rows, their `RemoteId`s, roots and legacy aliases, and the drafts,
+/// findings and runs on them. A read of the item gives each row the handle
+/// its forge acts on it by, and the engine reads the item again before
+/// acting on a row without one. Kept discussions and items never held the
+/// envelope, but any value carrying it is dropped from them all the same.
+/// Then each kept issue's `node_id` becomes its `handle` (see
+/// `fold_issue_node_ids`).
+pub(super) fn migrate_46_to_47(tx: &Transaction<'_>) -> Result<(), CacheError> {
+    let envelope = format!("{LEGACY_HANDLE_V0}*");
+    for (table, column) in [
+        ("comment_threads", "reply_handle"),
+        ("comment_threads", "resolve_handle"),
+        ("comment_messages", "handle"),
+    ] {
+        tx.execute(
+            &format!("UPDATE {table} SET {column}=NULL WHERE {column} GLOB ?1"),
+            [&envelope],
+        )?;
+    }
+    let anywhere = format!("*{LEGACY_HANDLE_V0}*");
+    for (table, key, column) in [
+        ("discussions", "item_id", "json"),
+        ("items", "id", "subject_json"),
+    ] {
+        let rows = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {key}, {column} FROM {table} WHERE {column} GLOB ?1"
+            ))?;
+            let rows = stmt
+                .query_map([&anywhere], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, json) in rows {
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&json) else {
+                continue;
+            };
+            if drop_legacy_handles(&mut value) {
+                tx.execute(
+                    &format!("UPDATE {table} SET {column}=?2 WHERE {key}=?1"),
+                    params![id, value.to_string()],
+                )?;
+            }
+        }
+    }
+    fold_issue_node_ids(tx)
+}
+
+/// An issue no longer has a `node_id` of its own: the node GitHub acts on
+/// an issue by is its handle, as an older GitLab build's issue id kept
+/// there is. Each kept issue, in an item or in the repository history, has
+/// the key moved into `handle` where it has none and dropped where it
+/// does, so it reads with the handle it was kept with.
+fn fold_issue_node_ids(tx: &Transaction<'_>) -> Result<(), CacheError> {
+    for (table, key, column) in [
+        ("items", "id", "subject_json"),
+        ("history_subjects", "id", "subject_json"),
+    ] {
+        let rows = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {key}, {column} FROM {table}
+                 WHERE json_valid({column}) AND json_extract({column}, '$.kind') = 'issue'
+                   AND json_type({column}, '$.node_id') IS NOT NULL"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, json) in rows {
+            let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(&json) else {
+                continue;
+            };
+            let node = fields.remove("node_id");
+            let has_handle = fields
+                .get("handle")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|h| !h.is_empty());
+            if let Some(node) = node.filter(|n| n.as_str().is_some_and(|n| !n.is_empty())) {
+                if !has_handle {
+                    fields.insert("handle".into(), node);
+                }
+            }
+            tx.execute(
+                &format!("UPDATE {table} SET {column}=?2 WHERE {key}=?1"),
+                params![id, serde_json::Value::Object(fields).to_string()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Take every handle that is a `legacy_v0:` envelope out of `value`, so its
+/// row reads as kept without one. Only the fields a handle is kept under,
+/// every one of which reads as absent when missing: a comment's text may
+/// start the same way. Whether any was.
+fn drop_legacy_handles(value: &mut serde_json::Value) -> bool {
+    const HANDLE_FIELDS: [&str; 4] = ["handle", "node_id", "reply_handle", "resolve_handle"];
+    match value {
+        serde_json::Value::Object(fields) => {
+            let before = fields.len();
+            fields.retain(|key, v| {
+                !HANDLE_FIELDS.contains(&key.as_str())
+                    || !v.as_str().is_some_and(|s| s.starts_with(LEGACY_HANDLE_V0))
+            });
+            let mut dropped = fields.len() != before;
+            for v in fields.values_mut() {
+                dropped |= drop_legacy_handles(v);
+            }
+            dropped
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |dropped, v| drop_legacy_handles(v) | dropped),
+        _ => false,
+    }
 }
 
 fn coalesce_mirrors(tx: &Transaction<'_>, table: &str, key: &str) -> Result<(), CacheError> {

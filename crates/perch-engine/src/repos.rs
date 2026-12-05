@@ -11,7 +11,7 @@
 //! alone.
 
 use perch_core::{parse_user_repo_input, Config, ForgeId, HostSpec, RepoKey};
-use perch_forge::{ForgeCapabilities, ForgeDriverRegistry, ForgeRegistry};
+use perch_forge::{ForgeDriverRegistry, ForgeRegistry};
 use perch_git::cmd::Git;
 
 /// Resolve each root-only entry from its remotes, independently of the
@@ -152,19 +152,13 @@ fn configured_repository(
 
 fn host_specs(
     providers: &[perch_core::ForgeConfig],
-    registry: &ForgeRegistry,
     drivers: &ForgeDriverRegistry,
 ) -> Vec<HostSpec> {
     let mut specs = Vec::new();
     for provider in providers {
-        let allows_nested = registry
-            .by_id(&provider.id)
-            .map(|forge| {
-                forge
-                    .capabilities()
-                    .contains(ForgeCapabilities::NESTED_REPO_PATHS)
-            })
-            .unwrap_or_else(|| drivers.allows_nested_repo_paths(provider.connection.kind));
+        // Nested paths follow the forge kind's URL dialect, the same source
+        // as a built forge's `NESTED_REPO_PATHS` bit.
+        let allows_nested = drivers.allows_nested_repo_paths(provider.connection.kind);
         let host = &provider.connection.host;
         if let Some(existing) = specs
             .iter_mut()
@@ -189,7 +183,7 @@ pub fn repo_source_for(
         return Ok(RepoSource::Path(typed.to_string()));
     }
     let providers = config.resolved_forges();
-    let hosts = host_specs(&providers, registry, drivers);
+    let hosts = host_specs(&providers, drivers);
     // A port in a configured web authority looks like an scp path.
     // Try host-aware user input before interpreting remote URLs.
     let qualified = parse_user_repo_input(typed, &hosts).ok();

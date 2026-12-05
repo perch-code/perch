@@ -238,7 +238,7 @@ async fn every_page_of_the_conversation_is_read() {
     // The reactions, on everything at once: the description, 150 comments,
     // the review and its two line comments are 154 ids, asked for a
     // hundred at a time.
-    assert_eq!(d.target_key(), Some("PR_1"));
+    assert_eq!(d.target_key(), Some("gh:body"));
     assert!(d.reactions.viewer_reacted(ReactionKind::ThumbsUp));
     assert_eq!(d.comments[0].reactions.count(ReactionKind::Heart), 2);
     assert!(!d.comments[0].reactions.viewer_reacted(ReactionKind::Heart));
@@ -249,7 +249,7 @@ async fn every_page_of_the_conversation_is_read() {
     );
     assert!(d.comments[1].reactions.is_empty());
     assert!(d.reviews[0].reactions.is_empty());
-    assert_eq!(d.review_comments[0].target_key(), Some("PRRC_3"));
+    assert_eq!(d.review_comments[0].target_key(), Some("gh:rc:3"));
     let asked = asked.lock().unwrap();
     assert_eq!(
         asked.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -394,7 +394,20 @@ async fn issue_discussion_revalidates_comments_and_preserves_usable_partial_read
     let before = gets.load(Ordering::Relaxed);
     let view = forge.fetch_issue_view(&key).await.unwrap();
     assert!(view.body_rights_authoritative && view.issue.viewer_can_update);
-    assert_eq!(view.discussion.unwrap().comments.len(), 2);
+    let discussion = view.discussion.unwrap();
+    assert_eq!(discussion.comments.len(), 2);
+    // The description is named and acted on as the issue's discussion
+    // names it, which edits and reactions on it are keyed by.
+    assert_eq!(view.issue.target_key(), Some("gh:body"));
+    assert_eq!(view.issue.target_key(), discussion.target_key());
+    assert_eq!(
+        view.issue
+            .handle
+            .as_ref()
+            .map(perch_core::RemoteHandle::as_str),
+        Some("I_1")
+    );
+    assert_eq!(view.issue.handle, discussion.handle);
     assert_eq!(gets.load(Ordering::Relaxed) - before, 1);
     server.join().unwrap();
 }

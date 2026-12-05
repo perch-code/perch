@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use http::Method;
-use perch_core::{CommentKind, CommentRef, DiscussionHandle, ItemKind, Reactions, SubjectKey};
+use perch_core::{CommentKind, CommentRef, ItemKind, Reactions, SubjectKey, ThreadRef};
 use perch_forge::{
     Forge, ForgeError, PostedComment, PostedCommentData, ReviewSubmission, ReviewVerdict,
     SubmittedReview, ViewerIdentity, WebUrlTarget,
@@ -16,9 +16,35 @@ use crate::{
     GitLabForge,
 };
 
-const NOTE_AWARDS: &str = "GitLab GraphQL note awards";
 const AWARD_QUERY: &str =
     "awardEmoji(first:1) { nodes { name user { username } } pageInfo { hasNextPage } }";
+
+/// A field a GraphQL request needs that this GitLab's schema lacks. GitLab
+/// answers one as an ordinary query error, and only the caller that asked
+/// for the field knows what its absence means. Keeping these out of
+/// `ForgeError` leaves `ForgeError::Unsupported` meaning only a feature the
+/// forge reports false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SchemaGap {
+    /// `Note.awardEmoji`. Older schemas expose note awards through REST only.
+    NoteAwards,
+    /// The field the request's `operation` names: a mutation, or for
+    /// `updateMergeRequest` the permission or the `userPermissions` object
+    /// that holds it.
+    Operation,
+}
+
+/// A failed GraphQL request, with the schema gap behind it when there is one.
+pub(super) struct GraphqlFailure {
+    pub gap: Option<SchemaGap>,
+    pub error: ForgeError,
+}
+
+impl From<ForgeError> for GraphqlFailure {
+    fn from(error: ForgeError) -> Self {
+        Self { gap: None, error }
+    }
+}
 
 #[derive(Default, Serialize)]
 pub(crate) struct Metadata {
@@ -80,66 +106,37 @@ fn discussion_hash(raw: &str) -> bool {
     raw.len() == 40 && raw.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-pub(super) fn thread_hash(handle: &DiscussionHandle) -> Result<String, ForgeError> {
-    let raw = handle
-        .handle
-        .as_ref()
-        .map(perch_core::RemoteHandle::as_str)
-        .or_else(|| {
-            handle
-                .discussion_id
-                .as_ref()
-                .map(perch_core::RemoteId::as_str)
-        })
-        .ok_or_else(|| invalid("discussion id"))?;
-    if let Some(v0) = perch_core::decode_legacy_v0(&perch_core::RemoteHandle::new(raw)) {
-        for candidate in [v0.node_id.as_deref(), v0.remote_id.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(hash) = candidate.strip_prefix("gl:disc:") {
-                if discussion_hash(hash) {
-                    return Ok(hash.to_owned());
-                }
-            }
-        }
-        return Err(invalid("discussion id"));
-    }
+/// The hash of the discussion `thread` names; replying, resolving and
+/// reading a thread all need it. Every thread a read or a receipt gives
+/// names its discussion (`gl:disc:<hash>`); one named any other way, by
+/// its root note for one, is a caller bug, refused before any request
+/// whatever is asked of it.
+pub(super) fn thread_hash(thread: &ThreadRef) -> Result<String, ForgeError> {
+    let raw = Some(thread.handle.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| thread.id.as_str());
     raw.strip_prefix("gl:disc:")
         .filter(|id| discussion_hash(id))
         .map(str::to_owned)
         .ok_or_else(|| invalid("discussion id"))
 }
 
+/// The note a `gl:note:` `RemoteId` names, if it names one.
+fn note_number(id: &str) -> Option<u64> {
+    let raw = id.strip_prefix("gl:note:")?;
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0 && n.to_string() == raw)
+}
+
 pub(super) fn note_id(target: &CommentRef) -> Result<Option<u64>, ForgeError> {
-    if let Some(handle) = &target.discussion {
-        if handle.subject != target.subject {
+    if let Some(thread) = &target.thread {
+        if thread.subject != target.subject {
             return Err(invalid("discussion subject"));
         }
-        if handle.handle.is_some() {
-            thread_hash(handle)?;
-        }
+        thread_hash(thread)?;
     }
-    let id = if let Some(v0) = target
-        .handle
-        .as_ref()
-        .and_then(perch_core::decode_legacy_v0)
-    {
-        if let Some(github_id) = v0
-            .github_id
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > 0)
-        {
-            return Ok(Some(github_id));
-        }
-        v0.remote_id
-            .or(v0.node_id)
-            .ok_or_else(|| invalid("comment id or kind"))?
-    } else {
-        target.comment_id.as_str().to_owned()
-    };
-    let id = id.as_str();
+    let id = target.id.as_str();
     match (target.kind, target.subject.kind) {
         (CommentKind::IssueBody, ItemKind::Issue)
         | (CommentKind::PullRequestBody, ItemKind::PullRequest) => {
@@ -148,20 +145,17 @@ pub(super) fn note_id(target: &CommentRef) -> Result<Option<u64>, ForgeError> {
             } else {
                 "mr"
             };
-            if id == format!("gl:{kind}:{}", target.subject.number) && target.discussion.is_none() {
+            if id == format!("gl:{kind}:{}", target.subject.number) && target.thread.is_none() {
                 return Ok(None);
             }
         }
         (CommentKind::Conversation, _)
         | (CommentKind::Line | CommentKind::FileComment, ItemKind::PullRequest) => {
-            if let Some(raw) = id.strip_prefix("gl:note:") {
-                if let Ok(n) = raw.parse::<u64>() {
-                    if n > 0
-                        && n.to_string() == raw
-                        && target.native_id.is_none_or(|native| native == n)
-                    {
-                        return Ok(Some(n));
-                    }
+            // The handle names the same note as the `RemoteId` when it names one.
+            let handle_note = note_number(target.handle.as_str());
+            if let Some(n) = note_number(id) {
+                if handle_note.is_none_or(|h| h == n) {
+                    return Ok(Some(n));
                 }
             }
         }
@@ -205,24 +199,42 @@ impl GitLabForge {
         variables: Value,
         operation: Option<&str>,
     ) -> Result<Value, ForgeError> {
+        self.graphql_or_gap(query, variables, operation)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// `graphql`, but a field missing from this GitLab's schema is reported
+    /// as a `SchemaGap` for the caller to resolve.
+    pub(super) async fn graphql_or_gap(
+        &self,
+        query: &str,
+        variables: Value,
+        operation: Option<&str>,
+    ) -> Result<Value, GraphqlFailure> {
         let value: Value = self
             .http
             .post_json(&self.graphql, &json!({"query":query,"variables":variables}))
-            .await?;
+            .await
+            .map_err(ForgeError::from)?;
         if let Some(errors) = value["errors"]
             .as_array()
             .filter(|errors| !errors.is_empty())
         {
-            if operation.is_none()
+            let error = ForgeError::Graphql(
+                errors
+                    .iter()
+                    .filter_map(|e| e["message"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+            let note_awards = operation.is_none()
                 && errors.iter().all(|e| {
                     e["extensions"]["code"] == "undefinedField"
                         && e["extensions"]["typeName"] == "Note"
                         && e["extensions"]["fieldName"] == "awardEmoji"
-                })
-            {
-                return Err(ForgeError::Unsupported(NOTE_AWARDS));
-            }
-            if operation == Some("updateMergeRequest")
+                });
+            let update_permission = operation == Some("updateMergeRequest")
                 && errors.iter().all(|e| {
                     let ext = &e["extensions"];
                     ext["code"] == "undefinedField"
@@ -231,39 +243,30 @@ impl GitLabForge {
                             (Some("MergeRequestPermissions"), Some("updateMergeRequest"))
                                 | (Some("MergeRequest"), Some("userPermissions"))
                         )
-                })
-            {
-                return Err(ForgeError::Unsupported(
-                    "GitLab merge request update permission",
-                ));
-            }
+                });
             let absent = |e: &Value| {
                 e["extensions"]["code"] == "undefinedField"
                     && operation.is_some_and(|op| e["extensions"]["fieldName"] == op)
             };
             // GitLab also reports the operation's orphaned input variables
             // whenever this mutation is absent from the schema.
-            if errors.iter().any(&absent)
+            let operation_absent = errors.iter().any(&absent)
                 && errors
                     .iter()
-                    .all(|e| absent(e) || e["extensions"]["code"] == "variableNotUsed")
-            {
-                return Err(ForgeError::Unsupported(
-                    "this GitLab schema does not support requesting changes",
-                ));
-            }
-            return Err(ForgeError::Graphql(
-                errors
-                    .iter()
-                    .filter_map(|e| e["message"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ));
+                    .all(|e| absent(e) || e["extensions"]["code"] == "variableNotUsed");
+            let gap = if note_awards {
+                Some(SchemaGap::NoteAwards)
+            } else if update_permission || operation_absent {
+                Some(SchemaGap::Operation)
+            } else {
+                None
+            };
+            return Err(GraphqlFailure { gap, error });
         }
         value
             .get("data")
             .cloned()
-            .ok_or_else(|| ForgeError::Decode("GitLab GraphQL response has no data".into()))
+            .ok_or_else(|| ForgeError::Decode("GitLab GraphQL response has no data".into()).into())
     }
 
     async fn metadata_page(
@@ -271,14 +274,17 @@ impl GitLabForge {
         query: &mut String,
         variables: Value,
     ) -> Result<Value, ForgeError> {
-        let first = self.graphql(query, variables.clone(), None).await;
-        if matches!(first, Err(ForgeError::Unsupported(NOTE_AWARDS))) && query.contains(AWARD_QUERY)
-        {
-            // Older GitLab schemas expose note awards through REST only.
-            *query = query.replace(AWARD_QUERY, "");
-            return self.graphql(query, variables, None).await;
+        match self.graphql_or_gap(query, variables.clone(), None).await {
+            Err(GraphqlFailure {
+                gap: Some(SchemaGap::NoteAwards),
+                ..
+            }) if query.contains(AWARD_QUERY) => {
+                // Older GitLab schemas expose note awards through REST only.
+                *query = query.replace(AWARD_QUERY, "");
+                self.graphql(query, variables, None).await
+            }
+            result => result.map_err(|failure| failure.error),
         }
-        first
     }
 
     pub(super) async fn metadata(
@@ -396,18 +402,15 @@ impl GitLabForge {
                 "GitLab returned an invalid discussion or note id".into(),
             ));
         }
-        let thread_handle = (!disc.individual_note).then(|| {
+        let thread = (!disc.individual_note).then(|| {
             let root_id = disc.notes.iter().find(|n| !n.system).map(|n| n.id);
-            DiscussionHandle {
+            ThreadRef {
                 subject: key.clone(),
-                discussion_id: root_id
-                    .map(|rid| perch_core::RemoteId::new(format!("gl:note:{rid}")))
-                    .or_else(|| Some(perch_core::RemoteId::new(format!("gl:disc:{}", disc.id)))),
-                handle: Some(perch_core::RemoteHandle::new(format!(
-                    "gl:disc:{}",
-                    disc.id
-                ))),
-                root_comment_id: root_id,
+                id: perch_core::RemoteId::new(match root_id {
+                    Some(root) => format!("gl:note:{root}"),
+                    None => format!("gl:disc:{}", disc.id),
+                }),
+                handle: perch_core::RemoteHandle::new(format!("gl:disc:{}", disc.id)),
             }
         });
         let subject = GitLabDescription {
@@ -447,11 +450,10 @@ impl GitLabForge {
             };
         let target = legacy.cloned().unwrap_or_else(|| CommentRef {
             subject: key.clone(),
-            discussion: thread_handle,
-            native_id: Some(id),
-            comment_id: perch_core::RemoteId::new(&note_id),
-            handle: Some(perch_core::RemoteHandle::new(&note_id)),
             kind,
+            id: perch_core::RemoteId::new(&note_id),
+            handle: perch_core::RemoteHandle::new(&note_id),
+            thread,
         });
         Ok(PostedComment {
             target,
@@ -505,16 +507,17 @@ impl GitLabForge {
 
     async fn read_thread(
         &self,
-        handle: &DiscussionHandle,
+        thread: &ThreadRef,
     ) -> Result<(String, GitLabDiscussion), ForgeError> {
-        let hash = thread_hash(handle)?;
-        let url = format!("{}/discussions/{hash}", self.subject_url(&handle.subject)?);
+        let hash = thread_hash(thread)?;
+        let url = format!("{}/discussions/{hash}", self.subject_url(&thread.subject)?);
         let disc: GitLabDiscussion = self.http.get_json(&url).await?;
+        let root = note_number(thread.id.as_str());
         if disc.id != hash
             || disc
                 .notes
                 .first()
-                .is_none_or(|n| handle.root_comment_id.is_some_and(|id| id != n.id))
+                .is_none_or(|n| root.is_some_and(|id| id != n.id))
         {
             return Err(ForgeError::Conflict(
                 "GitLab discussion root changed".into(),
@@ -525,19 +528,19 @@ impl GitLabForge {
 
     pub(super) async fn reply(
         &self,
-        handle: &DiscussionHandle,
+        thread: &ThreadRef,
         body: &str,
     ) -> Result<PostedComment, ForgeError> {
         // GitLab replies omit the position. Read the root before writing so
         // a failed follow-up read never hides an already accepted reply.
-        let (url, mut disc) = self.read_thread(handle).await?;
+        let (url, mut disc) = self.read_thread(thread).await?;
         let note: GitLabNote = self
             .http
             .post_json(&format!("{url}/notes"), &json!({"body":body}))
             .await?;
         let id = note.id;
         disc.notes.push(note);
-        self.confirmed(&handle.subject, disc, id, None, true)
+        self.confirmed(&thread.subject, disc, id, None, true)
     }
 
     pub(super) async fn edit(
@@ -546,28 +549,15 @@ impl GitLabForge {
         body: &str,
     ) -> Result<PostedComment, ForgeError> {
         let url = self.subject_url(&target.subject)?;
+        // A description is edited through `update_change_request` or
+        // `update_issue`, which return what the subject keeps.
         let Some(id) = note_id(target)? else {
-            let res = self
-                .http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(json!({"description":body}).to_string().as_bytes()),
-                    &[("content-type", "application/json")],
-                )
-                .await?;
-            let value: Value =
-                serde_json::from_slice(&res.body).map_err(|e| ForgeError::Decode(e.to_string()))?;
-            return Ok(PostedComment {
-                target: target.clone(),
-                body: value["description"].as_str().unwrap_or_default().into(),
-                html_url: value["web_url"].as_str().map(str::to_owned),
-                subject_updated_at: value["updated_at"].as_str().and_then(|s| s.parse().ok()),
-                data: None,
-            });
+            return Err(ForgeError::InvalidRequest(
+                "a GitLab description is edited through its subject".into(),
+            ));
         };
-        let mut disc = if let Some(handle) = &target.discussion {
-            let (_, disc) = self.read_thread(handle).await?;
+        let mut disc = if let Some(thread) = &target.thread {
+            let (_, disc) = self.read_thread(thread).await?;
             if !disc.notes.iter().any(|n| n.id == id) {
                 return Err(ForgeError::Conflict(
                     "note is outside the selected GitLab discussion".into(),
@@ -613,7 +603,7 @@ impl GitLabForge {
             &target.subject,
             disc,
             id,
-            target.discussion.is_none().then_some(target),
+            target.thread.is_none().then_some(target),
             can_delete,
         )
     }
@@ -622,7 +612,20 @@ impl GitLabForge {
         let op = "mergeRequestRequestChanges";
         // GraphQL validates skipped fields without executing their resolvers.
         // Check support before publishing any accompanying comments.
-        let data=self.graphql("mutation PerchRequestChanges($path:ID!, $iid:String!, $preflight:Boolean!) { mergeRequestRequestChanges(input:{projectPath:$path,iid:$iid}) @skip(if:$preflight) {mergeRequest{iid} errors} }",json!({"path":key.repo.path(),"iid":key.number.to_string(),"preflight":preflight}),Some(op)).await?;
+        let data = match self.graphql_or_gap("mutation PerchRequestChanges($path:ID!, $iid:String!, $preflight:Boolean!) { mergeRequestRequestChanges(input:{projectPath:$path,iid:$iid}) @skip(if:$preflight) {mergeRequest{iid} errors} }",json!({"path":key.repo.path(),"iid":key.number.to_string(),"preflight":preflight}),Some(op)).await {
+            Ok(data) => data,
+            // The server's schema is authoritative over the provisional
+            // `ReviewFeatures::request_changes` assumed before the probe lands.
+            Err(GraphqlFailure {
+                gap: Some(SchemaGap::Operation),
+                ..
+            }) => {
+                return Err(ForgeError::Unsupported(
+                    "this GitLab schema does not support requesting changes",
+                ))
+            }
+            Err(failure) => return Err(failure.error),
+        };
         if preflight {
             return Ok(());
         }
@@ -656,9 +659,7 @@ impl GitLabForge {
             return Err(invalid("review subject"));
         }
         if review.verdict == ReviewVerdict::RequestChanges
-            && !self
-                .capabilities()
-                .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES)
+            && !self.core_features().review.request_changes
         {
             return Err(ForgeError::Unsupported(
                 "this GitLab schema does not support requesting changes",

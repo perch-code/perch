@@ -165,7 +165,12 @@ pub struct SimilarIssue {
     pub number: u64,
     pub title: String,
     pub updated_at: Option<Timestamp>,
-    pub node_id: String,
+    /// The description's canonical ID, which the 👍 goes on. It names the
+    /// description within its issue only and may be the same for every
+    /// issue; `number` is what tells issues apart.
+    pub remote_id: perch_core::RemoteId,
+    /// What the forge acts on to react to the issue and subscribe to it.
+    pub handle: perch_core::RemoteHandle,
     pub thumbs_up: u64,
     pub viewer_thumbs_up: bool,
     pub viewer_subscription: Subscription,
@@ -949,7 +954,8 @@ repo ACME/rocket and perch-code/perch";
             number: 57,
             title: "x".into(),
             updated_at: None,
-            node_id: "I_1".into(),
+            remote_id: perch_core::RemoteId::new("test:body"),
+            handle: perch_core::RemoteHandle::new("I_1"),
             thumbs_up: 2,
             viewer_thumbs_up: false,
             viewer_subscription: Subscription::Unsubscribed,

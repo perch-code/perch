@@ -151,13 +151,18 @@ pub(super) async fn file(
 /// +1 a similar issue: the 👍 when `react`, then a subscription unless
 /// the reader ignores it. A refused 👍 stops there; a refused subscribe
 /// keeps the 👍 and says so.
-pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool) {
+pub(super) async fn plus_one(
+    ctx: &Ctx,
+    number: u64,
+    target: &perch_core::RemoteId,
+    handle: &perch_core::RemoteHandle,
+    react: bool,
+) {
     let Some((forge, repo)) = ctx.forge_for_repo(&REPO_KEY) else {
         let _ = ctx.events.send(Event::FeedbackFailed(offline()));
         return;
     };
     let key = perch_core::SubjectKey::new(repo.clone(), perch_core::ItemKind::Issue, number);
-    let node = perch_core::RemoteId::new(node_id);
     let Some(issues) = forge.issues() else {
         let _ = ctx.events.send(Event::FeedbackFailed(offline()));
         return;
@@ -165,11 +170,10 @@ pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool)
     if react {
         let target = perch_core::CommentRef {
             subject: key.clone(),
-            discussion: None,
-            comment_id: node.clone(),
-            handle: Some(perch_core::RemoteHandle::new(node_id)),
-            native_id: None,
             kind: perch_core::CommentKind::IssueBody,
+            id: target.clone(),
+            handle: handle.clone(),
+            thread: None,
         };
         let result = match forge.reactions() {
             Some(r) => r
@@ -185,23 +189,30 @@ pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool)
             return;
         }
     }
-    let now = issues
+    let sent = |subscription| {
+        let _ = ctx.events.send(Event::FeedbackSent {
+            number,
+            outcome: Sent::PlusOned {
+                reacted: react,
+                subscription,
+            },
+        });
+    };
+    let Some(engagement) = issues.engagement() else {
+        tracing::warn!("subscribing to {REPO}#{number}: its forge has no subscriptions");
+        sent(Subscribed::Failed);
+        return;
+    };
+    let now = engagement
         .issue_engagement(&repo, &[number])
         .await
         .ok()
-        .and_then(|states| {
-            states
-                .into_iter()
-                .find(|s| s.number == number && s.node_id == node_id)
-        })
+        .and_then(|states| states.into_iter().find(|s| s.number == number))
         .map(|s| Subscription::parse(&s.viewer_subscription));
     let subscription = match now {
         Some(Subscription::Ignored) => Subscribed::Ignored,
         Some(Subscription::Subscribed) => Subscribed::Yes,
-        _ => match issues
-            .subscribe(&key, &perch_core::RemoteHandle::new(node_id))
-            .await
-        {
+        _ => match engagement.subscribe(&key, handle).await {
             Ok(true) => Subscribed::Yes,
             Ok(false) => Subscribed::Failed,
             Err(e) => {
@@ -210,13 +221,7 @@ pub(super) async fn plus_one(ctx: &Ctx, number: u64, node_id: &str, react: bool)
             }
         },
     };
-    let _ = ctx.events.send(Event::FeedbackSent {
-        number,
-        outcome: Sent::PlusOned {
-            reacted: react,
-            subscription,
-        },
-    });
+    sent(subscription);
 }
 
 fn offline() -> SendError {
@@ -259,10 +264,10 @@ async fn similar_issues(ctx: &Ctx, title: &str) -> Vec<SimilarIssue> {
     else {
         return Vec::new();
     };
-    let Some(issues) = forge.issues() else {
+    let Some(engagement) = forge.issues().and_then(|issues| issues.engagement()) else {
         return Vec::new();
     };
-    let hits = match issues.search_open_titles(&repo, &words, 3).await {
+    let hits = match engagement.search_open_titles(&repo, &words, 3).await {
         Ok(hits) => hits,
         Err(e) => {
             tracing::warn!("searching for similar issues: {e}");
@@ -275,7 +280,7 @@ async fn similar_issues(ctx: &Ctx, title: &str) -> Vec<SimilarIssue> {
         .take(3)
         .collect();
     let numbers: Vec<u64> = hits.iter().map(|hit| hit.number).collect();
-    let states = issues
+    let states = engagement
         .issue_engagement(&repo, &numbers)
         .await
         .unwrap_or_else(|e| {
@@ -289,7 +294,8 @@ async fn similar_issues(ctx: &Ctx, title: &str) -> Vec<SimilarIssue> {
                 number: hit.number,
                 title: hit.title,
                 updated_at: Some(hit.updated_at),
-                node_id: state.node_id.clone(),
+                remote_id: state.remote_id.clone(),
+                handle: state.handle.clone(),
                 thumbs_up: state.thumbs_up,
                 viewer_thumbs_up: state.viewer_thumbs_up,
                 viewer_subscription: Subscription::parse(&state.viewer_subscription),

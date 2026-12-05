@@ -6,6 +6,7 @@ pub mod discussion;
 pub mod items;
 pub mod mentions;
 pub mod model;
+pub(crate) mod nodes;
 pub mod pulls;
 pub mod reactions;
 pub mod references;

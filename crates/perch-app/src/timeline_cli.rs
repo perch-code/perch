@@ -146,7 +146,7 @@ mod tests {
                 remote: Some(perch_core::RemoteThread {
                     id: perch_core::RemoteId::new("gh:rc:31"),
                     root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
-                    reply_handle: perch_core::RemoteHandle::new("gh:rc:31"),
+                    reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:31")),
                     remote_state: None,
                 }),
                 anchor: Some(Anchor {
@@ -168,7 +168,7 @@ mod tests {
             Card::Description {
                 at: None,
                 body: String::new(),
-                node_id: String::new(),
+                target: String::new(),
                 editable: false,
             },
         ];

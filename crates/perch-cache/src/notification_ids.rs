@@ -77,9 +77,30 @@ fn carry_local_state(old: &Thread, current: &mut Thread) {
     }
 }
 
+/// Whether `owner` still has inbox or dismissal rows under the single-todo
+/// GitLab IDs of a version before v46, which `adopt_legacy_gitlab_todos`
+/// carries over. Asked before a write looks at any of its rows' IDs, so a
+/// cache with none left never has them parsed.
+pub(super) fn has_legacy_gitlab_todos(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+) -> Result<bool, CacheError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM threads WHERE forge_id=?1 AND id GLOB 'gl:todo:[0-9]*' AND instr(substr(id,9),':')=0
+         ) OR EXISTS(
+             SELECT 1 FROM notification_dismissals WHERE forge_id=?1 AND thread_id GLOB 'gl:todo:[0-9]*' AND instr(substr(thread_id,9),':')=0
+         )",
+        [owner],
+        |r| r.get(0),
+    )?)
+}
+
 /// One-time fallback when a user first receives grouped GitLab To-Dos after
 /// upgrading from a version whose dismissal or thread rows still held legacy
 /// single-todo IDs without a grouped row present yet during v45 -> v46.
+/// Migration code: called only once `has_legacy_gitlab_todos` says such rows
+/// are left.
 pub(super) fn adopt_legacy_gitlab_todos(
     tx: &rusqlite::Transaction<'_>,
     owner: &str,
@@ -102,18 +123,6 @@ pub(super) fn adopt_legacy_gitlab_todos(
             .or_insert(Some(index));
     }
     if by_id.is_empty() {
-        return Ok(());
-    }
-    let has_legacy: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM threads WHERE forge_id=?1 AND id GLOB 'gl:todo:[0-9]*' AND instr(substr(id,9),':')=0
-         ) OR EXISTS(
-             SELECT 1 FROM notification_dismissals WHERE forge_id=?1 AND thread_id GLOB 'gl:todo:[0-9]*' AND instr(substr(thread_id,9),':')=0
-         )",
-        [owner],
-        |r| r.get(0),
-    )?;
-    if !has_legacy {
         return Ok(());
     }
     let mut read = tx.prepare(

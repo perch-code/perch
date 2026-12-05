@@ -73,7 +73,10 @@ impl IssuesData {
                     .find(|g| g.content == "THUMBS_UP");
                 IssueViewerState {
                     number: node.number,
-                    node_id: node.id,
+                    // The description, as every GitHub issue and pull request
+                    // names it; the number tells similar issues apart.
+                    remote_id: perch_core::RemoteId::new("gh:body"),
+                    handle: perch_core::RemoteHandle::new(node.id),
                     thumbs_up: thumbs
                         .and_then(|g| g.reactors.as_ref())
                         .map_or(0, |c| c.total_count),
@@ -147,7 +150,8 @@ mod tests {
         assert_eq!(states[0].thumbs_up, 0);
         assert!(!states[0].viewer_thumbs_up);
         assert_eq!(states[0].viewer_subscription, "IGNORED");
-        assert_eq!(states[1].node_id, "I_9");
+        assert_eq!(states[1].handle.as_str(), "I_9");
+        assert_eq!(states[1].remote_id.as_str(), "gh:body");
         assert_eq!(states[1].thumbs_up, 4);
         assert!(states[1].viewer_thumbs_up);
     }

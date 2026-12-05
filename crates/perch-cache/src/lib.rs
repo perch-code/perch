@@ -28,6 +28,7 @@ mod history_store;
 mod item_changes;
 mod migration_backup;
 mod migration_comments;
+mod migration_discussions;
 mod migration_repo_keys;
 mod notification_ids;
 mod review_store;
@@ -78,7 +79,11 @@ pub fn notifications_cursor_key(forge_id: &str) -> String {
 /// Version 46 replaces forge-specific `github_id` / `node_id` columns on
 /// `comment_threads` and `comment_messages` with opaque `RemoteId` /
 /// `RemoteHandle` columns and authoritative `has_remote_state` tracking.
-pub const SCHEMA_VERSION: u32 = 46;
+/// Version 47 clears the `legacy_v0:` handles version 46 wrapped old rows'
+/// ids in, which no forge reads any more; the next read of an item gives
+/// its rows their handles again. It also moves each kept issue's `node_id`
+/// into its `handle`, which is all an issue keeps to act on it by.
+pub const SCHEMA_VERSION: u32 = 47;
 
 const DESCRIPTION_REWRITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS description_rewrites (
@@ -677,6 +682,7 @@ fn initialize_schema(
                 migration_comments::migrate_45_to_46(&tx)?;
                 notification_ids::migrate_45_to_46(&tx)?;
             }
+            46 => migration_comments::migrate_46_to_47(&tx)?,
             other => return Err(CacheError::UnsupportedSchema { found: other }),
         }
         from += 1;
@@ -977,28 +983,8 @@ fn ingest_legacy_discussions(tx: &Transaction<'_>) -> Result<(), CacheError> {
             continue;
         };
         // Pre-v21 GitHub discussions hold positive numeric IDs without scoped `remote_id`s.
-        for c in &mut discussion.review_comments {
-            if c.remote_id.is_none() && c.id > 0 {
-                c.remote_id = Some(perch_core::RemoteId::new(format!("gh:rc:{}", c.id)));
-            }
-            if c.handle.is_none() && c.id > 0 {
-                c.handle = Some(perch_core::RemoteHandle::new(format!("gh:rc:{}", c.id)));
-            }
-        }
-        for s in &mut discussion.review_threads {
-            if s.remote_id.is_none() && s.root_comment_id > 0 {
-                s.remote_id = Some(perch_core::RemoteId::new(format!(
-                    "gh:rc:{}",
-                    s.root_comment_id
-                )));
-            }
-            if s.handle.is_none() && s.root_comment_id > 0 {
-                s.handle = Some(perch_core::RemoteHandle::new(format!(
-                    "gh:rc:{}",
-                    s.root_comment_id
-                )));
-            }
-        }
+        migration_discussions::backfill(&mut discussion);
+        migration_discussions::backfill_pre_v21_handles(&mut discussion);
         let head_sha = item_head_sha_on(tx, &item_id)?;
         let mut threads =
             cached_review_threads(&discussion, &item_id, &head_sha, |comment, head| {
@@ -1361,6 +1347,24 @@ fn ingest_review_threads_on(
                 }
             }
         }
+        // One-time fallback for a thread a build before schema 47 no longer
+        // saw on the forge: it cleared the `RemoteId` and root the lookups
+        // above go by, but kept the row, with its drafts, findings and runs,
+        // under its root's number.
+        if existing.is_none() {
+            if let Some(key) =
+                migration_comments::pre_v47_thread_key(item_id, &remote.root_comment_id)
+            {
+                existing = conn
+                    .query_row(
+                        "SELECT id FROM comment_threads WHERE worktree_id=?1 AND id=?2
+                         AND remote_id IS NULL AND root_comment_id IS NULL",
+                        params![item_id, key],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+            }
+        }
         let thread_id = existing.unwrap_or_else(|| thread.id.clone());
         let outdated = state.map_or(thread.outdated, |s| s.outdated);
         let resolved = state.map_or(thread.resolved, |s| s.resolved);
@@ -1373,7 +1377,10 @@ fn ingest_review_threads_on(
                 thread.origin.name(),
                 remote.id.as_str(),
                 remote.root_comment_id.as_str(),
-                remote.reply_handle.as_str(),
+                remote
+                    .reply_handle
+                    .as_ref()
+                    .map(perch_core::RemoteHandle::as_str),
                 resolve_handle,
                 state.is_some() as i64,
                 anchor.map(|a| a.path.as_str()),
@@ -1475,11 +1482,20 @@ fn ingest_review_threads_on(
          AND NOT EXISTS (SELECT 1 FROM review_findings WHERE thread_id=comment_threads.id)",
         [item_id],
     )?;
+    // A thread the read no longer lists, kept for what Perch put under it,
+    // is no longer on the forge, but keeps the root it had there for the
+    // lookup above: should a later read list the thread again, it rejoins
+    // this row by its root, whatever key the row is kept under (an older
+    // build keyed one by its root's number alone), with its drafts,
+    // findings and runs. Without a `RemoteId` beside it, the root names
+    // nothing on the forge. (A build before schema 47 cleared the root
+    // too; the fallback above finds such a row by its key.)
     for id in stale("comment_threads", &seen_threads)? {
         conn.execute(
             "UPDATE comment_threads
-             SET remote_id=NULL, root_comment_id=NULL, reply_handle=NULL,
-                 resolve_handle=NULL, has_remote_state=0, legacy_alias=NULL, can_resolve=0
+             SET remote_id=NULL, root_comment_id=coalesce(root_comment_id, remote_id),
+                 reply_handle=NULL, resolve_handle=NULL, has_remote_state=0,
+                 legacy_alias=NULL, can_resolve=0
              WHERE worktree_id=?1 AND id=?2",
             params![item_id, id],
         )?;
@@ -2885,13 +2901,11 @@ fn check_receipt_subject(
     item_id: &str,
     target: &perch_core::CommentRef,
 ) -> Result<(), CacheError> {
-    if target.comment_id.is_empty()
-        || target.discussion.as_ref().is_some_and(|d| {
-            d.subject != target.subject
-                || d.discussion_id
-                    .as_ref()
-                    .is_some_and(perch_core::RemoteId::is_empty)
-        })
+    if target.id.is_empty()
+        || target
+            .thread
+            .as_ref()
+            .is_some_and(|t| t.subject != target.subject || t.id.is_empty())
     {
         return Err(CacheError::Corrupt("invalid posted comment handle".into()));
     }
@@ -2929,19 +2943,18 @@ impl<'a> Receipt<'a> {
         detail: Option<&'a perch_core::ReviewComment>,
         url: Option<&'a str>,
     ) -> Self {
-        let handle = target
-            .handle
-            .clone()
-            .or_else(|| detail.and_then(|c| c.handle.clone()))
-            .or_else(|| Some(perch_core::RemoteHandle::new(target.comment_id.as_str())));
+        let handle = Some(target.handle.clone())
+            .filter(|h| !h.is_empty())
+            .or_else(|| detail.and_then(|c| c.handle.clone()));
         Self {
-            comment_id: &target.comment_id,
+            comment_id: &target.id,
             handle,
-            discussion_id: target
-                .discussion
+            discussion_id: target.thread.as_ref().map(|t| &t.id),
+            discussion_handle: target
+                .thread
                 .as_ref()
-                .and_then(|d| d.discussion_id.as_ref()),
-            discussion_handle: target.discussion.as_ref().and_then(|d| d.handle.as_ref()),
+                .map(|t| &t.handle)
+                .filter(|h| !h.is_empty()),
             detail,
             url,
         }
@@ -3069,22 +3082,36 @@ fn mark_receipt(
         } else {
             disc_id.or(saved_remote.as_deref())
         };
-        let has_canonical_remote = saved_remote
-            .as_deref()
-            .is_some_and(|old| !old.starts_with("gh:node:"));
-        if let Some(target_remote) = thread_remote {
-            if has_canonical_remote
-                && saved_remote
-                    .as_deref()
-                    .is_some_and(|old| old != target_remote)
-            {
+        // Schema 46 kept in `legacy_alias` what an older build knew of a
+        // row it could not name for certain. A thread's `RemoteId` may be a
+        // stand-in until a receipt or a read names it: when the thread has
+        // an alias of its own, or when its id is that of one of its messages
+        // that has one, as a thread an older build knew only by its root's
+        // node is named. Any other thread is named for good, and a receipt
+        // naming another thread is refused. A receipt that names the thread
+        // by the id it is kept under is the thread's whatever its handle;
+        // one that does not is checked against the thread's alias. How
+        // either id is spelled is its forge's business.
+        let stand_in = saved_alias.is_some()
+            || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM comment_messages
+                   WHERE worktree_id=?1 AND thread_id=?2 AND remote_id=?3
+                     AND legacy_alias IS NOT NULL)",
+                params![item_id, thread, saved_remote],
+                |r| r.get::<_, bool>(0),
+            )?;
+        if let (false, Some(saved), Some(target_remote)) =
+            (stand_in, saved_remote.as_deref(), thread_remote)
+        {
+            if saved != target_remote {
                 return Err(CacheError::Corrupt(
                     "posted reply belongs to a different thread".into(),
                 ));
             }
         }
+        let confirmed = disc_id.is_some() && disc_id == saved_remote.as_deref();
         if !opens
-            && !has_canonical_remote
+            && !confirmed
             && saved_alias
                 .as_deref()
                 .is_some_and(|alias| reply_handle.is_some_and(|rh| rh != alias))
@@ -3093,8 +3120,11 @@ fn mark_receipt(
                 "posted reply belongs to a different thread".into(),
             ));
         }
-        let clear_alias = thread_remote.is_some_and(|r| !r.starts_with("gh:node:"));
-        let thread_reply = reply_handle.or(thread_remote);
+        // The alias goes once the thread is named by more than its stand-in.
+        let clear_alias = thread_remote.is_some_and(|r| saved_remote.as_deref() != Some(r));
+        // A receipt that names no handle for the thread leaves it without
+        // one, never with its id in its place: the engine reads the item
+        // again before replying under a thread kept without a handle.
         conn.execute(
             "UPDATE comment_threads SET origin='github',
              remote_id=coalesce(?3, remote_id),
@@ -3107,7 +3137,7 @@ fn mark_receipt(
                 thread,
                 thread_remote,
                 thread_remote,
-                thread_reply,
+                reply_handle,
                 clear_alias
             ],
         )?;
@@ -3517,7 +3547,9 @@ impl Cache {
         }
         let tx = self.conn.unchecked_transaction()?;
         if let (Some(owner), Some(aliases)) = (owner, aliases) {
-            notification_ids::adopt_legacy_gitlab_todos(&tx, owner, threads.to_mut(), aliases)?;
+            if notification_ids::has_legacy_gitlab_todos(&tx, owner)? {
+                notification_ids::adopt_legacy_gitlab_todos(&tx, owner, threads.to_mut(), aliases)?;
+            }
         }
         let marks = notification_marks(&tx, owner)?;
         let now = Timestamp::now();
@@ -4017,10 +4049,7 @@ impl Cache {
                     .as_deref()
                     .map(perch_core::RemoteId::new)
                     .unwrap_or_else(|| id.clone());
-                let reply_handle = reply_handle
-                    .as_deref()
-                    .map(perch_core::RemoteHandle::new)
-                    .unwrap_or_else(|| perch_core::RemoteHandle::new(&id_raw));
+                let reply_handle = reply_handle.map(perch_core::RemoteHandle::new);
                 let remote_state = (has_remote_state != 0).then(|| perch_core::ThreadRemoteState {
                     resolve_handle: resolve_handle.map(perch_core::RemoteHandle::new),
                     outdated: outdated != 0,
@@ -4197,7 +4226,10 @@ impl Cache {
                 t.origin.name(),
                 remote.map(|r| r.id.as_str()),
                 remote.map(|r| r.root_comment_id.as_str()),
-                remote.map(|r| r.reply_handle.as_str()),
+                remote.and_then(|r| r
+                    .reply_handle
+                    .as_ref()
+                    .map(perch_core::RemoteHandle::as_str)),
                 state
                     .and_then(|s| s.resolve_handle.as_ref())
                     .map(perch_core::RemoteHandle::as_str),
@@ -4595,11 +4627,8 @@ impl Cache {
                             .or_else(|| root_comment.and_then(|c| c.remote_id.as_ref()));
                         let discussion_handle = state
                             .and_then(|s| s.handle.as_ref())
-                            .or_else(|| root_comment.and_then(|c| c.handle.as_ref()));
-                        let handle = comment
-                            .handle
-                            .clone()
-                            .or_else(|| Some(perch_core::RemoteHandle::new(comment_id.as_str())));
+                            .or_else(|| root_comment.and_then(|c| c.reply_handle.as_ref()));
+                        let handle = comment.handle.clone();
                         mark_receipt(
                             &tx,
                             item_id,
@@ -5558,6 +5587,10 @@ impl Cache {
                 )
                 .optional()?
                 .and_then(|json| serde_json::from_str::<Discussion>(&json).ok())
+                .map(|mut prev| {
+                    migration_discussions::backfill(&mut prev);
+                    prev
+                })
                 .filter(|prev| !prev.review_threads.is_empty())
                 .map(|prev| {
                     let comment_ids: HashSet<u64> =
@@ -5628,13 +5661,15 @@ impl Cache {
         let Some((fetched_at, json)) = row else {
             return Ok(None);
         };
-        let (Ok(fetched_at), Ok(discussion)) = (
+        let (Ok(fetched_at), Ok(mut discussion)) = (
             fetched_at.parse::<Timestamp>(),
             serde_json::from_str::<Discussion>(&json),
         ) else {
             tracing::warn!(item_id, "skipping unreadable cached discussion");
             return Ok(None);
         };
+        // Rows are matched by `RemoteId`, which an older build did not keep.
+        migration_discussions::backfill(&mut discussion);
         Ok(Some((fetched_at, discussion)))
     }
 
@@ -6210,7 +6245,12 @@ fn read_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     let subject_json: Option<String> = r.get(4)?;
     // A snapshot an older build wrote is dropped rather than failing the
     // row; the item still has its branch, or is invalid and skipped later.
-    let subject: Option<Subject> = subject_json.and_then(|j| serde_json::from_str(&j).ok());
+    let mut subject: Option<Subject> = subject_json.and_then(|j| serde_json::from_str(&j).ok());
+    if let Some(Subject::Issue(issue)) = subject.as_mut() {
+        // An issue's description is matched by `RemoteId`, which an older
+        // build did not keep.
+        migration_discussions::backfill_issue(issue);
+    }
     let branch: Option<String> = r.get(5)?;
     let checkout = branch.map(|branch| ItemCheckout {
         branch,
@@ -9306,14 +9346,14 @@ mod tests {
         use perch_core::timeline::{PullEvent, PullEventKind};
         Discussion {
             viewer_can_update: false,
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new("gh:body")),
             handle: Some(perch_core::RemoteHandle::new("PR_7")),
             opened_at: Some(stamp_of("2026-09-14T14:02:00Z")),
             body: "The description.".into(),
             reactions: Default::default(),
             comments: vec![IssueComment {
                 id: 1,
-                remote_id: None,
+                remote_id: Some(perch_core::RemoteId::new("gh:ic:1")),
                 handle: Some(perch_core::RemoteHandle::new("IC_1")),
                 user: "chris".into(),
                 user_avatar_url: "https://avatars/1".into(),
@@ -9328,7 +9368,7 @@ mod tests {
             reviews: vec![Review {
                 viewer_can_update: false,
                 id: 9,
-                remote_id: None,
+                remote_id: Some(perch_core::RemoteId::new("gh:rev:9")),
                 handle: Some(perch_core::RemoteHandle::new("PRR_9")),
                 user: "rohan".into(),
                 user_avatar_url: String::new(),
@@ -9366,6 +9406,7 @@ mod tests {
             id,
             remote_id: Some(perch_core::RemoteId::new(format!("gh:rc:{id}"))),
             handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
+            reply_handle: None,
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
             user: "rohan".into(),
@@ -9432,7 +9473,7 @@ mod tests {
                 t.remote.as_ref().map(|r| r.id.as_str())
             ),
             (
-                "remote:9:item-pr-7:3",
+                "remote:9:item-pr-7:gh:rc:3",
                 ThreadOrigin::Remote,
                 Some("gh:rc:3")
             )
@@ -9444,7 +9485,10 @@ mod tests {
         );
         assert_eq!(t.created_at, stamp_of("2026-09-16T11:38:00Z"));
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["remote:9:item-pr-7:3", "remote:9:item-pr-7:4"]);
+        assert_eq!(
+            ids,
+            vec!["remote:9:item-pr-7:gh:rc:3", "remote:9:item-pr-7:gh:rc:4"]
+        );
         let root = &t.messages[0];
         assert_eq!(root.author, Author::RemoteUser("rohan".into()));
         assert_eq!(
@@ -9475,6 +9519,54 @@ mod tests {
         assert_eq!(t.messages[0].body, "epoch, revised");
     }
 
+    /// A row an older build kept under its comment's number alone keeps
+    /// that key: a read finds a row by its `RemoteId`, so a draft on the
+    /// key stays on it and no second row is made. Only a row first seen
+    /// now is keyed by its whole `RemoteId`.
+    #[test]
+    fn a_row_kept_under_its_number_alone_keeps_its_key_when_read_again() {
+        let c = Cache::open_in_memory().unwrap();
+        c.insert_item(&pr_item(7)).unwrap();
+        c.conn
+            .execute_batch(
+                "INSERT INTO comment_threads
+                     (id, worktree_id, origin, remote_id, root_comment_id, created_at)
+                 VALUES ('remote:9:item-pr-7:3', 'item-pr-7', 'github', 'gh:rc:3', 'gh:rc:3',
+                         '2026-09-16T11:38:00Z');
+                 INSERT INTO comment_messages
+                     (id, thread_id, origin, remote_id, author_kind, author, body, created_at)
+                 VALUES ('remote:9:item-pr-7:3', 'remote:9:item-pr-7:3', 'github', 'gh:rc:3',
+                         'github_user', 'rohan', 'epoch 3', '2026-09-16T11:38:00Z');",
+            )
+            .unwrap();
+        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
+            .unwrap();
+
+        let mut d = discussion();
+        d.review_comments
+            .push(review_comment(4, Some(3), "2026-09-16T11:39:00Z"));
+        c.store_discussion("item-pr-7", &d).unwrap();
+
+        let threads = c.load_comment_threads("item-pr-7").unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "remote:9:item-pr-7:3");
+        let ids: Vec<_> = threads[0].messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["remote:9:item-pr-7:3", "remote:9:item-pr-7:gh:rc:4", "d1"]
+        );
+        assert_eq!(
+            threads[0].messages[0]
+                .handle
+                .as_ref()
+                .map(perch_core::RemoteHandle::as_str),
+            Some("PRRC_3"),
+            "the read gives the kept row its handle"
+        );
+        let drafts = c.load_drafts("item-pr-7").unwrap();
+        assert_eq!(drafts[0].thread_id, "remote:9:item-pr-7:3");
+    }
+
     #[test]
     fn re_ingesting_keeps_what_perch_put_under_a_github_thread() {
         let c = Cache::open_in_memory().unwrap();
@@ -9482,7 +9574,7 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         let local = CommentMessage {
             id: "q1".into(),
-            thread_id: "remote:9:item-pr-7:3".into(),
+            thread_id: "remote:9:item-pr-7:gh:rc:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
@@ -9507,7 +9599,7 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["remote:9:item-pr-7:3", "q1", "d1"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:gh:rc:3", "q1", "d1"]);
         assert!(t.messages[1].is_private());
         assert!(t.messages[2].is_draft());
 
@@ -9516,7 +9608,7 @@ mod tests {
         gone.review_comments.clear();
         c.store_discussion("item-pr-7", &gone).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
-        assert_eq!(t.id, "remote:9:item-pr-7:3");
+        assert_eq!(t.id, "remote:9:item-pr-7:gh:rc:3");
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["q1", "d1"]);
         assert_eq!(
@@ -9559,7 +9651,8 @@ mod tests {
         assert!(!t.resolved);
 
         // Resolved from Perch, and kept so until a fetch says otherwise.
-        c.set_thread_resolved("remote:9:item-pr-7:3", true).unwrap();
+        c.set_thread_resolved("remote:9:item-pr-7:gh:rc:3", true)
+            .unwrap();
         assert!(c.load_comment_threads("item-pr-7").unwrap()[0].resolved);
         d.review_threads[0].resolved = true;
         c.store_discussion("item-pr-7", &d).unwrap();
@@ -9570,7 +9663,7 @@ mod tests {
         // resolved in Perch from here on.
         let question = CommentMessage {
             id: "q1".into(),
-            thread_id: "remote:9:item-pr-7:3".into(),
+            thread_id: "remote:9:item-pr-7:gh:rc:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
@@ -9598,7 +9691,7 @@ mod tests {
                     .and_then(|s| s.resolve_handle.as_ref())
                     .map(perch_core::RemoteHandle::as_str)
             ),
-            ("remote:9:item-pr-7:3", None, None)
+            ("remote:9:item-pr-7:gh:rc:3", None, None)
         );
         assert!(!t.can_resolve);
         assert!(t.resolved, "as GitHub last had it");
@@ -9612,7 +9705,7 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         let question = CommentMessage {
             id: "q1".into(),
-            thread_id: "remote:9:item-pr-7:3".into(),
+            thread_id: "remote:9:item-pr-7:gh:rc:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
@@ -9624,10 +9717,14 @@ mod tests {
             diff_hunk: None,
             reactions: Reactions::default(),
         };
-        let mut answer_run = run("gh-3-r1", "remote:9:item-pr-7:3", RunStatus::Completed);
+        let mut answer_run = run(
+            "gh-3-r1",
+            "remote:9:item-pr-7:gh:rc:3",
+            RunStatus::Completed,
+        );
         answer_run.owner = RunOwner::Discussion {
             item_id: "item-pr-7".into(),
-            thread_id: "remote:9:item-pr-7:3".into(),
+            thread_id: "remote:9:item-pr-7:gh:rc:3".into(),
             request_id: "q1".into(),
         };
         let answer = CommentMessage {
@@ -9662,12 +9759,13 @@ mod tests {
             "nothing an agent wrote, nothing asked of one"
         );
 
-        c.delete_private_messages("remote:9:item-pr-7:3").unwrap();
+        c.delete_private_messages("remote:9:item-pr-7:gh:rc:3")
+            .unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["remote:9:item-pr-7:3", "d1"],
+            vec!["remote:9:item-pr-7:gh:rc:3", "d1"],
             "GitHub's comment and the draft stay"
         );
         assert_eq!(
@@ -9677,7 +9775,8 @@ mod tests {
         );
 
         // Nothing of Perch's under it is nothing to do.
-        c.delete_private_messages("remote:9:item-pr-7:3").unwrap();
+        c.delete_private_messages("remote:9:item-pr-7:gh:rc:3")
+            .unwrap();
         assert_eq!(c.load_comment_threads("item-pr-7").unwrap().len(), 1);
     }
 
@@ -9688,7 +9787,7 @@ mod tests {
         c.store_discussion("item-pr-7", &discussion()).unwrap();
         c.insert_comment_message(&CommentMessage {
             id: "q1".into(),
-            thread_id: "remote:9:item-pr-7:3".into(),
+            thread_id: "remote:9:item-pr-7:gh:rc:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
@@ -9707,7 +9806,7 @@ mod tests {
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(
             (t.id.as_str(), t.remote.as_ref()),
-            ("remote:9:item-pr-7:3", None)
+            ("remote:9:item-pr-7:gh:rc:3", None)
         );
         assert_eq!(
             t.origin,
@@ -9715,7 +9814,8 @@ mod tests {
             "nothing under it is bound for GitHub"
         );
 
-        c.delete_private_messages("remote:9:item-pr-7:3").unwrap();
+        c.delete_private_messages("remote:9:item-pr-7:gh:rc:3")
+            .unwrap();
         assert!(
             c.load_comment_threads("item-pr-7").unwrap().is_empty(),
             "nothing was left under it"
@@ -9883,14 +9983,18 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         c.store_discussion("item-pr-7", &discussion()).unwrap();
-        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
-            .unwrap();
+        c.insert_draft(&draft(
+            "d1",
+            "remote:9:item-pr-7:gh:rc:3",
+            "2026-09-16T12:02:00Z",
+        ))
+        .unwrap();
         c.delete_draft("d1").unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(t.origin, ThreadOrigin::Remote);
         assert_eq!(t.remote.as_ref().map(|r| r.id.as_str()), Some("gh:rc:3"));
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["remote:9:item-pr-7:3"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:gh:rc:3"]);
     }
 
     /// The root is deleted on github.com and its reply is a root of its
@@ -9906,7 +10010,7 @@ mod tests {
         c.store_discussion("item-pr-7", &d).unwrap();
         c.insert_comment_message(&CommentMessage {
             id: "q1".into(),
-            thread_id: "remote:9:item-pr-7:3".into(),
+            thread_id: "remote:9:item-pr-7:gh:rc:3".into(),
             origin: ThreadOrigin::Local,
             author: Author::User,
             body: "what does this mean?".into(),
@@ -9937,7 +10041,7 @@ mod tests {
                 t.remote.as_ref().map(|r| r.id.as_str())
             ),
             (
-                "remote:9:item-pr-7:3",
+                "remote:9:item-pr-7:gh:rc:3",
                 ThreadOrigin::Remote,
                 Some("gh:rc:4")
             )
@@ -9945,7 +10049,7 @@ mod tests {
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["remote:9:item-pr-7:4", "q1"],
+            vec!["remote:9:item-pr-7:gh:rc:4", "q1"],
             "comment 3 is gone; the question stays with the reply"
         );
         assert_eq!(
@@ -9958,8 +10062,12 @@ mod tests {
         // takes over the same way, and stays the reader's: one row for
         // comment 5, not the reader's under one thread and GitHub's copy
         // under another.
-        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
-            .unwrap();
+        c.insert_draft(&draft(
+            "d1",
+            "remote:9:item-pr-7:gh:rc:3",
+            "2026-09-16T12:02:00Z",
+        ))
+        .unwrap();
         let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(4),
             user: "chris".into(),
@@ -9974,7 +10082,7 @@ mod tests {
         let t = &threads[0];
         assert_eq!(
             (t.id.as_str(), t.remote.as_ref().map(|r| r.id.as_str())),
-            ("remote:9:item-pr-7:3", Some("gh:rc:5"))
+            ("remote:9:item-pr-7:gh:rc:3", Some("gh:rc:5"))
         );
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["q1", "d1"]);
@@ -9999,8 +10107,12 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         c.store_discussion("item-pr-7", &discussion()).unwrap();
-        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
-            .unwrap();
+        c.insert_draft(&draft(
+            "d1",
+            "remote:9:item-pr-7:gh:rc:3",
+            "2026-09-16T12:02:00Z",
+        ))
+        .unwrap();
         let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(3),
             user: "chris".into(),
@@ -10023,7 +10135,7 @@ mod tests {
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["remote:9:item-pr-7:3", "d1"],
+            vec!["remote:9:item-pr-7:gh:rc:3", "d1"],
             "the posted reply is not taken for gone"
         );
         assert_eq!(
@@ -10039,7 +10151,7 @@ mod tests {
         c.store_discussion("item-pr-7", &kept).unwrap();
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["remote:9:item-pr-7:3"]);
+        assert_eq!(ids, vec!["remote:9:item-pr-7:gh:rc:3"]);
     }
 
     #[test]
@@ -10078,7 +10190,7 @@ mod tests {
         t.remote = Some(perch_core::RemoteThread {
             id: perch_core::RemoteId::new("gh:rc:77"),
             root_comment_id: perch_core::RemoteId::new("gh:rc:77"),
-            reply_handle: perch_core::RemoteHandle::new("gh:rc:77"),
+            reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:77")),
             remote_state: None,
         });
         let mut hooray = Reactions::default();
@@ -10202,7 +10314,7 @@ mod tests {
         let t = c.load_comment_threads("item-pr-7").unwrap().pop().unwrap();
         assert_eq!(t.id, "t1");
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["t1-d1", "q1", "remote:9:item-pr-7:501"]);
+        assert_eq!(ids, vec!["t1-d1", "q1", "remote:9:item-pr-7:gh:rc:501"]);
         assert_eq!(t.messages[0].body, "I fixed it");
         assert_eq!(t.messages[0].author, Author::User);
 
@@ -10221,8 +10333,12 @@ mod tests {
         let c = Cache::open_in_memory().unwrap();
         c.insert_item(&pr_item(7)).unwrap();
         c.store_discussion("item-pr-7", &discussion()).unwrap();
-        c.insert_draft(&draft("d1", "remote:9:item-pr-7:3", "2026-09-16T12:02:00Z"))
-            .unwrap();
+        c.insert_draft(&draft(
+            "d1",
+            "remote:9:item-pr-7:gh:rc:3",
+            "2026-09-16T12:02:00Z",
+        ))
+        .unwrap();
         let reply = perch_core::discussion::ReviewComment {
             in_reply_to_id: Some(3),
             user: "chris".into(),
@@ -10258,7 +10374,7 @@ mod tests {
         let ids: Vec<_> = t.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["remote:9:item-pr-7:3", "d1"],
+            vec!["remote:9:item-pr-7:gh:rc:3", "d1"],
             "not a second row, gh-88"
         );
         assert_eq!(t.messages[1].author, Author::User);
@@ -10281,7 +10397,7 @@ mod tests {
             .unwrap();
         c.insert_draft(&draft(
             "d-reply",
-            "remote:9:item-pr-7:3",
+            "remote:9:item-pr-7:gh:rc:3",
             "2026-09-19T09:00:00Z",
         ))
         .unwrap();
@@ -10302,7 +10418,7 @@ mod tests {
                 .map(perch_core::RemoteId::as_str),
             Some("gh:rc:3")
         );
-        assert_eq!(drafts[0].thread_id, "remote:9:item-pr-7:3");
+        assert_eq!(drafts[0].thread_id, "remote:9:item-pr-7:gh:rc:3");
         assert_eq!(drafts[1].thread_remote_id, None);
         assert_eq!(
             drafts[1].anchor.as_ref().map(|a| (a.start_line, a.line)),
@@ -10323,7 +10439,7 @@ mod tests {
             1,
             "the thread made for its drafts went with them"
         );
-        assert_eq!(threads[0].id, "remote:9:item-pr-7:3");
+        assert_eq!(threads[0].id, "remote:9:item-pr-7:gh:rc:3");
         assert_eq!(c.delete_all_drafts("item-pr-7").unwrap(), (0, vec![]));
     }
 
@@ -10409,7 +10525,83 @@ mod tests {
         let threads = c.load_comment_threads("item-pr-7").unwrap();
         let mut ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
         ids.sort();
-        assert_eq!(ids, vec!["remote:9:item-pr-7:603", "t1", "t1b", "t2", "t3"]);
+        assert_eq!(
+            ids,
+            vec!["remote:9:item-pr-7:gh:rc:603", "t1", "t1b", "t2", "t3"]
+        );
+    }
+
+    /// A reconciled draft is kept with the handles GitHub gave and no
+    /// other: its thread with the one GitHub's state for the thread names,
+    /// or, read over REST alone, the one its root names to reply by; and a
+    /// draft whose comment is listed without a handle is left without one,
+    /// never given its id in place of one.
+    #[test]
+    fn reconciling_keeps_the_handles_github_gave_and_no_id_in_their_place() {
+        let c = Cache::open_in_memory().unwrap();
+        c.insert_item(&pr_item(7)).unwrap();
+        c.insert_comment_thread(&draft_thread("t1", "2026-09-19T08:00:00Z"))
+            .unwrap();
+        let mut elsewhere = draft_thread("t2", "2026-09-19T08:10:00Z");
+        elsewhere.anchor.as_mut().unwrap().path = "src/y.rs".into();
+        c.insert_comment_thread(&elsewhere).unwrap();
+
+        let mut d = discussion();
+        d.review_comments = vec![
+            // As a read over REST alone lists t1's: no node, and the
+            // number a reply goes by.
+            perch_core::discussion::ReviewComment {
+                handle: None,
+                reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:600")),
+                ..posted_comment(600, Some(77), "I will fix it")
+            },
+            // t2's, with GitHub's state for its thread beside it.
+            perch_core::discussion::ReviewComment {
+                path: "src/y.rs".into(),
+                reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:602")),
+                ..posted_comment(602, Some(77), "I will fix it")
+            },
+        ];
+        d.review_threads = vec![perch_core::discussion::ReviewThreadState {
+            remote_id: Some(perch_core::RemoteId::new("gh:rc:602")),
+            handle: Some(perch_core::RemoteHandle::new("PRRT_602")),
+            root_comment_id: 602,
+            note_ids: Vec::new(),
+            resolved: false,
+            outdated: false,
+            can_resolve: true,
+        }];
+        let ids = ["t1-d1", "t2-d1"].map(String::from);
+        let reconciled = c
+            .reconcile_review_drafts("item-pr-7", 77, &d, &ids)
+            .unwrap();
+        assert_eq!(reconciled.matched, ids);
+
+        let threads = c.load_comment_threads("item-pr-7").unwrap();
+        let by_id = |id: &str| threads.iter().find(|t| t.id == id).unwrap().clone();
+        let handle = |h: &str| Some(perch_core::RemoteHandle::new(h));
+        let rest = by_id("t1");
+        assert_eq!(
+            rest.remote.as_ref().map(|r| r.id.as_str()),
+            Some("gh:rc:600")
+        );
+        assert_eq!(
+            rest.remote.as_ref().and_then(|r| r.reply_handle.clone()),
+            handle("gh:rc:600"),
+            "the handle the root names to reply by"
+        );
+        assert_eq!(
+            rest.messages[0].remote_id,
+            Some(perch_core::RemoteId::new("gh:rc:600"))
+        );
+        assert_eq!(rest.messages[0].handle, None, "no handle, and not its id");
+        let graphql = by_id("t2");
+        assert_eq!(
+            graphql.remote.as_ref().and_then(|r| r.reply_handle.clone()),
+            handle("PRRT_602"),
+            "GitHub's state for the thread names it first"
+        );
+        assert_eq!(graphql.messages[0].handle, handle("PRRC_602"));
     }
 
     #[test]
@@ -10486,7 +10678,7 @@ mod tests {
         );
         let threads = cache.load_comment_threads(&item.id).unwrap();
         let ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["remote:10:item-pr-20:3", "local-20"]);
+        assert_eq!(ids, vec!["remote:10:item-pr-20:gh:rc:3", "local-20"]);
         assert_eq!(
             threads[0].remote.as_ref().map(|r| r.id.as_str()),
             Some("gh:rc:3")
@@ -11902,6 +12094,7 @@ mod tests {
             id: 42,
             remote_id: Some(perch_core::RemoteId::new("gh:rc:42")),
             handle: Some(perch_core::RemoteHandle::new("PRRC_42")),
+            reply_handle: None,
             pull_request_review_id: Some(7),
             in_reply_to_id: None,
             user: "bob".into(),
@@ -11966,6 +12159,68 @@ mod tests {
     }
 
     #[test]
+    fn store_discussion_keeps_a_legacy_thread_state_with_its_id_when_review_threads_are_missing() {
+        let c = Cache::open_in_memory().unwrap();
+        // A thread an older build kept, before threads had a `RemoteId`.
+        let kept = r#"{"node_id":"PR_1","opened_at":"2026-09-14T14:02:00Z","body":"b",
+            "comments":[],"reviews":[],"review_comments":[],"events":[],
+            "review_threads":[{"node_id":"PRRT_42","root_comment_id":42,
+              "resolved":true,"outdated":false,"can_resolve":true}]}"#;
+        c.conn
+            .execute(
+                "INSERT INTO discussions (item_id, fetched_at, json) VALUES (?1, ?2, ?3)",
+                params!["item-1", "2026-09-18T09:00:00Z", kept],
+            )
+            .unwrap();
+        // Transient GraphQL failure: REST comments returned, review_threads empty.
+        let degraded: Discussion = serde_json::from_value(serde_json::json!({
+            "remote_id": "gh:body", "node_id": "PR_1",
+            "opened_at": "2026-09-14T14:02:00Z", "body": "b",
+            "comments": [], "reviews": [], "events": [], "review_threads": [],
+            "review_comments": [{
+                "id": 42, "remote_id": "gh:rc:42", "node_id": "PRRC_42",
+                "pull_request_review_id": 7, "in_reply_to_id": null, "user": "bob",
+                "user_avatar_url": "", "body": "nit", "path": "src/lib.rs", "line": 10,
+                "original_line": 10, "start_line": null, "original_start_line": null,
+                "diff_hunk": "", "side": "right", "start_side": null, "commit_id": "abc",
+                "original_commit_id": "abc", "created_at": "2026-09-14T15:00:00Z",
+                "updated_at": null, "html_url": ""
+            }]
+        }))
+        .unwrap();
+        c.store_discussion("item-1", &degraded).unwrap();
+
+        let threads = c.load_comment_threads("item-1").unwrap();
+        assert_eq!(threads.len(), 1);
+        assert!(threads[0].resolved);
+        assert_eq!(
+            threads[0]
+                .remote
+                .as_ref()
+                .and_then(|r| r.remote_state.as_ref())
+                .and_then(|s| s.resolve_handle.as_ref())
+                .map(perch_core::RemoteHandle::as_str),
+            Some("PRRT_42")
+        );
+        // The thread kept is stored with the id GitHub gives it.
+        let json: String = c
+            .conn
+            .query_row(
+                "SELECT json FROM discussions WHERE item_id = 'item-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored: Discussion = serde_json::from_str(&json).unwrap();
+        assert_eq!(stored.review_threads.len(), 1);
+        assert_eq!(
+            stored.review_threads[0].remote_id,
+            Some(perch_core::RemoteId::new("gh:rc:42"))
+        );
+        assert!(stored.review_threads[0].resolved);
+    }
+
+    #[test]
     fn reconcile_review_drafts_matches_outdated_and_shifted_original_lines() {
         let c = Cache::open_in_memory().unwrap();
         let ts: Timestamp = "2026-01-01T10:00:00Z".parse().unwrap();
@@ -12011,6 +12266,7 @@ mod tests {
                     id: 101,
                     remote_id: Some(perch_core::RemoteId::new("gh:rc:101")),
                     handle: Some(perch_core::RemoteHandle::new("PRRC_101")),
+                    reply_handle: None,
                     pull_request_review_id: Some(9),
                     in_reply_to_id: None,
                     user: "alice".into(),
@@ -12037,6 +12293,7 @@ mod tests {
                     id: 102,
                     remote_id: Some(perch_core::RemoteId::new("gh:rc:102")),
                     handle: Some(perch_core::RemoteHandle::new("PRRC_102")),
+                    reply_handle: None,
                     pull_request_review_id: Some(9),
                     in_reply_to_id: None,
                     user: "alice".into(),

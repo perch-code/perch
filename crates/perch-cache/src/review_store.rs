@@ -4294,6 +4294,7 @@ mod tests {
             id: 500,
             remote_id: Some(perch_core::RemoteId::new("gh:rc:500")),
             handle: Some(perch_core::RemoteHandle::new("PRRC_500")),
+            reply_handle: None,
             pull_request_review_id: Some(9),
             in_reply_to_id: None,
             user: "chris".into(),

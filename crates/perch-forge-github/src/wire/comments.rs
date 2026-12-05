@@ -51,6 +51,7 @@ mod tests {
             id,
             remote_id: None,
             handle: Some(perch_core::RemoteHandle::new(format!("PRRC_{id}"))),
+            reply_handle: None,
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
             user: format!("u{id}"),

@@ -340,9 +340,9 @@ pub(crate) struct Offered {
 
 /// The right end of a GitHub byline, drawn only while the card is
 /// hovered: the reaction picker, and a `⋯` whose menu has the rest, as
-/// github.com's has. `react` is the subject's node id; an entry an older
-/// build kept without one has no picker, since GitHub could not be told
-/// what it was for.
+/// github.com's has. `react` is the subject's `RemoteId`; an entry
+/// without one has no picker, since the forge could not be told what it
+/// was for.
 pub(crate) fn actions(
     state: ReviewState,
     backend: Rc<Backend>,
@@ -352,11 +352,11 @@ pub(crate) fn actions(
 ) -> floem::AnyView {
     Stack::horizontal((
         match react {
-            Some(node_id) => dyn_container(
+            Some(target) => dyn_container(
                 move || state.supports(perch_forge::ForgeCapabilities::REACTIONS),
                 move |supported| {
                     if supported {
-                        react_button(state, backend.clone(), node_id.clone(), Some(hovered))
+                        react_button(state, backend.clone(), target.clone(), Some(hovered))
                             .into_any()
                     } else {
                         Empty::new().into_any()
@@ -593,12 +593,12 @@ pub(crate) fn hover_action(
 /// GitHub lets the reader delete it. It asks first, under the comment.
 pub(crate) fn delete_action(
     state: ReviewState,
-    node_id: String,
+    target: String,
     may: impl Fn() -> bool + 'static,
 ) -> Offered {
     Offered {
         may: Rc::new(may),
-        action: Rc::new(move || state.confirm_comment.set(Some(node_id.clone()))),
+        action: Rc::new(move || state.confirm_comment.set(Some(target.clone()))),
         asks: true,
     }
 }
@@ -734,9 +734,9 @@ pub(crate) fn delete_comment_confirmation(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
-    node_id: String,
+    target: String,
 ) -> impl IntoView {
-    let asked = node_id.clone();
+    let asked = target.clone();
     let asking = Memo::new(move |_| {
         state
             .confirm_comment
@@ -749,7 +749,7 @@ pub(crate) fn delete_comment_confirmation(
                 return Empty::new().into_any();
             }
             let backend = backend.clone();
-            let node_id = node_id.clone();
+            let target = target.clone();
             confirmation(
                 "delete-comment",
                 "Delete this comment?".to_string(),
@@ -770,8 +770,17 @@ pub(crate) fn delete_comment_confirmation(
                         .review_viewer(state)
                         .map(|(login, _)| login)
                         .unwrap_or_default();
-                    if let Some(place) = state.take_out_github_comment(&node_id, &actor) {
-                        backend.delete_remote_comment(&item_id, &node_id, place);
+                    match state.take_out_github_comment(&target, &actor) {
+                        Some(place) => {
+                            let id = perch_core::RemoteId::new(&target);
+                            backend.delete_remote_comment(&item_id, &id, place);
+                        }
+                        // A reply just posted in a thread on no line, before
+                        // the discussion has anything of its thread.
+                        None => app.complain(
+                            "Perch does not know where this comment is on the item yet. \
+                             Try again once the item is read again",
+                        ),
                     }
                 },
                 move || state.confirm_comment.set(None),
@@ -815,12 +824,12 @@ pub(crate) fn track_hover<V: IntoView + 'static>(
 // Reactions
 // ---------------------------------------------------------------------
 
-/// The node id a reaction is left by, when the entry has one.
-pub(crate) fn reactable(node_id: &str) -> Option<String> {
-    (!node_id.is_empty()).then(|| node_id.to_string())
+/// The `RemoteId` a reaction is left by, when the entry has one.
+pub(crate) fn reactable(target: &str) -> Option<String> {
+    (!target.is_empty()).then(|| target.to_string())
 }
 
-/// The row of pills under an entry's text, for an entry with a node id;
+/// The row of pills under an entry's text, for an entry with a `RemoteId`;
 /// nothing for one without, since nothing could be left on it.
 pub(crate) fn reactions_under(
     app: AppState,
@@ -828,14 +837,14 @@ pub(crate) fn reactions_under(
     backend: Rc<Backend>,
     react: &Option<String>,
 ) -> floem::AnyView {
-    let Some(node) = react.clone() else {
+    let Some(target) = react.clone() else {
         return Empty::new().into_any();
     };
     dyn_container(
         move || state.supports(perch_forge::ForgeCapabilities::REACTIONS),
         move |supported| {
             if supported {
-                reactions_row(app, state, backend.clone(), node.clone()).into_any()
+                reactions_row(app, state, backend.clone(), target.clone()).into_any()
             } else {
                 Empty::new().into_any()
             }
@@ -846,7 +855,7 @@ pub(crate) fn reactions_under(
 
 /// Toggle the reader's reaction where it is shown, then ask GitHub. A
 /// pill already asked about takes no second click until GitHub answers.
-fn react(state: ReviewState, backend: &Backend, node_id: &str, kind: ReactionKind) {
+fn react(state: ReviewState, backend: &Backend, target: &str, kind: ReactionKind) {
     if !state.supports(perch_forge::ForgeCapabilities::REACTIONS) {
         return;
     }
@@ -856,8 +865,8 @@ fn react(state: ReviewState, backend: &Backend, node_id: &str, kind: ReactionKin
     else {
         return;
     };
-    if let Some(add) = state.toggle_reaction(node_id, kind) {
-        backend.set_reaction(&item_id, node_id, kind, add);
+    if let Some(add) = state.toggle_reaction(target, kind) {
+        backend.set_reaction(&item_id, &perch_core::RemoteId::new(target), kind, add);
     }
 }
 
@@ -930,7 +939,7 @@ impl Placement {
 fn react_button(
     state: ReviewState,
     backend: Rc<Backend>,
-    node_id: String,
+    target: String,
     hovered: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let in_byline = hovered.is_some();
@@ -967,7 +976,7 @@ fn react_button(
             Some(placement) => picker(
                 state,
                 backend.clone(),
-                node_id.clone(),
+                target.clone(),
                 placement,
                 size,
                 close.clone(),
@@ -1029,7 +1038,7 @@ fn react_button(
 fn picker(
     state: ReviewState,
     backend: Rc<Backend>,
-    node_id: String,
+    target: String,
     placement: Placement,
     face: f64,
     close: Rc<dyn Fn()>,
@@ -1046,7 +1055,7 @@ fn picker(
             let (id, view) = pick(
                 state,
                 backend.clone(),
-                node_id.clone(),
+                target.clone(),
                 kind,
                 keyed,
                 close.clone(),
@@ -1132,19 +1141,19 @@ fn picker(
 fn pick(
     state: ReviewState,
     backend: Rc<Backend>,
-    node_id: String,
+    target: String,
     kind: ReactionKind,
     keyed: RwSignal<bool>,
     close: Rc<dyn Fn()>,
 ) -> (floem::ViewId, impl IntoView) {
-    let mine_node = node_id.clone();
+    let mine_target = target.clone();
     let mine = Memo::new(move |_| {
         state
             .reactions
-            .with(|m| m.get(&mine_node).is_some_and(|r| r.viewer_reacted(kind)))
+            .with(|m| m.get(&mine_target).is_some_and(|r| r.viewer_reacted(kind)))
     });
-    let busy_node = node_id.clone();
-    let busy = Memo::new(move |_| state.is_reacting(&busy_node, kind));
+    let busy_target = target.clone();
+    let busy = Memo::new(move |_| state.is_reacting(&busy_target, kind));
     let button = Container::new(Label::derived(move || kind.emoji().to_string()).style(|s| {
         s.font_size(PICK_EMOJI)
             .selectable(false)
@@ -1152,7 +1161,7 @@ fn pick(
     }))
     .on_event_stop(el::Click, move |_, _| {
         if !busy.get_untracked() {
-            react(state, &backend, &node_id, kind);
+            react(state, &backend, &target, kind);
             close();
         }
     })
@@ -1195,31 +1204,31 @@ fn reactions_row(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
-    node_id: String,
+    target: String,
 ) -> impl IntoView {
-    let each_node = node_id.clone();
-    let pill_node = node_id.clone();
+    let each_target = target.clone();
+    let pill_target = target.clone();
     let pill_backend = backend.clone();
-    let empty_node = node_id.clone();
+    let empty_target = target.clone();
     let empty = Memo::new(move |_| {
         state
             .reactions
-            .with(|m| m.get(&empty_node).is_none_or(|r| r.is_empty()))
+            .with(|m| m.get(&empty_target).is_none_or(|r| r.is_empty()))
     });
     Stack::horizontal((
         dyn_stack(
-            move || state.reactions_of(&each_node).groups,
+            move || state.reactions_of(&each_target).groups,
             // The pill is rebuilt on any change to it: it is a glyph and
             // a number, and the row is at most eight of them.
             |g| g.clone(),
-            move |g| reaction_pill(app, state, pill_backend.clone(), pill_node.clone(), g),
+            move |g| reaction_pill(app, state, pill_backend.clone(), pill_target.clone(), g),
         )
         .style(|s| {
             s.items_center()
                 .gap(6.0)
                 .flex_wrap(floem::taffy::FlexWrap::Wrap)
         }),
-        react_button(state, backend, node_id, None),
+        react_button(state, backend, target, None),
     ))
     .debug_name("reactions")
     .style(move |s| {
@@ -1237,7 +1246,7 @@ fn reaction_pill(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
-    node_id: String,
+    target: String,
     group: ReactionGroup,
 ) -> impl IntoView {
     let who = group.clone();
@@ -1247,8 +1256,8 @@ fn reaction_pill(
         viewer_reacted: mine,
         ..
     } = group;
-    let click_node = node_id.clone();
-    let busy = Memo::new(move |_| state.is_reacting(&node_id, kind));
+    let click_target = target.clone();
+    let busy = Memo::new(move |_| state.is_reacting(&target, kind));
     tip_with(
         Stack::horizontal((
             Label::derived(move || kind.emoji().to_string()).style(|s| {
@@ -1271,7 +1280,7 @@ fn reaction_pill(
         ))
         .on_event_stop(el::Click, move |_, _| {
             if !busy.get_untracked() {
-                react(state, &backend, &click_node, kind);
+                react(state, &backend, &click_target, kind);
             }
         })
         .debug_name(format!("reaction:{kind:?}"))
@@ -1562,7 +1571,7 @@ pub fn description_card(
     state: ReviewState,
     backend: Rc<Backend>,
     body: String,
-    node_id: String,
+    target: String,
     editable: bool,
     whole: RwSignal<bool>,
 ) -> impl IntoView {
@@ -1676,7 +1685,7 @@ pub fn description_card(
         }),
         edit: Some(edit_in_card_action(
             state,
-            node_id.clone(),
+            target.clone(),
             body.clone(),
             editable,
         )),
@@ -1788,7 +1797,7 @@ pub fn description_card(
             .apply_if(hidden, |s| s.hide())
     });
 
-    let react = reactable(&node_id);
+    let react = reactable(&target);
     let reactions = reactions_under(app, state, backend.clone(), &react);
     let shown = Stack::vertical((
         rewrite_bar,
@@ -1797,7 +1806,7 @@ pub fn description_card(
     ))
     .style(|s| s.flex_col().width_full())
     .into_any();
-    let shown = edited_in_card(app, state, backend.clone(), node_id, shown);
+    let shown = edited_in_card(app, state, backend.clone(), target, shown);
     track_hover(
         Stack::vertical((
             crate::review::summary::card_head(
@@ -2144,11 +2153,11 @@ pub fn comment_card(
     )
 }
 
-/// Edit in the `⋯` menu for what has `node_id` on GitHub, while `may`
-/// says GitHub lets the reader edit it: it opens the composer in the
+/// Edit in the `⋯` menu for what `target`, a `RemoteId`, names, while
+/// `may` says GitHub lets the reader edit it: it opens the composer in the
 /// card with `body`, its words as written.
-fn edit_in_card_action(state: ReviewState, node_id: String, body: String, may: bool) -> Offered {
-    let may = may && !node_id.is_empty();
+fn edit_in_card_action(state: ReviewState, target: String, body: String, may: bool) -> Offered {
+    let may = may && !target.is_empty();
     edit_action(
         move || may,
         Rc::new(move || {
@@ -2157,29 +2166,29 @@ fn edit_in_card_action(state: ReviewState, node_id: String, body: String, may: b
                 None,
                 body.clone(),
                 Destination::GitHub,
-                Some(node_id.clone()),
+                Some(target.clone()),
             )
         }),
     )
 }
 
-/// What a card shows of `node_id`, which gives way to the composer while
-/// the reader edits it, until the edit is sent or put away.
+/// What a card shows of what `target` names, which gives way to the
+/// composer while the reader edits it, until the edit is sent or put away.
 fn edited_in_card(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
-    node_id: String,
+    target: String,
     shown: floem::AnyView,
 ) -> floem::AnyView {
     // What has no id on GitHub cannot be edited, so it never gives way.
-    if node_id.is_empty() {
+    if target.is_empty() {
         return shown;
     }
     let editing = Memo::new(move |_| {
         state.composer.with(|c| {
             c.as_ref()
-                .filter(|c| c.thread_id.is_none() && c.editing.as_deref() == Some(node_id.as_str()))
+                .filter(|c| c.thread_id.is_none() && c.editing.as_deref() == Some(target.as_str()))
                 .map(|c| c.opening)
         })
     });

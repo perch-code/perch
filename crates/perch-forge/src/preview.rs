@@ -329,22 +329,13 @@ pub fn is_gitlab_project_path(path: &str) -> bool {
 pub(crate) fn gitlab_on_endpoint(
     urls: &crate::GitRemoteUrls,
     url: &url::Url,
-) -> Option<crate::ParsedForgeUrl> {
-    use crate::{decode_url_path, ParsedForgeUrl};
-    use perch_core::{RemoteId, RepoKey, SubjectKey};
+) -> Option<perch_core::SubjectKey> {
+    use crate::decode_url_path;
+    use perch_core::{RepoKey, SubjectKey};
     let path = urls.web_path(url)?;
     let (repo, kind, number) = gitlab_subject_path(path)?;
     let repo = RepoKey::new(urls.host(), &decode_url_path(repo)?).ok()?;
-    let comment_id = url
-        .fragment()
-        .and_then(|f| f.strip_prefix("note_"))
-        .and_then(|id| id.parse::<u64>().ok())
-        .filter(|id| *id > 0)
-        .map(|id| RemoteId::new(format!("gl:note:{id}")));
-    Some(ParsedForgeUrl {
-        subject: SubjectKey::new(repo, kind, number),
-        comment_id,
-    })
+    Some(SubjectKey::new(repo, kind, number))
 }
 
 /// The information displayed by a remote hover card.

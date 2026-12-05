@@ -6,7 +6,7 @@ use std::{env, fs};
 use perch_core::{
     CheckRunState, CheckState, ForgeConfig, ItemKind, RepoKey, ReviewDecision, SubjectKey,
 };
-use perch_forge::{Conditional, Forge};
+use perch_forge::{ChangeStateForge, Conditional, Forge, MergeForge, ReviewerForge};
 use perch_forge_gitlab::GitLabForge;
 use serde_json::json;
 use url::{Position, Url};
@@ -93,7 +93,7 @@ async fn reads_private_nested_project_and_both_conversations() {
             existing_thread.target_key().unwrap(),
             perch_core::CommentKind::Conversation
         )
-        .and_then(|r| r.discussion)
+        .and_then(|r| r.thread)
         .is_some());
     assert!(discussion
         .review_threads
@@ -314,11 +314,11 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
         .create_conversation_comment(&mr, &format!("{unique} plain comment"))
         .await
         .unwrap();
-    assert!(plain.target.discussion.is_none());
+    assert!(plain.target.thread.is_none());
     let view = owner.fetch_discussion(&mr).await.unwrap();
     for created in submitted.comments.iter().chain([summary, &plain]) {
         assert_eq!(
-            view.comment_ref(&mr, created.target.comment_id.as_str(), created.target.kind),
+            view.comment_ref(&mr, created.target.id.as_str(), created.target.kind),
             Some(created.target.clone())
         );
     }
@@ -334,7 +334,7 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
         .iter()
         .any(|n| n.side == Side::Left && n.line == Some(6)));
     assert_eq!(summary.target.kind, CommentKind::Conversation);
-    assert!(summary.target.discussion.is_none());
+    assert!(summary.target.thread.is_none());
     assert!(
         matches!(&summary.data,Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
     );
@@ -342,7 +342,7 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
     assert!(!view
         .review_threads
         .iter()
-        .any(|t| Some(t.root_comment_id) == summary.target.native_id));
+        .any(|t| t.remote_id.as_ref() == Some(&summary.target.id)));
     assert_eq!(
         owner
             .fetch_change_overview(&mr)
@@ -379,7 +379,6 @@ async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() 
         matches!(&new.data, Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
     );
     let writer = reviewer.viewer().await.unwrap();
-    let note_id = new.target.native_id.unwrap();
     let reactions = reviewer.reactions().unwrap();
     for adapter in [&owner, &reviewer] {
         let groups = adapter
@@ -394,7 +393,11 @@ async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() 
             .any(|g| g.kind == ReactionKind::ThumbsUp && g.viewer_reacted));
     }
     let members = reviewer.fetch_discussion(&issue).await.unwrap();
-    let row = members.comments.iter().find(|n| n.id == note_id).unwrap();
+    let row = members
+        .comments
+        .iter()
+        .find(|n| n.remote_id.as_ref() == Some(&new.target.id))
+        .unwrap();
     assert!(row.viewer_can_delete && row.viewer_can_update);
     assert_eq!(row.user, writer.login);
     assert!(row
@@ -411,7 +414,7 @@ async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() 
         .iter()
         .any(|g| g.kind == ReactionKind::ThumbsUp && g.count == 1 && !g.viewer_reacted));
     let reply = owner
-        .reply_to_discussion(new.target.discussion.as_ref().unwrap(), "issue reply")
+        .reply_to_discussion(new.target.thread.as_ref().unwrap(), "issue reply")
         .await
         .unwrap();
     assert_eq!(reply.target.kind, CommentKind::Conversation);
@@ -422,7 +425,7 @@ async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() 
     let other_note = foreign
         .comments
         .iter()
-        .find(|n| Some(n.id) == reply.target.native_id)
+        .find(|n| n.remote_id.as_ref() == Some(&reply.target.id))
         .unwrap();
     assert!(!other_note.viewer_can_update && !other_note.viewer_can_delete);
     let view = owner
@@ -442,7 +445,7 @@ async fn issue_note_rights_reactions_and_description_are_scoped_to_the_viewer() 
         .unwrap();
     assert!(matches!(
         owner.delete_comment(&target).await,
-        Err(perch_forge::ForgeError::Unsupported(_))
+        Err(perch_forge::ForgeError::InvalidRequest(_))
     ));
     let edited = reviewer
         .update_comment(&new.target, "edited CE issue note")
@@ -486,8 +489,11 @@ async fn lifecycle_creates_files_and_merges_a_disposable_fork_mr() {
     let base = prepared["base"].as_str().unwrap();
     let fork = RepoKey::new(repo.host(), prepared["fork"].as_str().unwrap()).unwrap();
     let sha = prepared["sha"].as_str().unwrap();
-    assert_eq!(forge.fork_root(&fork).await.unwrap(), repo);
-    forge.repository_size_kb(&repo).await.unwrap();
+    let meta = forge
+        .repositories()
+        .expect("GitLab reads repository metadata");
+    assert_eq!(meta.fork_root(&fork).await.unwrap(), repo);
+    meta.repository_size_kb(&repo).await.unwrap();
     let files = forge.remote_files().unwrap();
     let path = "src/space here.txt";
     assert_eq!(files.read_file(&fork, sha, path).await.unwrap(), None);
@@ -655,7 +661,7 @@ async fn lifecycle_creates_files_and_merges_a_disposable_fork_mr() {
                 }
             )
             .await,
-        Err(ForgeError::Unsupported(_))
+        Err(ForgeError::InvalidRequest(_))
     ));
     assert!(matches!(
         forge

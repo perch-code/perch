@@ -9,10 +9,13 @@ use perch_core::{
     DiffRefs, ForgeAccessConfig, ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId,
     ForgeKind, ForgeRouteConfig, GitProtocol, ItemKind, RemoteId, RepoKey, Side, SubjectKey,
 };
-use perch_forge::{DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
+use perch_forge::{
+    ChangeStateForge, DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict,
+    ThreadResolutionForge,
+};
 use perch_forge_conformance::{
     assert_capability_consistency, assert_core_read_contract, assert_notification_ignore_contract,
-    assert_url_and_identity_contract,
+    assert_url_and_identity_contract, assert_wrong_kinds_are_invalid_requests,
 };
 use perch_forge_gitlab::GitLabForge;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -288,6 +291,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     let repo = RepoKey::new("gitlab.internal.example", "org/storage/r2/worker").unwrap();
     assert_url_and_identity_contract(&forge, &repo, 42);
     assert_capability_consistency(&forge, &repo).await;
+    assert_wrong_kinds_are_invalid_requests(&forge, &repo).await;
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 42);
     assert_core_read_contract(&forge, &subject).await;
@@ -335,7 +339,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     assert_eq!(comment_posts.load(Ordering::SeqCst), 2);
     assert_eq!(submitted.comments.len(), 1);
     let summary = submitted.summary.as_ref().unwrap();
-    assert!(summary.target.discussion.is_none());
+    assert!(summary.target.thread.is_none());
     assert!(
         matches!(&summary.data,Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
     );
@@ -348,13 +352,12 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
     // Resolve discussion thread.
     assert!(forge
         .set_discussion_resolved(
-            &perch_core::DiscussionHandle {
+            &perch_core::ThreadRef {
                 subject: subject.clone(),
-                discussion_id: Some(RemoteId::new(
+                id: RemoteId::new("gl:note:501"),
+                handle: perch_core::RemoteHandle::new(
                     "gl:disc:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                )),
-                root_comment_id: Some(501),
-                handle: None,
+                ),
             },
             true
         )
@@ -434,16 +437,22 @@ async fn gitlab_review_retains_published_inline_after_the_summary_is_rejected() 
 
     assert_eq!(comment_posts.load(Ordering::SeqCst), 2);
     assert_eq!(submitted.comments.len(), 1);
-    assert_eq!(submitted.comments[0].target.native_id, Some(601));
+    assert_eq!(
+        submitted.comments[0].target.id,
+        RemoteId::new("gl:note:601")
+    );
     assert!(submitted.warning.is_some());
     assert_eq!(approvals.load(Ordering::SeqCst), 0);
     server.abort();
 }
 
+#[path = "conformance/write_contract.rs"]
+mod write_contract;
+
 mod reads {
     use super::*;
     use perch_core::{CheckRunState, CheckState, ReviewDecision};
-    use perch_forge::{Conditional, ForgeError};
+    use perch_forge::{AssigneeForge, Conditional, ForgeError, MergeForge, ReviewerForge};
 
     #[test]
     fn adapter_scopes_media_credentials_to_its_api_and_web_mounts() {
@@ -1015,6 +1024,16 @@ mod reads {
         assert_eq!(allowed.mergeable, perch_core::MergeableState::Mergeable);
         assert!(!allowed.viewer_can_push_head());
         assert!(!allowed.viewer_can_merge_as_admin);
+        // The app only offers the methods the overview allows, and merge_mr
+        // treats Rebase as a caller bug on that basis.
+        assert_eq!(
+            allowed.allowed_merge_methods,
+            perch_core::MergeMethods {
+                merge: true,
+                squash: true,
+                rebase: false,
+            }
+        );
         let denied = forge
             .fetch_change_overview(&key(ItemKind::PullRequest, 2))
             .await
@@ -1207,7 +1226,13 @@ mod reads {
             .fetch_issue_view(&key)
             .await
             .unwrap();
-        assert_eq!(view.issue.body, view.discussion.unwrap().body);
+        let discussion = view.discussion.unwrap();
+        assert_eq!(view.issue.body, discussion.body);
+        // The description is named and acted on as the issue's discussion
+        // names it, which edits and reactions on it are keyed by.
+        assert_eq!(view.issue.target_key(), Some("gl:issue:42"));
+        assert_eq!(view.issue.target_key(), discussion.target_key());
+        assert_eq!(view.issue.handle, discussion.handle);
         assert!(!view.body_rights_authoritative);
         let wrong = SubjectKey::new(
             RepoKey::new("github.com", "Team/Proj").unwrap(),
@@ -1317,10 +1342,9 @@ mod reads {
         let target = perch_core::CommentRef {
             subject: key,
             kind: perch_core::CommentKind::Conversation,
-            comment_id: RemoteId::new("gl:note:11"),
-            handle: None,
-            native_id: Some(11),
-            discussion: None,
+            id: RemoteId::new("gl:note:11"),
+            handle: perch_core::RemoteHandle::new("gl:note:11"),
+            thread: None,
         };
         let reactions = forge.reactions().unwrap();
         assert!(matches!(
@@ -1344,8 +1368,41 @@ mod reads {
     }
 
     #[tokio::test]
+    async fn repository_metadata_is_reached_through_repositories() {
+        let (forge, _server) = mock(|path, _| match path {
+            "/api/v4/projects/Fork%2FProj" => Reply::json(
+                r#"{"path_with_namespace":"Fork/Proj","forked_from_project":{"path_with_namespace":"Team/Sub/Proj"}}"#,
+            ),
+            "/api/v4/projects/Team%2FSub%2FProj" => {
+                Reply::json(r#"{"path_with_namespace":"Team/Sub/Proj"}"#)
+            }
+            "/api/v4/projects/Team%2FSub%2FProj?statistics=true" => Reply::json(
+                r#"{"path_with_namespace":"Team/Sub/Proj","statistics":{"repository_size":2049}}"#,
+            ),
+            other => panic!("unexpected request to {other}"),
+        })
+        .await;
+        // The engine finds fork roots and sizes clones only through the
+        // accessor, so a GitLab forge must hand it out.
+        let meta = forge
+            .repositories()
+            .expect("GitLab reads repository metadata");
+        let root = key(ItemKind::PullRequest, 1).repo;
+        let fork = RepoKey::new("gitlab.internal.example", "Fork/Proj").unwrap();
+        assert_eq!(meta.fork_root(&fork).await.unwrap(), root);
+        assert_eq!(meta.fork_root(&root).await.unwrap(), root);
+        assert!(matches!(
+            meta.fork_root_within(&fork, &|repo| *repo == fork).await,
+            Err(ForgeError::Forbidden(_))
+        ));
+        assert_eq!(meta.repository_size_kb(&root).await.unwrap(), 3);
+        // Issue engagement is GitHub's alone.
+        assert!(forge.issues().unwrap().engagement().is_none());
+    }
+
+    #[tokio::test]
     async fn unsafe_ids_foreign_discussions_and_description_deletion_make_no_requests() {
-        use perch_core::{CommentKind, CommentRef, DiscussionHandle};
+        use perch_core::{CommentKind, CommentRef, RemoteHandle, ThreadRef};
         let (forge, _server) = mock(|path, _| panic!("unexpected request to {path}")).await;
         let subject = key(ItemKind::Issue, 42);
         for raw in [
@@ -1360,11 +1417,10 @@ mod reads {
         ] {
             let target = CommentRef {
                 subject: subject.clone(),
-                discussion: None,
-                native_id: None,
                 kind: CommentKind::Conversation,
-                comment_id: RemoteId::new(raw),
-                handle: None,
+                id: RemoteId::new(raw),
+                handle: RemoteHandle::new(raw),
+                thread: None,
             };
             assert!(matches!(
                 forge.delete_comment(&target).await,
@@ -1383,26 +1439,122 @@ mod reads {
                 Err(ForgeError::InvalidRequest(_))
             ));
         }
+        // A well-formed description ref is refused as a description, not as
+        // a malformed id: it is edited through its subject, never deleted.
         let target = CommentRef {
             subject: subject.clone(),
-            discussion: None,
-            native_id: None,
             kind: CommentKind::IssueBody,
-            comment_id: RemoteId::new("gl:issue:42"),
-            handle: None,
+            id: RemoteId::new("gl:issue:42"),
+            handle: RemoteHandle::new("gl:issue:42"),
+            thread: None,
         };
         assert!(matches!(
             forge.delete_comment(&target).await,
-            Err(ForgeError::Unsupported(_))
+            Err(ForgeError::InvalidRequest(m)) if m.contains("description is not deleted")
         ));
-        let handle = DiscussionHandle {
-            subject,
-            discussion_id: Some(RemoteId::new("gl:disc:bad/1")),
-            root_comment_id: None,
-            handle: None,
+        assert!(matches!(
+            forge.update_comment(&target, "edit").await,
+            Err(ForgeError::InvalidRequest(m)) if m.contains("description is edited through its subject")
+        ));
+        let mr_body = CommentRef {
+            subject: key(ItemKind::PullRequest, 42),
+            kind: CommentKind::PullRequestBody,
+            id: RemoteId::new("gl:mr:42"),
+            handle: RemoteHandle::new("gl:mr:42"),
+            thread: None,
         };
         assert!(matches!(
-            forge.reply_to_discussion(&handle, "oops").await,
+            forge.delete_comment(&mr_body).await,
+            Err(ForgeError::InvalidRequest(m)) if m.contains("description is not deleted")
+        ));
+        assert!(matches!(
+            forge.update_comment(&mr_body, "edit").await,
+            Err(ForgeError::InvalidRequest(m)) if m.contains("description is edited through its subject")
+        ));
+        // An issue's discussions are never resolvable, so resolving one is a
+        // caller bug, refused before any request.
+        let issue_thread = ThreadRef {
+            subject: subject.clone(),
+            id: RemoteId::new(format!("gl:disc:{}", "a".repeat(40))),
+            handle: RemoteHandle::new(format!("gl:disc:{}", "a".repeat(40))),
+        };
+        assert!(matches!(
+            forge.set_discussion_resolved(&issue_thread, true).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        let thread = ThreadRef {
+            subject,
+            id: RemoteId::new("gl:disc:bad/1"),
+            handle: RemoteHandle::new("gl:disc:bad/1"),
+        };
+        assert!(matches!(
+            forge.reply_to_discussion(&thread, "oops").await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        // A thread named by its root note's `RemoteId` alone has no discussion
+        // to reply under or resolve.
+        let by_root = ThreadRef {
+            subject: key(ItemKind::PullRequest, 42),
+            id: RemoteId::new("gl:note:5"),
+            handle: RemoteHandle::new("gl:note:5"),
+        };
+        assert!(matches!(
+            forge.reply_to_discussion(&by_root, "oops").await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            forge.set_discussion_resolved(&by_root, true).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        let mut misnamed = CommentRef {
+            subject: key(ItemKind::PullRequest, 42),
+            kind: CommentKind::Line,
+            id: RemoteId::new("gl:note:6"),
+            handle: RemoteHandle::new("gl:note:7"),
+            thread: Some(by_root),
+        };
+        assert!(matches!(
+            forge.delete_comment(&misnamed).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        misnamed.handle = RemoteHandle::new("gl:note:6");
+        misnamed.thread = Some(ThreadRef {
+            subject: key(ItemKind::PullRequest, 42),
+            id: RemoteId::new("gl:note:5"),
+            handle: RemoteHandle::new("gl:disc:bad"),
+        });
+        assert!(matches!(
+            forge.delete_comment(&misnamed).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        // A note well named in a thread named by its root note is refused
+        // the same way whatever is asked of it: deleting and reacting as
+        // well as editing.
+        let in_root_thread = CommentRef {
+            subject: key(ItemKind::PullRequest, 42),
+            kind: CommentKind::Line,
+            id: RemoteId::new("gl:note:6"),
+            handle: RemoteHandle::new("gl:note:6"),
+            thread: Some(ThreadRef {
+                subject: key(ItemKind::PullRequest, 42),
+                id: RemoteId::new("gl:note:5"),
+                handle: RemoteHandle::new("gl:note:5"),
+            }),
+        };
+        assert!(matches!(
+            forge.delete_comment(&in_root_thread).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            forge.update_comment(&in_root_thread, "edit").await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            forge
+                .reactions()
+                .unwrap()
+                .set_reaction(&in_root_thread, perch_core::ReactionKind::Heart, true)
+                .await,
             Err(ForgeError::InvalidRequest(_))
         ));
     }
@@ -1497,11 +1649,10 @@ mod reads {
         .await;
         let target = perch_core::CommentRef {
             subject: key(ItemKind::PullRequest, 42),
-            discussion: None,
-            comment_id: RemoteId::new("gl:note:11"),
-            handle: None,
-            native_id: Some(11),
             kind: perch_core::CommentKind::Conversation,
+            id: RemoteId::new("gl:note:11"),
+            handle: perch_core::RemoteHandle::new("gl:note:11"),
+            thread: None,
         };
         let confirmed = forge.update_comment(&target, "edited").await.unwrap();
         assert_eq!(confirmed.target, target);
@@ -1610,21 +1761,33 @@ mod reads {
             admin_bypass: false,
             delete_source_branch: true,
         };
-        for denied in [
-            MergeOptions {
-                method: MergeMethod::Rebase,
-                ..opts.clone()
-            },
-            MergeOptions {
-                admin_bypass: true,
-                ..opts.clone()
-            },
-        ] {
-            assert!(matches!(
-                forge.merge_change_request(&key, denied).await,
-                Err(ForgeError::Unsupported(_))
-            ));
-        }
+        // The overview never offers Rebase, so asking for it is a caller
+        // bug; admin bypass is a merge feature GitLab lacks.
+        assert!(matches!(
+            forge
+                .merge_change_request(
+                    &key,
+                    MergeOptions {
+                        method: MergeMethod::Rebase,
+                        ..opts.clone()
+                    }
+                )
+                .await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        assert!(!MergeForge::features(&forge).admin_bypass);
+        assert!(matches!(
+            forge
+                .merge_change_request(
+                    &key,
+                    MergeOptions {
+                        admin_bypass: true,
+                        ..opts.clone()
+                    }
+                )
+                .await,
+            Err(ForgeError::Unsupported(_))
+        ));
         let queued = forge
             .merge_change_request(
                 &key,
@@ -1894,14 +2057,12 @@ mod reads {
             },
         )
         .await;
-        assert!(forge
-            .capabilities()
+        assert!(perch_forge::capabilities(&forge)
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
 
         // 1. Initial probe learns schema lacks `mergeRequestRequestChanges`.
         forge.probe_capabilities().await;
-        assert!(!forge
-            .capabilities()
+        assert!(!perch_forge::capabilities(&forge)
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
         assert_eq!(posts.load(Ordering::SeqCst), 1);
 
@@ -1925,8 +2086,7 @@ mod reads {
         mode.store(1, Ordering::SeqCst);
         forge.probe_capabilities().await;
         assert_eq!(posts.load(Ordering::SeqCst), 1);
-        assert!(!forge
-            .capabilities()
+        assert!(!perch_forge::capabilities(&forge)
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
 
         // 3. Rotate credentials, then fail transiently (500): UNSUPPORTED must be preserved!
@@ -1936,8 +2096,7 @@ mod reads {
         forge.probe_capabilities().await;
         assert_eq!(posts.load(Ordering::SeqCst), 2);
         assert!(
-            !forge
-                .capabilities()
+            !perch_forge::capabilities(&forge)
                 .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES),
             "transient error must not erase prior definitive UNSUPPORTED result"
         );
@@ -1946,8 +2105,7 @@ mod reads {
         mode.store(1, Ordering::SeqCst);
         forge.probe_capabilities().await;
         assert_eq!(posts.load(Ordering::SeqCst), 3);
-        assert!(forge
-            .capabilities()
+        assert!(perch_forge::capabilities(&forge)
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
 
         // 5. Rotate credentials again, then fail transiently: SUPPORTED stays preserved.
@@ -1955,8 +2113,7 @@ mod reads {
         forge.viewer().await.unwrap();
         mode.store(2, Ordering::SeqCst);
         forge.probe_capabilities().await;
-        assert!(forge
-            .capabilities()
+        assert!(perch_forge::capabilities(&forge)
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
     }
 }

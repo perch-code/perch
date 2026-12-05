@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
+    discussion::GraphqlFailure,
     types::{GitLabMergeRequest, GitLabUser},
     GitLabForge,
 };
@@ -212,9 +213,11 @@ impl GitLabForge {
     ) -> Result<MergeResult, ForgeError> {
         let account = self.account_version()?;
         let url = self.mr_url(key)?;
+        // The overview never allows Rebase, so a request for it is a caller
+        // bug rather than a missing feature.
         if opts.method == MergeMethod::Rebase {
-            return Err(ForgeError::Unsupported(
-                "GitLab selects its rebase policy at the project level",
+            return Err(ForgeError::InvalidRequest(
+                "GitLab selects its rebase policy at the project level".into(),
             ));
         }
         if opts.admin_bypass {
@@ -426,14 +429,17 @@ impl GitLabForge {
         }";
         let variables = json!({"path":key.repo.path(),"iid":key.number.to_string()});
         let data = match self
-            .graphql(query, variables, Some("updateMergeRequest"))
+            .graphql_or_gap(query, variables, Some("updateMergeRequest"))
             .await
         {
             Ok(data) => data,
-            Err(
-                ForgeError::Forbidden(_) | ForgeError::NotFound(_) | ForgeError::Unsupported(_),
-            ) => return Ok(false),
-            Err(e) => return Err(e),
+            // An older schema without the permission cannot confirm the right.
+            Err(GraphqlFailure { gap: Some(_), .. })
+            | Err(GraphqlFailure {
+                error: ForgeError::Forbidden(_) | ForgeError::NotFound(_),
+                ..
+            }) => return Ok(false),
+            Err(failure) => return Err(failure.error),
         };
         Ok(
             data["project"]["mergeRequest"]["userPermissions"]["updateMergeRequest"].as_bool()

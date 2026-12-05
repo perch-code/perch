@@ -229,7 +229,7 @@ async fn a_reply_posts_under_the_threads_root_and_decodes_the_comment() {
         .unwrap();
     assert_eq!(posted.id, 77);
     assert_eq!(posted.in_reply_to_id, Some(31));
-    assert_eq!(posted.target_key(), Some("PRRC_77"));
+    assert_eq!(posted.target_key(), Some("gh:rc:77"));
     assert_eq!(
         posted.html_url,
         "https://github.com/a/b/pull/42#discussion_r77"
@@ -363,7 +363,7 @@ async fn an_issue_comment_posts_to_the_conversation_and_decodes_the_comment() {
         .await
         .unwrap();
     assert_eq!(posted.id, 910);
-    assert_eq!(posted.target_key(), Some("IC_910"));
+    assert_eq!(posted.target_key(), Some("gh:ic:910"));
     assert_eq!(posted.user, "reader");
     assert_eq!(posted.user_avatar_url, "https://avatars/reader");
     assert_eq!(posted.body, "Looks good from here.");

@@ -2871,13 +2871,7 @@ impl AppState {
                     let body = review
                         .issue
                         .with_untracked(|i| {
-                            i.as_ref().map(|i| {
-                                i.handle
-                                    .as_ref()
-                                    .map(|h| h.as_str().to_owned())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| i.node_id.clone())
-                            })
+                            i.as_ref().and_then(|i| i.target_key().map(str::to_owned))
                         })
                         .unwrap_or_default();
                     review.install_reactions(
@@ -2914,23 +2908,23 @@ impl AppState {
             }
             Event::ReactionsUpdated {
                 item_id,
-                node_id,
+                target,
                 kind,
                 reactions,
             } => {
                 if review.is_item(&item_id) {
-                    review.settle_reaction(&node_id, kind, reactions);
+                    review.settle_reaction(target.as_str(), kind, reactions);
                 }
             }
             // The complaint itself came as a notice.
             Event::ReactionFailed {
                 item_id,
-                node_id,
+                target,
                 kind,
                 add,
             } => {
                 if review.is_item(&item_id) {
-                    review.revert_reaction(&node_id, kind, add);
+                    review.revert_reaction(target.as_str(), kind, add);
                 }
             }
             Event::ThreadResolveSettled { item_id, thread_id } => {
@@ -5870,7 +5864,7 @@ mod tests {
             let mut item = Item::new(&repo.parse().unwrap(), now);
             item.subject = Some(perch_core::ItemSubject::Issue(perch_core::Issue {
                 viewer_can_update: false,
-                node_id: String::new(),
+                remote_id: None,
                 handle: None,
                 reactions: Default::default(),
                 number,
@@ -7796,11 +7790,11 @@ mod tests {
     /// A discussion with one comment, `IC_1`, carrying `reactions`.
     fn discussion_with_reactions(reactions: perch_core::Reactions) -> perch_core::Discussion {
         perch_core::Discussion {
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new("PR_7")),
             handle: Some(perch_core::RemoteHandle::new("PR_7")),
             comments: vec![perch_core::IssueComment {
                 id: 1,
-                remote_id: None,
+                remote_id: Some(perch_core::RemoteId::new("IC_1")),
                 handle: Some(perch_core::RemoteHandle::new("IC_1")),
                 user: "chris".into(),
                 user_avatar_url: String::new(),
@@ -7891,7 +7885,7 @@ mod tests {
         app.apply_with_review(
             Event::ReactionsUpdated {
                 item_id: "wt".into(),
-                node_id: "IC_1".into(),
+                target: perch_core::RemoteId::new("IC_1"),
                 kind: ReactionKind::Heart,
                 reactions: settled.clone(),
             },
@@ -7908,7 +7902,7 @@ mod tests {
         app.apply_with_review(
             Event::ReactionFailed {
                 item_id: "wt".into(),
-                node_id: "IC_1".into(),
+                target: perch_core::RemoteId::new("IC_1"),
                 kind: ReactionKind::Eyes,
                 add: true,
             },
@@ -7922,7 +7916,7 @@ mod tests {
         app.apply_with_review(
             Event::ReactionsUpdated {
                 item_id: "other".into(),
-                node_id: "IC_1".into(),
+                target: perch_core::RemoteId::new("IC_1"),
                 kind: ReactionKind::Heart,
                 reactions: Reactions::default(),
             },
@@ -7946,7 +7940,7 @@ mod tests {
             remote: Some(perch_core::RemoteThread {
                 id: perch_core::RemoteId::new("gh:rc:31"),
                 root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
-                reply_handle: perch_core::RemoteHandle::new("PRRT_31"),
+                reply_handle: Some(perch_core::RemoteHandle::new("PRRT_31")),
                 remote_state: Some(perch_core::ThreadRemoteState {
                     resolve_handle: Some(perch_core::RemoteHandle::new("PRRT_31")),
                     outdated: false,
@@ -8025,7 +8019,7 @@ mod tests {
         let issue = |state: &str| perch_core::Issue {
             viewer_can_update: false,
             number: 42,
-            node_id: "I_42".into(),
+            remote_id: None,
             handle: None,
             title: "Fence the manifest".into(),
             body: String::new(),
@@ -8080,8 +8074,8 @@ mod tests {
         let issue = perch_core::Issue {
             viewer_can_update: false,
             number: 42,
-            node_id: "I_42".into(),
-            handle: None,
+            remote_id: Some(perch_core::RemoteId::new("test:body")),
+            handle: Some(perch_core::RemoteHandle::new("I_42")),
             title: "Fence the manifest".into(),
             body: String::new(),
             reactions: thumbs.clone(),
@@ -8113,7 +8107,9 @@ mod tests {
             },
             review,
         );
-        assert_eq!(review.reactions_of("I_42"), thumbs);
+        // The body is keyed by its `RemoteId`, never by its node.
+        assert_eq!(review.reactions_of("test:body"), thumbs);
+        assert!(review.reactions_of("I_42").is_empty());
         assert_eq!(review.reactions_of("IC_1"), thumbs);
 
         // Fetched again: the comments' and the body's, read together.
@@ -8129,7 +8125,7 @@ mod tests {
             review,
         );
         assert_eq!(review.reactions_of("IC_1"), hooray);
-        assert!(review.reactions_of("I_42").is_empty());
+        assert!(review.reactions_of("test:body").is_empty());
     }
 
     #[test]
@@ -8440,7 +8436,7 @@ mod tests {
                 result: result.map(|()| {
                     Arc::new(perch_core::IssueComment {
                         id: 910,
-                        remote_id: None,
+                        remote_id: Some(perch_core::RemoteId::new("IC_910")),
                         handle: Some(perch_core::RemoteHandle::new("IC_910")),
                         user: "reader".into(),
                         user_avatar_url: String::new(),

@@ -120,6 +120,14 @@ impl GitLabForge {
 }
 
 impl NotificationForge for GitLabForge {
+    /// A To-Do is pending or done; it has no read state of its own.
+    fn features(&self) -> perch_forge::NotificationFeatures {
+        perch_forge::NotificationFeatures {
+            unread: false,
+            unsubscribe: false,
+        }
+    }
+
     fn poll_notifications<'a>(
         &'a self,
         previous: Option<&'a str>,

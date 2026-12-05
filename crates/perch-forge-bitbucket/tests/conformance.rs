@@ -6,10 +6,13 @@ use perch_core::{
     ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeKind, ForgeRouteConfig,
     GitProtocol, ItemKind, RepoKey, SubjectKey,
 };
-use perch_forge::{Forge, ForgeCapabilities};
+use perch_forge::{
+    ChangeStateAction, ChangeStateForge, Forge, ForgeCapabilities, ThreadResolutionForge,
+};
 use perch_forge_bitbucket::BitbucketForge;
 use perch_forge_conformance::{
     assert_capability_consistency, assert_core_read_contract, assert_url_and_identity_contract,
+    assert_wrong_kinds_are_invalid_requests,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -170,10 +173,10 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     );
 
     assert_capability_consistency(&forge, &repo).await;
-    assert!(!forge
-        .capabilities()
-        .contains(ForgeCapabilities::NOTIFICATIONS));
-    assert!(!forge.capabilities().contains(ForgeCapabilities::REACTIONS));
+    assert_wrong_kinds_are_invalid_requests(&forge, &repo).await;
+    let caps = perch_forge::capabilities(&forge);
+    assert!(!caps.contains(ForgeCapabilities::NOTIFICATIONS));
+    assert!(!caps.contains(ForgeCapabilities::REACTIONS));
     assert_eq!(
         forge
             .change_ref_spec(5, &"a".repeat(40))
@@ -190,23 +193,38 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     assert_eq!(pr.head_sha, "0123456789abcdef0123456789abcdef01234567");
     let desc = perch_core::CommentRef {
         subject: subject.clone(),
-        discussion: None,
-        comment_id: perch_core::RemoteId::new("bb:pr:5"),
-        handle: None,
-        native_id: None,
         kind: perch_core::CommentKind::PullRequestBody,
+        id: perch_core::RemoteId::new("bb:pr:5"),
+        handle: perch_core::RemoteHandle::new("bb:pr:5"),
+        thread: None,
     };
     assert_eq!(
         forge
-            .update_comment(&desc, "Edited body")
+            .update_change_request(&subject, "Edited body")
             .await
             .unwrap()
             .body,
         "Edited body"
     );
+    // A description is edited through its subject, so naming one as a
+    // comment is a caller bug.
+    assert!(matches!(
+        forge.update_comment(&desc, "Edited body").await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
+    // Its reviews are verdicts without a summary comment to edit.
+    let mut review = desc.clone();
+    review.kind = perch_core::CommentKind::Review;
+    assert!(matches!(
+        forge.update_comment(&review, "Edited body").await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
+    // Bitbucket has no repository metadata reads to hand out.
+    assert!(forge.repositories().is_none());
     let mut malformed = desc.clone();
     malformed.kind = perch_core::CommentKind::Conversation;
-    malformed.comment_id = perch_core::RemoteId::new("bb:comment:1/../2");
+    malformed.id = perch_core::RemoteId::new("bb:comment:1/../2");
+    malformed.handle = perch_core::RemoteHandle::new("bb:comment:1/../2");
     assert!(matches!(
         forge.delete_comment(&malformed).await,
         Err(perch_forge::ForgeError::InvalidRequest(_))
@@ -216,28 +234,23 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         forge.fetch_change_request(&mismatch).await,
         Err(perch_forge::ForgeError::Decode(_))
     ));
+    let state = forge.change_state().expect("Cloud closes pull requests");
+    assert_eq!(
+        state.features(),
+        perch_forge::ChangeStateFeatures {
+            close: true,
+            reopen: false,
+            draft: true,
+        }
+    );
     assert!(matches!(
-        forge
-            .set_change_state(&subject, perch_forge::ChangeStateAction::Reopen)
+        state
+            .set_change_state(&subject, ChangeStateAction::Reopen)
             .await,
         Err(perch_forge::ForgeError::Unsupported(_))
     ));
-    assert!(matches!(
-        forge
-            .merge_change_request(
-                &subject,
-                perch_forge::MergeOptions {
-                    head_sha: pr.head_sha.clone(),
-                    method: perch_core::MergeMethod::Squash,
-                    commit_message: None,
-                    auto_merge: false,
-                    delete_source_branch: false,
-                    admin_bypass: false,
-                }
-            )
-            .await,
-        Err(perch_forge::ForgeError::Unsupported(_))
-    ));
+    assert!(forge.thread_resolution().is_some());
+    assert!(forge.merges().is_none());
     let forbidden = SubjectKey::new(subject.repo.clone(), ItemKind::PullRequest, 8);
     let states = forge
         .fetch_subject_states(&[mismatch, forbidden, subject.clone(), subject.clone()])
@@ -341,6 +354,7 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     );
 
     assert_capability_consistency(&forge, &repo).await;
+    assert_wrong_kinds_are_invalid_requests(&forge, &repo).await;
     assert_eq!(
         forge
             .change_ref_spec(9, &"1".repeat(40))
@@ -403,6 +417,76 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
         panic!("expected comment receipt")
     };
     assert!(!row.viewer_can_update && !row.viewer_can_delete);
+    // Data Center lists no comments to build a ref from, so the receipt
+    // stands in: Perch neither edits, deletes nor resolves there, and the
+    // adapter says so.
+    perch_forge_conformance::assert_comment_mutations(&forge, &comment.target).await;
+    let features = forge.core_features();
+    assert!(!features.edit_description && !features.edit_comments && !features.delete_comments);
+    // Editing the description is a feature Data Center lacks, but naming the
+    // description as a comment, an issue description, or a comment on an
+    // issue, none of which Bitbucket has, is a caller bug, refused as one
+    // before the missing feature is, as Cloud refuses it.
+    assert!(matches!(
+        forge.update_change_request(&subject, "edited").await,
+        Err(perch_forge::ForgeError::Unsupported(_))
+    ));
+    let description = perch_core::CommentRef {
+        subject: subject.clone(),
+        kind: perch_core::CommentKind::PullRequestBody,
+        id: perch_core::RemoteId::new("bb:pr:9"),
+        handle: perch_core::RemoteHandle::new("bb:pr:9"),
+        thread: None,
+    };
+    assert!(matches!(
+        forge.update_comment(&description, "edited").await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        forge.delete_comment(&description).await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
+    let mut issue_body = description.clone();
+    issue_body.kind = perch_core::CommentKind::IssueBody;
+    assert!(matches!(
+        forge.update_comment(&issue_body, "edited").await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
+    let mut on_issue = comment.target.clone();
+    on_issue.subject = SubjectKey::new(subject.repo.clone(), ItemKind::Issue, 9);
+    on_issue.thread = None;
+    assert!(matches!(
+        forge.update_comment(&on_issue, "edited").await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        forge.delete_comment(&on_issue).await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
+    assert!(forge.repositories().is_none());
+    // Data Center has no thread resolution or state changes to hand out. The
+    // implementation Cloud shares still refuses it on the concrete type
+    // before any request: state changes as the all-false features report,
+    // and resolution, which has no features to report, as a caller bug.
+    assert!(forge.thread_resolution().is_none());
+    assert!(forge.change_state().is_none());
+    let thread = comment.target.thread.as_ref().unwrap();
+    for resolved in [true, false] {
+        assert!(matches!(
+            ThreadResolutionForge::set_discussion_resolved(&forge, thread, resolved).await,
+            Err(perch_forge::ForgeError::InvalidRequest(_))
+        ));
+    }
+    for action in [ChangeStateAction::Close, ChangeStateAction::Reopen] {
+        assert!(matches!(
+            ChangeStateForge::set_change_state(&forge, &subject, action).await,
+            Err(perch_forge::ForgeError::Unsupported(_))
+        ));
+    }
+    assert!(matches!(
+        ChangeStateForge::set_change_draft(&forge, &subject, true).await,
+        Err(perch_forge::ForgeError::Unsupported(_))
+    ));
     let mut corporate = cfg;
     corporate.connection.host = "bb.example:8443".into();
     corporate.connection.ssh_user = Some("vcs".into());
@@ -414,8 +498,7 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
         forge.web_url(&perch_forge::WebUrlTarget::User("bob".into())),
         "https://bb.example:8443/stash/users/bob"
     );
-    assert!(!forge
-        .capabilities()
+    assert!(!perch_forge::capabilities(&forge)
         .intersects(ForgeCapabilities::THREAD_RESOLUTION | ForgeCapabilities::DRAFT_TOGGLE));
     for (protocol, expected) in [
         (
@@ -522,19 +605,26 @@ async fn a_failed_verdict_keeps_confirmed_inline_and_summary_receipts() {
     assert!(submitted.warning.is_some());
     assert_eq!(submitted.comments.len(), 1);
     let inline = &submitted.comments[0];
-    assert_eq!(inline.target.comment_id.as_str(), "bb:comment:18");
+    assert_eq!(inline.target.id.as_str(), "bb:comment:18");
     assert_eq!(
-        inline.target.discussion.as_ref().unwrap().root_comment_id,
-        Some(18)
+        inline.target.thread.as_ref().unwrap().id.as_str(),
+        "bb:comment:18"
     );
     assert!(
         matches!(&inline.data,Some(PostedCommentData::Inline(c)) if c.user == "alice" && c.viewer_can_update && c.id==18 && c.line==Some(4))
     );
     let summary = submitted.summary.unwrap();
-    assert_eq!(summary.target.native_id, Some(19));
+    assert_eq!(summary.target.id.as_str(), "bb:comment:19");
     assert_eq!(summary.target.kind, CommentKind::Conversation);
     assert_eq!(summary.body, "summary");
-    assert!(summary.data.is_none());
+    // Neither answer dated the summary, and it is still kept as the row it
+    // created, under its own number.
+    assert!(
+        matches!(&summary.data, Some(PostedCommentData::Conversation(c))
+            if c.id == 19
+                && c.remote_id.as_ref() == Some(&summary.target.id)
+                && c.body == "summary")
+    );
 }
 
 #[tokio::test]
@@ -962,6 +1052,13 @@ async fn cloud_satisfies_discussion_write_contract() {
                     let row = rows.iter_mut().find(|r| r["id"] == id).unwrap();
                     row["content"]["raw"] = json_body["content"]["raw"].clone();
                     row.clone().to_string()
+                } else if method == "DELETE" && path.ends_with("/resolve") {
+                    let id: u64 = path.rsplit('/').nth(1).unwrap().parse().unwrap();
+                    let mut rows = state.lock().unwrap();
+                    let row = rows.iter_mut().find(|r| r["id"] == id).unwrap();
+                    assert!(row["resolution"].is_object(), "reopened before resolved");
+                    row.as_object_mut().unwrap().remove("resolution");
+                    "{}".to_string()
                 } else if method == "DELETE"
                     && path.starts_with("/2.0/repositories/our/project/pullrequests/5/comments/")
                 {

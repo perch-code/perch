@@ -1301,7 +1301,7 @@ pub struct ReviewState {
     /// Everything said on the pull request on GitHub, once fetched or read
     /// back from the cache.
     pub discussion: RwSignal<Option<Arc<Discussion>>>,
-    /// The reactions on everything said, by the subject's node id: the
+    /// The reactions on everything said, by the subject's `RemoteId`: the
     /// discussion's or the issue's when they land, then whatever the
     /// reader toggles. Kept apart from the discussion so a click redraws
     /// one row of pills, not the column.
@@ -1510,7 +1510,7 @@ pub struct ReviewState {
     /// A thread whose Delete is waiting for a yes, under its byline.
     pub confirm_thread: RwSignal<Option<String>>,
     /// A comment on GitHub whose Delete is waiting for a yes, under its
-    /// text, by its node id.
+    /// text, by its `RemoteId`.
     pub confirm_comment: RwSignal<Option<String>>,
     /// Runs whose step list the reader opened.
     pub expanded_runs: RwSignal<std::collections::HashSet<String>>,
@@ -2773,17 +2773,18 @@ impl ReviewState {
         Arc::new(merged)
     }
 
-    /// The reactions on a subject, as the pills draw them. Tracked.
-    pub fn reactions_of(&self, node_id: &str) -> Reactions {
+    /// The reactions on the subject `target` names by its `RemoteId`, as
+    /// the pills draw them. Tracked.
+    pub fn reactions_of(&self, target: &str) -> Reactions {
         self.reactions
-            .with(|m| m.get(node_id).cloned())
+            .with(|m| m.get(target).cloned())
             .unwrap_or_default()
     }
 
     /// Whether a reaction of this kind on this subject is with GitHub.
-    pub fn is_reacting(&self, node_id: &str, kind: ReactionKind) -> bool {
+    pub fn is_reacting(&self, target: &str, kind: ReactionKind) -> bool {
         self.reacting
-            .with(|r| r.contains(&(node_id.to_string(), kind)))
+            .with(|r| r.contains(&(target.to_string(), kind)))
     }
 
     /// Take the reactions a discussion or an issue landed with. A subject
@@ -2805,60 +2806,58 @@ impl ReviewState {
 
     /// An issue's reactions: the body's and each comment's.
     pub fn install_issue_reactions(&self, issue: &Issue, comments: &[IssueComment]) {
-        let body_key = issue
-            .handle
-            .as_ref()
-            .map(perch_core::RemoteHandle::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(issue.node_id.as_str());
         self.install_reactions(
-            std::iter::once((body_key, &issue.reactions)).chain(
-                comments
-                    .iter()
-                    .filter_map(|c| c.target_key().map(|k| (k, &c.reactions))),
-            ),
+            issue
+                .target_key()
+                .map(|k| (k, &issue.reactions))
+                .into_iter()
+                .chain(
+                    comments
+                        .iter()
+                        .filter_map(|c| c.target_key().map(|k| (k, &c.reactions))),
+                ),
         );
     }
 
     /// The reader's reaction, toggled where it is shown before GitHub is
     /// asked: what to ask, or `None` while an earlier ask on the same pill
     /// is unanswered.
-    pub fn toggle_reaction(&self, node_id: &str, kind: ReactionKind) -> Option<bool> {
+    pub fn toggle_reaction(&self, target: &str, kind: ReactionKind) -> Option<bool> {
         let busy = self
             .reacting
-            .with_untracked(|r| r.contains(&(node_id.to_string(), kind)));
-        if node_id.is_empty() || busy {
+            .with_untracked(|r| r.contains(&(target.to_string(), kind)));
+        if target.is_empty() || busy {
             return None;
         }
         let add = !self
             .reactions
-            .with_untracked(|m| m.get(node_id).is_some_and(|r| r.viewer_reacted(kind)));
+            .with_untracked(|m| m.get(target).is_some_and(|r| r.viewer_reacted(kind)));
         self.reacting.update(|r| {
-            r.insert((node_id.to_string(), kind));
+            r.insert((target.to_string(), kind));
         });
         self.reactions.update(|m| {
-            m.entry(node_id.to_string()).or_default().toggle(kind, add);
+            m.entry(target.to_string()).or_default().toggle(kind, add);
         });
         Some(add)
     }
 
     /// GitHub's answer to a toggle: the subject's reactions as it has them.
-    pub fn settle_reaction(&self, node_id: &str, kind: ReactionKind, reactions: Reactions) {
+    pub fn settle_reaction(&self, target: &str, kind: ReactionKind, reactions: Reactions) {
         self.reacting.update(|r| {
-            r.remove(&(node_id.to_string(), kind));
+            r.remove(&(target.to_string(), kind));
         });
         self.reactions.update(|m| {
-            m.insert(node_id.to_string(), reactions);
+            m.insert(target.to_string(), reactions);
         });
     }
 
     /// GitHub's refusal of a toggle: the pill goes back to what it showed.
-    pub fn revert_reaction(&self, node_id: &str, kind: ReactionKind, add: bool) {
+    pub fn revert_reaction(&self, target: &str, kind: ReactionKind, add: bool) {
         self.reacting.update(|r| {
-            r.remove(&(node_id.to_string(), kind));
+            r.remove(&(target.to_string(), kind));
         });
         self.reactions.update(|m| {
-            if let Some(reactions) = m.get_mut(node_id) {
+            if let Some(reactions) = m.get_mut(target) {
                 reactions.toggle(kind, !add);
             }
         });
@@ -2867,14 +2866,14 @@ impl ReviewState {
     /// Read edit and delete permissions from the source row behind a projected
     /// thread message. Issue notes, pull request notes and inline comments are
     /// delivered separately; the thread alone does not carry those rights.
-    pub fn thread_comment_rights(&self, node_id: &str) -> Option<(bool, bool)> {
-        if node_id.is_empty() {
+    pub fn thread_comment_rights(&self, target: &str) -> Option<(bool, bool)> {
+        if target.is_empty() {
             return None;
         }
         let note_rights = |notes: &[IssueComment]| {
             notes
                 .iter()
-                .find(|c| c.matches_target(node_id))
+                .find(|c| c.matches_target(target))
                 .map(|c| (c.viewer_can_update, c.viewer_can_delete))
         };
         self.issue_comments
@@ -2885,62 +2884,70 @@ impl ReviewState {
                     note_rights(&d.comments).or_else(|| {
                         d.review_comments
                             .iter()
-                            .find(|c| c.matches_target(node_id))
+                            .find(|c| c.matches_target(target))
                             .map(|c| (c.viewer_can_update, c.viewer_can_delete))
                     })
                 })
             })
     }
 
-    /// Where what has this node id on GitHub is shown: the description,
+    /// Where what has this `RemoteId` on the forge is shown: the description,
     /// a review's summary, a comment in the conversation or on a line.
-    /// `None` when nothing shown has it.
-    pub fn github_comment_place(&self, node_id: &str) -> Option<CommentPlace> {
-        if node_id.is_empty() {
+    /// `None` when nothing shown has it, or when nothing shown places it: a
+    /// message of a thread on no line that the discussion has none of.
+    pub fn github_comment_place(&self, target: &str) -> Option<CommentPlace> {
+        if target.is_empty() {
             return None;
         }
-        if self.issue.with_untracked(|i| {
-            i.as_ref().is_some_and(|i| {
-                i.handle.as_ref().is_some_and(|h| h.as_str() == node_id) || i.node_id == node_id
-            })
-        }) {
+        if self
+            .issue
+            .with_untracked(|i| i.as_ref().is_some_and(|i| i.matches_target(target)))
+        {
             return Some(CommentPlace::IssueBody);
         }
         if self
             .issue_comments
-            .with_untracked(|comments| comments.iter().any(|c| c.matches_target(node_id)))
+            .with_untracked(|comments| comments.iter().any(|c| c.matches_target(target)))
         {
             return Some(CommentPlace::Conversation);
         }
         self.discussion
-            .with_untracked(|d| d.as_ref()?.place_of(node_id))
+            .with_untracked(|d| d.as_ref()?.place_of(target))
             .or_else(|| {
                 self.comment_threads.with_untracked(|threads| {
-                    let thread = threads.iter().find(|t| {
-                        t.messages.iter().any(|m| {
-                            m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
-                                || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
-                        })
-                    })?;
-                    // Before mutation targets were cached, all remote thread
-                    // messages were GitHub review comments.
-                    (thread.anchor.is_some() || !node_id.contains(':'))
-                        .then_some(CommentPlace::Line)
+                    let thread = threads
+                        .iter()
+                        .find(|t| t.messages.iter().any(|m| m.matches_target(target)))?;
+                    // A remote message the discussion does not have yet, a
+                    // reply just posted, is where the rest of its thread
+                    // is: on a line when the thread is, and otherwise where
+                    // the discussion has another of its messages, on a file
+                    // or in the conversation.
+                    if thread.anchor.is_some() {
+                        return Some(CommentPlace::Line);
+                    }
+                    self.discussion.with_untracked(|d| {
+                        let d = d.as_ref()?;
+                        thread
+                            .messages
+                            .iter()
+                            .filter_map(|m| m.remote_id.as_ref())
+                            .find_map(|id| d.place_of(id.as_str()))
+                    })
                 })
             })
     }
 
     /// Show `body` for what the reader is editing on GitHub, before
     /// GitHub answers, wherever it is shown.
-    pub fn rewrite_github_comment(&self, node_id: &str, body: &str) {
-        if node_id.is_empty() {
+    pub fn rewrite_github_comment(&self, target: &str, body: &str) {
+        if target.is_empty() {
             return;
         }
-        if self.issue.with_untracked(|i| {
-            i.as_ref().is_some_and(|i| {
-                i.handle.as_ref().is_some_and(|h| h.as_str() == node_id) || i.node_id == node_id
-            })
-        }) {
+        if self
+            .issue
+            .with_untracked(|i| i.as_ref().is_some_and(|i| i.matches_target(target)))
+        {
             self.issue.update(|i| {
                 if let Some(i) = i {
                     Arc::make_mut(i).body = body.to_string();
@@ -2949,12 +2956,12 @@ impl ReviewState {
         }
         if self
             .issue_comments
-            .with_untracked(|comments| comments.iter().any(|c| c.matches_target(node_id)))
+            .with_untracked(|comments| comments.iter().any(|c| c.matches_target(target)))
         {
             self.issue_comments.update(|comments| {
                 for c in Arc::make_mut(comments)
                     .iter_mut()
-                    .filter(|c| c.matches_target(node_id))
+                    .filter(|c| c.matches_target(target))
                 {
                     c.body = body.to_string();
                 }
@@ -2962,20 +2969,15 @@ impl ReviewState {
         }
         if self
             .discussion
-            .with_untracked(|d| d.as_ref().is_some_and(|d| d.place_of(node_id).is_some()))
+            .with_untracked(|d| d.as_ref().is_some_and(|d| d.place_of(target).is_some()))
         {
             self.discussion.update(|d| {
                 if let Some(d) = d {
-                    Arc::make_mut(d).set_body(node_id, body);
+                    Arc::make_mut(d).set_body(&perch_core::RemoteId::new(target), body);
                 }
             });
         }
-        let holds = |t: &CommentThread| {
-            t.messages.iter().any(|m| {
-                m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
-                    || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
-            })
-        };
+        let holds = |t: &CommentThread| t.messages.iter().any(|m| m.matches_target(target));
         if self
             .comment_threads
             .with_untracked(|threads| threads.iter().any(holds))
@@ -2984,10 +2986,7 @@ impl ReviewState {
                 for m in Arc::make_mut(threads)
                     .iter_mut()
                     .flat_map(|t| t.messages.iter_mut())
-                    .filter(|m| {
-                        m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
-                            || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
-                    })
+                    .filter(|m| m.matches_target(target))
                 {
                     m.body = body.to_string();
                 }
@@ -3000,9 +2999,10 @@ impl ReviewState {
     /// in the timeline where it was, `actor` deleting it, as GitHub's own
     /// timeline will. One on a line goes from its thread, and the thread
     /// with it when nothing else was under it. Where the comment was, or
-    /// `None` when nothing shown has that id.
-    pub fn take_out_github_comment(&self, node_id: &str, actor: &str) -> Option<CommentPlace> {
-        let place = self.github_comment_place(node_id)?;
+    /// `None`, with nothing taken out, when nothing shown has that id or
+    /// places it (see `github_comment_place`).
+    pub fn take_out_github_comment(&self, target: &str, actor: &str) -> Option<CommentPlace> {
+        let place = self.github_comment_place(target)?;
         if !matches!(
             place,
             CommentPlace::Conversation | CommentPlace::Line | CommentPlace::FileComment
@@ -3019,12 +3019,12 @@ impl ReviewState {
         let issue_author = self.issue_comments.with_untracked(|comments| {
             comments
                 .iter()
-                .find(|c| c.matches_target(node_id))
+                .find(|c| c.matches_target(target))
                 .map(|c| c.user.clone())
         });
         if let Some(author) = issue_author {
             self.issue_comments
-                .update(|comments| Arc::make_mut(comments).retain(|c| !c.matches_target(node_id)));
+                .update(|comments| Arc::make_mut(comments).retain(|c| !c.matches_target(target)));
             self.issue_events
                 .update(|events| Arc::make_mut(events).push(deletion(author)));
         }
@@ -3033,9 +3033,9 @@ impl ReviewState {
                 let author = d
                     .comments
                     .iter()
-                    .find(|c| c.matches_target(node_id))
+                    .find(|c| c.matches_target(target))
                     .map(|c| c.user.clone());
-                let line = d.review_comments.iter().any(|c| c.matches_target(node_id));
+                let line = d.review_comments.iter().any(|c| c.matches_target(target));
                 (author.is_some() || line).then_some(author)
             })
         });
@@ -3043,20 +3043,15 @@ impl ReviewState {
             self.discussion.update(|d| {
                 if let Some(d) = d {
                     let d = Arc::make_mut(d);
-                    d.comments.retain(|c| !c.matches_target(node_id));
-                    d.review_comments.retain(|c| !c.matches_target(node_id));
+                    d.comments.retain(|c| !c.matches_target(target));
+                    d.review_comments.retain(|c| !c.matches_target(target));
                     if let Some(author) = author {
                         d.events.push(deletion(author));
                     }
                 }
             });
         }
-        let holds = |t: &CommentThread| {
-            t.messages.iter().any(|m| {
-                m.handle.as_ref().map(|h| h.as_str()) == Some(node_id)
-                    || m.remote_id.as_ref().map(|r| r.as_str()) == Some(node_id)
-            })
-        };
+        let holds = |t: &CommentThread| t.messages.iter().any(|m| m.matches_target(target));
         if self
             .comment_threads
             .with_untracked(|threads| threads.iter().any(holds))
@@ -3067,8 +3062,7 @@ impl ReviewState {
                     if !holds(t) {
                         return true;
                     }
-                    t.messages
-                        .retain(|m| m.handle.as_ref().map(|h| h.as_str()) != Some(node_id));
+                    t.messages.retain(|m| !m.matches_target(target));
                     !t.messages.is_empty()
                 });
             });
@@ -6058,7 +6052,9 @@ mod tests {
                             perch_core::RemoteThread {
                                 id: rid.clone(),
                                 root_comment_id: rid,
-                                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{n}")),
+                                reply_handle: Some(perch_core::RemoteHandle::new(format!(
+                                    "gh:rc:{n}"
+                                ))),
                                 remote_state: None,
                             }
                         }),
@@ -6485,9 +6481,9 @@ mod tests {
     fn a_deleted_line_comment_leaves_its_thread_and_an_emptied_thread_goes() {
         let state = ReviewState::new();
         let mut one = github_thread(10, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
-        one.messages[0].handle = Some(perch_core::RemoteHandle::new("PRRC_10"));
+        one.messages[0].remote_id = Some(perch_core::RemoteId::new("PRRC_10"));
         let mut two = github_thread(20, 5, perch_core::Side::Right, "2026-09-18T09:00:00Z", 1);
-        two.messages[1].handle = Some(perch_core::RemoteHandle::new("PRRC_21"));
+        two.messages[1].remote_id = Some(perch_core::RemoteId::new("PRRC_21"));
         state.comment_threads.set(Arc::new(vec![one, two]));
 
         assert_eq!(
@@ -6519,16 +6515,25 @@ mod tests {
 
     /// A comment being edited shows its new words wherever it is shown,
     /// and its place names the mutation that edits it; an id nothing
-    /// shown has has no place.
+    /// shown has has no place. Rows are named by their `RemoteId`, never by
+    /// the handle the forge acts on them by.
     #[test]
     fn an_edited_comment_shows_its_new_words_and_knows_its_place() {
         let state = ReviewState::new();
         let mut thread = github_thread(10, 3, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
+        thread.messages[0].remote_id = Some(perch_core::RemoteId::new("test:rc:10"));
         thread.messages[0].handle = Some(perch_core::RemoteHandle::new("PRRC_10"));
-        state.comment_threads.set(Arc::new(vec![thread]));
+        // A remote message the discussion does not have, on no line.
+        let mut unanchored =
+            github_thread(11, 4, perch_core::Side::Right, "2026-09-18T09:00:00Z", 0);
+        unanchored.anchor = None;
+        unanchored.messages[0].remote_id = Some(perch_core::RemoteId::new("test:rc:11"));
+        state
+            .comment_threads
+            .set(Arc::new(vec![thread, unanchored]));
         state.issue_comments.set(Arc::new(vec![IssueComment {
             id: 1,
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new("test:ic:1")),
             handle: Some(perch_core::RemoteHandle::new("IC_1")),
             user: "rohan".into(),
             user_avatar_url: String::new(),
@@ -6542,20 +6547,23 @@ mod tests {
         }]));
 
         assert_eq!(
-            state.github_comment_place("IC_1"),
+            state.github_comment_place("test:ic:1"),
             Some(CommentPlace::Conversation)
         );
+        assert_eq!(state.github_comment_place("IC_1"), None);
         assert_eq!(
-            state.github_comment_place("PRRC_10"),
+            state.github_comment_place("test:rc:10"),
             Some(CommentPlace::Line)
         );
+        assert_eq!(state.github_comment_place("PRRC_10"), None);
+        assert_eq!(state.github_comment_place("test:rc:11"), None);
         assert_eq!(state.github_comment_place("PRRC_99"), None);
         state.discussion.set(Some(Arc::new(perch_core::Discussion {
-            remote_id: None,
+            remote_id: Some(perch_core::RemoteId::new("test:body")),
             handle: Some(perch_core::RemoteHandle::new("PR_1")),
             reviews: vec![Review {
                 id: 9,
-                remote_id: None,
+                remote_id: Some(perch_core::RemoteId::new("test:rev:9")),
                 handle: Some(perch_core::RemoteHandle::new("PRR_9")),
                 user: "rohan".into(),
                 user_avatar_url: String::new(),
@@ -6569,15 +6577,18 @@ mod tests {
             ..Default::default()
         })));
         assert_eq!(
-            state.github_comment_place("PR_1"),
+            state.github_comment_place("test:body"),
             Some(CommentPlace::PullRequestBody)
         );
         assert_eq!(
-            state.github_comment_place("PRR_9"),
+            state.github_comment_place("test:rev:9"),
             Some(CommentPlace::Review)
         );
-        state.rewrite_github_comment("PR_1", "described");
-        state.rewrite_github_comment("PRR_9", "approved");
+        assert_eq!(state.github_comment_place("PR_1"), None);
+        assert_eq!(state.github_comment_place("PRR_9"), None);
+        state.rewrite_github_comment("PR_1", "by its handle");
+        state.rewrite_github_comment("test:body", "described");
+        state.rewrite_github_comment("test:rev:9", "approved");
         let d = state.discussion.get().unwrap();
         assert_eq!(
             (d.body.as_str(), d.reviews[0].body.as_str()),
@@ -6585,10 +6596,145 @@ mod tests {
         );
         assert_eq!(state.github_comment_place(""), None);
 
-        state.rewrite_github_comment("IC_1", "typo");
-        state.rewrite_github_comment("PRRC_10", "fixed");
+        state.rewrite_github_comment("IC_1", "by its handle");
+        state.rewrite_github_comment("test:ic:1", "typo");
+        state.rewrite_github_comment("test:rc:10", "fixed");
         assert_eq!(state.issue_comments.get()[0].body, "typo");
         assert_eq!(state.comment_threads.get()[0].messages[0].body, "fixed");
+    }
+
+    /// A reply just posted that the discussion does not have yet is placed
+    /// where the rest of its thread is, for a thread on no line: on its
+    /// file for a comment on a file, in the conversation for a
+    /// conversation's thread. One whose thread the discussion has nothing
+    /// of is placed nowhere. Taken out, the reply goes from its thread
+    /// alone.
+    #[test]
+    fn a_fresh_reply_on_no_line_is_placed_where_the_rest_of_its_thread_is() {
+        let state = ReviewState::new();
+        let on_no_line = |id: u64| {
+            let mut t = github_thread(id, 1, perch_core::Side::Right, "2026-09-18T09:00:00Z", 1);
+            t.anchor = None;
+            t
+        };
+        let mut conversation = on_no_line(50);
+        conversation.messages[0].remote_id = Some(perch_core::RemoteId::new("test:note:50"));
+        conversation.messages[1].remote_id = Some(perch_core::RemoteId::new("test:note:51"));
+        state
+            .comment_threads
+            .set(Arc::new(vec![on_no_line(40), conversation, on_no_line(60)]));
+        assert_eq!(state.github_comment_place("gh:rc:41"), None, "nothing read");
+
+        let at: jiff::Timestamp = "2026-09-18T09:00:00Z".parse().unwrap();
+        let on_file = perch_core::ReviewComment {
+            remote_id: Some(perch_core::RemoteId::new("gh:rc:40")),
+            handle: Some(perch_core::RemoteHandle::new("PRRC_40")),
+            reply_handle: None,
+            reactions: Default::default(),
+            id: 40,
+            pull_request_review_id: None,
+            in_reply_to_id: None,
+            user: "rohan".into(),
+            body: "this file".into(),
+            path: "src/x.rs".into(),
+            line: None,
+            original_line: None,
+            start_line: None,
+            original_start_line: None,
+            start_side: None,
+            commit_id: String::new(),
+            original_commit_id: String::new(),
+            user_avatar_url: String::new(),
+            diff_hunk: String::new(),
+            side: perch_core::Side::Right,
+            created_at: at,
+            updated_at: None,
+            html_url: String::new(),
+            viewer_can_delete: false,
+            viewer_can_update: false,
+        };
+        let note = IssueComment {
+            id: 50,
+            remote_id: Some(perch_core::RemoteId::new("test:note:50")),
+            handle: Some(perch_core::RemoteHandle::new("test:note:50")),
+            user: "rohan".into(),
+            user_avatar_url: String::new(),
+            body: "overall".into(),
+            created_at: at,
+            updated_at: None,
+            html_url: String::new(),
+            reactions: Default::default(),
+            viewer_can_delete: false,
+            viewer_can_update: false,
+        };
+        state.discussion.set(Some(Arc::new(perch_core::Discussion {
+            comments: vec![note],
+            review_comments: vec![on_file],
+            ..Default::default()
+        })));
+        assert_eq!(
+            state.github_comment_place("gh:rc:41"),
+            Some(CommentPlace::FileComment)
+        );
+        assert_eq!(
+            state.github_comment_place("test:note:51"),
+            Some(CommentPlace::Conversation)
+        );
+        assert_eq!(state.github_comment_place("gh:rc:61"), None);
+
+        assert_eq!(
+            state.take_out_github_comment("gh:rc:41", "chris"),
+            Some(CommentPlace::FileComment)
+        );
+        let threads = state.comment_threads.get();
+        assert_eq!(threads.len(), 3);
+        let left: Vec<_> = threads[0].messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(left, ["gh-40"]);
+        let d = state.discussion.get().unwrap();
+        assert_eq!((d.comments.len(), d.review_comments.len()), (1, 1));
+        assert!(d.events.is_empty());
+    }
+
+    /// An issue's description is named by its `RemoteId`, which a forge may
+    /// give it apart from its node, and an edit of it shows at once.
+    #[test]
+    fn an_issue_body_is_named_by_its_remote_id() {
+        let state = ReviewState::new();
+        state.issue.set(Some(Arc::new(perch_core::Issue {
+            viewer_can_update: true,
+            remote_id: Some(perch_core::RemoteId::new("test:issue-body")),
+            handle: Some(perch_core::RemoteHandle::new("I_42")),
+            reactions: Default::default(),
+            number: 42,
+            title: "Fence the manifest".into(),
+            body: "tpyo".into(),
+            state: "open".into(),
+            state_reason: None,
+            author_login: "octocat".into(),
+            author_avatar_url: String::new(),
+            labels: vec![],
+            assignees: vec![],
+            comments: 0,
+            created_at: None,
+            updated_at: "2026-09-16T11:40:00Z".parse().unwrap(),
+            repo: "acme/repo".parse().unwrap(),
+            html_url: None,
+        })));
+
+        assert_eq!(
+            state.github_comment_place("test:issue-body"),
+            Some(CommentPlace::IssueBody)
+        );
+        assert_eq!(state.github_comment_place("I_42"), None);
+        state.rewrite_github_comment("I_42", "by its node");
+        assert_eq!(state.issue.get().unwrap().body, "tpyo");
+        state.rewrite_github_comment("test:issue-body", "typo");
+        assert_eq!(state.issue.get().unwrap().body, "typo");
+        // Nothing is taken out for a description.
+        assert_eq!(
+            state.take_out_github_comment("test:issue-body", "chris"),
+            None
+        );
     }
 
     /// An issue's comment being deleted goes, and a line saying who
@@ -6598,7 +6744,7 @@ mod tests {
         let state = ReviewState::new();
         let comment = |id: u64, node: &str, user: &str| IssueComment {
             id,
-            remote_id: None,
+            remote_id: (!node.is_empty()).then(|| perch_core::RemoteId::new(node)),
             handle: (!node.is_empty()).then(|| perch_core::RemoteHandle::new(node)),
             user: user.into(),
             user_avatar_url: String::new(),
@@ -6652,7 +6798,7 @@ mod tests {
             remote: Some(perch_core::RemoteThread {
                 id: rid.clone(),
                 root_comment_id: rid,
-                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{id}")),
+                reply_handle: Some(perch_core::RemoteHandle::new(format!("gh:rc:{id}"))),
                 remote_state: None,
             }),
             anchor: Some(Anchor {

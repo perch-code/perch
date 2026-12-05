@@ -27,11 +27,15 @@ pub struct Label {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Issue {
     pub number: u64,
-    /// The GraphQL node id, which reactions on the body are read and left
-    /// by. Empty on a snapshot an older build kept.
-    #[serde(default)]
-    pub node_id: String,
-    /// Opaque forge-private handle used for issue-level mutations (e.g. subscribe).
+    /// Canonical forge-scoped ID of the issue's description, which edits and
+    /// reactions on it are keyed by, as they are for a discussion's
+    /// description. `None` on a snapshot an older build kept until the cache
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<crate::RemoteId>,
+    /// Opaque forge-private handle used for issue-level mutations (e.g. subscribe)
+    /// and for edits and reactions on the description. An older build kept
+    /// it as `node_id`; the cache's schema 47 moves that key here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<crate::RemoteHandle>,
     pub title: String,
@@ -72,6 +76,16 @@ pub struct Issue {
 }
 
 impl Issue {
+    /// View key for the description: its `RemoteId`, as for a discussion's.
+    pub fn target_key(&self) -> Option<&str> {
+        crate::discussion::target_key(self.remote_id.as_ref())
+    }
+
+    /// True when `needle` is the description's `RemoteId`.
+    pub fn matches_target(&self, needle: &str) -> bool {
+        crate::discussion::matches_target(self.remote_id.as_ref(), needle)
+    }
+
     pub fn is_open(&self) -> bool {
         self.state.eq_ignore_ascii_case("open")
     }
@@ -474,7 +488,7 @@ mod tests {
         i.subject = Some(Subject::Issue(Issue {
             viewer_can_update: false,
             number: 42,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             title: "Fence the manifest".into(),
             body: String::new(),
@@ -609,7 +623,7 @@ mod tests {
         i.subject = Some(Subject::Issue(Issue {
             viewer_can_update: false,
             number: 1,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             title: "t".into(),
             body: String::new(),
@@ -652,7 +666,7 @@ mod tests {
         let s = Subject::Issue(Issue {
             viewer_can_update: false,
             number: 7,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             title: "t".into(),
             body: "b".into(),

@@ -1261,7 +1261,8 @@ fn similar_row(
 ) -> impl IntoView {
     let number = issue.number;
     let next = issue.plus_one();
-    let node_id = issue.node_id.clone();
+    let target = issue.remote_id.clone();
+    let handle = issue.handle.clone();
     let pending = move || draft_with(app, |d| d.pending).flatten();
     let idle = move || pending().is_none();
 
@@ -1326,7 +1327,7 @@ fn similar_row(
                 d.pending = Some(Pending::PlusOne(number));
                 d.error = None;
             });
-            plus_backend.plus_one_feedback(number, &node_id, next == PlusOne::React);
+            plus_backend.plus_one_feedback(number, &target, &handle, next == PlusOne::React);
         },
     );
     let plus: AnyView = if next == PlusOne::Done {
@@ -1524,7 +1525,8 @@ mod tests {
             number,
             title: format!("Issue {number}"),
             updated_at: None,
-            node_id: format!("I_{number}"),
+            remote_id: perch_core::RemoteId::new(format!("test:issue:{number}")),
+            handle: perch_core::RemoteHandle::new(format!("I_{number}")),
             thumbs_up: 2,
             viewer_thumbs_up: reacted,
             viewer_subscription: subscription,
@@ -1963,7 +1965,8 @@ mod tests {
         settle(&mut harness);
         assert!(sent(&mut commands).iter().any(|c| matches!(
             c,
-            Command::PlusOneFeedback { number: 41, react: true, node_id } if node_id == "I_41"
+            Command::PlusOneFeedback { number: 41, react: true, target, handle }
+                if target.as_str() == "test:issue:41" && handle.as_str() == "I_41"
         )));
         update(app, |d| d.pending = None);
         settle(&mut harness);

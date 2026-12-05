@@ -120,7 +120,11 @@ pub struct RemoteThread {
     /// Canonical `RemoteId` of the thread's root comment.
     pub root_comment_id: crate::RemoteId,
     /// Opaque handle consumed by the owning forge when replying to this thread.
-    pub reply_handle: crate::RemoteHandle,
+    /// `None` for a thread kept without one, such as a row whose handle
+    /// schema 47 cleared or one whose forge named none: the engine reads the
+    /// item again before replying, and never replies by the thread's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_handle: Option<crate::RemoteHandle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_state: Option<ThreadRemoteState>,
 }
@@ -212,17 +216,43 @@ impl CommentThread {
         self.remote.is_some()
     }
 
+    /// The handle the remote forge resolves the thread by, when it gave
+    /// one: none on a thread not on the forge, or kept without its state.
+    pub fn resolve_handle(&self) -> Option<&crate::RemoteHandle> {
+        self.remote
+            .as_ref()?
+            .remote_state
+            .as_ref()?
+            .resolve_handle
+            .as_ref()
+    }
+
     /// Whether the reader can resolve the thread, or unresolve it. One on
     /// the remote forge resolves there, where the forge said they may and
     /// provided a resolve handle; any other resolves in Perch.
     pub fn resolvable(&self) -> bool {
+        !self.on_github() || (self.can_resolve && self.resolve_handle().is_some())
+    }
+
+    /// Whether the thread is on the remote forge, the forge said the reader
+    /// may resolve it, and it was kept without the handle to resolve it by,
+    /// as an upgrade leaves one until the item is read again: the engine
+    /// reads the item again before resolving it.
+    pub fn lacks_resolve_handle(&self) -> bool {
+        self.on_github() && self.can_resolve && self.resolve_handle().is_none()
+    }
+
+    /// Whether the reader may ask to resolve the thread, or unresolve it:
+    /// `resolvable`, or one the forge said they may resolve that was kept
+    /// without the handle to resolve it by, as an upgrade leaves one until
+    /// the item is read again. The engine reads it again before resolving.
+    pub fn may_resolve(&self) -> bool {
         !self.on_github()
             || (self.can_resolve
-                && self.remote.as_ref().is_some_and(|r| {
-                    r.remote_state
-                        .as_ref()
-                        .is_some_and(|s| s.resolve_handle.is_some())
-                }))
+                && self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.remote_state.is_some()))
     }
 }
 
@@ -280,9 +310,24 @@ impl CommentMessage {
         self.origin == ThreadOrigin::Local
     }
 
+    /// True when `needle` is non-empty and is this message's `RemoteId`,
+    /// the key a view names a remote comment by.
+    pub fn matches_target(&self, needle: &str) -> bool {
+        crate::discussion::matches_target(self.remote_id.as_ref(), needle)
+    }
+
     /// A comment that is on the remote forge.
     pub fn from_github(&self) -> bool {
         self.origin == ThreadOrigin::Remote && self.remote_id.is_some()
+    }
+}
+
+/// The key for a remote row: by its `RemoteId`, or, on a row read without
+/// one, by its number.
+fn comment_row_id(item_id: &str, remote_id: Option<&crate::RemoteId>, fallback_id: u64) -> String {
+    match remote_id {
+        Some(id) => remote_row_id(item_id, id),
+        None => format!("remote:{}:{item_id}:{fallback_id}", item_id.len()),
     }
 }
 
@@ -298,13 +343,6 @@ impl CommentMessage {
 /// no commit is anchored at `fallback_head_sha`. What GitHub says of the
 /// thread's state wins; without it, a root with no head line is outdated
 /// and nothing is resolved.
-fn comment_row_id(item_id: &str, remote_id: Option<&crate::RemoteId>, fallback_id: u64) -> String {
-    match remote_id {
-        Some(id) => remote_row_id(item_id, id),
-        None => format!("remote:{}:{item_id}:{fallback_id}", item_id.len()),
-    }
-}
-
 pub fn project_review_threads(
     discussion: &Discussion,
     item_id: &str,
@@ -375,25 +413,23 @@ pub fn project_review_threads(
             if let Some((_, body)) = &on_file {
                 message.body = body.to_string();
             }
-            let reply_handle = state.and_then(|s| s.handle.clone()).or_else(|| {
-                root_remote_id
-                    .as_ref()
-                    .map(|id| crate::RemoteHandle::new(id.as_str()))
-            });
-            let remote = match (root_remote_id, reply_handle) {
-                (Some(id), Some(reply_handle)) => Some(RemoteThread {
-                    id: id.clone(),
-                    root_comment_id: id,
-                    reply_handle,
-                    remote_state: state.map(|s| ThreadRemoteState {
-                        resolve_handle: s.handle.clone(),
-                        outdated: s.outdated,
-                        resolved: s.resolved,
-                        can_resolve: s.can_resolve,
-                    }),
+            // A forge that sent no state for the thread, as a read over
+            // GitHub's REST API alone does, may name what a reply goes by on
+            // the root. Without either, the thread is kept with no reply
+            // handle, and the engine reads it again before replying.
+            let remote = root_remote_id.map(|id| RemoteThread {
+                reply_handle: state
+                    .and_then(|s| s.handle.clone())
+                    .or_else(|| root.reply_handle.clone()),
+                id: id.clone(),
+                root_comment_id: id,
+                remote_state: state.map(|s| ThreadRemoteState {
+                    resolve_handle: s.handle.clone(),
+                    outdated: s.outdated,
+                    resolved: s.resolved,
+                    can_resolve: s.can_resolve,
                 }),
-                _ => None,
-            };
+            });
             CommentThread {
                 id: thread_id,
                 worktree_id: item_id.to_string(),
@@ -444,10 +480,7 @@ fn project_conversation_threads(
         else {
             continue;
         };
-        let reply_handle = state
-            .handle
-            .clone()
-            .unwrap_or_else(|| crate::RemoteHandle::new(root_remote_id.as_str()));
+        let reply_handle = state.handle.clone();
         let thread_id = remote_row_id(item, &root_remote_id);
         let remote = RemoteThread {
             id: root_remote_id.clone(),
@@ -493,10 +526,7 @@ fn project_conversation_threads(
             {
                 continue;
             }
-            let message_handle = note
-                .handle
-                .clone()
-                .or_else(|| Some(crate::RemoteHandle::new(note_remote_id.as_str())));
+            let message_handle = note.handle.clone();
             let message = CommentMessage {
                 id: remote_row_id(item, &note_remote_id),
                 thread_id: thread_id.clone(),
@@ -592,32 +622,20 @@ pub fn encoded_file_path(path: &str) -> String {
         .join("/")
 }
 
-/// Perch row for a newly observed remote comment.
+/// The key a row for a remote comment or thread is kept under when it is
+/// first seen: its item and its whole `RemoteId`, which nothing reads back.
 ///
-/// For numeric remote IDs (e.g. `forge:kind:123`), extracts the positive trailing
-/// integer so row IDs stay byte-identical across the `v45 -> v46` upgrade window.
-/// Non-numeric IDs fall back to embedding the full `RemoteId`.
+/// A key is only a key. The cache finds a row it already keeps by its
+/// `RemoteId` and keeps that row's key, so a row an older build kept under
+/// the comment's number alone keeps that key, with the drafts, runs and
+/// findings that point at it.
 pub fn remote_row_id(item_id: &str, remote_id: &crate::RemoteId) -> String {
-    let raw = remote_id.as_str();
-    let suffix = raw.rsplit_once(':').map_or(raw, |(_, tail)| tail);
-    if !suffix.is_empty()
-        && !suffix.starts_with('0')
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-        && suffix.parse::<u64>().is_ok()
-    {
-        format!("remote:{}:{item_id}:{suffix}", item_id.len())
-    } else {
-        format!("remote:{}:{item_id}:{raw}", item_id.len())
-    }
+    format!("remote:{}:{item_id}:{}", item_id.len(), remote_id.as_str())
 }
 
 fn remote_message(item_id: &str, thread_id: &str, c: &ReviewComment) -> CommentMessage {
     let remote_id = c.remote_id.clone();
-    let handle = c.handle.clone().or_else(|| {
-        remote_id
-            .as_ref()
-            .map(|id| crate::RemoteHandle::new(id.as_str()))
-    });
+    let handle = c.handle.clone();
     CommentMessage {
         id: comment_row_id(item_id, remote_id.as_ref(), c.id),
         thread_id: thread_id.to_string(),
@@ -1424,6 +1442,7 @@ mod tests {
             id,
             remote_id: Some(crate::RemoteId::new(format!("test:rc:{id}"))),
             handle: Some(crate::RemoteHandle::new(format!("PRRC_{id}"))),
+            reply_handle: None,
             pull_request_review_id: Some(9),
             in_reply_to_id: reply_to,
             user: format!("u{id}"),
@@ -1456,18 +1475,23 @@ mod tests {
     }
 
     #[test]
-    fn remote_row_id_is_byte_identical_for_numeric_ids() {
+    fn a_remote_row_is_keyed_by_its_item_and_its_whole_remote_id() {
         assert_eq!(
             remote_row_id("w", &crate::RemoteId::new("test:rc:42")),
-            "remote:1:w:42"
+            "remote:1:w:test:rc:42"
         );
         assert_eq!(
             remote_row_id("item-1", &crate::RemoteId::new("forge:note:99")),
-            "remote:6:item-1:99"
+            "remote:6:item-1:forge:note:99"
         );
         assert_eq!(
             remote_row_id("w", &crate::RemoteId::new("forge:opaque:abc-1")),
             "remote:1:w:forge:opaque:abc-1"
+        );
+        // Two kinds of comment a forge numbers apart keep apart.
+        assert_ne!(
+            remote_row_id("w", &crate::RemoteId::new("test:rc:42")),
+            remote_row_id("w", &crate::RemoteId::new("test:ic:42"))
         );
     }
 
@@ -1483,7 +1507,7 @@ mod tests {
         let ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["remote:1:w:7", "remote:1:w:1"],
+            vec!["remote:1:w:test:rc:7", "remote:1:w:test:rc:1"],
             "threads sort by their root's time"
         );
         let first = &threads[1];
@@ -1501,11 +1525,15 @@ mod tests {
         let messages: Vec<_> = first.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             messages,
-            vec!["remote:1:w:1", "remote:1:w:2", "remote:1:w:3"]
+            vec![
+                "remote:1:w:test:rc:1",
+                "remote:1:w:test:rc:2",
+                "remote:1:w:test:rc:3"
+            ]
         );
         let root = &first.messages[0];
         assert_eq!(root.author, Author::RemoteUser("u1".into()));
-        assert_eq!(root.thread_id, "remote:1:w:1");
+        assert_eq!(root.thread_id, "remote:1:w:test:rc:1");
         assert_eq!(
             root.remote_id.as_ref().map(crate::RemoteId::as_str),
             Some("test:rc:1")
@@ -1520,7 +1548,7 @@ mod tests {
         );
         assert_eq!(root.diff_hunk.as_deref(), Some("@@ -40,3 +40,3 @@"));
         assert!(root.from_github() && !root.is_draft() && !root.is_private());
-        assert_eq!(first.messages[2].thread_id, "remote:1:w:1");
+        assert_eq!(first.messages[2].thread_id, "remote:1:w:test:rc:1");
         assert!(first.is_github_bound() && first.has_github_message());
         assert_eq!(threads[0].messages.len(), 1);
     }
@@ -1547,7 +1575,7 @@ mod tests {
         }];
         let threads = review_threads_of(&d, "w", "");
         assert_eq!(threads.len(), 1);
-        assert_eq!(threads[0].id, "remote:1:w:1");
+        assert_eq!(threads[0].id, "remote:1:w:test:rc:1");
     }
 
     #[test]
@@ -1651,6 +1679,97 @@ mod tests {
         assert!(!threads[1].resolvable(), "GitHub does not let the reader");
     }
 
+    /// A thread and its comments are acted on only by handles their forge
+    /// names, never by their ids: a reply goes by the thread's state's
+    /// handle, else by what its first comment names for one, else by
+    /// nothing until a read gives one. A comment read without a handle has
+    /// none, as does a conversation thread whose state names none.
+    #[test]
+    fn a_thread_and_its_comments_take_only_the_handles_their_forge_names() {
+        let reply_handle = |threads: &[CommentThread]| {
+            threads[0]
+                .remote
+                .as_ref()
+                .and_then(|r| r.reply_handle.as_ref())
+                .map(|h| h.as_str().to_owned())
+        };
+        let mut root = comment(1, None, "2026-09-16T11:38:00Z");
+        root.handle = None;
+        let threads = review_threads_of(&discussion(vec![root.clone()]), "w", "");
+        assert_eq!(reply_handle(&threads), None);
+        assert_eq!(threads[0].messages[0].handle, None);
+
+        root.reply_handle = Some(crate::RemoteHandle::new("test:reply:1"));
+        let mut d = discussion(vec![root]);
+        let threads = review_threads_of(&d, "w", "");
+        assert_eq!(reply_handle(&threads).as_deref(), Some("test:reply:1"));
+        assert_eq!(
+            threads[0]
+                .remote
+                .as_ref()
+                .and_then(|r| r.remote_state.as_ref()),
+            None,
+            "a handle on the root says nothing of the thread's state"
+        );
+
+        d.review_threads = vec![crate::discussion::ReviewThreadState {
+            remote_id: Some(crate::RemoteId::new("test:rc:1")),
+            handle: Some(crate::RemoteHandle::new("PRRT_1")),
+            root_comment_id: 1,
+            note_ids: Vec::new(),
+            resolved: false,
+            outdated: false,
+            can_resolve: true,
+        }];
+        let threads = review_threads_of(&d, "w", "");
+        assert_eq!(reply_handle(&threads).as_deref(), Some("PRRT_1"));
+
+        // A conversation thread, as GitLab's, whose state names no handle.
+        let mut note = crate::discussion::IssueComment {
+            id: 5,
+            remote_id: Some(crate::RemoteId::new("test:note:5")),
+            handle: None,
+            user: "u5".into(),
+            user_avatar_url: String::new(),
+            body: "a note".into(),
+            created_at: at("2026-09-16T11:40:00Z"),
+            updated_at: None,
+            html_url: String::new(),
+            reactions: Reactions::default(),
+            viewer_can_delete: false,
+            viewer_can_update: false,
+        };
+        let conversation = Discussion {
+            comments: vec![note.clone()],
+            review_threads: vec![crate::discussion::ReviewThreadState {
+                remote_id: Some(crate::RemoteId::new("test:note:5")),
+                handle: None,
+                root_comment_id: 5,
+                note_ids: vec![5],
+                resolved: false,
+                outdated: false,
+                can_resolve: true,
+            }],
+            ..Discussion::default()
+        };
+        let threads = review_threads_of(&conversation, "w", "");
+        assert_eq!(reply_handle(&threads), None);
+        assert_eq!(threads[0].messages[0].handle, None);
+        note.handle = Some(crate::RemoteHandle::new("test:note:5"));
+        let conversation = Discussion {
+            comments: vec![note],
+            ..conversation
+        };
+        let threads = review_threads_of(&conversation, "w", "");
+        assert_eq!(
+            threads[0].messages[0]
+                .handle
+                .as_ref()
+                .map(crate::RemoteHandle::as_str),
+            Some("test:note:5")
+        );
+    }
+
     #[test]
     fn a_thread_github_said_nothing_about_cannot_be_resolved() {
         let threads = review_threads_of(
@@ -1679,13 +1798,60 @@ mod tests {
         t.remote = Some(RemoteThread {
             id: crate::RemoteId::new("test:rc:3"),
             root_comment_id: crate::RemoteId::new("test:rc:3"),
-            reply_handle: crate::RemoteHandle::new("test:rc:3"),
+            reply_handle: Some(crate::RemoteHandle::new("test:rc:3")),
             remote_state: None,
         });
         assert!(
             !t.resolvable(),
             "on GitHub, and GitHub has not said the reader may"
         );
+    }
+
+    /// A thread the forge lets the reader resolve, kept without the handle
+    /// to resolve it by, is offered all the same: the engine reads the item
+    /// again for one. One the forge said nothing about, or said no to, is not.
+    #[test]
+    fn a_thread_kept_without_its_resolve_handle_may_still_be_resolved() {
+        let mut t = thread_of(Vec::new());
+        assert!(t.may_resolve(), "Perch's own");
+        assert!(!t.lacks_resolve_handle(), "Perch's own needs none");
+        let state = |can_resolve: bool| ThreadRemoteState {
+            resolve_handle: None,
+            outdated: false,
+            resolved: false,
+            can_resolve,
+        };
+        t.remote = Some(RemoteThread {
+            id: crate::RemoteId::new("test:rc:3"),
+            root_comment_id: crate::RemoteId::new("test:rc:3"),
+            reply_handle: None,
+            remote_state: Some(state(true)),
+        });
+        t.can_resolve = true;
+        assert!(!t.resolvable(), "nothing to resolve it by yet");
+        assert!(t.may_resolve());
+        assert!(t.lacks_resolve_handle());
+        assert_eq!(t.resolve_handle(), None);
+        t.remote
+            .as_mut()
+            .unwrap()
+            .remote_state
+            .as_mut()
+            .unwrap()
+            .resolve_handle = Some(crate::RemoteHandle::new("test:thread:3"));
+        assert_eq!(
+            t.resolve_handle(),
+            Some(&crate::RemoteHandle::new("test:thread:3"))
+        );
+        assert!(t.resolvable() && t.may_resolve() && !t.lacks_resolve_handle());
+        t.can_resolve = false;
+        t.remote.as_mut().unwrap().remote_state = Some(state(false));
+        assert!(!t.may_resolve(), "the forge says the reader may not");
+        assert!(!t.lacks_resolve_handle(), "nor is it read again for one");
+        t.can_resolve = true;
+        t.remote.as_mut().unwrap().remote_state = None;
+        assert!(!t.may_resolve(), "the forge said nothing");
+        assert!(t.lacks_resolve_handle(), "read again, it may say");
     }
 
     #[test]

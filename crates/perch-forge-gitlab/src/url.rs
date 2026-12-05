@@ -68,7 +68,19 @@ impl GitLabUrls {
 
     pub fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
         let url = perch_forge::web::browser_url(raw)?;
-        perch_forge::web::dialect(ForgeKind::GitLab).parse_web_url(&self.remote, &url)
+        let subject =
+            perch_forge::web::dialect(ForgeKind::GitLab).parse_web_url(&self.remote, &url)?;
+        // A note's link names it by `note_N`.
+        let comment_id = url
+            .fragment()
+            .and_then(|f| f.strip_prefix("note_"))
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|id| *id > 0)
+            .map(|id| perch_core::RemoteId::new(format!("gl:note:{id}")));
+        Some(ParsedForgeUrl {
+            subject,
+            comment_id,
+        })
     }
 }
 

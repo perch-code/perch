@@ -140,10 +140,7 @@ impl ForgeHosts {
     pub fn subject(&self, text: &str) -> Option<(ForgeKind, SubjectKey)> {
         let url = perch_forge::web::browser_url(text)?;
         let (kind, endpoint) = self.endpoint(&url)?;
-        Some((
-            kind,
-            perch_forge::web::subject(endpoint, kind, &url)?.subject,
-        ))
+        Some((kind, perch_forge::web::subject(endpoint, kind, &url)?))
     }
 
     pub fn preview(&self, text: &str) -> Option<Target> {

@@ -71,7 +71,15 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// `Draft.in_reply_to` is `Option<RemoteId>`, `Thread.forge` is `ForgeId`, `RawCommentRef`
 /// carries an opaque `handle`, and `Issue.html_url` / `Thread.check_verdict` are additive
 /// optional fields.
-pub const PROTOCOL: u32 = 25;
+/// 26: comments, reviews, threads and descriptions are named by their `RemoteId`, never by
+/// their handle: `Command::{SetReaction,UpdateRemoteComment,DeleteRemoteComment}` and
+/// `Event::{ReactionsUpdated,ReactionFailed}` carry `target: RemoteId` in place of `node_id`,
+/// discussion rows are keyed and matched by `RemoteId` alone, `Issue` gains `remote_id` and
+/// drops `node_id` for `handle`, `Command::PlusOneFeedback` / `SimilarIssue` carry the issue's
+/// `RemoteId` and `RemoteHandle`, `RemoteThread.reply_handle` is optional, absent for a thread
+/// kept without one, `ReviewComment` gains an optional `reply_handle`, and `RawCommentRef` is
+/// gone.
+pub const PROTOCOL: u32 = 26;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

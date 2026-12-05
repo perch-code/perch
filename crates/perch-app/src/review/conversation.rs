@@ -156,7 +156,7 @@ impl Held {
             let c = c.as_ref()?;
             match (&c.thread_id, &c.editing) {
                 (Some(thread), _) => Some(Held::Thread(thread.clone())),
-                (None, Some(node)) => Some(Held::Edit(node.clone())),
+                (None, Some(target)) => Some(Held::Edit(target.clone())),
                 (None, None) => None,
             }
         })
@@ -165,8 +165,8 @@ impl Held {
     fn is(&self, card: &Card) -> bool {
         match (self, card) {
             (Held::Thread(id), Card::Thread(thread)) => thread.id == *id,
-            (Held::Edit(node), Card::Comment(comment)) => comment.matches_target(node),
-            (Held::Edit(node), Card::Review { review }) => review.matches_target(node),
+            (Held::Edit(target), Card::Comment(comment)) => comment.matches_target(target),
+            (Held::Edit(target), Card::Review { review }) => review.matches_target(target),
             _ => false,
         }
     }
@@ -778,7 +778,7 @@ fn card_view(
         // not repeated under the description.
         Card::Description {
             body,
-            node_id,
+            target,
             editable,
             ..
         } => cards::description_card(
@@ -786,7 +786,7 @@ fn card_view(
             state,
             backend,
             body,
-            node_id,
+            target,
             editable,
             unfolded.description,
         )
@@ -949,6 +949,7 @@ mod tests {
         let line = |id: u64, reply_to: Option<u64>, when: &str, body: &str| ReviewComment {
             remote_id: None,
             handle: None,
+            reply_handle: None,
             reactions: Default::default(),
             id,
             pull_request_review_id: Some(9),
@@ -1198,7 +1199,7 @@ mod tests {
     #[test]
     fn an_open_comment_gains_and_loses_the_hover_reaction_picker_with_its_forge() {
         let mut discussion = discussion();
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         let (mut harness, app, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
         let visible = |h: &HeadlessHarness| {
             find(h.root_id(), "card:comment")
@@ -1233,14 +1234,14 @@ mod tests {
     /// The reactions on a comment are pills under it, one a kind, and a
     /// click on one toggles it where it is and asks the backend; a second
     /// click waits for the answer. An entry nobody reacted to has no row,
-    /// and one an older build kept without a node id has no picker.
+    /// and one an older build kept without a `RemoteId` has no picker.
     #[test]
     fn a_reaction_pill_toggles_where_it_is_and_asks_the_backend() {
         use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.remote_id = Some(perch_core::RemoteId::new("PR_57"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         discussion.comments[0].reactions = Reactions {
             groups: vec![
                 ReactionGroup {
@@ -1266,7 +1267,7 @@ mod tests {
 
         // The pills, and the picker at their end; the description, with
         // nothing on it, has the row hidden; the review, kept without a
-        // node id, has no picker at all.
+        // `RemoteId`, has no picker at all.
         let pill = |harness: &HeadlessHarness, kind: ReactionKind| {
             let id = find(comment, &format!("reaction:{kind:?}"))
                 .unwrap_or_else(|| panic!("no {kind:?} pill"));
@@ -1305,8 +1306,8 @@ mod tests {
         harness.click(c.x, c.y);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::SetReaction { item_id, node_id, kind: ReactionKind::ThumbsUp, add: true })
-                if item_id == "wt" && node_id == "IC_1"
+            Ok(crate::backend::Command::SetReaction { item_id, target, kind: ReactionKind::ThumbsUp, add: true })
+                if item_id == "wt" && target.as_str() == "IC_1"
         ));
         assert!(state
             .reactions_of("IC_1")
@@ -1327,7 +1328,7 @@ mod tests {
         app.apply_with_review(
             crate::backend::Event::ReactionsUpdated {
                 item_id: "wt".into(),
-                node_id: "IC_1".into(),
+                target: perch_core::RemoteId::new("IC_1"),
                 kind: ReactionKind::ThumbsUp,
                 reactions: Reactions {
                     groups: vec![ReactionGroup {
@@ -1371,7 +1372,7 @@ mod tests {
         use perch_core::{ReactionGroup, ReactionKind, Reactions};
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         discussion.comments[0].reactions = Reactions {
             groups: vec![
                 ReactionGroup {
@@ -2615,7 +2616,7 @@ mod tests {
         }
         let id = long_comment_at(1);
         let edited = discussion.comments.iter_mut().find(|c| c.id == id).unwrap();
-        edited.handle = Some(perch_core::RemoteHandle::new("IC_EDIT"));
+        edited.remote_id = Some(perch_core::RemoteId::new("IC_EDIT"));
         edited.viewer_can_update = true;
         let (mut harness, app, state) = short_harness(discussion.clone(), 600.0);
         settle(&mut harness);
@@ -3306,7 +3307,11 @@ mod tests {
         open.state = "open".into();
         open.merged = false;
         state.pull_request.set(Some(Arc::new(open)));
-        let discussion = discussion();
+        // Named as a read names them.
+        let mut discussion = discussion();
+        for comment in &mut discussion.review_comments {
+            comment.remote_id = Some(perch_core::RemoteId::new(format!("gh:rc:{}", comment.id)));
+        }
         let mut github =
             perch_core::comments::project_review_threads(&discussion, "wt", "h", |_, _| None);
         assert_eq!(github.len(), 1);
@@ -3439,7 +3444,7 @@ mod tests {
     fn delete_asks_then_leaves_a_line_where_the_comment_was() {
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         discussion.comments[0].user = "kvnloo".into();
         discussion.comments[0].viewer_can_delete = true;
         let (mut harness, app, state) = app_harness_on(backend, discussion);
@@ -3462,8 +3467,8 @@ mod tests {
         click_on(&mut harness, delete);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::DeleteRemoteComment { item_id, node_id, place: perch_core::CommentPlace::Conversation })
-                if item_id == "wt" && node_id == "IC_1"
+            Ok(crate::backend::Command::DeleteRemoteComment { item_id, target, place: perch_core::CommentPlace::Conversation })
+                if item_id == "wt" && target.as_str() == "IC_1"
         ));
         let root = harness.root_id();
         assert!(find(root, "card:comment").is_none(), "the comment is gone");
@@ -3493,7 +3498,7 @@ mod tests {
         use crate::review::model::Destination;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
         let comment = find(harness.root_id(), "card:comment").unwrap();
@@ -3538,8 +3543,8 @@ mod tests {
         click_on(&mut harness, send);
         assert!(matches!(
             commands.try_recv(),
-            Ok(crate::backend::Command::UpdateRemoteComment { item_id, node_id, place: perch_core::CommentPlace::Conversation, body })
-                if item_id == "wt" && node_id == "IC_1" && body == "Thanks a lot"
+            Ok(crate::backend::Command::UpdateRemoteComment { item_id, target, place: perch_core::CommentPlace::Conversation, body })
+                if item_id == "wt" && target.as_str() == "IC_1" && body == "Thanks a lot"
         ));
         assert!(state.composer.get().is_none(), "the edit closed");
         let kept = state.discussion.get().unwrap();
@@ -3573,9 +3578,9 @@ mod tests {
         use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
+        discussion.remote_id = Some(perch_core::RemoteId::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
+        discussion.reviews[0].remote_id = Some(perch_core::RemoteId::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
 
@@ -3627,12 +3632,12 @@ mod tests {
             match commands.try_recv() {
                 Ok(crate::backend::Command::UpdateRemoteComment {
                     item_id,
-                    node_id,
+                    target,
                     place: asked,
                     body,
                 }) => {
                     assert_eq!(
-                        (item_id.as_str(), node_id.as_str(), asked),
+                        (item_id.as_str(), target.as_str(), asked),
                         ("wt", id, place),
                         "{name}"
                     );
@@ -3680,11 +3685,11 @@ mod tests {
         use perch_core::CommentPlace;
         let (backend, mut commands) = crate::backend::Backend::recording();
         let mut discussion = discussion();
-        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
+        discussion.remote_id = Some(perch_core::RemoteId::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
-        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
+        discussion.reviews[0].remote_id = Some(perch_core::RemoteId::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) = app_harness_on(backend, discussion);
         let mut update = |harness: &mut HeadlessHarness, name: &str, id: &str, words: &str| {
@@ -3708,12 +3713,12 @@ mod tests {
             );
             match commands.try_recv() {
                 Ok(crate::backend::Command::UpdateRemoteComment {
-                    node_id,
+                    target,
                     place,
                     body,
                     ..
                 }) => {
-                    assert_eq!(node_id, id);
+                    assert_eq!(target.as_str(), id);
                     Some((place, body))
                 }
                 _ => None,
@@ -3775,11 +3780,11 @@ mod tests {
     fn an_emptied_edit_says_what_goes_in_it() {
         use crate::review::model::Destination;
         let mut discussion = discussion();
-        discussion.handle = Some(perch_core::RemoteHandle::new("PR_57"));
+        discussion.remote_id = Some(perch_core::RemoteId::new("PR_57"));
         discussion.viewer_can_update = true;
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         discussion.comments[0].viewer_can_update = true;
-        discussion.reviews[0].handle = Some(perch_core::RemoteHandle::new("PRR_9"));
+        discussion.reviews[0].remote_id = Some(perch_core::RemoteId::new("PRR_9"));
         discussion.reviews[0].viewer_can_update = true;
         let (mut harness, _, state) =
             app_harness_on(crate::backend::Backend::detached(), discussion);
@@ -3818,7 +3823,7 @@ mod tests {
     #[test]
     fn a_comment_the_reader_may_not_edit_offers_no_edit() {
         let mut discussion = discussion();
-        discussion.comments[0].handle = Some(perch_core::RemoteHandle::new("IC_1"));
+        discussion.comments[0].remote_id = Some(perch_core::RemoteId::new("IC_1"));
         let (mut harness, _, _) = app_harness_on(crate::backend::Backend::detached(), discussion);
         let comment = find(harness.root_id(), "card:comment").unwrap();
         comment.scroll_to(None);
@@ -3892,7 +3897,7 @@ mod tests {
                 state.pull_request.set(None);
                 state.issue.set(Some(Arc::new(perch_core::Issue {
                     viewer_can_update: false,
-                    node_id: String::new(),
+                    remote_id: None,
                     handle: None,
                     reactions: Default::default(),
                     number: 43,

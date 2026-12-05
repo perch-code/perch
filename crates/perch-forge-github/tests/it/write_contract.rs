@@ -1,9 +1,12 @@
 use crate::support::rest::{self, Response};
 use perch_core::{
-    CommentKind, CommentRef, DiscussionHandle, ForgeId, ItemKind, RemoteHandle, RemoteId, RepoKey,
-    Side, SubjectKey,
+    CommentKind, CommentRef, ForgeId, ItemKind, RemoteHandle, RemoteId, RepoKey, Side, SubjectKey,
+    ThreadRef,
 };
-use perch_forge::{DiffAnchor, Forge, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
+use perch_forge::{
+    DiffAnchor, Forge, InlineCommentDraft, PostedCommentData, ReviewSubmission, ReviewVerdict,
+    ThreadResolutionForge,
+};
 use perch_forge_github::{GitHub, GitHubForge};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -142,6 +145,9 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
                 let answer = if query.contains("reviewThreads") {
                     json!({"repository":{"pull_request":{"review_threads":{"nodes":[{"id":"PRRT_4","comments":{"nodes":[{"database_id":12}]}},
                         {"id":"PRRT_surviving","comments":{"nodes":[{"database_id":40}]}}],"page_info":{"has_next_page":false}}}}})
+                } else if query.contains("unresolveReviewThread") {
+                    assert_eq!(vars["thread"], "PRRT_4");
+                    json!({"unresolveReviewThread":{"thread":{"isResolved":false}}})
                 } else if query.contains("resolveReviewThread") {
                     assert_eq!(vars["thread"], "PRRT_4");
                     json!({"resolveReviewThread":{"thread":{"isResolved":true}}})
@@ -151,8 +157,17 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
                 } else if query.contains("deletePullRequestReviewComment") {
                     assert_eq!(vars["id"], "PRRC_24");
                     json!({"deletePullRequestReviewComment":{"clientMutationId":null}})
+                } else if query.contains("updateIssueComment") {
+                    assert_eq!(vars["id"], "IC_30");
+                    json!({"updateIssueComment":{"issueComment":{"body":vars["body"]}}})
+                } else if query.contains("deleteIssueComment") {
+                    assert_eq!(vars["id"], "IC_30");
+                    json!({"deleteIssueComment":{"clientMutationId":null}})
                 } else if query.contains("addReaction") || query.contains("removeReaction") {
-                    assert_eq!(vars["subject"], "PRRC_24");
+                    assert!(
+                        vars["subject"] == "PRRC_24" || vars["subject"] == "IC_30",
+                        "{vars}"
+                    );
                     let field = if query.contains("addReaction") {
                         "addReaction"
                     } else {
@@ -177,58 +192,50 @@ async fn github_uses_database_ids_for_replies_and_node_ids_for_graphql() {
             (40, 40, "PRRT_surviving"),
             (41, 40, "PRRT_surviving"),
         ] {
-            let handle = read
-                .comment_ref(&key(), &format!("PRRC_{id}"), CommentKind::Line)
+            let thread = read
+                .comment_ref(&key(), &format!("gh:rc:{id}"), CommentKind::Line)
                 .unwrap()
-                .discussion
+                .thread
                 .unwrap();
-            assert_eq!(handle.root_comment_id, Some(root));
-            assert_eq!(
-                handle.discussion_id,
-                Some(RemoteId::new(format!("gh:rc:{root}")))
-            );
-            assert_eq!(handle.handle, Some(RemoteHandle::new(node)));
+            assert_eq!(thread.id, RemoteId::new(format!("gh:rc:{root}")));
+            assert_eq!(thread.handle, RemoteHandle::new(node));
         }
     };
     check_parents(&read);
     let expected = read
-        .comment_ref(&key(), "PRRC_12", CommentKind::Line)
+        .comment_ref(&key(), "gh:rc:12", CommentKind::Line)
         .unwrap();
-    assert_eq!(expected.comment_id.as_str(), "gh:rc:12");
+    assert_eq!(expected.id.as_str(), "gh:rc:12");
+    assert_eq!(expected.handle, RemoteHandle::new("PRRC_12"));
+    // A row is named by its `RemoteId`; its node id names nothing.
+    assert_eq!(read.comment_ref(&key(), "PRRC_12", CommentKind::Line), None);
     assert_eq!(
-        read.comment_ref(&key(), "gh:rc:12", CommentKind::Line),
-        Some(expected.clone())
-    );
-    assert_eq!(
-        read.comment_ref(&key(), "PR_9", CommentKind::PullRequestBody)
-            .unwrap()
-            .comment_id
-            .as_str(),
-        "gh:body"
+        read.comment_ref(&key(), "PR_9", CommentKind::PullRequestBody),
+        None
     );
     let mut other = key();
     other.number += 1;
     assert_eq!(
-        read.comment_ref(&key(), "PRRC_12", CommentKind::Line)
+        read.comment_ref(&key(), "gh:rc:12", CommentKind::Line)
             .unwrap()
-            .discussion
+            .thread
             .unwrap()
             .handle,
-        Some(RemoteHandle::new("PRRT_4"))
+        RemoteHandle::new("PRRT_4")
     );
     read.review_comments[0].line = None;
     read.review_comments[0].original_line = None;
     assert_eq!(
-        read.comment_ref(&key(), "PRRC_12", CommentKind::Line)
+        read.comment_ref(&key(), "gh:rc:12", CommentKind::Line)
             .unwrap()
             .kind,
         CommentKind::FileComment
     );
     let pr_body = read
-        .comment_ref(&key(), "PR_9", CommentKind::PullRequestBody)
+        .comment_ref(&key(), "gh:body", CommentKind::PullRequestBody)
         .unwrap();
-    assert_eq!(pr_body.comment_id.as_str(), "gh:body");
-    assert_eq!(pr_body.handle, Some(RemoteHandle::new("PR_9")));
+    assert_eq!(pr_body.id.as_str(), "gh:body");
+    assert_eq!(pr_body.handle, RemoteHandle::new("PR_9"));
 }
 
 #[tokio::test]
@@ -286,11 +293,10 @@ async fn a_rest_only_comment_is_resolved_before_a_node_mutation() {
     ]);
     let target = CommentRef {
         subject: key(),
-        discussion: None,
-        comment_id: RemoteId::new("gh:rest:3"),
-        handle: None,
-        native_id: Some(3),
         kind: CommentKind::Conversation,
+        id: RemoteId::new("gh:rest:3"),
+        handle: RemoteHandle::new("gh:rest:3"),
+        thread: None,
     };
     forge(&base).delete_comment(&target).await.unwrap();
     let requests = requests.lock().unwrap();
@@ -298,6 +304,33 @@ async fn a_rest_only_comment_is_resolved_before_a_node_mutation() {
     assert_eq!(
         serde_json::from_str::<Value>(&requests[1].body).unwrap()["variables"]["id"],
         "IC_3"
+    );
+}
+
+/// A comment on a whole file shares the review comments' REST IDs, so a row
+/// kept without its node acts by the `gh:rc:` ID that stands in for it.
+#[tokio::test]
+async fn a_file_comment_named_by_its_review_comment_id_acts() {
+    let (base, requests) = rest::spawn(vec![
+        Response::new("200 OK", r#"{"id":5,"node_id":"PRRC_5"}"#),
+        Response::new(
+            "200 OK",
+            r#"{"data":{"deletePullRequestReviewComment":{}}}"#,
+        ),
+    ]);
+    let target = CommentRef {
+        subject: key(),
+        kind: CommentKind::FileComment,
+        id: RemoteId::new("gh:rc:5"),
+        handle: RemoteHandle::new("gh:rc:5"),
+        thread: None,
+    };
+    forge(&base).delete_comment(&target).await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[0].path, "/repos/octo/perch/pulls/comments/5");
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].body).unwrap()["variables"]["id"],
+        "PRRC_5"
     );
 }
 
@@ -314,19 +347,18 @@ async fn single_id_threads_resolve_the_missing_identity_in_the_same_pull() {
         Response::new("201 Created", comment(15, "reply").to_string()),
     ]);
     let forge = forge(&base);
-    let mut thread = DiscussionHandle {
+    let mut thread = ThreadRef {
         subject: key(),
-        discussion_id: Some(RemoteId::new("gh:rc:3")),
-        root_comment_id: None,
-        handle: Some(RemoteHandle::new("gh:rc:3")),
+        id: RemoteId::new("gh:rc:3"),
+        handle: RemoteHandle::new("gh:rc:3"),
     };
     assert!(forge.set_discussion_resolved(&thread, true).await.unwrap());
-    thread.handle = Some(RemoteHandle::new("PRRT_9"));
-    thread.discussion_id = Some(RemoteId::new("gh:node:PRRT_9"));
+    thread.handle = RemoteHandle::new("PRRT_9");
+    thread.id = RemoteId::new("gh:node:PRRT_9");
     let posted = forge.reply_to_discussion(&thread, "reply").await.unwrap();
     assert_eq!(
-        posted.target.discussion.as_ref().unwrap().root_comment_id,
-        Some(3)
+        posted.target.thread.as_ref().unwrap().id,
+        RemoteId::new("gh:rc:3")
     );
     let requests = requests.lock().unwrap();
     assert_eq!(
@@ -356,10 +388,19 @@ async fn partial_creation_responses_preserve_the_remote_receipts() {
         .create_conversation_comment(&key(), "draft")
         .await
         .unwrap();
-    assert_eq!(posted.target.comment_id.as_str(), "gh:ic:17");
-    assert_eq!(posted.target.native_id, Some(17));
+    assert_eq!(posted.target.id.as_str(), "gh:ic:17");
+    assert_eq!(posted.target.handle.as_str(), "gh:ic:17");
     assert_eq!(posted.body, "draft");
-    assert!(posted.data.is_none());
+    // The receipt is kept as the conversation row it created, under its own
+    // number, so no caller has to invent one.
+    let Some(PostedCommentData::Conversation(row)) = &posted.data else {
+        panic!("a conversation receipt must return its row")
+    };
+    assert_eq!(row.id, 17);
+    assert_eq!(row.remote_id, Some(RemoteId::new("gh:ic:17")));
+    assert_eq!(row.handle, None);
+    assert_eq!(row.body, "draft");
+    assert_eq!(row.html_url, "https://ghe.example/x#issuecomment-17");
     let posted = forge
         .create_inline_comment(
             &key(),
@@ -370,8 +411,8 @@ async fn partial_creation_responses_preserve_the_remote_receipts() {
         )
         .await
         .unwrap();
-    assert_eq!(posted.target.comment_id.as_str(), "gh:rc:18");
-    assert_eq!(posted.target.discussion.unwrap().root_comment_id, Some(18));
+    assert_eq!(posted.target.id.as_str(), "gh:rc:18");
+    assert_eq!(posted.target.thread.unwrap().id, RemoteId::new("gh:rc:18"));
     assert_eq!(posted.body, "as stored");
     assert!(posted.data.is_none());
     assert_eq!(requests.lock().unwrap().len(), 2);
@@ -405,11 +446,10 @@ async fn a_rest_comment_must_belong_to_the_requested_repository_and_subject_befo
         let (base, requests) = rest::spawn(vec![Response::new("200 OK", body.to_string())]);
         let target = CommentRef {
             subject: key(),
-            discussion: None,
-            comment_id: RemoteId::new("gh:rest:3"),
-            handle: None,
-            native_id: Some(3),
             kind,
+            id: RemoteId::new("gh:rest:3"),
+            handle: RemoteHandle::new("gh:rest:3"),
+            thread: None,
         };
         let error = forge(&base).delete_comment(&target).await.unwrap_err();
         assert!(error.to_string().contains("another subject"), "{error}");
@@ -428,11 +468,10 @@ async fn a_rest_comment_must_belong_to_the_requested_repository_and_subject_befo
     ]);
     let target = CommentRef {
         subject: key(),
-        discussion: None,
-        comment_id: RemoteId::new("gh:rest:3"),
-        handle: None,
-        native_id: Some(3),
         kind: CommentKind::Line,
+        id: RemoteId::new("gh:rest:3"),
+        handle: RemoteHandle::new("gh:rest:3"),
+        thread: None,
     };
     forge(&base).delete_comment(&target).await.unwrap();
     assert_eq!(requests.lock().unwrap().len(), 2);

@@ -22,13 +22,13 @@ pub use perch_engine::review::timeline::{count_of, short_sha};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Card {
     /// The pull request's or issue's own text. Always first; who opened it
-    /// is the summary's Author row. `node_id` is what reactions on it are
-    /// left by; empty when the pull request's discussion has not landed, or
-    /// an older build kept it.
+    /// is the summary's Author row. `target` is the description's
+    /// `RemoteId`, which reactions on it and an edit of it are named by;
+    /// empty when the pull request's discussion has not landed.
     Description {
         at: Option<Timestamp>,
         body: String,
-        node_id: String,
+        target: String,
         editable: bool,
     },
     Comment(IssueComment),
@@ -335,12 +335,6 @@ fn cut(line: &str) -> String {
     line.chars().take(FIRST_LINE_CHARS).collect()
 }
 
-/// A comment's opaque handle or qualified remote ID, excluding empty strings
-/// and bare numeric database IDs.
-fn comment_node(identity: &str) -> Option<&str> {
-    (!identity.is_empty() && !identity.bytes().all(|b| b.is_ascii_digit())).then_some(identity)
-}
-
 /// The cards for one item, sorted. A pull request's description comes
 /// from the discussion when there is one, else from the pull request alone
 /// with no body; an issue's from the issue, with its comments and the
@@ -360,7 +354,7 @@ pub fn timeline<'a>(
         (Some(_), _) => cards.push(Card::Description {
             at: discussion.and_then(|d| d.opened_at),
             body: discussion.map(|d| d.body.clone()).unwrap_or_default(),
-            node_id: discussion
+            target: discussion
                 .and_then(Discussion::target_key)
                 .map(str::to_owned)
                 .unwrap_or_default(),
@@ -369,47 +363,25 @@ pub fn timeline<'a>(
         (None, Some((issue, _, _))) => cards.push(Card::Description {
             at: issue.created_at,
             body: issue.body.clone(),
-            node_id: issue
-                .handle
-                .as_ref()
-                .map(|h| h.as_str().to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| issue.node_id.clone()),
+            target: issue.target_key().map(str::to_owned).unwrap_or_default(),
             editable: issue.viewer_can_update,
         }),
         (None, None) => {}
     }
 
-    let mut threaded_nodes = std::collections::HashSet::new();
+    // A remote note a thread shows is not shown again on its own: the
+    // two are the same row when they have the same `RemoteId`.
+    let mut threaded = std::collections::HashSet::new();
     for thread in threads {
         for message in &thread.messages {
             if message.origin == perch_core::ThreadOrigin::Remote {
-                threaded_nodes.extend(
-                    message
-                        .handle
-                        .as_ref()
-                        .and_then(|h| comment_node(h.as_str())),
-                );
-                threaded_nodes.extend(
-                    message
-                        .remote_id
-                        .as_ref()
-                        .and_then(|id| comment_node(id.as_str())),
-                );
+                threaded.extend(message.remote_id.clone().filter(|id| !id.is_empty()));
             }
         }
         cards.push(Card::Thread(thread.clone()));
     }
-    let unthreaded = |c: &&IssueComment| {
-        ![
-            c.handle.as_ref().map(perch_core::RemoteHandle::as_str),
-            c.remote_id.as_ref().map(perch_core::RemoteId::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(comment_node)
-        .any(|node| threaded_nodes.contains(node))
-    };
+    let unthreaded =
+        |c: &&IssueComment| c.remote_id.as_ref().is_none_or(|id| !threaded.contains(id));
     if let Some(d) = discussion {
         cards.extend(
             d.comments
@@ -538,7 +510,7 @@ pub(crate) mod tests {
     fn issue() -> Issue {
         Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 42,
@@ -617,6 +589,7 @@ pub(crate) mod tests {
         ReviewComment {
             remote_id: None,
             handle: None,
+            reply_handle: None,
             reactions: Default::default(),
             id,
             pull_request_review_id: review,
@@ -741,7 +714,7 @@ pub(crate) mod tests {
         t.remote = Some(perch_core::RemoteThread {
             id: perch_core::RemoteId::new("gh:rc:31"),
             root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
-            reply_handle: perch_core::RemoteHandle::new("gh:rc:31"),
+            reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:31")),
             remote_state: None,
         });
         t.messages[0].origin = ThreadOrigin::Remote;
@@ -783,7 +756,7 @@ pub(crate) mod tests {
             (32, "", "legacy comment with no node"),
         ] {
             let mut note = comment(id, when, body);
-            note.handle = (!node.is_empty()).then(|| perch_core::RemoteHandle::new(node));
+            note.remote_id = (!node.is_empty()).then(|| perch_core::RemoteId::new(node));
             d.comments.push(note);
         }
         let threads = [thread];
@@ -813,18 +786,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// A comment a remote thread shows is the same row when it has the same
+    /// `RemoteId`; a shared handle makes nothing the same.
     #[test]
-    fn remote_comment_matching_handle_or_id_deduplicates_without_stripping() {
+    fn a_remote_comment_a_thread_shows_is_matched_by_its_remote_id_alone() {
         let when = "2026-09-16T11:00:00Z";
         let mut t = thread("legacy", when, when, "conversation");
         t.messages[0].origin = ThreadOrigin::Remote;
+        t.messages[0].remote_id = Some(perch_core::RemoteId::new("test:ic:32"));
         t.messages[0].handle = Some(perch_core::RemoteHandle::new("IC_32"));
         let mut d = discussion(vec![], vec![]);
-        let mut unstripped = comment(32, when, "not stripped");
-        unstripped.handle = Some(perch_core::RemoteHandle::new("gh:node:IC_32"));
-        d.comments.push(unstripped);
+        let mut same_handle = comment(32, when, "the same handle");
+        same_handle.remote_id = Some(perch_core::RemoteId::new("test:other:32"));
+        same_handle.handle = Some(perch_core::RemoteHandle::new("IC_32"));
+        d.comments.push(same_handle);
         let mut matched = comment(33, when, "conversation");
-        matched.handle = Some(perch_core::RemoteHandle::new("IC_32"));
+        matched.remote_id = Some(perch_core::RemoteId::new("test:ic:32"));
         d.comments.push(matched);
         assert_eq!(
             kinds(&timeline(Some(&pull()), Some(&d), None, &[], &[t])),
@@ -881,7 +858,13 @@ pub(crate) mod tests {
 
     #[test]
     fn an_issue_has_a_description_comments_threads_and_its_own_events() {
-        let issue = issue();
+        // Named apart from its node, as the description's reactions and an
+        // edit of it are.
+        let issue = Issue {
+            remote_id: Some(perch_core::RemoteId::new("test:issue-body")),
+            handle: Some(perch_core::RemoteHandle::new("I_42")),
+            ..issue()
+        };
         let comments = vec![comment(1, "2026-09-15T10:00:00Z", "Seen it too.")];
         let t = thread(
             "t1",
@@ -911,13 +894,17 @@ pub(crate) mod tests {
         let cards = timeline(None, None, Some((&issue, &comments, &[])), &[], &[t]);
         assert_eq!(kinds(&cards), ["description", "comment", "thread"]);
         let Card::Description {
-            at: opened, body, ..
+            at: opened,
+            body,
+            target,
+            ..
         } = &cards[0]
         else {
             panic!("{cards:?}")
         };
         assert_eq!(*opened, Some(at("2026-09-14T14:02:00Z")));
         assert_eq!(body, "The manifest can be written twice.");
+        assert_eq!(target, "test:issue-body");
     }
 
     #[test]
@@ -1246,7 +1233,7 @@ pub(crate) mod tests {
         t.remote = Some(perch_core::RemoteThread {
             id: perch_core::RemoteId::new("gh:rc:31"),
             root_comment_id: perch_core::RemoteId::new("gh:rc:31"),
-            reply_handle: perch_core::RemoteHandle::new("gh:rc:31"),
+            reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:31")),
             remote_state: None,
         });
         let mut first = t.messages.remove(0);

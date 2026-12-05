@@ -594,7 +594,7 @@ mod tests {
             remote: Some(perch_core::RemoteThread {
                 id: perch_core::RemoteId::new("gh:rc:7"),
                 root_comment_id: perch_core::RemoteId::new("gh:rc:7"),
-                reply_handle: perch_core::RemoteHandle::new("PRRT_1"),
+                reply_handle: Some(perch_core::RemoteHandle::new("PRRT_1")),
                 remote_state: Some(perch_core::ThreadRemoteState {
                     resolve_handle: Some(perch_core::RemoteHandle::new("PRRT_1")),
                     outdated: false,

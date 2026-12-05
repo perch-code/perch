@@ -12,22 +12,23 @@ mod common;
 mod datacenter;
 
 use cloud::{CloudPr, CloudUser, CloudViewerAccount};
-use common::{bb_thread, comment_number, parse_ts};
+use common::parse_ts;
 use datacenter::DcPr;
 use http::Method;
 use jiff::Timestamp;
 use perch_core::{
     ChangeRefSpec, Check, CheckKind, CheckRunState, CheckState, Checks, CommentKind, CommentRef,
-    Discussion, DiscussionHandle, ForgeConfig, ForgeId, ForgeKind, GitProtocol, IssueComment,
-    ItemKind, MentionableUser, MergeMethods, MergeResult, MergeState, MergeableState, Profile,
-    PullEvent, PullRequest, PullRequestOverview, RemoteId, RepoKey, Review, ReviewComment,
-    ReviewThreadState, SearchHit, Side, SubjectKey,
+    Discussion, ForgeConfig, ForgeId, ForgeKind, GitProtocol, IssueComment, ItemKind,
+    MentionableUser, MergeMethods, MergeState, MergeableState, Profile, PullEvent, PullRequest,
+    PullRequestOverview, RemoteId, RepoKey, Review, ReviewComment, ReviewThreadState, SearchHit,
+    Side, SubjectKey, ThreadRef,
 };
 use perch_forge::{
-    AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, CiForge, Conditional,
-    CreateChangeRequest, Forge, ForgeCapabilities, ForgeError, HttpClient, InlineCommentDraft,
-    MergeOptions, ParsedForgeUrl, PostedComment, PostedCommentData, ReviewSubmission,
-    ReviewVerdict, SubmittedReview, ViewerIdentity, WebUrlTarget,
+    AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, ChangeStateFeatures,
+    ChangeStateForge, CiForge, Conditional, CoreFeatures, CreateChangeRequest, Forge, ForgeError,
+    HttpClient, InlineCommentDraft, MergeForge, ParsedForgeUrl, PostedComment, PostedCommentData,
+    ReviewFeatures, ReviewSubmission, ReviewVerdict, SubmittedReview, ThreadResolutionForge,
+    ViewerIdentity, WebUrlTarget,
 };
 use serde::Deserialize;
 
@@ -40,6 +41,13 @@ enum Dialect {
 }
 
 /// Bitbucket Cloud or Bitbucket Data Center provider implementing `Forge`.
+///
+/// One struct serves both dialects, so what it supports is decided by the
+/// configured dialect at runtime rather than by type: `core_features`,
+/// `ChangeStateForge::features` and the optional sub-trait accessors
+/// (`change_state`, `thread_resolution`) answer for the dialect. Each method
+/// refuses what those answers rule out, so a sub-trait it implements for
+/// Cloud alone still refuses Data Center when called on the concrete type.
 pub struct BitbucketForge {
     id: ForgeId,
     dialect: Dialect,
@@ -215,17 +223,48 @@ impl Forge for BitbucketForge {
         &self.host
     }
 
-    fn additional_capabilities(&self) -> ForgeCapabilities {
+    /// One struct serves Cloud and Data Center, so what it supports is
+    /// decided by the configured dialect at runtime rather than by type.
+    fn core_features(&self) -> CoreFeatures {
         match self.dialect {
-            Dialect::Cloud => {
-                ForgeCapabilities::THREAD_RESOLUTION
-                    | ForgeCapabilities::DRAFT_TOGGLE
-                    | ForgeCapabilities::REVIEW_APPROVE
-                    | ForgeCapabilities::REVIEW_REQUEST_CHANGES
-                    | ForgeCapabilities::CHANGE_CLOSE
-                    | ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE
-            }
-            Dialect::DataCenter => ForgeCapabilities::empty(),
+            Dialect::Cloud => CoreFeatures {
+                browse_involvement: false,
+                browse_text: false,
+                browse_all_repos: false,
+                cross_repo_change_request: false,
+                author_can_update_change: true,
+                inline_multiline_comments: false,
+                suggestions: false,
+                edit_description: true,
+                edit_comments: true,
+                delete_comments: true,
+                review: ReviewFeatures {
+                    approve: true,
+                    request_changes: true,
+                    batch: false,
+                },
+            },
+            Dialect::DataCenter => CoreFeatures {
+                browse_involvement: false,
+                browse_text: false,
+                browse_all_repos: false,
+                cross_repo_change_request: false,
+                author_can_update_change: false,
+                inline_multiline_comments: false,
+                suggestions: false,
+                // Data Center versions descriptions and comments, and an edit
+                // or delete must name the version Perch last read, which it
+                // does not track.
+                edit_description: false,
+                edit_comments: false,
+                delete_comments: false,
+                // Data Center reviews post comments only; it has no verdicts.
+                review: ReviewFeatures {
+                    approve: false,
+                    request_changes: false,
+                    batch: false,
+                },
+            },
         }
     }
 
@@ -243,7 +282,12 @@ impl Forge for BitbucketForge {
 
     fn parse_web_url(&self, raw: &str) -> Option<ParsedForgeUrl> {
         let url = perch_forge::web::browser_url(raw)?;
-        perch_forge::web::dialect(self.kind()).parse_web_url(&self.urls, &url)
+        // Perch reads no comment out of a Bitbucket link.
+        let subject = perch_forge::web::dialect(self.kind()).parse_web_url(&self.urls, &url)?;
+        Some(ParsedForgeUrl {
+            subject,
+            comment_id: None,
+        })
     }
 
     fn change_ref_spec(
@@ -461,12 +505,14 @@ impl Forge for BitbucketForge {
     ) -> BoxFuture<'_, Result<PullRequest, ForgeError>> {
         Box::pin(async move {
             let url = self.pr_base_url(&req.repo)?;
-            if req.head_repo.as_ref().is_some_and(|head| head != &req.repo) {
+            if !self.core_features().cross_repo_change_request
+                && req.head_repo.as_ref().is_some_and(|head| head != &req.repo)
+            {
                 return Err(ForgeError::Unsupported(
                     "creating cross-repository Bitbucket pull requests",
                 ));
             }
-            if self.dialect == Dialect::DataCenter && req.draft {
+            if req.draft && !ChangeStateForge::features(self).draft {
                 return Err(ForgeError::Unsupported(
                     "draft Bitbucket Data Center pull requests",
                 ));
@@ -521,7 +567,7 @@ impl Forge for BitbucketForge {
                     "invalid Bitbucket pull request".into(),
                 ));
             }
-            if self.dialect == Dialect::DataCenter {
+            if !self.core_features().edit_description {
                 return Err(ForgeError::Unsupported(
                     "versioned Bitbucket Data Center description edits",
                 ));
@@ -549,75 +595,6 @@ impl Forge for BitbucketForge {
                 updated_at: answer.updated_on,
             })
         })
-    }
-
-    fn merge_change_request<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        _opts: MergeOptions,
-    ) -> BoxFuture<'a, Result<MergeResult, ForgeError>> {
-        Box::pin(async move {
-            self.repo_parts(&key.repo)?;
-            // Cloud takes no expected head. Data Center accepts a PR metadata
-            // version but does not promise that it guards the Git source ref.
-            Err(ForgeError::Unsupported("merging a verified Bitbucket head"))
-        })
-    }
-
-    fn set_change_state<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        action: ChangeStateAction,
-    ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
-        Box::pin(async move {
-            if self.dialect == Dialect::DataCenter {
-                return Err(ForgeError::Unsupported(
-                    "versioned Data Center state transitions",
-                ));
-            }
-            if matches!(action, ChangeStateAction::Reopen) {
-                return Err(ForgeError::Unsupported(
-                    "reopening a Bitbucket Cloud pull request",
-                ));
-            }
-            let url = format!("{}/decline", self.subject_url(key)?);
-            self.http.send(Method::POST, &url, None, &[]).await?;
-            Ok(None)
-        })
-    }
-
-    fn set_change_draft<'a>(
-        &'a self,
-        key: &'a SubjectKey,
-        draft: bool,
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
-        Box::pin(async move {
-            if self.dialect == Dialect::DataCenter {
-                return Err(ForgeError::Unsupported(
-                    "Bitbucket Data Center draft toggle",
-                ));
-            }
-            let url = self.subject_url(key)?;
-            let bytes = serde_json::to_vec(&serde_json::json!({ "draft": draft }))
-                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
-            self.http
-                .send(
-                    Method::PUT,
-                    &url,
-                    Some(&bytes),
-                    &[("Content-Type", "application/json")],
-                )
-                .await?;
-            Ok(())
-        })
-    }
-
-    fn set_requested_reviewers<'a>(
-        &'a self,
-        _key: &'a SubjectKey,
-        _reviewers: &'a [String],
-    ) -> BoxFuture<'a, Result<(), ForgeError>> {
-        Box::pin(async { Err(ForgeError::Unsupported("set_requested_reviewers")) })
     }
 
     fn fetch_discussion<'a>(
@@ -673,7 +650,7 @@ impl Forge for BitbucketForge {
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
             let url = format!("{}/comments", self.subject_url(key)?);
-            validate_inline_draft(&draft)?;
+            self.validate_inline_draft(&draft)?;
             let payload = match self.dialect {
                 Dialect::Cloud => {
                     let mut inline = serde_json::json!({ "path": draft.anchor.path });
@@ -727,12 +704,12 @@ impl Forge for BitbucketForge {
 
     fn reply_to_discussion<'a>(
         &'a self,
-        discussion: &'a DiscussionHandle,
+        thread: &'a ThreadRef,
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            let key = &discussion.subject;
-            let parent_id = self.discussion_root(discussion)?;
+            let key = &thread.subject;
+            let parent_id = self.discussion_root(thread)?;
             let url = format!("{}/comments", self.subject_url(key)?);
             let payload = match self.dialect {
                 Dialect::Cloud => serde_json::json!({
@@ -774,7 +751,7 @@ impl Forge for BitbucketForge {
             } else {
                 CommentKind::FileComment
             };
-            self.posted(key, val, body, kind, Some(&bb_thread(key, parent_id)), None)
+            self.posted(key, val, body, kind, Some(parent_id), None)
                 .await
         })
     }
@@ -785,38 +762,26 @@ impl Forge for BitbucketForge {
         body: &'a str,
     ) -> BoxFuture<'a, Result<PostedComment, ForgeError>> {
         Box::pin(async move {
-            if target.kind == CommentKind::PullRequestBody {
-                if target.comment_id.as_str() != format!("bb:pr:{}", target.subject.number) {
-                    return Err(ForgeError::InvalidRequest(
-                        "incorrect Bitbucket description identity".into(),
-                    ));
-                }
-                let updated = self.update_change_request(&target.subject, body).await?;
-                return Ok(PostedComment {
-                    target: target.clone(),
-                    data: None,
-                    body: updated.body,
-                    html_url: None,
-                    subject_updated_at: updated.updated_at,
-                });
+            // A description is edited through `update_change_request`.
+            // Bitbucket has no issues, and its reviews are verdicts without a
+            // summary comment. Each is a caller bug on either dialect, so it
+            // is refused before the missing Data Center feature is.
+            if matches!(
+                target.kind,
+                CommentKind::PullRequestBody | CommentKind::IssueBody | CommentKind::Review
+            ) {
+                return Err(ForgeError::InvalidRequest(
+                    "Bitbucket has no such comment to edit".into(),
+                ));
             }
-            if self.dialect == Dialect::DataCenter {
+            let subject = self.subject_url(&target.subject)?;
+            if !self.core_features().edit_comments {
                 return Err(ForgeError::Unsupported(
                     "versioned Bitbucket Data Center comment mutation",
                 ));
             }
-            let id = comment_number(&target.comment_id)?;
-            if target.native_id.is_some_and(|n| n != id)
-                || target
-                    .discussion
-                    .as_ref()
-                    .is_some_and(|d| d.subject != target.subject)
-            {
-                return Err(ForgeError::InvalidRequest(
-                    "inconsistent Bitbucket comment identity".into(),
-                ));
-            }
-            let url = format!("{}/comments/{id}", self.subject_url(&target.subject)?);
+            let id = self.target_comment(target)?;
+            let url = format!("{subject}/comments/{id}");
             let payload = serde_json::json!({"content":{"raw":body}});
             let bytes = serde_json::to_vec(&payload)
                 .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
@@ -857,50 +822,26 @@ impl Forge for BitbucketForge {
         target: &'a CommentRef,
     ) -> BoxFuture<'a, Result<(), ForgeError>> {
         Box::pin(async move {
-            if self.dialect == Dialect::DataCenter {
+            if !matches!(
+                target.kind,
+                CommentKind::Conversation | CommentKind::Line | CommentKind::FileComment
+            ) {
+                return Err(ForgeError::InvalidRequest(
+                    "only a Bitbucket comment is deleted, never a description".into(),
+                ));
+            }
+            // A comment on anything but a pull request is a caller bug on
+            // either dialect, refused before the missing Data Center feature.
+            let subject = self.subject_url(&target.subject)?;
+            if !self.core_features().delete_comments {
                 return Err(ForgeError::Unsupported(
                     "versioned Bitbucket Data Center comment mutation",
                 ));
             }
-            let id = comment_number(&target.comment_id)?;
-            if target.kind == CommentKind::PullRequestBody
-                || target.native_id.is_some_and(|n| n != id)
-                || target
-                    .discussion
-                    .as_ref()
-                    .is_some_and(|d| d.subject != target.subject)
-            {
-                return Err(ForgeError::InvalidRequest(
-                    "inconsistent Bitbucket comment identity".into(),
-                ));
-            }
-            let url = format!("{}/comments/{id}", self.subject_url(&target.subject)?);
+            let id = self.target_comment(target)?;
+            let url = format!("{subject}/comments/{id}");
             self.http.send(Method::DELETE, &url, None, &[]).await?;
             Ok(())
-        })
-    }
-
-    fn set_discussion_resolved<'a>(
-        &'a self,
-        discussion: &'a DiscussionHandle,
-        resolved: bool,
-    ) -> BoxFuture<'a, Result<bool, ForgeError>> {
-        Box::pin(async move {
-            if self.dialect == Dialect::DataCenter {
-                return Err(ForgeError::Unsupported(
-                    "Bitbucket Data Center comment resolution",
-                ));
-            }
-            let key = &discussion.subject;
-            let id = self.discussion_root(discussion)?;
-            let url = format!("{}/comments/{id}/resolve", self.subject_url(key)?);
-            let method = if resolved {
-                Method::POST
-            } else {
-                Method::DELETE
-            };
-            self.http.send(method, &url, None, &[]).await?;
-            Ok(resolved)
         })
     }
 
@@ -911,11 +852,17 @@ impl Forge for BitbucketForge {
     ) -> BoxFuture<'a, Result<SubmittedReview, ForgeError>> {
         Box::pin(async move {
             self.subject_url(key)?;
-            if self.dialect == Dialect::DataCenter && review.verdict != ReviewVerdict::Comment {
+            let verdicts = self.core_features().review;
+            let supported = match review.verdict {
+                ReviewVerdict::Comment => true,
+                ReviewVerdict::Approve => verdicts.approve,
+                ReviewVerdict::RequestChanges => verdicts.request_changes,
+            };
+            if !supported {
                 return Err(ForgeError::Unsupported("Data Center participant verdicts"));
             }
             for draft in &review.comments {
-                validate_inline_draft(draft)?;
+                self.validate_inline_draft(draft)?;
             }
             let mut submitted = SubmittedReview::default();
             let remaining = async {
@@ -959,25 +906,6 @@ impl Forge for BitbucketForge {
         })
     }
 
-    fn validate_browse(&self, query: &BrowseQuery) -> Result<(), ForgeError> {
-        if query.kind == Some(ItemKind::Issue) {
-            return Err(ForgeError::Unsupported("Bitbucket issue browse"));
-        }
-        if query.repos.is_empty() {
-            return Err(ForgeError::Unsupported(
-                "Bitbucket browse requires a repository",
-            ));
-        }
-        if query.involvement != perch_forge::Involvement::Any
-            || query.text.as_deref().is_some_and(|s| !s.trim().is_empty())
-        {
-            return Err(ForgeError::Unsupported(
-                "Bitbucket text and involvement filters",
-            ));
-        }
-        Ok(())
-    }
-
     fn browse<'a>(
         &'a self,
         query: &'a BrowseQuery,
@@ -997,15 +925,146 @@ impl Forge for BitbucketForge {
     fn ci(&self) -> Option<&dyn CiForge> {
         Some(self)
     }
+
+    /// Perch merges only the head it reviewed. Cloud's merge takes no
+    /// expected head, and Data Center accepts a pull request metadata
+    /// version but does not promise that it guards the Git source ref.
+    fn merges(&self) -> Option<&dyn MergeForge> {
+        None
+    }
+
+    /// Cloud alone, by the configured dialect as `ChangeStateForge::features`
+    /// reports it: Data Center versions a pull request's state transitions,
+    /// which Perch does not track, so it makes none.
+    fn change_state(&self) -> Option<&dyn ChangeStateForge> {
+        (ChangeStateForge::features(self) != ChangeStateFeatures::default()).then_some(self as _)
+    }
+
+    /// Cloud alone, by the configured dialect: Data Center versions its
+    /// comments, and Perch neither edits nor resolves them there.
+    fn thread_resolution(&self) -> Option<&dyn ThreadResolutionForge> {
+        match self.dialect {
+            Dialect::Cloud => Some(self),
+            Dialect::DataCenter => None,
+        }
+    }
 }
 
-fn validate_inline_draft(draft: &InlineCommentDraft) -> Result<(), ForgeError> {
-    if draft
-        .anchor
-        .start_line
-        .is_some_and(|s| Some(s) != draft.anchor.line)
-    {
-        return Err(ForgeError::Unsupported("multi-line Bitbucket comment"));
+/// Handed out by `Forge::change_state` for Cloud alone. `features` is the one
+/// place the dialect decides what it does; every method refuses what it
+/// reports false, so Data Center still refuses here if reached on the
+/// concrete type.
+impl ChangeStateForge for BitbucketForge {
+    fn features(&self) -> ChangeStateFeatures {
+        match self.dialect {
+            // Cloud's API declines a pull request but has no way to reopen one.
+            Dialect::Cloud => ChangeStateFeatures {
+                close: true,
+                reopen: false,
+                draft: true,
+            },
+            Dialect::DataCenter => ChangeStateFeatures::default(),
+        }
     }
-    Ok(())
+
+    fn set_change_state<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        action: ChangeStateAction,
+    ) -> BoxFuture<'a, Result<Option<PullRequest>, ForgeError>> {
+        Box::pin(async move {
+            let features = ChangeStateForge::features(self);
+            let (supported, refusal) = match action {
+                ChangeStateAction::Close => (
+                    features.close,
+                    "closing a Bitbucket Data Center pull request",
+                ),
+                ChangeStateAction::Reopen => {
+                    (features.reopen, "reopening a Bitbucket pull request")
+                }
+            };
+            if !supported {
+                return Err(ForgeError::Unsupported(refusal));
+            }
+            // Declining is the only transition `features` reports for either
+            // dialect; reporting reopen would need its own request here.
+            debug_assert!(matches!(action, ChangeStateAction::Close));
+            let url = format!("{}/decline", self.subject_url(key)?);
+            self.http.send(Method::POST, &url, None, &[]).await?;
+            Ok(None)
+        })
+    }
+
+    fn set_change_draft<'a>(
+        &'a self,
+        key: &'a SubjectKey,
+        draft: bool,
+    ) -> BoxFuture<'a, Result<(), ForgeError>> {
+        Box::pin(async move {
+            if !ChangeStateForge::features(self).draft {
+                return Err(ForgeError::Unsupported(
+                    "Bitbucket Data Center draft toggle",
+                ));
+            }
+            let url = self.subject_url(key)?;
+            let bytes = serde_json::to_vec(&serde_json::json!({ "draft": draft }))
+                .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
+            self.http
+                .send(
+                    Method::PUT,
+                    &url,
+                    Some(&bytes),
+                    &[("Content-Type", "application/json")],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+/// Handed out by `Forge::thread_resolution` for Cloud alone. Reaching it for
+/// Data Center on the concrete type is a caller bug, not a missing feature
+/// (there is no features struct to report one), so it is refused as an
+/// invalid request before Cloud's resolve endpoint is tried.
+impl ThreadResolutionForge for BitbucketForge {
+    fn set_discussion_resolved<'a>(
+        &'a self,
+        thread: &'a ThreadRef,
+        resolved: bool,
+    ) -> BoxFuture<'a, Result<bool, ForgeError>> {
+        Box::pin(async move {
+            if self.thread_resolution().is_none() {
+                return Err(ForgeError::InvalidRequest(
+                    "Bitbucket Data Center does not resolve comment threads".into(),
+                ));
+            }
+            let key = &thread.subject;
+            let id = self.discussion_root(thread)?;
+            let url = format!("{}/comments/{id}/resolve", self.subject_url(key)?);
+            let method = if resolved {
+                Method::POST
+            } else {
+                Method::DELETE
+            };
+            self.http.send(method, &url, None, &[]).await?;
+            Ok(resolved)
+        })
+    }
+}
+
+impl BitbucketForge {
+    /// Refuse a comment anchored to a range of lines unless
+    /// `CoreFeatures::inline_multiline_comments` reports it. Neither dialect
+    /// does today.
+    fn validate_inline_draft(&self, draft: &InlineCommentDraft) -> Result<(), ForgeError> {
+        if !self.core_features().inline_multiline_comments
+            && draft
+                .anchor
+                .start_line
+                .is_some_and(|s| Some(s) != draft.anchor.line)
+        {
+            return Err(ForgeError::Unsupported("multi-line Bitbucket comment"));
+        }
+        Ok(())
+    }
 }

@@ -443,7 +443,7 @@ pub(crate) mod tests {
         let now = "2026-09-20T12:00:00Z".parse().unwrap();
         let issue = perch_core::Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 400,

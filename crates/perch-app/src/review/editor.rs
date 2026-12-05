@@ -6510,7 +6510,7 @@ mod window {
             remote: Some(perch_core::RemoteThread {
                 id: rid.clone(),
                 root_comment_id: rid,
-                reply_handle: perch_core::RemoteHandle::new(format!("gh:rc:{id}")),
+                reply_handle: Some(perch_core::RemoteHandle::new(format!("gh:rc:{id}"))),
                 remote_state: None,
             }),
             anchor: Some(Anchor {
@@ -6736,7 +6736,7 @@ mod window {
                 reactors: vec![],
             }],
         };
-        state.install_reactions([("PRRC_100", &hearts)]);
+        state.install_reactions([("gh:rc:100", &hearts)]);
         harness.rebuild();
         harness.paint();
 

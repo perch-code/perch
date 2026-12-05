@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(state_of(&i), None);
         i.subject = Some(ItemSubject::Issue(perch_core::Issue {
             viewer_can_update: false,
-            node_id: String::new(),
+            remote_id: None,
             handle: None,
             reactions: Default::default(),
             number: 1,

@@ -1,6 +1,6 @@
 use crate::support::rest::{self, Response};
 use perch_core::{ForgeId, ItemKind, MergeMethod, RepoKey, SubjectKey};
-use perch_forge::{Forge, ForgeError, MergeOptions};
+use perch_forge::{Forge, ForgeError, MergeForge, MergeOptions};
 use perch_forge_github::{GitHub, GitHubForge};
 use serde_json::{json, Value};
 use std::{cell::RefCell, sync::Arc};
@@ -136,16 +136,18 @@ async fn auto_merge_uses_the_reviewed_oid_and_distinguishes_queued_from_merged()
         .unwrap();
     assert!(!queued.merged && queued.sha.is_none());
     assert!(queued.message.contains("Auto-merge"));
+    // Perch offers neither, so each is a caller bug rather than a missing
+    // feature.
     opts.admin_bypass = true;
     assert!(matches!(
         forge.merge_change_request(&key, opts.clone()).await,
-        Err(ForgeError::Unsupported(_))
+        Err(ForgeError::InvalidRequest(_))
     ));
     opts.admin_bypass = false;
     opts.delete_source_branch = true;
     assert!(matches!(
         forge.merge_change_request(&key, opts).await,
-        Err(ForgeError::Unsupported(_))
+        Err(ForgeError::InvalidRequest(_))
     ));
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -253,4 +255,23 @@ fn enterprise_clone_urls_round_trip_the_mount_and_independent_ssh_port() {
             .subject,
         key
     );
+    // A link's fragment names a comment as the adapter's reads name it.
+    let comment = |fragment: &str| {
+        forge
+            .parse_web_url(&format!(
+                "https://ghe.example:8443/engineering/Octo/Example/pull/9#{fragment}"
+            ))
+            .unwrap()
+            .comment_id
+    };
+    assert_eq!(
+        comment("issuecomment-99"),
+        Some(perch_core::RemoteId::new("gh:ic:99"))
+    );
+    assert_eq!(
+        comment("discussion_r77"),
+        Some(perch_core::RemoteId::new("gh:rc:77"))
+    );
+    assert_eq!(comment("discussion_r0"), None);
+    assert_eq!(comment("L12"), None);
 }

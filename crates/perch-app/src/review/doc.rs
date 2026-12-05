@@ -2178,7 +2178,7 @@ mod tests {
         thread.remote = Some(perch_core::RemoteThread {
             id: perch_core::RemoteId::new("gh:rc:100"),
             root_comment_id: perch_core::RemoteId::new("gh:rc:100"),
-            reply_handle: perch_core::RemoteHandle::new("gh:rc:100"),
+            reply_handle: Some(perch_core::RemoteHandle::new("gh:rc:100")),
             remote_state: None,
         });
         for (i, m) in thread.messages.iter_mut().enumerate() {
