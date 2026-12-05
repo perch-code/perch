@@ -1926,7 +1926,8 @@ mod tests {
         ))
         .unwrap();
         let (ctx, _) = super::super::tests::ctx(dir.path(), &base, &[]);
-        ctx.replace_config(config);
+        // Keep background viewer probes out of the preflight request log.
+        ctx.install_test_config(config);
 
         let key = RepoKey::new("bb.internal.example", "PROJ/service").unwrap();
         let mut item = Item::new(&key, "2026-09-10T00:00:00Z".parse().unwrap());
