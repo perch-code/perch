@@ -1,12 +1,7 @@
 # Perch
 
-I built Perch because I kept switching between a pull request in my browser,
-a definition in my editor, and a conversation with a coding agent.
-
-Perch brings those into one native app for macOS and Linux. Open a pull
-request or GitLab merge request, follow a changed function to its callers,
-and leave feedback on the diff. You can also ask an agent about the same
-line. Its answer stays in Perch until you choose what to share.
+I got tired of flipping between github.com, VS Code, and Claude/Codex, so I
+made Perch to combine them into one native application.
 
 <img src="docs/screenshot.png" width="720" alt="Perch showing a pull request's code, a review thread, callers of a function, and the inbox">
 
