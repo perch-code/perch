@@ -21,11 +21,12 @@ WEBSITE = ROOT / "website"
 GUIDE = WEBSITE / "guide"
 TEMPLATES = WEBSITE / "templates"
 PUBLIC_ORIGIN = "https://perch.chat"
-HOME_TITLE = "Perch — Review GitHub pull requests with coding agents"
-HOME_DESCRIPTION = "Review pull requests, discuss code with your team and coding agents, and start work from GitHub issues in one native app for macOS and Linux."
+HOME_TITLE = "Perch — Review pull requests and merge requests with coding agents"
+HOME_DESCRIPTION = "Review changes on GitHub and GitLab, explore the code, and work with coding agents in one native app for macOS and Linux. Bitbucket support is experimental."
 HOME_CARD_TITLE = "Agent PRs suck."
-HOME_CARD_DESCRIPTION = "Perch gives you the best of GitHub, Visual Studio Code, and Claude Desktop in one native app. Human reviews with agentic assistance."
+HOME_CARD_DESCRIPTION = "Review GitHub pull requests and GitLab merge requests with your team and coding agents. Try experimental Bitbucket support."
 GUIDE_TITLE = "The Perch Field Guide"
+DOC_ANCHOR = re.compile(r'^<a id="([a-z0-9_-]+)"></a>$', re.MULTILINE)
 
 SEARCH_FORM = """<form class="guide-search" role="search" aria-label="Field guide" action="index.html" method="get">
       <input type="search" name="q" aria-label="Search guide" placeholder="Search the guide" autocomplete="off">
@@ -36,13 +37,13 @@ SEARCH_FORM = """<form class="guide-search" role="search" aria-label="Field guid
 PARTS = [
     {
         "title": "Get set up",
-        "blurb": "Connect your GitHub account and tell Perch where your code lives.",
+        "blurb": "Connect your forge accounts and tell Perch where your code lives.",
         "pages": [
             {
                 "slug": "install",
                 "title": "Install Perch",
                 "kind": "chapter",
-                "lede": "Sign in to GitHub, install the desktop app, and open your first repository.",
+                "lede": "Install the desktop app, connect a GitHub, GitLab, or Bitbucket account, and open a repository.",
                 "handwritten": True,
             },
             {
@@ -53,7 +54,7 @@ PARTS = [
                 },
                 "title": "Authentication",
                 "kind": "reference",
-                "lede": "Perch can use your GitHub CLI login or a token you provide. The permissions you need depend on what you do on GitHub.",
+                "lede": "Connect an account on the machine running Perch’s engine. Choose where Perch gets the credentials for each forge.",
                 "sources": [("reference.md", ["Authentication"], False)],
                 "promote": True,
                 "aliases": ["authentication"],
@@ -86,7 +87,7 @@ PARTS = [
                 },
                 "title": "The inbox",
                 "kind": "reference",
-                "lede": "Read GitHub notifications, set a reminder, or clear finished work from your inbox.",
+                "lede": "Read GitHub notifications and GitLab To-Dos from your connected accounts, set a reminder, or clear finished work.",
                 "sources": [("reference.md", ["Forge inbox"], False)],
                 "promote": True,
                 "aliases": ["github-inbox"],
@@ -123,7 +124,7 @@ PARTS = [
                 "on_page_h3": True,
                 "title": "Posting and drafts",
                 "kind": "reference",
-                "lede": "Line comments wait in your review drafts. A comment at the bottom of Conversation goes to GitHub when you confirm. Questions to agents stay in Perch.",
+                "lede": "Save line comments for a review, post a comment to the repository’s forge, or ask an agent a private question.",
                 "sources": [
                     ("reference.md", ["Timeline", "Reactions", "Posting"], False)
                 ],
@@ -146,7 +147,7 @@ PARTS = [
                 },
                 "title": "Review a worktree with agents",
                 "kind": "reference",
-                "lede": "Choose which agents should read the diff. Check their findings and edit the draft comments before you send a review to GitHub.",
+                "lede": "Choose which agents should read the diff. Check their findings and edit the draft comments before you send a review to the author.",
                 "sources": [("reference.md", ["Worktree reviews"], False)],
                 "promote": True,
                 "aliases": ["worktree-reviews"],
@@ -185,7 +186,7 @@ PARTS = [
                 },
                 "title": "Opening a pull request",
                 "kind": "reference",
-                "lede": "Open a GitHub pull request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with the PR.",
+                "lede": "Open a pull request or GitLab merge request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with it.",
                 "sources": [("reference.md", ["Opening a pull request"], False)],
                 "promote": True,
                 "aliases": ["opening-a-pull-request"],
@@ -235,6 +236,7 @@ PARTS = [
             {
                 "slug": "configuration",
                 "heading_aliases": {
+                    "source-forges-forgeprovidersid": ["source-forges"],
                     "environment-variables-and-settings-on-an-ssh-host": ["environment-variables-and-remote-split"],
                 },
                 "title": "Configuration file (config.toml)",
@@ -439,6 +441,7 @@ def build_custom_markdown(
         return "\n\n".join(
             [
                 repos_sec,
+                cfg_secs["Source forges (`[forge.providers.<id>]`)"],
                 work_lsp_sec,
                 keys_sec,
                 cfg_secs["Worktree directory"],
@@ -625,6 +628,11 @@ def render_markdown(
     while i < n:
         line = lines[i]
         if not line.strip():
+            i += 1
+            continue
+
+        if anchor := DOC_ANCHOR.fullmatch(line):
+            out.append(f'<span id="{anchor[1]}"></span>')
             i += 1
             continue
 
@@ -986,6 +994,8 @@ def main() -> None:
         slug = page["slug"]
         md = extract_page_markdown(page, docs_cache)
         page_markdowns[slug] = md
+        for anchor in DOC_ANCHOR.findall(md):
+            anchor_map[anchor] = slug
         for alias in page.get("aliases", []):
             anchor_map[alias] = slug
         for _, aliases in page.get("heading_aliases", {}).items():

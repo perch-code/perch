@@ -6,12 +6,12 @@
 <meta name="theme-color" content="#faf1d8" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#24231f" media="(prefers-color-scheme: dark)">
 <title>Opening a pull request · Perch Field Guide</title>
-<meta name="description" content="Open a GitHub pull request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with the PR.">
+<meta name="description" content="Open a pull request or GitLab merge request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with it.">
 <link rel="canonical" href="https://perch.chat/guide/opening-a-pull-request.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Perch">
 <meta property="og:title" content="Opening a pull request · Perch Field Guide">
-<meta property="og:description" content="Open a GitHub pull request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with the PR.">
+<meta property="og:description" content="Open a pull request or GitLab merge request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with it.">
 <meta property="og:url" content="https://perch.chat/guide/opening-a-pull-request.html">
 <meta property="og:image" content="https://perch.chat/img/social/guide/opening-a-pull-request.png">
 <meta property="og:image:type" content="image/png">
@@ -20,7 +20,7 @@
 <meta property="og:image:alt" content="Field Guide cover with the Perch wren and the title “Opening a pull request”.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Opening a pull request · Perch Field Guide">
-<meta name="twitter:description" content="Open a GitHub pull request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with the PR.">
+<meta name="twitter:description" content="Open a pull request or GitLab merge request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with it.">
 <meta name="twitter:image" content="https://perch.chat/img/social/guide/opening-a-pull-request.png">
 <meta name="twitter:image:alt" content="Field Guide cover with the Perch wren and the title “Opening a pull request”.">
 <link rel="icon" href="../img/wren-ink.svg?v=4" type="image/svg+xml" sizes="any">
@@ -79,24 +79,24 @@
       <header class="chapter-head">
         <span id="opening-a-pull-request"></span><p class="crumb"><a href="index.html">Field guide</a><span aria-hidden="true"> / </span>Start work</p>
         <h1 id="chapter-title">Opening a pull request</h1>
-        <p class="lede">Open a GitHub pull request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with the PR.</p>
+        <p class="lede">Open a pull request or GitLab merge request from the commits on your branch. Perch keeps the worktree’s discussion and agent runs with it.</p>
       </header>
       <article class="prose">
 <nav class="on-page" aria-label="On this page"><details><summary>On this page</summary><ul><li><a href="#fill-in-the-pull-request">Fill in the pull request</a></li><li><a href="#push-the-branch-and-open-the-pr">Push the branch and open the PR</a></li><li><a href="#add-commits-to-an-open-pr">Add commits to an open PR</a></li><li><a href="#queue-a-merge">Queue a merge</a></li></ul></details></nav>
 <h2 id="fill-in-the-pull-request"><span id="filling-the-pull-request-form"></span>Fill in the pull request</h2>
-<p>Check the <b>Pull request</b> row in Conversation. If it shows uncommitted files and no commits past the base, commit the changes you want to publish.</p>
+<p>Check the <b>Pull request</b> row in Conversation. It shows how many commits your branch is ahead of the base and how many files have uncommitted changes.</p>
 <figure class="plate-frame"><picture><source media="(prefers-color-scheme: dark)" srcset="../img/guide/branch-status-dark.png"><img src="../img/guide/branch-status-light.png" width="432" height="52" loading="lazy" alt="Pull request status showing nine uncommitted files and no commits past main"></picture></figure>
-<p>Once you have a commit ahead of the base, click <b>Open pull request…</b>.</p>
-<ul><li><b>Title</b> starts with the commit subject for a single commit or the item’s name for several.</li><li><b>Description</b> uses the repository’s PR template, looking in <code>.github/</code>, the root, then <code>docs/</code>. Without a template, it uses the single commit’s body or a list of commit subjects. <b>Start Work</b> adds <code>Closes #&lt;n&gt;</code> for the source issue or PR. You can mention people with <code>@</code> or insert file paths as inline code.</li><li><b>Base</b> starts with the branch you worked from. You can choose another GitHub branch.</li><li><b>Draft</b> is off by default. Turn it on to open a draft PR.</li><li>Choose a model beside <b>Write with…</b>, then click the button to draft a title and description from a read-only inspection of the branch. Perch asks before replacing your edits. <b>Stop</b> cancels the request. These runs stay out of the item’s run history.</li></ul>
+<p>Click <b>Open pull request…</b> to prepare a PR, or a merge request on GitLab. With uncommitted files, the form selects <b>Commit N uncommitted files</b> by default. Clear it to publish only the commits already on your branch.</p>
+<ul><li><b>Title</b> starts with the commit subject for a single commit or the item’s name for several.</li><li><b>Description</b> uses your forge’s template, such as <code>.github/PULL_REQUEST_TEMPLATE.md</code>, <code>.gitlab/merge_request_templates/Default.md</code>, or <code>.bitbucket/PULL_REQUEST_TEMPLATE.md</code>. Without a template, it uses the single commit’s body or a list of commit subjects. <b>Start Work</b> adds <code>Closes #&lt;n&gt;</code> for the source issue or PR. You can mention people with <code>@</code> or insert file paths as inline code.</li><li><b>Base</b> starts with the branch you worked from. You can choose another base branch.</li><li><b>Draft</b> is available on GitHub, GitLab, and Bitbucket Cloud. Turn it on to open a draft.</li><li>Choose a model, then click the button named for its agent, such as <b>Write with Codex</b>, to draft a title and description from a read-only inspection of the branch. Perch asks before replacing your edits. <b>Stop</b> cancels the request. These runs stay out of the item’s run history.</li></ul>
 <h2 id="push-the-branch-and-open-the-pr"><span id="pushing-and-creating-on-github"></span>Push the branch and open the PR</h2>
 <p>Perch keeps your edits when you collapse the form or switch items, until you quit. Click <b>Open pull request</b> or press <code>Cmd-Enter</code> in the description to submit.</p>
-<ol><li>Perch checks GitHub for an open PR from this branch. If one already exists, it opens that PR and skips the push.</li><li>Perch pushes the branch without force. In your clone, Git uses your credentials and sets the upstream branch. In a clone managed by Perch, it uses Perch’s token.</li><li>GitHub creates the PR. The worktree item becomes that PR in the same window, with its threads and agent runs intact.</li></ol>
-<p>Only commits go into a PR. Perch lists any uncommitted files it leaves out. Finish any active Work run, switch back to the worktree’s branch, and enter a title to enable the button.</p>
+<ol><li>On GitHub and GitLab, Perch checks for an open PR or merge request from the branch and opens it if found, skipping the push. On Bitbucket, check <b>Browse</b> for an existing PR before you submit the form.</li><li>If you selected the commit option, Perch commits the files with the title you entered as the commit message. It pushes the branch without force. In your clone, Git uses your credentials and sets the upstream branch. In a managed clone, Perch uses the repository’s configured Git transport.</li><li>The forge creates the PR. The worktree item becomes that PR in the same window, with its threads and agent runs intact.</li></ol>
+<p>Finish any active Work run, switch back to the worktree’s branch, and enter a title to enable the button. A PR from a fork needs a forge that supports cross-repository requests and the same Perch account for the source and target. For Bitbucket, push a branch in the target repository.</p>
 <p>If the remote has commits you don’t have, pull or rebase in a terminal. If Git needs a password or SSH passphrase, push from the terminal, then click <b>Open pull request</b> again. Perch skips the completed push. The agent drafts text. You authorize the push and PR by submitting the form.</p>
 <h2 id="add-commits-to-an-open-pr"><span id="pushing-new-commits-to-an-open-pr"></span>Add commits to an open PR</h2>
-<p>When your PR branch is ahead of GitHub, click <b>Push</b> beside the unpushed commit count on the Branch row, or <b>Push 3 commits</b> in the merge box. Perch refreshes the PR afterwards so you can submit a review or merge. If the branches have diverged or you’re behind, update the branch first. Perch never force-pushes.</p>
+<p>When your PR branch is ahead of the remote branch, click <b>Push</b> beside the unpushed commit count on the Branch row, or <b>Push 3 commits</b> in the merge box. Perch refreshes the PR afterwards so you can submit a review or merge. If the branches have diverged or you’re behind, update the branch first. Perch never force-pushes.</p>
 <h2 id="queue-a-merge">Queue a merge</h2>
-<p>When the forge supports automatic merging and the reviewed change is waiting on requirements, choose <b>Enable auto-merge</b>, then <b>Confirm auto-merge</b>. The change stays open until the forge merges it. Perch sends the head commit you reviewed with the request.</p>
+<p>When a GitHub or GitLab change is waiting on requirements and the repository allows automatic merging, choose <b>Enable auto-merge</b>, then <b>Confirm auto-merge</b>. The change stays open until the forge merges it. Perch sends the head commit you reviewed with the request. On GitLab, Perch offers merge or squash according to project settings. GitLab sets rebase policy at the project level and enforces the project’s merge checks. Use Bitbucket’s web interface to merge a Bitbucket PR.</p>
       </article>
       <nav class="pager" aria-label="Chapter navigation"><a href="starting-work.html" rel="prev"><span>Previous</span>Worktrees</a>
 <a href="agents.html" rel="next"><span>Next</span>Agent sandbox and approvals</a></nav>

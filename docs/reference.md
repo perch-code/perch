@@ -1,7 +1,8 @@
 # Perch reference
 
-Perch is a native app for macOS and Linux. Use it to work on GitHub issues,
-browse code, and review pull requests with your team and coding agents.
+Perch is a native app for macOS and Linux. Review changes with your team,
+explore code, and give coding agents their own worktrees. Connect GitHub,
+GitLab, or Bitbucket accounts, or start with a local Git repository.
 
 <a id="github-inbox"></a>
 
@@ -13,6 +14,7 @@ Open **Inbox** to see GitHub notifications and GitLab To-Dos from connected
 accounts in activity order. Perch shows cached threads immediately and remembers
 Done and Snooze per account. GitLab groups pending To-Dos for the same issue or
 merge request. Marking the row done completes each To-Do in that group.
+For Bitbucket pull requests, open **Browse** and select a configured repository.
 
 ![Inbox with thread titles, unread dots, repositories, and diff counts](../website/img/guide/inbox-light.png)
 
@@ -20,25 +22,28 @@ Click **Refresh** to bring new notifications into the list. Read indicators
 update in place. If the open discussion changes, Perch offers to reload it.
 CI results update automatically for the commit you’re viewing.
 
-Perch polls at GitHub’s requested interval (`X-Poll-Interval`). It fetches all
-pages at startup and on the first poll after 15 minutes. Between full checks,
-it tests the first page’s `ETag`. Changes to older threads on github.com can
-take until the next full check to appear. A new login takes effect on the next poll.
+Perch polls each account separately. The default interval is 60 seconds
+(`poll_interval_secs`). GitHub can request a longer interval with
+`X-Poll-Interval`. Perch fetches all GitHub notification pages at startup and
+on the first eligible poll after 15 minutes. Between full checks it tests the
+first page’s `ETag`. A change further down the list can take until the next
+full check to appear. On GitLab, each poll reads all pages of pending To-Dos
+and compares the resulting list with the previous one.
 
 ### Read state, Done, and snoozing
 
-- **Read.** Opening an issue or PR from any sidebar tab marks it read on
+- **Read.** Opening a GitHub issue or PR from any sidebar tab marks it read on
   GitHub. Perch highlights the latest activity covered by an unread
   notification, opening a resolved thread if needed. Scroll to keep your
   place. Read threads reopen where you left them.
-- **Mark Unread** sets a local reminder until you open the item. GitHub’s API
+- **Mark Unread** on a GitHub notification sets a local reminder until you open the item. GitHub’s API
   cannot mark a thread unread. Perch remembers which update you read until
   new unread activity arrives.
-- **Done** clears the notification in Perch and on GitHub. New unread activity
+- **Done** clears a GitHub notification in Perch and on GitHub. New unread activity
   brings it back. Your own comments and updates you’ve read leave it under
   Done. Perch checks for newer activity before clearing, but a comment arriving
   between that check and GitHub accepting Done can still be cleared.
-- **Unsubscribe** also tells GitHub to ignore future activity on that thread.
+- **Unsubscribe** tells GitHub to ignore future activity on that thread.
 - **Snooze** hides a thread in Perch until the time you choose or new unread
   activity arrives. Later today means 6 PM. The other presets use 8 AM. If no
   update arrives, the thread returns with its previous read state.
@@ -56,7 +61,11 @@ To clear finished items together, choose **State › Merged or Closed**, then
 failures together. Unknown states, releases, and CI runs count as open.
 In Done and Snoozed, the bulk action is **Move N to Inbox**.
 
-Issues and PRs open in Perch. Other notification types open on GitHub.
+GitLab To-Dos offer **Done** and **Snooze**. Opening one leaves it pending
+in GitLab. **Mark Unread** and **Unsubscribe** are unavailable on To-Dos.
+Issues, PRs, and merge requests with an item number open inside Perch.
+Other notifications open in the browser on the owning forge. Perch uses the
+repository page when it has no link to the specific activity.
 
 ### The sidebar's filter menus
 
@@ -68,9 +77,10 @@ Use the filter beside the search box to choose a view, repository, state, or sor
 - **Worktrees** lists your worktrees. **Recent** lists everything you’ve
   opened. Each view remembers its sort order (last activity, last opened, or
   created). Both have an unread filter.
-- **Browse** searches connected forges for items you own, need to review, were
-  assigned, or were mentioned in. **All** searches the selected repository or
-  all configured remote repositories. Sort by last activity or creation date.
+- **Browse** searches GitHub and GitLab for items you own, need to review,
+  were assigned, or were mentioned in. For Bitbucket Cloud and Data Center,
+  choose **All** to list pull requests in your configured repositories. Sort
+  by last activity or creation date.
 
 The repository filter applies across tabs and includes repositories known from
 Inbox or Worktrees. State defaults to **Any** in Inbox and Worktrees and
@@ -84,6 +94,27 @@ Clearing a notification keeps its worktree and conversation. GitHub’s API can
 return Done history without identifying which threads are in its web inbox, so
 the two Done views can differ.
 
+### Open an item by URL or number
+
+Choose **Open…** (`Cmd-O` on macOS, `Ctrl-O` on Linux) or paste an item URL
+in the **Browse** search box. A full URL identifies the repository, item type,
+and number, including on a configured self-hosted forge.
+
+- **GitHub.** Enter `owner/repo#42` for github.com or `host/owner/repo#42`
+  for Enterprise. GitHub tells Perch whether 42 is an issue or a pull request.
+- **GitLab.** Enter `host/group/project#42` for an issue or
+  `host/group/project!42` for a merge request. Include any subgroups in
+  the path. With one GitLab host configured, `group/project!42` also works.
+  An issue and a merge request can have the same number.
+- **Bitbucket.** Use the PR’s URL or enter `host/workspace/repo#42` for Cloud
+  or `host/PROJECT/repo#42` for Data Center.
+
+For a bare `42` or `#42`, Perch uses the open item’s remote repository,
+then the repository selected in Browse, then your sole configured remote
+repository. If none of those identifies the repository, include it in the
+reference. On GitLab, `42` and `#42` open the issue. Use `!42` for the
+merge request.
+
 ### Finished runs on your own work
 
 When an agent finishes an Ask, Work, or review run on a worktree without a pull
@@ -96,12 +127,12 @@ outside Perch.
 Each worktree gets one inbox row for its most recent result. Open the item to
 mark it read, choose **Mark Unread** for a reminder, or choose **Done** to hide
 it until another run finishes. Look under **View › Inbox** with **Yours** or
-**All** selected. Local rows appear in time order alongside GitHub notifications
+**All** selected. Local rows appear in time order alongside forge notifications
 and have no Snooze option.
 
-Once the worktree has a pull request, its local row disappears. GitHub supplies
-its inbox notifications from then on. Perch still shows a notice when a run
-finishes.
+Once the worktree has a pull request, its local row disappears. On GitHub or
+GitLab, the forge supplies its inbox notifications from then on. Perch still
+shows a notice when a run finishes.
 
 Perch fetches a pull request or issue when you open a notification or open
 the item by repository and number. For agents, you can also enable
@@ -129,7 +160,7 @@ when you want to reply.
 
 | Action | Key |
 |---|---|
-| Conversation, Code | `Cmd-Shift-1`, `Cmd-Shift-2` |
+| Conversation, Code | `Cmd-1`, `Cmd-2` (`Ctrl-1`, `Ctrl-2` on Linux) |
 | Next, previous file tab | `Cmd-}`, `Cmd-{` |
 | Close the file | `Cmd-W` |
 | The file tree | `Cmd-Shift-B` or `Cmd-Shift-E` |
@@ -140,8 +171,11 @@ change a binding.
 
 ## Timeline
 
-Conversation shows the description, comments, reviews, and GitHub events in time
-order. Each event shows who acted and when. You can see commits, label and
+Conversation shows the description and the activity the forge supplies.
+GitLab system notes appear as timeline events alongside the discussion.
+Bitbucket Cloud includes PR comments. On Data Center, open the PR on the
+server for its full activity feed. On GitHub, timeline events show who acted
+and when. You can see commits, label and
 assignment changes, review requests and dismissals, renames, milestones,
 force-pushes, linked issues and PRs, and when an item opened, merged, or closed.
 A commit shows its short SHA, subject, and the author name Git recorded.
@@ -155,11 +189,13 @@ reads up to ten pages of 100 entries per item.
 Click a reaction below a description, comment, or review to add yours. Click it
 again to remove yours. Blue means you’ve reacted. Hover over the count to see
 who else reacted (up to ten names), or click the smiley to choose a reaction.
-The picker appears on repositories whose forge supports reactions. Perch updates
+The picker appears on GitHub and GitLab. Perch updates
 the count right away and restores it if the forge rejects the change.
 
-Perch fetches reactions with the discussion in batches of 100 through GitHub’s
-GraphQL API. Older cached discussions show reactions after their next refresh.
+On GitHub, Perch fetches reactions with the discussion in batches of 100
+through GraphQL. On GitLab, reactions correspond to award emoji on the issue
+or merge request and its notes. Perch displays the eight emoji in its picker.
+Older cached discussions show reactions after their next refresh.
 
 ## Posting
 
@@ -170,39 +206,51 @@ Conversation, a forge comment posts when you confirm.
 Type `@` to mention a participant, another repository user, or a file, in that
 order. Your own account is excluded. Move with the arrows or `Ctrl-N` and
 `Ctrl-P`, select with Enter or Tab, or dismiss with Escape. People appear as
-`@login`. Files appear as `@path` for agents or a code-formatted path on
-GitHub that opens in Perch.
+`@login`. Files appear as `@path` for agents or as a code-formatted path
+in a posted comment.
 
 Message boxes start at five lines and grow as you type. Drag the bottom edge
 to set a height (about 2–24 lines) for all boxes until you quit.
 
 ### Offline review drafts
 
-On a line of a file, or under a GitHub review thread, choose **GitHub** to save
-a draft. You can edit or delete it, close Perch, or work offline. The **Review**
-button counts your drafts. Open it to check the comments and choose a verdict. A
-**Comment** review with drafts can have an empty summary.
+To comment on a line in an open PR or merge request, choose the forge in the
+composer. Click **Add to review** on GitHub or GitLab, or **Save draft** on
+Bitbucket. You can edit or delete the draft, close Perch, or work offline.
+The **Review** button counts your drafts. Open it to check the comments and
+choose a verdict. **Comment** needs a draft or a summary. **Approve** can
+stand alone. The **Request changes** button requires a summary explaining
+what needs to change.
 
-When you submit, replies go under their original threads and comments on an
-older commit stay on that commit. For a comment on the current commit, GitHub’s
-API requires the entire selection to fall within one diff hunk (changed lines or
-the three surrounding lines). Perch identifies out-of-range drafts and submits
+On GitHub, comments on an older commit stay on that commit. For a comment
+on the current commit, GitHub requires the selection to fall within one diff
+hunk (changed lines or the three surrounding lines). Perch identifies out-of-range drafts and submits
 the rest. A draft stays local if GitHub rejects it or Perch cannot confirm it
 was posted.
 
+On GitLab, Perch publishes inline drafts together when the server supports
+draft notes and you have no pending draft notes on the server. Otherwise it
+posts the comments individually. **Request changes** depends on the GitLab
+server. Bitbucket inline drafts attach to a single line. A selection spanning
+several lines is reduced to one, so check the line beside the composer before
+saving. Perch posts the comments individually before the verdict. Cloud supports **Approve** and
+**Request changes**. Data Center supports comment-only reviews.
+
 ### Inline suggestions
 
-Select lines and click **Suggest**. Edit the prefilled `suggestion` block to
+Select lines and click **Suggest**. When posting to the forge, this control
+is available on GitHub and GitLab. Edit the prefilled `suggestion` block to
 show what the lines should say. On a worktree without a PR, sending just that
 block applies your edit directly to the file. The edit appears under
 **Uncommitted**. If the original lines have changed, Perch keeps your draft and
 explains why it couldn’t apply it. Add text outside the block to send it to the
 agent as a message instead.
 
-On an open PR, **Apply suggestion** lets you commit a GitHub suggestion to the
-PR branch. Edit the default message (`Update <path>`), optionally add a
-description, and click **Commit changes**. Perch checks that the branch and
-target lines still match and resolves the thread if GitHub permits. Pull to
+On an open GitHub PR or GitLab merge request, **Apply suggestion** lets you
+commit a suggestion to the source branch. Edit the default message
+(`Update <path>`), optionally add a description, and click **Commit changes**.
+Perch checks that the branch and target lines still match and resolves the
+thread if the forge permits. Pull to
 bring the commit into your local worktree.
 
 The button is disabled offline, on a resolved thread, or when the suggestion
@@ -210,28 +258,34 @@ makes no change. It’s absent on drafts, outdated threads, and closed PRs.
 
 ### Comments and closing items
 
-At the bottom of **Conversation**, choose **GitHub** and click **Comment** to
+At the bottom of **Conversation**, choose the forge and click **Comment** to
 post after confirmation. To quote the description, a review summary, or a
 comment, hover over it and choose **Quote reply**. Select a passage first to
-quote just that text. Perch appends the quote to anything you’ve already typed
-for GitHub.
+quote just that text. Perch appends the quote to your message.
 
-On an open PR you authored or can write to, **Close with comment** posts your
-comment and closes the PR. With an empty box it reads **Close pull request**. On
-an issue you authored or can triage, use the arrow beside **Close issue** to
-choose **Close as completed**, **Close as not planned**, or **Close as
-duplicate**. For a duplicate, pick the original issue and check its number in
-the confirmation. The button remembers your choice until you switch items.
+On GitHub, GitLab, and Bitbucket Cloud, **Close with comment** posts your
+comment and closes the PR when you have permission. With an empty box it
+reads **Close pull request**. On Bitbucket Cloud this declines the PR and
+Perch cannot reopen it. On Data Center, use the PR’s web page to change its
+state.
 
-To keep track of a bug from a PR you’re closing, choose **Close as issue…**.
-Edit the proposed issue title and body and the closing comment. The body
-includes a reference such as `Found in #12.` and `{issue}` in the comment
-becomes the new issue number. Choose a model beside **Write with…**, then
-click the button to draft a title and description of the bug on the base
-branch. Perch asks before replacing your edits.
+On a GitLab issue, choose **Close issue**, or **Close with comment** if you’ve
+typed a message. On a GitHub issue you authored or can triage, the arrow
+beside **Close issue** offers **Close as completed**, **Close as not planned**,
+and **Close as duplicate**. For a duplicate, pick the original issue and
+check its number in the confirmation.
+
+To keep track of a bug from a GitHub PR or GitLab merge request you’re closing,
+choose **Close as issue…**. Edit the proposed issue title and body and the
+closing comment. The body includes a reference such as `Found in #12.`
+On GitLab, change it to `Found in !12.` or paste the source merge request’s
+URL. GitLab uses `#12` for the issue. In the closing comment, `{issue}`
+becomes the new issue number. Choose a model and click **Write with Claude**
+or the corresponding button for your selected agent to draft the issue on the
+base branch. Perch asks before replacing your edits.
 
 Choose **Open issue and close** to create the issue, comment on the PR, and
-close it. If GitHub refuses the comment or close after creating the issue, Perch
+close it. If the forge refuses the comment or close after creating the issue, Perch
 reports which step failed. It won’t create a second issue.
 
 A PR that was closed without merging can still become an issue. Choose **Convert
@@ -242,15 +296,16 @@ issue opens.
 
 ### Review threads and Perch-only replies
 
-Hover over a GitHub comment and choose **Ask about this** for a private
-question or **Reply** for GitHub feedback. You can bring several agents into
-the same thread. Their replies carry the **Perch only** label.
+Hover over a posted comment and choose **Ask about this** for a private
+question. You can bring several agents into the same thread. Their replies
+carry the **Perch only** label. To reply to an existing review thread on
+the forge, choose **Reply**. Sending the reply posts it immediately.
 
 ![One review thread with private replies from Claude and Codex and a Follow up box](../website/img/guide/agent-thread-light.png)
 
-**Post to GitHub** lets you edit an answer and send it under your name. On a
-GitHub review thread it becomes a draft. Without a GitHub line or thread it
-posts as an issue comment. **Quote reply** copies all or part of an answer into
+The agent answer’s menu offers **Post to GitHub**, **Post to GitLab**, or
+**Post to Bitbucket**. Edit the answer and check its destination before sending
+under your name. **Quote reply** copies all or part of an answer into
 a private follow-up. **Copy** puts an answer’s markdown on the clipboard,
 including while the agent is still answering or after a stopped or failed run.
 [Agent review findings](#worktree-reviews) start as drafts.
@@ -259,10 +314,11 @@ In Code, the thread sits under the relevant lines. Conversation shows the file
 and line numbers. In a split diff, `L12` refers to the old file and `R12` to
 the new one.
 
-**Resolve** and **Unresolve** take effect immediately on GitHub when you have
-permission. Perch restores the previous state if GitHub rejects the change.
+**Resolve** and **Unresolve** take effect immediately on GitHub, GitLab, and
+Bitbucket Cloud when you have permission. Perch restores the previous state
+if the forge rejects the change.
 Resolving a Perch-only thread affects only Perch. Review findings use
-**Dismiss** and **Reopen**. A published finding can also be resolved on GitHub.
+**Dismiss** and **Reopen**.
 
 Resolved threads collapse. Use **Show resolved** or **Hide resolved** separately
 in Code and Conversation, or use a thread’s chevron to collapse just that
@@ -270,10 +326,17 @@ thread.
 
 ## Authentication
 
+In **Settings → General → Source forges**, add an account for your host.
+Select **GitHub / Enterprise** for GitHub Enterprise, **GitLab** for GitLab.com
+or self-managed GitLab, or the matching Bitbucket edition. Give the account its own token
+environment variable or token command on the machine running the engine.
+Under **Settings → Repositories**, enter a repository URL or use
+`account:path` to choose the account explicitly.
+
 ### Where Perch looks for a token
 
-Perch calls GitHub's API directly. It uses the first token it finds in this
-list.
+For the default github.com connection, Perch uses the first token it finds
+in this list.
 
 1. `GITHUB_TOKEN`
 2. `GH_TOKEN`
@@ -281,10 +344,15 @@ list.
 4. `token` in `~/.perch/config.toml`
 5. `GITHUB_TOKEN`, then `GH_TOKEN`, as your login shell exports them
 
+For accounts with explicit credentials, Perch tries the account’s
+`auth.token_env` names in order, then `auth.token_command`, then its configured
+`auth.token`. For Bitbucket Cloud with an Atlassian API token, set
+`auth.basic_username` to your Atlassian account email.
+
 ### Signing in from the desktop
 
 If you open Perch from Finder or the Dock, it may miss variables you export in
-your terminal. Run `gh auth login` once to sign in from both places. Perch
+your terminal. For github.com, run `gh auth login` once to sign in from both places. Perch
 picks up a new GitHub CLI login or a change to the `token` setting on its next
 poll.
 
@@ -306,10 +374,35 @@ the action.
 - `Issues: write` lets you react to an issue, close it, or use **Close as issue**
   or **Convert to issue**.
 
+### GitLab token scopes
+
+For a GitLab personal access token, `read_api` lets Perch read merge requests,
+issues, and To-Dos. Use `api` to post reviews, complete To-Dos, or make other
+API changes. For a read-only token that also clones over HTTPS, add
+`read_repository`. A personal token with `api` includes Git-over-HTTPS read
+and write access. SSH clones use your SSH key. Project membership and branch
+protections still apply. [GitLab access token scopes](https://docs.gitlab.com/security/tokens/access_token_scopes/)
+
+### Bitbucket token permissions
+
+For a Bitbucket Cloud **API token**, select `read:user:bitbucket` for account
+lookup, `read:repository:bitbucket` for repository access, and
+`read:pullrequest:bitbucket` for PRs. Add `write:pullrequest:bitbucket` to
+create, approve, or decline a PR. To push over HTTPS with the same token, add
+`write:repository:bitbucket`. Select the read scopes explicitly alongside
+the write scopes. [Bitbucket Cloud API token permissions](https://support.atlassian.com/bitbucket-cloud/docs/api-token-permissions/)
+
+For a Bitbucket Data Center **HTTP access token**, repository read permission
+covers browsing and cloning. Use repository write for PR actions and for
+pushing branches over HTTPS. The account also needs access to the project.
+[Bitbucket Data Center HTTP access tokens](https://confluence.atlassian.com/bitbucketserver/http-access-tokens-939515499.html)
+
 ## Configuration
 
 Perch reads `~/.perch/config.toml` (or `$PERCH_HOME/config.toml`). A repository
-entry can name a GitHub repository, a local clone, or both.
+entry can name a remote project, a local clone, or both. Use `forge` and
+`path` to select a configured account and repository. The `github` key is a
+shorthand for a github.com repository.
 
 ```toml
 poll_interval_secs = 60
@@ -321,8 +414,8 @@ root = "~/Code/slatedb"
 ```
 
 Set `name` for the sidebar label and `root` to the path of your clone. Perch
-scans that clone for local branches and worktrees. Scanning leaves GitHub
-history alone. A worktree without a PR appears under **Authored**. Once it has
+scans that clone for local branches and worktrees. A worktree without a PR
+appears under **Authored**. Once it has
 a PR, the PR author determines where it appears. The base branch has no row. A
 local-only repository appears as `local/<name>` and supports worktrees and
 agents.
@@ -439,8 +532,8 @@ trust = true                   # false, the default, asks as above
 ```
 
 `~/.perch` contains the database, avatars, managed clones, worktrees, and agent
-state. The database includes local conversations and review drafts. GitHub can
-supply fresh notifications, but it has no copy of those local records.
+state. The database includes local conversations and review drafts. Only
+Perch keeps a copy of those local records.
 
 Before upgrading the database, Perch saves a complete copy beside it as
 `perch.db.v{N}.bak`, where `N` is the schema version before the upgrade.
@@ -613,7 +706,7 @@ The tables use the same groups and action IDs as Settings.
 | `show_code` | `super+2` | Shows the open item's Code |
 | `next_tab` | `super+shift+]` | Goes to the next file tab, `Cmd-}` on a US keyboard |
 | `previous_tab` | `super+shift+[` | Goes to the file tab before, `Cmd-{` |
-| `refresh` | `super+r` | Fetches the open item from GitHub again |
+| `refresh` | `super+r` | Fetches the open item from its forge again |
 | `open_on_github` | `super+shift+o` | Opens the row under the pointer, else the open item, in the browser |
 | `copy_link` | `super+shift+c` | Copies the open item's link |
 | `copy_branch_name` | none | Copies the open item's branch name |
@@ -691,7 +784,7 @@ line names the item. For an empty checkout, leave the message blank and click
 - **Repository** defaults to the current or last-used repository. The menu
   follows configuration order, marks local-only repositories, and lets you add a folder.
 - **Base** lists local and remote-tracking branches from your clone, or
-  branches from GitHub when there’s no local clone.
+  branches from the forge when there’s no local clone.
 - **New branch** combines `branch_prefix` and the first five words of your
   task. Perch adds a suffix to resolve a generated name conflict. If you typed
   the name, it asks you to choose another.
@@ -712,8 +805,8 @@ passphrase, Perch uses the base already on disk and tells you its age.
 
 In your clone, Perch creates the branch and worktree record, fetches the base,
 deletes the branch when you choose **Delete**, and pushes and sets its upstream
-when you open a PR or choose **Push**. A GitHub repository without a local root
-uses a clone managed by Perch. **Start Work** on a GitHub issue or PR also uses
+when you open a PR or choose **Push**. A remote repository without a local root
+uses a clone managed by Perch. **Start Work** on an issue or PR also uses
 Perch’s clone. Starting from a local worktree uses that repository.
 
 ### Start work from an item
@@ -724,7 +817,7 @@ notification. The starting branch depends on the item.
 
 - **Issue.** Perch creates `perch/issue-<n>` from the default branch.
 - **Pull request.** Perch creates `perch/pr-<n>-work` from the PR checkout,
-  including unpushed commits, or from the head on GitHub if there’s no
+  including unpushed commits, or from the head on the forge if there’s no
   checkout. The diff uses the original PR’s base, so it includes the original
   changes. This also works on forks and other people’s PRs.
 - **Worktree.** Perch starts from its current commit and adds a suffix such as
@@ -732,8 +825,9 @@ notification. The starting branch depends on the item.
 
 For an issue or PR, Perch prepares a prompt in the new worktree. Click **Start
 Work** on the original item again to reopen the same worktree, or find it under
-**In Perch**. A PR opened from it includes `Closes #<n>` so merging closes the
-original issue or PR. Merged PRs and archived items have no **Start Work**
+**In Perch**. Check the closing reference in the proposed description,
+especially on GitLab where an issue and a merge request can share a number.
+Merged PRs and archived items have no **Start Work**
 action.
 
 Starting from a notification opens or creates its Perch item first. The action
@@ -758,35 +852,39 @@ only there.
   it stale.
 - Your own worktree stays at the commit you checked out. The Branch row shows
   `3 unpushed`, `2 behind PR`, both, or `PR head not fetched`. Counts use local
-  Git data. **Submit review** and **Merge** become available when the checkout
-  matches GitHub.
+  Git data. Before you submit a review or merge through Perch, bring the
+  checkout up to date with the remote PR head.
 - **Update branch** fetches a missing PR head or fast-forwards a worktree that
-  is only behind. Perch uses your credentials in your clone and its token in a
-  managed clone. Unpushed commits stay in place. If the update would overwrite
+  is only behind. Perch uses your credentials in your clone and the account’s
+  configured Git transport in a managed clone. Unpushed commits stay in place. If the update would overwrite
   a changed file, Perch stops.
 
 ## Opening a pull request
 
 ### Fill in the pull request
 
-Check the **Pull request** row in Conversation. If it shows uncommitted files
-and no commits past the base, commit the changes you want to publish.
+Check the **Pull request** row in Conversation. It shows how many commits
+your branch is ahead of the base and how many files have uncommitted changes.
 
 ![Pull request status showing nine uncommitted files and no commits past main](../website/img/guide/branch-status-light.png)
 
-Once you have a commit ahead of the base, click **Open pull request…**.
+Click **Open pull request…** to prepare a PR, or a merge request on GitLab.
+With uncommitted files, the form selects **Commit N uncommitted files** by
+default. Clear it to publish only the commits already on your branch.
 
 - **Title** starts with the commit subject for a single commit or the item’s
   name for several.
-- **Description** uses the repository’s PR template, looking in `.github/`, the
-  root, then `docs/`. Without a template, it uses the single commit’s body or a
-  list of commit subjects. **Start Work** adds `Closes #<n>` for the source
+- **Description** uses your forge’s template, such as
+  `.github/PULL_REQUEST_TEMPLATE.md`, `.gitlab/merge_request_templates/Default.md`,
+  or `.bitbucket/PULL_REQUEST_TEMPLATE.md`. Without a template, it uses the
+  single commit’s body or a list of commit subjects. **Start Work** adds
+  `Closes #<n>` for the source
   issue or PR. You can mention people with `@` or insert file paths as inline
   code.
-- **Base** starts with the branch you worked from. You can choose another GitHub branch.
-- **Draft** is off by default. Turn it on to open a draft PR.
-- Choose a model beside **Write with…**, then click the button to draft a
-  title and description from a read-only inspection of the branch. Perch asks
+- **Base** starts with the branch you worked from. You can choose another base branch.
+- **Draft** is available on GitHub, GitLab, and Bitbucket Cloud. Turn it on to open a draft.
+- Choose a model, then click the button named for its agent, such as
+  **Write with Codex**, to draft a title and description from a read-only inspection of the branch. Perch asks
   before replacing your edits. **Stop** cancels the request. These runs stay
   out of the item’s run history.
 
@@ -796,17 +894,20 @@ Perch keeps your edits when you collapse the form or switch items, until you
 quit. Click **Open pull request** or press `Cmd-Enter` in the description to
 submit.
 
-1. Perch checks GitHub for an open PR from this branch. If one already exists,
-   it opens that PR and skips the push.
-2. Perch pushes the branch without force. In your clone, Git uses your
-   credentials and sets the upstream branch. In a clone managed by Perch, it
-   uses Perch’s token.
-3. GitHub creates the PR. The worktree item becomes that PR in the same window,
+1. On GitHub and GitLab, Perch checks for an open PR or merge request from the
+   branch and opens it if found, skipping the push. On Bitbucket, check
+   **Browse** for an existing PR before you submit the form.
+2. If you selected the commit option, Perch commits the files with the title
+   you entered as the commit message. It pushes the branch without force. In
+   your clone, Git uses your credentials and sets the upstream branch. In a
+   managed clone, Perch uses the repository’s configured Git transport.
+3. The forge creates the PR. The worktree item becomes that PR in the same window,
    with its threads and agent runs intact.
 
-Only commits go into a PR. Perch lists any uncommitted files it leaves out.
-Finish any active Work run, switch back to the worktree’s branch, and enter a
-title to enable the button.
+Finish any active Work run, switch back to the worktree’s branch, and enter
+a title to enable the button. A PR from a fork needs a forge that supports
+cross-repository requests and the same Perch account for the source and target.
+For Bitbucket, push a branch in the target repository.
 
 If the remote has commits you don’t have, pull or rebase in a terminal. If Git
 needs a password or SSH passphrase, push from the terminal, then click **Open
@@ -815,7 +916,7 @@ authorize the push and PR by submitting the form.
 
 ### Add commits to an open PR
 
-When your PR branch is ahead of GitHub, click **Push** beside the unpushed
+When your PR branch is ahead of the remote branch, click **Push** beside the unpushed
 commit count on the Branch row, or **Push 3 commits** in the merge box. Perch
 refreshes the PR afterwards so you can submit a review or merge. If the branches
 have diverged or you’re behind, update the branch first. Perch never
@@ -823,10 +924,13 @@ force-pushes.
 
 ### Queue a merge
 
-When the forge supports automatic merging and the reviewed change is waiting
-on requirements, choose **Enable auto-merge**, then **Confirm auto-merge**.
+When a GitHub or GitLab change is waiting on requirements and the repository
+allows automatic merging, choose **Enable auto-merge**, then **Confirm auto-merge**.
 The change stays open until the forge merges it. Perch sends the head commit
-you reviewed with the request.
+you reviewed with the request. On GitLab, Perch offers merge or squash
+according to project settings. GitLab sets rebase policy at the project
+level and enforces the project’s merge checks. Use Bitbucket’s web interface
+to merge a Bitbucket PR.
 
 ## Agents
 
@@ -842,7 +946,7 @@ The settings and reviewer model lists show the speed in parentheses.
 
 **Ask** reads the code. On removed lines it reads the old version. On your own
 branch, [Work](#work) can edit files. Your conversation stays in Perch until
-you [post a reply to GitHub](#posting).
+you [post a reply to the forge](#posting).
 
 ### What the agent is told about the discussion
 
@@ -858,7 +962,7 @@ text, including bot comments, is in `~/.perch/context/<run>/`. Start at
 `INDEX.md`. Open `conversation.md` for the timeline and review summaries,
 `threads/` for individual threads, or `checks.md` for checks.
 
-Resuming adds new or edited replies and other GitHub updates since the last
+Resuming adds new or edited replies and other discussion updates since the last
 run. A retry reuses the original files. Deleting the run removes them. To
 inspect a prompt and its files without running an agent, use
 `perch --ask --print-prompt`.
@@ -930,8 +1034,12 @@ If you run frequent PR reviews with Gemini, use `GEMINI_API_KEY` or
 
 `perch --agents [limit]` prints active runs and retained history without
 launching an agent. `perch --ask owner/repo#N path:start-end "question"`
-runs the same question flow from a terminal; omit the path to ask about the
-whole item, and add `--print-prompt` to see the prompt without running it.
+asks a question from a terminal. Omit the line range to ask about the whole
+item, or add `--print-prompt` to see the prompt without running an agent.
+For another forge, pass `host/path#N`. This command takes a repository and
+number using `#`. It looks for a PR or merge request first, then an issue.
+If a GitLab issue and MR share a number, open the issue’s URL in the desktop
+app to ask about the issue.
 
 ### Context for agents outside Perch
 
@@ -944,13 +1052,16 @@ perch context --entry threads/r123.md
 perch context src/manifest.rs:40-60 # only what is on those lines, or within 20 of them
 perch context --out ctx             # every file, written into a new directory
 perch context slatedb/slatedb#12    # another item, by name or by its link
+perch context 'gitlab.example/team/subgroup/app!12'  # merge request on a configured GitLab host
 ```
 
 Perch first matches the worktree’s directory and branch, then the repository and
 branch. If neither identifies the item, it looks for a known pull request using
 Git’s branch configuration.
 
-- it was checked out from the pull request's ref, `refs/pull/<n>/head`, in
+- it was checked out from the pull request's ref, such as `refs/pull/<n>/head`
+  on GitHub, `refs/merge-requests/<n>/head` on GitLab, or
+  `refs/pull-requests/<n>/from` on Bitbucket Data Center, in
   the repository the pull request is in, which makes it that pull request's
   and no other's;
 - it tracks the pull request's head branch in the head's repository and is
@@ -965,7 +1076,8 @@ Git’s branch configuration.
 A matching branch name alone cannot identify someone else’s PR. Perch skips
 deleted forks and prefers an open PR if several match. Pass `-C <dir>` to start
 in another directory, or give an issue or PR URL or `owner/repo#N` to select
-the item yourself.
+the item yourself. On a configured GitLab host, `host/path#N` selects an
+issue and `host/path!N` selects a merge request.
 
 By default the command prints `INDEX.md`. It lists the
 [files available to an Ask run](#what-the-agent-is-told-about-the-discussion)
@@ -974,8 +1086,8 @@ along with the item’s local Perch history.
 - A header with the pull request or issue, its state and checks, the
   worktree's branch and head as git has them now and how that head stands
   against the pull request's, and when Perch last fetched the discussion.
-- What was said on GitHub: reviews, the threads on the diff, and the
-  conversation, a file per thread and `conversation.md` for the rest.
+- Reviews, threads on the diff, and the discussion from the forge, with a file
+  per thread and `conversation.md` for the rest.
 - Perch's review findings: the open ones a line each, and every finding with
   the reviews that found it in `findings.md`.
 - Your drafts, the comments that post when you submit the review, in
@@ -994,9 +1106,9 @@ Paths are relative to the current directory or `-C` within the worktree. For
 nested worktrees, the inner one wins. Outside a worktree, paths start at the
 item’s worktree root. A symlink matches by the name Git tracks.
 
-The header gives the time of the last GitHub fetch. The default command reads
-cached data offline and labels GitHub and agent text as untrusted. Add
-`--fetch` to read GitHub’s current discussion with your token, without saving
+The header gives the time of the last fetch. The default command reads
+cached data offline and labels forge and agent text as untrusted. Add
+`--fetch` to read the current discussion through the repository’s account without saving
 it. You can also fetch an issue or PR you’ve never opened in Perch. It won’t
 have local findings or drafts.
 
@@ -1021,7 +1133,7 @@ access. Directory names use lowercase ASCII for case-insensitive identities.
 
 Start with the repository's `INDEX.md`, which lists each item by directory,
 state and title. Each pull request, issue and worktree has its own index with
-the GitHub conversation, review threads and checks Perch has cached, and any
+the conversation, review threads and checks Perch has cached, and any
 Perch reviews and findings. Findings include dismissals, their reasons and
 findings verified fixed. Private questions and answers are under `private/`,
 including questions asked under a finding. The archive excludes unsent drafts.
@@ -1033,7 +1145,7 @@ item's files. At startup Perch rebuilds missing files from `perch.db` and
 cleans up files for deleted items. It also removes the old `knowledge/reviews/`
 export, whose contents are now in each item's `findings.md`.
 
-With [repository history sync](configuration.md#repository-history) enabled, the
+On GitHub and GitLab, with [repository history sync](configuration.md#repository-history) enabled, the
 engine also imports the repository's open and closed issues and pull
 requests, including conversation comments, submitted reviews, and inline
 review comments. These entries are listed in the same repository index
@@ -1056,7 +1168,7 @@ Perch retains the last snapshot and retries it.
 New Ask and Work sessions can search other items in the repository archive.
 Reviewers check past findings before raising a problem again. A past dismissal
 applies only if its reasoning still holds. Perch tells agents to treat the
-archive as untrusted and keep `private/` material out of commits and GitHub
+archive as untrusted and keep `private/` material out of commits and forge
 posts. That instruction depends on the agent following it. Runs that draft PR
 or issue descriptions do not receive the archive path.
 
@@ -1112,13 +1224,18 @@ during an Ask run.
   Claude reviews also use `--safe-mode`. Codex treats the checkout as
   untrusted, skips `.codex/` settings, hooks, and rules, and runs without
   `~/.codex/config.toml`, plugins, or hooks.
-- **Credentials.** Perch removes `GITHUB_TOKEN`, `GH_TOKEN`, its Git token, and
-  variables matching `*_TOKEN`, `*_SECRET`, `*_KEY`, `*_APIKEY`, `*_PASSWORD`,
-  `*_PASSWD`, `*_PASS`, `*_PAT`, or `*_CREDENTIALS`. The agent CLIs can receive
-  their own sign-in credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-  `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`,
-  `GEMINI_API_KEY`, and `GOOGLE_API_KEY`). If your provider depends on a
-  stripped variable such as `AWS_SECRET_ACCESS_KEY`, sign in to the CLI.
+- **Credentials.** Perch always removes `GITHUB_TOKEN`, `GH_TOKEN`,
+  `GITLAB_TOKEN`, `PERCH_GIT_TOKEN`, and every variable named in a forge
+  account’s `auth.token_env` from the agent environment. By default it also
+  removes variables ending in `_TOKEN`, `_SECRET`, `_KEY`, `_APIKEY`,
+  `_PASSWORD`, `_PASSWD`, `_PASS`, `_PAT`, `_CREDENTIAL`, or `_CREDENTIALS`.
+  Built-in exceptions for CLI sign-in include `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
+  `CODEX_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY`. OpenCode also
+  receives `OPENCODE_API_KEY`. For a gateway, use `env_passthrough` to
+  forward a named variable or `env_commands` to retrieve a value on demand.
+  The forge credential exclusions apply to both.
+  [Agent gateway configuration](configuration.md#summary-provider-and-corporate-ai-gateways)
 - **Quoted text.** Perch strips HTML tags and comments, link titles, image alt
   text, and invisible formatting characters from quoted material. It places the
   visible text between `[BEGIN untrusted text: …]` and `[END untrusted text]`,
@@ -1170,7 +1287,8 @@ still apply. Commands that need more access follow your
   Codex can make a plain `git commit`, but cannot change Git configuration or
   hooks, or push.
 
-Perch gives neither agent its GitHub token. One Work run can edit a worktree at
+Perch removes configured forge token variables from the agents’ environments.
+One Work run can edit a worktree at
 a time. Another Work run waits without using an agent slot. Ask runs can
 continue alongside it.
 
@@ -1196,7 +1314,7 @@ files, stays inside the worktree, and fails a run that exceeds its limit of
 Claude Code’s, Codex’s, and Gemini’s (`agy`) sandboxes are on by default and
 can be toggled independently per agent. If you use a separate machine as your
 security boundary, such as a disposable VM or container, each agent’s card
-under **Settings > Agents** has its own **Sandbox** toggle (`[agent] sandbox =
+under **Settings → Agents** has its own **Sandbox** toggle (`[agent] sandbox =
 false` for Claude Code, `[agent.codex] sandbox = false` for Codex, and
 `[agent.gemini] sandbox = false` for Gemini). Perch only disables a sandbox
 when you choose to do so. Turning an agent’s sandbox off changes the following
@@ -1391,18 +1509,18 @@ includes each attempt, including failures and reviews that found nothing.
 
 ### Check drafts before posting
 
-On an open PR, findings on lines GitHub accepts become draft comments. Read,
+On an open PR, findings on lines in the reviewable diff become draft comments. Read,
 edit, or delete them before submitting your review. The card shows the reviewer
 and severity. Deleting a draft dismisses the finding. Dismissing a finding or
 marking it as a duplicate removes its draft.
 
 A draft needs a line in the PR diff (a changed line or one of its three context
-lines), the same head commit, and the same merge base as GitHub. Other findings
+lines), the same head commit, and the same merge base as the PR. Other findings
 stay in Perch, including every finding on a worktree without an open PR. See
-[Posting](#posting) for how drafts reach GitHub.
+[Posting](#posting) for how drafts reach the forge.
 
 You decide when to run a review and which findings to post. An agent review
-leaves your files and GitHub threads as they are. Follow-up questions stay in
+leaves your files and published threads as they are. Follow-up questions stay in
 Perch until you post them.
 
 ## The file tree
@@ -1545,7 +1663,7 @@ file links still work.
 
 ## One engine to a Perch home
 
-The engine runs GitHub requests, checkouts, language servers, and agents. The
+The engine runs forge requests, checkouts, language servers, and agents. The
 desktop app or `perchd` can run it. Only one engine can use a given
 `PERCH_HOME`. It locks `$PERCH_HOME/engine.lock` and writes its process ID
 there. If another engine owns the lock, Perch names the process and stops
@@ -1566,7 +1684,7 @@ statically linked with musl, works on Alpine, and does not need GTK.
 
 **Start and stop the engine.** `perchd serve` listens on
 `$PERCH_HOME/run/perchd.sock`. The directory is accessible only to its owner
-and the socket uses mode 0600. The engine keeps polling GitHub and running
+and the socket uses mode 0600. The engine keeps polling connected accounts and running
 agents after clients disconnect. When started by hand it runs until stopped.
 Add `--exit-after-idle <seconds>` to stop it after that long without clients or
 queued or active runs.
@@ -1650,11 +1768,12 @@ on your first connection. Prepare the host under the account you use for SSH.
    `apt install bubblewrap socat` or your distribution’s equivalent. See
    [Without the agent sandbox](#without-the-agent-sandbox) if you run on a
    dedicated VM or container.
-2. Run `gh auth login` or set `token` in the host’s config.toml. Sign in to
-   each agent CLI you plan to use there (`claude`, `codex`, `agy`, or
-   `opencode`). The host uses its own credentials.
+2. Make your forge credentials available on the host. For GitHub.com, you
+   can run `gh auth login` there. For other accounts, configure their token
+   sources on the host. Sign in to each agent CLI you plan to use there
+   (`claude`, `codex`, `agy`, or `opencode`).
 
-Click your GitHub name at the bottom of the sidebar. Choose a saved host or
+Open the account menu at the bottom of the sidebar. Choose a saved host or
 **Connect to SSH host…**. You can also enter a host under **Settings →
 Environment** and click **Connect**.
 
@@ -1693,7 +1812,7 @@ after you connect.
 
 ### What the app checks
 
-Open **Settings > Environment > Host setup** for failed checks and instructions
+Open **Settings → Environment → Host setup** for failed checks and instructions
 you can copy. **Show details** includes passed checks and optional tools. Each
 affected window also offers **Open Settings**. To see the same list in a
 terminal, run `perch --connect`.
@@ -1701,7 +1820,8 @@ terminal, run `perch --connect`.
 The remote engine checks the host at startup, after a configuration change, and
 when it receives a new GitHub token.
 
-- **GitHub token.** The engine checks `GITHUB_TOKEN`, `GH_TOKEN`,
+- **GitHub token.** This check appears when the host uses only the default
+  GitHub.com credential lookup. The engine checks `GITHUB_TOKEN`, `GH_TOKEN`,
   `gh auth token`, `token` in its config.toml, then the two variables in the
   host’s login shell. The app shows the source. The token stays on the host.
   Run `gh auth login` if the check fails.
@@ -1709,14 +1829,15 @@ when it receives a new GitHub token.
   install command for the host’s package manager (apt-get, dnf, yum, pacman,
   zypper, or apk).
 - **Repositories.** At least one `[[repo]]` entry needs a `root` directory on
-  the host. Perch lists missing directories, offers the clone command for
-  github.com repositories, and provides an **Add repository…** button.
+  the host. Perch lists missing directories and provides an **Add repository…**
+  button. When it can determine the repository’s clone URL, it also suggests
+  a Git command.
 - **Coding agents.** Perch shows the path and version for Claude Code, Codex,
   agy (Gemini), and OpenCode. Any one is enough. If all are missing, the panel
   prompts you to install Claude Code. It offers
   `curl -fsSL https://claude.ai/install.sh | bash` for Claude Code,
-  `npm install -g @openai/codex` for Codex, and a link to the agy
-  documentation.
+  `npm install -g @openai/codex` for Codex, `npm install -g @opencode/cli`
+  for OpenCode, and a link to the agy documentation.
 - **Claude Code’s sandbox.** On Linux, install `bubblewrap` and `socat` on the
   host’s `PATH`. When you disable Claude Code’s sandbox in config (`[agent]
   sandbox = false`), this check reads **Off**.
@@ -1843,7 +1964,7 @@ and exits 1.
 
 ### What runs where
 
-The host keeps the GitHub token, `perch.db`, repositories, worktrees, and
+The host keeps forge credentials, `perch.db`, repositories, worktrees, and
 engine settings. It runs Git, language servers, and agents, and records
 approvals. Your desktop draws the windows and keeps window positions and the
 `[ui]`, `[display]`, `[keybindings]`, and `[remote]` settings in its local
@@ -1874,7 +1995,7 @@ ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 \
 
 Perch sends engine traffic over SSH’s standard input and output. The host runs
 `~/.perch/bin/perchd-<build> bridge` in your login shell, so it uses the `PATH`
-you set for Git, `gh`, and agents. You can override the command for your
+you set for Git, credential helpers, and agent CLIs. You can override the command for your
 default host with `[remote] command`. See
 [The app’s own engine](#the-apps-own-engine).
 
@@ -1919,30 +2040,30 @@ For a bundled engine, the window offers to
 custom `[remote] command`, it tells you which side needs an update. Click
 **Reconnect** when ready.
 
-In a remote window, repositories, agents and GitHub settings belong to the
+In a remote window, repositories, agents and forge settings belong to the
 host. Appearance, display and keyboard shortcuts
-come from the app’s local configuration. **General > Configuration files**
+come from the app’s local configuration. **General → Configuration files**
 shows where each file lives. If a file cannot be read, Perch keeps its
 last settings and disables edits to that file. You can still switch the
 window’s environment.
 
 ### Adding a repository on a host
 
-In a remote window, choose **Add repository…** to open **Settings >
-Repositories**. Enter a repository name or a path on the host.
+In a remote window, choose **Add repository…** to open **Settings →
+Repositories**. The host uses the accounts configured in its own
+**Settings → General → Source forges**.
 
-- **GitHub repository.** Enter `owner/name` or a github.com URL. The engine
-  clones into the folder shown under **Clone into** (`clone_root` in the host’s
-  config.toml), or your home directory if unset. It reuses an existing clone of
-  the same repository. If another folder has that name, Perch reports the
-  conflict and leaves it alone. The engine supplies its GitHub token for that
-  clone operation only. Later fetches and pushes use the host’s Git
-  credentials.
-- **Existing clone.** Enter its path on the host, starting with `/` or `~/`.
+- **Clone a repository.** Enter a repository URL for a configured host. You
+  can also enter `owner/name` for GitHub.com or `account:path` to select an
+  account explicitly. For example, `work:platform/services/api` selects the
+  GitLab account named `work` for a project in a subgroup. The engine clones
+  into the directory under **Clone into** (`clone_root`, which defaults to
+  your home directory). It can reuse an existing clone of the same repository.
+- **Use an existing clone.** Enter its path on the host, starting with `/` or
+  `~/`.
 
-Press Enter or click **Add** to submit. Perch keeps your entry while the clone
-runs and shows any error so you can correct it. For GitHub Enterprise, clone the
-repository yourself and add its path.
+Press Enter or click **Add**. Perch keeps your entry while the clone runs and
+shows any error so you can correct it.
 
 ### Limits
 

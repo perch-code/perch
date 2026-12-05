@@ -1,124 +1,60 @@
 # Perch
 
-I got tired of flipping between github.com, VS Code, and Claude/Codex, so I
-made Perch to combine them into one native application.
+I built Perch because I kept switching between a pull request in my browser,
+a definition in my editor, and a conversation with a coding agent.
 
-[Perch homepage](https://perch.chat/) · [Field Guide](https://perch.chat/guide/)
+Perch brings those into one native app for macOS and Linux. Open a pull
+request or GitLab merge request, follow a changed function to its callers,
+and leave feedback on the diff. You can also ask an agent about the same
+line. Its answer stays in Perch until you choose what to share.
 
-Features:
+<img src="docs/screenshot.png" width="720" alt="Perch showing a pull request's code, a review thread, callers of a function, and the inbox">
 
-* Uses `gh` for GitHub and local coding-agent CLIs for Ask, Work, and Review.
-* Fully integrated with GitHub's inbox, PRs, and issues.
-* Completely browsable codebase for each PR and code review.
-* Language server protocol (LSP) support, so you can "find references",
-  "open call hierarchy", and so on.
-* Threaded GitHub-style conversations with humans and agents.
-* Client-side reviews with Claude Code, Codex, Gemini, or OpenCode.
+## Connect your repositories
 
-<img src="docs/screenshot.png" width="720" alt="Perch showing a pull request's code with a review thread, find references, and the inbox">
+You can work with repositories from several hosts in the same window.
 
-## Install
+| Where your code lives | Where to start |
+| --- | --- |
+| GitHub.com or GitHub Enterprise Server | Open a notification in **Inbox**, or find a pull request or issue in **Browse**. Draft line comments and submit them with your review. |
+| GitLab.com or self-managed GitLab | Open a to-do in **Inbox**, or find a merge request or issue in **Browse**. Review a diff, submit inline drafts, and resolve discussions. Subgroups are supported. |
+| Bitbucket Cloud or Bitbucket Data Center (experimental) | Select a repository in **Browse** to find its pull requests and inspect build statuses. Cloud also supports approvals and requests for changes. Use Bitbucket itself to merge. |
+| A local Git checkout | Add its folder to work on a branch or review a worktree with an agent. |
 
-You need:
+## Install and open your first review
 
-- A Mac (Apple Silicon or Intel) or Linux (x86_64 or arm64, glibc 2.35+,
-  GTK 3), with git
-- The [GitHub CLI](https://cli.github.com/), signed in with `gh auth login`
-- For agents: [Claude Code](https://claude.com/claude-code) 2.1.223+,
-  [Codex CLI](https://github.com/openai/codex) 0.155.1+,
-  [Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy`)
-  1.5.5+, or [OpenCode](docs/configuration.md#opencode) 2.3.0+, signed in
+Install Git on the machine with your checkout. The desktop app runs on
+Apple Silicon and Intel Macs, and on x86_64 and arm64 Linux with glibc 2.35+
+and GTK 3.
 
-Then install the latest release:
-
-```bash
+```sh
 curl -fsSL https://perch.chat/install.sh | sh
 ```
 
-On a Mac, install.sh puts Perch.app in `/Applications`. On Linux, it unpacks Perch
-into `~/.local/share/perch`. Either way it links `~/.local/bin/perch` to it and,
-if `~/.local/bin` isn't on your `PATH`, adds it in your shell's startup file
-(`~/.zshenv`, `~/.bashrc` or similar). Set `PERCH_NO_MODIFY_PATH=1` to skip that.
+1. Launch **Perch** from Applications on macOS, or run `perch` on Linux.
+2. Connect your account. For GitHub.com, Perch can use an existing
+   `gh auth login`. For another host or account, open **Settings → General →
+   Source forges**, add the account, and specify its host and credential source.
+3. In **Settings → Repositories**, add your checkout or enter a repository
+   URL. If you use two accounts on the same host, enter `account:path` to
+   choose one explicitly, for example `work:platform/services/api` for a
+   GitLab project.
+4. Select the repository in **Browse** and open a change. Read the discussion
+   in **Conversation**, then switch to **Code** to inspect the diff or explore
+   the rest of the branch.
 
-The macOS app is signed and notarized by Apple, so you can instead download
-`Perch-macos-arm64.tar.gz` (or `-x86_64`) from
-[Releases](https://github.com/perch-code/perch/releases/latest), unpack it, and
-drag Perch.app to `/Applications`. To run `perch context` from a terminal, link
-the CLI yourself and put `~/.local/bin` on your `PATH`:
+The installer also adds a launcher in `~/.local/bin`. For manual downloads,
+agent CLI versions, and language server setup, see the
+[Field Guide installation chapter](https://perch.chat/guide/install.html).
 
-```bash
-mkdir -p ~/.local/bin
-ln -sf /Applications/Perch.app/Contents/MacOS/perch ~/.local/bin/perch
-```
+## Work with coding agents
 
-After that, Perch checks for new releases. Click "Restart to update" to
-upgrade when one is detected. On a Mac, permissions you've granted Perch carry
-over to new versions.
+Ask Claude Code, Codex, Gemini (via `agy`), or OpenCode to explain a change,
+review a diff, or work on a branch in its own Git worktree. Sign in to the
+agent CLI on the machine with the checkout. That can be your desktop or an
+SSH host running Perch’s engine. Review agent findings locally, then select
+the comments you want to send to the author.
 
-## Setup
-
-Configure Perch in Settings (`Cmd-,`) or by editing `~/.perch/config.toml`.
-Settings writes that file, and Perch takes up edits you make by hand while
-it runs. See [docs/configuration.md](docs/configuration.md) for all settings.
-
-### GitHub
-
-Perch looks for a GitHub token in this order: `GITHUB_TOKEN`, `GH_TOKEN`,
-`gh auth token`, then `token` in the config. Apps launched from Finder don't
-see your shell's environment, so `gh auth login` is the simplest route. With
-none of those, Perch asks your login shell as it starts, so a token exported
-in a startup file such as `~/.zprofile` or `~/.zshrc` is found too.
-
-GitHub rate-limits each account to 5,000 REST requests an hour, plus a
-separate GraphQL budget. Run `gh api rate_limit` to see what's left, and
-raise `poll_interval_secs` in the config if Perch is using too much.
-
-### Repositories
-
-```toml
-[[repo]]
-github = "slatedb/slatedb"
-root = "~/Code/slatedb"         # your local clone
-
-[[repo]]
-root = "~/Code/side-project"    # a local-only repo works too
-```
-
-`root` is where Perch finds your branches and worktrees. Removing a
-repository leaves its checkouts and worktrees on disk.
-
-## Language servers
-
-Perch starts language servers when you browse a codebase. The following LSPs
-are currently supported:
-
-| Language | Server |
-|---|---|
-| Rust | rust-analyzer |
-| Go | gopls |
-| TypeScript, JavaScript | typescript-language-server |
-| Java | jdtls |
-| Python | ty |
-
-Perch will offer to install missing LSPs as needed. rust-analyzer and jdtls
-run the checkout's build code, so outside your own work Perch asks before
-starting them. To always trust a repository:
-
-```toml
-[[repo]]
-github = "slatedb/slatedb"
-lsp.trust = true
-```
-
-## Agent safety
-
-Agents run sandboxed.
-
-- You choose each agent's permission level: Read only, Ask me, Auto-review,
-  or Allow all.
-- Agents never get your GitHub token or other secrets from the environment.
-- Nothing is posted to GitHub unless you trigger it.
-
-## License
-
-Apache 2.0. See [LICENSE](LICENSE).
+- [Field Guide](https://perch.chat/guide/) · [Review your first pull request](https://perch.chat/guide/first-review.html) · [Work on an SSH host](https://perch.chat/guide/remote-engine.html)
+- [Configuration and account examples](docs/configuration.md) · [Building from source and running local forge fixtures](DEVELOPER.md)
+- [Project homepage](https://perch.chat/) · [Apache 2.0 license](LICENSE)

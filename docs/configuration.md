@@ -29,17 +29,23 @@ again.
 
 Settings changes only the keys you edit and preserves comments. Most edits
 apply within seconds. Restart the app for `[display]` or `[ui] code_font`
-changes, and restart the engine for `worktrees_dir`. Edit the file directly to
-change `token`, `worktrees_dir`, or an existing repository’s `github` and
-`root`.
+changes, and restart the engine for `worktrees_dir`.
+
+These settings require an edit to the engine’s file.
+
+- Static tokens (`token` and a forge account’s `auth.token`).
+- `worktrees_dir`, an existing repository’s `github`, `forge`, `path`, or `root`, and a local-only repository’s `name`.
+- `[work] approval_timeout_mins`, each agent’s `env_passthrough`, `env`, and `env_commands`, and `[agent.opencode] respect_user_config`.
+
+Edit `[remote] command` in the desktop machine’s file.
 
 | Key | Default | What it does |
 |---|---|---|
 | `token` | none | GitHub token to use if the process environment and `gh` provide none. Editing this setting clears the current public session. The next poll resolves credentials again. Perch also checks again when GitHub rejects the token. |
-| `poll_interval_secs` | `60` | Shortest time between inbox polls; GitHub can ask for longer |
-| `github_host` | none | A GitHub Enterprise host to connect using its own gh CLI credentials |
-| `[forge.providers.<id>]` | none | Additional source forge (`kind`: `github`, `gitlab`, `bitbucket_cloud`, `bitbucket_data_center`; `host`, `git_protocol`, `.auth`, `.access`, `.tls`) |
-| `[[repo]] forge`, `path` | none | Forge provider id and arbitrary-depth repository path (for example `org/group/sub/repo`) |
+| `poll_interval_secs` | `60` | Shortest time between inbox polls. A forge can request a longer interval. |
+| `github_host` | none | Shorthand for a GitHub Enterprise Server host that uses its own `gh` credentials. |
+| `[forge.providers.<id>]` | none | One source forge account. Set `kind` and `host`, then configure its credentials under `.auth`. |
+| `[[repo]] forge`, `path` | none | Account ID and repository path on that forge. GitLab paths can include subgroups. |
 | `[agent] binary` | `"claude"` | Claude Code executable, a name on `PATH` or a path |
 | `[agent] summary_provider` | none | CLI for automatic PR and issue description rewrites. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
 | `[agent] env_passthrough` | `[]` | Env var names kept through secret scrubbing for gateway auth (forge tokens remain unconditionally scrubbed; also supported on `codex`, `gemini`, `opencode`) |
@@ -75,25 +81,25 @@ change `token`, `worktrees_dir`, or an existing repository’s `github` and
 | `[prompts] pr_summary` | built-in default | Editorial instructions for automatic pull request description rewrites (Perch keeps its read-only, untrusted-data, and Markdown-only wrappers) |
 | `[prompts] issue_summary` | built-in default | Editorial instructions for automatic issue description rewrites (Perch keeps its read-only, untrusted-data, and Markdown-only wrappers) |
 | `[prompts] pr_description` | built-in default | Editorial instructions when drafting a new pull request's title and description (Perch keeps its read-only, untrusted-data, and output-format wrappers) |
-| `[prompts] issue_draft` | built-in default | Editorial instructions when drafting a GitHub issue from a pull request being closed, or already closed (Perch keeps its read-only, untrusted-data, and output-format wrappers) |
+| `[prompts] issue_draft` | built-in default | Editorial instructions when drafting an issue from a pull request being closed, or already closed (Perch keeps its read-only, untrusted-data, and output-format wrappers) |
 | `[keybindings]` *action* | the action's keys | Keys for an action by its id: a string such as `"super+t"`, a list of them, or `""` for none; see [Keyboard shortcuts](reference.md#keyboard-shortcuts) |
 | `[ui] appearance` | `"system"` | `"light"`, `"dark"` or `"system"` |
 | `[ui] theme` | `"classic"` | `"classic"`, `"warm-linen"` or `"blue-mist"`. A fresh Perch home starts with `"warm-linen"`. |
 | `[ui] code_font` | none | Code font off macOS; on macOS code is always SF Mono; applies after a restart |
 | `[display] zoom` | `1.0` | Scales the whole window, `0.75` to `2.0`; applies after a restart |
 | `[display] code_font_size` | `12` | Code font size before zoom, `8` to `32`; applies after a restart |
-| `clone_root` | `~` | Directory on the SSH host for repositories you add by name, such as `"~/Code"` |
+| `clone_root` | `~` | Parent directory for repositories cloned by name or URL on the machine running the engine. Set **Clone into** in Settings → Repositories, for example to `~/Code`. |
 | `worktrees_dir` | `$PERCH_HOME/worktrees` (normally `~/.perch/worktrees`) | Base directory for new Perch-managed branch worktrees. Applies after an engine restart. |
 | `[remote] host` | none | SSH host to use when there is no saved window session (for example `"chris@devbox:2222"`). Perch subsequently reopens each window in its last environment. |
 | `[remote] command` | none | Custom engine command for the host’s login shell, such as `"perchd bridge"`. By default the app uploads and starts its bundled engine. |
 | `[lsp] max_memory_mb` | `8192` | Combined memory budget for language servers. Perch stops idle servers first. |
 | `[[knowledge]] dir` | required per entry | External directory relative to `$PERCH_HOME/knowledge/` |
 | `[[knowledge]] repos` | every repository | Repositories whose agents may read this directory |
-| `[[repo]] github` | none | The repository's `owner/repo` on GitHub; leave out for a local-only repository |
+| `[[repo]] github` | none | Shorthand for the `owner/repo` on github.com. A root-only entry takes its identity from a recognized remote or uses `local/<name>`. |
 | `[[repo]] name` | the repo's name | Name shown in the sidebar |
 | `[[repo]] root` | none | Path to your local clone, where Perch finds branches and creates worktrees |
 | `[[repo]] base` | the remote's default | Base branch, when the remote doesn't say |
-| `[[repo]] sync_history` | `false` | Keep the repository's GitHub issues, pull requests and discussions available to agents |
+| `[[repo]] sync_history` | `false` | Keep GitHub or GitLab issues, pull or merge requests, and their discussions available to agents. |
 | `[repo.work] write` | `[]` | Extra directories Work runs may write, such as a package cache |
 | `[repo.work] network` | `[]` | Hosts Work runs may reach, such as `index.crates.io` |
 | `[repo.work] approvals` | `[work] approvals` | Overrides it for this repository; also takes `"never"`, which allows every request |
@@ -151,10 +157,11 @@ repos = ["slatedb/slatedb", "slatedb/slatedb-go"]
 dir = "notes"
 ```
 
-List GitHub repositories as `owner/repo` or local repositories as
-`local/<name>`. Names are case-insensitive. Omit `repos` to share the directory
-with every repository, or use an empty list to share it with none. In Settings,
-turning off **All repositories** starts with an empty list.
+Use `owner/repo` for github.com, `host/path` for another configured host
+(for example `gitlab.example.com/team/subgroup/service`), or `local/<name>`
+for a local repository. Names are case-insensitive. Omit `repos` to share the
+directory with every repository, or use an empty list to share it with none. In
+Settings, turning off **All repositories** starts with an empty list.
 
 Put Markdown on the machine running the engine. An optional `INDEX.md` gives
 agents a starting point. Links to original messages or documents let them check
@@ -208,76 +215,95 @@ respect_user_config = true
 
 ## Source forges (`[forge.providers.<id>]`)
 
-Perch connects to `github.com` by default. Add `[forge.providers.<id>]` tables
-to work with self-hosted GitLab, `gitlab.com`, Bitbucket Cloud, Bitbucket Data
-Center, or GitHub Enterprise alongside `github.com` in the same window.
+Each account has an ID, a host, and a source of credentials on the machine
+running the engine. Perch includes a github.com account by default. It checks
+`GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token --hostname github.com`, and the
+top-level `token` setting in that order. If all are empty, it also checks the
+two variables in your login shell. You can add GitHub Enterprise Server,
+gitlab.com, self-hosted GitLab, Bitbucket Cloud, or Bitbucket Data Center.
 
-In **Settings → General → Source forges**, add an account or edit an existing
-one. Use an environment variable name or a token command for credentials.
-For multiple accounts on one host, set their owners and choose a default
-account. Under **Settings → Repositories**, enter a repository URL or
-`account:path` to bind that repository to a particular account.
+To connect another account, open **Settings → General → Source forges**.
+Choose **Add…**, enter a **Provider ID** such as `work-gitlab`, select the
+forge, and enter its hostname. Under **Token environment variables**, enter
+the name of a variable available to the engine. You can also set a **Token
+command** that prints the token to standard output without prompting. Perch
+checks the listed variables in order before running the command. A provider’s
+`auth.token` in the config file is a final fallback. The account row shows the
+connection status and, when available, the signed-in username.
+
+Under **Settings → Repositories**, enter a repository URL or use
+`account:path` to select an account explicitly. For example,
+`work-gitlab:org/group/subgroup/service` selects the GitLab account below.
+To use an existing checkout, enter its folder on the engine's machine.
 
 ```toml
 [forge.providers.work-gitlab]
-kind = "gitlab"                     # github | gitlab | bitbucket_cloud | bitbucket_data_center
+kind = "gitlab"
 host = "gitlab.internal.example"
-git_protocol = "ssh"                # ssh | https
-connect_timeout_secs = 10
-request_timeout_secs = 30
+git_protocol = "https"
 
 [forge.providers.work-gitlab.auth]
 token_env = ["GITLAB_TOKEN"]
-token_command = [
-  "sh",
-  "-c",
-  "glab api user --hostname gitlab.internal.example >/dev/null 2>&1; glab config get token --host gitlab.internal.example",
-]
-
-# Optional reverse-proxy / zero-trust access header (non-interactive, cached for ttl_secs)
-[forge.providers.work-gitlab.access]
-header_name = "cf-access-token"
-header_command = ["cloudflared", "access", "token", "-app", "https://gitlab.internal.example"]
-ttl_secs = 300
-
-# Optional custom CA bundle or mTLS client certificate
-# [forge.providers.work-gitlab.tls]
-# ca_cert = "~/.config/certs/corp-root.pem"
-# client_cert = "~/.config/certs/client.pem"
-# client_key = "~/.config/certs/client.key"
 
 [[repo]]
 forge = "work-gitlab"
-path = "org/group/subgroup/service" # arbitrary subgroup depth supported
+path = "org/group/subgroup/service"
 root = "~/Workspace/service"
 ```
 
+If your GitLab CLI configuration holds a token for this host, add
+`token_command = ["glab", "config", "get", "token", "--host", "gitlab.internal.example"]`
+under `[forge.providers.work-gitlab.auth]`. Perch sends tokens beginning
+with `glpat-` in the `PRIVATE-TOKEN` header and sends other GitLab tokens
+as `Authorization: Bearer`. [GitLab CLI configuration lookup](https://docs.gitlab.com/cli/config/get/)
+
 ### Bitbucket Cloud and Data Center
 
-Both providers are **Tier 2 (Experimental)**. Perch tests their request formats
-against mock servers. The Cloud adapter supports pull requests, paginated
-discussions and commit build statuses. Data Center supports pull-request
-metadata and build statuses. Its discussion view includes the description.
-Versioned edits, participant verdicts and the full activity feed on Data Center,
-and guarded merges on either provider, are unavailable.
+Both Bitbucket integrations are **experimental**. Add the repository, then
+select it in Browse to find a pull request. Both show build statuses. Cloud
+also displays comment threads and lets you reply, resolve a thread, approve,
+or request changes. On Data Center, Perch loads only the PR description
+into the discussion view. You can post comments from Perch and read the
+comment history on Bitbucket. Open the PR on Bitbucket to merge it.
 
-Bitbucket Cloud supports HTTP Basic authentication with an Atlassian account
-email and API token. Set the username separately so the existing token command
-or environment lookup can supply the secret.
+For Cloud, use your Atlassian account email as `basic_username` and supply its
+API token through the environment or a token command. In Settings,
+**Basic auth username** is under **Advanced settings…**. A bearer access
+token works with `basic_username` omitted.
+[Atlassian API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/)
 
 ```toml
 [forge.providers.bitbucket]
 kind = "bitbucket_cloud"
 host = "bitbucket.org"
+git_protocol = "https"
 
 [forge.providers.bitbucket.auth]
 basic_username = "you@example.com"
 token_env = ["BITBUCKET_API_TOKEN"]
+
+[[repo]]
+forge = "bitbucket"
+path = "workspace/repo"
 ```
 
-Omit `basic_username` for a bearer access token. For a service using legacy
-username and app-password credentials, set `basic_username` to that username.
-[Atlassian API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/)
+For Data Center, use the installation's host, a bearer token, and the
+repository’s project key and slug. Leave `basic_username` unset. Perch
+accepts that setting only for Bitbucket Cloud.
+
+```toml
+[forge.providers.company-dc]
+kind = "bitbucket_data_center"
+host = "bitbucket.internal.example"
+git_protocol = "https"
+
+[forge.providers.company-dc.auth]
+token_env = ["BITBUCKET_DC_TOKEN"]
+
+[[repo]]
+forge = "company-dc"
+path = "PROJECT/repo"
+```
 
 ### Multiple accounts on one host
 
@@ -322,23 +348,61 @@ path. GitLab paths can include subgroups.
 
 ### Connections
 
-Both HTTP timeouts take a positive number of seconds. The connection timeout
-covers connecting to an endpoint. The request timeout covers reading the
-response and any retries of that read.
+Under **Advanced settings…**, use **Git protocol** (`git_protocol`) to choose
+`ssh` or `https` for clones. Explicit provider tables default to SSH. The
+built-in github.com account and the account created by `github_host` default
+to HTTPS. The SSH user (`ssh_user`) defaults to `git`. Use `ssh_port` for
+a custom port. Bitbucket Data Center defaults to 7999. On other forges,
+Perch omits the port and lets your SSH client select it (normally 22).
+
+`web_base_path` is the URL path where the web UI is mounted. It defaults to
+the server root. For a GitLab installation at `https://git.example.com/gitlab`,
+set `host = "git.example.com"` and `web_base_path = "/gitlab"`. The prefix
+applies to web links, HTTPS clone URLs, and the derived API endpoints. SSH
+clone URLs use the repository path.
+
+GitHub Enterprise Server and Bitbucket Data Center also honor this setting.
+For Enterprise mounted at `/engineering`, Perch uses `/engineering/owner/repo`
+for the repository web link, `/engineering/owner/repo.git` for an HTTPS clone,
+and `/engineering/api/v3` and `/engineering/api/graphql` for the default API
+endpoints. For Data Center mounted at `/stash`, the corresponding paths are
+`/stash/projects/PROJECT/repos/repo`, `/stash/scm/PROJECT/repo.git`, and
+`/stash/rest/api/1.0`. Leave the mount out of `[[repo]] path` on all three
+forges.
+
+A GitLab installation behind an access proxy might also need a header command
+and a private CA bundle.
+
+```toml
+[forge.providers.work-gitlab.access]
+header_name = "cf-access-token"
+header_command = ["cloudflared", "access", "token", "-app", "https://gitlab.internal.example"]
+ttl_secs = 300
+
+[forge.providers.work-gitlab.tls]
+ca_cert = "~/.config/certs/corp-root.pem"
+```
+
+To supply several access headers, set `access.headers_json_command` to a
+command that prints a JSON object mapping header names to string values.
+Perch caches header values for `access.ttl_secs` seconds (default 300).
+Set `access.remediation` to the sign-in instructions Perch should display
+when the access session expires.
+
+Set `connect_timeout_secs` or `request_timeout_secs` in the provider table
+to a positive number of seconds. The connection timeout defaults to 10
+seconds. GitHub API requests default to 20 seconds, and GitLab and Bitbucket
+API requests default to 30 seconds. The request timeout includes retries of
+that request.
 
 For GitHub Enterprise, Perch derives the REST and GraphQL endpoints from the
 host. For example, `host = "git.example.com"` uses
 `https://git.example.com/api/v3` and `https://git.example.com/api/graphql`.
 Set `api_url` or `graphql_url` on the provider when your installation uses
 different endpoints. These origins can receive the configured credentials.
-The same `.access` and `.tls` settings shown above apply to GitHub Enterprise.
+The same `.access` and `.tls` settings apply to GitHub Enterprise.
 A CA file can contain several PEM certificates. Set both `client_cert` and
 `client_key` for mutual TLS.
-
-For GitLab served under a path such as `https://git.example.com/gitlab`,
-set `host = "git.example.com"` and `web_base_path = "/gitlab"`. Perch uses
-that prefix for web links, HTTPS clone URLs and the default REST endpoint.
-Set `ssh_port` if GitLab advertises a separate SSH port.
 
 The legacy `github_host` setting creates an Enterprise provider that runs
 `gh auth token --hostname <host>`. Public GitHub credentials stay with the
@@ -367,9 +431,11 @@ Perch looks for Gemini Neon, Claude Opus, then Codex Astra, in that order.
 If you select a specific CLI and it is unavailable, Perch reports that it
 could not generate the summary.
 
-To draft a PR or issue, use the model picker beside **Write with…**. It
-starts with the model and effort you last used to ask an agent in that review,
-or your default agent settings on first use. Your choice applies to that draft.
+To draft a PR or issue, choose the model and effort beside the drafting
+button. The button names the selected agent, for example **Write with Codex**.
+The picker starts with the model and effort you last used to ask an agent in
+that review, or your default agent settings on first use. Your choice applies
+to that draft.
 
 For example, to use a model served by your company’s OpenCode gateway, use
 its ID from `opencode models` and enable your existing OpenCode configuration.

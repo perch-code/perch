@@ -134,8 +134,4 @@ if ! on_path; then
 	esac
 fi
 
-if ! command -v gh >/dev/null 2>&1; then
-	echo "Perch needs the GitHub CLI: install it from https://cli.github.com, then run gh auth login"
-elif ! gh auth status >/dev/null 2>&1; then
-	echo "Sign in to GitHub before starting Perch: gh auth login"
-fi
+echo "Open Perch to add a checkout in Settings → Repositories. Configure forge accounts in Settings → General → Source forges."

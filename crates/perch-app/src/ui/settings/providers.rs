@@ -31,7 +31,7 @@ const FORGE: &[Field] = &[
     (
         "auth.token_command",
         "Token command",
-        "glab auth token --hostname gitlab.example.com",
+        "glab config get token --host gitlab.example.com",
     ),
 ];
 const FORGE_ADVANCED: &[Field] = &[

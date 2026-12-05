@@ -1,24 +1,28 @@
 <p class="note"><b>Using SSH?</b><a href="#install">Install Perch</a> on your desktop, then <a href="remote-engine.html#setting-up-a-host">set up the host</a> where your code lives.</p>
 
-<h2 id="sign-in">1. Sign in to the GitHub CLI</h2>
-<p>Perch runs on macOS (Apple Silicon or Intel) and Linux (<code>x86_64</code> or <code>arm64</code> with glibc 2.35+ and GTK 3). Install Git and the <a href="https://cli.github.com/">GitHub CLI</a>, then run this command.</p>
-<pre><code>gh auth login</code></pre>
-<p>Perch can use your GitHub CLI login even when you launch it outside a terminal. For token settings and permissions, see <a href="authentication.html">Authentication</a>.</p>
-
-<h2 id="install">2. Install Perch</h2>
+<h2 id="install">1. Install Perch</h2>
+<p>Perch runs on macOS (Apple Silicon or Intel) and Linux (<code>x86_64</code> or <code>arm64</code> with glibc 2.35+ and GTK 3). Install Git, then run the installer.</p>
 <pre><code>curl -fsSL https://perch.chat/install.sh | sh</code></pre>
 <p>On macOS, the installer puts the signed and notarized <code>Perch.app</code> in <code>/Applications</code>. On Linux, it installs Perch in <code>~/.local/share/perch</code>. Both create a launcher at <code>~/.local/bin/perch</code>. Set <code>PERCH_NO_MODIFY_PATH=1</code> if you manage your shell’s <code>PATH</code> yourself.</p>
 <p>You can also download the archive for your platform from <a href="https://github.com/perch-code/perch/releases/latest">Releases</a>.</p>
 
-<h2 id="repositories">3. Launch Perch and connect a repository</h2>
-<p>Launch Perch from Applications on macOS or run <code>perch</code> on Linux. Your GitHub inbox opens first.</p>
+<h2 id="sign-in">2. Connect your forge account</h2>
+<p>Launch Perch from Applications on macOS or run <code>perch</code> on Linux.</p>
+<ul>
+<li><b>GitHub.com.</b> Sign in with <code>gh auth login</code> using the <a href="https://cli.github.com/">GitHub CLI</a>. Perch can also read a token from <code>GITHUB_TOKEN</code> or <code>GH_TOKEN</code>.</li>
+<li><b>GitHub Enterprise, GitLab, or Bitbucket.</b> Open <b>Settings → General → Source forges</b> and choose <b>Add…</b>. Give the account an ID, choose the forge and host, and enter the name of a token environment variable or a command that prints the token. Bitbucket Cloud and Bitbucket Data Center are experimental.</li>
+</ul>
+<p>For token lookup and permissions, see <a href="authentication.html">Authentication</a>. For Bitbucket Cloud API tokens, multiple accounts on one host, and sample config files, see <a href="configuration.html#source-forges">Source forges</a>.</p>
+
+<h2 id="repositories">3. Add your repository</h2>
+<p>Press <kbd>Cmd-,</kbd> (<kbd>Ctrl-,</kbd> on Linux) and choose <b>Repositories</b>. Enter a repository URL to clone it, or choose the folder of an existing checkout. To select a specific account, enter its ID followed by the project path, for example <code>work-gitlab:team/subgroup/service</code>. You can also add a local-only repository by its folder.</p>
 <figure class="plate-frame">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../img/guide/inbox-dark.png">
     <img src="../img/guide/inbox-light.png" width="318" height="330" loading="lazy" alt="Inbox tab selected beside Worktrees and Browse, above a list of GitHub notifications">
   </picture>
 </figure>
-<p>Press <kbd>Cmd-,</kbd> (<kbd>Ctrl-,</kbd> on Linux), choose <b>Repositories</b>, and add your local clone. You can also add a repository in <a href="configuration.html#repositories-and-local-roots">config.toml</a>.</p>
+<p><b>Inbox</b> collects GitHub notifications and GitLab To-Dos. For a Bitbucket pull request, select its repository under <b>Browse</b> or paste its URL into <b>Open…</b>.</p>
 
 <h2 id="tools">4. Set up optional tools</h2>
 <p>Agents are optional. To use one, sign in on the machine with your checkout.</p>
@@ -31,7 +35,7 @@
 <p>For <a href="code-navigation.html">code navigation</a>, Perch offers to install a language server when you need one. It supports Rust, Go, TypeScript, JavaScript, Java, and Python. On external PRs it <a href="configuration.html#work-language-servers-and-appearance">asks before starting a Rust or Java server</a>.</p>
 
 <h2 id="next">What to do next</h2>
-<p>Choose your repository under <b>Browse</b> (<kbd>Ctrl-3</kbd> on macOS). Then try a walkthrough.</p>
+<p>Choose your repository under <b>Browse</b> (<kbd>Ctrl-3</kbd> on macOS, <kbd>Alt-3</kbd> on Linux). Then try a walkthrough.</p>
 <div class="next-steps">
   <a href="first-review.html">
     <b>Review your first pull request →</b>
