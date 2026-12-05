@@ -58,8 +58,14 @@ async fn start_mock_gitlab(
     let addr = listener.local_addr().unwrap();
     let approvals = Arc::new(AtomicUsize::new(0));
     let comment_posts = Arc::new(AtomicUsize::new(0));
+    let published_discussions: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pending_drafts: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let approvals_c = Arc::clone(&approvals);
     let posts_c = Arc::clone(&comment_posts);
+    let published_c = Arc::clone(&published_discussions);
+    let drafts_c = Arc::clone(&pending_drafts);
 
     let task = tokio::spawn(async move {
         loop {
@@ -68,6 +74,8 @@ async fn start_mock_gitlab(
             };
             let approvals_c = Arc::clone(&approvals_c);
             let posts_c = Arc::clone(&posts_c);
+            let published_c = Arc::clone(&published_c);
+            let drafts_c = Arc::clone(&drafts_c);
             tokio::spawn(async move {
                 let req = read_request(&mut socket).await;
                 if req.is_empty() {
@@ -87,8 +95,10 @@ async fn start_mock_gitlab(
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("GET");
                 let path = parts.next().unwrap_or("/");
+                let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
 
-                let (status, body) = if path == "/api/v4/user" {
+                let owned_body: String;
+                let (status, body): (&str, &str) = if path == "/api/v4/user" {
                     (
                         "200 OK",
                         r#"{"id":1,"username":"tyson","name":"Tyson","avatar_url":""}"#,
@@ -97,10 +107,7 @@ async fn start_mock_gitlab(
                     && path == "/api/graphql"
                     && req.contains("PerchMergeSource")
                 {
-                    let variables = serde_json::from_str::<serde_json::Value>(
-                        req.split_once("\r\n\r\n").unwrap().1,
-                    )
-                    .unwrap();
+                    let variables = serde_json::from_str::<serde_json::Value>(req_body).unwrap();
                     assert_eq!(
                         variables["variables"],
                         serde_json::json!({"path":"org/storage/r2/worker","iid":"42"})
@@ -132,26 +139,67 @@ async fn start_mock_gitlab(
                         }"#,
                     )
                 } else if method == "GET" && path.contains("/merge_requests/42/discussions") {
-                    (
-                        "200 OK",
-                        r#"[{
-                            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    let mut all = vec![serde_json::json!({
+                        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "notes": [{
+                            "id": 501,
+                            "body": "Check error handling here",
+                            "author": {"id":2,"username":"reviewer","avatar_url":""},
+                            "system": false,
+                            "resolvable": true,
+                            "resolved": false,
+                            "position": {
+                                "head_sha": "1111111111111111111111111111111111111111",
+                                "old_path": "src/lib.rs",
+                                "new_path": "src/lib.rs",
+                                "new_line": 12
+                            }
+                        }]
+                    })];
+                    all.extend(published_c.lock().unwrap().iter().cloned());
+                    owned_body = serde_json::Value::Array(all).to_string();
+                    ("200 OK", owned_body.as_str())
+                } else if method == "GET" && path.ends_with("/merge_requests/42/draft_notes") {
+                    owned_body =
+                        serde_json::Value::Array(drafts_c.lock().unwrap().clone()).to_string();
+                    ("200 OK", owned_body.as_str())
+                } else if method == "POST" && path.ends_with("/merge_requests/42/draft_notes") {
+                    assert!(req.contains("position") && req.contains("src/old.rs"));
+                    posts_c.fetch_add(1, Ordering::SeqCst);
+                    let parsed: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                    let mut drafts = drafts_c.lock().unwrap();
+                    let draft_id = 700 + drafts.len() as u64 + 1;
+                    let draft = serde_json::json!({
+                        "id": draft_id,
+                        "author_id": 1,
+                        "note": parsed["note"],
+                        "position": parsed["position"],
+                    });
+                    drafts.push(draft.clone());
+                    owned_body = draft.to_string();
+                    ("201 Created", owned_body.as_str())
+                } else if method == "POST"
+                    && path.ends_with("/merge_requests/42/draft_notes/bulk_publish")
+                {
+                    let drafts: Vec<_> = drafts_c.lock().unwrap().drain(..).collect();
+                    let mut published = published_c.lock().unwrap();
+                    for draft in drafts {
+                        let note_id = 601 + published.len() as u64;
+                        published.push(serde_json::json!({
+                            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "individual_note": false,
                             "notes": [{
-                                "id": 501,
-                                "body": "Check error handling here",
-                                "author": {"id":2,"username":"reviewer","avatar_url":""},
+                                "id": note_id,
+                                "body": draft["note"],
+                                "author": {"id": 1, "username": "tyson", "avatar_url": ""},
                                 "system": false,
                                 "resolvable": true,
                                 "resolved": false,
-                                "position": {
-                                    "head_sha": "1111111111111111111111111111111111111111",
-                                    "old_path": "src/lib.rs",
-                                    "new_path": "src/lib.rs",
-                                    "new_line": 12
-                                }
+                                "position": draft["position"],
                             }]
-                        }]"#,
-                    )
+                        }));
+                    }
+                    ("204 No Content", "")
                 } else if method == "GET" && path.contains("/merge_requests?") {
                     (
                         "200 OK",
@@ -344,7 +392,7 @@ async fn gitlab_forge_passes_conformance_and_full_mr_review_workflow() {
         matches!(&summary.data,Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
     );
     assert!(
-        matches!(&submitted.comments[0].data,Some(perch_forge::PostedCommentData::Inline(row)) if row.viewer_can_update && row.viewer_can_delete)
+        matches!(&submitted.comments[0].as_ref().unwrap().data,Some(perch_forge::PostedCommentData::Inline(row)) if row.viewer_can_update && row.viewer_can_delete)
     );
     assert!(submitted.warning.is_none());
     assert_eq!(approvals.load(Ordering::SeqCst), 1);
@@ -438,7 +486,7 @@ async fn gitlab_review_retains_published_inline_after_the_summary_is_rejected() 
     assert_eq!(comment_posts.load(Ordering::SeqCst), 2);
     assert_eq!(submitted.comments.len(), 1);
     assert_eq!(
-        submitted.comments[0].target.id,
+        submitted.comments[0].as_ref().unwrap().target.id,
         RemoteId::new("gl:note:601")
     );
     assert!(submitted.warning.is_some());
@@ -2115,5 +2163,542 @@ mod reads {
         forge.probe_capabilities().await;
         assert!(perch_forge::capabilities(&forge)
             .contains(perch_forge::ForgeCapabilities::REVIEW_REQUEST_CHANGES));
+    }
+}
+
+mod draft_notes_batching {
+    use super::*;
+    use perch_forge::{ForgeError, PostedCommentData};
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    const BASE: &str = "2222222222222222222222222222222222222222";
+    const START: &str = "3333333333333333333333333333333333333333";
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+
+    fn mr_key() -> SubjectKey {
+        SubjectKey::new(
+            RepoKey::new("gitlab.internal.example", "org/review/proj").unwrap(),
+            ItemKind::PullRequest,
+            12,
+        )
+    }
+
+    fn inline_draft(path: &str, line: Option<u32>, body: &str) -> InlineCommentDraft {
+        InlineCommentDraft {
+            anchor: DiffAnchor {
+                path: path.into(),
+                old_path: Some(path.into()),
+                side: Side::Right,
+                start_line: None,
+                line,
+                opposite_line: line,
+                start_side: None,
+                start_opposite_line: None,
+                commit_sha: HEAD.into(),
+                diff_refs: Some(DiffRefs {
+                    base_sha: BASE.into(),
+                    start_sha: START.into(),
+                    head_sha: HEAD.into(),
+                }),
+            },
+            body: body.into(),
+        }
+    }
+
+    #[derive(Clone)]
+    struct DraftEntry {
+        id: u64,
+        author_id: u64,
+        note: String,
+        position: Value,
+    }
+
+    struct BatchServerState {
+        discussions: Vec<Value>,
+        draft_notes: Vec<DraftEntry>,
+        next_draft_id: u64,
+        next_note_id: u64,
+        drafts_404: bool,
+        fail_create_at: Option<usize>,
+        create_attempts: usize,
+        fail_bulk_publish_status: Option<u16>,
+        skip_publish_draft_index: Option<usize>,
+        requests: Vec<String>,
+        deleted_drafts: Vec<u64>,
+        bulk_publish_calls: usize,
+        direct_discussion_posts: usize,
+        approve_calls: usize,
+    }
+
+    impl Default for BatchServerState {
+        fn default() -> Self {
+            Self {
+                discussions: Vec::new(),
+                draft_notes: Vec::new(),
+                next_draft_id: 100,
+                next_note_id: 500,
+                drafts_404: false,
+                fail_create_at: None,
+                create_attempts: 0,
+                fail_bulk_publish_status: None,
+                skip_publish_draft_index: None,
+                requests: Vec::new(),
+                deleted_drafts: Vec::new(),
+                bulk_publish_calls: 0,
+                direct_discussion_posts: 0,
+                approve_calls: 0,
+            }
+        }
+    }
+
+    impl BatchServerState {
+        fn add_published(&mut self, body: &str, author_id: u64, position: Value) -> (String, u64) {
+            self.next_note_id += 1;
+            let id = self.next_note_id;
+            let hash = format!("d15c{id:036x}");
+            self.discussions.push(json!({
+                "id": hash,
+                "individual_note": false,
+                "notes": [{
+                    "id": id,
+                    "body": body,
+                    "author": {"id": author_id, "username": if author_id == 7 { "alice" } else { "bob" }, "avatar_url": ""},
+                    "created_at": "2026-10-01T10:00:00Z",
+                    "updated_at": "2026-10-01T10:00:00Z",
+                    "system": false,
+                    "resolvable": true,
+                    "resolved": false,
+                    "position": position,
+                }]
+            }));
+            (hash, id)
+        }
+
+        fn handle(&mut self, method: &str, path: &str, body: &str) -> (u16, String) {
+            let route = path.split('?').next().unwrap_or(path);
+            let mr_prefix = "/api/v4/projects/org%2Freview%2Fproj/merge_requests/12";
+            let rest = route.strip_prefix(mr_prefix).unwrap_or(route);
+            self.requests.push(format!("{method} {rest}"));
+            let data: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+
+            match (method, rest) {
+                ("GET", "") => (
+                    200,
+                    json!({
+                        "iid": 12,
+                        "title": "Batch test",
+                        "state": "opened",
+                        "sha": HEAD,
+                        "web_url": "https://gitlab.internal.example/org/review/proj/-/merge_requests/12",
+                        "diff_refs": {"base_sha": BASE, "start_sha": START, "head_sha": HEAD},
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/discussions") => (200, Value::Array(self.discussions.clone()).to_string()),
+                ("GET", "/draft_notes") => {
+                    if self.drafts_404 {
+                        return (404, json!({"message": "404 Not Found"}).to_string());
+                    }
+                    let items: Vec<Value> = self
+                        .draft_notes
+                        .iter()
+                        .map(|d| {
+                            json!({
+                                "id": d.id,
+                                "author_id": d.author_id,
+                                "note": d.note,
+                                "position": d.position,
+                            })
+                        })
+                        .collect();
+                    (200, Value::Array(items).to_string())
+                }
+                ("POST", "/draft_notes") => {
+                    if self.drafts_404 {
+                        return (404, json!({"message": "404 Not Found"}).to_string());
+                    }
+                    let attempt = self.create_attempts;
+                    self.create_attempts += 1;
+                    if self.fail_create_at == Some(attempt) {
+                        return (
+                            400,
+                            json!({"message": "400 Bad request - invalid position"}).to_string(),
+                        );
+                    }
+                    self.next_draft_id += 1;
+                    let entry = DraftEntry {
+                        id: self.next_draft_id,
+                        author_id: 7,
+                        note: data["note"].as_str().unwrap_or_default().to_owned(),
+                        position: data["position"].clone(),
+                    };
+                    let reply = json!({
+                        "id": entry.id,
+                        "author_id": entry.author_id,
+                        "note": entry.note,
+                        "position": entry.position,
+                    });
+                    self.draft_notes.push(entry);
+                    (201, reply.to_string())
+                }
+                ("DELETE", p) if p.starts_with("/draft_notes/") => {
+                    let id: u64 = p.trim_start_matches("/draft_notes/").parse().unwrap_or(0);
+                    self.deleted_drafts.push(id);
+                    let before = self.draft_notes.len();
+                    self.draft_notes.retain(|d| d.id != id);
+                    if self.draft_notes.len() == before {
+                        (404, json!({"message": "404 Draft Note Not Found"}).to_string())
+                    } else {
+                        (204, String::new())
+                    }
+                }
+                ("POST", "/draft_notes/bulk_publish") => {
+                    self.bulk_publish_calls += 1;
+                    if let Some(code) = self.fail_bulk_publish_status {
+                        return (
+                            code,
+                            json!({"message": format!("{code} bulk publish rejected")}).to_string(),
+                        );
+                    }
+                    let drafts = std::mem::take(&mut self.draft_notes);
+                    for (idx, draft) in drafts.into_iter().enumerate() {
+                        if self.skip_publish_draft_index == Some(idx) {
+                            // Simulate GitLab's PublishService keeping an unpersisted draft.
+                            self.draft_notes.push(draft);
+                            continue;
+                        }
+                        self.add_published(&draft.note, draft.author_id, draft.position);
+                    }
+                    (204, String::new())
+                }
+                ("POST", "/discussions") => {
+                    self.direct_discussion_posts += 1;
+                    let note_body = data["body"].as_str().unwrap_or_default();
+                    let pos = data["position"].clone();
+                    self.add_published(note_body, 7, pos);
+                    (201, self.discussions.last().unwrap().to_string())
+                }
+                ("POST", "/notes") => {
+                    self.next_note_id += 1;
+                    let id = self.next_note_id;
+                    let note_body = data["body"].as_str().unwrap_or_default();
+                    (
+                        201,
+                        json!({
+                            "id": id,
+                            "body": note_body,
+                            "author": {"id": 7, "username": "alice", "avatar_url": ""},
+                            "created_at": "2026-10-01T10:00:00Z",
+                            "updated_at": "2026-10-01T10:00:00Z",
+                            "system": false,
+                            "resolvable": false,
+                            "resolved": false,
+                        })
+                        .to_string(),
+                    )
+                }
+                ("POST", "/approve") => {
+                    self.approve_calls += 1;
+                    (201, json!({"approved": true}).to_string())
+                }
+                _ => (404, json!({"message": format!("unexpected {method} {path}")}).to_string()),
+            }
+        }
+    }
+
+    async fn start_batch_mock(
+        state: Arc<Mutex<BatchServerState>>,
+    ) -> (GitLabForge, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = state.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let state = shared.clone();
+                tokio::spawn(async move {
+                    let req = read_request(&mut socket).await;
+                    if req.is_empty() {
+                        return;
+                    }
+                    let (head, body) = req.split_once("\r\n\r\n").unwrap_or((req.as_str(), ""));
+                    let mut line = head.lines().next().unwrap_or_default().split_whitespace();
+                    let method = line.next().unwrap_or_default();
+                    let path = line.next().unwrap_or_default();
+                    let (status, reply) = state.lock().unwrap().handle(method, path, body);
+                    let wire = format!(
+                        "HTTP/1.1 {status} mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+        let mut config = gitlab_config(format!("http://{addr}/api/v4"));
+        config.connection.access = None;
+        (GitLabForge::from_config(&config).unwrap(), task)
+    }
+
+    #[tokio::test]
+    async fn batched_review_publishes_multiple_draft_notes_and_reconciles_receipts() {
+        let state = Arc::new(Mutex::new(BatchServerState::default()));
+        // Pre-existing identical comment on the same line must NOT be mistaken for the new one.
+        state.lock().unwrap().add_published(
+            "Same nit",
+            7,
+            json!({
+                "base_sha": BASE, "start_sha": START, "head_sha": HEAD,
+                "old_path": "src/a.rs", "new_path": "src/a.rs",
+                "position_type": "text", "old_line": 10, "new_line": 10,
+            }),
+        );
+        let (forge, server) = start_batch_mock(state.clone()).await;
+
+        let submitted = forge
+            .submit_review(
+                &mr_key(),
+                ReviewSubmission {
+                    verdict: ReviewVerdict::Approve,
+                    body: Some("Ship it".into()),
+                    commit_sha: HEAD.into(),
+                    comments: vec![
+                        inline_draft("src/a.rs", Some(10), "Same nit"),
+                        inline_draft("src/a.rs", Some(10), "Second nit on same line"),
+                        inline_draft("src/b.rs", None, "Whole file note"),
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(submitted.warning.is_none());
+        assert_eq!(submitted.comments.len(), 3);
+        let receipts: Vec<_> = submitted
+            .comments
+            .iter()
+            .map(|c| c.as_ref().expect("confirmed receipt"))
+            .collect();
+        // Pre-existing note was 501; new notes are 502, 503, 504 in submission order.
+        assert_eq!(receipts[0].target.id, RemoteId::new("gl:note:502"));
+        assert_eq!(receipts[1].target.id, RemoteId::new("gl:note:503"));
+        assert_eq!(receipts[2].target.id, RemoteId::new("gl:note:504"));
+        assert_eq!(receipts[0].body, "Same nit");
+        assert_eq!(receipts[1].body, "Second nit on same line");
+        assert_eq!(receipts[2].body, "Whole file note");
+        assert_eq!(
+            receipts[2].target.kind,
+            perch_core::CommentKind::FileComment
+        );
+        assert!(receipts.iter().all(|r| {
+            r.target.thread.is_some()
+                && matches!(&r.data, Some(PostedCommentData::Inline(row)) if row.viewer_can_update && row.viewer_can_delete)
+        }));
+        assert_eq!(submitted.summary.as_ref().unwrap().body, "Ship it");
+
+        let s = state.lock().unwrap();
+        assert_eq!(s.bulk_publish_calls, 1);
+        assert_eq!(s.direct_discussion_posts, 0);
+        assert_eq!(s.approve_calls, 1);
+        assert!(s.draft_notes.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preexisting_web_draft_notes_fall_back_to_direct_discussions_without_publishing_them() {
+        let state = Arc::new(Mutex::new(BatchServerState::default()));
+        state.lock().unwrap().draft_notes.push(DraftEntry {
+            id: 999,
+            author_id: 7,
+            note: "Unfinished web UI draft".into(),
+            position: json!({
+                "base_sha": BASE, "start_sha": START, "head_sha": HEAD,
+                "old_path": "src/other.rs", "new_path": "src/other.rs",
+                "position_type": "text", "old_line": 1, "new_line": 1,
+            }),
+        });
+        let (forge, server) = start_batch_mock(state.clone()).await;
+
+        let submitted = forge
+            .submit_review(
+                &mr_key(),
+                ReviewSubmission {
+                    verdict: ReviewVerdict::Comment,
+                    body: None,
+                    commit_sha: HEAD.into(),
+                    comments: vec![inline_draft("src/a.rs", Some(10), "Perch comment")],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(submitted.warning.is_none());
+        assert_eq!(submitted.comments.len(), 1);
+        assert_eq!(
+            submitted.comments[0].as_ref().unwrap().body,
+            "Perch comment"
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(
+            s.bulk_publish_calls, 0,
+            "must never bulk_publish web drafts"
+        );
+        assert_eq!(s.direct_discussion_posts, 1);
+        assert!(s.deleted_drafts.is_empty(), "must not delete web drafts");
+        assert_eq!(s.draft_notes.len(), 1);
+        assert_eq!(s.draft_notes[0].id, 999);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_draft_notes_endpoint_404_falls_back_to_direct_discussions() {
+        let state = Arc::new(Mutex::new(BatchServerState {
+            drafts_404: true,
+            ..BatchServerState::default()
+        }));
+        let (forge, server) = start_batch_mock(state.clone()).await;
+
+        let submitted = forge
+            .submit_review(
+                &mr_key(),
+                ReviewSubmission {
+                    verdict: ReviewVerdict::Comment,
+                    body: Some("Summary".into()),
+                    commit_sha: HEAD.into(),
+                    comments: vec![inline_draft("src/a.rs", Some(10), "Legacy GitLab comment")],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(submitted.warning.is_none());
+        assert_eq!(submitted.comments.len(), 1);
+        assert!(submitted.comments[0].is_some());
+        assert!(submitted.summary.is_some());
+        let s = state.lock().unwrap();
+        assert_eq!(s.bulk_publish_calls, 0);
+        assert_eq!(s.direct_discussion_posts, 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn draft_note_creation_failure_cleans_up_earlier_drafts_without_publishing() {
+        let state = Arc::new(Mutex::new(BatchServerState {
+            fail_create_at: Some(1),
+            ..BatchServerState::default()
+        }));
+        let (forge, server) = start_batch_mock(state.clone()).await;
+
+        let err = forge
+            .submit_review(
+                &mr_key(),
+                ReviewSubmission {
+                    verdict: ReviewVerdict::Approve,
+                    body: Some("Should not post".into()),
+                    commit_sha: HEAD.into(),
+                    comments: vec![
+                        inline_draft("src/a.rs", Some(10), "First"),
+                        inline_draft("src/a.rs", Some(11), "Second fails"),
+                    ],
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ForgeError::InvalidRequest(_) | ForgeError::Status { .. }
+            ),
+            "{err:?}"
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(s.bulk_publish_calls, 0);
+        assert_eq!(s.approve_calls, 0);
+        assert_eq!(s.deleted_drafts, vec![101]);
+        assert!(s.draft_notes.is_empty(), "must leave zero orphan drafts");
+        assert!(s.discussions.is_empty(), "must publish nothing");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_bulk_publish_returns_sparse_receipts_and_deletes_unpublished_draft() {
+        let state = Arc::new(Mutex::new(BatchServerState {
+            skip_publish_draft_index: Some(1),
+            ..BatchServerState::default()
+        }));
+        let (forge, server) = start_batch_mock(state.clone()).await;
+
+        let submitted = forge
+            .submit_review(
+                &mr_key(),
+                ReviewSubmission {
+                    verdict: ReviewVerdict::Approve,
+                    body: Some("Do not approve partial review".into()),
+                    commit_sha: HEAD.into(),
+                    comments: vec![
+                        inline_draft("src/a.rs", Some(10), "First publishes"),
+                        inline_draft("src/a.rs", Some(11), "Middle stays unpublished"),
+                        inline_draft("src/a.rs", Some(12), "Third publishes"),
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(submitted.warning.is_some());
+        assert!(
+            submitted.summary.is_none(),
+            "summary skipped on partial batch"
+        );
+        assert_eq!(submitted.comments.len(), 3);
+        assert_eq!(
+            submitted.comments[0].as_ref().unwrap().body,
+            "First publishes"
+        );
+        assert!(submitted.comments[1].is_none());
+        assert_eq!(
+            submitted.comments[2].as_ref().unwrap().body,
+            "Third publishes"
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(s.bulk_publish_calls, 1);
+        assert_eq!(s.approve_calls, 0, "verdict must not fire on partial batch");
+        assert_eq!(s.deleted_drafts, vec![102]);
+        assert!(s.draft_notes.is_empty(), "unconfirmed draft cleaned up");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bulk_publish_failure_cleans_up_drafts_and_errors_when_nothing_published() {
+        let state = Arc::new(Mutex::new(BatchServerState {
+            fail_bulk_publish_status: Some(403),
+            ..BatchServerState::default()
+        }));
+        let (forge, server) = start_batch_mock(state.clone()).await;
+
+        let err = forge
+            .submit_review(
+                &mr_key(),
+                ReviewSubmission {
+                    verdict: ReviewVerdict::Approve,
+                    body: Some("Summary".into()),
+                    commit_sha: HEAD.into(),
+                    comments: vec![
+                        inline_draft("src/a.rs", Some(10), "First"),
+                        inline_draft("src/a.rs", Some(11), "Second"),
+                    ],
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ForgeError::Forbidden(_)), "{err:?}");
+        let s = state.lock().unwrap();
+        assert_eq!(s.bulk_publish_calls, 1);
+        assert_eq!(s.approve_calls, 0);
+        assert_eq!(s.deleted_drafts, vec![101, 102]);
+        assert!(s.draft_notes.is_empty());
+        assert!(s.discussions.is_empty());
+        server.abort();
     }
 }

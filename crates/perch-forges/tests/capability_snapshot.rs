@@ -79,6 +79,7 @@ fn gitlab_capabilities_before_the_probe_are_pinned() {
     assert_eq!(
         caps,
         C::NOTIFICATIONS
+            | C::BATCH_REVIEWS
             | C::THREAD_RESOLUTION
             | C::SUGGESTIONS
             | C::REACTIONS
@@ -102,7 +103,7 @@ fn gitlab_capabilities_before_the_probe_are_pinned() {
             | C::BROWSE_ALL_REPOS
             | C::NESTED_REPO_PATHS
     );
-    assert_eq!(caps.bits(), 0x78ff_f2f9);
+    assert_eq!(caps.bits(), 0x78ff_f2fd);
 }
 
 #[test]

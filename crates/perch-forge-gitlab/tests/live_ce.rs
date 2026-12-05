@@ -309,6 +309,11 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
         .unwrap();
     assert_eq!(submitted.warning, None);
     assert_eq!(submitted.comments.len(), 2);
+    let inline_receipts: Vec<_> = submitted
+        .comments
+        .iter()
+        .map(|slot| slot.as_ref().expect("confirmed inline receipt"))
+        .collect();
     let summary = submitted.summary.as_ref().unwrap();
     let plain = reviewer
         .create_conversation_comment(&mr, &format!("{unique} plain comment"))
@@ -316,7 +321,7 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
         .unwrap();
     assert!(plain.target.thread.is_none());
     let view = owner.fetch_discussion(&mr).await.unwrap();
-    for created in submitted.comments.iter().chain([summary, &plain]) {
+    for created in inline_receipts.iter().copied().chain([summary, &plain]) {
         assert_eq!(
             view.comment_ref(&mr, created.target.id.as_str(), created.target.kind),
             Some(created.target.clone())
@@ -338,7 +343,7 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
     assert!(
         matches!(&summary.data,Some(perch_forge::PostedCommentData::Conversation(row)) if row.viewer_can_update && row.viewer_can_delete)
     );
-    assert!(submitted.comments.iter().all(|receipt|matches!(&receipt.data,Some(perch_forge::PostedCommentData::Inline(row)) if row.viewer_can_update && row.viewer_can_delete)));
+    assert!(inline_receipts.iter().all(|receipt|matches!(&receipt.data,Some(perch_forge::PostedCommentData::Inline(row)) if row.viewer_can_update && row.viewer_can_delete)));
     assert!(!view
         .review_threads
         .iter()
@@ -351,7 +356,7 @@ async fn edits_replies_resolves_and_requests_changes_on_renamed_multiline_diff()
             .review_decision,
         Some(ReviewDecision::ChangesRequested)
     );
-    for confirmed in submitted.comments.iter().chain([summary, &plain]) {
+    for confirmed in inline_receipts.iter().copied().chain([summary, &plain]) {
         reviewer.delete_comment(&confirmed.target).await.unwrap();
     }
 }

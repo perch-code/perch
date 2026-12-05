@@ -604,7 +604,7 @@ async fn a_failed_verdict_keeps_confirmed_inline_and_summary_receipts() {
     server.await.unwrap();
     assert!(submitted.warning.is_some());
     assert_eq!(submitted.comments.len(), 1);
-    let inline = &submitted.comments[0];
+    let inline = submitted.comments[0].as_ref().unwrap();
     assert_eq!(inline.target.id.as_str(), "bb:comment:18");
     assert_eq!(
         inline.target.thread.as_ref().unwrap().id.as_str(),

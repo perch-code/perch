@@ -149,11 +149,30 @@ impl MockDiscussion {
     }
 }
 
+struct MockDraftNote {
+    id: u64,
+    note: String,
+    position: Value,
+}
+
+impl MockDraftNote {
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "author_id": 7,
+            "note": self.note,
+            "position": self.position,
+        })
+    }
+}
+
 #[derive(Default)]
 struct State {
     discussions: Vec<MockDiscussion>,
+    draft_notes: Vec<MockDraftNote>,
     opened: u64,
     last_note: u64,
+    last_draft: u64,
     last_award: u64,
     /// Every write to the merge request, as its method and its path under it.
     writes: Vec<String>,
@@ -212,6 +231,13 @@ impl State {
                 200,
                 Value::Array(self.discussions.iter().map(MockDiscussion::json).collect()),
             ),
+            ("GET", ["draft_notes"], "") => (
+                200,
+                Value::Array(self.draft_notes.iter().map(MockDraftNote::json).collect()),
+            ),
+            ("POST", ["draft_notes"], "") => self.create_draft_note(&data),
+            ("DELETE", ["draft_notes", id], "") => self.delete_draft_note(id),
+            ("POST", ["draft_notes", "bulk_publish"], "") => self.bulk_publish_draft_notes(),
             ("POST", ["discussions"], "") => self.start_diff_thread(&data),
             ("POST", ["notes"], "") => match body_of(&data) {
                 Some(body) => self.open(true, "Note", body, None),
@@ -303,6 +329,53 @@ impl State {
         };
         self.discussions.push(discussion);
         (201, answer)
+    }
+
+    fn create_draft_note(&mut self, data: &Value) -> Answer {
+        let Some(body) = data["note"]
+            .as_str()
+            .filter(|body| !body.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            return bad_request("note is missing");
+        };
+        let Some(position) = data.get("position") else {
+            return self.unexpected("POST", "a draft note without a position");
+        };
+        if *position != anchored_position() {
+            return bad_request(&format!(
+                "DraftNote {{:line_code=>[\"can't be blank\"]}} at {position}"
+            ));
+        }
+        self.last_draft += 1;
+        let draft = MockDraftNote {
+            id: self.last_draft,
+            note: body,
+            position: position.clone(),
+        };
+        let answer = draft.json();
+        self.draft_notes.push(draft);
+        (201, answer)
+    }
+
+    fn delete_draft_note(&mut self, raw: &str) -> Answer {
+        let Some(id) = raw.parse::<u64>().ok().filter(|id| id.to_string() == raw) else {
+            return not_found("Draft Note");
+        };
+        let before = self.draft_notes.len();
+        self.draft_notes.retain(|d| d.id != id);
+        if self.draft_notes.len() == before {
+            return not_found("Draft Note");
+        }
+        (204, Value::Null)
+    }
+
+    fn bulk_publish_draft_notes(&mut self) -> Answer {
+        let drafts = std::mem::take(&mut self.draft_notes);
+        for draft in drafts {
+            let _ = self.open(false, "DiffNote", draft.note, Some(draft.position));
+        }
+        (204, Value::Null)
     }
 
     fn start_diff_thread(&mut self, data: &Value) -> Answer {
@@ -554,9 +627,14 @@ async fn gitlab_satisfies_the_discussion_write_contract() {
                 "POST /notes/1003/award_emoji".to_owned(),
                 "DELETE /notes/1003/award_emoji/2".to_owned(),
                 "DELETE /notes/1003".to_owned(),
-                "POST /discussions".to_owned(),
+                "POST /draft_notes".to_owned(),
+                "POST /draft_notes/bulk_publish".to_owned(),
                 "POST /notes".to_owned(),
             ]
+        );
+        assert!(
+            state.draft_notes.is_empty(),
+            "bulk_publish must leave no pending draft notes"
         );
         let left: Vec<_> = state
             .discussions

@@ -869,7 +869,7 @@ impl Forge for BitbucketForge {
                 for draft in review.comments {
                     submitted
                         .comments
-                        .push(self.create_inline_comment(key, draft).await?);
+                        .push(Some(self.create_inline_comment(key, draft).await?));
                 }
                 if let Some(body) = review
                     .body
@@ -897,7 +897,7 @@ impl Forge for BitbucketForge {
             }
             .await;
             if let Err(e) = remaining {
-                if submitted.comments.is_empty() && submitted.summary.is_none() {
+                if !submitted.comments.iter().any(Option::is_some) && submitted.summary.is_none() {
                     return Err(e);
                 }
                 submitted.warning = Some(e.to_string());

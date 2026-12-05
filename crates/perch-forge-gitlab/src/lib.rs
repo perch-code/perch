@@ -442,7 +442,7 @@ impl Forge for GitLabForge {
                 // without `mergeRequestRequestChanges`, as older releases have.
                 request_changes: self.probed_request_changes.load(Ordering::Acquire)
                     != REQUEST_CHANGES_UNSUPPORTED,
-                batch: false,
+                batch: true,
             },
         }
     }

@@ -725,7 +725,7 @@ pub async fn assert_discussion_write_contract(
     if let Some(summary) = &submitted.summary {
         fetched_ref(&read, &summary.target);
     }
-    for comment in &submitted.comments {
+    for comment in submitted.comments.iter().flatten() {
         fetched_ref(&read, &comment.target);
     }
 }

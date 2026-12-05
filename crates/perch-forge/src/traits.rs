@@ -226,8 +226,11 @@ pub struct SubmittedReview {
     pub review: Option<Review>,
     /// A standalone summary posted as a conversation comment.
     pub summary: Option<PostedComment>,
-    /// Inline draft receipts in submission order.
-    pub comments: Vec<PostedComment>,
+    /// Inline draft receipts aligned by index with `ReviewSubmission::comments`.
+    /// Empty when a forge returns a native `review` ID and reconciles inline
+    /// comments on the follow-up discussion read; `None` entries mark drafts
+    /// that a batched publish did not persist.
+    pub comments: Vec<Option<PostedComment>>,
     /// A later step failed after the server had already accepted a write.
     pub warning: Option<String>,
 }

@@ -15,6 +15,7 @@ use crate::{
 /// Every bit GitLab advertises whatever its request-changes probe found.
 fn without_request_changes() -> C {
     C::NOTIFICATIONS
+        | C::BATCH_REVIEWS
         | C::THREAD_RESOLUTION
         | C::SUGGESTIONS
         | C::REACTIONS
@@ -52,17 +53,17 @@ fn capabilities_in_each_request_changes_probe_state_are_pinned() {
         (
             REQUEST_CHANGES_UNPROBED,
             without_request_changes() | C::REVIEW_REQUEST_CHANGES,
-            0x78ff_f2f9,
+            0x78ff_f2fd,
         ),
         (
             REQUEST_CHANGES_SUPPORTED,
             without_request_changes() | C::REVIEW_REQUEST_CHANGES,
-            0x78ff_f2f9,
+            0x78ff_f2fd,
         ),
         (
             REQUEST_CHANGES_UNSUPPORTED,
             without_request_changes(),
-            0x78fd_f2f9,
+            0x78fd_f2fd,
         ),
     ] {
         forge.probed_request_changes.store(state, Ordering::Release);

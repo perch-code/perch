@@ -13364,14 +13364,16 @@ async fn submit_open_pull_request_review(
     let mut review = None;
     let mut partial_warning = None;
     let mut summary_posted = false;
-    let mut confirmed = 0;
+    let mut confirmed_indices = std::collections::HashSet::new();
     if let Some(submitted) = submitted {
         ctx.forget_item_reads(item_id);
         summary_posted = submitted.summary.is_some() || submitted.review.is_some();
         review = submitted.review;
-        for (draft, comment) in drafts.in_review.iter().zip(&submitted.comments) {
-            record_posted(ctx, item_id, &draft.message_id, comment, true);
-            confirmed += 1;
+        for (idx, (draft, slot)) in drafts.in_review.iter().zip(&submitted.comments).enumerate() {
+            if let Some(comment) = slot {
+                record_posted(ctx, item_id, &draft.message_id, comment, true);
+                confirmed_indices.insert(idx);
+            }
         }
         // Keep confirmed writes ahead of best-effort refreshes, including a standalone
         // review summary on a provider that has no native review object.
@@ -13399,7 +13401,7 @@ async fn submit_open_pull_request_review(
 
     // The review is up. From here every draft that does not post is told
     // and kept, and nothing stops the rest.
-    let mut posted = confirmed;
+    let mut posted = confirmed_indices.len();
     let mut failed: Vec<(String, String)> = Vec::new();
     for draft in &drafts.stranded {
         failed.push((
@@ -13410,7 +13412,7 @@ async fn submit_open_pull_request_review(
     if let Some(warning) = &partial_warning {
         failed.extend(
             drafts
-                .unsent_after_partial(confirmed, review.is_some())
+                .unsent_after_partial(&confirmed_indices, review.is_some())
                 .into_iter()
                 .map(|id| (id, warning.clone())),
         );
@@ -13461,12 +13463,17 @@ async fn submit_open_pull_request_review(
     // What GitHub lists now, with the drafts that rode in the review found
     // in it. Read under the discussion fence so an older read cannot write
     // over it, and ingested so the threads follow.
-    let in_review_ids: Vec<String> = drafts
-        .in_review
-        .iter()
-        .skip(confirmed)
-        .map(|d| d.message_id.clone())
-        .collect();
+    let in_review_ids: Vec<String> = if partial_warning.is_some() && review.is_none() {
+        Vec::new()
+    } else {
+        drafts
+            .in_review
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !confirmed_indices.contains(idx))
+            .map(|(_, d)| d.message_id.clone())
+            .collect()
+    };
     let unmatched = match reader.discussion().await {
         Ok(discussion) => {
             let reconciled = ctx.discussion_requests.fence_with(item_id, || {
@@ -13794,20 +13801,32 @@ struct SplitDrafts {
 
 impl SplitDrafts {
     /// Leave native review comments available for read-back reconciliation.
-    /// Sequential providers identify every write they accepted in the receipt.
-    fn unsent_after_partial(&mut self, confirmed: usize, native_review: bool) -> Vec<String> {
-        let first_unsent = if native_review {
-            self.in_review.len()
-        } else {
-            confirmed
-        };
-        self.in_review
-            .drain(first_unsent..)
-            .chain(self.after_review.drain(..))
-            .chain(self.on_file.drain(..).map(|(draft, _)| draft))
-            .chain(self.follow_ups.drain(..))
-            .map(|draft| draft.message_id)
-            .collect()
+    /// Receipt-bearing providers identify every write they accepted by index.
+    fn unsent_after_partial(
+        &mut self,
+        confirmed: &std::collections::HashSet<usize>,
+        native_review: bool,
+    ) -> Vec<String> {
+        let mut unsent = Vec::new();
+        if !native_review {
+            let mut kept = Vec::with_capacity(self.in_review.len());
+            for (idx, draft) in self.in_review.drain(..).enumerate() {
+                if confirmed.contains(&idx) {
+                    kept.push(draft);
+                } else {
+                    unsent.push(draft.message_id);
+                }
+            }
+            self.in_review = kept;
+        }
+        unsent.extend(
+            self.after_review
+                .drain(..)
+                .chain(self.on_file.drain(..).map(|(draft, _)| draft))
+                .chain(self.follow_ups.drain(..))
+                .map(|draft| draft.message_id),
+        );
+        unsent
     }
 
     fn is_empty(&self) -> bool {
@@ -29810,12 +29829,38 @@ mod tests {
             ],
             "head",
         );
+        let confirmed = std::collections::HashSet::from([0]);
         assert_eq!(
-            drafts.unsent_after_partial(1, false),
+            drafts.unsent_after_partial(&confirmed, false),
             ["refused", "reply", "follow"]
         );
         assert_eq!(drafts.in_review.len(), 1);
         assert_eq!(drafts.in_review[0].message_id, "accepted");
+        assert!(drafts.after_review.is_empty() && drafts.follow_ups.is_empty());
+    }
+
+    #[test]
+    fn a_sparse_batched_review_only_fails_unconfirmed_drafts() {
+        let mut drafts = split_drafts(
+            vec![
+                draft_row("first", "a", "head", None, 0),
+                draft_row("middle_failed", "b", "head", None, 1),
+                draft_row("third", "c", "head", None, 2),
+                draft_row("reply", "remote", "head", Some(1), 3),
+            ],
+            "head",
+        );
+        let confirmed = std::collections::HashSet::from([0, 2]);
+        assert_eq!(
+            drafts.unsent_after_partial(&confirmed, false),
+            ["middle_failed", "reply"]
+        );
+        let kept: Vec<&str> = drafts
+            .in_review
+            .iter()
+            .map(|d| d.message_id.as_str())
+            .collect();
+        assert_eq!(kept, ["first", "third"]);
         assert!(drafts.after_review.is_empty() && drafts.follow_ups.is_empty());
     }
 

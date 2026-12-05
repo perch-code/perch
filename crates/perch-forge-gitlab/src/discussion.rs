@@ -3,15 +3,16 @@ use std::collections::{BTreeMap, HashSet};
 use http::Method;
 use perch_core::{CommentKind, CommentRef, ItemKind, Reactions, SubjectKey, ThreadRef};
 use perch_forge::{
-    Forge, ForgeError, PostedComment, PostedCommentData, ReviewSubmission, ReviewVerdict,
-    SubmittedReview, ViewerIdentity, WebUrlTarget,
+    Forge, ForgeError, HttpError, InlineCommentDraft, PostedComment, PostedCommentData,
+    ReviewSubmission, ReviewVerdict, SubmittedReview, ViewerIdentity, WebUrlTarget,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
     types::{
-        self, build_reactions, GitLabAwardEmoji, GitLabDescription, GitLabDiscussion, GitLabNote,
+        self, build_reactions, GitLabAwardEmoji, GitLabDescription, GitLabDiscussion,
+        GitLabDraftNote, GitLabLinePoint, GitLabLineRange, GitLabNote, GitLabPosition,
     },
     GitLabForge,
 };
@@ -680,13 +681,40 @@ impl GitLabForge {
             self.request_changes(key, true).await?;
         }
         let mut result = SubmittedReview::default();
-        let apply = async {
-            for (draft, position) in review.comments.iter().zip(&positions) {
-                result.comments.push(
-                    self.post_discussion(key, &draft.body, Some(position))
-                        .await?,
-                );
+        let mut published_any = false;
+        if !review.comments.is_empty() {
+            match self
+                .publish_inline_batch(key, &url, &review.comments, &positions)
+                .await?
+            {
+                BatchOutcome::Published { comments, warning } => {
+                    published_any = true;
+                    result.comments = comments;
+                    if let Some(warning) = warning {
+                        result.warning = Some(warning);
+                        return Ok(result);
+                    }
+                }
+                BatchOutcome::FallbackDirect => {
+                    for (draft, position) in review.comments.iter().zip(&positions) {
+                        match self.post_discussion(key, &draft.body, Some(position)).await {
+                            Ok(posted) => {
+                                published_any = true;
+                                result.comments.push(Some(posted));
+                            }
+                            Err(error) => {
+                                if !published_any {
+                                    return Err(error);
+                                }
+                                result.warning = Some(error.to_string());
+                                return Ok(result);
+                            }
+                        }
+                    }
+                }
             }
+        }
+        let finish = async {
             if let Some(body) = review.body.as_deref().filter(|s| !s.trim().is_empty()) {
                 result.summary = Some(self.post_discussion(key, body, None).await?);
             }
@@ -702,13 +730,331 @@ impl GitLabForge {
             }
         }
         .await;
-        match apply {
+        match finish {
             Ok(()) => Ok(result),
-            Err(error) if result.comments.is_empty() && result.summary.is_none() => Err(error),
+            Err(error) if !published_any && result.summary.is_none() => Err(error),
             Err(error) => {
                 result.warning = Some(error.to_string());
                 Ok(result)
             }
         }
     }
+
+    async fn publish_inline_batch(
+        &self,
+        key: &SubjectKey,
+        mr_url: &str,
+        drafts: &[InlineCommentDraft],
+        positions: &[Value],
+    ) -> Result<BatchOutcome, ForgeError> {
+        let drafts_url = format!("{mr_url}/draft_notes");
+        // Never call `bulk_publish` if the user already has pending draft notes
+        // in GitLab's web UI — doing so would publish unrelated drafts.
+        match self
+            .http
+            .get_json::<Vec<GitLabDraftNote>>(&drafts_url)
+            .await
+        {
+            Ok(existing) if existing.is_empty() => {}
+            Ok(_) | Err(HttpError::NotFound(_)) => return Ok(BatchOutcome::FallbackDirect),
+            Err(error) => return Err(error.into()),
+        }
+
+        let mut created: Vec<CreatedDraft> = Vec::with_capacity(drafts.len());
+        for (idx, (draft, pos)) in drafts.iter().zip(positions).enumerate() {
+            let payload = json!({
+                "note": draft.body,
+                "position": pos,
+            });
+            match self
+                .http
+                .post_json::<_, GitLabDraftNote>(&drafts_url, &payload)
+                .await
+            {
+                Ok(receipt) if receipt.id > 0 => {
+                    let expected_position = receipt
+                        .position
+                        .or_else(|| serde_json::from_value::<GitLabPosition>(pos.clone()).ok());
+                    created.push(CreatedDraft {
+                        id: receipt.id,
+                        author_id: receipt.author_id,
+                        body: normalize_body(&draft.body),
+                        server_note: normalize_body(&receipt.note),
+                        expected_position,
+                    });
+                }
+                Ok(_) => {
+                    let ids: Vec<u64> = created.iter().map(|d| d.id).collect();
+                    self.delete_draft_notes(mr_url, &ids).await;
+                    return Err(ForgeError::Decode(
+                        "GitLab returned an invalid draft note id".into(),
+                    ));
+                }
+                Err(HttpError::NotFound(_)) if idx == 0 => {
+                    return Ok(BatchOutcome::FallbackDirect);
+                }
+                Err(error) => {
+                    let ids: Vec<u64> = created.iter().map(|d| d.id).collect();
+                    self.delete_draft_notes(mr_url, &ids).await;
+                    return Err(error.into());
+                }
+            }
+        }
+
+        let discussions_url = format!("{mr_url}/discussions");
+        let before_note_ids: HashSet<u64> =
+            match self.all_pages::<GitLabDiscussion>(&discussions_url).await {
+                Ok(discs) => discs
+                    .into_iter()
+                    .flat_map(|d| d.notes.into_iter().map(|n| n.id))
+                    .collect(),
+                Err(error) => {
+                    let ids: Vec<u64> = created.iter().map(|d| d.id).collect();
+                    self.delete_draft_notes(mr_url, &ids).await;
+                    return Err(error);
+                }
+            };
+
+        let publish_url = format!("{drafts_url}/bulk_publish");
+        match self.http.send(Method::POST, &publish_url, None, &[]).await {
+            Ok(_) => match self.all_pages::<GitLabDiscussion>(&discussions_url).await {
+                Ok(after_discs) => {
+                    let comments =
+                        self.reconcile_published_drafts(key, &created, &before_note_ids, after_discs)?;
+                    let missing_ids: Vec<u64> = created
+                        .iter()
+                        .zip(&comments)
+                        .filter(|(_, matched)| matched.is_none())
+                        .map(|(draft, _)| draft.id)
+                        .collect();
+                    if missing_ids.is_empty() {
+                        Ok(BatchOutcome::Published {
+                            comments,
+                            warning: None,
+                        })
+                    } else {
+                        self.delete_draft_notes(mr_url, &missing_ids).await;
+                        Ok(BatchOutcome::Published {
+                            comments,
+                            warning: Some(
+                                "GitLab did not confirm all batched review comments; unconfirmed drafts were kept locally"
+                                    .into(),
+                            ),
+                        })
+                    }
+                }
+                Err(read_error) => Ok(BatchOutcome::Published {
+                    comments: vec![None; created.len()],
+                    warning: Some(format!(
+                        "GitLab published the review comments, but reading them back failed: {read_error}"
+                    )),
+                }),
+            },
+            Err(publish_error) => {
+                let all_ids: Vec<u64> = created.iter().map(|d| d.id).collect();
+                self.delete_draft_notes(mr_url, &all_ids).await;
+                if let Ok(after_discs) = self.all_pages::<GitLabDiscussion>(&discussions_url).await
+                {
+                    if let Ok(comments) = self.reconcile_published_drafts(
+                        key,
+                        &created,
+                        &before_note_ids,
+                        after_discs,
+                    ) {
+                        if comments.iter().any(Option::is_some) {
+                            return Ok(BatchOutcome::Published {
+                                comments,
+                                warning: Some(ForgeError::from(publish_error).to_string()),
+                            });
+                        }
+                    }
+                }
+                Err(publish_error.into())
+            }
+        }
+    }
+
+    async fn delete_draft_notes(&self, mr_url: &str, ids: &[u64]) {
+        for &id in ids {
+            let path = format!("{mr_url}/draft_notes/{id}");
+            let _ = self.http.send(Method::DELETE, &path, None, &[]).await;
+        }
+    }
+
+    fn reconcile_published_drafts(
+        &self,
+        key: &SubjectKey,
+        created: &[CreatedDraft],
+        before_note_ids: &HashSet<u64>,
+        after_discs: Vec<GitLabDiscussion>,
+    ) -> Result<Vec<Option<PostedComment>>, ForgeError> {
+        let mut discs: Vec<Option<GitLabDiscussion>> = after_discs.into_iter().map(Some).collect();
+        let mut candidates: Vec<PublishedCandidate> = discs
+            .iter()
+            .enumerate()
+            .filter_map(|(disc_idx, slot)| {
+                let disc = slot.as_ref()?;
+                if disc.individual_note {
+                    return None;
+                }
+                let root = disc.notes.iter().find(|n| !n.system)?;
+                if before_note_ids.contains(&root.id) {
+                    return None;
+                }
+                let position = root.position.clone()?;
+                Some(PublishedCandidate {
+                    disc_idx,
+                    note_id: root.id,
+                    author_id: root.author.as_ref().and_then(|a| a.id),
+                    body: normalize_body(&root.body),
+                    position,
+                })
+            })
+            .collect();
+        candidates.sort_by_key(|c| c.note_id);
+
+        let mut matched: Vec<Option<(usize, u64)>> = vec![None; created.len()];
+        let mut claimed: HashSet<u64> = HashSet::new();
+
+        for pass in 0..4 {
+            for (idx, draft) in created.iter().enumerate() {
+                if matched[idx].is_some() {
+                    continue;
+                }
+                let found = candidates.iter().find(|cand| {
+                    if claimed.contains(&cand.note_id)
+                        || !author_matches(draft.author_id, cand.author_id)
+                    {
+                        return false;
+                    }
+                    let body_ok = cand.body == draft.body
+                        || (!draft.server_note.is_empty() && cand.body == draft.server_note);
+                    let pos_full = draft
+                        .expected_position
+                        .as_ref()
+                        .is_some_and(|exp| full_position_matches(exp, &cand.position));
+                    let pos_core = draft
+                        .expected_position
+                        .as_ref()
+                        .is_some_and(|exp| core_position_matches(exp, &cand.position));
+                    match pass {
+                        0 => pos_full && body_ok,
+                        1 => pos_core && body_ok,
+                        2 => pos_full,
+                        _ => pos_core,
+                    }
+                });
+                if let Some(cand) = found {
+                    claimed.insert(cand.note_id);
+                    matched[idx] = Some((cand.disc_idx, cand.note_id));
+                }
+            }
+        }
+
+        let mut receipts = Vec::with_capacity(created.len());
+        for slot in matched {
+            match slot {
+                Some((disc_idx, note_id)) => {
+                    let disc = discs[disc_idx]
+                        .take()
+                        .ok_or_else(|| ForgeError::Decode("duplicate matched discussion".into()))?;
+                    receipts.push(Some(self.confirmed(key, disc, note_id, None, true)?));
+                }
+                None => receipts.push(None),
+            }
+        }
+        Ok(receipts)
+    }
+}
+
+enum BatchOutcome {
+    FallbackDirect,
+    Published {
+        comments: Vec<Option<PostedComment>>,
+        warning: Option<String>,
+    },
+}
+
+struct CreatedDraft {
+    id: u64,
+    author_id: Option<u64>,
+    body: String,
+    server_note: String,
+    expected_position: Option<GitLabPosition>,
+}
+
+struct PublishedCandidate {
+    disc_idx: usize,
+    note_id: u64,
+    author_id: Option<u64>,
+    body: String,
+    position: GitLabPosition,
+}
+
+fn normalize_body(body: &str) -> String {
+    body.replace("\r\n", "\n").trim().to_owned()
+}
+
+fn author_matches(expected: Option<u64>, actual: Option<u64>) -> bool {
+    match (expected, actual) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn opt_eq_if_both<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+fn core_position_matches(expected: &GitLabPosition, actual: &GitLabPosition) -> bool {
+    if expected.new_path.is_some() && expected.new_path != actual.new_path {
+        return false;
+    }
+    if !opt_eq_if_both(&expected.old_path, &actual.old_path)
+        || !opt_eq_if_both(&expected.position_type, &actual.position_type)
+    {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (&expected.head_sha, &actual.head_sha) {
+        if !a.eq_ignore_ascii_case(b) {
+            return false;
+        }
+    }
+    expected.new_line == actual.new_line && expected.old_line == actual.old_line
+}
+
+fn line_point_matches(
+    expected: &Option<GitLabLinePoint>,
+    actual: &Option<GitLabLinePoint>,
+) -> bool {
+    match (expected, actual) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.old_line == b.old_line && a.new_line == b.new_line,
+        _ => false,
+    }
+}
+
+fn line_range_matches(
+    expected: &Option<GitLabLineRange>,
+    actual: &Option<GitLabLineRange>,
+) -> bool {
+    match (expected, actual) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            line_point_matches(&a.start, &b.start)
+                && match (&a.end, &b.end) {
+                    (Some(_), Some(_)) => line_point_matches(&a.end, &b.end),
+                    _ => true,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn full_position_matches(expected: &GitLabPosition, actual: &GitLabPosition) -> bool {
+    core_position_matches(expected, actual)
+        && line_range_matches(&expected.line_range, &actual.line_range)
 }

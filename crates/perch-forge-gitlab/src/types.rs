@@ -325,6 +325,8 @@ pub struct GitLabNote {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GitLabPosition {
     #[serde(default)]
+    pub position_type: Option<String>,
+    #[serde(default)]
     pub head_sha: Option<String>,
     #[serde(default)]
     pub old_path: Option<String>,
@@ -342,6 +344,8 @@ pub struct GitLabPosition {
 pub struct GitLabLineRange {
     #[serde(default)]
     pub start: Option<GitLabLinePoint>,
+    #[serde(default)]
+    pub end: Option<GitLabLinePoint>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -352,6 +356,17 @@ pub struct GitLabLinePoint {
     pub old_line: Option<u64>,
     #[serde(default)]
     pub new_line: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GitLabDraftNote {
+    pub id: u64,
+    #[serde(default)]
+    pub author_id: Option<u64>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub position: Option<GitLabPosition>,
 }
 
 #[derive(Debug, Deserialize)]
