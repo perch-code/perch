@@ -46,3 +46,13 @@ engine, builds `perchd` up to four times before the app.
 
 See [How an app gets its
 engines](docs/reference.md#how-an-app-gets-its-engines).
+
+## Local forge fixtures
+
+Each target listens on loopback, seeds a Git repository and pull request, and has an opt-in test that exercises Perch's adapter. The setup guides include Perch account configuration and shutdown instructions.
+
+| Target | Start from the repository root | Adapter smoke test |
+| --- | --- | --- |
+| [GitHub and GitHub Enterprise](dev/github/README.md) | `dev/github/fixture up` | `dev/github/fixture smoke` |
+| [Bitbucket Data Center](dev/bitbucket-dc/README.md) | `(cd dev/bitbucket-dc && ./prepare.sh && podman-compose -p perch-bitbucket-dc up -d && python3 seed.py)` | `cargo test -p perch-forge-bitbucket --test live_local dc_reads -- --ignored` |
+| [Bitbucket Cloud](dev/bitbucket-cloud/README.md) | `python3 dev/bitbucket-cloud/server.py` | `cargo test -p perch-forge-bitbucket --test live_local cloud_reads_and_writes -- --ignored` |

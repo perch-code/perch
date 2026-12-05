@@ -196,9 +196,31 @@ impl BitbucketForge {
             .headers
             .get("X-AUSERNAME")
             .and_then(|v| v.to_str().ok())
-            .or_else(|| std::str::from_utf8(&answer.body).ok())
-            .unwrap_or("")
-            .trim();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::str::from_utf8(&answer.body)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        // On Data Center 9.4 the AppLinks servlet can return an empty 200
+        // for a personal access token. Bitbucket's own REST API identifies
+        // that same caller in the response headers.
+        let properties;
+        let login = if login.is_empty() {
+            let url = format!("{}/application-properties", self.api_base);
+            properties = self.http.send(Method::GET, &url, None, &[]).await?;
+            properties
+                .headers
+                .get("X-AUSERNAME")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim()
+        } else {
+            login
+        };
         if login.is_empty()
             || login.bytes().any(|b| {
                 b.is_ascii_control()

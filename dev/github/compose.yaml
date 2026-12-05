@@ -1,0 +1,20 @@
+services:
+  emulator:
+    # fullsend-ai/github-emulator, upstream commit c13ae79 (linux/amd64).
+    image: ghcr.io/fullsend-ai/github-emulator@sha256:e425724c76121234e4492e5444084d2bdf2c83e328ca6d740eb965255c2d8e65
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1:19443:443"
+      - "127.0.0.1:19444:8443"
+    environment:
+      GITHUB_EMULATOR_HOSTNAME: localhost
+      GITHUB_EMULATOR_BASE_URL: https://localhost:19443
+      GITHUB_EMULATOR_SSH_ENABLED: "false"
+    volumes:
+      - data:/data
+      - ca:/root/.local/share/caddy
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+
+volumes:
+  data:
+  ca:

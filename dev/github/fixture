@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if command -v podman-compose >/dev/null; then
+    compose=(podman-compose -p perch-github -f compose.yaml)
+else
+    compose=(docker compose -p perch-github -f compose.yaml)
+fi
+state="$(pwd)/.local"
+web=https://localhost:19443
+repo=admin/perch-fixture
+token=ghp_admin_default_token
+api() {
+    curl --fail-with-body -sS --cacert "$state/ca.pem" -H "Authorization: Bearer $token" "$@"
+}
+
+case "${1:-}" in
+    down) exec "${compose[@]}" down ;;
+    smoke)
+        export PERCH_GITHUB_FIXTURE="$state"
+        cd ../..
+        exec cargo test -p perch-forge-github --test live_emulator -- --ignored ;;
+    config)
+        cat <<CONFIG
+[forge.providers.emulator]
+kind = "github"
+host = "localhost:19443"
+git_protocol = "https"
+[forge.providers.emulator.auth]
+token = "$token"
+[forge.providers.emulator.tls]
+ca_cert = "$state/ca.pem"
+
+[[repo]]
+forge = "emulator"
+path = "$repo"
+CONFIG
+        exit 0 ;;
+    up) ;;
+    *) echo 'usage: dev/github/fixture {up|smoke|config|down}' >&2; exit 2 ;;
+esac
+
+if ! "${compose[@]}" exec -T emulator true >/dev/null 2>&1; then
+    "${compose[@]}" up -d
+fi
+mkdir -p "$state"
+tmp=""
+trap 'rm -rf "$tmp" "$state/ca.pem.tmp"' EXIT
+ready=0
+for _ in {1..90}; do
+    if "${compose[@]}" exec -T emulator cat /root/.local/share/caddy/pki/authorities/local/root.crt > "$state/ca.pem.tmp" 2>/dev/null &&
+       curl -fsS --cacert "$state/ca.pem.tmp" "$web/api/v3" >/dev/null 2>&1; then
+        mv "$state/ca.pem.tmp" "$state/ca.pem"
+        ready=1
+        break
+    fi
+    sleep 1
+done
+if (( ! ready )); then
+    echo "GitHub emulator did not become ready in 90 seconds. Check the compose logs." >&2
+    exit 1
+fi
+api "$web/api/v3/user" | jq -e '.login == "admin"' >/dev/null
+status=$(curl -sS --cacert "$state/ca.pem" -H "Authorization: Bearer $token" -o /dev/null -w '%{http_code}' "$web/api/v3/repos/$repo")
+case "$status" in
+    200) ;;
+    404) api "$web/api/v3/user/repos" --json '{"name":"perch-fixture","auto_init":true}' >/dev/null ;;
+    *) echo "Reading $repo returned HTTP $status" >&2; exit 1 ;;
+esac
+
+tmp=$(mktemp -d)
+export GIT_SSL_CAINFO="$state/ca.pem" GIT_TERMINAL_PROMPT=0
+git clone -q "$web/$repo.git" "$tmp/checkout"
+cd "$tmp/checkout"
+if ! git show-ref --verify --quiet refs/remotes/origin/perch-feature; then
+    git checkout -qb perch-feature origin/main
+    echo 'Perch fixture change' > perch.txt
+    git add perch.txt
+    git -c user.name='Perch fixture' -c user.email=fixture@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Add fixture change'
+    # The documented upstream token belongs only to this loopback emulator.
+    git -c credential.helper= -c "credential.helper=!f() { echo username=admin; echo password=$token; }; f" push -q origin perch-feature
+fi
+
+pulls="$web/api/v3/repos/$repo/pulls"
+number=$(api "$pulls?state=open&head=perch-feature" | jq -r '[.[] | select(.head.ref == "perch-feature" and .base.ref == "main")][0].number // empty')
+if [[ -z "$number" ]]; then
+    number=$(api "$pulls" --json '{"title":"Perch fixture change","body":"A local pull request for Perch.","head":"perch-feature","base":"main"}' | jq -er '.number')
+fi
+git fetch -q origin "refs/pull/$number/head"
+test "$(git rev-parse FETCH_HEAD)" = "$(git rev-parse origin/perch-feature)"
+printf '%s\n' "$number" > "$state/pr-number"
+echo "GitHub emulator ready: $repo#$number at $web/ui/"

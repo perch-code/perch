@@ -1,0 +1,26 @@
+# Enterprise web, Git, REST (/api/v3), and GraphQL (/api/graphql).
+localhost {
+	tls internal
+	# Perch opens GitHub web paths. The emulator mounts its UI at /ui.
+	@pull path_regexp pull ^/admin/perch-fixture/pull/([0-9]+)(/(files|commits))?$
+	@repo {
+		header Accept *text/html*
+		path /admin/perch-fixture /admin/perch-fixture/*
+	}
+	route {
+		redir @pull /ui/admin/perch-fixture/pulls/{re.pull.1}{re.pull.2}
+		redir @repo /ui{uri}
+	}
+	reverse_proxy 127.0.0.1:8000
+}
+
+# The public API uses the root for REST and /graphql for GraphQL.
+https://localhost:8443 {
+	tls internal
+	@rest not path /graphql /graphql/
+	rewrite @rest /api/v3{uri}
+	reverse_proxy 127.0.0.1:8000 {
+		# Keep the emulator’s enterprise pagination links on this API origin.
+		header_down Link "https://localhost:19443/api/v3/" "https://localhost:19444/"
+	}
+}

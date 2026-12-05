@@ -76,6 +76,8 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                     r#"{"values":[{"id":12,"title":"merged","state":"MERGED"}],"isLastPage":true}"#
                 } else if path == "/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=DECLINED&limit=100&start=0" {
                     r#"{"values":[{"id":13,"title":"declined","state":"DECLINED"}],"isLastPage":true}"#
+                } else if path == "/rest/api/1.0/application-properties" {
+                    r#"{"version":"9.4.24"}"#
                 } else if path == "/plugins/servlet/applinks/whoami" {
                     ""
                 } else if path=="/rest/build-status/1.0/commits/111aaa111aaa111aaa111aaa111aaa111aaa111a?limit=100&start=0" {
@@ -108,7 +110,7 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                 } else {
                     "200 OK"
                 };
-                let header = if path == "/plugins/servlet/applinks/whoami" {
+                let header = if path == "/rest/api/1.0/application-properties" {
                     "X-AUSERNAME: bob\r\n"
                 } else {
                     ""
@@ -1111,4 +1113,121 @@ async fn cloud_satisfies_discussion_write_contract() {
     };
     perch_forge_conformance::assert_discussion_write_contract(&forge, &key, anchor).await;
     task.abort();
+}
+
+#[tokio::test]
+async fn dc_viewer_resolves_whoami_header_body_and_application_properties_fallback() {
+    use perch_core::Config;
+    use perch_forge::ForgeError;
+    use std::sync::{Arc, Mutex};
+
+    struct Case {
+        whoami_header: &'static str,
+        whoami_body: &'static str,
+        props_header: &'static str,
+        expected: Option<&'static str>,
+        expect_props_hit: bool,
+    }
+
+    let cases = [
+        Case {
+            whoami_header: "X-AUSERNAME: alice\r\n",
+            whoami_body: "",
+            props_header: "",
+            expected: Some("alice"),
+            expect_props_hit: false,
+        },
+        Case {
+            whoami_header: "X-AUSERNAME:   \r\n",
+            whoami_body: "carol\n",
+            props_header: "",
+            expected: Some("carol"),
+            expect_props_hit: false,
+        },
+        Case {
+            whoami_header: "",
+            whoami_body: "",
+            props_header: "X-AUSERNAME: bob\r\n",
+            expected: Some("bob"),
+            expect_props_hit: true,
+        },
+        Case {
+            whoami_header: "",
+            whoami_body: "",
+            props_header: "X-AUSERNAME: anonymous\r\n",
+            expected: None,
+            expect_props_hit: true,
+        },
+        Case {
+            whoami_header: "",
+            whoami_body: "",
+            props_header: "",
+            expected: None,
+            expect_props_hit: true,
+        },
+    ];
+
+    for case in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hits_srv = hits.clone();
+        let whoami_header = case.whoami_header;
+        let whoami_body = case.whoami_body;
+        let props_header = case.props_header;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    hits.lock().unwrap().push(path.clone());
+                    let (header, body) = if path == "/plugins/servlet/applinks/whoami" {
+                        (whoami_header, whoami_body)
+                    } else if path == "/rest/api/1.0/application-properties" {
+                        (props_header, r#"{"version":"9.4.24"}"#)
+                    } else {
+                        ("", "{}")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = Config::parse(&format!(
+            "[forge.providers.dc]\nkind='bitbucket_data_center'\nhost='bb.internal.example'\napi_url='http://{addr}/rest/api/1.0'\n[forge.providers.dc.auth]\ntoken='pat'"
+        ))
+        .unwrap();
+        let forge = BitbucketForge::from_config(&config.forge_by_id("dc").unwrap()).unwrap();
+        let result = forge.viewer().await;
+        task.abort();
+
+        match case.expected {
+            Some(expected) => assert_eq!(result.unwrap().login, expected),
+            None => assert!(matches!(result, Err(ForgeError::Decode(_)))),
+        }
+        let seen = hits.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter()
+                .any(|p| p == "/rest/api/1.0/application-properties"),
+            case.expect_props_hit,
+            "unexpected requests: {seen:?}"
+        );
+    }
 }

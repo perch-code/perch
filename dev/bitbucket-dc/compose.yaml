@@ -1,0 +1,23 @@
+services:
+  bitbucket:
+    image: docker.io/atlassian/bitbucket:9.4.24
+    ports:
+      - "127.0.0.1:7990:7990"
+    volumes:
+      - bitbucket-home:/var/atlassian/application-data/bitbucket
+      - ./.state/bootstrap:/bootstrap:ro
+    environment:
+      SEARCH_ENABLED: "false"
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        cd "$$BITBUCKET_HOME"
+        install -d -o bitbucket -g bitbucket shared
+        install -m 600 -o bitbucket -g bitbucket /bootstrap/server.p12 shared/server.p12
+        if [ ! -f shared/bitbucket.properties ]; then
+          install -m 600 -o bitbucket -g bitbucket /bootstrap/bitbucket.properties shared/bitbucket.properties
+        fi
+        exec /entrypoint.py --log=INFO
+volumes:
+  bitbucket-home:
