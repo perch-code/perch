@@ -61,7 +61,7 @@ Edit `[remote] command` in the desktop machine’s file.
 | `[agent.codex] effort` | `"high"` | Codex's default effort |
 | `[agent.codex] models` | Codex's own list | Codex models the picker offers |
 | `[agent.codex] max_concurrent_runs` | `4` | Maximum simultaneous Codex runs |
-| `[agent.codex] sandbox` | `true` | Run Codex commands in its sandbox, under Perch's read-only or Work permission profile. Off uses `danger-full-access`. |
+| `[agent.codex] sandbox` | `true` | Run Codex commands in its sandbox, under Perch's read-only or Work permission profile. Off uses `danger-full-access` for interactive runs and reviews. |
 | `[agent.gemini] binary` | `"agy"` | Antigravity CLI executable, a name on `PATH` or a path |
 | `[agent.gemini] effort` | `"high"` | Gemini's default effort |
 | `[agent.gemini] models` | `agy`'s own list | Gemini models the picker offers |
@@ -219,7 +219,7 @@ Each account has an ID, a host, and a source of credentials on the machine
 running the engine. Perch includes accounts for github.com and gitlab.com.
 Sign in with `gh auth login` or `glab auth login` on that machine. Perch
 picks up the login on its next poll. GitLab.com also accepts `GITLAB_TOKEN`
-and `GITLAB_ACCESS_TOKEN`. See [Authentication](reference.md#authentication)
+and `GITLAB_ACCESS_TOKEN` when `GITLAB_HOST` is unset or names gitlab.com. See [Authentication](reference.md#authentication)
 for the lookup order.
 
 Open **Settings → General → Source forges**. Built-in `github` and `gitlab`
@@ -453,6 +453,12 @@ Perch looks for Gemini Neon, Claude Opus, then Codex Astra, in that order.
 If you select a specific CLI and it is unavailable, Perch reports that it
 could not generate the summary.
 
+Each automatic summary starts in a private, empty directory. Perch supplies the
+issue text or the PR description, commit subjects, diff statistics, and a
+bounded diff. Claude Code receives no tools. Codex and Gemini keep sandboxing
+enabled for summaries even when you turn it off for interactive runs. OpenCode
+uses its read-only tool permissions.
+
 To draft a PR or issue, choose the model and effort beside the drafting
 button. The button names the selected agent, for example **Write with Codex**.
 The picker starts with the model and effort you last used to ask an agent in
@@ -493,6 +499,7 @@ ANTHROPIC_CUSTOM_HEADERS = ["my-access-helper", "--format", "headers"]
 Perch runs the environment helpers concurrently, with a five-second timeout
 per helper, and caches successful results for up to one minute. A failed
 helper stops the run and reports which variable could not be resolved.
+Non-empty values for `HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME` must be absolute paths.
 After signing in again, reload the configuration to refresh the cached
 credentials, agent discovery, and usage information.
 

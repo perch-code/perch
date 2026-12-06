@@ -655,6 +655,7 @@ mod tests {
             number: 12,
             title: "Fix the crash on empty manifests".into(),
             html_url: "https://github.com/acme/repo/pull/12".into(),
+            author_account: None,
             author_login: "drive-by".into(),
             author_avatar_url: String::new(),
             head_sha: "head-7".into(),

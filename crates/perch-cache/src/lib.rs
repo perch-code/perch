@@ -6333,6 +6333,7 @@ mod tests {
             number,
             title: "Add a thing".into(),
             html_url: format!("https://github.com/acme/widgets/pull/{number}"),
+            author_account: None,
             author_login: "octocat".into(),
             author_avatar_url: "https://avatars/1".into(),
             head_sha: "abc123".into(),

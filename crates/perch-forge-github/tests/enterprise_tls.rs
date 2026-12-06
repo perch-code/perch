@@ -181,18 +181,13 @@ async fn enterprise_mtls_authenticates_the_viewer_and_keeps_its_identity_on_the_
     assert_eq!(viewer.path, "/api/v3/user");
     assert!(viewer.client_certificate && viewer.bearer);
 
-    assert_eq!(
-        forge
-            .fetch_media(&format!("{api_url}/picture"))
-            .await
-            .unwrap(),
-        b"pixels"
-    );
+    assert!(matches!(
+        forge.fetch_media(&format!("{api_url}/picture")).await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
     let picture = api.recv().await.unwrap();
     assert!(picture.client_certificate && picture.bearer);
-    let asset = external.recv().await.unwrap();
-    assert_eq!(asset.path, "/asset");
-    assert!(!asset.client_certificate && !asset.bearer);
+    assert!(external.try_recv().is_err());
 
     let mut anonymous = config.clone();
     anonymous.connection.tls = Some(ForgeTlsConfig {
@@ -252,25 +247,15 @@ async fn sibling_apps_on_one_tls_origin_do_not_receive_the_mounts_identity() {
         .unwrap()
         .restrict_to_base_paths();
     for path in ["/sibling/picture", "/tools/git/start"] {
-        assert_eq!(
-            http.fetch_media(&format!("{origin}{path}"), 100)
-                .await
-                .unwrap(),
-            b"pixels"
-        );
+        assert!(matches!(
+            http.fetch_media(&format!("{origin}{path}"), 100).await,
+            Err(perch_http::HttpError::InvalidRequest(_))
+        ));
     }
-    for (path, trusted) in [
-        ("/sibling/picture", false),
-        ("/tools/git/start", true),
-        ("/sibling/hop", false),
-        ("/tools/git/final", false),
-    ] {
-        let r = requests.recv().await.unwrap();
-        assert_eq!(r.path, path);
-        assert_eq!(r.client_certificate, trusted, "{path}");
-        assert_eq!(r.bearer, trusted, "{path}");
-        assert_eq!(r.access, trusted, "{path}");
-    }
+    let request = requests.recv().await.unwrap();
+    assert_eq!(request.path, "/tools/git/start");
+    assert!(request.client_certificate && request.bearer && request.access);
+    assert!(requests.try_recv().is_err());
     for path in [
         "/tools/gitlab/project",
         "/tools/git/%2e%2e%2fsibling/picture",

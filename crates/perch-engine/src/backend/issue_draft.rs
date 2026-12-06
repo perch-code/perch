@@ -183,6 +183,7 @@ mod tests {
         PullRequest {
             number: 57,
             title: "Fix crash".into(),
+            author_account: None,
             author_login: "drive-by".into(),
             author_avatar_url: String::new(),
             head_sha: "h".into(),

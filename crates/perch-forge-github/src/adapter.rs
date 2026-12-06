@@ -704,6 +704,7 @@ impl Forge for GitHubForge {
         Box::pin(async move {
             let user = self.client.viewer().await.map_err(|e| self.map_err(e))?;
             Ok(ViewerIdentity {
+                bitbucket_account: None,
                 login: user.login,
                 name: user.name,
                 avatar_url: (!user.avatar_url.is_empty()).then_some(user.avatar_url),

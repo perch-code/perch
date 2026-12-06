@@ -661,20 +661,14 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
             .await
             .map_err(|e| e.to_string())?;
         let url = preparer.clone_url(&key).map_err(|e| e.to_string())?;
+        let bare = preparer.store().bare_path(&clone);
         let result = preparer
-            .fetch_change(
-                &key,
-                &checkout.path,
-                &url,
-                pr.number,
-                &ref_spec,
-                &pr.base_ref,
-            )
+            .fetch_change(&key, &bare, &url, pr.number, &ref_spec, &pr.base_ref)
             .await;
         (
             result,
             format!("refs/perch/pull/{}/head", pr.number),
-            Some(preparer),
+            Some((preparer, bare)),
         )
     } else {
         let head_repo = source_repo(ctx, &pr).await?;
@@ -730,7 +724,7 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
         && !only_behind
         && head != target
         && !ctx.preparer.is_ancestor(dir, &target, &head).await;
-    if let Some(preparer) = preparer.filter(|_| only_behind || rebased) {
+    if let Some((preparer, bare)) = preparer.filter(|_| only_behind || rebased) {
         // A rebase also reads each replayed commit's tree and its parent.
         // Keep credentials away from the actual merge/rebase and its hooks.
         let replayed = if rebased {
@@ -748,12 +742,12 @@ async fn update_from_pull_inner(ctx: &Ctx, item_id: &str, rebase: bool) -> Resul
             .chain(replayed.split_ascii_whitespace())
             .collect();
         if let Some(missing) = preparer
-            .missing_blobs(dir, &revisions)
+            .missing_blobs(&bare, &revisions)
             .await
             .map_err(|e| e.to_string())?
         {
             preparer
-                .fetch_missing_blobs(dir, missing, |_| {})
+                .fetch_missing_blobs(&bare, missing, |_| {})
                 .await
                 .map_err(|e| e.to_string())?;
         }

@@ -431,6 +431,8 @@ pub enum Mode {
     /// that writes nowhere.
     #[default]
     Ask,
+    /// Summarize forge content supplied in the prompt from a private empty directory.
+    Summary,
     /// Edit the worktree and run commands in it, in a sandbox that
     /// writes only to the worktree, the temporary directory and the
     /// grant, and reaches only the grant's domains.
@@ -635,6 +637,98 @@ const PRIVATE_HOME_DIRS: [&str; 10] = [
     "Library/Group Containers",
 ];
 
+/// Perch and the forge CLIs own these files on the engine's host. Use the
+/// engine environment even when a gateway gives the agent a different HOME.
+fn credential_paths() -> Vec<PathBuf> {
+    let home = perch_core::config::home_dir();
+    let perch = perch_core::config::perch_home();
+    let mut paths = Vec::new();
+    for base in [home.join(".perch"), perch] {
+        paths.extend(perch_private_files(&base));
+    }
+    let env_path = |key| {
+        std::env::var_os(key)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    };
+    for (key, cli, file) in [
+        ("GH_CONFIG_DIR", "gh", "hosts.yml"),
+        ("GLAB_CONFIG_DIR", "glab-cli", "config.yml"),
+    ] {
+        let mut dirs = vec![home.join(".config").join(cli)];
+        for root in ["XDG_CONFIG_HOME", "APPDATA"] {
+            dirs.extend(env_path(root).map(|root| root.join(cli)));
+        }
+        dirs.extend(env_path(key));
+        for dir in dirs {
+            // Also guard the target when the configuration file itself is a symlink.
+            if let Ok(target) = dir.join(file).canonicalize() {
+                paths.push(target);
+            }
+            paths.push(dir);
+        }
+    }
+    paths
+        .into_iter()
+        .filter_map(|path| std::path::absolute(path).ok())
+        .collect()
+}
+
+fn perch_private_files(base: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = [
+        "credentials.toml",
+        "config.toml",
+        "perch.db",
+        "perch.db-shm",
+        "perch.db-wal",
+        "perch.db-journal",
+        "perch.db*",
+    ]
+    .map(|name| base.join(name))
+    .to_vec();
+    // Claude's Linux sandbox needs concrete names for existing migration
+    // backups. Include the glob as well for providers with glob support.
+    if let Ok(entries) = std::fs::read_dir(base) {
+        files.extend(
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b"perch.db")
+                })
+                .map(|entry| entry.path()),
+        );
+    }
+    files
+}
+
+/// Resolve existing components even when a SQLite sidecar doesn't exist yet.
+fn credential_real_path(path: &std::path::Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = ancestor.canonicalize() {
+            let suffix = path.strip_prefix(ancestor).expect("ancestor");
+            return if suffix.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(suffix)
+            };
+        }
+    }
+    path.to_owned()
+}
+
+fn protected_credentials() -> Vec<PathBuf> {
+    let mut paths: Vec<_> = credential_paths()
+        .into_iter()
+        .flat_map(|p| [credential_real_path(&p), p])
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// The private folders (see [`PRIVATE_HOME_DIRS`]) a run in `cwd` is
 /// denied, so that a read there fails in the sandbox and macOS never asks.
 /// A folder that holds what the run needs stays open: the worktree, the
@@ -642,15 +736,13 @@ const PRIVATE_HOME_DIRS: [&str; 10] = [
 /// uses, as a repository can live in Documents. Each folder comes as
 /// given and, if a symlink, resolved, since Claude Code matches its
 /// `Read` rules on the path the agent names. Each path comes once, as two
-/// folders can resolve to one. Empty off macOS, where these folders are
-/// not guarded, or when `HOME` is not an absolute path.
+/// folders can resolve to one. Credential paths are guarded on every OS.
 pub(crate) fn private_dirs(cwd: &std::path::Path, keep: &[PathBuf]) -> Vec<PathBuf> {
-    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        Some(home) if cfg!(target_os = "macos") => {
-            private_dirs_in(std::path::Path::new(&home), cwd, keep)
-        }
-        _ => Vec::new(),
+    let mut dirs = protected_credentials();
+    if cfg!(target_os = "macos") {
+        dirs.extend(private_dirs_in(&perch_core::config::home_dir(), cwd, keep));
     }
+    dirs
 }
 
 fn private_dirs_in(
@@ -676,12 +768,35 @@ fn private_dirs_in(
 /// parents inside a read-only deny mount, such as `Documents` moved into
 /// `Library/Mobile Documents`).
 fn codex_private_dirs(cwd: &std::path::Path, keep: &[PathBuf]) -> Vec<PathBuf> {
-    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        Some(home) if cfg!(target_os = "macos") => {
-            codex_private_dirs_in(std::path::Path::new(&home), cwd, keep)
-        }
-        _ => Vec::new(),
+    let mut dirs = codex_credential_paths();
+    if cfg!(target_os = "macos") {
+        dirs.extend(codex_private_dirs_in(
+            &perch_core::config::home_dir(),
+            cwd,
+            keep,
+        ));
     }
+    prune_nested_paths(dirs)
+}
+
+fn codex_credential_paths() -> Vec<PathBuf> {
+    prune_nested_paths(
+        credential_paths()
+            .iter()
+            .map(|path| credential_real_path(path))
+            .collect(),
+    )
+}
+
+fn prune_nested_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    let mut roots = Vec::new();
+    for path in paths {
+        if !roots.iter().any(|root: &PathBuf| path.starts_with(root)) {
+            roots.push(path);
+        }
+    }
+    roots
 }
 
 fn codex_private_dirs_in(
@@ -689,18 +804,12 @@ fn codex_private_dirs_in(
     cwd: &std::path::Path,
     keep: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for real in private_folders(home, cwd, keep)
-        .into_iter()
-        .filter_map(|(_, real)| real)
-    {
-        if !dirs.contains(&real) {
-            dirs.push(real);
-        }
-    }
-    let all = dirs.clone();
-    dirs.retain(|dir| !all.iter().any(|anc| dir != anc && dir.starts_with(anc)));
-    dirs
+    prune_nested_paths(
+        private_folders(home, cwd, keep)
+            .into_iter()
+            .filter_map(|(_, real)| real)
+            .collect(),
+    )
 }
 
 /// The [`PRIVATE_HOME_DIRS`] under `home` that hold nothing a run in
@@ -914,6 +1023,7 @@ fn claude_work_settings_with_dirs(
             "allowUnsandboxedCommands": true,
             "failIfUnavailable": true,
             "filesystem": {
+                "denyRead": protected_credentials(),
                 "allowWrite": allow_write,
                 "denyWrite": deny_write,
             },
@@ -987,6 +1097,11 @@ pub fn codex_work_entries(cwd: &std::path::Path, grant: &WorkGrant) -> Vec<(Stri
         }
     }
     entries.push((nested_git(&real).to_string_lossy().into_owned(), "deny"));
+    entries.extend(
+        codex_credential_paths()
+            .into_iter()
+            .map(|p| (p.to_string_lossy().into_owned(), "deny")),
+    );
     entries
 }
 
@@ -1022,11 +1137,11 @@ fn codex_private_entries(
 /// run turns off: `codex app-server` has no `--ignore-user-config`, and
 /// those servers run outside any sandbox.
 pub fn codex_user_mcp_servers() -> Vec<String> {
-    codex_user_mcp_servers_in(std::path::Path::new("."), &ResolvedAgentEnv::default())
+    codex_user_mcp_servers_in(&ResolvedAgentEnv::default())
 }
 
-fn codex_user_mcp_servers_in(cwd: &std::path::Path, env: &ResolvedAgentEnv) -> Vec<String> {
-    let home = env.codex_home().map(|home| cwd.join(home));
+fn codex_user_mcp_servers_in(env: &ResolvedAgentEnv) -> Vec<String> {
+    let home = env.codex_home();
     let Some(text) = home.and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok()) else {
         return Vec::new();
     };
@@ -1136,7 +1251,7 @@ pub fn can_add_read_dir(
         }
         (Backend::OpenCode, _) => opencode::can_add_optional_read_dir(cwd, read_dirs, extra),
         (Backend::Gemini, Mode::Work(_)) => gemini::can_share_with_work(cwd, extra),
-        (Backend::Gemini, Mode::Ask) => {
+        (Backend::Gemini, Mode::Ask | Mode::Summary) => {
             let mut dirs = read_dirs.to_vec();
             dirs.push(extra.to_path_buf());
             gemini::refusal(cwd, &dirs, false).is_none()
@@ -1377,7 +1492,7 @@ impl RunSpec {
     /// server, which asks.
     fn gemini_args(&self) -> Vec<String> {
         match &self.mode {
-            Mode::Ask => {
+            Mode::Ask | Mode::Summary => {
                 let mut args = gemini::print_args(
                     &self.cwd,
                     &self.read_dirs,
@@ -1412,7 +1527,7 @@ impl RunSpec {
     pub fn refusal(&self) -> Option<String> {
         match (self.backend, &self.mode) {
             (Backend::Gemini, Mode::Work(grant)) => gemini::refusal(&self.cwd, &[], grant.trust),
-            (Backend::Gemini, Mode::Ask) => gemini::refusal(
+            (Backend::Gemini, Mode::Ask | Mode::Summary) => gemini::refusal(
                 &self.cwd,
                 &gemini::print_dirs(&self.cwd, &self.read_dirs),
                 false,
@@ -1420,7 +1535,9 @@ impl RunSpec {
             (Backend::OpenCode, Mode::Work(grant)) => {
                 opencode::refusal(&self.cwd, &self.read_dirs, grant.trust)
             }
-            (Backend::OpenCode, Mode::Ask) => opencode::refusal(&self.cwd, &self.read_dirs, false),
+            (Backend::OpenCode, Mode::Ask | Mode::Summary) => {
+                opencode::refusal(&self.cwd, &self.read_dirs, false)
+            }
             _ => None,
         }
     }
@@ -1460,7 +1577,7 @@ impl RunSpec {
             },
         ]);
         let (allowed, denied): (Vec<String>, Vec<String>) = match &self.mode {
-            Mode::Ask => {
+            Mode::Ask | Mode::Summary => {
                 let settings = if self.sandbox {
                     claude_settings_with_dirs(&self.cwd, &self.read_dirs)
                 } else {
@@ -1511,6 +1628,7 @@ impl RunSpec {
                         .iter()
                         .map(|t| t.to_string())
                         .chain(protected)
+                        .chain(private_read_rules(&protected_credentials()))
                         .chain(self.read_dirs.iter().flat_map(|path| {
                             let real = real_path(path);
                             EDIT_TOOLS.iter().flat_map(move |tool| {
@@ -1538,6 +1656,12 @@ impl RunSpec {
             args.push("--resume".into());
             args.push(session.clone());
         }
+        if self.mode == Mode::Summary {
+            // --tools controls availability; an empty --allowedTools still
+            // leaves built-ins callable under the CLI's permission policy.
+            args.extend(["--tools".into(), String::new()]);
+            return args;
+        }
         args.push("--allowedTools".into());
         args.extend(allowed);
         if self.effort == Some(Effort::Ultra) {
@@ -1562,7 +1686,7 @@ impl RunSpec {
             }
             Backend::OpenCode => {
                 let writable = match &self.mode {
-                    Mode::Ask => Vec::new(),
+                    Mode::Ask | Mode::Summary => Vec::new(),
                     Mode::Work(grant) => std::iter::once(real_path(&self.cwd))
                         .chain(grant.write.iter().map(|path| real_path(path)))
                         .collect(),
@@ -1578,7 +1702,7 @@ impl RunSpec {
                 )
             }
             Backend::Gemini => match &self.mode {
-                Mode::Ask => {
+                Mode::Ask | Mode::Summary => {
                     let prompt = if !self.sandbox && self.resume.is_none() {
                         format!(
                             "{}\n\n{}",
@@ -1622,7 +1746,7 @@ impl RunSpec {
     fn codex_thread_with_env(&self, env: &ResolvedAgentEnv) -> CodexThread {
         let grant = match &self.mode {
             Mode::Work(grant) => Some(grant),
-            Mode::Ask => None,
+            Mode::Ask | Mode::Summary => None,
         };
         let trust = if grant.is_some_and(|g| g.trust) {
             "trusted"
@@ -1638,11 +1762,10 @@ impl RunSpec {
             real_path(&self.cwd).to_string_lossy().into_owned(),
             serde_json::json!({"trust_level": trust}),
         );
-        let mcp: serde_json::Map<String, serde_json::Value> =
-            codex_user_mcp_servers_in(&self.cwd, env)
-                .into_iter()
-                .map(|name| (name, serde_json::json!({"enabled": false})))
-                .collect();
+        let mcp: serde_json::Map<String, serde_json::Value> = codex_user_mcp_servers_in(env)
+            .into_iter()
+            .map(|name| (name, serde_json::json!({"enabled": false})))
+            .collect();
         let mut config = serde_json::json!({
             "projects": projects,
             "mcp_servers": mcp,
@@ -1652,14 +1775,30 @@ impl RunSpec {
         }
         let (model, speed) = ModelSpeed::split(&self.model);
         config["service_tier"] = serde_json::json!(speed.map_or("default", ModelSpeed::codex_tier));
-        if self.sandbox {
+        if self.mode == Mode::Summary {
+            config["features"] = serde_json::json!({"shell_tool": false});
+            config["web_search"] = serde_json::json!("disabled");
+        }
+        let sandboxed = self.sandbox || self.mode == Mode::Summary;
+        if sandboxed {
             let (profile, entries) = match grant {
+                None if self.mode == Mode::Summary => (
+                    CODEX_READ_PROFILE,
+                    vec![(":workspace_roots".into(), "read")],
+                ),
                 Some(grant) => (CODEX_WORK_PROFILE, codex_work_entries(&self.cwd, grant)),
                 None => (
                     CODEX_READ_PROFILE,
                     codex_read_entries(&self.cwd, &self.read_dirs),
                 ),
             };
+            // Codex's most-specific rule wins. Additional read directories
+            // and Work grants cannot reopen a file under a credential deny.
+            let denied: Vec<PathBuf> = entries
+                .iter()
+                .filter(|(_, access)| *access == "deny")
+                .map(|(path, _)| path.into())
+                .collect();
             let filesystem: serde_json::Map<String, serde_json::Value> = entries
                 .into_iter()
                 .chain(
@@ -1667,12 +1806,18 @@ impl RunSpec {
                         .iter()
                         .map(|path| (real_path(path).to_string_lossy().into_owned(), "read")),
                 )
+                .filter(|(path, access)| {
+                    *access == "deny"
+                        || !denied
+                            .iter()
+                            .any(|dir| std::path::Path::new(path).starts_with(dir))
+                })
                 .map(|(path, access)| (path, serde_json::json!(access)))
                 .collect();
             config["default_permissions"] = serde_json::json!(profile);
             config["permissions"] = serde_json::json!({profile: {"filesystem": filesystem}});
         }
-        let (approval_policy, sandbox) = match (grant.is_some(), self.sandbox) {
+        let (approval_policy, sandbox) = match (grant.is_some(), sandboxed) {
             (true, true) => ("on-request", None),
             (true, false) => ("untrusted", Some("danger-full-access".to_string())),
             (false, true) => ("never", None),
@@ -1709,7 +1854,7 @@ impl RunSpec {
         .iter()
         .map(|a| a.to_string())
         .collect();
-        for name in codex_user_mcp_servers_in(&self.cwd, env) {
+        for name in codex_user_mcp_servers_in(env) {
             if name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -2538,6 +2683,7 @@ impl Run {
         env_cfg: &ResolvedAgentEnv,
         events: UnboundedSender<RunEvent>,
     ) -> Result<Run, Error> {
+        env_cfg.validate_config_dirs().map_err(Error::Refused)?;
         let started_at = Instant::now();
         let mut command = Command::new(&binary);
         command
@@ -3315,8 +3461,14 @@ command = 'gateway-tool'",
         .unwrap();
         let env = AgentEnvConfig {
             env: std::collections::BTreeMap::from([
-                ("CLAUDE_CONFIG_DIR".into(), "gateway-claude".into()),
-                ("CODEX_HOME".into(), "gateway-codex".into()),
+                (
+                    "CLAUDE_CONFIG_DIR".into(),
+                    claude_home.to_string_lossy().into_owned(),
+                ),
+                (
+                    "CODEX_HOME".into(),
+                    codex_home.to_string_lossy().into_owned(),
+                ),
             ]),
             ..Default::default()
         }
@@ -3862,7 +4014,10 @@ command = 'gateway-tool'",
             assert_eq!(access(&common), Some("read"), "{entries:?}");
             // Codex's `**/` matches no directory too, and a deny there
             // would keep git from reading the worktree's own `.git`.
-            let denied: Vec<_> = entries.iter().filter(|(_, a)| *a == "deny").collect();
+            let denied: Vec<_> = entries
+                .iter()
+                .filter(|(p, a)| *a == "deny" && std::path::Path::new(p).starts_with(&real))
+                .collect();
             assert_eq!(denied.len(), 1, "{denied:?}");
             assert!(
                 denied.iter().all(|(p, _)| p.ends_with("/*/**/.git")),
@@ -3988,7 +4143,10 @@ command = 'gateway-tool'",
                 guarded.display()
             );
         }
-        let denied: Vec<_> = entries.iter().filter(|(_, a)| *a == "deny").collect();
+        let denied: Vec<_> = entries
+            .iter()
+            .filter(|(p, a)| *a == "deny" && std::path::Path::new(p).starts_with(&real))
+            .collect();
         assert_eq!(denied.len(), 1, "a glob deny stops reads too: {denied:?}");
 
         let main = real.join("main");
@@ -4687,6 +4845,22 @@ command = 'gateway-tool'",
     }
 
     #[test]
+    fn automatic_summaries_never_inherit_full_access() {
+        let mut spec = work(Backend::Codex, WorkGrant::default(), None);
+        spec.sandbox = false;
+        spec.mode = Mode::Summary;
+        let thread = spec.codex_thread();
+        assert_eq!(thread.sandbox, None);
+        assert_eq!(thread.approval_policy, "never");
+        assert_eq!(
+            thread.config["permissions"][CODEX_READ_PROFILE]["filesystem"],
+            serde_json::json!({":workspace_roots":"read"})
+        );
+        spec.backend = Backend::ClaudeCode;
+        assert!(spec.args().windows(2).any(|pair| pair == ["--tools", ""]));
+    }
+
+    #[test]
     fn codex_without_the_sandbox_uses_danger_full_access_and_untrusted_work_approvals() {
         let mut ask = work(Backend::Codex, WorkGrant::default(), None);
         ask.mode = Mode::Ask;
@@ -4955,13 +5129,28 @@ command = 'gateway-tool'",
     }
 
     #[test]
+    fn migration_backups_are_denied_by_name_as_well_as_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("perch.db.v42.bak");
+        std::fs::write(&backup, "fixture").unwrap();
+        let files = perch_private_files(dir.path());
+        assert!(files.contains(&backup));
+        assert!(files.contains(&dir.path().join("perch.db*")));
+    }
+
+    #[test]
     fn a_question_denies_the_private_folders_and_work_keeps_them() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let private = private_dirs(&cwd, &[]);
         let codex_private = codex_private_dirs(&cwd, &[]);
-        assert_eq!(private.is_empty(), !cfg!(target_os = "macos"));
-        assert_eq!(codex_private.is_empty(), !cfg!(target_os = "macos"));
+        let credentials = protected_credentials();
+        let secret =
+            std::path::absolute(perch_core::config::perch_home().join("credentials.toml")).unwrap();
+        assert!(private.contains(&secret));
+        assert!(codex_private
+            .iter()
+            .any(|denied| credential_real_path(&secret).starts_with(denied)));
         let rules: Vec<String> = private_read_rules(&private).collect();
         for mode in [Mode::Ask, Mode::Work(WorkGrant::default())] {
             let ask = mode == Mode::Ask;
@@ -4975,11 +5164,15 @@ command = 'gateway-tool'",
             if ask {
                 assert_eq!(deny_read, &serde_json::json!(private));
             } else {
-                assert!(deny_read.is_null(), "{deny_read}");
+                assert_eq!(deny_read, &serde_json::json!(credentials));
             }
             let denied = args.iter().position(|a| a == "--disallowedTools").unwrap();
             for rule in &rules {
-                assert_eq!(args[denied..].contains(rule), ask, "{rule}");
+                assert_eq!(
+                    args[denied..].contains(rule),
+                    ask || private_read_rules(&credentials).any(|r| &r == rule),
+                    "{rule}"
+                );
             }
 
             let spec = RunSpec {
@@ -4993,7 +5186,7 @@ command = 'gateway-tool'",
                 .unwrap();
             for dir in &codex_private {
                 let access = filesystem.get(dir.to_str().unwrap());
-                if ask {
+                if ask || codex_credential_paths().contains(dir) {
                     assert_eq!(access, Some(&serde_json::json!("deny")), "{dir:?}");
                 } else {
                     assert_eq!(access, None, "{dir:?}");

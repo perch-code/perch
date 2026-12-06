@@ -82,6 +82,7 @@ impl DcPr {
             number: self.id,
             title: self.title,
             html_url,
+            author_account: None,
             author_login: self
                 .author
                 .and_then(|a| a.user.slug.or(a.user.name))
@@ -234,6 +235,7 @@ impl BitbucketForge {
             ));
         }
         Ok(ViewerIdentity {
+            bitbucket_account: None,
             login: login.to_owned(),
             name: None,
             avatar_url: None,

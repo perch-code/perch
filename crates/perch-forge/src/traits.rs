@@ -184,6 +184,8 @@ pub enum ChangeStateAction {
 /// Normalized viewer identity returned by `Forge::viewer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewerIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitbucket_account: Option<perch_core::BitbucketAccount>,
     pub login: String,
     pub name: Option<String>,
     pub avatar_url: Option<String>,

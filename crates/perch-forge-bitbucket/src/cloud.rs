@@ -76,9 +76,11 @@ impl BitbucketForge {
         let viewer_account = self.cloud_viewer_account().await;
         let pr: CloudPr = self.http.get_json(&pr_url).await?;
         let viewer_can_update_pr = (pr.state.is_empty() || pr.state.eq_ignore_ascii_case("OPEN"))
-            && viewer_account
-                .as_ref()
-                .is_some_and(|viewer| viewer.matches(pr.author.as_ref()));
+            && viewer_account.as_ref().is_some_and(|viewer| {
+                pr.author
+                    .as_ref()
+                    .is_some_and(|u| viewer.matches(&u.account))
+            });
         let comments_page = self.cloud_values::<CloudComment>(&comments_url).await?;
         let mut ids = std::collections::HashSet::new();
         if comments_page.iter().any(|c| c.id == 0 || !ids.insert(c.id)) {
@@ -107,9 +109,9 @@ impl BitbucketForge {
             }
             let node = format!("bb:comment:{}", c.id);
             let viewer_can_edit = !c.deleted
-                && viewer_account
-                    .as_ref()
-                    .is_some_and(|viewer| viewer.matches(c.user.as_ref()));
+                && viewer_account.as_ref().is_some_and(|viewer| {
+                    c.user.as_ref().is_some_and(|u| viewer.matches(&u.account))
+                });
             let author = c
                 .user
                 .and_then(|u| u.username.or(u.nickname))
@@ -194,53 +196,11 @@ impl BitbucketForge {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct CloudUser {
-    pub(super) uuid: Option<String>,
-    pub(super) account_id: Option<String>,
+    #[serde(flatten)]
+    pub(super) account: BitbucketAccount,
     pub(super) username: Option<String>,
     pub(super) nickname: Option<String>,
     pub(super) display_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct CloudViewerAccount {
-    pub(super) account_id: Option<String>,
-    pub(super) uuid: Option<String>,
-}
-
-impl CloudViewerAccount {
-    pub(super) fn from_user(user: &CloudUser) -> Self {
-        let norm = |value: Option<&str>| {
-            value
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        Self {
-            account_id: norm(user.account_id.as_deref()),
-            uuid: norm(user.uuid.as_deref()),
-        }
-    }
-
-    fn matches(&self, author: Option<&CloudUser>) -> bool {
-        let Some(author) = author else {
-            return false;
-        };
-        fn norm(value: Option<&str>) -> Option<&str> {
-            value.map(str::trim).filter(|s| !s.is_empty())
-        }
-        if let (Some(viewer_id), Some(author_id)) = (
-            self.account_id.as_deref(),
-            norm(author.account_id.as_deref()),
-        ) {
-            return viewer_id == author_id;
-        }
-        if let (Some(viewer_uuid), Some(author_uuid)) =
-            (self.uuid.as_deref(), norm(author.uuid.as_deref()))
-        {
-            return viewer_uuid.eq_ignore_ascii_case(author_uuid);
-        }
-        false
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,6 +268,7 @@ impl CloudPr {
             number: self.id,
             title: self.title,
             html_url,
+            author_account: self.author.as_ref().map(|u| Box::new(u.account.clone())),
             author_login: self
                 .author
                 .and_then(|u| u.username.or(u.nickname))

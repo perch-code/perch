@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
-use perch_core::RepoKey;
+use perch_core::{AccountIdentity, RepoKey};
 use perch_core::{DeclaredRepo, Item, ItemKind, ItemSubject, SearchHit};
 
 /// What an item's shape makes it. Not stored anywhere: derived from which
@@ -974,7 +974,7 @@ pub fn search_hits(hits: &[SearchHit], query: &str) -> Vec<SearchHit> {
 /// own, or a pull request the reader opened, with its checkout on disk.
 /// Someone else's pull request, an issue, and anything archived are
 /// Ask-only: their text and code are other people's.
-pub fn work_allowed(item: &Item, viewer: Option<&str>) -> bool {
+pub fn work_allowed(item: &Item, viewer: Option<&AccountIdentity>) -> bool {
     if item.is_archived() {
         return false;
     }
@@ -983,9 +983,9 @@ pub fn work_allowed(item: &Item, viewer: Option<&str>) -> bool {
     }
     match &item.subject {
         None => true,
-        Some(ItemSubject::PullRequest(pr)) => viewer
-            .filter(|login| !login.is_empty())
-            .is_some_and(|login| pr.author_login.eq_ignore_ascii_case(login)),
+        Some(ItemSubject::PullRequest(pr)) => viewer.is_some_and(|reader| {
+            reader.matches_author(&pr.author_login, pr.author_account.as_deref())
+        }),
         Some(ItemSubject::Issue(_)) => false,
     }
 }
@@ -997,7 +997,7 @@ pub fn work_allowed(item: &Item, viewer: Option<&str>) -> bool {
 /// only when its author let maintainers edit it.
 pub fn may_push_pull(
     item: &Item,
-    viewer: Option<&str>,
+    viewer: Option<&AccountIdentity>,
     overview: Option<&perch_core::PullRequestOverview>,
 ) -> bool {
     if item.pull_request().is_none() {
@@ -1025,7 +1025,7 @@ pub fn may_push_pull(
 /// (`branch_item_for`) becomes their pull request, and asks.
 pub fn code_trusted(
     item: &Item,
-    viewer: Option<&str>,
+    viewer: Option<&AccountIdentity>,
     config: &perch_core::Config,
     granted: Option<bool>,
     server_trusted: bool,
@@ -1046,7 +1046,11 @@ pub fn code_trusted(
 /// its `false` a stranger's code would pass as the reader's once the
 /// repository was added to the config, or once `[repo.lsp] trust` or
 /// Always trust was turned off.
-pub fn cut_inherits_distrust(source: &Item, viewer: Option<&str>, granted: Option<bool>) -> bool {
+pub fn cut_inherits_distrust(
+    source: &Item,
+    viewer: Option<&AccountIdentity>,
+    granted: Option<bool>,
+) -> bool {
     !granted.unwrap_or_else(|| readers_own_code(source, viewer))
 }
 
@@ -1056,10 +1060,10 @@ pub fn cut_inherits_distrust(source: &Item, viewer: Option<&str>, granted: Optio
 /// someone else's fork can be pushed to by its owner, and one with no head
 /// repository (a deleted fork) is nobody's. With no viewer known, the
 /// first launch until GitHub answers, no pull request is the reader's.
-fn readers_own_code(item: &Item, viewer: Option<&str>) -> bool {
+fn readers_own_code(item: &Item, viewer: Option<&AccountIdentity>) -> bool {
     match &item.subject {
         Some(ItemSubject::PullRequest(pr)) => {
-            let Some(login) = viewer.filter(|login| !login.is_empty()) else {
+            let Some(reader) = viewer else {
                 return false;
             };
             let head_is_theirs = pr.head_repo.as_ref().is_some_and(|head| {
@@ -1067,10 +1071,10 @@ fn readers_own_code(item: &Item, viewer: Option<&str>) -> bool {
                     || (head.host() == pr.repo.host()
                         && head
                             .namespace()
-                            .is_some_and(|owner| owner.eq_ignore_ascii_case(login)))
+                            .is_some_and(|owner| reader.owns_namespace(owner)))
             });
             item.repo.host() == pr.repo.host()
-                && pr.author_login.eq_ignore_ascii_case(login)
+                && reader.matches_author(&pr.author_login, pr.author_account.as_deref())
                 && head_is_theirs
         }
         Some(ItemSubject::Issue(_)) | None => true,
@@ -1173,6 +1177,10 @@ mod tests {
     use super::*;
     use perch_core::{Issue, ItemCheckout, PullRequest};
 
+    fn login(name: &str) -> AccountIdentity {
+        AccountIdentity::Login(name.into())
+    }
+
     fn at(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
@@ -1182,6 +1190,7 @@ mod tests {
             number,
             html_url: format!("https://github.com/criccomini/perch/pull/{number}"),
             title: title.into(),
+            author_account: None,
             author_login: "a".into(),
             author_avatar_url: String::new(),
             head_sha: "h".into(),
@@ -1611,10 +1620,10 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(
-            work_allowed(&pull, Some(&author.to_uppercase())),
+            work_allowed(&pull, Some(&AccountIdentity::Login(author.to_uppercase()))),
             "the reader's own"
         );
-        assert!(!work_allowed(&pull, Some("someone-else")));
+        assert!(!work_allowed(&pull, Some(&login("someone-else"))));
         assert!(!work_allowed(&pull, None), "nobody signed in");
 
         let mut issue = items
@@ -1624,7 +1633,60 @@ mod tests {
             .unwrap();
         issue.archived_at = None;
         issue.checkout = branch.checkout.clone();
-        assert!(!work_allowed(&issue, Some(&author)));
+        assert!(!work_allowed(&issue, Some(&login(&author))));
+    }
+
+    #[test]
+    fn bitbucket_cloud_work_push_and_code_trust_require_the_same_account() {
+        use perch_core::BitbucketAccount;
+
+        let (_, items) = fixture();
+        let base = items.into_iter().find(|i| i.id == "pr-wanted").unwrap();
+        let own = BitbucketAccount {
+            account_id: Some("557058:own".into()),
+            uuid: Some("{A000}".into()),
+        };
+        let reader = AccountIdentity::BitbucketCloud {
+            login: "a".into(),
+            account: own.clone(),
+        };
+        let pull = |author: Option<BitbucketAccount>, nickname: &str, head: &str| {
+            let mut item = base.clone();
+            item.repo = "bitbucket.org/team/project".parse().unwrap();
+            let Some(ItemSubject::PullRequest(pr)) = &mut item.subject else {
+                unreachable!()
+            };
+            pr.repo = item.repo.clone();
+            pr.head_repo = Some(RepoKey::new("bitbucket.org", head).unwrap());
+            pr.author_account = author.map(Box::new);
+            pr.author_login = nickname.into();
+            item
+        };
+        for author in [
+            None,
+            Some(BitbucketAccount::default()),
+            Some(BitbucketAccount {
+                account_id: Some("557058:other".into()),
+                uuid: own.uuid.clone(),
+            }),
+        ] {
+            let item = pull(author, "a", "team/project");
+            assert!(!work_allowed(&item, Some(&reader)));
+            assert!(!may_push_pull(&item, Some(&reader), None));
+            assert!(!readers_own_code(&item, Some(&reader)));
+        }
+        let uuid = BitbucketAccount {
+            account_id: None,
+            uuid: Some("{a000}".into()),
+        };
+        let mine = pull(Some(uuid), "renamed", "team/project");
+        assert!(work_allowed(&mine, Some(&reader)));
+        assert!(may_push_pull(&mine, Some(&reader), None));
+        assert!(readers_own_code(&mine, Some(&reader)));
+        assert!(!readers_own_code(
+            &pull(Some(own), "a", "a/project"),
+            Some(&reader)
+        ));
     }
 
     /// Push, and an agent's merge for conflicts, go where the reader may
@@ -1670,35 +1732,43 @@ mod tests {
             };
 
         assert!(
-            may_push_pull(&pull, Some(&author), None),
+            may_push_pull(&pull, Some(&login(&author)), None),
             "the reader's own"
         );
         assert!(
-            !may_push_pull(&pull, Some("me"), None),
+            !may_push_pull(&pull, Some(&login("me")), None),
             "nothing says they may"
         );
         assert!(may_push_pull(
             &pull,
-            Some("me"),
+            Some(&login("me")),
             Some(&overview(Write, false, false))
         ));
         assert!(!may_push_pull(
             &pull,
-            Some("me"),
+            Some(&login("me")),
             Some(&overview(Triage, false, false))
         ));
         assert!(
-            !may_push_pull(&pull, Some("me"), Some(&overview(Write, true, false))),
+            !may_push_pull(
+                &pull,
+                Some(&login("me")),
+                Some(&overview(Write, true, false))
+            ),
             "a fork that keeps maintainers out"
         );
         assert!(may_push_pull(
             &pull,
-            Some("me"),
+            Some(&login("me")),
             Some(&overview(Admin, true, true))
         ));
         pull.checkout.as_mut().unwrap().on_disk = false;
         assert!(
-            !may_push_pull(&pull, Some("me"), Some(&overview(Write, false, false))),
+            !may_push_pull(
+                &pull,
+                Some(&login("me")),
+                Some(&overview(Write, false, false))
+            ),
             "nothing on disk to push from"
         );
     }
@@ -1718,7 +1788,7 @@ mod tests {
         notes.resolve(None); // local/notes, as the startup scan resolves it
         config.repo = vec![perch, slatedb, notes];
         let trusted = |item: &Item, viewer: Option<&str>, granted: Option<bool>| {
-            code_trusted(item, viewer, &config, granted, false)
+            code_trusted(item, viewer.map(login).as_ref(), &config, granted, false)
         };
         let with_head = |item: &Item, head: Option<&str>| {
             let mut item = item.clone();
@@ -1757,7 +1827,7 @@ mod tests {
         ));
         let mut enterprise_checkout = wanted.clone();
         enterprise_checkout.repo = "ghe.example/criccomini/perch".parse().unwrap();
-        assert!(!readers_own_code(&enterprise_checkout, Some("a")));
+        assert!(!readers_own_code(&enterprise_checkout, Some(&login("a"))));
         assert!(!trusted(&wanted, Some("someone-else"), None));
         assert!(
             trusted(&wanted, Some("someone-else"), Some(true)),
@@ -1787,7 +1857,7 @@ mod tests {
         assert!(!trusted(&elsewhere, Some("someone-else"), Some(false)));
         assert!(code_trusted(
             &elsewhere,
-            Some("someone-else"),
+            Some(&login("someone-else")),
             &config,
             Some(false),
             true
@@ -1831,21 +1901,25 @@ mod tests {
         if let Some(ItemSubject::PullRequest(pr)) = &mut wanted.subject {
             pr.head_repo = Some("criccomini/perch".parse().unwrap());
         }
-        assert!(cut_inherits_distrust(&wanted, Some("someone-else"), None));
+        assert!(cut_inherits_distrust(
+            &wanted,
+            Some(&login("someone-else")),
+            None
+        ));
         assert!(
             cut_inherits_distrust(&wanted, None, None),
             "no viewer known yet"
         );
         assert!(
-            !cut_inherits_distrust(&wanted, Some("a"), None),
+            !cut_inherits_distrust(&wanted, Some(&login("a")), None),
             "the reader's own"
         );
         assert!(
-            !cut_inherits_distrust(&wanted, Some("someone-else"), Some(true)),
+            !cut_inherits_distrust(&wanted, Some(&login("someone-else")), Some(true)),
             "trusted"
         );
         assert!(
-            cut_inherits_distrust(&wanted, Some("a"), Some(false)),
+            cut_inherits_distrust(&wanted, Some(&login("a")), Some(false)),
             "itself cut from someone else's code"
         );
 
@@ -1854,12 +1928,12 @@ mod tests {
         elsewhere.repo = "x/elsewhere".parse().unwrap();
         assert!(cut_inherits_distrust(
             &elsewhere,
-            Some("someone-else"),
+            Some(&login("someone-else")),
             None
         ));
         assert!(cut_inherits_distrust(
             &find("slatedb-pr"),
-            Some("someone-else"),
+            Some(&login("someone-else")),
             None
         ));
 

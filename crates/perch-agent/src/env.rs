@@ -16,6 +16,7 @@ const CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_OUTPUT: usize = 32 * 1024;
 const MAX_STDERR: usize = 1024;
 const MAX_HISTORY: usize = 256;
+const CONFIG_DIR_VARS: [&str; 3] = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
 type Values = BTreeMap<String, String>;
 type CacheSlot = Arc<tokio::sync::Mutex<Option<(Instant, Values)>>>;
@@ -123,6 +124,9 @@ impl AgentEnvConfig {
                     if !hard_scrubbed(key, &self.hard_scrub) {
                         helpers.push(async move {
                             let value = run_helper(key, argv, self, timeout).await?;
+                            if CONFIG_DIR_VARS.contains(&key.as_str()) {
+                                validate_dir(key, value.as_ref())?;
+                            }
                             remember_secret(key, &value);
                             Ok::<_, String>((key.clone(), value))
                         });
@@ -136,11 +140,20 @@ impl AgentEnvConfig {
                 *cached = Some((Instant::now(), commands));
             }
         }
-        Ok(ResolvedAgentEnv {
+        let resolved = ResolvedAgentEnv {
             values,
             config: Arc::new(self.clone()),
-        })
+        };
+        resolved.validate_config_dirs()?;
+        Ok(resolved)
     }
+}
+
+fn validate_dir(name: &str, value: &std::ffi::OsStr) -> Result<(), String> {
+    if !value.is_empty() && !Path::new(value).is_absolute() {
+        return Err(format!("{name} must be an absolute path"));
+    }
+    Ok(())
 }
 
 impl ResolvedAgentEnv {
@@ -174,10 +187,20 @@ impl ResolvedAgentEnv {
         })
     }
 
+    pub(crate) fn validate_config_dirs(&self) -> Result<(), String> {
+        for name in CONFIG_DIR_VARS {
+            if let Some(value) = self.var_os(name) {
+                validate_dir(name, &value)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn home(&self) -> Option<PathBuf> {
         self.var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
     }
 
     pub fn codex_home(&self) -> Option<PathBuf> {
@@ -185,15 +208,16 @@ impl ResolvedAgentEnv {
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
             .or_else(|| self.home().map(|home| home.join(".codex")))
+            .filter(|path| path.is_absolute())
     }
 
-    pub fn claude_user_settings_file(&self, cwd: &Path) -> Option<PathBuf> {
+    pub fn claude_user_settings_file(&self, _cwd: &Path) -> Option<PathBuf> {
         let dir = self
             .var_os("CLAUDE_CONFIG_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| self.home().map(|h| h.join(".claude")))?;
-        Some(cwd.join(dir).join("settings.json"))
+        dir.is_absolute().then(|| dir.join("settings.json"))
     }
 }
 
@@ -527,6 +551,20 @@ mod tests {
             .claude_user_settings_file(Path::new("/checkout"))
             .is_none());
         assert!(env.codex_home().is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_configuration_directories_must_be_absolute() {
+        for name in ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+            let cfg = AgentEnvConfig {
+                env: BTreeMap::from([(name.into(), "checkout/config".into())]),
+                ..Default::default()
+            };
+            assert_eq!(
+                cfg.resolve_async().await.unwrap_err(),
+                format!("{name} must be an absolute path")
+            );
+        }
     }
 
     #[tokio::test]

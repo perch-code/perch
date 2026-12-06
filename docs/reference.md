@@ -174,6 +174,10 @@ change a binding.
 ## Timeline
 
 Conversation shows the description and the activity the forge supplies.
+Choose **Load image** to display a picture embedded in Markdown. The button
+names the host the engine will contact. For images outside the configured
+forge endpoints, the engine connects directly to public addresses and checks
+each redirect. This also applies to images in generated summaries.
 GitLab system notes appear as timeline events alongside the discussion.
 Bitbucket Cloud includes PR comments. On Data Center, open the PR on the
 server for its full activity feed. On GitHub, timeline events show who acted
@@ -363,6 +367,9 @@ For the default gitlab.com connection, Perch checks these sources in order.
 2. `GITLAB_ACCESS_TOKEN`
 3. The gitlab.com credential stored by `glab`
 4. `GITLAB_TOKEN`, then `GITLAB_ACCESS_TOKEN`, from the login shell
+
+For the default gitlab.com account, Perch skips environment tokens when
+`GITLAB_HOST` names another host. This also applies to login-shell lookup.
 
 A self-hosted GitHub Enterprise or GitLab account with CLI authentication
 looks up only the login stored by `gh` or `glab` for its own hostname on the
@@ -1395,7 +1402,14 @@ under **Settings → Agents** has its own **Sandbox** toggle (`[agent] sandbox =
 false` for Claude Code, `[agent.codex] sandbox = false` for Codex, and
 `[agent.gemini] sandbox = false` for Gemini). Perch only disables a sandbox
 when you choose to do so. Turning an agent’s sandbox off changes the following
-behavior for that agent alone.
+behavior for that agent alone. Automatic description summaries always use a
+private working directory and keep their provider's summary restrictions.
+
+With the Claude Code or Codex sandbox enabled, Perch denies shell reads of
+its credentials, config, database and backups, and the gh and glab credential
+directories. Claude Code also receives file-tool deny rules for those paths.
+Disabling the sandbox gives permitted shell commands access to files readable
+by your account.
 
 - **Claude Code (`[agent] sandbox = false`):**
   - The Linux host check for `bwrap` and `socat` reads **Off**. Claude starts

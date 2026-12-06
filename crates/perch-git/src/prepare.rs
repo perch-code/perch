@@ -855,7 +855,6 @@ impl Preparer {
                     "--progress",
                     "--no-tags",
                     "--no-write-fetch-head",
-                    "--recurse-submodules=no",
                     "--filter=blob:none",
                     "--stdin",
                     "--",
@@ -1359,7 +1358,7 @@ impl Preparer {
             network
                 .run(
                     Some(worktree),
-                    ["push", "--", &remote, &refspec],
+                    ["push", "--recurse-submodules=no", "--", &remote, &refspec],
                     FETCH_TIMEOUT,
                 )
                 .await

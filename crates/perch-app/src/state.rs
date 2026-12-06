@@ -4451,7 +4451,7 @@ impl AppState {
             |repo| {
                 viewers
                     .entry(repo.clone())
-                    .or_insert_with(|| self.viewer_for_repo(repo).map(|v| v.0))
+                    .or_insert_with(|| self.account_for_repo(repo))
                     .clone()
             },
             repository.as_ref(),
@@ -4512,7 +4512,7 @@ impl AppState {
             |repo| {
                 viewers
                     .entry(repo.clone())
-                    .or_insert_with(|| self.viewer_for_repo(repo).map(|v| v.0))
+                    .or_insert_with(|| self.account_for_repo(repo))
                     .clone()
             },
             repository.as_ref(),
@@ -4774,6 +4774,17 @@ impl AppState {
         repo: &perch_core::RepoKey,
     ) -> Option<perch_forge::ForgeSummary> {
         self.forge_routing().summary(repo)
+    }
+
+    pub(crate) fn account_for_repo(
+        &self,
+        repo: &perch_core::RepoKey,
+    ) -> Option<perch_core::AccountIdentity> {
+        if let Some(forge) = self.forge_for_repo(repo) {
+            return forge.account_identity();
+        }
+        self.viewer_for_repo(repo)
+            .map(|(login, _)| perch_core::AccountIdentity::Login(login))
     }
 
     pub(crate) fn viewer_for_repo(&self, repo: &perch_core::RepoKey) -> Option<(String, String)> {
@@ -5104,6 +5115,7 @@ mod tests {
             number,
             title: format!("pull {number}"),
             html_url: format!("https://github.com/slatedb/slatedb/pull/{number}"),
+            author_account: None,
             author_login: "u".into(),
             author_avatar_url: String::new(),
             head_sha: head_sha.into(),
@@ -5416,6 +5428,7 @@ mod tests {
                 viewer: Some(login.into()),
             },
             viewer_identity: Some(perch_forge::ViewerIdentity {
+                bitbucket_account: None,
                 login: login.into(),
                 name: None,
                 avatar_url: Some("https://avatar/me".into()),

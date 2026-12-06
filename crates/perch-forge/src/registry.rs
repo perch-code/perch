@@ -50,6 +50,20 @@ impl ForgeRegistry {
         (*verified == revision).then_some(login.as_str())
     }
 
+    /// The account used for ownership checks, fenced by the credential revision.
+    pub fn verified_account(&self, forge: &dyn Forge) -> Option<perch_core::AccountIdentity> {
+        let login = self.verified_login(forge.id())?;
+        if forge.kind().has_unique_logins() {
+            return Some(perch_core::AccountIdentity::Login(login.to_owned()));
+        }
+        let summary = self
+            .summaries
+            .iter()
+            .find(|s| &s.id == forge.id() && s.kind == forge.kind())?;
+        let reader = summary.account_identity()?;
+        (reader.login() == login).then_some(reader)
+    }
+
     pub fn record_verification(
         &mut self,
         id: &ForgeId,

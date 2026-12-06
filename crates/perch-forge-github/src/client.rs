@@ -422,7 +422,9 @@ impl GitHub {
                 "repository name is not owner/repo: {repo}"
             )));
         };
-        if owner.is_empty() || name.is_empty() || name.contains('/') {
+        // RepoKey rejects literal traversal and separators. Reject residual
+        // percent escapes before interpolating the two segments into REST URLs.
+        if owner.is_empty() || name.is_empty() || name.contains('/') || repo.path().contains('%') {
             return Err(Error::InvalidRequest(format!(
                 "repository name is not owner/repo: {repo}"
             )));
@@ -4178,6 +4180,12 @@ mod tests {
         let ghe_key = perch_core::RepoKey::new("ghe.example", "Team/App").unwrap();
         let ghe_nested = perch_core::RepoKey::new("ghe.example", "Team/Sub/App").unwrap();
         let local_key = perch_core::RepoKey::local("Notes").unwrap();
+
+        for path in ["%2e%2e/repo", "owner/%252e%252e"] {
+            assert!(public
+                .github_repo(&perch_core::RepoKey::github(path).unwrap())
+                .is_err());
+        }
 
         // Matching hosts succeed and preserve path casing.
         let validated = public.github_repo(&gh_key).unwrap();

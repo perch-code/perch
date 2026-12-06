@@ -20860,14 +20860,7 @@ async fn open_owned_branch_for_pull(
         .await?;
     let fetched_head = fetched_head.trim();
     if checkout.head_sha != fetched_head
-        && catch_up_owned_branch(
-            ctx,
-            &preparer,
-            &checkout.worktree,
-            &checkout.branch,
-            fetched_head,
-        )
-        .await?
+        && catch_up_owned_branch(ctx, &preparer, &checkout, fetched_head).await?
     {
         checkout.head_sha = fetched_head.to_owned();
     }
@@ -20902,10 +20895,12 @@ async fn open_owned_branch_for_pull(
 async fn catch_up_owned_branch(
     ctx: &Ctx,
     preparer: &Preparer,
-    worktree: &Path,
-    branch: &str,
+    checkout: &perch_git::Checkout,
     pr_head: &str,
 ) -> Result<bool, perch_git::Error> {
+    let worktree = &checkout.worktree;
+    let branch = &checkout.branch;
+    let bare = &checkout.bare;
     if ctx.runs.has_active_work(worktree) {
         return Ok(false);
     }
@@ -20924,10 +20919,8 @@ async fn catch_up_owned_branch(
     {
         return Ok(false);
     }
-    if let Some(missing) = preparer.missing_blobs(worktree, &[pr_head]).await? {
-        preparer
-            .fetch_missing_blobs(worktree, missing, |_| {})
-            .await?;
+    if let Some(missing) = preparer.missing_blobs(bare, &[pr_head]).await? {
+        preparer.fetch_missing_blobs(bare, missing, |_| {}).await?;
     }
     match git
         .run(
@@ -22597,7 +22590,7 @@ fn work_setup(
     sandbox: bool,
 ) -> Result<(perch_agent::Mode, String, perch_core::Approvals), String> {
     let (config, viewer) = author_context(ctx, item);
-    if !committer && !crate::items::work_allowed(item, viewer.as_deref()) {
+    if !committer && !crate::items::work_allowed(item, viewer.as_ref()) {
         return Err("Work runs only on your own worktrees and pull requests".into());
     }
     let repo = config.entry(&item.repo);
@@ -22799,7 +22792,8 @@ async fn conflicts_base(ctx: &Ctx, item_id: &str) -> Result<String, String> {
             )
             .await
             .map_err(|e| e.to_string())?;
-        ctx.hydrate_managed_trees(&item.repo, &checkout.path, &[ancestor.trim(), &rev])
+        let bare = ctx.preparer.store().bare_path(&item.repo);
+        ctx.hydrate_managed_trees(&item.repo, &bare, &[ancestor.trim(), &rev])
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -22811,7 +22805,7 @@ async fn conflicts_base(ctx: &Ctx, item_id: &str) -> Result<String, String> {
 }
 
 /// A pull's author belongs to the account that owns the pull's base repo.
-fn author_context(ctx: &Ctx, item: &Item) -> (Arc<Config>, Option<String>) {
+fn author_context(ctx: &Ctx, item: &Item) -> (Arc<Config>, Option<perch_core::AccountIdentity>) {
     let mut state = ctx.forges.write().unwrap_or_else(|p| p.into_inner());
     let config = ctx.config();
     let forge = item
@@ -22821,8 +22815,8 @@ fn author_context(ctx: &Ctx, item: &Item) -> (Arc<Config>, Option<String>) {
     let Some(forge) = forge else {
         return (config, None);
     };
-    if let Some(login) = state.registry.verified_login(forge.id()) {
-        return (config, Some(login.to_owned()));
+    if let Some(reader) = state.registry.verified_account(forge.as_ref()) {
+        return (config, Some(reader));
     }
     ctx.start_viewer_probe(&mut state, forge);
     (config, None)
@@ -22834,7 +22828,7 @@ fn author_context(ctx: &Ctx, item: &Item) -> (Arc<Config>, Option<String>) {
 /// cache. `Ok(false)` on the reader's own work, which needs no asking.
 async fn conflicts_by_committer(ctx: &Ctx, item: &Item) -> Result<bool, String> {
     let (_, viewer) = author_context(ctx, item);
-    if crate::items::work_allowed(item, viewer.as_deref()) {
+    if crate::items::work_allowed(item, viewer.as_ref()) {
         return Ok(false);
     }
     let pr = item
@@ -22848,7 +22842,7 @@ async fn conflicts_by_committer(ctx: &Ctx, item: &Item) -> Result<bool, String> 
         .fetch_change_overview(&subject)
         .await
         .map_err(|e| format!("Could not check who may push to #{}: {e}", pr.number))?;
-    if crate::items::may_push_pull(item, viewer.as_deref(), Some(&overview)) {
+    if crate::items::may_push_pull(item, viewer.as_ref(), Some(&overview)) {
         Ok(true)
     } else {
         Err(format!(
@@ -25144,7 +25138,7 @@ fn code_trusted_now(ctx: &Ctx, item: &Item, kind: perch_lsp::ServerKind) -> bool
         return false;
     };
     let (config, viewer) = author_context(ctx, item);
-    crate::items::code_trusted(item, viewer.as_deref(), &config, granted, everywhere)
+    crate::items::code_trusted(item, viewer.as_ref(), &config, granted, everywhere)
 }
 
 /// `code_trusted_now` for the item with an id; an item with no row is
@@ -25181,7 +25175,7 @@ fn cut_starts_untrusted(ctx: &Ctx, source: &Item) -> bool {
         return true;
     };
     let (_, viewer) = author_context(ctx, source);
-    crate::items::cut_inherits_distrust(source, viewer.as_deref(), granted)
+    crate::items::cut_inherits_distrust(source, viewer.as_ref(), granted)
 }
 
 /// Start the server of `kind` for the open item's worktree, or take up
@@ -27835,6 +27829,7 @@ mod tests {
             let mut row = thread(id, "closed");
             row.repository.key = repo.parse().unwrap();
             row.subject_snapshot = Some(perch_core::SubjectSnapshot {
+                author_account: None,
                 author_login: "me".into(),
                 author_avatar_url: String::new(),
                 state: perch_core::SubjectState::PrClosed,
@@ -29220,6 +29215,7 @@ mod tests {
                 thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                     closed_at: None,
                     closed_by: None,
+                    author_account: None,
                     author_login: "someone".into(),
                     author_avatar_url: String::new(),
                     state: perch_core::SubjectState::PrOpen,
@@ -29314,6 +29310,7 @@ mod tests {
         PullRequest {
             number,
             title: format!("pull {number}"),
+            author_account: None,
             author_login: "u".into(),
             author_avatar_url: String::new(),
             head_sha: format!("h{number}"),
@@ -30330,6 +30327,7 @@ mod tests {
             thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: None,
+                author_account: None,
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
                 state: perch_core::SubjectState::PrOpen,
@@ -30402,6 +30400,7 @@ mod tests {
         about.subject_snapshot = Some(perch_core::SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: "rohan".into(),
             author_avatar_url: String::new(),
             state: perch_core::SubjectState::IssueOpen,
@@ -39198,6 +39197,7 @@ read eof || true
             thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: None,
+                author_account: None,
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
                 state: perch_core::SubjectState::PrOpen,
@@ -39391,6 +39391,7 @@ read eof || true
     /// thread set down already looked at.
     fn merged(closed_at: Timestamp) -> perch_core::SubjectSnapshot {
         perch_core::SubjectSnapshot {
+            author_account: None,
             author_login: "someone".into(),
             author_avatar_url: String::new(),
             state: perch_core::SubjectState::PrMerged,
@@ -39891,6 +39892,7 @@ read eof || true
         ] {
             let mut closed = thread("7", "seven");
             closed.subject_snapshot = Some(perch_core::SubjectSnapshot {
+                author_account: None,
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
                 state,
@@ -39966,6 +39968,7 @@ read eof || true
             Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: Some(String::new()),
+                author_account: None,
                 author_login: "someone".into(),
                 author_avatar_url: String::new(),
                 state: perch_core::SubjectState::PrMerged,
@@ -43365,11 +43368,7 @@ esac
         let (public, public_paths) = serve("200 OK", "ambient account");
         let (mut ctx, events) = ctx(dir.path(), &public, &[]);
         ctx.cache = Some(Arc::new(Mutex::new(
-            Cache::open(
-                &dir.path().join("with-avatars.db"),
-                Some(dir.path().join("avatars")),
-            )
-            .unwrap(),
+            Cache::open(&dir.path().join("with-avatars.db"), Some(dir.path().into())).unwrap(),
         )));
         let (base, requested) = serve_by_request(|path, headers| {
             let token = headers.iter().find_map(|h| {
@@ -43461,14 +43460,30 @@ esac
             assert_eq!(bytes, expected.as_bytes());
         }
         ctx.want_picture(url, None);
-        let Event::Picture {
-            downloaded: Some(bytes),
-            ..
-        } = next_media().await
-        else {
-            panic!("missing anonymous picture");
-        };
-        assert_eq!(bytes.0.as_ref(), b"anonymous");
+        assert!(matches!(
+            next_media().await,
+            Event::Picture {
+                downloaded: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            requested
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| *path == "/picture")
+                .count(),
+            2
+        );
+        let public_key = format!("avatar-v2\0\0{avatar_url}");
+        ctx.with_cache(|cache| {
+            assert!(cache.load_avatar(&public_key).is_none());
+            cache
+                .store_avatar(&public_key, b"cached public face")
+                .unwrap();
+        })
+        .unwrap();
         ctx.want_repo_avatars(None, [avatar_url.clone()]);
         let Event::Avatar {
             repo: None, bytes, ..
@@ -43476,7 +43491,7 @@ esac
         else {
             panic!("missing anonymous avatar");
         };
-        assert_eq!(bytes, b"anonymous");
+        assert_eq!(bytes, b"cached public face");
         ctx.want_repo_avatars(
             Some(&"other/project".parse().unwrap()),
             [avatar_url.clone()],
@@ -43492,7 +43507,7 @@ esac
                 .iter()
                 .filter(|path| path.starts_with("/avatar"))
                 .count(),
-            3
+            2
         );
         let mut replacement = (*ctx.config()).clone();
         replacement
@@ -43570,11 +43585,12 @@ esac
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let config = Config::parse(
+        let config = Config::parse(&format!(
             r#"
             [forge.providers.gh]
             kind = "github"
             host = "github.com"
+            api_url = "http://{addr}"
             owners = ["acme"]
             [forge.providers.gh.auth]
             token = "gh-tok"
@@ -43582,13 +43598,17 @@ esac
             [forge.providers.gl]
             kind = "gitlab"
             host = "gitlab.example"
+            api_url = "http://{addr}"
             owners = ["group"]
             [forge.providers.gl.auth]
             token = "gl-tok"
             "#,
-        )
+        ))
         .unwrap();
-        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let (mut ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        ctx.cache = Some(Arc::new(Mutex::new(
+            Cache::open(&dir.path().join("with-avatars.db"), Some(dir.path().into())).unwrap(),
+        )));
         ctx.install_test_config(config);
 
         let gh_repo: RepoKey = "github.com/acme/app".parse().unwrap();
@@ -43642,7 +43662,12 @@ esac
         assert_eq!(face.get_pixel(5, 5)[3], 0, "circle cuts (5, 5)");
 
         // Unscoped requests (repo: None) still query registered forges for app avatars.
-        let second_bot_url = format!("http://{addr}/avatars.githubusercontent.com/in/99999?v=4");
+        let second_bot_url = "https://avatars.githubusercontent.com/in/99999?v=4".to_owned();
+        ctx.with_cache(|cache| {
+            cache.store_avatar(&format!("avatar-v2\0\0{second_bot_url}"), &picture)
+        })
+        .unwrap()
+        .unwrap();
         ctx.want_repo_avatars(None, [second_bot_url.clone()]);
         let (url, is_app, bytes) = next_avatar().await;
         assert_eq!(url, second_bot_url);
@@ -44233,11 +44258,9 @@ esac
             "restore"
         );
         let prep = ctx.preparer_for_repo(&repo).await.unwrap();
-        assert!(
-            catch_up_owned_branch(&ctx, &prep, &checkout.worktree, &checkout.branch, &tip)
-                .await
-                .unwrap()
-        );
+        assert!(catch_up_owned_branch(&ctx, &prep, &checkout, &tip)
+            .await
+            .unwrap());
         assert_eq!(
             std::fs::read_to_string(checkout.worktree.join("readme")).unwrap(),
             "fast-forward"
@@ -45189,7 +45212,7 @@ esac
     /// A kept branch one commit behind its pull request, as after a
     /// suggestion committed on GitHub: the worktree, its head, and the
     /// pull request's head, already in the object store.
-    fn kept_branch_behind(dir: &Path) -> (std::path::PathBuf, String, String) {
+    fn kept_branch_behind(dir: &Path) -> (perch_git::Checkout, String) {
         let worktree = root_with_branch(&dir.join("widgets"), "feature")
             .canonicalize()
             .unwrap();
@@ -45200,50 +45223,63 @@ esac
         );
         let pr_head = git(&worktree, &["rev-parse", "HEAD"]);
         git(&worktree, &["reset", "-q", "--hard", &mine]);
-        (worktree, mine, pr_head)
+        (
+            perch_git::Checkout {
+                bare: dir.join("widgets/.git"),
+                worktree,
+                branch: "feature".into(),
+                head_sha: mine.clone(),
+                merge_base: mine,
+                stale: None,
+            },
+            pr_head,
+        )
     }
 
     #[tokio::test]
     async fn a_clean_kept_branch_behind_its_pull_request_catches_up() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _) = ctx(dir.path(), "http://127.0.0.1:9", &[]);
-        let (worktree, _, pr_head) = kept_branch_behind(dir.path());
+        let (checkout, pr_head) = kept_branch_behind(dir.path());
+        let worktree = &checkout.worktree;
 
         assert!(
-            catch_up_owned_branch(&ctx, &ctx.preparer, &worktree, "feature", &pr_head)
+            catch_up_owned_branch(&ctx, &ctx.preparer, &checkout, &pr_head)
                 .await
                 .unwrap()
         );
-        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), pr_head);
-        assert_eq!(git(&worktree, &["branch", "--show-current"]), "feature");
+        assert_eq!(git(worktree, &["rev-parse", "HEAD"]), pr_head);
+        assert_eq!(git(worktree, &["branch", "--show-current"]), "feature");
     }
 
     #[tokio::test]
     async fn a_kept_branch_with_work_of_its_own_stays_where_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _) = ctx(dir.path(), "http://127.0.0.1:9", &[]);
-        let (worktree, mine, pr_head) = kept_branch_behind(dir.path());
+        let (checkout, pr_head) = kept_branch_behind(dir.path());
+        let worktree = &checkout.worktree;
+        let mine = &checkout.head_sha;
 
         std::fs::write(worktree.join("one.txt"), "edited\n").unwrap();
         assert!(
-            !catch_up_owned_branch(&ctx, &ctx.preparer, &worktree, "feature", &pr_head)
+            !catch_up_owned_branch(&ctx, &ctx.preparer, &checkout, &pr_head)
                 .await
                 .unwrap()
         );
-        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), mine);
+        assert_eq!(git(worktree, &["rev-parse", "HEAD"]), *mine);
 
-        git(&worktree, &["commit", "-q", "-am", "mine"]);
-        let ahead = git(&worktree, &["rev-parse", "HEAD"]);
+        git(worktree, &["commit", "-q", "-am", "mine"]);
+        let ahead = git(worktree, &["rev-parse", "HEAD"]);
         assert!(
-            !catch_up_owned_branch(&ctx, &ctx.preparer, &worktree, "feature", &pr_head)
+            !catch_up_owned_branch(&ctx, &ctx.preparer, &checkout, &pr_head)
                 .await
                 .unwrap()
         );
-        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), ahead);
+        assert_eq!(git(worktree, &["rev-parse", "HEAD"]), ahead);
 
-        git(&worktree, &["checkout", "-q", "--detach", &mine]);
+        git(worktree, &["checkout", "-q", "--detach", mine]);
         assert!(
-            !catch_up_owned_branch(&ctx, &ctx.preparer, &worktree, "feature", &pr_head)
+            !catch_up_owned_branch(&ctx, &ctx.preparer, &checkout, &pr_head)
                 .await
                 .unwrap()
         );
@@ -45578,7 +45614,12 @@ esac
         ctx.refresh_forges();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if author_context(&ctx, &item).1.as_deref() == Some("recovered") {
+                if author_context(&ctx, &item)
+                    .1
+                    .as_ref()
+                    .map(perch_core::AccountIdentity::login)
+                    == Some("recovered")
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -45661,7 +45702,13 @@ esac
         })
         .await
         .unwrap();
-        assert_eq!(author_context(&ctx, &item).1.as_deref(), Some("first"));
+        assert_eq!(
+            author_context(&ctx, &item)
+                .1
+                .as_ref()
+                .map(perch_core::AccountIdentity::login),
+            Some("first")
+        );
         assert_eq!(forge.credential_version(), initial);
         std::fs::remove_file(pause).unwrap();
         assert_eq!(request.await.unwrap(), "first");

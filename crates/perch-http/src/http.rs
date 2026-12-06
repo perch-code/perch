@@ -16,6 +16,7 @@ use crate::{tls, AccessHeaderProvider, HttpError, SecretString, TokenProvider};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_API_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const ERROR_BODY_LIMIT: usize = 4096;
 pub const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024;
@@ -367,7 +368,7 @@ impl HttpClient {
                 body,
                 headers,
                 media: false,
-                limit: usize::MAX,
+                limit: MAX_API_BYTES,
                 timeout: self.request_timeout,
             },
             retryable,
@@ -622,6 +623,19 @@ impl HttpClient {
         let mut refreshed_token = false;
         let validator_credentials = self.credential_version();
         loop {
+            if !trusted {
+                // Literal addresses bypass reqwest's DNS resolver.
+                let ip = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => Some(ip.into()),
+                    Some(url::Host::Ipv6(ip)) => Some(ip.into()),
+                    _ => None,
+                };
+                if ip.is_some_and(|ip| !tls::public_address(ip)) {
+                    return Err(HttpError::InvalidRequest(
+                        "media destination is not public".into(),
+                    ));
+                }
+            }
             let client = if trusted {
                 &self.trusted_client
             } else {

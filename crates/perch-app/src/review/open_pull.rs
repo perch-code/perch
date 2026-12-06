@@ -936,6 +936,7 @@ mod tests {
             number: 12,
             title: "Add the gate".into(),
             html_url: "https://github.com/acme/repo/pull/12".into(),
+            author_account: None,
             author_login: "me".into(),
             author_avatar_url: String::new(),
             head_sha: "head-7".into(),

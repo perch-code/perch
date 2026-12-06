@@ -43,7 +43,8 @@ sha2 = "0.10"
 # A host's perchd comes in a gzipped tarball, unpacked on the Mac.
 flate2 = "1"
 
+tempfile = "3"
+
 [dev-dependencies]
 perch-forges = { path = "../perch-forges" }
 rcgen = "0.13"
-tempfile = "3"

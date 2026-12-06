@@ -11,11 +11,12 @@ mod cloud;
 mod common;
 mod datacenter;
 
-use cloud::{CloudPr, CloudUser, CloudViewerAccount};
+use cloud::{CloudPr, CloudUser};
 use common::parse_ts;
 use datacenter::DcPr;
 use http::Method;
 use jiff::Timestamp;
+use perch_core::BitbucketAccount;
 use perch_core::{
     ChangeRefSpec, Check, CheckKind, CheckRunState, CheckState, Checks, CommentKind, CommentRef,
     Discussion, ForgeConfig, ForgeId, ForgeKind, GitProtocol, IssueComment, ItemKind,
@@ -59,7 +60,7 @@ pub struct BitbucketForge {
     cached_cloud_viewer: tokio::sync::Mutex<
         Option<(
             Option<perch_forge::CredentialVersion>,
-            Option<CloudViewerAccount>,
+            Option<BitbucketAccount>,
         )>,
     >,
 }
@@ -139,7 +140,7 @@ impl BitbucketForge {
         })
     }
 
-    async fn cloud_viewer_account(&self) -> Option<CloudViewerAccount> {
+    async fn cloud_viewer_account(&self) -> Option<BitbucketAccount> {
         if self.dialect != Dialect::Cloud {
             return None;
         }
@@ -157,7 +158,7 @@ impl BitbucketForge {
             .get_json::<CloudUser>(&format!("{}/user", self.api_base))
             .await
             .ok()
-            .map(|user| CloudViewerAccount::from_user(&user));
+            .map(|user| user.account);
         if self.credential_version() == version {
             *self.cached_cloud_viewer.lock().await = Some((version, account.clone()));
         }
@@ -338,11 +339,13 @@ impl Forge for BitbucketForge {
                         .http
                         .get_json(&format!("{}/user", self.api_base))
                         .await?;
-                    let account = CloudViewerAccount::from_user(&u);
+                    let account = u.account;
                     if self.credential_version() == version {
-                        *self.cached_cloud_viewer.lock().await = Some((version, Some(account)));
+                        *self.cached_cloud_viewer.lock().await =
+                            Some((version, Some(account.clone())));
                     }
                     Ok(ViewerIdentity {
+                        bitbucket_account: Some(account),
                         login: u
                             .username
                             .or(u.nickname)

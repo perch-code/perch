@@ -1365,11 +1365,13 @@ fn conflicts_detail(snapshot: &MergeSnapshot, base: &str) -> String {
 /// it makes: Claude or Codex, whichever was last asked, as Write with
 /// does.
 fn conflicts_agent(app: AppState, state: ReviewState) -> Option<AgentChoice> {
-    let viewer = app.review_viewer(state).map(|(login, _)| login);
+    let viewer = app
+        .review_repo(state)
+        .and_then(|repo| app.account_for_repo(&repo));
     let may = state.item.with(|item| {
         state.pull_request_overview.with(|overview| {
             item.as_ref().is_some_and(|item| {
-                crate::items::may_push_pull(item, viewer.as_deref(), overview.as_deref())
+                crate::items::may_push_pull(item, viewer.as_ref(), overview.as_deref())
             })
         })
     });
@@ -1725,6 +1727,7 @@ mod tests {
             number: 42,
             title: "Merge support".into(),
             html_url: "https://github.com/acme/repo/pull/42".into(),
+            author_account: None,
             author_login: "octocat".into(),
             author_avatar_url: String::new(),
             head_sha: head_sha.into(),

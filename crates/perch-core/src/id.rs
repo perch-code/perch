@@ -115,6 +115,11 @@ impl ForgeCliAuth {
 }
 
 impl ForgeKind {
+    /// Whether matching login strings identify a single user account.
+    pub fn has_unique_logins(self) -> bool {
+        !matches!(self, Self::BitbucketCloud)
+    }
+
     pub const ALL: &'static [Self] = &[
         Self::GitHub,
         Self::GitLab,

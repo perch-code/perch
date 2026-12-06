@@ -1511,6 +1511,7 @@ mod tests {
             number: 57,
             title: format!("Pull {id}"),
             html_url: String::new(),
+            author_account: None,
             author_login: author.into(),
             author_avatar_url: String::new(),
             head_sha: "h".into(),
@@ -1642,6 +1643,7 @@ mod tests {
         looked.subject_snapshot = Some(SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: "someone".into(),
             author_avatar_url: String::new(),
             state: SubjectState::PrMerged,

@@ -56,3 +56,55 @@ fn filled(field: &Option<String>) -> Option<&str> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
 }
+
+/// Stable identity fields supplied by Bitbucket Cloud. A nickname is display text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
+pub struct BitbucketAccount {
+    pub account_id: Option<String>,
+    pub uuid: Option<String>,
+}
+
+impl BitbucketAccount {
+    pub fn matches(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (filled(&self.account_id), filled(&other.account_id)) {
+            return a == b;
+        }
+        filled(&self.uuid)
+            .zip(filled(&other.uuid))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+
+/// The identity verified on the account that owns a repository.
+#[derive(Debug, Clone)]
+pub enum AccountIdentity {
+    Login(String),
+    BitbucketCloud {
+        login: String,
+        account: BitbucketAccount,
+    },
+}
+
+impl AccountIdentity {
+    pub fn login(&self) -> &str {
+        match self {
+            Self::Login(login) | Self::BitbucketCloud { login, .. } => login,
+        }
+    }
+
+    /// Bitbucket Cloud namespaces name workspaces, which can have a different owner.
+    pub fn owns_namespace(&self, namespace: &str) -> bool {
+        matches!(self, Self::Login(login) if !login.is_empty() && login.eq_ignore_ascii_case(namespace))
+    }
+
+    pub fn matches_author(&self, login: &str, author: Option<&BitbucketAccount>) -> bool {
+        match self {
+            Self::Login(reader) => {
+                author.is_none() && !reader.is_empty() && reader.eq_ignore_ascii_case(login)
+            }
+            Self::BitbucketCloud { account, .. } => {
+                author.is_some_and(|author| account.matches(author))
+            }
+        }
+    }
+}

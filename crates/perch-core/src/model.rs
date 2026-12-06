@@ -133,6 +133,8 @@ impl Thread {
 pub struct SubjectSnapshot {
     /// Empty when the account that opened it is gone.
     pub author_login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_account: Option<Box<crate::BitbucketAccount>>,
     pub author_avatar_url: String,
     pub state: SubjectState,
     /// A pull request's additions and deletions, as GitHub counts them.
@@ -474,6 +476,7 @@ mod tests {
         t.subject_snapshot = Some(SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: "someone".into(),
             author_avatar_url: "https://avatars/2".into(),
             state: SubjectState::IssueOpen,
@@ -503,6 +506,7 @@ mod tests {
         let mut snapshot = SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: "someone".into(),
             author_avatar_url: "https://avatars/2".into(),
             state: SubjectState::PrOpen,
@@ -531,6 +535,7 @@ mod tests {
         let mut snapshot = SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: "someone".into(),
             author_avatar_url: "https://avatars/2".into(),
             state: SubjectState::IssueOpen,
@@ -554,6 +559,7 @@ mod tests {
         t.subject_snapshot = Some(SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: "someone".into(),
             author_avatar_url: "https://avatars/2".into(),
             state: SubjectState::PrMerged,

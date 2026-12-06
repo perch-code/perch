@@ -511,6 +511,7 @@ impl Forge for GitLabForge {
                 return Err(ForgeError::Decode("GitLab viewer has no login".into()));
             }
             Ok(ViewerIdentity {
+                bitbucket_account: None,
                 login: user.username,
                 name: user.name,
                 avatar_url: user.avatar_url,

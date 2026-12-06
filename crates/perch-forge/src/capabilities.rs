@@ -483,6 +483,28 @@ pub struct ForgeSummary {
     pub viewer_identity: Option<crate::ViewerIdentity>,
 }
 
+impl ForgeSummary {
+    pub fn account_identity(&self) -> Option<perch_core::AccountIdentity> {
+        let ForgeAuthStatus::Connected {
+            viewer: Some(login),
+        } = &self.auth_status
+        else {
+            return None;
+        };
+        if !self.kind.has_unique_logins() {
+            let viewer = self
+                .viewer_identity
+                .as_ref()
+                .filter(|v| &v.login == login)?;
+            return Some(perch_core::AccountIdentity::BitbucketCloud {
+                login: login.clone(),
+                account: viewer.bitbucket_account.clone()?,
+            });
+        }
+        Some(perch_core::AccountIdentity::Login(login.clone()))
+    }
+}
+
 /// Authoritative forge status and repository routing state pushed by the engine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeSnapshot {

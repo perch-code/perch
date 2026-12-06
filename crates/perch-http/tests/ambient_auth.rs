@@ -38,6 +38,15 @@ async fn ambient_glab_only_uses_the_requested_hosts_stored_credentials() {
         assert!(status.success());
         return;
     };
+    let public_env = TokenProvider::new(
+        ForgeId::new("gitlab").unwrap(),
+        ForgeAuthConfig {
+            token_env: vec!["GITLAB_TOKEN".into(), "GITLAB_ACCESS_TOKEN".into()],
+            ..Default::default()
+        },
+    )
+    .with_ambient_discovery(true, false);
+    assert!(public_env.resolve().await.unwrap().is_none());
     let dir = Path::new(&dir);
     let glab = dir.join("glab");
     executable(
@@ -116,6 +125,7 @@ export GITLAB_TOKEN=gitlab-from-shell
         );
         let status = child("public_accounts_share_one_login_shell")
             .env(CHILD, dir.path())
+            .env_remove("GITLAB_HOST")
             .env("SHELL", shell)
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
@@ -238,4 +248,40 @@ async fn explicit_sources_precede_saved_tokens_and_legacy_tokens_are_last() {
             _ => {}
         }
     }
+}
+
+#[tokio::test]
+async fn login_shell_with_self_managed_gitlab_host_keeps_its_token_local() {
+    const CHILD: &str = "PERCH_TEST_SHELL_PRIVATE_GITLAB";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        executable(
+            &shell,
+            r#"#!/bin/sh
+export GITLAB_HOST=corp.example GITLAB_TOKEN=self-hosted
+/bin/sh -c "$4"
+"#,
+        );
+        assert!(
+            child("login_shell_with_self_managed_gitlab_host_keeps_its_token_local")
+                .env(CHILD, "1")
+                .env("SHELL", shell)
+                .env_remove("GITLAB_TOKEN")
+                .env_remove("GITLAB_HOST")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let public = TokenProvider::new(
+        ForgeId::new("gitlab").unwrap(),
+        ForgeAuthConfig {
+            token_env: vec!["GITLAB_TOKEN".into()],
+            ..Default::default()
+        },
+    )
+    .with_ambient_discovery(true, true);
+    assert!(public.resolve().await.unwrap().is_none());
 }

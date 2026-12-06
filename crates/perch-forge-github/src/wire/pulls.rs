@@ -151,6 +151,7 @@ impl PullPayload {
             number: self.number,
             title: self.title,
             html_url: self.html_url,
+            author_account: None,
             author_login,
             author_avatar_url,
             diff_refs: None,

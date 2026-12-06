@@ -93,5 +93,5 @@ pub use routing::ForgeRoutes;
 pub use search::{SearchHit, SearchPage};
 pub use subscription::IssueViewerState;
 pub use timeline::{PullEvent, PullEventKind, Reference};
-pub use users::Profile;
+pub use users::{AccountIdentity, BitbucketAccount, Profile};
 pub use workflow_runs::{Check, CheckKind, CheckRunState, CheckState, Checks};

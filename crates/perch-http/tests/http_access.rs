@@ -314,7 +314,7 @@ fn configured(base: &str) -> ForgeConfig {
 }
 
 #[tokio::test]
-async fn media_leaving_the_trusted_origin_loses_every_credential() {
+async fn media_cannot_reach_an_untrusted_loopback_origin_even_after_a_redirect() {
     let count = Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
     let (cdn, cdn_server) = start_mock_server(move |request| {
@@ -344,14 +344,20 @@ async fn media_leaving_the_trusted_origin_loses_every_credential() {
         remediation: None,
     });
     let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&base]).unwrap();
-    assert_eq!(client.fetch_media(&base, 3).await.unwrap(), b"img");
-    assert_eq!(client.fetch_media(&cdn, 3).await.unwrap(), b"img");
+    assert!(matches!(
+        client.fetch_media(&base, 3).await,
+        Err(HttpError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client.fetch_media(&cdn, 3).await,
+        Err(HttpError::InvalidRequest(_))
+    ));
     let err = client
         .get_json::<serde_json::Value>(&base)
         .await
         .unwrap_err();
     assert!(err.is_access_expired());
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
     source.abort();
     cdn_server.abort();
 }
@@ -377,7 +383,10 @@ async fn public_media_does_not_load_the_private_client_identity_or_run_auth_help
         ..Default::default()
     };
     let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[origin]).unwrap();
-    assert_eq!(client.fetch_media(&cdn, 100).await.unwrap(), b"x");
+    assert!(matches!(
+        client.fetch_media(&cdn, 100).await,
+        Err(HttpError::InvalidRequest(_))
+    ));
     assert!(matches!(
         client.fetch_media(origin, 100).await,
         Err(HttpError::InvalidRequest(_))
@@ -820,4 +829,43 @@ esac
         assert_ne!(client.credential_version(), after);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn api_response_size_is_bounded() {
+    let (base, server) =
+        start_mock_server(|_| "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n".into()).await;
+    let client = HttpClient::new(&configured(&base), AuthScheme::Bearer, &[&base]).unwrap();
+    assert!(matches!(
+        client.get_json::<serde_json::Value>(&base).await,
+        Err(HttpError::InvalidRequest(_))
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn size_limit_counts_decoded_bytes() {
+    // A gzip member containing 128 spaces fits under the 32-byte wire limit.
+    const GZIP: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 83, 80, 24, 88, 0, 0, 207, 70, 155, 55, 128, 0, 0, 0,
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        assert!(stream.read(&mut request).await.unwrap() > 0);
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            GZIP.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(GZIP).await.unwrap();
+    });
+    let client = HttpClient::new(&configured(&url), AuthScheme::Bearer, &[&url]).unwrap();
+    assert!(matches!(
+        client.fetch_media(&url, 32).await,
+        Err(HttpError::InvalidRequest(_))
+    ));
+    server.await.unwrap();
 }

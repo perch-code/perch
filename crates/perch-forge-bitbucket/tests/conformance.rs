@@ -659,7 +659,7 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
                 } else if path == "/2.0/user" {
                     r#"{"account_id":"557058:alice-id","uuid":"{11111111-1111-1111-1111-111111111111}","username":"alice","nickname":"alice","display_name":"Alice"}"#
                 } else if path == "/2.0/repositories/our/project/pullrequests/7" {
-                    r#"{"id":7,"title":"PR","description":"Desc","state":"OPEN","author":{"account_id":"557058:alice-id","nickname":"alice"}}"#
+                    r#"{"id":7,"title":"PR","description":"Desc","state":"OPEN","author":{"account_id":"557058:alice-id","nickname":"alice"},"source":{"branch":{"name":"topic"},"commit":{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#
                 } else if path == "/2.0/repositories/our/project/pullrequests/8" {
                     r#"{"id":8,"title":"Merged PR","description":"Desc","state":"MERGED","author":{"account_id":"557058:alice-id","nickname":"alice"}}"#
                 } else if path
@@ -702,7 +702,10 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
         7,
     );
 
-    forge.viewer().await.unwrap();
+    let viewer = forge.viewer().await.unwrap();
+    let account = viewer.bitbucket_account.unwrap();
+    let pull = forge.fetch_change_request(&key).await.unwrap();
+    assert!(account.matches(pull.author_account.as_deref().unwrap()));
     let discussion = forge.fetch_discussion(&key).await.unwrap();
     assert!(
         discussion.viewer_can_update,

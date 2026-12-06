@@ -167,6 +167,7 @@ mod tests {
             number: 57,
             html_url: "https://github.com/criccomini/perch/pull/57".into(),
             title: "Fence the manifest".into(),
+            author_account: None,
             author_login: "a".into(),
             author_avatar_url: String::new(),
             head_sha: "h".into(),

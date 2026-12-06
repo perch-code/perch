@@ -70,26 +70,6 @@ pub async fn assert_transport_contract<F: Forge>(
     let media_url = format!("http://{}/external", media.local_addr().unwrap());
     let external = media_url.clone();
 
-    // One request goes directly to this origin and one follows an authenticated redirect.
-    let cdn = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (mut socket, _) = media.accept().await.unwrap();
-            let (path, primary, corporate) = request(&mut socket).await;
-            assert_eq!(path, "/external");
-            assert!(
-                !primary && !corporate,
-                "a credential was sent to an external origin"
-            );
-            reply(
-                &mut socket,
-                "200 OK",
-                "Content-Type: image/png\r\n",
-                "fixture image",
-            )
-            .await;
-        }
-    });
-
     let mode = Arc::new(AtomicUsize::new(0));
     let current = mode.clone();
     let server = tokio::spawn(async move {
@@ -189,17 +169,20 @@ pub async fn assert_transport_contract<F: Forge>(
         );
     }
     assert!(!forge.authenticates_media(&media_url));
-    assert_eq!(
-        forge.fetch_media(&media_url).await.unwrap(),
-        b"fixture image"
-    );
-    assert_eq!(
+    assert!(matches!(
+        forge.fetch_media(&media_url).await,
+        Err(ForgeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
         forge
             .fetch_media(&format!("http://{api_addr}/api/asset"))
-            .await
-            .unwrap(),
-        b"fixture image"
-    );
+            .await,
+        Err(ForgeError::InvalidRequest(_))
+    ));
     server.await.unwrap();
-    cdn.await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), media.accept())
+            .await
+            .is_err()
+    );
 }

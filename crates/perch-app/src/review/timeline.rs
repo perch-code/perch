@@ -477,6 +477,7 @@ pub(crate) mod tests {
         PullRequest {
             number: 57,
             title: "Fence the manifest".into(),
+            author_account: None,
             author_login: "rohan".into(),
             author_avatar_url: "https://avatars/2".into(),
             head_sha: "h".into(),

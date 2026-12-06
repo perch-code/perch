@@ -44,7 +44,7 @@ fn credential_args() -> Vec<String> {
     credential_args_for("github.com")
 }
 
-/// The arguments with `--ignore-submodules=dirty` after a `status` or
+/// Keep fetches out of submodules and add `--ignore-submodules=dirty` to `status` or
 /// `diff` subcommand. For a submodule whose directory holds a `.git`,
 /// either one otherwise runs `git status` in there, under that
 /// repository's config: its `core.fsmonitor` and its filters run as
@@ -77,11 +77,10 @@ where
             1
         };
     }
-    if args
-        .get(i)
-        .is_some_and(|sub| sub == "status" || sub == "diff")
-    {
-        args.insert(i + 1, "--ignore-submodules=dirty".into());
+    match args.get(i).and_then(|arg| arg.to_str()) {
+        Some("fetch") => args.insert(i + 1, "--recurse-submodules=no".into()),
+        Some("status" | "diff") => args.insert(i + 1, "--ignore-submodules=dirty".into()),
+        _ => {}
     }
     args
 }
@@ -550,7 +549,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_and_diff_leave_the_inside_of_submodules_alone() {
+    fn status_diff_and_fetch_leave_the_inside_of_submodules_alone() {
         let guarded = |args: &[&str]| -> Vec<String> {
             guard_submodules(args)
                 .into_iter()
@@ -581,6 +580,16 @@ mod tests {
             ]
         );
         assert_eq!(guarded(&["log", "--", "status"]), ["log", "--", "status"]);
+        assert_eq!(
+            guarded(&["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--stdin"]),
+            [
+                "-c",
+                "fetch.negotiationAlgorithm=noop",
+                "fetch",
+                "--recurse-submodules=no",
+                "--stdin"
+            ]
+        );
         assert_eq!(guarded(&["show", "diff"]), ["show", "diff"]);
         assert!(guarded(&[]).is_empty());
     }

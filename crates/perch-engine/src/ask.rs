@@ -605,6 +605,7 @@ pub fn run_spec(
     resume: Option<String>,
     mode: perch_agent::Mode,
 ) -> perch_agent::RunSpec {
+    let summary = mode == perch_agent::Mode::Summary;
     perch_agent::RunSpec {
         backend,
         binary: agent.binary_for(backend.name()).into(),
@@ -619,8 +620,12 @@ pub fn run_spec(
         mode,
         // Every discussion's directory is under here, and a question is
         // pointed at its own.
-        read_dirs: vec![crate::context::root(&perch_core::config::perch_home())],
-        sandbox: agent.sandbox_for(backend.name()),
+        read_dirs: if summary {
+            Vec::new()
+        } else {
+            vec![crate::context::root(&perch_core::config::perch_home())]
+        },
+        sandbox: summary || agent.sandbox_for(backend.name()),
     }
 }
 
@@ -1398,6 +1403,7 @@ This replaces what you were told about commits when the session began."
             number: 812,
             html_url: "https://github.com/slatedb/slatedb/pull/812".into(),
             title: "Fence the manifest".into(),
+            author_account: None,
             author_login: "rohan".into(),
             author_avatar_url: String::new(),
             head_sha: "h".into(),

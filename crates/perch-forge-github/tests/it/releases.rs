@@ -166,14 +166,10 @@ async fn a_repository_with_no_release_has_no_latest() {
 
 #[tokio::test]
 async fn a_download_asks_for_the_file_itself() {
-    let (base, _api_requests) = spawn(None, b"");
-    let (storage, requests) = spawn(None, b"perch");
+    let (base, requests) = spawn(None, b"perch");
     let gh = GitHub::with_base_uri("t", &base).unwrap();
 
-    let bytes = gh
-        .download_release_asset(&asset(&storage, 5))
-        .await
-        .unwrap();
+    let bytes = gh.download_release_asset(&asset(&base, 5)).await.unwrap();
     assert_eq!(bytes, b"perch");
 
     let requests = requests.lock().unwrap();
@@ -182,7 +178,7 @@ async fn a_download_asks_for_the_file_itself() {
         [(
             "/repos/perch-code/perch/releases/assets/7".to_string(),
             "application/octet-stream".to_string(),
-            false
+            true
         )]
     );
 }

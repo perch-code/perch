@@ -98,17 +98,22 @@ fn supports_commit(state: ReviewState) -> bool {
 }
 
 fn may_push_head(app: AppState, state: ReviewState) -> bool {
-    let Some(can_push) = state
-        .pull_request_overview
-        .with(|o| o.as_ref().map(|o| o.viewer_can_push_head()))
-    else {
-        return true;
-    };
+    let can_push = state.pull_request_overview.with(|overview| {
+        overview.as_ref().map_or_else(
+            || {
+                state
+                    .forge_kind()
+                    .is_none_or(perch_core::ForgeKind::has_unique_logins)
+            },
+            |overview| overview.viewer_can_push_head(),
+        )
+    });
     can_push
-        || app.review_viewer(state).is_some_and(|(login, _)| {
-            state.pull_request.with(|p| {
-                p.as_ref()
-                    .is_some_and(|p| p.author_login.eq_ignore_ascii_case(&login))
+        || state.pull_request.with(|p| {
+            p.as_ref().is_some_and(|p| {
+                app.account_for_repo(&p.repo).is_some_and(|viewer| {
+                    viewer.matches_author(&p.author_login, p.author_account.as_deref())
+                })
             })
         })
 }
@@ -545,6 +550,7 @@ mod tests {
             number: 12,
             title: "Fix".into(),
             html_url: "https://github.com/acme/repo/pull/12".into(),
+            author_account: None,
             author_login: "drive-by".into(),
             author_avatar_url: String::new(),
             head_sha: "head-7".into(),

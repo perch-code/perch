@@ -15,6 +15,8 @@ pub struct PullRequest {
     #[serde(default)]
     pub html_url: String,
     pub author_login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_account: Option<Box<crate::BitbucketAccount>>,
     pub author_avatar_url: String,
     /// Immutable diff coordinates used by forges that require both parent refs.
     #[serde(default, skip_serializing_if = "Option::is_none")]

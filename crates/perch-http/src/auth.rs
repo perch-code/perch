@@ -389,7 +389,11 @@ impl TokenProvider {
     }
 
     async fn fetch(&self) -> Result<Option<(SecretString, ResolvedTokenSource)>, HttpError> {
+        let gitlab_host = std::env::var_os("GITLAB_HOST");
         for name in &self.config.token_env {
+            if !self.ambient_env_allowed(name, gitlab_host.as_deref()) {
+                continue;
+            }
             if let Ok(value) = std::env::var(name) {
                 if !value.trim().is_empty() {
                     return Ok(Some((
@@ -500,6 +504,14 @@ impl TokenProvider {
         Ok(output)
     }
 
+    // Only public accounts receive the implicit GitLab token variables. A
+    // self-managed login may export the same names along with its target host.
+    fn ambient_env_allowed(&self, name: &str, host: Option<&std::ffi::OsStr>) -> bool {
+        !self.ambient_discovery
+            || !matches!(name, "GITLAB_TOKEN" | "GITLAB_ACCESS_TOKEN")
+            || host.is_none_or(|h| h.eq_ignore_ascii_case("gitlab.com"))
+    }
+
     #[cfg(unix)]
     async fn login_shell_token(&self) -> Option<(SecretString, ResolvedTokenSource)> {
         // Both built-in accounts share one shell invocation, including across
@@ -510,6 +522,7 @@ impl TokenProvider {
                 wanted.extend(cli.token_env.map(String::from));
             }
         }
+        wanted.push("GITLAB_HOST".into());
         wanted.sort_unstable();
         wanted.dedup();
         #[cfg(test)]
@@ -552,10 +565,22 @@ impl TokenProvider {
         &self,
         cached: &[(String, SecretString)],
     ) -> Option<(SecretString, ResolvedTokenSource)> {
-        for (_, secret) in cached {
-            let _ = remember_secret(secret, true);
+        for (name, secret) in cached {
+            if name != "GITLAB_HOST" {
+                let _ = remember_secret(secret, true);
+            }
         }
+        let shell_host = cached
+            .iter()
+            .find(|(name, _)| name == "GITLAB_HOST")
+            .map(|(_, value)| std::ffi::OsStr::new(value.expose()));
+        let process_host = std::env::var_os("GITLAB_HOST");
         self.config.token_env.iter().find_map(|name| {
+            if !self.ambient_env_allowed(name, shell_host)
+                || !self.ambient_env_allowed(name, process_host.as_deref())
+            {
+                return None;
+            }
             cached
                 .iter()
                 .find(|(found, _)| found == name)

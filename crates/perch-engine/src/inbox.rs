@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
-use perch_core::RepoKey;
+use perch_core::{AccountIdentity, RepoKey};
 use perch_core::{ActivityEvent, ActivityOutcome, Item, ItemActivity, Reason, RunMode, Thread};
 
 use crate::items::{BrowseView, Direction, InboxFilters};
@@ -101,7 +101,7 @@ pub fn filter_rows(
     filter_rows_for(
         rows,
         filters,
-        |_| viewer.map(str::to_owned),
+        |_| viewer.map(|s| AccountIdentity::Login(s.to_owned())),
         repository,
         query,
     )
@@ -111,7 +111,7 @@ pub fn filter_rows(
 pub fn filter_rows_for(
     rows: &[InboxRow],
     filters: &InboxFilters,
-    mut viewer_for: impl FnMut(&RepoKey) -> Option<String>,
+    mut viewer_for: impl FnMut(&RepoKey) -> Option<AccountIdentity>,
     repository: Option<&RepoKey>,
     query: &str,
 ) -> Vec<InboxRow> {
@@ -123,8 +123,8 @@ pub fn filter_rows_for(
                 InboxRow::Thread(t) => &t.repository.key,
                 InboxRow::Local { item, .. } => &item.repo,
             };
-            let login = viewer_for(repo);
-            let viewer = login.as_deref();
+            let account = viewer_for(repo);
+            let viewer = account.as_ref();
             match row {
                 InboxRow::Thread(thread) => {
                     admits_thread(thread, filters, viewer, repository, &search)
@@ -137,7 +137,10 @@ pub fn filter_rows_for(
                             item.subject.as_ref().is_some_and(|s| s.kind() == kind)
                         })
                         && filters.state.admits(item.is_closed())
-                        && search.admits_author(viewer.unwrap_or(""), viewer)
+                        && search.admits_author(
+                            viewer.map_or("", AccountIdentity::login),
+                            viewer.is_some(),
+                        )
                         && (crate::items::matches_query(item, &search.text)
                             || chip(&activity.event).to_lowercase().contains(&search.text))
                 }
@@ -180,12 +183,12 @@ impl Search {
 
     /// Whether `login` opened what an `author:` word asks for. The start
     /// of a login is enough, so the list narrows as it is typed.
-    fn admits_author(&self, login: &str, viewer: Option<&str>) -> bool {
+    fn admits_author(&self, login: &str, is_viewer: bool) -> bool {
         let login = login.to_lowercase();
         self.authors.is_empty()
             || self.authors.iter().any(|author| {
                 if author == "@me" {
-                    viewer.is_some_and(|reader| reader.eq_ignore_ascii_case(&login))
+                    is_viewer
                 } else {
                     login.starts_with(author)
                 }
@@ -199,7 +202,7 @@ impl Search {
 fn admits_thread(
     thread: &Thread,
     filters: &InboxFilters,
-    viewer: Option<&str>,
+    viewer: Option<&AccountIdentity>,
     repository: Option<&RepoKey>,
     search: &Search,
 ) -> bool {
@@ -222,7 +225,7 @@ fn admits_thread(
             )
         })
         && filters.state.admits(closed(thread))
-        && search.admits_author(author, viewer)
+        && search.admits_author(author, viewer_authored(thread, viewer))
         && (query.is_empty()
             || thread.subject.title.to_lowercase().contains(query)
             || thread
@@ -295,23 +298,24 @@ pub fn chip(event: &ActivityEvent) -> String {
 /// or Mentioned. GitHub gives one reason, the latest, so a mention on the
 /// reader's own pull request is no longer `author`: Yours also takes a
 /// thread a look found the reader opened.
-pub fn involves(whose: BrowseView, thread: &Thread, viewer: Option<&str>) -> bool {
+pub fn involves(whose: BrowseView, thread: &Thread, viewer: Option<&AccountIdentity>) -> bool {
     match whose {
         BrowseView::ReviewRequested => thread.reason == Reason::ReviewRequested,
-        BrowseView::Yours => {
-            thread.reason == Reason::Author
-                || viewer
-                    .filter(|login| !login.is_empty())
-                    .is_some_and(|login| {
-                        thread.subject_snapshot.as_ref().is_some_and(|snapshot| {
-                            snapshot.author_login.eq_ignore_ascii_case(login)
-                        })
-                    })
-        }
+        BrowseView::Yours => thread.reason == Reason::Author || viewer_authored(thread, viewer),
         BrowseView::Assigned => thread.reason == Reason::Assign,
         BrowseView::Mentioned => matches!(thread.reason, Reason::Mention | Reason::TeamMention),
         BrowseView::All => true,
     }
+}
+
+fn viewer_authored(thread: &Thread, viewer: Option<&AccountIdentity>) -> bool {
+    thread
+        .subject_snapshot
+        .as_ref()
+        .zip(viewer)
+        .is_some_and(|(subject, reader)| {
+            reader.matches_author(&subject.author_login, subject.author_account.as_deref())
+        })
 }
 
 /// Whether a look has found the thread's pull request merged or closed,
@@ -570,6 +574,7 @@ mod tests {
             thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
                 closed_at: None,
                 closed_by: None,
+                author_account: None,
                 author_login: login.into(),
                 author_avatar_url: String::new(),
                 state: SubjectState::PrOpen,
@@ -614,6 +619,27 @@ mod tests {
         assert_eq!(ids("author:reader manifest"), ["3"], "with text");
         assert_eq!(ids("author:ada compaction"), Vec::<String>::new());
         assert_eq!(ids("author:"), ["5", "4", "3", "2"], "nothing typed yet");
+
+        let account = perch_core::BitbucketAccount {
+            account_id: Some("557058:me".into()),
+            uuid: None,
+        };
+        let viewer = AccountIdentity::BitbucketCloud {
+            login: "Reader".into(),
+            account: account.clone(),
+        };
+        let mut mine = opened_by("1", "Mine", "renamed");
+        mine.subject_snapshot.as_mut().unwrap().author_account = Some(Box::new(account));
+        let impostor = opened_by("2", "Someone else's", "Reader");
+        let rows = [InboxRow::Thread(mine), InboxRow::Thread(impostor)];
+        let yours = InboxFilters {
+            whose: BrowseView::Yours,
+            ..Default::default()
+        };
+        for (filters, query) in [(&yours, ""), (&InboxFilters::default(), "author:@me")] {
+            let hits = filter_rows_for(&rows, filters, |_| Some(viewer.clone()), None, query);
+            assert_eq!(hits, rows[..1]);
+        }
     }
 
     #[test]
@@ -622,6 +648,7 @@ mod tests {
         let snapshot = |state| perch_core::SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: String::new(),
             author_avatar_url: String::new(),
             state,
@@ -731,6 +758,7 @@ mod tests {
         mentioned_on_mine.subject_snapshot = Some(perch_core::SubjectSnapshot {
             closed_at: None,
             closed_by: None,
+            author_account: None,
             author_login: "Reader".into(),
             author_avatar_url: String::new(),
             state: SubjectState::PrOpen,

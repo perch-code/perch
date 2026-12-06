@@ -3712,6 +3712,7 @@ mod window {
             number: 812,
             html_url: "https://github.com/slatedb/slatedb/pull/812".into(),
             title: "Fold the diff".into(),
+            author_account: None,
             author_login: "octocat".into(),
             author_avatar_url: String::new(),
             head_sha: "h".into(),

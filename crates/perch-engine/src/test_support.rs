@@ -10,6 +10,7 @@ pub fn pull_request(number: u64) -> PullRequest {
         number,
         title: format!("pull {number}"),
         html_url: format!("https://github.com/slatedb/slatedb/pull/{number}"),
+        author_account: None,
         author_login: "u".into(),
         author_avatar_url: String::new(),
         head_sha: "h".into(),

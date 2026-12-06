@@ -610,10 +610,12 @@ fn ask(app: AppState, state: ReviewState, backend: &Rc<Backend>) -> Asked {
     // The repository's grants, on an item that takes Work runs: asked for
     // as the item opens, and kept as the backend sends them.
     let work_repo = Memo::new(move |_| {
-        let viewer = app.review_viewer(state).map(|(login, _)| login);
+        let viewer = app
+            .review_repo(state)
+            .and_then(|repo| app.account_for_repo(&repo));
         state.item.with(|item| {
             item.as_ref()
-                .filter(|item| crate::items::work_allowed(item, viewer.as_deref()))
+                .filter(|item| crate::items::work_allowed(item, viewer.as_ref()))
                 .map(|item| item.repo.clone())
         })
     });
@@ -1660,14 +1662,19 @@ fn state_word(state: SubjectState) -> &'static str {
 
 /// The legacy viewer belongs to the ambient public GitHub session. A named
 /// account (including on github.com) must use its own verified identity.
-fn viewer_authored(app: AppState, repo: &perch_core::RepoKey, author: &str) -> bool {
+fn viewer_authored(
+    app: AppState,
+    repo: &perch_core::RepoKey,
+    author: &str,
+    account: Option<&perch_core::BitbucketAccount>,
+) -> bool {
     // Target-project permissions govern fork MRs on forges where author fallback is off.
     app.repo_supports(
         repo,
         perch_forge::ForgeCapabilities::AUTHOR_CAN_UPDATE_CHANGE,
     ) && app
-        .viewer_for_repo(repo)
-        .is_some_and(|(login, _)| login.eq_ignore_ascii_case(author))
+        .account_for_repo(repo)
+        .is_some_and(|reader| reader.matches_author(author, account))
 }
 
 fn may_update_pull(
@@ -1690,7 +1697,12 @@ fn may_update_pull(
                     | RepositoryPermission::Admin
             )
         ) || (allow_triage && permission == Some(RepositoryPermission::Triage))
-            || viewer_authored(app, &pull.repo, &pull.author_login)
+            || viewer_authored(
+                app,
+                &pull.repo,
+                &pull.author_login,
+                pull.author_account.as_deref(),
+            )
     })
 }
 
@@ -1729,7 +1741,8 @@ pub(crate) fn may_change_state(app: AppState, state: ReviewState) -> bool {
     state.issue.with(|issue| {
         issue.as_ref().is_some_and(|issue| {
             if issue.is_open() {
-                closable.unwrap_or_else(|| viewer_authored(app, &issue.repo, &issue.author_login))
+                closable
+                    .unwrap_or_else(|| viewer_authored(app, &issue.repo, &issue.author_login, None))
             } else {
                 reopenable.unwrap_or(false)
             }
@@ -2950,11 +2963,13 @@ fn divergence(state: ReviewState) -> impl IntoView {
 /// lacks, and nothing the pull request has that the worktree doesn't: a
 /// push that needs no force.
 pub(crate) fn can_push(app: AppState, state: ReviewState) -> bool {
-    let viewer = app.review_viewer(state).map(|(login, _)| login);
+    let viewer = app
+        .review_repo(state)
+        .and_then(|repo| app.account_for_repo(&repo));
     state.item.with(|item| {
         item.as_ref().is_some_and(|item| {
             state.pull_request_overview.with(|overview| {
-                crate::items::may_push_pull(item, viewer.as_deref(), overview.as_deref())
+                crate::items::may_push_pull(item, viewer.as_ref(), overview.as_deref())
             }) && item
                 .divergence()
                 .is_some_and(|d| d.ahead.is_some_and(|a| a > 0) && d.behind == Some(0))

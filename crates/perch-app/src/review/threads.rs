@@ -1268,10 +1268,12 @@ fn work_offered(app: AppState, state: ReviewState) -> bool {
     if state.historical_review.with(Option::is_some) {
         return false;
     }
-    let viewer = app.review_viewer(state).map(|(login, _)| login);
+    let viewer = app
+        .review_repo(state)
+        .and_then(|repo| app.account_for_repo(&repo));
     state.item.with(|item| {
         item.as_ref()
-            .is_some_and(|item| crate::items::work_allowed(item, viewer.as_deref()))
+            .is_some_and(|item| crate::items::work_allowed(item, viewer.as_ref()))
     })
 }
 
@@ -3443,6 +3445,13 @@ fn byline_label(text: &'static str, name: &'static str) -> Container {
 /// issue, as GitHub marks them. `login` is read as it is drawn.
 fn author_label(state: ReviewState, login: impl Fn() -> Option<String> + 'static) -> impl IntoView {
     let is_author = Memo::new(move |_| {
+        // Comment bylines carry display names only.
+        if state
+            .forge_kind()
+            .is_some_and(|kind| !kind.has_unique_logins())
+        {
+            return false;
+        }
         let Some(login) = login() else {
             return false;
         };
@@ -8621,6 +8630,7 @@ mod tests {
             number: 42,
             title: "Review support".into(),
             html_url: "https://github.com/acme/repo/pull/42".into(),
+            author_account: None,
             author_login: "octocat".into(),
             author_avatar_url: String::new(),
             head_sha: "head-42".into(),

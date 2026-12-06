@@ -1015,6 +1015,7 @@ mod tests {
             number: 42,
             title: "Review support".into(),
             html_url: "https://github.com/acme/repo/pull/42".into(),
+            author_account: None,
             author_login: "octocat".into(),
             author_avatar_url: String::new(),
             head_sha: "head-42".into(),

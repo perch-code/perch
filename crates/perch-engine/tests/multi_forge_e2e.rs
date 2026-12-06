@@ -205,29 +205,13 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     );
     assert_eq!(issue.title, "Enterprise issue");
 
-    // The same image in a comment can appear on any forge. Its server must
-    // receive neither the API token nor the corporate access headers.
-    let (cdn, pictures) = mock_http(|path, request| {
-        assert_eq!(path, "/picture");
-        let request = request.to_ascii_lowercase();
-        for header in [
-            "authorization:",
-            "private-token:",
-            "cf-access-token:",
-            "x-corp-access:",
-        ] {
-            assert!(!request.contains(header), "media request carried {header}");
-        }
-        "image".to_owned()
-    })
-    .await;
+    // No forge may fetch a comment image from an unrelated local service.
     for forge in registry.iter() {
-        assert_eq!(
-            forge.fetch_media(&format!("{cdn}/picture")).await.unwrap(),
-            b"image"
-        );
+        assert!(matches!(
+            forge.fetch_media("http://127.0.0.1:1/picture").await,
+            Err(perch_forge::ForgeError::InvalidRequest(_))
+        ));
     }
-    pictures.abort();
 
     let mut failed = summaries
         .iter()

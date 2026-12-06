@@ -606,7 +606,7 @@ async fn enterprise_reads_use_configured_origins_and_qualify_repository_names() 
         "200 OK",
         r#"{"data":{"repository":{"id":"repo-node","viewerHasStarred":true}}}"#,
     )]);
-    let (cdn, media) = spawn(vec![Response::new("200 OK", "picture")]);
+    let cdn = "http://127.0.0.1:1";
     let config = Config::parse(&format!(
         r#"
         [forge.providers.work]
@@ -632,10 +632,10 @@ async fn enterprise_reads_use_configured_origins_and_qualify_repository_names() 
         Some("ghe.example/reader/fork")
     );
     assert!(forge.stars().unwrap().is_starred(&repo).await.unwrap());
-    assert_eq!(
-        forge.fetch_media(&format!("{cdn}/picture")).await.unwrap(),
-        b"picture"
-    );
+    assert!(matches!(
+        forge.fetch_media(&format!("{cdn}/picture")).await,
+        Err(perch_forge::ForgeError::InvalidRequest(_))
+    ));
     for (requests, path) in [
         (requests, "/api/v3/repos/team/service/pulls/7"),
         (queries, "/proxy/graphql"),
@@ -649,9 +649,6 @@ async fn enterprise_reads_use_configured_origins_and_qualify_repository_names() 
         );
         assert_eq!(requests[0].header("x-work-access"), Some("workspace"));
     }
-    let requests = media.lock().unwrap();
-    assert_eq!(requests[0].header("authorization"), None);
-    assert_eq!(requests[0].header("x-work-access"), None);
 }
 
 #[tokio::test]

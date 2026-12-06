@@ -32,7 +32,8 @@
 //! chevron, shut until clicked.
 //!
 //! A picture, written `![alt](https://…)` or as the `<img>` GitHub's
-//! editor pastes a screenshot as, is drawn on a line of its own, as wide
+//! editor pastes a screenshot as, loads when the reader clicks. Once
+//! loaded, it is drawn on a line of its own, as wide
 //! as it is or as the column, whichever is narrower (see
 //! [`crate::review::images`]). Until it has come, and if it cannot, it is
 //! its alt text, linked to it.
@@ -3040,6 +3041,33 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
 /// that opens on a click where its link goes, or itself. It is its alt
 /// text, linked to it, until it has come and if it does not.
 fn image_view(image: Image, ctx: Ctx) -> AnyView {
+    // Forge text and generated summaries can name arbitrary URLs. Rendering
+    // either must not contact an image host until the reader chooses to.
+    let load = RwSignal::new(false);
+    dyn_container(
+        move || load.get(),
+        move |loading| {
+            if loading {
+                loaded_image_view(image.clone(), ctx)
+            } else {
+                let source = url::Url::parse(&image.src)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned));
+                let label = match source {
+                    Some(host) => format!("Load image from {host} · {}", image.alt),
+                    None => format!("Load image · {}", image.alt),
+                };
+                floem::views::Button::new(Label::new(label))
+                    .action(move || load.set(true))
+                    .debug_name("load markdown image")
+                    .into_any()
+            }
+        },
+    )
+    .into_any()
+}
+
+fn loaded_image_view(image: Image, ctx: Ctx) -> AnyView {
     images::want(&image.src);
     let shown = images::watch(image.src.clone());
     // The column's width, as it was last laid out. The picture is sized
@@ -6047,6 +6075,13 @@ mod tests {
                 "Before\n\n![wide]({wide})\n\n<img alt=small src=\"{small}\">\n\n\
                  <img width=\"2400\" height=\"1200\" alt=tagged src=\"{tagged}\" />\n\nAfter"
             ));
+            assert!(images::asked().is_empty());
+            for _ in 0..3 {
+                let at = rects(&h, "load markdown image")[0].center();
+                h.click(at.x, at.y);
+                h.rebuild();
+                h.paint();
+            }
             assert_eq!(
                 images::asked(),
                 vec![wide.to_string(), small.to_string(), tagged.to_string()]

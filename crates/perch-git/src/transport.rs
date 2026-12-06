@@ -151,7 +151,10 @@ impl Endpoint {
         cmd.env_remove("GIT_CONFIG_PARAMETERS");
         cmd.env_remove("GIT_TRACE_CURL");
         cmd.env_remove("GIT_CURL_VERBOSE");
-        let mut configs: Vec<(String, OsString)> = vec![("credential.helper".into(), "".into())];
+        let mut configs: Vec<(String, OsString)> = vec![
+            ("credential.helper".into(), "".into()),
+            ("core.hooksPath".into(), "/dev/null".into()),
+        ];
         if let Some(url) = &self.http {
             cmd.env("GIT_ALLOW_PROTOCOL", url.scheme());
             let scope = url.as_str().trim_end_matches('/');
@@ -205,6 +208,47 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_commands_override_repository_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let initialized = Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(dir.path())
+            .output()
+            .await
+            .unwrap();
+        assert!(initialized.status.success());
+        let configured = Command::new("git")
+            .args(["config", "core.hooksPath", "custom-hooks"])
+            .current_dir(dir.path())
+            .status()
+            .await
+            .unwrap();
+        assert!(configured.success());
+        let key = RepoKey::new("forge.example", "org/repo").unwrap();
+        let endpoint = Endpoint::new(
+            &key,
+            RemoteTransport {
+                clone_url: "https://forge.example/org/repo.git".into(),
+                https_auth: None,
+                tls: None,
+                extra_headers: vec![],
+            },
+        )
+        .unwrap();
+        let mut command = Command::new("git");
+        command
+            .current_dir(dir.path())
+            .args(["config", "--get", "core.hooksPath"]);
+        endpoint.apply(&mut command);
+        let result = command.output().await.unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            "/dev/null"
+        );
+    }
 
     #[test]
     fn ssh_supports_custom_ports_and_ipv6_without_http_secrets() {

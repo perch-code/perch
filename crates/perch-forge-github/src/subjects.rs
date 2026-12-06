@@ -345,6 +345,7 @@ impl SubjectLook {
                 found.push((
                     id.clone(),
                     SubjectSnapshot {
+                        author_account: None,
                         author_login: author_login.clone(),
                         author_avatar_url: author_avatar_url.clone(),
                         state,
@@ -633,6 +634,7 @@ mod tests {
                     SubjectSnapshot {
                         closed_at: None,
                         closed_by: Some("merger".into()),
+                        author_account: None,
                         author_login: "someone".into(),
                         author_avatar_url: "https://avatars/2".into(),
                         state: SubjectState::PrMerged,
@@ -648,6 +650,7 @@ mod tests {
                         closed_at: None,
                         // GitHub names nobody for an account that is gone.
                         closed_by: Some(String::new()),
+                        author_account: None,
                         author_login: String::new(),
                         author_avatar_url: String::new(),
                         state: SubjectState::IssueNotPlanned,
@@ -662,6 +665,7 @@ mod tests {
                     SubjectSnapshot {
                         closed_at: None,
                         closed_by: None,
+                        author_account: None,
                         author_login: "me".into(),
                         author_avatar_url: "https://avatars/1".into(),
                         state: SubjectState::PrDraft,

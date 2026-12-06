@@ -1069,6 +1069,7 @@ mod window {
         let pr = PullRequest {
             number: 812,
             title: "Fence the manifest".into(),
+            author_account: None,
             author_login: "rohan".into(),
             author_avatar_url: String::new(),
             head_sha: "h".into(),

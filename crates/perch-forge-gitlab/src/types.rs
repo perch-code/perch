@@ -113,6 +113,7 @@ impl GitLabMergeRequest {
             number: self.iid,
             title: self.title,
             html_url: self.web_url,
+            author_account: None,
             author_login,
             author_avatar_url,
             head_sha,
@@ -624,6 +625,7 @@ impl GitLabTodo {
                 .map(|u| (u.username.clone(), u.avatar_url.clone().unwrap_or_default()))
                 .unwrap_or_default();
             Some(SubjectSnapshot {
+                author_account: None,
                 author_login,
                 author_avatar_url,
                 state,
