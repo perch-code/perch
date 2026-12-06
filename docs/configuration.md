@@ -20,10 +20,10 @@ The default is 900 seconds.
 
 In a [remote environment](reference.md#an-engine-on-another-machine), `[ui]`,
 `[display]`, `[keybindings]`, and `[remote]` belong to the desktop app and use
-its local file. The engine reads all other settings from the host. Settings
-saves each change on the appropriate machine. Adding a repository or fixing the
-host’s token triggers the [host checks](reference.md#what-the-app-checks)
-again.
+its local file. The engine reads all other settings (and saved forge tokens in
+`credentials.toml`) from the host. Settings saves each change on the appropriate
+machine. Adding a repository or fixing the host’s token triggers the
+[host checks](reference.md#what-the-app-checks) again.
 
 ### All config.toml keys
 
@@ -33,7 +33,7 @@ changes, and restart the engine for `worktrees_dir`.
 
 These settings require an edit to the engine’s file.
 
-- Static tokens (`token` and a forge account’s `auth.token`).
+- Legacy static tokens in `config.toml` (`token` and a forge account’s `auth.token`; paste forge tokens in Settings instead to store them in `credentials.toml`).
 - `worktrees_dir`, an existing repository’s `github`, `forge`, `path`, or `root`, and a local-only repository’s `name`.
 - `[work] approval_timeout_mins`, each agent’s `env_passthrough`, `env`, and `env_commands`, and `[agent.opencode] respect_user_config`.
 
@@ -44,7 +44,7 @@ Edit `[remote] command` in the desktop machine’s file.
 | `token` | none | GitHub token to use if the process environment and `gh` provide none. Editing this setting clears the current public session. The next poll resolves credentials again. Perch also checks again when GitHub rejects the token. |
 | `poll_interval_secs` | `60` | Shortest time between inbox polls. A forge can request a longer interval. |
 | `github_host` | none | Shorthand for a GitHub Enterprise Server host that uses its own `gh` credentials. |
-| `[forge.providers.<id>]` | none | One source forge account. Set `kind` and `host`, then configure its credentials under `.auth`. |
+| `[forge.providers.<id>]` | none | One source forge account. Set `kind` and `host`. Leave `.auth` empty to use a `gh` or `glab` CLI login for that host, paste a token in Settings (`credentials.toml`), or configure explicit credentials under `.auth`. |
 | `[[repo]] forge`, `path` | none | Account ID and repository path on that forge. GitLab paths can include subgroups. |
 | `[agent] binary` | `"claude"` | Claude Code executable, a name on `PATH` or a path |
 | `[agent] summary_provider` | none | CLI for automatic PR and issue description rewrites. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
@@ -222,21 +222,33 @@ picks up the login on its next poll. GitLab.com also accepts `GITLAB_TOKEN`
 and `GITLAB_ACCESS_TOKEN`. See [Authentication](reference.md#authentication)
 for the lookup order.
 
-Open **Settings → General → Source forges**. For GitHub Enterprise or
-self-hosted GitLab, sign in with `gh auth login --hostname <host>` or
-`glab auth login --hostname <host>` on the engine’s machine. Choose **Connect**
-beside the detected host. You can also add a forge account, select the preset,
-and enter its hostname. Perch suggests a provider ID, which you can change
-under **Advanced settings…** before saving.
+Open **Settings → General → Source forges**. Built-in `github` and `gitlab`
+rows show their connection status and CLI sign-in command (or **Use token…**
+when unconfigured). For GitHub Enterprise or self-hosted GitLab, sign in with
+`gh auth login --hostname <host>` or `glab auth login --hostname <host>` on the
+engine’s machine. Perch detects unconfigured self-hosted entries from `gh` and
+`glab`’s config files automatically; choose **Connect** beside the detected
+host. You can also choose **Add…** under **Add a forge account**, pick a preset
+(**GitHub Enterprise**, **Self-hosted GitLab**, **Bitbucket Cloud**,
+**Bitbucket Data Center**, **GitHub.com**, or **GitLab.com**), and enter its
+hostname when needed. Perch suggests a provider ID from the hostname, which you
+can change under **Advanced settings…** before saving.
 
-Choose **Access token** to create and paste a token. An unconfigured public
-GitHub or GitLab account has a **Use token…** shortcut. The engine saves the token
-in `$PERCH_HOME/credentials.toml` (default `~/.perch/credentials.toml`).
-You can replace or clear it in Settings. With **Env var or command**, supply
-environment variable names or a command that prints the token without prompting.
-When adding a second account for GitHub.com or GitLab.com, Perch keeps your
-existing CLI account and its repository routes. Choose a default for the
-shared host and give the second account its own token or credential source.
+Under **Authentication**, choose **CLI (`gh`)** or **CLI (`glab`)**, **Access
+token**, or **Env var or command**. With **Access token**, click **Create
+token ↗** to open the forge’s token page and paste the token into the masked
+field. The engine saves pasted tokens in `$PERCH_HOME/credentials.toml`
+(default `~/.perch/credentials.toml`), where you can **Replace** or **Clear**
+them in Settings. With **Env var or command**, supply environment variable
+names or a command that prints the token without prompting.
+
+When adding a second account on a host that already has one, **Owners or
+groups** and **Default account for this host** appear in the main form instead
+of under **Advanced settings…**. When adding a second account for an active
+built-in GitHub.com or GitLab.com CLI login, Perch writes the existing CLI
+account into `config.toml` too so its login and repository routes stay intact.
+Choose a default for the shared host and give each additional account its own
+token or credential source.
 
 Under **Settings → Repositories**, enter a repository URL or use
 `account:path` to select an account explicitly. For example,
@@ -341,9 +353,10 @@ On a shared host each owner can appear on one account and at most one account
 can set `default = true`. Perch reports conflicting declarations in the
 configuration warnings. A conflicting owner or default cannot select an
 account. A repository assigned to an unavailable account remains unavailable
-until its configuration is repaired. Give each additional GitLab or public
-GitHub account its own credential source. If several accounts on one host
-leave auth empty, only a unique explicit default can use that host’s CLI login.
+until its configuration is repaired. Give each additional GitHub or GitLab
+account on the same host its own token or credential source. If several
+accounts on one host leave auth empty, only a unique explicit default can use
+that host’s CLI login.
 
 With several accounts and no default, a repository
 needs an explicit declaration or an owner match. Provider IDs use ASCII
@@ -355,10 +368,11 @@ path. GitLab paths can include subgroups.
 
 Under **Advanced settings…**, use **Git protocol** (`git_protocol`) to choose
 `ssh` or `https` for clones. Explicit provider tables default to SSH. The
-built-in github.com account and the account created by `github_host` default
-to HTTPS. The SSH user (`ssh_user`) defaults to `git`. Use `ssh_port` for
-a custom port. Bitbucket Data Center defaults to 7999. On other forges,
-Perch omits the port and lets your SSH client select it (normally 22).
+built-in `github.com` and `gitlab.com` accounts, and the account created by
+`github_host`, default to HTTPS. The SSH user (`ssh_user`) defaults to `git`.
+Use `ssh_port` for a custom port. Bitbucket Data Center defaults to 7999. On
+other forges, Perch omits the port and lets your SSH client select it (normally
+22).
 
 `web_base_path` is the URL path where the web UI is mounted. It defaults to
 the server root. For a GitLab installation at `https://git.example.com/gitlab`,
@@ -410,9 +424,12 @@ A CA file can contain several PEM certificates. Set both `client_cert` and
 `client_key` for mutual TLS.
 
 Both an Enterprise provider with empty authentication and the legacy
-`github_host` setting use `gh auth token --hostname <host>`. Public GitHub credentials stay with the
-`github.com` provider. To select another credential source, declare the
-Enterprise provider explicitly.
+`github_host` setting use `gh auth token --hostname <host>` with process-wide
+GitHub environment variables (`GITHUB_TOKEN`, `GH_TOKEN`, `GH_HOST`,
+`GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN`) ignored so only that
+host’s CLI login is used. Public GitHub credentials stay with the `github.com`
+provider. To use an environment variable, custom command, or saved token
+instead, configure credentials on the Enterprise provider.
 
 ```toml
 [forge.providers.enterprise]

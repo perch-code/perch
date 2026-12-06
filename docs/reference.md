@@ -104,8 +104,10 @@ and number, including on a configured self-hosted forge.
   for Enterprise. GitHub tells Perch whether 42 is an issue or a pull request.
 - **GitLab.** Enter `host/group/project#42` for an issue or
   `host/group/project!42` for a merge request. Include any subgroups in
-  the path. With one GitLab host configured, `group/project!42` also works.
-  An issue and a merge request can have the same number.
+  the path. When only one GitLab host is active (built-in `gitlab.com`
+  alone, or a single self-hosted instance while `gitlab.com` is signed out),
+  `group/project!42` also works. An issue and a merge request can have the
+  same number.
 - **Bitbucket.** Use the PR’s URL or enter `host/workspace/repo#42` for Cloud
   or `host/PROJECT/repo#42` for Data Center.
 
@@ -326,13 +328,23 @@ thread.
 
 ## Authentication
 
-Perch includes GitHub.com and GitLab.com accounts. Sign in on the machine
-running the engine with `gh auth login` or `glab auth login`. For GitHub Enterprise or self-hosted
-GitLab, sign in with the same CLI and `--hostname <host>`. In **Settings →
-General → Source forges**, choose **Connect** beside the detected host. You
-can also select a forge preset and set up CLI or token authentication there.
-Under **Settings → Repositories**, enter a repository URL or use
-`account:path` to choose the account explicitly.
+Perch includes built-in accounts for GitHub.com and GitLab.com. When no forge
+account has credentials yet, Perch shows **Connect a source forge** with the
+`gh auth login` and `glab auth login` commands and a **Source forge settings…**
+button.
+
+Sign in on the machine running the engine with `gh auth login` or
+`glab auth login`. For GitHub Enterprise or self-hosted GitLab, sign in with
+the same CLI and `--hostname <host>`. In **Settings → General → Source forges**,
+choose **Connect** beside the detected host. You can also choose **Use token…**
+beside an unconfigured public account, or choose **Add…** under **Add a forge
+account** to pick a forge preset (**GitHub Enterprise**, **Self-hosted GitLab**,
+**Bitbucket Cloud**, **Bitbucket Data Center**, **GitHub.com**, or
+**GitLab.com**) and choose **CLI**, **Access token**, or **Env var or command**
+authentication. Under **Access token**, **Create token ↗** opens the forge’s
+token page with the needed scopes or instructions. Under
+**Settings → Repositories**, enter a repository URL or use `account:path` to
+choose the account explicitly.
 
 ### Where Perch looks for a token
 
@@ -341,7 +353,7 @@ in this list.
 
 1. `GITHUB_TOKEN`
 2. `GH_TOKEN`
-3. `gh auth token`
+3. `gh auth token --hostname github.com`
 4. `token` in `~/.perch/config.toml`
 5. `GITHUB_TOKEN`, then `GH_TOKEN`, as your login shell exports them
 
@@ -352,9 +364,24 @@ For the default gitlab.com connection, Perch checks these sources in order.
 3. The gitlab.com credential stored by `glab`
 4. `GITLAB_TOKEN`, then `GITLAB_ACCESS_TOKEN`, from the login shell
 
-A self-managed GitLab or GitHub Enterprise account with CLI authentication
-looks up the login for its own hostname on the engine. If GitLab rejects a CLI
-token, Perch asks `glab` to refresh the login and retries when the token changes.
+A self-hosted GitHub Enterprise or GitLab account with CLI authentication
+looks up only the login stored by `gh` or `glab` for its own hostname on the
+engine. Perch ignores process-wide environment tokens (`GITHUB_TOKEN`,
+`GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`,
+`GITLAB_ACCESS_TOKEN`, and `OAUTH_TOKEN`) during these host-scoped CLI lookups
+so credentials never leak across hosts. To use an environment variable for a
+self-hosted instance, choose **Env var or command** or set `auth.token_env` on
+that account. For GitLab CLI accounts, Perch asks `glab auth git-credential get`
+first and falls back to `glab config get token --host <host>` for older `glab`
+releases; if GitLab rejects a CLI token, Perch runs
+`glab auth status --hostname <host>` to refresh an OAuth login and retries when
+the token changes.
+
+To suggest unconfigured self-hosted accounts in **Settings → General → Source
+forges**, the engine reads only hostnames and optional usernames (never tokens)
+from `gh`’s `hosts.yml` (`$GH_CONFIG_DIR` or `~/.config/gh`) and `glab`’s
+`config.yml` (`$GLAB_CONFIG_DIR` or `~/.config/glab-cli`). It polls those files
+every two seconds alongside `config.toml`.
 
 For accounts with explicit credentials, Perch checks these sources in order.
 
@@ -371,23 +398,32 @@ API token, enter your Atlassian account email (`auth.basic_username`).
 
 The engine writes pasted tokens to `$PERCH_HOME/credentials.toml`, beside
 `config.toml` (by default in `~/.perch`). The file contains plaintext tokens
-and is written with owner-only read/write permissions (`0600` on Unix).
-In an SSH window, the file lives on the remote engine. Perch refuses a
-symlink at the credentials path. Settings shows whether a token is saved
-and lets you replace or clear it. Replacing a legacy provider token in Settings
-moves its replacement into `credentials.toml`. Clearing a token also removes the
-provider’s legacy `auth.token`, so it cannot become a fallback. Removing the
-account clears its saved token.
-Switching from **Access token** to **Env var or command** also clears the
-old token. If you configured a token fallback alongside an environment
-variable or command by hand, editing other account fields preserves it.
-Feedback diagnostics redact saved tokens and exclude the credentials file.
+and is written with owner-only read/write permissions (`0600` on Unix). In an
+SSH window, the file lives on the remote engine. Perch refuses a symlink or
+non-regular file at the credentials path, checks `credentials.toml` every two
+seconds for external changes, and reloads automatically. If `credentials.toml`
+cannot be read or parsed, Perch reports a warning, keeps declared account
+routes, and does not fall back to CLI logins for declared accounts.
+
+Settings shows **Token saved** (never displaying the token back) and lets you
+**Replace** or **Clear** it. Replacing a legacy provider token in Settings
+moves its replacement into `credentials.toml`. Clearing a token also removes
+the provider’s legacy `auth.token`, so it cannot become a fallback. Removing
+the account clears its saved token. Switching from **Access token** to **CLI**
+or **Env var or command** also clears the old token (switching to **CLI**
+clears `auth.token_env` and `auth.token_command` as well). If you configured a
+token fallback alongside an environment variable or command by hand, editing
+other account fields preserves it. Feedback diagnostics redact saved tokens
+(including tokens replaced earlier in the session) and exclude
+`credentials.toml`.
 
 ### Signing in from the desktop
 
 If you open Perch from Finder or the Dock, it may miss variables you export in
 your terminal. Signing in with `gh` or `glab` lets Perch use your CLI
-credentials on its next poll, even if Perch was already open.
+credentials on its next poll without restarting, and newly signed-in
+self-hosted hosts appear in **Settings → General → Source forges** within two
+seconds.
 
 When either public account lacks credentials, Perch checks the token variables
 for both in one background login shell, even if the other account is already
@@ -564,7 +600,8 @@ github = "slatedb/slatedb"
 trust = true                   # false, the default, asks as above
 ```
 
-`~/.perch` contains the database, avatars, managed clones, worktrees, and agent
+`~/.perch` contains `config.toml`, `credentials.toml` (for saved forge tokens),
+the database, avatars, managed clones, worktrees, and agent
 state. The database includes local conversations and review drafts. Only
 Perch keeps a copy of those local records.
 
@@ -604,17 +641,24 @@ to change a binding.
 ### Save or reset a setting
 
 **This window** changes the environment for that window alone. Other
-preferences save to `config.toml`. Perch changes just the key you edit and
-preserves your comments. Press Enter or leave a text field to save. Escape
-restores the saved value. The reset arrow removes the key so its default
+preferences save to `config.toml`, while pasted forge access tokens save to
+`$PERCH_HOME/credentials.toml` on the engine. Perch changes just the key you
+edit and preserves your comments. Press Enter or leave a text field to save.
+Escape restores the saved value. The reset arrow removes the key so its default
 applies again.
 
-Use **Repositories** to add or remove a clone. Under **Knowledge**, add or
-remove directories and choose which repositories can use them.
+Under **General**, **Source forges** lists your built-in and configured
+accounts, shows detected self-hosted `gh` and `glab` hosts with a **Connect**
+button, and lets you add accounts or manage saved tokens; **Sync** sets the
+refresh interval and legacy GitHub Enterprise host; and **Configuration files**
+shows where each `config.toml` lives. Use **Repositories** to add or remove a
+clone. Under **Knowledge**, add or remove directories and choose which
+repositories can use them.
 
-You can also edit the file directly. Perch checks it every two seconds. If it
-finds invalid TOML, it keeps your last working settings and pauses edits in
-Settings. Choose **Open in editor** to fix the file.
+You can also edit `config.toml` directly. Perch checks `config.toml`,
+`credentials.toml`, and `gh` and `glab` host files every two seconds. If it
+finds invalid TOML in `config.toml`, it keeps your last working settings and
+pauses edits in Settings. Choose **Open in editor** to fix the file.
 
 Most changes take effect immediately. Perch checks installed agents again when
 you change an executable or model list. Lowering **Runs at once** lets active
@@ -1801,11 +1845,15 @@ on your first connection. Prepare the host under the account you use for SSH.
    `apt install bubblewrap socat` or your distribution’s equivalent. See
    [Without the agent sandbox](#without-the-agent-sandbox) if you run on a
    dedicated VM or container.
-2. Make your forge credentials available on the host. For GitHub.com, you
-   can run `gh auth login` there. For GitLab.com, run `glab auth login`.
-   Configure other accounts’ token sources on the host. Sign in to each
-   agent CLI you plan to use there
-   (`claude`, `codex`, `agy`, or `opencode`).
+2. Make your forge credentials available on the host. For GitHub.com or
+   GitLab.com, run `gh auth login` or `glab auth login` there. For GitHub
+   Enterprise or self-hosted GitLab, sign in on the host with
+   `gh auth login --hostname <host>` or `glab auth login --hostname <host>`
+   and choose **Connect** beside the detected host in **Settings → General →
+   Source forges** after connecting. You can also add any forge account and
+   paste an access token in Settings, which saves it to
+   `$PERCH_HOME/credentials.toml` on the host. Sign in to each agent CLI you
+   plan to use there (`claude`, `codex`, `agy`, or `opencode`).
 
 Open the account menu at the bottom of the sidebar. Choose a saved host or
 **Connect to SSH host…**. You can also enter a host under **Settings →
@@ -1854,10 +1902,12 @@ terminal, run `perch --connect`.
 The remote engine checks the host at startup, after a configuration change, and
 when an account connects.
 
-- **Forge token.** When the host relies on the built-in public accounts, a
-  credential for either GitHub.com or GitLab.com satisfies this check. The app
-  shows the forge and credential source. Run `gh auth login` or `glab auth login`
-  on the host if the check fails.
+- **Source forge authentication** (`Forge token` in `perch --connect`). When
+  the host relies on the built-in public accounts, a credential for either
+  GitHub.com or GitLab.com satisfies this check. The app shows the forge and
+  credential source. Run `gh auth login` or `glab auth login` on the host if the
+  check fails, or connect an account and save a token in **Settings → General →
+  Source forges**.
 - **Git.** The engine runs `git --version`. If Git is missing, Perch shows the
   install command for the host’s package manager (apt-get, dnf, yum, pacman,
   zypper, or apk).
@@ -1886,8 +1936,10 @@ when an account connects.
   restart `systemd-logind`. Perch skips this check on hosts without `loginctl`
   or logind.
 
-Checks run in the background. Each command has ten seconds to respond before the
-engine reports it as missing. These checks run only on remote hosts.
+Checks run in the background. Token lookup allows up to 26 seconds (for CLI
+credential checks and a login-shell fallback); each other command has ten
+seconds to respond before the engine reports it as missing. These checks run
+only on remote hosts.
 
 ### The app's own engine
 
@@ -1997,11 +2049,11 @@ and exits 1.
 
 ### What runs where
 
-The host keeps forge credentials, `perch.db`, repositories, worktrees, and
-engine settings. It runs Git, language servers, and agents, and records
-approvals. Your desktop draws the windows and keeps window positions and the
-`[ui]`, `[display]`, `[keybindings]`, and `[remote]` settings in its local
-Perch home.
+The host keeps forge credentials (including `$PERCH_HOME/credentials.toml`),
+`perch.db`, repositories, worktrees, and engine settings. It runs Git, language
+servers, and agents, and records approvals. Your desktop draws the windows and
+keeps window positions and the `[ui]`, `[display]`, `[keybindings]`, and
+`[remote]` settings in its local Perch home.
 
 You can close Perch or put your laptop to sleep during a remote run. The host
 finishes active runs, starts queued ones, polls the inbox, and watches checks.
@@ -2086,8 +2138,9 @@ In a remote window, choose **Add repository…** to open **Settings →
 Repositories**. The host uses the accounts configured in its own
 **Settings → General → Source forges**.
 
-- **Clone a repository.** Enter a repository URL for a configured host. You
-  can also enter `owner/name` for GitHub.com or `account:path` to select an
+- **Clone a repository.** Enter a repository URL for GitHub.com, GitLab.com, or
+  any configured host. You can also enter `owner/name` for GitHub.com,
+  `gitlab.com/group/project` for GitLab.com, or `account:path` to select an
   account explicitly. For example, `work:platform/services/api` selects the
   GitLab account named `work` for a project in a subgroup. The engine clones
   into the directory under **Clone into** (`clone_root`, which defaults to
