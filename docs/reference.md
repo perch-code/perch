@@ -326,10 +326,11 @@ thread.
 
 ## Authentication
 
-In **Settings → General → Source forges**, add an account for your host.
-Select **GitHub / Enterprise** for GitHub Enterprise, **GitLab** for GitLab.com
-or self-managed GitLab, or the matching Bitbucket edition. Give the account its own token
-environment variable or token command on the machine running the engine.
+Perch includes GitHub.com and GitLab.com accounts. Sign in on the machine
+running the engine with `gh auth login` or `glab auth login`. For self-managed
+GitLab, run `glab auth login --hostname <host>` and add that host in
+**Settings → General → Source forges**. You can also add GitHub Enterprise,
+Bitbucket, or additional accounts there.
 Under **Settings → Repositories**, enter a repository URL or use
 `account:path` to choose the account explicitly.
 
@@ -344,6 +345,18 @@ in this list.
 4. `token` in `~/.perch/config.toml`
 5. `GITHUB_TOKEN`, then `GH_TOKEN`, as your login shell exports them
 
+For the default gitlab.com connection, Perch checks these sources in order.
+
+1. `GITLAB_TOKEN`
+2. `GITLAB_ACCESS_TOKEN`
+3. The gitlab.com credential stored by `glab`
+4. `GITLAB_TOKEN`, then `GITLAB_ACCESS_TOKEN`, from the login shell
+
+A self-managed GitLab account with blank credentials looks up the CLI login
+for its own hostname. To use an environment variable there, set `auth.token_env`
+on that account. If GitLab rejects a CLI token, Perch asks `glab` to refresh
+the login and retries when the token changes.
+
 For accounts with explicit credentials, Perch tries the account’s
 `auth.token_env` names in order, then `auth.token_command`, then its configured
 `auth.token`. For Bitbucket Cloud with an Atlassian API token, set
@@ -352,14 +365,13 @@ For accounts with explicit credentials, Perch tries the account’s
 ### Signing in from the desktop
 
 If you open Perch from Finder or the Dock, it may miss variables you export in
-your terminal. For github.com, run `gh auth login` once to sign in from both places. Perch
-picks up a new GitHub CLI login or a change to the `token` setting on its next
-poll.
+your terminal. Signing in with `gh` or `glab` lets Perch use your CLI
+credentials on its next poll, even if Perch was already open.
 
-If the first four sources return nothing, Perch starts `$SHELL` as an
-interactive login shell and waits up to five seconds for the two variables. It
-tries this once per launch. Restart Perch after adding an export to your shell
-profile.
+When either public account lacks credentials, Perch checks the token variables
+for both in one background login shell, even if the other account is already
+signed in. The lookup runs at most once per launch and waits up to five seconds.
+Restart Perch after adding an export to your shell profile.
 
 ### Required GitHub permissions
 
@@ -1225,7 +1237,7 @@ during an Ask run.
   untrusted, skips `.codex/` settings, hooks, and rules, and runs without
   `~/.codex/config.toml`, plugins, or hooks.
 - **Credentials.** Perch always removes `GITHUB_TOKEN`, `GH_TOKEN`,
-  `GITLAB_TOKEN`, `PERCH_GIT_TOKEN`, and every variable named in a forge
+  `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `PERCH_GIT_TOKEN`, and every variable named in a forge
   account’s `auth.token_env` from the agent environment. By default it also
   removes variables ending in `_TOKEN`, `_SECRET`, `_KEY`, `_APIKEY`,
   `_PASSWORD`, `_PASSWD`, `_PASS`, `_PAT`, `_CREDENTIAL`, or `_CREDENTIALS`.
@@ -1769,8 +1781,9 @@ on your first connection. Prepare the host under the account you use for SSH.
    [Without the agent sandbox](#without-the-agent-sandbox) if you run on a
    dedicated VM or container.
 2. Make your forge credentials available on the host. For GitHub.com, you
-   can run `gh auth login` there. For other accounts, configure their token
-   sources on the host. Sign in to each agent CLI you plan to use there
+   can run `gh auth login` there. For GitLab.com, run `glab auth login`.
+   Configure other accounts’ token sources on the host. Sign in to each
+   agent CLI you plan to use there
    (`claude`, `codex`, `agy`, or `opencode`).
 
 Open the account menu at the bottom of the sidebar. Choose a saved host or
@@ -1818,13 +1831,12 @@ affected window also offers **Open Settings**. To see the same list in a
 terminal, run `perch --connect`.
 
 The remote engine checks the host at startup, after a configuration change, and
-when it receives a new GitHub token.
+when an account connects.
 
-- **GitHub token.** This check appears when the host uses only the default
-  GitHub.com credential lookup. The engine checks `GITHUB_TOKEN`, `GH_TOKEN`,
-  `gh auth token`, `token` in its config.toml, then the two variables in the
-  host’s login shell. The app shows the source. The token stays on the host.
-  Run `gh auth login` if the check fails.
+- **Forge token.** When the host relies on the built-in public accounts, a
+  credential for either GitHub.com or GitLab.com satisfies this check. The app
+  shows the forge and credential source. Run `gh auth login` or `glab auth login`
+  on the host if the check fails.
 - **Git.** The engine runs `git --version`. If Git is missing, Perch shows the
   install command for the host’s package manager (apt-get, dnf, yum, pacman,
   zypper, or apk).

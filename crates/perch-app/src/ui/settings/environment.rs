@@ -263,6 +263,7 @@ fn host_check(page: &Page, check: &HostCheck) -> Row {
         format!("host-check:{name}"),
         match check.what.as_str() {
             "git" => "Git",
+            "Forge token" => "Source forge authentication",
             "GitHub token" => "GitHub authentication",
             "agy (Gemini)" => "Gemini (Antigravity CLI)",
             perch_engine::host::SANDBOX => "Claude Code sandbox",
@@ -280,7 +281,7 @@ fn host_check(page: &Page, check: &HostCheck) -> Row {
     )
     .keywords(match check.what.as_str() {
         "logind" => &["logind", "systemd"],
-        "GitHub token" => &["token"],
+        "Forge token" | "GitHub token" => &["token"],
         "agy (Gemini)" => &["agy"],
         perch_engine::host::SANDBOX => &["bubblewrap", "bwrap", "socat", "sandbox"],
         perch_engine::host::GEMINI_SANDBOX => &["gemini", "agy", "sbox", "sethostname", "sandbox"],

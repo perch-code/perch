@@ -1499,11 +1499,7 @@ fn nothing_open(state: AppState, backend: Rc<Backend>, no_repos: bool) -> impl I
     )
 }
 
-/// What to do when no token resolved, in the main area's empty state. Built
-/// the way `centered_message` is, so it reads as the same screen as
-/// "Nothing open", with the ways of signing in under the words. Each says
-/// where its line goes: an `export` typed into a terminal reaches nothing
-/// an app opened from the Finder or the Dock can see.
+/// Sign-in instructions for the machine running the engine.
 fn token_help(state: AppState) -> impl IntoView {
     let detail = move || match state.status.get() {
         Status::NoToken { detail } => detail,
@@ -1520,7 +1516,7 @@ fn token_help(state: AppState) -> impl IntoView {
                     .justify_center()
                     .margin_bottom(14.0)
             }),
-            Label::derived(|| "No GitHub token found".to_string()).style(|s| {
+            Label::new("Connect a source forge").style(|s| {
                 s.font_size(theme::TEXT_TITLE)
                     .font_weight(theme::weight_emphasis())
                     .color(theme::fg())
@@ -1533,31 +1529,40 @@ fn token_help(state: AppState) -> impl IntoView {
                     .margin_bottom(16.0)
             }),
             Stack::vertical((
-                sign_in_way("In a terminal", "gh auth login"),
-                // A key under a `[table]` heading would be that table's.
-                sign_in_way("At the top of ~/.perch/config.toml", "token = \"ghp_...\""),
-                sign_in_way(
-                    "In your shell's startup file, then restart Perch",
-                    "export GITHUB_TOKEN=ghp_...",
-                ),
+                sign_in_way("GitHub", "gh auth login"),
+                sign_in_way("GitLab", "glab auth login"),
             ))
             .style(|s| s.gap(12.0).items_center())
             .debug_name("sign-in ways"),
-            Label::derived(|| "The token needs the notifications scope.".to_string()).style(|s| {
+            Label::derived(move || match state.place.get().host() {
+                Some(host) => format!("Run the command on {host}."),
+                None => format!(
+                    "Run the command in a terminal on {}.",
+                    perch_engine::host::HERE
+                ),
+            })
+            .style(|s| {
                 s.font_size(theme::TEXT_META)
-                    .color(theme::fg_subtle())
-                    .margin_top(14.0)
+                    .color(theme::fg_muted())
+                    .margin_vert(12.0)
             }),
+            widgets::action_button(
+                || "Source forge settings…".into(),
+                "sign-in-forge-settings",
+                false,
+                || true,
+                move || {
+                    state.settings.section.set(settings::Section::General);
+                    settings::show(state, None);
+                },
+            ),
         ))
         .style(|s| s.items_center()),
     )
     .style(|s| s.size_full().items_center().justify_center().padding(40.0))
 }
 
-/// One way of giving Perch a token: where the line goes, over the line.
-/// The first two are taken up while Perch runs, on its next poll. The
-/// engine asks the login shell once, as it starts, so the third waits for
-/// a restart.
+/// A forge name and its sign-in command.
 fn sign_in_way(place: &'static str, line: &'static str) -> impl IntoView {
     Stack::vertical((
         Label::derived(move || place.to_string())
@@ -1629,8 +1634,7 @@ mod tests {
         assert!(!offered(&harness), "one in the config");
     }
 
-    /// Without a token the pane says how to give Perch one: three ways,
-    /// each under where its line goes.
+    /// The signed-out pane offers both CLI logins and opens the account settings.
     #[test]
     fn with_no_token_the_pane_lists_the_ways_of_signing_in() {
         let state = AppState::new();
@@ -1642,12 +1646,24 @@ mod tests {
         assert!(named(harness.root_id(), "sign-in ways").is_none());
 
         state.status.set(Status::NoToken {
-            detail: "Sign in with the GitHub CLI, or set a token.".into(),
+            detail: "Sign in to a forge.".into(),
         });
         harness.rebuild();
         harness.paint();
         let ways = named(harness.root_id(), "sign-in ways").expect("no ways of signing in");
-        assert_eq!(ways.children().len(), 3);
+        assert!(named(ways, "gh auth login").is_some());
+        assert!(named(ways, "glab auth login").is_some());
+        state.settings.section.set(settings::Section::Appearance);
+        let button = named(harness.root_id(), "sign-in-forge-settings").unwrap();
+        let center = button.get_visual_rect_no_clip().center();
+        harness.click(center.x, center.y);
+        harness.rebuild();
+        assert!(state.settings.open.get_untracked());
+        assert_eq!(
+            state.settings.section.get_untracked(),
+            settings::Section::General
+        );
+        assert!(named(harness.root_id(), "settings-group:Source forges").is_some());
     }
 
     #[test]

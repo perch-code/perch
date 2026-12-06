@@ -216,20 +216,24 @@ respect_user_config = true
 ## Source forges (`[forge.providers.<id>]`)
 
 Each account has an ID, a host, and a source of credentials on the machine
-running the engine. Perch includes a github.com account by default. It checks
-`GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token --hostname github.com`, and the
-top-level `token` setting in that order. If all are empty, it also checks the
-two variables in your login shell. You can add GitHub Enterprise Server,
-gitlab.com, self-hosted GitLab, Bitbucket Cloud, or Bitbucket Data Center.
+running the engine. Perch includes accounts for github.com and gitlab.com.
+Sign in with `gh auth login` or `glab auth login` on that machine. Perch
+picks up the login on its next poll. GitLab.com also accepts `GITLAB_TOKEN`
+and `GITLAB_ACCESS_TOKEN`. See [Authentication](reference.md#authentication)
+for the lookup order.
 
-To connect another account, open **Settings → General → Source forges**.
-Choose **Add…**, enter a **Provider ID** such as `work-gitlab`, select the
-forge, and enter its hostname. Under **Token environment variables**, enter
-the name of a variable available to the engine. You can also set a **Token
-command** that prints the token to standard output without prompting. Perch
-checks the listed variables in order before running the command. A provider’s
-`auth.token` in the config file is a final fallback. The account row shows the
-connection status and, when available, the signed-in username.
+To connect a self-managed GitLab instance, run `glab auth login --hostname <host>`.
+Open **Settings → General → Source forges**, choose **Add…**, select **GitLab**,
+and enter the host. You can accept the suggested provider ID or enter your own.
+Leave the credentials blank to use the CLI login for that host. When multiple
+accounts share a host, choose a default for CLI discovery and give the other
+accounts their own credentials.
+
+To override credential discovery, enter environment variable names under
+**Token environment variables**, or a **Token command** that prints the token
+without prompting. Perch tries the variables in order before running the
+command. You can also set `auth.token` in the config file. The account row
+shows the connection status and signed-in username when available.
 
 Under **Settings → Repositories**, enter a repository URL or use
 `account:path` to select an account explicitly. For example,
@@ -242,20 +246,18 @@ kind = "gitlab"
 host = "gitlab.internal.example"
 git_protocol = "https"
 
-[forge.providers.work-gitlab.auth]
-token_env = ["GITLAB_TOKEN"]
-
 [[repo]]
 forge = "work-gitlab"
 path = "org/group/subgroup/service"
 root = "~/Workspace/service"
 ```
 
-If your GitLab CLI configuration holds a token for this host, add
-`token_command = ["glab", "config", "get", "token", "--host", "gitlab.internal.example"]`
-under `[forge.providers.work-gitlab.auth]`. Perch sends tokens beginning
-with `glpat-` in the `PRIVATE-TOKEN` header and sends other GitLab tokens
-as `Authorization: Bearer`. [GitLab CLI configuration lookup](https://docs.gitlab.com/cli/config/get/)
+This example uses the GitLab CLI credential stored for `gitlab.internal.example`.
+To use an environment variable for that host, explicitly set
+`token_env = ["WORK_GITLAB_TOKEN"]` under `[forge.providers.work-gitlab.auth]`.
+The built-in GitLab.com variables apply only to gitlab.com. Perch sends GitLab
+tokens beginning with `glpat-` in the `PRIVATE-TOKEN` header and other GitLab
+tokens as `Authorization: Bearer`.
 
 ### Bitbucket Cloud and Data Center
 
@@ -336,9 +338,9 @@ On a shared host each owner can appear on one account and at most one account
 can set `default = true`. Perch reports conflicting declarations in the
 configuration warnings. A conflicting owner or default cannot select an
 account. A repository assigned to an unavailable account remains unavailable
-until its configuration is repaired. Give each additional GitHub account an
-explicit credential source. If several accounts leave auth empty, only a
-unique explicit default can use the public GitHub credentials.
+until its configuration is repaired. Give each additional GitLab or public
+GitHub account its own credential source. If several accounts on one host
+leave auth empty, only a unique explicit default can use that host’s CLI login.
 
 With several accounts and no default, a repository
 needs an explicit declaration or an owner match. Provider IDs use ASCII
@@ -476,5 +478,5 @@ credentials, agent discovery, and usage information.
 
 Perch removes forge tokens from every agent subprocess, including names
 listed in a forge provider’s `auth.token_env` and built-in names such as
-`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, and `PERCH_GIT_TOKEN`.
+`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, and `PERCH_GIT_TOKEN`.
 This also applies when a name appears in `env_passthrough` or `env_commands`.

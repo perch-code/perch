@@ -448,7 +448,7 @@ mod tests {
     fn shared_host_routes_repo_urls_and_legacy_slugs_to_the_same_account() {
         let config = two_accounts();
         let (registry, summaries) = test_build_registry(&config);
-        assert_eq!(registry.hosts(), ["github.com"]);
+        assert_eq!(registry.hosts(), ["github.com", "gitlab.com"]);
         assert_eq!(registry.summaries(), summaries);
         for (slug, expected) in [
             ("Company/exception", "personal"),
@@ -655,8 +655,8 @@ mod tests {
 
         let (registry, summaries) = test_build_registry(&config);
 
-        assert_eq!(registry.len(), 3);
-        assert_eq!(summaries.len(), 3);
+        assert_eq!(registry.len(), 4);
+        assert_eq!(summaries.len(), 4);
 
         // Legacy 2-segment GitHub identity resolves to github.com.
         let (gh_forge, gh_key) =

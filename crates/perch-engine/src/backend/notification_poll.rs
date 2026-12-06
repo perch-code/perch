@@ -241,7 +241,9 @@ pub(super) async fn poll(ctx: &Ctx, mode: NotificationPollMode, manual: bool) ->
                 }
             }
             Err(e) => {
-                tracing::warn!(forge = %id, error = %e, "forge inbox poll failed");
+                if !matches!(e, ForgeError::Unconfigured { .. }) {
+                    tracing::warn!(forge = %id, error = %e, "forge inbox poll failed");
+                }
                 let (delay, limited) = match &e {
                     ForgeError::RateLimited {
                         reset_epoch,
@@ -262,7 +264,10 @@ pub(super) async fn poll(ctx: &Ctx, mode: NotificationPollMode, manual: bool) ->
                         failure: Some(describe_error(&e)),
                     },
                 );
-                error.get_or_insert(e);
+                // A signed-out ambient account must not mask an active account's failure.
+                if error.is_none() || matches!(error, Some(ForgeError::Unconfigured { .. })) {
+                    error = Some(e);
+                }
             }
         }
     }
@@ -355,10 +360,19 @@ pub(super) async fn poll(ctx: &Ctx, mode: NotificationPollMode, manual: bool) ->
     let other_failure = probe_failure(&registry);
     let status = if successful || active || (authenticated && error.is_none()) {
         idle()
-    } else if matches!(&error, Some(ForgeError::Unconfigured { .. }))
-        && (pending_other || authenticated || other_failure.is_some())
-    {
-        other_failure.unwrap_or_else(idle)
+    } else if let Some(unconfigured @ ForgeError::Unconfigured { .. }) = &error {
+        // An unsigned account can be due while another inbox is still
+        // backing off. Keep showing the actionable error from that inbox.
+        last_failure
+            .filter(|status| !matches!(status, Status::NoToken { .. }))
+            .or(other_failure)
+            .unwrap_or_else(|| {
+                if pending_other || authenticated {
+                    idle()
+                } else {
+                    describe_error(unconfigured)
+                }
+            })
     } else if let Some(error) = error {
         if matches!(error, ForgeError::Unauthorized { .. }) && (authenticated || pending_other) {
             Status::Error {

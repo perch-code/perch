@@ -47,21 +47,20 @@ impl ForgeRouting {
         })
     }
 
-    fn legacy_public(self, repo: &perch_core::RepoKey) -> bool {
-        perch_forge::web::is_unconfigured_public_host(repo.host())
-            && !self.known.get()
-            && self.summaries.with(Vec::is_empty)
+    fn legacy_public_kind(self, repo: &perch_core::RepoKey) -> Option<perch_core::ForgeKind> {
+        if self.known.get() || !self.summaries.with(Vec::is_empty) {
+            return None;
+        }
+        perch_forge::web::unconfigured_public_kind(repo.host())
     }
 
     pub(crate) fn kind(self, repo: &perch_core::RepoKey) -> Option<perch_core::ForgeKind> {
         if repo.is_local() {
             return Some(perch_core::ForgeKind::Local);
         }
-        self.summary(repo).map(|f| f.kind).or_else(|| {
-            self.legacy_public(repo)
-                .then(|| perch_forge::web::unconfigured_public_kind(repo.host()))
-                .flatten()
-        })
+        self.summary(repo)
+            .map(|f| f.kind)
+            .or_else(|| self.legacy_public_kind(repo))
     }
 
     pub(crate) fn target_web_url(
@@ -85,7 +84,7 @@ impl ForgeRouting {
         self.summary(repo)
             .map(|f| f.capabilities)
             .unwrap_or_else(|| {
-                if self.legacy_public(repo) {
+                if self.legacy_public_kind(repo) == Some(perch_core::ForgeKind::GitHub) {
                     perch_forge::ForgeCapabilities::github_defaults()
                 } else {
                     perch_forge::ForgeCapabilities::empty()
@@ -4789,7 +4788,7 @@ impl AppState {
                 .unwrap_or_default();
             return Some((login, avatar));
         }
-        if self.forge_routing().legacy_public(repo) {
+        if self.forge_routing().legacy_public_kind(repo) == Some(perch_core::ForgeKind::GitHub) {
             self.viewer.get()
         } else {
             None
@@ -5179,6 +5178,26 @@ mod tests {
                 [(key, reveals)].into_iter().collect()
             })),
         }
+    }
+
+    #[test]
+    fn a_public_gitlab_link_before_forges_arrive_uses_only_its_web_dialect() {
+        let app = AppState::new();
+        app.viewer.set(Some(("hub-user".into(), String::new())));
+        let repo = perch_core::RepoKey::new("gitlab.com", "team/nested/project").unwrap();
+        assert_eq!(
+            app.subject_web_url(&repo, perch_core::ItemKind::PullRequest, 2)
+                .as_deref(),
+            Some("https://gitlab.com/team/nested/project/-/merge_requests/2")
+        );
+        assert!(app.forge_routing().capabilities(&repo).is_empty());
+        assert_eq!(app.viewer_for_repo(&repo), None);
+
+        let review = ReviewState::new();
+        let mut pull = pull_request(2, "sha", "open");
+        pull.repo = repo;
+        review.pull_request.set(Some(Arc::new(pull)));
+        assert!(!review.supports(perch_forge::ForgeCapabilities::MERGE_ADMIN_BYPASS));
     }
 
     #[test]

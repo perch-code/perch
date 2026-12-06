@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use perch_core::{
     BuiltinForgeValidationRules, ForgeConfig, ForgeKind, ForgeValidationRules, RepoKey, Thread,
-    GITHUB_COM,
+    GITHUB_COM, GITLAB_COM,
 };
 use perch_forge::{CheckThreadInfo, Forge, ForgeDriver, ForgeDriverRegistry, ForgeError};
 use perch_forge_bitbucket::BitbucketForge;
@@ -94,6 +94,9 @@ impl ForgeDriver for GitLabDriver {
     }
 
     fn build(&self, config: &ForgeConfig) -> Result<Option<Arc<dyn Forge>>, ForgeError> {
+        if !config.connection.ambient_discovery && config.connection.auth == Default::default() {
+            return Ok(None);
+        }
         GitLabForge::from_config(config).map(|f| Some(Arc::new(f) as Arc<dyn Forge>))
     }
 
@@ -103,6 +106,12 @@ impl ForgeDriver for GitLabDriver {
 
     fn is_valid_notification_id(&self, id: &str) -> bool {
         perch_forge_gitlab::valid_notification_id(id)
+    }
+
+    fn is_ambient_public(&self, config: &ForgeConfig) -> bool {
+        config.connection.kind == ForgeKind::GitLab
+            && config.connection.host == GITLAB_COM
+            && config.connection.ambient_discovery
     }
 
     fn validate_repo_source(&self, key: &RepoKey) -> Result<(), String> {
@@ -178,6 +187,22 @@ mod tests {
     use perch_core::{
         CheckRunState, Config, ForgeRoutes, Reason, Repository, Subject, SubjectKind, Thread,
     };
+
+    #[test]
+    fn gitlab_driver_keeps_ambient_accounts_available_and_denies_unowned_auth() {
+        let config =
+            Config::parse("[forge.providers.work]\nkind='gitlab'\nhost='gitlab.example'").unwrap();
+        let drivers = default_drivers();
+        for (id, public) in [("gitlab", true), ("work", false)] {
+            let mut account = config.forge_by_id(id).unwrap();
+            assert!(drivers.build(&account).unwrap().is_some());
+            assert_eq!(drivers.is_ambient_public(&account), public);
+
+            account.connection.ambient_discovery = false;
+            account.connection.auth = Default::default();
+            assert!(drivers.build(&account).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn default_drivers_cover_all_remote_forges_and_rules() {

@@ -1780,7 +1780,7 @@ mod tests {
         assert_eq!(sections, vec![Section::Appearance], "the rest are greyed");
 
         // A group's name finds its rows.
-        state.settings.query.set("github".into());
+        state.settings.query.set("sync".into());
         settle(&mut harness);
         assert!(shown(&harness, "settings-row:poll-interval"));
         assert!(shown(&harness, "settings-row:github-host"));

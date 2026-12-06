@@ -1,4 +1,4 @@
-//! GitHub preferences and the files backing this window’s settings.
+//! Source forge preferences and the files backing this window’s settings.
 
 use std::rc::Rc;
 
@@ -22,11 +22,11 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
         files.push(client_config_file(page));
     }
     vec![
-        Group::new("GitHub", vec![poll_interval(page), github_host(page)]).subtitle(format!(
+        super::providers::forge_group(page),
+        Group::new("Sync", vec![poll_interval(page), github_host(page)]).subtitle(format!(
             "Applies to repositories on {}.",
             host.as_deref().unwrap_or(perch_engine::host::HERE)
         )),
-        super::providers::forge_group(page),
         Group::new("Configuration files", files),
     ]
 }
@@ -113,7 +113,7 @@ fn github_host(page: &Page) -> Row {
         "github-host",
         "GitHub Enterprise host",
         || {
-            "Legacy shorthand for a GitHub Enterprise Server host. Add multiple accounts, GitLab, or Bitbucket under Source forges below."
+            "Legacy shorthand for a GitHub Enterprise Server host. Add multiple accounts, GitLab, or Bitbucket under Source forges."
                 .to_string()
         },
         control,

@@ -481,6 +481,9 @@ async fn a_json_401_refreshes_changed_proxy_headers_without_replaying_unchanged_
             "x-session: new"
         };
         assert!(request.to_ascii_lowercase().contains(header));
+        if attempt == 3 {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue".into();
+        }
         std::fs::write(&next, "new").unwrap();
         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
             .into()
@@ -505,6 +508,9 @@ async fn a_json_401_refreshes_changed_proxy_headers_without_replaying_unchanged_
         Err(HttpError::Unauthorized { .. })
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(client.credential_version().is_none());
+    assert!(client.get_json::<bool>(&base).await.unwrap());
+    assert!(client.credential_version().is_some());
     server.abort();
 }
 
@@ -700,4 +706,120 @@ async fn require_auth_refuses_api_requests_before_http_and_allows_anonymous_git(
     let creds = client.resolve_credentials().await.unwrap();
     assert!(creds.token.is_none());
     server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejected_glab_token_triggers_one_host_scoped_refresh_before_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    for ambient in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let glab = dir.path().join("glab");
+        std::fs::write(dir.path().join("token"), "old").unwrap();
+        std::fs::write(
+            &glab,
+            r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+echo "$*" >> calls
+case "$*" in
+    'auth git-credential get')
+        read -r protocol && [ "$protocol" = protocol=https ] || exit 1
+        read -r host && [ "$host" = host=corp.example ] || exit 1
+        read -r end && [ -z "$end" ] || exit 1
+        printf 'username=oauth2\npassword=%s\n' "$(cat token)" ;;
+    'config get token --host corp.example') cat token ;;
+    'auth status --hostname corp.example') printf new > token ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&glab, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (base, server) = start_mock_server(move |request| {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            let request = request.to_ascii_lowercase();
+            let token = if index == 0 { "old" } else { "new" };
+            assert!(request.contains(&format!("authorization: bearer {token}")));
+            if index == 1 || index == 3 {
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue".into()
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".into()
+            }
+        })
+        .await;
+        let mut cfg = configured(&base);
+        cfg.connection.kind = ForgeKind::GitLab;
+        cfg.connection.host = "corp.example".into();
+        cfg.connection.ambient_discovery = ambient;
+        if !ambient {
+            cfg.connection.access = Some(ForgeAccessConfig {
+                header_name: Some("X-Session".into()),
+                header_command: vec!["printf".into(), "fixed-session".into()],
+                headers_json_command: vec![],
+                ttl_secs: 300,
+                remediation: None,
+            });
+        }
+        cfg.connection.auth = ForgeAuthConfig {
+            token_command: vec![
+                glab.to_str().unwrap().into(),
+                "config".into(),
+                "get".into(),
+                "token".into(),
+                "--host".into(),
+                "corp.example".into(),
+            ],
+            ..Default::default()
+        };
+        let client = HttpClient::new(&cfg, AuthScheme::Bearer, &[&base]).unwrap();
+        client.resolve_credentials().await.unwrap();
+        assert_eq!(client.credential_source().as_deref(), Some("glab"));
+        let before = client.credential_version();
+        assert!(client.get_json::<bool>(&base).await.unwrap());
+        let after = client.credential_version();
+        assert_ne!(after, before);
+        assert!(matches!(
+            client.get_json::<bool>(&base).await,
+            Err(HttpError::Unauthorized { .. })
+        ));
+        assert!(
+            client.credential_version().is_none(),
+            "rejected token cannot authorize a cached viewer"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let get = if ambient {
+            "auth git-credential get"
+        } else {
+            "config get token --host corp.example"
+        };
+        let status = "auth status --hostname corp.example";
+        let helper_calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(
+            helper_calls.lines().collect::<Vec<_>>(),
+            [get, status, get, status, get]
+        );
+        assert!(matches!(
+            client
+                .send_for_credentials(http::Method::DELETE, &base, None, after.unwrap())
+                .await,
+            Err(HttpError::Conflict(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // Re-verifying the same credential restores its original revision.
+        assert!(client.get_json::<bool>(&base).await.unwrap());
+        assert_eq!(client.credential_version(), after);
+        assert!(matches!(
+            client.get_json::<bool>(&base).await,
+            Err(HttpError::Unauthorized { .. })
+        ));
+        // A new login also fixes callers (such as Git) that only resolve credentials.
+        std::fs::write(dir.path().join("token"), "signed-in-again").unwrap();
+        let creds = client.resolve_credentials().await.unwrap();
+        assert_eq!(creds.token.unwrap().expose(), "signed-in-again");
+        assert_ne!(client.credential_version(), after);
+        server.abort();
+    }
 }

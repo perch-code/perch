@@ -1,9 +1,8 @@
 //! perchd as a host runs it: the built binary, on a Perch home of its own,
 //! reached through `perchd bridge` as ssh would reach it.
 //!
-//! The engine here can find no GitHub token and no agent: the environment
-//! has neither token variable, `gh` on PATH is a stand-in that knows no
-//! token, and config.toml points every agent at a path that is not there.
+//! The engine here can find no forge token and no agent: the environment
+//! has no token variables, the CLI stand-ins know no accounts, and config.toml points every agent at a path that is not there.
 //! So nothing it does goes to the network, or reads the reader's own home.
 //! Its one repository is a local one made in the test's directory, with
 //! no remote.
@@ -42,11 +41,12 @@ impl Home {
         for sub in ["perch", "home", "bin"] {
             std::fs::create_dir_all(home.dir.path().join(sub)).unwrap();
         }
-        // Found ahead of any real gh, and knowing no token.
-        let gh = home.dir.path().join("bin/gh");
-        std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for cli in ["gh", "glab"] {
+            let path = home.dir.path().join("bin").join(cli);
+            std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(
             home.perch().join("config.toml"),
             "[agent]\nbinary = \"/nonexistent/claude\"\n\n\
@@ -764,9 +764,9 @@ async fn the_engine_says_what_its_host_lacks() {
             .unwrap_or_else(|| panic!("no {what} in {checks:#?}"))
             .clone()
     };
-    let token = check(&checks, "GitHub token");
+    let token = check(&checks, "Forge token");
     assert!(token.blocks(), "{token:?}");
-    assert_eq!(token.fix.as_deref(), Some("gh auth login"));
+    assert!(token.detail.contains("gh auth login") && token.detail.contains("glab auth login"));
     assert!(check(&checks, "git").ok, "{checks:#?}");
     assert!(check(&checks, "Repositories").blocks());
     let claude = check(&checks, "Claude Code");
@@ -786,7 +786,7 @@ async fn the_engine_says_what_its_host_lacks() {
             host_checks(window, event).filter(|checks| check(checks, "Repositories").ok)
         })
         .await;
-        assert!(check(&again, "GitHub token").blocks());
+        assert!(check(&again, "Forge token").blocks());
     }
     leave(a).await;
     leave(b).await;

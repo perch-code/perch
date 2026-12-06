@@ -452,6 +452,10 @@ anything = 42
                     ("kind".into(), text("gitlab")),
                     ("host".into(), text("lab.example")),
                     (
+                        "auth.token_env".into(),
+                        Some(ProviderValue::List(vec!["LAB_SECOND".into()])),
+                    ),
+                    (
                         "owners".into(),
                         Some(ProviderValue::List(vec![owner.into()])),
                     ),

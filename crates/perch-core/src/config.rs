@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use crate::id::{
     parse_user_repo_input, ForgeId, ForgeKind, GitProtocol, HostSpec, RepoKey, GITHUB_COM,
+    GITLAB_COM,
 };
 
 /// Validation rules supplied by the active forge drivers without requiring
@@ -180,8 +181,8 @@ pub struct Config {
     pub github_host: Option<String>,
     /// `[forge]` and `[forge.providers.<id>]` entries: configured source forges
     /// (GitHub, GitHub Enterprise, GitLab, Bitbucket Cloud/Data Center),
-    /// symmetric with `[agent.providers.<id>]`. When absent, `github.com` (and
-    /// `github_host` if set) are synthesized automatically.
+    /// symmetric with `[agent.providers.<id>]`. The public GitHub and GitLab
+    /// accounts and the legacy `github_host` are synthesized when undeclared.
     pub forge: ForgeSection,
     /// The folder a repository added by its name is cloned into, where
     /// the engine is: the home directory with none.
@@ -222,6 +223,10 @@ pub struct Config {
 pub struct ClientForgeSection {
     #[serde(default)]
     pub providers: BTreeMap<String, ForgeProviderConfig>,
+    /// Accounts for which Settings can offer CLI sign-in. Resolve this before
+    /// redacting credentials, so a private account never appears to use the CLI.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cli_sign_in_accounts: BTreeSet<ForgeId>,
 }
 
 /// Redacted, settings-safe configuration snapshot sent over the wire to windows.
@@ -295,8 +300,16 @@ impl ClientConfig {
                     key.eq_ignore_ascii_case(id) || p.connection.host.eq_ignore_ascii_case(host)
                 })
             };
-            if forge_id.eq_ignore_ascii_case("github") && !host_declared("github", GITHUB_COM) {
-                return RepoKey::new(GITHUB_COM, path).ok();
+            for (id, host) in [("github", GITHUB_COM), ("gitlab", GITLAB_COM)] {
+                let legacy_enterprise = self.github_host.as_deref() == Some(host)
+                    && host != GITHUB_COM
+                    && !host_declared("github-enterprise", host);
+                if forge_id.eq_ignore_ascii_case(id)
+                    && !host_declared(id, host)
+                    && !legacy_enterprise
+                {
+                    return RepoKey::new(host, path).ok();
+                }
             }
             if forge_id.eq_ignore_ascii_case("github-enterprise") {
                 if let Some(host) = self
@@ -444,7 +457,8 @@ pub struct ForgeSection {
 pub(crate) struct RejectedRoutes {
     pub owners: BTreeSet<String>,
     pub default: bool,
-    inherits_public_auth: bool,
+    #[serde(rename = "inherits_public_auth")]
+    requests_ambient_auth: bool,
 }
 
 /// Transport, endpoint, and credential settings for one forge provider.
@@ -497,6 +511,27 @@ pub struct ForgeConnectionConfig {
 }
 
 impl ForgeConnectionConfig {
+    fn enable_ambient_discovery(&mut self, legacy_github_token: Option<&str>) {
+        let Some(cli) = self.kind.cli_auth() else {
+            return;
+        };
+        self.ambient_discovery = true;
+        self.auth.token_command = cli
+            .token_command
+            .iter()
+            .copied()
+            .chain([self.host.as_str()])
+            .map(str::to_owned)
+            .collect();
+        if self.host == cli.public_host {
+            self.login_shell_fallback = true;
+            self.auth.token_env = cli.token_env.map(str::to_owned).into();
+            if self.kind == ForgeKind::GitHub {
+                self.auth.token = legacy_github_token.map(str::to_owned);
+            }
+        }
+    }
+
     /// Whether this forge speaks plain HTTP directly to its host.
     pub fn uses_plain_http(&self) -> bool {
         self.api_url
@@ -556,17 +591,11 @@ pub struct ForgeAuthConfig {
 }
 
 impl ForgeConfig {
-    fn builtin_github(
-        id: &str,
-        host: &str,
-        auth: ForgeAuthConfig,
-        ambient_discovery: bool,
-        login_shell_fallback: bool,
-    ) -> Self {
-        Self {
+    fn builtin(id: &str, kind: ForgeKind, host: &str, github_token: Option<&str>) -> Self {
+        let mut provider = Self {
             id: ForgeId::new(id).expect("valid built-in provider id"),
             connection: ForgeConnectionConfig {
-                kind: ForgeKind::GitHub,
+                kind,
                 host: host.to_owned(),
                 ssh_port: None,
                 ssh_user: None,
@@ -576,14 +605,16 @@ impl ForgeConfig {
                 connect_timeout_secs: None,
                 request_timeout_secs: None,
                 git_protocol: GitProtocol::Https,
-                auth,
+                auth: ForgeAuthConfig::default(),
                 access: None,
                 tls: None,
-                ambient_discovery,
-                login_shell_fallback,
+                ambient_discovery: false,
+                login_shell_fallback: false,
             },
             routing: ForgeRouteConfig::default(),
-        }
+        };
+        provider.connection.enable_ambient_discovery(github_token);
+        provider
     }
 }
 
@@ -624,10 +655,12 @@ pub fn validate_forge_paths(
 }
 
 impl ForgeProviderConfig {
-    fn requests_public_auth(&self) -> bool {
-        self.connection.kind == ForgeKind::GitHub
-            && RepoKey::normalize_host(self.connection.host.trim()).as_deref() == Ok(GITHUB_COM)
-            && self.connection.auth == ForgeAuthConfig::default()
+    fn requests_ambient_auth(&self) -> bool {
+        self.connection.auth == ForgeAuthConfig::default()
+            && self.connection.kind.cli_auth().is_some_and(|cli| {
+                RepoKey::normalize_host(self.connection.host.trim())
+                    .is_ok_and(|host| cli.discovers_host(&host))
+            })
     }
 
     fn normalize(&mut self, rules: &dyn ForgeValidationRules) -> Result<(), String> {
@@ -1176,7 +1209,7 @@ pub struct AgentConfig {
     pub summary_provider: Option<String>,
     /// Environment variable names explicitly allowed through `scrub_env` for
     /// Claude Code (for example corporate AI gateway tokens). Forge tokens
-    /// (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `PERCH_GIT_TOKEN`) remain
+    /// (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `PERCH_GIT_TOKEN`) remain
     /// unconditionally scrubbed.
     #[serde(default)]
     pub env_passthrough: Vec<String>,
@@ -2761,29 +2794,36 @@ impl Config {
     /// The public account allowed to inherit GITHUB_TOKEN, gh and the legacy
     /// top-level token. An explicit default breaks ties between empty auth tables.
     pub fn public_auth_provider(&self) -> Option<&str> {
-        let rejected = self.forge.rejected_routes.get(GITHUB_COM);
+        self.ambient_auth_owner(ForgeKind::GitHub, GITHUB_COM)
+            .or_else(|| (!self.forge_declared("github", GITHUB_COM)).then_some("github"))
+    }
+
+    /// Only one empty-auth account can inherit the CLI login for its host.
+    /// Skipped declarations still reserve their credentials and default claims.
+    fn ambient_auth_owner(&self, kind: ForgeKind, host: &str) -> Option<&str> {
+        let rejected = self.forge.rejected_routes.get(host);
         if rejected.is_some_and(|r| r.default) {
             return None;
         }
-        let inherits = |id: &str, p: &ForgeProviderConfig| {
-            p.requests_public_auth() && !self.forge.private_auth.contains(id)
+        let accounts = || {
+            self.forge
+                .providers
+                .iter()
+                .filter(|(_, p)| p.connection.host.trim().eq_ignore_ascii_case(host))
         };
-        let mut candidates = self
-            .forge
-            .providers
-            .iter()
-            .filter(|(id, p)| inherits(id, p));
-        if let Some((id, _)) = candidates.next() {
-            if candidates.next().is_none() && !rejected.is_some_and(|r| r.inherits_public_auth) {
-                return Some(id);
-            }
-            let mut defaults = self.forge.providers.iter().filter(|(_, p)| {
-                p.connection.host.eq_ignore_ascii_case(GITHUB_COM) && p.routing.default
-            });
-            let (id, provider) = defaults.next()?;
-            return (defaults.next().is_none() && inherits(id, provider)).then_some(id);
+        let inherits = |id: &str, p: &ForgeProviderConfig| {
+            p.connection.kind == kind
+                && p.requests_ambient_auth()
+                && !self.forge.private_auth.contains(id)
+        };
+        let mut candidates = accounts().filter(|(id, p)| inherits(id, p));
+        let (first, _) = candidates.next()?;
+        if candidates.next().is_none() && !rejected.is_some_and(|r| r.requests_ambient_auth) {
+            return Some(first);
         }
-        (!self.forge_declared("github", GITHUB_COM)).then_some("github")
+        let mut defaults = accounts().filter(|(_, p)| p.routing.default);
+        let (id, provider) = defaults.next()?;
+        (defaults.next().is_none() && inherits(id, provider)).then_some(id)
     }
 
     fn forge_declared(&self, id: &str, host: &str) -> bool {
@@ -2796,22 +2836,8 @@ impl Config {
             .any(|(key, h)| key.eq_ignore_ascii_case(id) || h.eq_ignore_ascii_case(host))
     }
 
-    /// All configured forges, synthesizing default `github.com` (and
-    /// `github_host` when set) if not already declared under `[forge.providers.*]`.
+    /// Resolve declared accounts and supply the public GitHub and GitLab defaults.
     pub fn resolved_forges(&self) -> Vec<ForgeConfig> {
-        let public_auth = || ForgeAuthConfig {
-            basic_username: None,
-            token_env: vec!["GITHUB_TOKEN".to_string(), "GH_TOKEN".to_string()],
-            token_command: vec![
-                "gh".to_string(),
-                "auth".to_string(),
-                "token".to_string(),
-                "--hostname".to_string(),
-                GITHUB_COM.to_string(),
-            ],
-            token: self.token.clone(),
-        };
-        let public = self.public_auth_provider();
         let mut out: Vec<ForgeConfig> = self
             .forge
             .providers
@@ -2819,10 +2845,10 @@ impl Config {
             .filter_map(|(id, f)| {
                 let mut connection = f.connection.clone();
                 connection.host = connection.host.trim().to_ascii_lowercase();
-                if public == Some(id.as_str()) {
-                    connection.auth = public_auth();
-                    connection.ambient_discovery = true;
-                    connection.login_shell_fallback = true;
+                if f.requests_ambient_auth()
+                    && self.ambient_auth_owner(connection.kind, &connection.host) == Some(id)
+                {
+                    connection.enable_ambient_discovery(self.token.as_deref());
                 }
                 Some(ForgeConfig {
                     id: ForgeId::new(id).ok()?,
@@ -2834,7 +2860,12 @@ impl Config {
         if !self.forge_declared("github", GITHUB_COM) {
             out.insert(
                 0,
-                ForgeConfig::builtin_github("github", GITHUB_COM, public_auth(), true, true),
+                ForgeConfig::builtin(
+                    "github",
+                    ForgeKind::GitHub,
+                    GITHUB_COM,
+                    self.token.as_deref(),
+                ),
             );
         }
         if let Some(host) = self
@@ -2847,22 +2878,21 @@ impl Config {
                     && !self.forge_declared("github-enterprise", h)
             })
         {
-            let auth = ForgeAuthConfig {
-                token_command: vec![
-                    "gh".into(),
-                    "auth".into(),
-                    "token".into(),
-                    "--hostname".into(),
-                    host.clone(),
-                ],
-                ..Default::default()
-            };
-            out.push(ForgeConfig::builtin_github(
+            out.push(ForgeConfig::builtin(
                 "github-enterprise",
+                ForgeKind::GitHub,
                 &host,
-                auth,
-                true,
-                false,
+                None,
+            ));
+        }
+        if !self.forge_declared("gitlab", GITLAB_COM)
+            && !out.iter().any(|f| f.connection.host == GITLAB_COM)
+        {
+            out.push(ForgeConfig::builtin(
+                "gitlab",
+                ForgeKind::GitLab,
+                GITLAB_COM,
+                None,
             ));
         }
 
@@ -3065,6 +3095,9 @@ fn host_specs_from_providers(
         })
     {
         push_host(&host, ForgeKind::GitHub);
+    }
+    if !host_declared("gitlab", GITLAB_COM) && !specs.iter().any(|s| s.host == GITLAB_COM) {
+        push_host_spec(&mut specs, GITLAB_COM, true);
     }
     specs
 }
@@ -3498,7 +3531,7 @@ impl Config {
                     if RepoKey::normalize_host(&host).is_ok() {
                         let rejected = self.forge.rejected_routes.entry(host.clone()).or_default();
                         rejected.default |= provider.routing.default;
-                        rejected.inherits_public_auth |= provider.requests_public_auth();
+                        rejected.requests_ambient_auth |= provider.requests_ambient_auth();
                         rejected.owners.extend(
                             provider
                                 .routing
@@ -3536,10 +3569,12 @@ impl Config {
             }
             self.forge.providers.insert(id, provider);
         }
-        let ambient = self.public_auth_provider().map(str::to_owned);
         for (id, provider) in &self.forge.providers {
-            if provider.requests_public_auth() && ambient.as_ref() != Some(id) {
-                warnings.push(format!("config.toml: [forge.providers.{id}] needs its own auth on shared host github.com. This account is unavailable"));
+            let connection = &provider.connection;
+            if provider.requests_ambient_auth()
+                && self.ambient_auth_owner(connection.kind, &connection.host) != Some(id)
+            {
+                warnings.push(format!("config.toml: [forge.providers.{id}] needs its own auth on shared host {}. This account is unavailable", connection.host));
             }
         }
     }
@@ -3606,7 +3641,15 @@ impl Config {
             poll_interval_secs: self.poll_interval_secs,
             agent: self.agent.redacted_for_wire(),
             github_host: self.github_host.clone(),
-            forge: ClientForgeSection { providers },
+            forge: ClientForgeSection {
+                providers,
+                cli_sign_in_accounts: self
+                    .resolved_forges()
+                    .into_iter()
+                    .filter(|provider| provider.connection.ambient_discovery)
+                    .map(|provider| provider.id)
+                    .collect(),
+            },
             clone_root: self.clone_root.clone(),
             worktrees_dir: self.worktrees_dir.clone(),
             repo: self.repo.clone(),
@@ -5417,7 +5460,7 @@ identity = "someone/else"
             "{warnings:?}"
         );
         let forges = config.resolved_forges();
-        assert_eq!(forges.len(), 2);
+        assert_eq!(forges.len(), 3);
         assert_eq!(forges[0].connection.host, "github.com");
         assert_eq!(forges[1].connection.host, "gitlab.internal.example");
         assert_eq!(forges[1].connection.kind, ForgeKind::GitLab);
@@ -5654,7 +5697,7 @@ identity = "someone/else"
         "#,
         )
         .unwrap();
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         assert_eq!(
             config.forge_by_id("PRIMARY").unwrap().routing.owners,
             ["org"]
@@ -5762,9 +5805,19 @@ identity = "someone/else"
         .unwrap();
         assert!(warnings.is_empty());
         assert_eq!(config.github_host.as_deref(), Some("ghe.example"));
-        assert_eq!(config.resolved_forges().len(), 2);
+        assert_eq!(config.resolved_forges().len(), 3);
         assert!(config.forge_for_host("github.com").is_none());
         assert!(config.forge_for_host("ghe.example").is_none());
+
+        // A declaration reserves either the built-in GitLab id or the public host,
+        // even when validation skips it.
+        for table in [
+            "[forge.providers.GitLab]\nkind='gitlab'\nhost='work.example'",
+            "[forge.providers.work]\nkind='gitlab'\nhost='gitlab.com'\nssh_port=0",
+        ] {
+            let cfg = Config::parse(table).unwrap();
+            assert!(cfg.forge_for_host(GITLAB_COM).is_none());
+        }
 
         let LoadedConfig {
             config: bad,
@@ -5782,7 +5835,13 @@ identity = "someone/else"
         )
         .unwrap();
         assert_eq!(bad_warnings.len(), 3);
-        assert!(bad.resolved_forges().is_empty());
+        assert_eq!(
+            bad.resolved_forges()
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            ["gitlab"]
+        );
         assert!(bad.github_host.is_none());
         let providers = bad.resolved_forges();
         let routes: crate::ForgeRoutes = serde_json::from_value(
@@ -6132,6 +6191,79 @@ path = "team/repo"
     }
 
     #[test]
+    fn public_gitlab_nested_paths_and_github_shorthand_resolve_without_a_provider() {
+        let config = Config::default();
+        let gitlab = RepoKey::new(GITLAB_COM, "group/sub/repo").unwrap();
+        for specs in [config.host_specs(), config.to_client_config().host_specs()] {
+            assert_eq!(
+                parse_user_repo_input("gitlab.com/group/sub/repo", &specs).unwrap(),
+                gitlab
+            );
+            assert_eq!(
+                parse_user_repo_input("group/repo", &specs).unwrap(),
+                RepoKey::github("group/repo").unwrap()
+            );
+        }
+        assert_eq!(
+            config.forge_for_repo(&gitlab).unwrap().id.as_str(),
+            "gitlab"
+        );
+    }
+
+    #[test]
+    fn a_sole_public_gitlab_account_with_an_explicit_token_keeps_its_own_credentials() {
+        let account = Config::parse(
+            "[forge.providers.work]\nkind='gitlab'\nhost='gitlab.com'\nauth.token='private'",
+        )
+        .unwrap()
+        .forge_by_id("work")
+        .unwrap();
+        assert!(!account.connection.ambient_discovery);
+        assert!(!account.connection.login_shell_fallback);
+        assert_eq!(account.connection.auth.token.as_deref(), Some("private"));
+        assert!(account.connection.auth.token_env.is_empty());
+        assert!(account.connection.auth.token_command.is_empty());
+    }
+
+    #[test]
+    fn only_one_gitlab_account_can_inherit_auth_on_each_host() {
+        for host in [GITLAB_COM, "work.example"] {
+            for (primary, sibling, expected) in [
+                ("", "", false),
+                ("default = true", "", true),
+                ("", "ssh_port = 0", false),
+                ("default = true", "ssh_port = 0\ndefault = true", false),
+                ("", "auth.token = 'private'", true),
+            ] {
+                let cfg = Config::parse(&format!(
+                    r#"
+                    [forge.providers.first]
+                    kind = "gitlab"
+                    host = "{host}"
+                    {primary}
+                    [forge.providers.second]
+                    kind = "gitlab"
+                    host = "{host}"
+                    {sibling}
+                "#
+                ))
+                .unwrap();
+                assert_eq!(
+                    cfg.forge_by_id("first")
+                        .unwrap()
+                        .connection
+                        .ambient_discovery,
+                    expected
+                );
+                if let Some(other) = cfg.forge_by_id("second") {
+                    assert!(!other.connection.ambient_discovery);
+                    assert!(other.connection.auth.token_command.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resolved_forges_set_runtime_ambient_flags_off_the_wire() {
         let cfg = Config::parse(
             r#"
@@ -6155,8 +6287,29 @@ path = "team/repo"
         assert!(!ghe.connection.login_shell_fallback);
 
         let lab = resolved.iter().find(|f| f.id.as_str() == "lab").unwrap();
-        assert!(!lab.connection.ambient_discovery);
+        assert!(lab.connection.ambient_discovery);
         assert!(!lab.connection.login_shell_fallback);
+        assert!(lab.connection.auth.token_env.is_empty());
+        assert_eq!(
+            lab.connection.auth.token_command,
+            ["glab", "config", "get", "token", "--host", "gitlab.example"]
+        );
+
+        let public = resolved.iter().find(|f| f.id.as_str() == "gitlab").unwrap();
+        assert_eq!(public.connection.host, GITLAB_COM);
+        assert!(public.connection.ambient_discovery);
+        assert!(public.connection.login_shell_fallback);
+        assert_eq!(
+            public.connection.auth.token_env,
+            ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN"]
+        );
+        assert_eq!(
+            public.connection.auth.token_command.last().unwrap(),
+            GITLAB_COM
+        );
+        let encoded = serde_json::to_string(&resolved).unwrap();
+        assert!(!encoded.contains("ambient_discovery"));
+        assert!(!encoded.contains("login_shell_fallback"));
 
         // ClientConfig never carries runtime flags on the wire.
         let client = cfg.to_client_config();

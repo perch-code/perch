@@ -7,12 +7,12 @@ use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use perch_core::{ForgeAccessConfig, ForgeAuthConfig, ForgeId};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -42,23 +42,38 @@ impl ResolvedTokenSource {
 }
 
 fn command_label(argv: &[String]) -> String {
-    let is_gh = argv
+    let program = argv
         .first()
         .and_then(|program| Path::new(program).file_name())
         .and_then(|name| name.to_str())
-        == Some("gh");
-    if is_gh
-        && argv.get(1).map(String::as_str) == Some("auth")
-        && argv.get(2).map(String::as_str) == Some("token")
-    {
-        return "gh auth token".to_owned();
-    }
-    argv.first()
-        .and_then(|program| Path::new(program).file_name())
-        .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
-        .unwrap_or("token_command")
-        .to_owned()
+        .unwrap_or("token_command");
+    match program {
+        "gh" if argv.get(1).is_some_and(|s| s == "auth")
+            && argv.get(2).is_some_and(|s| s == "token") =>
+        {
+            "gh auth token"
+        }
+        "glab.exe" => "glab",
+        name => name,
+    }
+    .to_owned()
+}
+
+// Only the documented, host-scoped token command opts into glab's credential
+// protocol and refresh behavior. Other user-specified commands run as written.
+fn glab_config_host(argv: &[String]) -> Option<&str> {
+    let (host, command) = argv.split_last()?;
+    let cli = perch_core::ForgeKind::GitLab.cli_auth()?;
+    (command_label(command) == "glab"
+        && command.get(1..)? == &cli.token_command[1..]
+        && perch_core::RepoKey::normalize_host(host).is_ok())
+    .then_some(host)
+}
+
+fn glab_token(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!matches!(value, "" | "null" | "\"null\"") && !value.contains(['\r', '\n'])).then_some(value)
 }
 
 /// A credential whose contents are hidden in diagnostics and erased on drop.
@@ -170,7 +185,7 @@ impl<T> Cache<T> {
 }
 
 #[cfg(unix)]
-type LoginShellCell = Arc<tokio::sync::OnceCell<Vec<(String, SecretString)>>>;
+type LoginShellCell = Arc<std::sync::OnceLock<Vec<(String, SecretString)>>>;
 
 #[cfg(unix)]
 static PROCESS_LOGIN_SHELL: LazyLock<std::sync::Mutex<HashMap<Vec<String>, LoginShellCell>>> =
@@ -185,6 +200,9 @@ pub struct TokenProvider {
     login_shell_fallback: bool,
     timeout: Duration,
     cache: Mutex<Cache<Option<SecretString>>>,
+    // Updated under the cache lock. Readers of the verified viewer can observe
+    // revocation even while a CLI refresh is in progress.
+    rejected: AtomicBool,
     revision: AtomicU64,
     source: RwLock<Option<ResolvedTokenSource>>,
     #[cfg(all(test, unix))]
@@ -204,6 +222,7 @@ impl TokenProvider {
             config,
             ambient_discovery: false,
             login_shell_fallback: false,
+            rejected: AtomicBool::default(),
             timeout: DEFAULT_COMMAND_TIMEOUT,
             cache: Mutex::default(),
             revision: AtomicU64::default(),
@@ -250,15 +269,27 @@ impl TokenProvider {
 
     /// Discard only the credential used by the request that received a 401.
     pub async fn invalidate(&self, generation: u64) {
-        let mut cache = self.cache.lock().await;
-        if cache.invalidate(generation, &self.revision) {
+        let cache = self.cache.lock().await;
+        if cache.generation == generation {
+            self.rejected.store(true, Ordering::Release);
             self.set_source(None);
         }
     }
 
-    /// The committed credential identity, available even while a command runs.
-    pub(crate) fn version(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
+    /// A passing API request can confirm a previously rejected token (for
+    /// example after its access-proxy session has been renewed).
+    pub(crate) async fn accept(&self, generation: u64) {
+        if self.rejected.load(Ordering::Acquire) {
+            let cache = self.cache.lock().await;
+            if cache.generation == generation {
+                self.rejected.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Hide a rejected identity immediately, independently of token rotation.
+    pub(crate) fn version(&self) -> Option<u64> {
+        (!self.rejected.load(Ordering::Acquire)).then(|| self.revision.load(Ordering::Acquire))
     }
 
     pub async fn resolve(&self) -> Result<Option<SecretString>, HttpError> {
@@ -267,9 +298,54 @@ impl TokenProvider {
 
     pub async fn resolve_versioned(&self) -> Result<(u64, Option<SecretString>), HttpError> {
         let mut cache = self.cache.lock().await;
-        if let Some(entry) = &cache.entry {
-            return Ok((cache.generation, entry.clone()));
+        if !self.rejected.load(Ordering::Relaxed) {
+            if let Some(entry) = &cache.entry {
+                return Ok((cache.generation, entry.clone()));
+            }
         }
+        self.fetch_into(&mut cache).await
+    }
+
+    /// Refresh the exact credential generation rejected by the server. Hold the
+    /// cache lock across both glab operations so concurrent 401s share one refresh.
+    pub(crate) async fn refresh_rejected(
+        &self,
+        generation: u64,
+    ) -> Result<Option<SecretString>, HttpError> {
+        let mut cache = self.cache.lock().await;
+        if cache.generation == generation {
+            self.rejected.store(true, Ordering::Release);
+            self.refresh_glab().await;
+        } else if let Some(current) = &cache.entry {
+            return Ok(current.clone());
+        }
+        Ok(self.fetch_into(&mut cache).await?.1)
+    }
+
+    async fn refresh_glab(&self) {
+        let from_glab = matches!(
+            &*self.source.read().unwrap_or_else(|e| e.into_inner()),
+            Some(ResolvedTokenSource::Command(name)) if name == "glab"
+        );
+        if from_glab {
+            let argv = &self.config.token_command;
+            if let Some(host) = glab_config_host(argv) {
+                let status = [
+                    argv[0].clone(),
+                    "auth".into(),
+                    "status".into(),
+                    "--hostname".into(),
+                    host.into(),
+                ];
+                let _ = run_helper(&status, self.timeout, CommandMode::GlabStatus).await;
+            }
+        }
+    }
+
+    async fn fetch_into(
+        &self,
+        cache: &mut Cache<Option<SecretString>>,
+    ) -> Result<(u64, Option<SecretString>), HttpError> {
         let resolved = self.fetch().await.inspect_err(|_| {
             self.set_source(None);
             cache.failed(&self.revision);
@@ -281,19 +357,25 @@ impl TokenProvider {
                     cache.failed(&self.revision);
                 })?;
                 self.set_source(Some(source));
-                let generation = cache.install(Some(token.clone()), false, &self.revision);
+                let same = cache.entry.as_ref().and_then(Option::as_ref) == Some(&token);
+                let changed = cache.entry.is_some() && !same;
+                let generation = cache.install(Some(token.clone()), changed, &self.revision);
+                if !same {
+                    self.rejected.store(false, Ordering::Release);
+                }
                 Ok((generation, Some(token)))
             }
             None if self.ambient_discovery => {
                 // Never cache Ok(None) for ambient providers so post-launch
-                // sign-ins (e.g. `gh auth login`) are picked up automatically.
-                cache.unavailable = true;
+                // sign-ins are picked up automatically.
+                cache.failed(&self.revision);
                 self.set_source(None);
                 Ok((cache.generation, None))
             }
             None => {
                 self.set_source(None);
-                let generation = cache.install(None, false, &self.revision);
+                let changed = cache.entry.as_ref().is_some_and(Option::is_some);
+                let generation = cache.install(None, changed, &self.revision);
                 Ok((generation, None))
             }
         }
@@ -318,7 +400,7 @@ impl TokenProvider {
             .filter(|s| !s.is_empty());
         let mut config_error = None;
         if !self.config.token_command.is_empty() {
-            match run_command(&self.config.token_command, self.timeout).await {
+            match self.run_token_command().await {
                 Ok(output) if !output.trim().is_empty() => {
                     return Ok(Some((
                         SecretString::new(output.trim()),
@@ -364,9 +446,52 @@ impl TokenProvider {
         Ok(None)
     }
 
+    async fn run_token_command(&self) -> Result<Zeroizing<String>, CommandError> {
+        let argv = &self.config.token_command;
+        let Some(host) = glab_config_host(argv) else {
+            return run_command(argv, self.timeout).await;
+        };
+        if self.ambient_discovery {
+            let get = [
+                argv[0].clone(),
+                "auth".into(),
+                "git-credential".into(),
+                "get".into(),
+            ];
+            let input = format!("protocol=https\nhost={host}\n\n");
+            match run_helper(&get, self.timeout, CommandMode::GlabCredential(&input)).await {
+                Ok(output) => {
+                    if let Some(token) = output
+                        .lines()
+                        .find_map(|line| line.strip_prefix("password=").and_then(glab_token))
+                    {
+                        return Ok(Zeroizing::new(token.to_owned()));
+                    }
+                }
+                Err(error @ CommandError::NotFound(_)) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        // Older glab versions may not implement the Git credential protocol.
+        let mut output = run_helper(argv, self.timeout, CommandMode::GlabToken).await?;
+        if glab_token(&output).is_none() {
+            output.clear();
+        }
+        Ok(output)
+    }
+
     #[cfg(unix)]
     async fn login_shell_token(&self) -> Option<(SecretString, ResolvedTokenSource)> {
-        let wanted = self.config.token_env.clone();
+        // Both built-in accounts share one shell invocation, including across
+        // config reloads. Keep supporting additional requested variables.
+        let mut wanted = self.config.token_env.clone();
+        for kind in perch_core::ForgeKind::ALL {
+            if let Some(cli) = kind.cli_auth() {
+                wanted.extend(cli.token_env.map(String::from));
+            }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
         #[cfg(test)]
         if let Some((shell, env)) = self.test_login_shell.clone() {
             let cached = self
@@ -387,16 +512,19 @@ impl TokenProvider {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(wanted.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+            .or_default()
             .clone();
-        let cached = cell
-            .get_or_init(|| async move {
-                tokio::task::spawn_blocking(move || read_login_shell_env(&wanted))
-                    .await
-                    .unwrap_or_default()
+        if cell.get().is_none() {
+            let snapshot = cell.clone();
+            // Own initialization on the blocking thread. Cancelling the caller
+            // must not abandon a still-running shell and start a second one.
+            tokio::task::spawn_blocking(move || {
+                snapshot.get_or_init(|| read_login_shell_env(&wanted));
             })
-            .await;
-        self.match_login_shell_token(cached)
+            .await
+            .ok()?;
+        }
+        self.match_login_shell_token(cell.get()?)
     }
 
     #[cfg(unix)]
@@ -500,9 +628,18 @@ impl AccessHeaderProvider {
     }
 
     pub async fn headers_versioned(&self) -> Result<(u64, AccessHeaders), HttpError> {
+        self.headers_after_rejection(None).await
+    }
+
+    pub(crate) async fn headers_after_rejection(
+        &self,
+        rejected: Option<u64>,
+    ) -> Result<(u64, AccessHeaders), HttpError> {
         let mut cache = self.cache.lock().await;
         if let Some((loaded, headers)) = &cache.entry {
-            if loaded.elapsed() < Duration::from_secs(self.config.ttl_secs) {
+            if rejected != Some(cache.generation)
+                && loaded.elapsed() < Duration::from_secs(self.config.ttl_secs)
+            {
                 return Ok((cache.generation, headers.clone()));
             }
         }
@@ -694,12 +831,35 @@ impl Drop for CommandGroup {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CommandMode<'a> {
+    Normal,
+    GlabToken,
+    GlabCredential(&'a str),
+    GlabStatus,
+}
+
 async fn run_command(
     argv: &[String],
     timeout: Duration,
 ) -> Result<Zeroizing<String>, CommandError> {
+    run_helper(argv, timeout, CommandMode::Normal).await
+}
+
+async fn run_helper(
+    argv: &[String],
+    timeout: Duration,
+    mode: CommandMode<'_>,
+) -> Result<Zeroizing<String>, CommandError> {
     let path_env = std::env::var_os("PATH");
-    run_command_with_path(argv, timeout, path_env.as_deref(), &extra_install_dirs()).await
+    run_command_with_path(
+        argv,
+        timeout,
+        path_env.as_deref(),
+        &extra_install_dirs(),
+        mode,
+    )
+    .await
 }
 
 async fn run_command_with_path(
@@ -707,6 +867,7 @@ async fn run_command_with_path(
     timeout: Duration,
     path_env: Option<&OsStr>,
     extra_dirs: &[PathBuf],
+    mode: CommandMode<'_>,
 ) -> Result<Zeroizing<String>, CommandError> {
     let (program, args) = argv
         .split_first()
@@ -716,13 +877,47 @@ async fn run_command_with_path(
     if let Some(child_path) = augmented_path(path_env, extra_dirs) {
         cmd.env("PATH", child_path);
     }
+    let stored_glab = !matches!(mode, CommandMode::Normal);
+    if command_label(argv) == "glab" {
+        // Deprecated prompt flags can make glab print warnings alongside the token.
+        cmd.env_remove("NO_PROMPT").env_remove("PROMPT_DISABLED");
+    }
+    if stored_glab {
+        // Even a signed-out `glab config get` can send usage telemetry.
+        cmd.env("GLAB_SEND_TELEMETRY", "false")
+            .env("GLAB_ENABLE_CI_AUTOLOGIN", "false");
+        for name in [
+            "GITLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "OAUTH_TOKEN",
+            "GITLAB_HOST",
+            "GITLAB_API_HOST",
+            "GITLAB_REPO",
+        ] {
+            cmd.env_remove(name);
+        }
+    }
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
+        .env("GLAB_NO_PROMPT", "1")
+        .env("GLAB_CHECK_UPDATE", "false")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(if matches!(mode, CommandMode::GlabCredential(_)) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(if matches!(mode, CommandMode::GlabStatus) {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if stored_glab {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -739,14 +934,25 @@ async fn run_command_with_path(
     // Keep ownership of the leader until its pipes reach EOF. Its PID cannot be
     // recycled while the group guard is armed, even if a descendant holds a pipe
     // open after the leader exits. On cancellation the guard drops before child.
-    let mut stdout = child.stdout.take().expect("piped credential stdout");
-    let mut stderr = child.stderr.take().expect("piped credential stderr");
+
+    async fn read_pipe(
+        pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes).await?;
+        }
+        Ok(bytes)
+    }
+
     let capture = async {
-        let mut output = Vec::new();
-        let mut diagnostic = Vec::new();
-        tokio::try_join!(
-            stdout.read_to_end(&mut output),
-            stderr.read_to_end(&mut diagnostic)
+        if let CommandMode::GlabCredential(input) = mode {
+            let mut stdin = child.stdin.take().expect("piped glab stdin");
+            stdin.write_all(input.as_bytes()).await?;
+        }
+        let (output, diagnostic) = tokio::try_join!(
+            read_pipe(child.stdout.take()),
+            read_pipe(child.stderr.take())
         )?;
         let status = child.wait().await?;
         #[cfg(unix)]
@@ -766,7 +972,7 @@ async fn run_command_with_path(
             CommandError::Unavailable
         })?
         .map_err(|e| CommandError::Config(format!("wait for credential command {program}: {e}")))?;
-    if !output.status.success() || !output.stderr.is_empty() {
+    if !stored_glab && (!output.status.success() || !output.stderr.is_empty()) {
         // Helpers sometimes echo credentials in diagnostics. Only surface known
         // diagnostic phrases; stdout and arbitrary stderr must stay private.
         let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
@@ -1355,6 +1561,7 @@ mod tests {
             Duration::from_secs(3),
             Some(bare),
             &extra,
+            CommandMode::Normal,
         )
         .await
         .unwrap();

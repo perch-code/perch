@@ -2509,7 +2509,7 @@ fn named_commit<'c>(written: &str, commits: &'c [String]) -> Option<&'c str> {
 /// when the address is to one of its comments.
 fn issue_address(url: &str, repo: Option<&perch_core::RepoKey>) -> Option<String> {
     let (host, rest) = url.strip_prefix("https://")?.split_once('/')?;
-    if !perch_forge::web::is_unconfigured_public_host(host)
+    if !perch_forge::web::default_public_host().eq_ignore_ascii_case(host)
         && !repo.is_some_and(|r| r.host().eq_ignore_ascii_case(host))
     {
         return None;

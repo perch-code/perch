@@ -10,11 +10,21 @@ use perch_forge::{preview::Target, ForgeCapabilities, ForgeSummary, GitRemoteUrl
 /// The web dialect and mount belonging to each configured account. Older
 /// engines only report GitHub hostnames, which imply an unmounted GitHub site.
 #[derive(Default)]
-pub struct ForgeHosts(Vec<(ForgeKind, GitRemoteUrls, bool)>);
+pub struct ForgeHosts {
+    sites: Vec<(ForgeKind, GitRemoteUrls, bool)>,
+    public_gitlab_has_auth: bool,
+}
 
 impl ForgeHosts {
     pub fn configured(github: &[String], forges: &[ForgeSummary]) -> Self {
-        let mut sites = Self::default();
+        let mut sites = Self {
+            public_gitlab_has_auth: forges.iter().any(|f| {
+                f.host == perch_core::GITLAB_COM
+                    && f.kind == ForgeKind::GitLab
+                    && !matches!(f.auth_status, perch_forge::ForgeAuthStatus::Unconfigured)
+            }),
+            ..Self::default()
+        };
         for forge in forges {
             let allows_nested = forge
                 .capabilities
@@ -33,7 +43,7 @@ impl ForgeHosts {
             .chain(github.iter().map(String::as_str))
         {
             if !sites
-                .0
+                .sites
                 .iter()
                 .any(|(_, endpoint, _)| endpoint.host().eq_ignore_ascii_case(host))
             {
@@ -68,14 +78,14 @@ impl ForgeHosts {
         allows_nested_paths: bool,
     ) {
         if let Some(endpoint) = GitRemoteUrls::new(host, mount, None, None) {
-            self.0.push((kind, endpoint, allows_nested_paths));
+            self.sites.push((kind, endpoint, allows_nested_paths));
         }
     }
 
     /// Configured hosts and whether each accepts nested repository paths.
     pub fn host_specs(&self) -> Vec<HostSpec> {
         let mut specs: Vec<HostSpec> = Vec::new();
-        for (_, endpoint, allows_nested) in &self.0 {
+        for (_, endpoint, allows_nested) in &self.sites {
             if let Some(existing) = specs
                 .iter_mut()
                 .find(|spec| spec.host.eq_ignore_ascii_case(endpoint.host()))
@@ -92,7 +102,7 @@ impl ForgeHosts {
     /// Distinct dialects or canonical authorities tied at that mount are ambiguous.
     fn endpoint(&self, url: &url::Url) -> Option<(ForgeKind, &GitRemoteUrls)> {
         let matches = || {
-            self.0.iter().filter_map(|(kind, endpoint, _)| {
+            self.sites.iter().filter_map(|(kind, endpoint, _)| {
                 Some((*kind, endpoint, endpoint.web_path(url)?.len()))
             })
         };
@@ -111,7 +121,7 @@ impl ForgeHosts {
             .host_specs()
             .into_iter()
             .filter(|spec| {
-                self.0.iter().any(|(kind, endpoint, _)| {
+                self.sites.iter().any(|(kind, endpoint, _)| {
                     kind.descriptor().change_request_sigil == "!"
                         && endpoint.host().eq_ignore_ascii_case(&spec.host)
                 })
@@ -122,18 +132,26 @@ impl ForgeHosts {
         }
         match perch_core::parse_user_repo_input(path, &lab_hosts) {
             Ok(key) => Some(key),
-            Err(err) if lab_hosts.len() == 1 => {
+            Err(err) => {
+                // A signed-out built-in gitlab.com still accepts qualified links.
+                // Keep hostless references on a sole self-managed instance.
+                let mut candidates = lab_hosts.iter().filter(|spec| {
+                    lab_hosts.len() == 1
+                        || spec.host != perch_core::GITLAB_COM
+                        || self.public_gitlab_has_auth
+                });
+                let host = &candidates.next()?.host;
+                if candidates.next().is_some() {
+                    return None;
+                }
                 let first = path.split('/').next()?;
                 let hostless = !first.contains(['.', ':', '['])
                     && matches!(
                         err,
                         RepoInputError::HostRequired(_) | RepoInputError::UnconfiguredHost(_)
                     );
-                hostless
-                    .then(|| RepoKey::new(&lab_hosts[0].host, path).ok())
-                    .flatten()
+                hostless.then(|| RepoKey::new(host, path).ok()).flatten()
             }
-            Err(_) => None,
         }
     }
 
@@ -307,8 +325,14 @@ mod tests {
         assert_eq!(parse("#0", none), None);
         assert_eq!(parse("slatedb#57", none), None, "not owner/repo");
         assert_eq!(parse("a/b/c#57", none), None);
-        assert_eq!(parse("group/project!42", none), None);
-        assert_eq!(parse("org/sub/repo!42", none), None);
+        assert_eq!(
+            parse("group/project!42", none),
+            named("gitlab.com/group/project", 42, Some(ItemKind::PullRequest))
+        );
+        assert_eq!(
+            parse("org/sub/repo!42", none),
+            named("gitlab.com/org/sub/repo", 42, Some(ItemKind::PullRequest))
+        );
         let mut with_lab = ForgeHosts::configured(&[], &[]);
         with_lab.add(ForgeKind::GitLab, "gitlab.example", None);
         assert_eq!(
@@ -339,6 +363,8 @@ mod tests {
                 Some(ItemKind::PullRequest)
             )
         );
+        with_lab.public_gitlab_has_auth = true;
+        assert_eq!(parse("group/project!42", &with_lab), None);
         let mut two_labs = ForgeHosts::configured(&[], &[]);
         two_labs.add(ForgeKind::GitLab, "gitlab.example", None);
         two_labs.add(ForgeKind::GitLab, "lab2.example", None);

@@ -1156,6 +1156,7 @@ pub fn is_hard_scrubbed_env(name: &str) -> bool {
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "GITLAB_TOKEN",
+        "GITLAB_ACCESS_TOKEN",
         "PERCH_GIT_TOKEN",
     ];
     let upper = name.to_ascii_uppercase();

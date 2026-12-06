@@ -76,7 +76,7 @@ pub enum RepoSource {
     Remote(RepoKey, Option<ForgeId>),
 }
 
-/// Parse a path or public GitHub repository with the built-in configuration.
+/// Parse a path or public forge repository with the built-in configuration.
 #[cfg(test)]
 pub fn repo_source(typed: &str) -> Result<RepoSource, String> {
     repo_source_for(
@@ -258,7 +258,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_is_typed_is_a_path_or_a_repository_on_github() {
+    fn built_in_repository_sources_accept_public_forges_and_local_paths() {
         let named = |typed: &str| match repo_source(typed) {
             Ok(RepoSource::Remote(id, _)) => id.display_name().to_owned(),
             other => panic!("{typed}: {other:?}"),
@@ -274,6 +274,13 @@ mod tests {
             assert_eq!(named(typed), "acme/widgets");
         }
         assert_eq!(named("a-b/c.d_e"), "a-b/c.d_e");
+        for typed in [
+            "gitlab.com/group/sub/repo",
+            "https://gitlab.com/group/sub/repo",
+            "git@gitlab.com:group/sub/repo.git",
+        ] {
+            assert_eq!(named(typed), "gitlab.com/group/sub/repo");
+        }
         for typed in ["/srv/widgets", "~/code/widgets", "~"] {
             assert_eq!(repo_source(typed), Ok(RepoSource::Path(typed.to_string())));
         }
@@ -290,10 +297,23 @@ mod tests {
             "acme/$(id)",
             "~code/widgets",
             "~alice",
-            "https://gitlab.com/acme/widgets",
+            "https://unknown.example/acme/widgets",
             "code/perch;rm",
         ] {
             assert!(repo_source(typed).is_err(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn nested_public_gitlab_remotes_resolve_before_an_adapter_is_available() {
+        let registry = ForgeRegistry::new();
+        let key = RepoKey::new(perch_core::GITLAB_COM, "group/sub/repo").unwrap();
+        for url in [
+            "https://gitlab.com/group/sub/repo.git",
+            "ssh://git@gitlab.com/group/sub/repo.git",
+            "git@gitlab.com:group/sub/repo.git",
+        ] {
+            assert_eq!(remote_key(&registry, url).as_ref(), Some(&key));
         }
     }
 
@@ -560,6 +580,38 @@ web_base_path = "/dev"
             "the name is still the root's, as it was before the scan"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_gitlab_checkout_resolves_without_configuring_an_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        git(
+            tmp.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@gitlab.com:group/sub/repo.git",
+            ],
+        );
+        let mut config = Config {
+            repo: vec![roots_only(tmp.path())],
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        resolve(
+            &mut config,
+            &mut warnings,
+            &Git::new(None),
+            &perch_forges::default_drivers(),
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            config.declared(),
+            [RepoKey::new("gitlab.com", "group/sub/repo").unwrap()]
+        );
     }
 
     #[tokio::test]

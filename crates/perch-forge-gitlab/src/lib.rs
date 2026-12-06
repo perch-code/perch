@@ -132,6 +132,11 @@ impl GitLabForge {
         });
         let http = HttpClient::new(config, auth, &[&urls.web_base(), &api_base, &graphql])?
             .restrict_to_base_paths();
+        let http = if config.connection.ambient_discovery {
+            http.require_auth()
+        } else {
+            http
+        };
         Ok(Self {
             id: config.id.clone(),
             urls,

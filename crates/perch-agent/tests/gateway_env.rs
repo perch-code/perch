@@ -16,6 +16,7 @@ fn env_passthrough_allows_gateway_tokens_but_never_forge_tokens() {
         // Even if someone lists a forge token, it stays unconditionally scrubbed.
         "GITHUB_TOKEN".to_string(),
         "GITLAB_TOKEN".to_string(),
+        "GITLAB_ACCESS_TOKEN".to_string(),
         "PERCH_GIT_TOKEN".to_string(),
     ];
 
@@ -53,6 +54,7 @@ fn env_passthrough_allows_gateway_tokens_but_never_forge_tokens() {
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "GITLAB_TOKEN",
+        "GITLAB_ACCESS_TOKEN",
         "PERCH_GIT_TOKEN",
     ] {
         assert!(is_hard_scrubbed_env(tok));

@@ -273,7 +273,7 @@ impl HttpClient {
     /// The committed identity of the token and access headers for this client.
     pub fn credential_version(&self) -> Option<CredentialVersion> {
         Some(CredentialVersion {
-            token: self.tokens.version(),
+            token: self.tokens.version()?,
             access: self.access.as_ref().map(|access| access.version()),
         })
     }
@@ -674,7 +674,8 @@ impl HttpClient {
             // account. A GET replay or an expiring access command can switch
             // identities before this request is sent.
             if matches!(req.method, Method::GET | Method::HEAD)
-                && self.credential_version() != validator_credentials
+                && (validator_credentials.is_none()
+                    || self.credential_version() != validator_credentials)
             {
                 headers.remove(http::header::IF_NONE_MATCH);
                 headers.remove(http::header::IF_MODIFIED_SINCE);
@@ -757,30 +758,39 @@ impl HttpClient {
             }
             if status == StatusCode::UNAUTHORIZED {
                 let mut changed = false;
+                let used_token = sent_token.is_some();
                 if let Some((generation, old_token)) = sent_token {
-                    self.tokens.invalidate(generation).await;
                     if !refreshed_token {
                         refreshed_token = true;
                         changed = self
                             .tokens
-                            .resolve()
+                            .refresh_rejected(generation)
                             .await?
                             .is_some_and(|new| new != old_token);
+                    } else {
+                        self.tokens.invalidate(generation).await;
                     }
                 }
                 if let (Some(access), Some((generation, old_headers))) = (&self.access, sent_access)
                 {
-                    access.invalidate(generation).await;
+                    // A rejected token already hides the verified viewer. Access-only
+                    // connections must independently revoke theirs on a 401.
+                    if !used_token {
+                        access.invalidate(generation).await;
+                    }
                     if !refreshed_access {
                         refreshed_access = true;
-                        changed |= !crate::auth::same_access_headers(
-                            &access.headers().await?,
-                            &old_headers,
-                        );
+                        let (_, refreshed) =
+                            access.headers_after_rejection(Some(generation)).await?;
+                        changed |= !crate::auth::same_access_headers(&refreshed, &old_headers);
                     }
                 }
                 if changed {
                     continue;
+                }
+            } else if !req.media && (status.is_success() || status == StatusCode::NOT_MODIFIED) {
+                if let Some((generation, _)) = sent_token {
+                    self.tokens.accept(generation).await;
                 }
             }
             if retryable

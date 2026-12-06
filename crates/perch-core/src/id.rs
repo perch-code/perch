@@ -24,6 +24,9 @@ pub const LOCAL_HOST: &str = "local";
 /// Default public GitHub host.
 pub const GITHUB_COM: &str = "github.com";
 
+/// Default public GitLab host.
+pub const GITLAB_COM: &str = "gitlab.com";
+
 /// Characters kept literal in filesystem slugs; everything else (including
 /// `/`, `_`, `%`, `:`, and whitespace) is percent-encoded so distinct keys
 /// never collide on disk.
@@ -95,6 +98,22 @@ pub struct ForgeDescriptor {
     pub request_changes_requires_body: bool,
 }
 
+/// CLI credential sources used by the resolver and presented in Settings.
+#[derive(Debug, Clone, Copy)]
+pub struct ForgeCliAuth {
+    pub public_host: &'static str,
+    pub token_env: [&'static str; 2],
+    /// Command prefix; the instance hostname is its final argument.
+    pub token_command: &'static [&'static str],
+    discover_on_self_managed: bool,
+}
+
+impl ForgeCliAuth {
+    pub fn discovers_host(self, host: &str) -> bool {
+        self.discover_on_self_managed || self.public_host.eq_ignore_ascii_case(host)
+    }
+}
+
 impl ForgeKind {
     pub const ALL: &'static [Self] = &[
         Self::GitHub,
@@ -110,6 +129,24 @@ impl ForgeKind {
         Self::BitbucketCloud,
         Self::BitbucketDataCenter,
     ];
+
+    pub const fn cli_auth(self) -> Option<ForgeCliAuth> {
+        match self {
+            Self::GitHub => Some(ForgeCliAuth {
+                public_host: GITHUB_COM,
+                token_env: ["GITHUB_TOKEN", "GH_TOKEN"],
+                token_command: &["gh", "auth", "token", "--hostname"],
+                discover_on_self_managed: false,
+            }),
+            Self::GitLab => Some(ForgeCliAuth {
+                public_host: GITLAB_COM,
+                token_env: ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN"],
+                token_command: &["glab", "config", "get", "token", "--host"],
+                discover_on_self_managed: true,
+            }),
+            _ => None,
+        }
+    }
 
     pub const fn is_selectable(self) -> bool {
         !matches!(self, Self::Local)

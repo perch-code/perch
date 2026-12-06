@@ -160,8 +160,8 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
 
     let drivers = perch_forges::default_drivers();
     let (registry, mut summaries) = build_registry(&config, &drivers);
-    assert_eq!(registry.len(), 4);
-    assert_eq!(summaries.len(), 4);
+    assert_eq!(registry.len(), 5);
+    assert_eq!(summaries.len(), 5);
 
     // 1. All four accounts authenticate independently in one session.
     let (gh_forge, gh_key) = forge_for_repo_identity(&registry, &config, "acme/service").unwrap();
@@ -227,7 +227,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     };
     summaries.push(failed.clone());
     let probed = perch_engine::forges::probe_forge_summaries(&registry, summaries).await;
-    assert_eq!(probed.len(), 5);
+    assert_eq!(probed.len(), 6);
     assert_eq!(probed.last(), Some(&failed));
     assert!(probed.iter().any(|s| s.host == "enterprise.example"
         && s.auth_status

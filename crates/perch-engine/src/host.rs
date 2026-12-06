@@ -1,4 +1,4 @@
-//! What a host lacks for its engine to do its work: a GitHub token, git, a
+//! What a host lacks for its engine to do its work: a forge token, git, a
 //! repository on the host, the agent CLIs, on Linux the tools Claude Code's
 //! sandbox needs, and a logind that leaves the engine running when the ssh
 //! session that started it ends. Only an engine under `perchd serve` looks,
@@ -48,7 +48,7 @@ pub const GEMINI_SANDBOX_OFF: &str = "Not needed: Gemini's sandbox is off ([agen
 /// One thing the host has or lacks.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HostCheck {
-    /// What is looked for, as Settings names it: "git", "GitHub token".
+    /// What is looked for, as Settings names it: "git", "Forge token".
     pub what: String,
     pub ok: bool,
     /// Whether the engine can't do its work without it. A required check
@@ -78,17 +78,16 @@ pub fn needs_setup(checks: &[HostCheck]) -> bool {
 /// that runs out is taken as missing.
 const LOOK: Duration = Duration::from_secs(10);
 
-/// Ambient token discovery may probe `gh` and fall back to an interactive
-/// login shell (`SHELL_WAIT`), so give it slightly longer than `LOOK`.
-const TOKEN_LOOK: Duration = Duration::from_secs(16);
+/// Allow for both glab credential commands and a login-shell fallback.
+const TOKEN_LOOK: Duration = Duration::from_secs(26);
 
 /// What a look at the host found, for [`checks`] to weigh.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Found {
-    /// Where the GitHub token came from, `gh auth token` say, or `None`
+    /// The forge and source of its token, or `None`
     /// with none. Never the token.
     pub token: Option<String>,
-    /// All accounts use their own provider credentials.
+    /// Provider-managed credentials can satisfy setup without a public token.
     pub provider_handles_auth: bool,
     /// The first line `git --version` printed, when git ran.
     pub git: Option<String>,
@@ -246,21 +245,23 @@ pub(crate) fn checks(found: &Found) -> Vec<HostCheck> {
 
     if !found.provider_handles_auth {
         checks.push(match &found.token {
-        Some(source) => HostCheck {
-            what: "GitHub token".into(),
-            ok: true,
-            required: true,
-            detail: format!("From {source}."),
-            fix: None,
-        },
-        None => HostCheck {
-            what: "GitHub token".into(),
-            ok: false,
-            required: true,
-            detail: "No GitHub token: GITHUB_TOKEN and GH_TOKEN are unset, in the engine's environment and the login shell's, `gh auth token` gives none and config.toml sets no token.".into(),
-            fix: Some("gh auth login".into()),
-        },
-    });
+            Some(source) => HostCheck {
+                what: "Forge token".into(),
+                ok: true,
+                required: true,
+                detail: format!("{source}."),
+                fix: None,
+            },
+            None => HostCheck {
+                what: "Forge token".into(),
+                ok: false,
+                required: true,
+                detail:
+                    "Run `gh auth login` for GitHub or `glab auth login` for GitLab on this host."
+                        .into(),
+                fix: None,
+            },
+        });
     }
 
     checks.push(match &found.git {
@@ -581,7 +582,7 @@ pub(crate) async fn ask_logind(loginctl: &OsStr, user: &str) -> Option<Logind> {
 
 /// Look at the host for what `config`, whose agents discovery has found,
 /// needs of it. `token` says where the token came from, or that there is
-/// none, as the engine resolves it: it may run `gh`, so it runs off the
+/// none, as the engine resolves it: it may run `gh` or `glab`, so it runs off the
 /// runtime's threads.
 pub async fn look<F, Fut>(
     config: &Config,
@@ -798,7 +799,7 @@ mod tests {
 
     fn all_there() -> Found {
         Found {
-            token: Some("gh auth token".into()),
+            token: Some("GitLab token from glab".into()),
             provider_handles_auth: false,
             git: Some("git version 2.43.0".into()),
             repos: vec![RepoRoot {
@@ -835,22 +836,17 @@ mod tests {
 
     #[tokio::test]
     async fn mounted_gitlab_checkout_uses_its_account_and_clone_destination() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("missing checkout");
         let config=Config::parse(&format!("[forge.providers.lab]\nkind='gitlab'\nhost='code.example:8443'\nweb_base_path='/tools/lab'\ngit_protocol='https'\n[[repo]]\nforge='lab'\npath='Team/Sub/Project'\nroot={root:?}")).unwrap();
-        let invoked = Arc::new(AtomicBool::new(false));
-        let seen = invoked.clone();
-        let checks = look(&config, &perch_forges::default_drivers(), move || {
-            seen.store(true, Ordering::Relaxed);
+        let invoked = std::sync::atomic::AtomicBool::new(false);
+        let checks = look(&config, &perch_forges::default_drivers(), || {
+            invoked.store(true, Ordering::Relaxed);
             async { None }
         })
         .await;
         assert!(!invoked.load(Ordering::Relaxed));
-        assert!(!checks.iter().any(|c| c.what == "GitHub token"));
+        assert!(!checks.iter().any(|c| c.what == "Forge token"));
         let expected = format!(
             "git clone https://code.example:8443/tools/lab/Team/Sub/Project.git '{}'",
             root.display()
@@ -865,12 +861,11 @@ mod tests {
     fn provider_managed_credentials_satisfy_the_host_token_requirement() {
         let found = Found {
             provider_handles_auth: true,
-            token: None,
             ..all_there()
         };
         let checks = checks(&found);
         assert!(!needs_setup(&checks));
-        assert!(!checks.iter().any(|check| check.what == "GitHub token"));
+        assert!(!checks.iter().any(|check| check.what == "Forge token"));
     }
 
     #[test]
@@ -881,7 +876,7 @@ mod tests {
         assert_eq!(
             whats,
             [
-                "GitHub token",
+                "Forge token",
                 "git",
                 "Repositories",
                 "Claude Code",
@@ -891,7 +886,10 @@ mod tests {
                 "logind"
             ]
         );
-        assert_eq!(named(&checks, "GitHub token").detail, "From gh auth token.");
+        assert_eq!(
+            named(&checks, "Forge token").detail,
+            "GitLab token from glab."
+        );
         // A missing agy is said, with nothing to install it by, and is
         // not required beside the others.
         let agy = named(&checks, "agy (Gemini)");
@@ -914,9 +912,9 @@ mod tests {
         };
         let checks = checks(&found);
         assert!(needs_setup(&checks));
-        let token = named(&checks, "GitHub token");
+        let token = named(&checks, "Forge token");
         assert!(token.blocks());
-        assert_eq!(token.fix.as_deref(), Some("gh auth login"));
+        assert!(token.detail.contains("gh auth login") && token.detail.contains("glab auth login"));
         assert_eq!(
             named(&checks, "git").fix.as_deref(),
             Some("sudo dnf install -y git")

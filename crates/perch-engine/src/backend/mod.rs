@@ -2179,13 +2179,7 @@ impl EngineLink {
     }
 }
 
-/// What goes under "No GitHub token found" in the app's empty state,
-/// which lists the ways of giving Perch one beneath it, each with where
-/// it goes. "Set GITHUB_TOKEN" alone is not one: typed into a terminal
-/// it reaches nothing already running, and an app opened from the Finder
-/// or the Dock sees only what a shell startup file exports, at its next
-/// start.
-const NO_TOKEN: &str = "Sign in with the GitHub CLI or configure credentials for a forge account.";
+const NO_TOKEN: &str = "Sign in with gh or glab, or configure a forge account in Settings.";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
@@ -7737,6 +7731,12 @@ fn apply_test_public_github(
         && drivers.is_ambient_public(forge_cfg)
         && forge_cfg.connection.api_url.is_none()
     {
+        if forge_cfg.connection.kind == perch_core::ForgeKind::GitLab {
+            // The GitHub fixture never reads a developer's real GitLab credentials.
+            forge_cfg.connection.auth = Default::default();
+            forge_cfg.connection.login_shell_fallback = false;
+            return;
+        }
         forge_cfg.connection.api_url = Some(override_cfg.base_url.clone());
         forge_cfg.connection.graphql_url = Some(format!(
             "{}/graphql",
@@ -8270,7 +8270,10 @@ impl Ctx {
                     let newly_connected =
                         state.finish_probe(generation, forge.id(), &result, &ctx.events);
                     if let Some(status) = notification_poll::probe_failure(&state.registry) {
-                        if !state.inbox_authenticated() {
+                        let waiting_for_sibling = state.probes.iter().any(|(id, probe)| {
+                            id != forge.id() && matches!(probe, ViewerProbeState::InFlight)
+                        });
+                        if !waiting_for_sibling && !state.inbox_authenticated() {
                             ctx.send_status(status);
                         }
                     } else if matches!(
@@ -8363,28 +8366,37 @@ impl Ctx {
         };
         let generation = watch.begin();
         let config = self.config();
-        let ambient_forge = {
+        let ambient_forges = {
             let state = self.forges.read().unwrap_or_else(|p| p.into_inner());
-            let resolved = config.resolved_forges();
-            resolved.into_iter().find_map(|f| {
-                if self.drivers.is_ambient_public(&f) {
-                    state.registry.by_id(&f.id)
-                } else {
-                    None
-                }
-            })
+            config
+                .resolved_forges()
+                .into_iter()
+                .filter(|f| self.drivers.is_ambient_public(f))
+                .filter_map(|f| state.registry.by_id(&f.id))
+                .collect::<Vec<_>>()
         };
         let events = self.events.clone();
         let drivers = self.drivers.clone();
         tokio::spawn(async move {
-            let token = move || {
-                let forge = ambient_forge.clone();
-                async move {
-                    let forge = forge?;
-                    let creds = forge.git_http_credentials().await.ok()?;
-                    creds.token?;
-                    forge.credential_source()
+            let token = move || async move {
+                // One slow or missing CLI must not hide another signed-in account.
+                let mut lookups = tokio::task::JoinSet::new();
+                for forge in ambient_forges {
+                    lookups.spawn(async move {
+                        forge.git_http_credentials().await.ok()?.token?;
+                        let source = forge.credential_source()?;
+                        Some(format!(
+                            "{} token from {source}",
+                            forge.kind().display_name()
+                        ))
+                    });
                 }
+                while let Some(result) = lookups.join_next().await {
+                    if let Ok(Some(source)) = result {
+                        return Some(source);
+                    }
+                }
+                None
             };
             let checks = crate::host::look(&config, &drivers, token).await;
             if let Some(checks) = watch.land(generation, checks) {
@@ -27560,6 +27572,117 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gitlab_cli_login_is_picked_up_by_the_next_inbox_poll() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for host in ["gitlab.com", "gitlab.corp.example"] {
+            let dir = tempfile::tempdir().unwrap();
+            let helper = dir.path().join("glab");
+            std::fs::write(
+                &helper,
+                r#"#!/bin/sh
+[ "$1" = config ] && cat "$(dirname "$0")/token"
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let config = if host == "gitlab.com" {
+                Config::default()
+            } else {
+                Config::parse(&format!(
+                    "[forge.providers.gitlab]\nkind='gitlab'\nhost='{host}'"
+                ))
+                .unwrap()
+            };
+            let (base, requests) = serve_by_path(move |path| {
+                if path.contains("/todos?") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"[{{"id":1,"action_name":"review_requested","target_type":"MergeRequest","target_url":"https://{host}/org/sub/app/-/merge_requests/9","state":"pending","project":{{"id":3,"path_with_namespace":"org/sub/app"}},"target":{{"iid":9,"title":"Review me"}}}}]"#
+                        ),
+                    )
+                } else if path.ends_with("/user") {
+                    ("200 OK", r#"{"username":"reviewer"}"#.into())
+                } else {
+                    ("404 Not Found", "{}".into())
+                }
+            });
+            let (mut ctx, events) = ctx(dir.path(), &base, &[]);
+            let (registry, summaries) = crate::forges::rebuild_registry_with(
+                &config,
+                &ctx.drivers,
+                &Default::default(),
+                false,
+                |forge| {
+                    forge.connection.api_url = Some(base.clone());
+                    forge.connection.graphql_url = Some(format!("{base}/graphql"));
+                    forge.connection.login_shell_fallback = false;
+                    forge.connection.auth.token_env.clear();
+                    if forge.id.as_str() == "gitlab" {
+                        assert!(forge.connection.ambient_discovery);
+                        forge.connection.auth.token_command[0] = helper.display().to_string();
+                    } else {
+                        forge.connection.auth.token_command.clear();
+                    }
+                },
+            );
+            assert!(summaries
+                .iter()
+                .all(|s| s.auth_status == perch_forge::ForgeAuthStatus::Unconfigured));
+            let lab = registry.by_host(host).unwrap();
+            assert_eq!(
+                crate::forges::probe_viewer(lab.as_ref()).await.status,
+                perch_forge::ForgeAuthStatus::Unconfigured
+            );
+            *ctx.config.write().unwrap() = Arc::new(config);
+            ctx.forges.write().unwrap().registry = Arc::new(registry);
+            ctx.host = Some(Default::default());
+            let poll = || notification_poll::poll(&ctx, NotificationPollMode::Conditional, false);
+            assert!(!poll().await.completed);
+            assert!(matches!(ctx.status(), Some(Status::NoToken { .. })));
+            assert!(requests.lock().unwrap().is_empty());
+            let _ = statuses(&events);
+
+            std::fs::write(dir.path().join("token"), "glpat-test").unwrap();
+            for schedule in ctx.forges.write().unwrap().inbox_schedule.values_mut() {
+                schedule.elapse(Duration::from_secs(3600));
+            }
+            assert!(poll().await.completed);
+            assert!(matches!(ctx.status(), Some(Status::Idle { .. })));
+            assert!(ctx
+                .notifications
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|row| row.subject.title == "Review me"));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while ctx.forges().verified_login(lab.id()) != Some("reviewer") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if host == "gitlab.com" {
+                    let watch = ctx.host.as_ref().unwrap();
+                    loop {
+                        if let Some(checks) = watch.last() {
+                            assert!(checks
+                                .iter()
+                                .any(|c| c.ok && c.detail == "GitLab token from glab."));
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!statuses(&events)
+                .iter()
+                .any(|s| matches!(s, Status::NoToken { .. })));
+        }
+    }
+
     #[tokio::test]
     async fn a_rate_limited_inbox_waits_while_a_healthy_provider_polls_again() {
         let temp = tempfile::tempdir().unwrap();
@@ -27623,7 +27746,18 @@ mod tests {
         );
         assert_eq!(ctx.forges().verified_login(source.id()), Some("me"));
         assert!(matches!(ctx.status(), Some(Status::RateLimited { .. })));
-        assert!(notification_poll::current_delay(&ctx).unwrap() > Duration::from_secs(3500));
+        // GitLab can still discover a new CLI login while GitHub is rate-limited.
+        assert!(
+            notification_poll::current_delay(&ctx).unwrap()
+                <= Duration::from_secs(ctx.config().poll_interval_secs.max(30))
+        );
+        ctx.forges
+            .write()
+            .unwrap()
+            .inbox_schedule
+            .get_mut(&perch_core::ForgeId::new("gitlab").unwrap())
+            .unwrap()
+            .elapse(Duration::from_secs(3600));
         assert!(
             !refresh(&ctx, NotificationPollMode::Conditional)
                 .await
@@ -37619,15 +37753,28 @@ read eof || true
                 _ => None,
             })
             .expect("expected initial forge summaries");
-        assert_eq!(initial.len(), 1);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[1].host, "gitlab.com");
         assert_eq!(initial[0].host, "github.com");
         assert!(initial[0]
             .capabilities
             .contains(ForgeCapabilities::REACTIONS));
         assert_eq!(initial[0].auth_status, ForgeAuthStatus::Unconfigured);
 
-        let Event::Forges(probed) = received.recv_timeout(Duration::from_secs(10)).unwrap() else {
-            panic!("expected live viewer probe");
+        // Both probes publish independently. Wait for the authenticated GitHub
+        // viewer and the confirmed empty GitLab capability set in either order.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let probed = loop {
+            if let Event::Forges(snapshot) = received
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap()
+            {
+                if snapshot.summaries[0].viewer_identity.is_some()
+                    && snapshot.summaries[1].capabilities.is_empty()
+                {
+                    break snapshot;
+                }
+            }
         };
         assert_eq!(
             probed.summaries[0].auth_status,
@@ -37728,18 +37875,18 @@ read eof || true
             .try_iter()
             .any(|event| matches!(event, Event::Forges(_))));
         post_issue_comment(&ctx, &item.id, 7, "Looks good").await;
-        assert!(matches!(
-            received.try_recv(),
-            Ok(Event::IssueCommentPosted { token: 7, result: Err(message), .. })
+        assert!(received.try_iter().any(|e| matches!(
+            e,
+            Event::IssueCommentPosted { token: 7, result: Err(message), .. }
                 if message.contains("offline")
-        ),);
+        )));
 
         post_issue_comment(&ctx, "gone", 8, "Looks good").await;
-        assert!(matches!(
-            received.try_recv(),
-            Ok(Event::IssueCommentPosted { token: 8, result: Err(message), .. })
+        assert!(received.try_iter().any(|e| matches!(
+            e,
+            Event::IssueCommentPosted { token: 8, result: Err(message), .. }
                 if message.contains("pull request or an issue")
-        ),);
+        )));
         assert!(paths.lock().unwrap().is_empty(), "GitHub was not asked");
     }
 

@@ -162,7 +162,7 @@ pub trait WebDialect: Send + Sync {
 
 /// Hosts recognized as unconfigured public fallback remotes when no configured
 /// forge account owns the host.
-pub const UNCONFIGURED_PUBLIC_HOSTS: &[&str] = &[perch_core::GITHUB_COM];
+pub const UNCONFIGURED_PUBLIC_HOSTS: &[&str] = &[perch_core::GITHUB_COM, perch_core::GITLAB_COM];
 
 /// Default public host (`github.com`) when no explicit host is supplied.
 pub fn default_public_host() -> &'static str {
@@ -178,7 +178,12 @@ pub fn is_unconfigured_public_host(host: &str) -> bool {
 
 /// Forge kind implied by an unconfigured public fallback host.
 pub fn unconfigured_public_kind(host: &str) -> Option<ForgeKind> {
-    is_unconfigured_public_host(host).then_some(ForgeKind::GitHub)
+    if host.eq_ignore_ascii_case(perch_core::GITLAB_COM) {
+        Some(ForgeKind::GitLab)
+    } else {
+        host.eq_ignore_ascii_case(perch_core::GITHUB_COM)
+            .then_some(ForgeKind::GitHub)
+    }
 }
 
 /// Default SSH port for Bitbucket Data Center instances.
@@ -186,7 +191,7 @@ pub const BITBUCKET_DC_SSH_PORT: u16 = 7999;
 
 /// Display name for a well-known implicit public host before configuration loads.
 pub fn public_host_display_name(host: &str) -> Option<&'static str> {
-    is_unconfigured_public_host(host).then(|| ForgeKind::GitHub.descriptor().display_name)
+    unconfigured_public_kind(host).map(|kind| kind.descriptor().display_name)
 }
 
 /// Issue web URL fallback for an unconfigured implicit public host when an
@@ -1588,6 +1593,12 @@ mod tests {
 
         // Public host helpers
         assert_eq!(public_host_display_name("GitHub.COM"), Some("GitHub"));
+        assert_eq!(public_host_display_name("GITLAB.COM"), Some("GitLab"));
+        assert_eq!(
+            fallback_public_issue_url(&RepoKey::new("gitlab.com", "group/sub/repo").unwrap(), 7)
+                .as_deref(),
+            Some("https://gitlab.com/group/sub/repo/-/issues/7")
+        );
         assert_eq!(
             fallback_public_issue_url(&RepoKey::github("acme/widgets").unwrap(), 7).as_deref(),
             Some("https://github.com/acme/widgets/issues/7")

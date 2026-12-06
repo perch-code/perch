@@ -1814,7 +1814,7 @@ impl ReviewState {
                 .is_some_and(|r| routes.capabilities(&r).contains(capability)),
             None => {
                 self.subject_repo()
-                    .is_none_or(|r| perch_forge::web::is_unconfigured_public_host(r.host()))
+                    .is_none_or(|r| r.host() == perch_forge::web::default_public_host())
                     && perch_forge::ForgeCapabilities::github_defaults().contains(capability)
             }
         }
