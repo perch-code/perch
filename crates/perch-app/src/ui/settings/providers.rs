@@ -3,12 +3,15 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use floem::prelude::*;
-use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate};
+use floem::reactive::{RwSignal, SignalGet, SignalUpdate};
 use floem::views::{dyn_container, Decorators, Empty, Label, Stack};
 use perch_core::config_edit::{
     provider_field_type, FieldType, ProviderEdit, ProviderFields, ProviderScope, ProviderValue,
 };
 use perch_core::{ForgeKind, RepoKey, Setting};
+
+mod form;
+use form::form;
 use serde_json::Value;
 
 use super::{controls, Group, Page, Row};
@@ -21,6 +24,11 @@ type Field = (&'static str, &'static str, &'static str);
 const FORGE: &[Field] = &[
     ("kind", "Forge", ""),
     ("host", "Host", ""),
+    (
+        "auth.basic_username",
+        "Atlassian account email",
+        "you@example.com",
+    ),
     ("auth.token_env", "Token environment variables", ""),
     ("auth.token_command", "Token command", ""),
 ];
@@ -35,11 +43,6 @@ const FORGE_ADVANCED: &[Field] = &[
     ("git_protocol", "Git protocol", ""),
     ("ssh_user", "SSH user", "git"),
     ("ssh_port", "SSH port", "22"),
-    (
-        "auth.basic_username",
-        "Basic auth username",
-        "Bitbucket Cloud account email",
-    ),
 ];
 const TRANSPORT: &[Field] = &[
     ("access.header_name", "Access header", "X-Gateway-Access"),
@@ -78,21 +81,6 @@ const TRANSPORT: &[Field] = &[
     ),
 ];
 
-fn choices(key: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    static KIND_CHOICES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> =
-        std::sync::OnceLock::new();
-    Some(match key {
-        "kind" => KIND_CHOICES.get_or_init(|| {
-            perch_core::ForgeKind::SELECTABLE
-                .iter()
-                .map(|kind| (kind.settings_label(), kind.as_str()))
-                .collect()
-        }),
-        "git_protocol" => &[("Forge default", ""), ("SSH", "ssh"), ("HTTPS", "https")],
-        _ => return None,
-    })
-}
-
 fn configured(page: &Page, id: &str) -> Option<Value> {
     if let Some(entry) = page.state.settings_file.with(|file| {
         file.as_ref()?
@@ -123,7 +111,7 @@ pub(super) fn forge_group(page: &Page) -> Group {
     let ids = provider_ids(page);
     let mut rows: Vec<_> = ids
         .iter()
-        .map(|id| provider_row(page, Some(id.clone())))
+        .map(|id| provider_row(page, Some(id.clone()), None))
         .collect();
     for forge in page.state.forges.get() {
         if !ids
@@ -131,17 +119,71 @@ pub(super) fn forge_group(page: &Page) -> Group {
             .any(|id| id.eq_ignore_ascii_case(forge.id.as_str()))
         {
             let id = forge.id.to_string();
-            let name = id.clone();
+            rows.push(provider_row(page, Some(id), Some(forge.kind)));
+        }
+    }
+    if let Some(hosts) = page
+        .state
+        .settings_file
+        .with(|file| file.as_ref().map(|f| f.detected_cli_hosts.clone()))
+    {
+        for found in hosts {
             let page = page.clone();
+            let host = found.host;
+            let kind = found.kind;
+            let settings = page.state.settings_file;
+            let observed_host = host.clone();
+            let slug = format!("forge-detected-{}-{host}", kind.as_str());
             rows.push(Row::new(
-                format!("forge-implicit-{id}"),
-                id,
-                move || forge_status(&page, &name, true),
-                || Empty::new().into_any(),
+                slug.clone(),
+                host.clone(),
+                move || {
+                    settings.with(|file| {
+                        file.as_ref()
+                            .and_then(|file| {
+                                file.detected_cli_hosts
+                                    .iter()
+                                    .find(|entry| entry.kind == kind && entry.host == observed_host)
+                            })
+                            .map(|entry| {
+                                let user = entry
+                                    .user
+                                    .as_deref()
+                                    .map(|name| format!(" as {name}"))
+                                    .unwrap_or_default();
+                                format!("{} · Found in {}{user}", kind.display_name(), entry.cli)
+                            })
+                            .unwrap_or_default()
+                    })
+                },
+                move || {
+                    let enabled = page.clone();
+                    let page = page.clone();
+                    let host = host.clone();
+                    controls::button(
+                        "Connect",
+                        format!("settings-{slug}-connect"),
+                        move || enabled.writable(),
+                        move || {
+                            page.write(Setting::Provider {
+                                scope: ProviderScope::Forge,
+                                id: suggested_id(&host, &provider_ids(&page)),
+                                edit: ProviderEdit::Add(ProviderFields::from([
+                                    (
+                                        "kind".into(),
+                                        Some(ProviderValue::Text(kind.as_str().into())),
+                                    ),
+                                    ("host".into(), Some(ProviderValue::Text(host.clone()))),
+                                ])),
+                            });
+                        },
+                    )
+                    .into_any()
+                },
             ));
         }
     }
-    rows.push(provider_row(page, None));
+    rows.push(provider_row(page, None, None));
     Group::new("Source forges", rows)
 }
 
@@ -195,8 +237,9 @@ enum Mode {
     Remove,
 }
 
-fn provider_row(page: &Page, id: Option<String>) -> Row {
+fn provider_row(page: &Page, id: Option<String>, implicit: Option<ForgeKind>) -> Row {
     let slug = match &id {
+        Some(id) if implicit.is_some() => format!("forge-implicit-{id}"),
         Some(id) => format!("forge-provider-entry-{id}"),
         None => "forge-provider-add".to_owned(),
     };
@@ -209,7 +252,7 @@ fn provider_row(page: &Page, id: Option<String>) -> Row {
         move || {
             id.as_ref()
                 .map(|id| {
-                    let status = forge_status(&page, id, false);
+                    let status = forge_status(&page, id, implicit.is_some());
                     if status.is_empty() {
                         configured(&page, id)
                             .and_then(|entry| entry.get("host")?.as_str().map(str::to_owned))
@@ -228,6 +271,35 @@ fn provider_row(page: &Page, id: Option<String>) -> Row {
         let slug = slug.clone();
         move || {
             let mode = mode();
+            if let Some(kind) = implicit {
+                let name = id.clone().unwrap_or_default();
+                if kind.cli_auth().is_none() || name != kind.as_str() {
+                    return Empty::new().into_any();
+                }
+                let state = page.state;
+                let enabled = page.clone();
+                return controls::button(
+                    "Use token…",
+                    format!("settings-{slug}-token"),
+                    move || enabled.writable(),
+                    move || mode.set(Mode::Edit),
+                )
+                .style(move |s| {
+                    s.apply_if(
+                        !state.forges.with(|forges| {
+                            forges.iter().any(|forge| {
+                                forge.id.as_str() == name
+                                    && matches!(
+                                        forge.auth_status,
+                                        perch_forge::ForgeAuthStatus::Unconfigured
+                                    )
+                            })
+                        }),
+                        |s| s.hide(),
+                    )
+                })
+                .into_any();
+            }
             let enabled = page.clone();
             let edit = controls::button(
                 if id.is_some() { "Edit" } else { "Add…" },
@@ -256,7 +328,16 @@ fn provider_row(page: &Page, id: Option<String>) -> Row {
     };
     let page = page.clone();
     Row::new(slug.clone(), title, description, control)
-        .keywords(&["provider", "account", "gateway", "GitLab", "Bitbucket", "GitHub", "token", "TLS"])
+        .keywords(&[
+            "provider",
+            "account",
+            "gateway",
+            "GitLab",
+            "Bitbucket",
+            "GitHub",
+            "token",
+            "TLS",
+        ])
         .preview(move || {
             let mode = mode();
             let page = page.clone();
@@ -266,7 +347,7 @@ fn provider_row(page: &Page, id: Option<String>) -> Row {
                 move || mode.get(),
                 move |show| match show {
                     Mode::Closed => Empty::new().style(|s| s.hide()).into_any(),
-                    Mode::Edit => form(&page, id.as_deref(), &slug, mode),
+                    Mode::Edit => form(&page, id.as_deref(), implicit, &slug, mode),
                     Mode::Remove => {
                         let Some(id) = id.clone() else {
                             return Empty::new().into_any();
@@ -275,7 +356,8 @@ fn provider_row(page: &Page, id: Option<String>) -> Row {
                         crate::ui::widgets::confirmation(
                             "settings-remove-provider",
                             format!("Remove {id}?"),
-                            "Its configuration and saved credential settings will be removed from this file.".into(),
+                            "Its configuration and saved token will be removed from the engine."
+                                .into(),
                             "Remove",
                             move || {
                                 if page.writable() {
@@ -365,6 +447,8 @@ fn placeholder(key: &str, kind: &str, host: &str, fallback: &str) -> String {
     };
     match key {
         "host" => example.into(),
+        "auth.token_env" if kind == "bitbucket_cloud" => "BITBUCKET_API_TOKEN".into(),
+        "auth.token_env" if kind == "bitbucket_data_center" => "BITBUCKET_DC_TOKEN".into(),
         "auth.token_env" => form_cli(kind)
             .map_or("WORK_FORGE_TOKEN", |cli| cli.token_env[0])
             .into(),
@@ -390,7 +474,10 @@ fn suggested_id(host: &str, ids: &[String]) -> String {
     if base.is_empty() {
         base = "forge".into();
     }
-    if matches!(base.as_str(), "github" | "gitlab" | "local") {
+    if matches!(
+        base.as_str(),
+        "github" | "gitlab" | "local" | "github-enterprise"
+    ) {
         base.push_str("-host");
     }
     let mut id = base.clone();
@@ -400,349 +487,6 @@ fn suggested_id(host: &str, ids: &[String]) -> String {
         n += 1;
     }
     id
-}
-
-fn gitlab_token_url(host: &str, mount: &str) -> Option<String> {
-    let host = host.trim();
-    let host = RepoKey::normalize_host(if host.is_empty() {
-        perch_core::GITLAB_COM
-    } else {
-        host
-    })
-    .ok()?;
-    let mount = mount.trim_end_matches('/');
-    perch_core::config::validate_forge_paths((!mount.is_empty()).then_some(mount), None, None)
-        .ok()?;
-    Some(format!(
-        "https://{host}{mount}/-/user_settings/personal_access_tokens?name=Perch&scopes=api"
-    ))
-}
-
-// Floem placeholders are set when the input is built. Only replace the view
-// when its hint changes; the draft signal keeps the user's text.
-fn draft_input(
-    page: &Page,
-    value: RwSignal<String>,
-    hint: Memo<String>,
-    submit: Rc<dyn Fn()>,
-    debug: String,
-) -> floem::AnyView {
-    let page = page.clone();
-    dyn_container(
-        move || hint.get(),
-        move |hint| {
-            let submit = submit.clone();
-            let enabled = page.clone();
-            controls::entry_input(
-                page.state.settings,
-                move || enabled.writable(),
-                value,
-                &hint,
-                move || submit(),
-                debug.clone(),
-            )
-        },
-    )
-    .into_any()
-}
-
-fn gitlab_help(
-    slug: &str,
-    kind: RwSignal<String>,
-    host: RwSignal<String>,
-    mount: RwSignal<String>,
-    shared_host: Memo<bool>,
-) -> impl View {
-    let token_url = Memo::new(move |_| gitlab_token_url(&host.get(), &mount.get()));
-    let hint = Label::derived(move || {
-        let host = RepoKey::normalize_host(host.get().trim())
-            .unwrap_or_else(|_| perch_core::GITLAB_COM.into());
-        if shared_host.get() {
-            format!("Choose a default account to use glab auth login --hostname {host}. Set credentials for your other accounts.")
-        } else {
-            format!("Leave credentials blank to use glab. Sign in with glab auth login --hostname {host}.")
-        }
-    }).style(|s| s.font_size(theme::TEXT_META).color(theme::fg_muted()).text_wrap());
-    let create_token = controls::button(
-        "Create personal access token ↗",
-        format!("settings-{slug}-create-token"),
-        || true,
-        move || {
-            if let Some(url) = token_url.get_untracked() {
-                crate::ui::widgets::open_in_browser(&url);
-            }
-        },
-    )
-    .style(move |s| s.apply_if(token_url.get().is_none(), |s| s.hide()));
-    Stack::vertical((hint, create_token)).style(move |s| {
-        s.width_full()
-            .items_start()
-            .gap(6.0)
-            .apply_if(kind.get() != "gitlab", |s| s.hide())
-    })
-}
-
-fn form(page: &Page, id: Option<&str>, slug: &str, mode: RwSignal<Mode>) -> floem::AnyView {
-    let prior = id.and_then(|id| configured(page, id));
-    let id_field = RwSignal::new(id.unwrap_or_default().to_owned());
-    let fields: Rc<Vec<Draft>> = Rc::new(
-        FORGE
-            .iter()
-            .chain(FORGE_ROUTING)
-            .chain(FORGE_ADVANCED)
-            .chain(TRANSPORT)
-            .map(|&field| {
-                let key = field.0;
-                let original = field_text(
-                    prior
-                        .as_ref()
-                        .and_then(|v| key.split('.').try_fold(v, |v, k| v.get(k))),
-                    key,
-                );
-                let initial = if original.is_empty() && prior.is_none() {
-                    match key {
-                        "kind" => "github",
-                        _ => "",
-                    }
-                    .into()
-                } else {
-                    original.clone()
-                };
-                Draft {
-                    field,
-                    original,
-                    value: RwSignal::new(initial),
-                }
-            })
-            .collect(),
-    );
-    let signal = |key| fields.iter().find(|f| f.field.0 == key).unwrap().value;
-    let kind = signal("kind");
-    let host = signal("host");
-    let default_account = signal("default");
-    let mount = signal("web_base_path");
-    let normalized_host = Memo::new(move |_| RepoKey::normalize_host(host.get().trim()).ok());
-    let shared_host = {
-        let id = id.map(str::to_owned);
-        let page = page.clone();
-        Memo::new(move |_| {
-            normalized_host.get().is_some_and(|host| {
-                provider_ids(&page)
-                    .into_iter()
-                    .filter(|other| Some(other) != id.as_ref())
-                    .any(|other| {
-                        configured(&page, &other)
-                            .and_then(|v| {
-                                RepoKey::normalize_host(v.get("host")?.as_str()?.trim()).ok()
-                            })
-                            .as_deref()
-                            == Some(&host)
-                    })
-            })
-        })
-    };
-    let error = RwSignal::new(String::new());
-    let submitted_id = RwSignal::new(None::<String>);
-    let edit = id.is_some();
-    let submit = {
-        let fields = fields.clone();
-        let page = page.clone();
-        Rc::new(move || {
-            if !page.writable() {
-                return;
-            }
-            let mut id = id_field.get_untracked().trim().to_owned();
-            if !edit {
-                let Some(host) = normalized_host.get_untracked() else {
-                    error.set("Enter a valid forge host".into());
-                    return;
-                };
-                let ids = provider_ids(&page);
-                if id.is_empty() {
-                    id = suggested_id(&host, &ids);
-                } else if ids.iter().any(|name| name.eq_ignore_ascii_case(&id)) {
-                    error.set(format!("Provider {id} already exists"));
-                    return;
-                }
-            }
-            let mut patch = ProviderFields::new();
-            for field in fields.iter() {
-                let typed = field.value.get_untracked();
-                if typed == field.original {
-                    continue;
-                }
-                match field_value(field.field, &typed) {
-                    Ok(value) => {
-                        patch.insert(field.field.0.into(), value);
-                    }
-                    Err(message) => {
-                        error.set(message);
-                        return;
-                    }
-                }
-            }
-            if edit && patch.is_empty() {
-                mode.set(Mode::Closed);
-                return;
-            }
-            error.set(String::new());
-            submitted_id.set(Some(id.clone()));
-            page.write(Setting::Provider {
-                scope: ProviderScope::Forge,
-                id,
-                edit: if edit {
-                    ProviderEdit::Edit(patch)
-                } else {
-                    ProviderEdit::Add(patch)
-                },
-            });
-        })
-    };
-    // The backend reload is the acknowledgement. Keep drafts on a refused write.
-    let observed = page.clone();
-    Effect::new(move |_| {
-        if let Some(id) = submitted_id.get() {
-            if configured(&observed, &id).is_some_and(|current| Some(&current) != prior.as_ref()) {
-                mode.set(Mode::Closed);
-            }
-        }
-    });
-    let mut rows = Vec::new();
-    let expanded = RwSignal::new(false);
-    for (index, draft) in fields.iter().enumerate() {
-        if index == FORGE.len() {
-            rows.push(gitlab_help(slug, kind, host, mount, shared_host).into_any());
-        }
-        if index == FORGE.len() + FORGE_ROUTING.len() {
-            let button = crate::ui::widgets::action_button(
-                move || {
-                    if expanded.get() {
-                        "Hide advanced settings".into()
-                    } else {
-                        "Advanced settings…".into()
-                    }
-                },
-                format!("settings-{slug}-advanced"),
-                false,
-                || true,
-                move || expanded.update(|v| *v = !*v),
-            );
-            rows.push(button.into_any());
-        }
-        let (key, label, fallback) = draft.field;
-        let value = draft.value;
-        let debug = format!("settings-{slug}-{key}");
-        let enabled = page.clone();
-        let input = if let Some(options) = choices(key) {
-            controls::select(
-                move || {
-                    let current = value.get();
-                    options
-                        .iter()
-                        .find(|(_, v)| *v == current)
-                        .map(|(label, _)| label.to_string())
-                        .unwrap_or(current)
-                },
-                move || {
-                    controls::choices(
-                        options
-                            .iter()
-                            .map(|(k, v)| (k.to_string(), v.to_string()))
-                            .collect(),
-                        &value.get_untracked(),
-                        Rc::new(move |v| value.set(v)),
-                    )
-                },
-                move || enabled.writable(),
-                debug,
-            )
-            .into_any()
-        } else if provider_field_type(ProviderScope::Forge, key) == Some(FieldType::Bool) {
-            controls::toggle(
-                move || value.get() == "true",
-                move || enabled.writable(),
-                move |v| value.set(v.to_string()),
-                debug,
-            )
-            .into_any()
-        } else {
-            let hint = Memo::new(move |_| placeholder(key, &kind.get(), &host.get(), fallback));
-            draft_input(page, value, hint, submit.clone(), debug)
-        };
-        let row = field_row(
-            move || {
-                if matches!(key, "auth.token_env" | "auth.token_command")
-                    && (!shared_host.get() || default_account.get() == "true")
-                    && form_cli(&kind.get()).is_some_and(|cli| {
-                        cli.discovers_host(normalized_host.get().as_deref().unwrap_or_default())
-                    })
-                {
-                    format!("{label} (optional override)")
-                } else {
-                    label.into()
-                }
-            },
-            input,
-        );
-        rows.push(
-            row.style(move |s| {
-                let routing = matches!(key, "owners" | "default");
-                let hidden =
-                    index >= FORGE.len() && !expanded.get() && !(routing && shared_host.get());
-                s.apply_if(hidden, |s| s.hide())
-            })
-            .into_any(),
-        );
-        if key == "host" && !edit {
-            let observed = page.clone();
-            let hint = Memo::new(move |_| {
-                normalized_host.get().map_or_else(
-                    || "Use the host name".into(),
-                    |host| suggested_id(&host, &provider_ids(&observed)),
-                )
-            });
-            rows.push(field_row(
-                || "Provider ID (optional)".into(),
-                draft_input(
-                    page,
-                    id_field,
-                    hint,
-                    submit.clone(),
-                    format!("settings-{slug}-id"),
-                ),
-            ));
-        }
-    }
-    rows.push(
-        Label::derived(move || error.get())
-            .style(move |s| {
-                s.color(theme::notice_fg())
-                    .apply_if(error.get().is_empty(), |s| s.hide())
-            })
-            .into_any(),
-    );
-    let enabled = page.clone();
-    rows.push(
-        Stack::horizontal((
-            controls::button(
-                "Save",
-                format!("settings-{slug}-save"),
-                move || enabled.writable(),
-                move || submit(),
-            ),
-            controls::button(
-                "Cancel",
-                format!("settings-{slug}-cancel"),
-                || true,
-                move || mode.set(Mode::Closed),
-            ),
-        ))
-        .style(|s| s.gap(8.0))
-        .into_any(),
-    );
-    Stack::vertical_from_iter(rows)
-        .style(|s| s.flex_col().width_full().gap(8.0))
-        .into_any()
 }
 
 fn field_row(label: impl Fn() -> String + 'static, input: floem::AnyView) -> floem::AnyView {
@@ -766,6 +510,20 @@ mod tests {
     };
     use super::*;
 
+    fn submitted(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>,
+    ) -> (u64, Vec<Setting>) {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                crate::backend::Command::WriteSettingsTracked {
+                    request_id,
+                    changes,
+                } => Some((request_id, changes)),
+                _ => None,
+            })
+            .expect("a tracked settings write")
+    }
+
     #[test]
     fn forge_form_writes_only_edits_and_keeps_an_existing_credential_on_disk() {
         let source = r#"
@@ -774,6 +532,7 @@ kind="gitlab"
 host="lab.example"
 [forge.providers.team.auth]
 token="never-send-or-replace-this"
+token_env=["TEAM_TOKEN"]
 "#;
         let (mut ui, state, mut commands) = window(1120., 2200., source);
         open_on(&mut ui, state, Section::General);
@@ -783,7 +542,7 @@ token="never-send-or-replace-this"
         type_text(&mut ui, "platform");
         click(&mut ui, "settings-forge-provider-entry-team-default");
         click(&mut ui, "settings-forge-provider-entry-team-save");
-        let changes = written(&mut commands);
+        let (request_id, changes) = submitted(&mut commands);
         assert_eq!(
             changes,
             vec![Setting::Provider {
@@ -805,6 +564,7 @@ token="never-send-or-replace-this"
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("never-send-or-replace-this"));
         state.settings_file.set(Some(file(&text)));
+        state.apply(crate::backend::Event::SettingsWritten(request_id));
         settle(&mut ui);
         assert!(!shown(&ui, "settings-forge-provider-entry-team-save"));
         click(&mut ui, "settings-forge-provider-entry-team-remove");
@@ -837,15 +597,20 @@ token="never-send-or-replace-this"
             "github.com · GitHub · Not signed in · Run gh auth login"
         ));
         click(&mut ui, "settings-forge-provider-add-edit");
-        pick(&mut ui, "settings-forge-provider-add-kind", "GitLab");
-        assert!(shown(&ui, "settings-forge-provider-add-create-token"));
+        pick(
+            &mut ui,
+            "settings-forge-provider-add-kind",
+            "Self-hosted GitLab",
+        );
+        assert!(!shown(&ui, "settings-forge-provider-add-create-token"));
         click(&mut ui, "settings-forge-provider-add-host");
         type_text(&mut ui, "lab.internal");
         assert!(shown(&ui, "glab auth login --hostname lab.internal"));
         assert!(!shown(&ui, "settings-forge-provider-add-owners"));
         click(&mut ui, "settings-forge-provider-add-save");
+        let (request_id, changes) = submitted(&mut commands);
         assert_eq!(
-            written(&mut commands),
+            changes,
             [Setting::Provider {
                 scope: ProviderScope::Forge,
                 id: "lab-internal".into(),
@@ -861,9 +626,14 @@ token="never-send-or-replace-this"
         state.settings_file.set(Some(file(
             "[forge.providers.lab-internal]\nkind='gitlab'\nhost='lab.internal'",
         )));
+        state.apply(crate::backend::Event::SettingsWritten(request_id));
         settle(&mut ui);
         click(&mut ui, "settings-forge-provider-add-edit");
-        pick(&mut ui, "settings-forge-provider-add-kind", "GitLab");
+        pick(
+            &mut ui,
+            "settings-forge-provider-add-kind",
+            "Self-hosted GitLab",
+        );
         click(&mut ui, "settings-forge-provider-add-host");
         type_text(&mut ui, "LAB.internal");
         let owners = "settings-forge-provider-add-owners";
@@ -872,13 +642,342 @@ token="never-send-or-replace-this"
         assert!(shown(&ui, owners) && shown(&ui, default));
         assert!(rect(&ui, owners).y1 <= rect(&ui, default).y0);
         assert!(rect(&ui, default).y1 <= rect(&ui, advanced).y0);
-        assert!(!shown(&ui, "Token command (optional override)"));
+        assert!(shown(&ui, "settings-forge-provider-add-token-input"));
+        assert!(!shown(
+            &ui,
+            "settings-forge-provider-add-auth.token_command"
+        ));
         click(&mut ui, default);
+        assert!(shown(&ui, "glab auth login --hostname lab.internal"));
+        let method = "settings-forge-provider-add-auth-method";
+        pick(&mut ui, method, "Env var or command");
+        assert!(shown(&ui, "settings-forge-provider-add-auth.token_command"));
+        assert!(!shown(&ui, "settings-forge-provider-add-token-input"));
+    }
+
+    #[test]
+    fn connect_a_discovered_host_in_one_click() {
+        let (mut ui, state, mut commands) = window(1120., 1600., "");
+        let mut settings = file("");
+        settings
+            .detected_cli_hosts
+            .push(perch_engine::backend::DetectedCliHost {
+                kind: ForgeKind::GitLab,
+                host: "work.example".into(),
+                cli: "glab".into(),
+                user: Some("alice".into()),
+            });
+        state.settings_file.set(Some(settings));
+        open_on(&mut ui, state, Section::General);
+        assert!(shown(&ui, "GitLab · Found in glab as alice"));
+        state
+            .settings_file
+            .update(|file| file.as_mut().unwrap().detected_cli_hosts[0].user = Some("bob".into()));
+        settle(&mut ui);
+        assert!(shown(&ui, "GitLab · Found in glab as bob"));
+        click(
+            &mut ui,
+            "settings-forge-detected-gitlab-work.example-connect",
+        );
+        assert_eq!(
+            written(&mut commands),
+            [Setting::Provider {
+                scope: ProviderScope::Forge,
+                id: "work-example".into(),
+                edit: ProviderEdit::Add(ProviderFields::from([
+                    ("kind".into(), Some(ProviderValue::Text("gitlab".into()))),
+                    (
+                        "host".into(),
+                        Some(ProviderValue::Text("work.example".into()))
+                    ),
+                ]))
+            }]
+        );
+    }
+
+    #[test]
+    fn public_gitlab_token_flow_sends_only_a_masked_write_only_draft() {
+        let (mut ui, state, mut commands) = window(1120., 1600., "");
+        let mut gitlab = state.forges.get_untracked()[0].clone();
+        gitlab.kind = ForgeKind::GitLab;
+        gitlab.host = "gitlab.com".into();
+        gitlab.id = perch_core::ForgeId::new("gitlab").unwrap();
+        state.forges.update(|forges| forges.push(gitlab));
+        open_on(&mut ui, state, Section::General);
+        click(&mut ui, "settings-forge-implicit-gitlab-token");
+        let save = "settings-forge-implicit-gitlab-save";
+        click(&mut ui, save);
+        assert!(written(&mut commands).is_empty());
+        assert!(shown(&ui, "Enter an access token"));
+        click(&mut ui, "settings-forge-implicit-gitlab-token-input");
+        type_text(&mut ui, "private-token");
+        assert!(!shown(&ui, "private-token"));
+        click(&mut ui, save);
+        assert_eq!(
+            written(&mut commands),
+            [
+                Setting::Provider {
+                    scope: ProviderScope::Forge,
+                    id: "gitlab".into(),
+                    edit: ProviderEdit::Add(ProviderFields::from([
+                        ("kind".into(), Some(ProviderValue::Text("gitlab".into()))),
+                        (
+                            "host".into(),
+                            Some(ProviderValue::Text("gitlab.com".into()))
+                        ),
+                    ]))
+                },
+                Setting::ForgeToken {
+                    id: perch_core::ForgeId::new("gitlab").unwrap(),
+                    token: Some(perch_core::WriteOnlyToken::new("private-token"))
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn first_public_account_keeps_the_builtin_id_and_cli_clears_configured_sources() {
+        let (mut ui, state, mut commands) = window(1120., 1800., "");
+        open_on(&mut ui, state, Section::General);
+        click(&mut ui, "settings-forge-provider-add-edit");
+        pick(&mut ui, "settings-forge-provider-add-kind", "GitHub.com");
+        click(&mut ui, "settings-forge-provider-add-save");
+        assert!(
+            matches!(written(&mut commands).as_slice(), [Setting::Provider { id, edit: ProviderEdit::Add(_), .. }] if id == "github")
+        );
+        state.settings_file.set(Some(file("[forge.providers.github]\nkind='github'\nhost='github.com'\nauth.token_env=['BOT_TOKEN']\nauth.token='legacy'")));
+        settle(&mut ui);
+        click(&mut ui, "settings-forge-provider-entry-github-edit");
         assert!(shown(
             &ui,
-            "Token environment variables (optional override)"
+            "settings-forge-provider-entry-github-auth.token_env"
         ));
-        assert!(shown(&ui, "Token command (optional override)"));
+        pick(
+            &mut ui,
+            "settings-forge-provider-entry-github-auth-method",
+            "CLI (gh)",
+        );
+        click(&mut ui, "settings-forge-provider-entry-github-save");
+        assert_eq!(
+            written(&mut commands),
+            [
+                Setting::Provider {
+                    id: "github".into(),
+                    scope: ProviderScope::Forge,
+                    edit: ProviderEdit::Edit(ProviderFields::from([(
+                        "auth.token_env".into(),
+                        None
+                    )]))
+                },
+                Setting::ForgeToken {
+                    id: perch_core::ForgeId::new("github").unwrap(),
+                    token: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn first_custom_public_account_handles_all_repositories_and_retries_with_its_token() {
+        let (mut ui, state, mut commands) = window(1120., 1800., "");
+        open_on(&mut ui, state, Section::General);
+        click(&mut ui, "settings-forge-provider-add-edit");
+        pick(&mut ui, "settings-forge-provider-add-kind", "GitHub.com");
+        click(&mut ui, "settings-forge-provider-add-advanced");
+        click(&mut ui, "settings-forge-provider-add-id");
+        type_text(&mut ui, "work");
+        click(&mut ui, "settings-forge-provider-add-advanced");
+        assert!(!shown(&ui, "settings-forge-provider-add-owners"));
+        pick(
+            &mut ui,
+            "settings-forge-provider-add-auth-method",
+            "Access token",
+        );
+        click(&mut ui, "settings-forge-provider-add-token-input");
+        type_text(&mut ui, "private-token");
+        click(&mut ui, "settings-forge-provider-add-save");
+        let (_, changes) = submitted(&mut commands);
+        state.settings_file.set(Some(file("")));
+        settle(&mut ui);
+        click(&mut ui, "settings-forge-provider-add-save");
+        assert_eq!(submitted(&mut commands).1, changes);
+        let dir = tempfile::tempdir().unwrap();
+        let written =
+            perch_core::write_settings(&dir.path().join("config.toml"), &changes, &[]).unwrap();
+        assert_eq!(
+            written
+                .config
+                .forge_for_host("github.com")
+                .unwrap()
+                .id
+                .as_str(),
+            "work"
+        );
+        assert!(written.config.forge_by_id("github").is_none());
+    }
+
+    #[test]
+    fn changing_a_token_account_to_env_auth_removes_the_saved_token() {
+        let (mut ui, state, mut commands) = window(
+            1120.,
+            1800.,
+            "[forge.providers.work]\nkind='gitlab'\nhost='lab.example'\nauth.token='old'",
+        );
+        open_on(&mut ui, state, Section::General);
+        click(&mut ui, "settings-forge-provider-entry-work-edit");
+        pick(
+            &mut ui,
+            "settings-forge-provider-entry-work-auth-method",
+            "Env var or command",
+        );
+        click(&mut ui, "settings-forge-provider-entry-work-auth.token_env");
+        type_text(&mut ui, "WORK_TOKEN");
+        click(&mut ui, "settings-forge-provider-entry-work-save");
+        let (_, changes) = submitted(&mut commands);
+        assert!(
+            matches!(&changes[..], [Setting::Provider { .. }, Setting::ForgeToken {id, token: None}] if id.as_str() == "work")
+        );
+    }
+
+    #[test]
+    fn adding_a_second_public_account_preserves_the_signed_in_account_and_its_routes() {
+        let (mut ui, state, mut commands) = window(1120., 1800., "");
+        state.forges.update(|forges| {
+            forges[0].auth_status = perch_forge::ForgeAuthStatus::Connected {
+                viewer: Some("personal".into()),
+            }
+        });
+        open_on(&mut ui, state, Section::General);
+        click(&mut ui, "settings-forge-provider-add-edit");
+        pick(&mut ui, "settings-forge-provider-add-kind", "GitHub.com");
+        assert!(shown(&ui, "settings-forge-provider-add-owners"));
+        assert!(shown(&ui, "settings-forge-provider-add-default"));
+        click(&mut ui, "settings-forge-provider-add-token-input");
+        type_text(&mut ui, "work-credential");
+        click(&mut ui, "settings-forge-provider-add-save");
+        let changes = written(&mut commands);
+        let dir = tempfile::tempdir().unwrap();
+        let written =
+            perch_core::write_settings(&dir.path().join("config.toml"), &changes, &[]).unwrap();
+        let original = written.config.forge_by_id("github").unwrap();
+        assert!(original.routing.default);
+        assert!(original.connection.ambient_discovery);
+        let work = written.config.forge_by_id("github-com").unwrap();
+        assert!(!work.routing.default && !work.connection.ambient_discovery);
+        assert!(written
+            .config
+            .to_client_config()
+            .forge
+            .saved_token_accounts
+            .contains(&work.id));
+    }
+
+    #[test]
+    fn switching_presets_resets_secrets_and_email_and_saved_tokens_are_write_only() {
+        let (mut ui, state, mut commands) = window(
+            1120.,
+            1800.,
+            "[forge.providers.work]\nkind='github'\nhost='work.example'",
+        );
+        let mut config = state.settings_file.get_untracked().unwrap();
+        std::sync::Arc::make_mut(config.config.as_mut().unwrap())
+            .forge
+            .saved_token_accounts
+            .insert(perch_core::ForgeId::new("work").unwrap());
+        state.settings_file.set(Some(config));
+        open_on(&mut ui, state, Section::General);
+        click(&mut ui, "settings-forge-provider-entry-work-edit");
+        assert!(shown(&ui, "Token saved"));
+        assert!(!shown(
+            &ui,
+            "settings-forge-provider-entry-work-token-input"
+        ));
+        click(&mut ui, "settings-forge-provider-entry-work-replace");
+        click(&mut ui, "settings-forge-provider-entry-work-token-input");
+        type_text(&mut ui, "new");
+        click(&mut ui, "settings-forge-provider-entry-work-save");
+        let (first, changes) = submitted(&mut commands);
+        assert_eq!(
+            changes,
+            [Setting::ForgeToken {
+                id: perch_core::ForgeId::new("work").unwrap(),
+                token: Some(perch_core::WriteOnlyToken::new("new"))
+            }]
+        );
+        // A refused rotation replays the same redacted settings. The retry
+        // sends the original draft even if an older request later succeeds.
+        state.settings_file.set(state.settings_file.get_untracked());
+        settle(&mut ui);
+        click(&mut ui, "settings-forge-provider-entry-work-save");
+        let (retry, retry_changes) = submitted(&mut commands);
+        assert_eq!(retry_changes, changes);
+        state.apply(crate::backend::Event::SettingsWritten(first));
+        settle(&mut ui);
+        assert!(shown(&ui, "settings-forge-provider-entry-work-save"));
+        state.apply(crate::backend::Event::SettingsWritten(retry));
+        settle(&mut ui);
+        assert!(!shown(&ui, "settings-forge-provider-entry-work-save"));
+        click(&mut ui, "settings-forge-provider-entry-work-edit");
+        click(&mut ui, "settings-forge-provider-entry-work-clear");
+        click(&mut ui, "settings-forge-provider-entry-work-save");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::ForgeToken {
+                id: perch_core::ForgeId::new("work").unwrap(),
+                token: None
+            }]
+        );
+        click(&mut ui, "settings-forge-provider-add-edit");
+        let preset = "settings-forge-provider-add-kind";
+        let email = "settings-forge-provider-add-auth.basic_username";
+        let token = "settings-forge-provider-add-token-input";
+        let host = "settings-forge-provider-add-host";
+        let save = "settings-forge-provider-add-save";
+        pick(&mut ui, preset, "Bitbucket Cloud");
+        assert!(shown(&ui, email) && shown(&ui, token) && !shown(&ui, host));
+        click(&mut ui, token);
+        type_text(&mut ui, "cloud");
+        pick(&mut ui, preset, "GitHub Enterprise");
+        assert!(shown(&ui, host) && !shown(&ui, email) && !shown(&ui, token));
+        pick(&mut ui, preset, "Bitbucket Cloud");
+        click(&mut ui, save);
+        assert!(written(&mut commands).is_empty());
+        click(&mut ui, email);
+        type_text(&mut ui, "a@b.com");
+        click(&mut ui, token);
+        type_text(&mut ui, "cloud");
+        click(&mut ui, save);
+        assert_eq!(
+            written(&mut commands),
+            [
+                Setting::Provider {
+                    scope: ProviderScope::Forge,
+                    id: "bitbucket-org".into(),
+                    edit: ProviderEdit::Add(ProviderFields::from([
+                        (
+                            "kind".into(),
+                            Some(ProviderValue::Text("bitbucket_cloud".into()))
+                        ),
+                        (
+                            "host".into(),
+                            Some(ProviderValue::Text("bitbucket.org".into()))
+                        ),
+                        (
+                            "auth.basic_username".into(),
+                            Some(ProviderValue::Text("a@b.com".into()))
+                        ),
+                    ]))
+                },
+                Setting::ForgeToken {
+                    id: perch_core::ForgeId::new("bitbucket-org").unwrap(),
+                    token: Some(perch_core::WriteOnlyToken::new("cloud"))
+                },
+            ]
+        );
+        assert_eq!(
+            form::token_url("bitbucket_cloud", "bitbucket.org", "").as_deref(),
+            Some("https://id.atlassian.com/manage-profile/security/api-tokens")
+        );
     }
 
     #[test]
@@ -948,12 +1047,12 @@ host = "shared.example"
             "glab config get token --host example.org:8443"
         );
         assert_eq!(
-            gitlab_token_url("", "").as_deref(),
+            form::token_url("gitlab", "gitlab.com", "").as_deref(),
             Some("https://gitlab.com/-/user_settings/personal_access_tokens?name=Perch&scopes=api")
         );
-        assert_eq!(gitlab_token_url("Example.ORG:8443", "/lab").as_deref(), Some("https://example.org:8443/lab/-/user_settings/personal_access_tokens?name=Perch&scopes=api"));
-        assert!(gitlab_token_url("example.org@elsewhere", "").is_none());
-        assert!(gitlab_token_url("example.org", "//elsewhere").is_none());
+        assert_eq!(form::token_url("gitlab","Example.ORG:8443", "/lab").as_deref(), Some("https://example.org:8443/lab/-/user_settings/personal_access_tokens?name=Perch&scopes=api"));
+        assert!(form::token_url("gitlab", "example.org@elsewhere", "").is_none());
+        assert!(form::token_url("gitlab", "example.org", "//elsewhere").is_none());
         assert_eq!(
             suggested_id("example.org", &["Example-org".into()]),
             "example-org-2"
@@ -967,12 +1066,13 @@ host = "shared.example"
         state.settings.query.set("add a forge account".into());
         settle(&mut ui);
         click(&mut ui, "settings-forge-provider-add-edit");
+        click(&mut ui, "settings-forge-provider-add-advanced");
         for (field, value) in [("id", "Work"), ("host", "git.example")] {
             click(&mut ui, &format!("settings-forge-provider-add-{field}"));
             type_text(&mut ui, value);
         }
         click(&mut ui, "settings-forge-provider-add-save");
-        let changes = written(&mut commands);
+        let (request_id, changes) = submitted(&mut commands);
         // Only the row for adding a provider matches this search. Its outline
         // stays the same through a rejected write or a successful file reload.
         state.settings_file.set(Some(file("")));
@@ -984,6 +1084,8 @@ host = "shared.example"
         state
             .settings_file
             .set(Some(file(&std::fs::read_to_string(path).unwrap())));
+        settle(&mut ui);
+        state.apply(crate::backend::Event::SettingsWritten(request_id));
         settle(&mut ui);
         assert!(shown(&ui, "settings-forge-provider-add-edit"));
         assert!(!shown(&ui, "settings-forge-provider-add-save"));

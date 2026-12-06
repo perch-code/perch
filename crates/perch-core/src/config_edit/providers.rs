@@ -264,6 +264,32 @@ pub(super) fn apply_provider(
     Ok(())
 }
 
+pub(super) fn remove_legacy_token(doc: &mut DocumentMut, id: &ForgeId) -> Result<(), String> {
+    let providers = doc
+        .get_mut("forge")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|table| table.get_mut("providers"))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| format!("Unknown forge provider {id}"))?;
+    let mut matches = providers
+        .iter_mut()
+        .filter(|(name, _)| name.get().eq_ignore_ascii_case(id.as_str()));
+    let (_, entry) = matches
+        .next()
+        .ok_or_else(|| format!("Unknown forge provider {id}"))?;
+    if matches.next().is_some() {
+        return Err(format!("Multiple providers match {id}"));
+    }
+    if let Some(auth) = entry
+        .as_table_like_mut()
+        .and_then(|t| t.get_mut("auth"))
+        .and_then(Item::as_table_like_mut)
+    {
+        auth.remove("token");
+    }
+    Ok(())
+}
+
 /// Selections keep their spelling on disk. Removing one case-colliding
 /// declaration can restore the selected provider through its surviving alias.
 fn validate_removal(doc: &DocumentMut, after: &Config, id: &str) -> Result<(), String> {
@@ -333,6 +359,11 @@ pub(super) fn validate_changes(
                 ..
             } => {
                 validate_removal(doc, &after.config, id)?;
+            }
+            Setting::ForgeToken { id, .. }
+                if !after.config.forge.providers.contains_key(id.as_str()) =>
+            {
+                return Err(format!("Provider {id} has incomplete or invalid settings"));
             }
             Setting::AgentSummaryProvider(Some(id)) if crate::AgentBackend::parse(id).is_none() => {
                 return Err("Choose claude-code, codex, gemini, or opencode for summaries".into());

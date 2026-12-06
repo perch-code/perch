@@ -27,10 +27,11 @@ curl -fsSL https://perch.chat/install.sh | sh
 ```
 
 1. Launch **Perch** from Applications on macOS, or run `perch` on Linux.
-2. Sign in on the engine’s machine with `gh auth login` for GitHub.com or
-   `glab auth login` for GitLab.com. For self-managed GitLab, run
-   `glab auth login --hostname <host>`, then add the host in **Settings →
-   General → Source forges**. You can also configure other forge accounts there.
+2. Open **Settings → General → Source forges**. Perch picks up GitHub.com
+   and GitLab.com logins from `gh` and `glab` on the engine’s machine. For
+   GitHub Enterprise or self-hosted GitLab, choose **Connect** beside a
+   detected CLI host. To use an access token, choose **Use token…** on a
+   public account or add a forge account and select its preset.
 3. In **Settings → Repositories**, add your checkout or enter a repository
    URL. If you use two accounts on the same host, enter `account:path` to
    choose one explicitly, for example `work:platform/services/api` for a

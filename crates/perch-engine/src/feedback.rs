@@ -115,6 +115,24 @@ pub struct FeedbackContext {
 }
 
 impl FeedbackContext {
+    /// Scrub credentials before diagnostics go to the agent or the client.
+    pub(crate) fn redact_credentials(&mut self, exact: &[String]) -> usize {
+        let mut count = 0;
+        for value in std::iter::once(&mut self.summary)
+            .chain(self.log.iter_mut())
+            .chain(
+                self.sections
+                    .iter_mut()
+                    .flat_map(|s| std::iter::once(&mut s.heading).chain(s.lines.iter_mut())),
+            )
+        {
+            let (clean, found) = redact_credentials_and_emails(value, exact);
+            *value = clean;
+            count += found;
+        }
+        count
+    }
+
     /// The sections as Markdown, for the issue and the agent's prompt.
     pub fn diagnostics_markdown(&self) -> String {
         let mut out = String::new();
@@ -525,7 +543,7 @@ pub fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
 /// Find credentials and addresses in the original text. One may contain part
 /// of the other, so replacing either before matching the rest can leave a
 /// fragment visible (for example, a domain that is also an access header).
-fn redact_credentials_and_emails(text: &str, exact: &[String]) -> (String, usize) {
+pub(crate) fn redact_credentials_and_emails(text: &str, exact: &[String]) -> (String, usize) {
     let mut matches = Vec::new();
     for value in exact.iter().filter(|v| !v.is_empty()) {
         matches.extend(
@@ -735,7 +753,7 @@ reporting a {kind} to Perch's maintainers. Find out why it happened on this mach
 Perch's own logs are in `{logs_dir}` (`perch.<date>.log`, one a day). Its config is \
 `~/.perch/config.toml`.\n\n\
 ## What to do\n\n\
-- Look into the reported problem on this machine: read Perch's logs and config, and run \
+- Look into the reported problem on this machine: read Perch's logs and config.toml. Skip credentials.toml and CLI credential stores. Run \
 read-only commands such as `ps`, `which`, `--version`, `rustup show`. A command the sandbox \
 refuses is fine: note it and move on.\n\
 - When they bear on it, read build and toolchain files in this directory \

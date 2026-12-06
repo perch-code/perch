@@ -1,7 +1,6 @@
-//! config.toml as the Settings page edits it. A write goes through
-//! `perch_core::write_settings`, which changes only the keys it is given,
-//! and then the whole file is taken up again, as it is after an edit made
-//! by hand while Perch runs: the file stays the one place settings live.
+//! Engine settings as edited from the Settings page. Each turn applies config
+//! and credential changes together, reloads the engine and publishes a redacted
+//! snapshot. External edits use the same reload path.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,8 +12,8 @@ use perch_core::{AgentConfig, ClientConfig, Config, LoadedConfig};
 use perch_git::cmd::Git;
 
 use super::{
-    detect_review_capabilities, hold_untrusted_servers, scan_roots, start_held_servers_everywhere,
-    Ctx, Event,
+    cli_hosts, detect_review_capabilities, hold_untrusted_servers, scan_roots,
+    start_held_servers_everywhere, Ctx, Event,
 };
 
 /// What the app checks in a config as it is read, beyond what the engine
@@ -49,6 +48,9 @@ pub struct SettingsFile {
     pub knowledge_problems: BTreeMap<PathBuf, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub editable_providers: perch_core::config_edit::EditableProviders,
+    /// Self-managed accounts available in the engine host's CLI configs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_cli_hosts: Vec<super::DetectedCliHost>,
     /// The client synthesized `config` from local UI settings before a
     /// readable engine config arrived. It contains no engine routing state.
     #[serde(skip)]
@@ -68,6 +70,7 @@ impl SettingsFile {
             config: Some(Arc::new(config.to_client_config())),
             error: None,
             knowledge_problems: BTreeMap::new(),
+            detected_cli_hosts: cli_hosts::discover(config, &cli_hosts::paths()),
             client_overlay_only: false,
             editable_providers: perch_core::config_edit::editable_providers(text),
         }
@@ -83,27 +86,49 @@ impl SettingsFile {
             knowledge_problems: BTreeMap::new(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
         }
     }
 }
 
-/// How often config.toml is looked at for edits made outside Perch.
+/// Poll interval for engine settings, credentials and CLI account files.
 pub(super) const CONFIG_CHECK: Duration = Duration::from_secs(2);
 
 /// When the file last changed, as far as a cheap look can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp {
+struct Stamp {
     modified: Option<SystemTime>,
     len: u64,
 }
 
-/// The file's stamp, or `None` when there is no file to stamp.
-pub(super) fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(Stamp {
+fn stamp(meta: std::fs::Metadata) -> Stamp {
+    Stamp {
         modified: meta.modified().ok(),
         len: meta.len(),
-    })
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Stamps {
+    config: Option<Stamp>,
+    credentials: Option<Stamp>,
+    cli: [Option<Stamp>; 2],
+}
+
+pub(super) fn stamps(path: &Path) -> Stamps {
+    stamps_with_cli(path, &cli_hosts::paths())
+}
+
+fn stamps_with_cli(path: &Path, cli_paths: &[Option<PathBuf>; 2]) -> Stamps {
+    Stamps {
+        cli: cli_paths
+            .each_ref()
+            .map(|path| path.as_ref()?.metadata().ok().map(stamp)),
+        config: std::fs::metadata(path).ok().map(stamp),
+        credentials: std::fs::symlink_metadata(perch_core::config::credentials_path(path))
+            .ok()
+            .map(stamp),
+    }
 }
 
 /// The file's text, empty when there is no file, and the config it loads
@@ -117,7 +142,12 @@ pub(super) fn read_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("can't read {}: {e}", path.display())),
     };
-    let loaded = Config::parse_text_loaded_with(&text, rules)?;
+    let loaded = Config::parse_text_with_credentials(&text, path, rules)?;
+    for provider in loaded.config.forge.providers.values() {
+        if let Some(token) = &provider.connection.auth.saved_token {
+            perch_http::remember_auth_secret(token.expose()).map_err(|err| err.to_string())?;
+        }
+    }
     Ok((text, loaded))
 }
 
@@ -133,7 +163,7 @@ pub(super) struct Held {
     turn: tokio::sync::Mutex<()>,
     /// The file as it was when last read. A take-up records it, so the
     /// poll doesn't take up Perch's own write a second time.
-    stamp: std::sync::Mutex<Option<Stamp>>,
+    stamp: std::sync::Mutex<Stamps>,
     /// `[agent]` as the file had it when last read, before discovery
     /// turned names into paths and asked the CLIs for their models. A
     /// change to a binary or a model list here is what runs discovery
@@ -158,7 +188,14 @@ pub(super) struct Held {
 
 impl Default for Held {
     fn default() -> Self {
-        Held::new(None, AgentConfig::default(), &[], None, None, |_, _| {})
+        Held::new(
+            Stamps::default(),
+            AgentConfig::default(),
+            &[],
+            None,
+            None,
+            |_, _| {},
+        )
     }
 }
 
@@ -167,7 +204,7 @@ impl Held {
     /// `[agent]`, the warnings already shown, the Settings sent, and the
     /// unredacted pre-discovery file config; and the app's check.
     pub(super) fn new(
-        stamp: Option<Stamp>,
+        stamp: Stamps,
         file_agent: AgentConfig,
         warnings: &[String],
         sent: Option<SettingsFile>,
@@ -199,14 +236,14 @@ impl Held {
         }
     }
 
-    fn stamp(&self) -> Option<Stamp> {
+    fn stamp(&self) -> Stamps {
         *self
             .stamp
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn set_stamp(&self, stamp: Option<Stamp>) {
+    fn set_stamp(&self, stamp: Stamps) {
         *self
             .stamp
             .lock()
@@ -375,36 +412,80 @@ fn patched(discovered: &AgentConfig, file: &AgentConfig, previous: &AgentConfig)
     agent
 }
 
+pub(super) fn write_in_background(
+    ctx: Ctx,
+    changes: Vec<perch_core::Setting>,
+    request: Option<u64>,
+) {
+    ctx.clear_notice();
+    tokio::spawn(async move {
+        let Some(path) = perch_core::config::config_path() else {
+            ctx.notice("There is no place for config.toml");
+            return;
+        };
+        if write(&ctx, &path, changes).await {
+            if let Some(request) = request {
+                let _ = ctx.events.send(Event::SettingsWritten(request));
+            }
+        }
+    });
+}
+
 /// Make `changes` to the file at `path` and take the result up. A refused
 /// write is said, and the page is sent the file as it was, so a control
 /// that showed the new value goes back.
-pub(super) async fn write(ctx: &Ctx, path: &Path, changes: Vec<perch_core::Setting>) {
+pub(super) async fn write(ctx: &Ctx, path: &Path, changes: Vec<perch_core::Setting>) -> bool {
+    let _turn = ctx.settings.turn.lock().await;
     let known = ctx.config().repo.clone();
-    let written = {
-        let _turn = ctx.settings.turn.lock().await;
-        perch_core::write_settings(path, &changes, &known)
-    };
+    let written = perch_core::write_settings(path, &changes, &known);
     match written {
-        Ok(_) => {
-            let _ = take_up_whole_config(ctx, path).await;
-        }
+        Ok(_) => take_up_locked(ctx, path).await.is_ok(),
         Err(message) => {
             ctx.notice(message);
             ctx.settings.send_again(ctx);
+            false
         }
     }
 }
 
-/// Look at the file again, and take it up when it has changed since it was
-/// last read. A file that has gone is left alone: an editor may be between
-/// taking the old one away and putting the new one down, and Perch keeps
-/// what it read last. Says whether it took the file up.
+/// Reload changes to either file, including credential deletion. Ignore a
+/// missing config alone while an editor replaces it.
+#[cfg(test)]
 pub(super) async fn look_again(ctx: &Ctx, path: &Path) -> bool {
-    let now = stamp(path);
-    if now.is_none() || now == ctx.settings.stamp() {
+    poll_files(ctx, path, &cli_hosts::paths()).await
+}
+
+async fn poll_files(ctx: &Ctx, path: &Path, cli_paths: &[Option<PathBuf>; 2]) -> bool {
+    let held = &ctx.settings;
+    let _turn = held.turn.lock().await;
+    let now = stamps_with_cli(path, cli_paths);
+    let last = held.stamp();
+    if now.credentials != last.credentials || (now.config.is_some() && now.config != last.config) {
+        let _ = take_up_locked(ctx, path).await;
+        return true;
+    }
+    if now.cli == last.cli {
         return false;
     }
-    let _ = take_up_whole_config(ctx, path).await;
+
+    // A CLI login can create the first host even before Perch has a config.
+    // Keep the running clients and probes, and publish only a changed suggestion list.
+    held.set_stamp(Stamps {
+        cli: now.cli,
+        ..last
+    });
+    let Some(mut file) = held
+        .with_last(|file| file)
+        .filter(|file| file.config.is_some())
+    else {
+        return false;
+    };
+    let hosts = cli_hosts::discover(&ctx.config(), cli_paths);
+    if file.detected_cli_hosts == hosts {
+        return false;
+    }
+    file.detected_cli_hosts = hosts;
+    held.send(ctx, file);
     true
 }
 
@@ -415,9 +496,10 @@ pub(super) fn watch(ctx: Ctx, path: PathBuf) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick is now, and startup has just read the file.
         tick.tick().await;
+        let cli_paths = cli_hosts::paths();
         loop {
             tick.tick().await;
-            look_again(&ctx, &path).await;
+            poll_files(&ctx, &path, &cli_paths).await;
         }
     });
 }
@@ -437,10 +519,15 @@ pub(super) fn watch(ctx: Ctx, path: PathBuf) {
 ///
 /// Returns the running config the file now gives and all collected warnings.
 pub(super) async fn take_up_whole_config(ctx: &Ctx, path: &Path) -> Result<LoadedConfig, String> {
-    let held = ctx.settings.clone();
-    let _turn = held.turn.lock().await;
+    let _turn = ctx.settings.turn.lock().await;
+    take_up_locked(ctx, path).await
+}
+
+/// The caller holds the settings turn across the disk writes, read and publication.
+async fn take_up_locked(ctx: &Ctx, path: &Path) -> Result<LoadedConfig, String> {
+    let held = &ctx.settings;
     // Before the read, so an edit landing during it is looked at again.
-    held.set_stamp(stamp(path));
+    held.set_stamp(stamps(path));
     let (text, mut loaded) = match read_with(path, ctx.drivers.as_ref()) {
         Ok(read) => read,
         Err(error) => {
@@ -663,6 +750,173 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_cli_login_updates_only_suggestions_without_a_perch_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let gh = dir.path().join("hosts.yml");
+        let paths = [Some(gh.clone()), None];
+        let (ctx, events) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
+        let original_config = ctx.config();
+        let mut file = SettingsFile::read(&path, "", &original_config, &[]);
+        file.detected_cli_hosts.clear();
+        file.warnings.push("existing warning".into());
+        ctx.settings.send(&ctx, file);
+        assert!(matches!(events.try_recv(), Ok(Event::Settings(_))));
+        std::fs::write(&gh, "office.example: {user: alice}").unwrap();
+        assert!(poll_files(&ctx, &path, &paths).await);
+        let Event::Settings(file) = events.try_recv().unwrap() else {
+            panic!("expected Settings")
+        };
+        assert_eq!(file.warnings, ["existing warning"]);
+        assert_eq!(file.detected_cli_hosts[0].host, "office.example");
+        assert!(events.try_recv().is_err());
+        assert!(!poll_files(&ctx, &path, &paths).await);
+
+        // Changing only the ignored token field must not publish a duplicate snapshot.
+        std::fs::write(&gh, "office.example: {user: alice, oauth_token: fixture}").unwrap();
+        assert!(!poll_files(&ctx, &path, &paths).await);
+        assert!(events.try_recv().is_err());
+        std::fs::remove_file(&gh).unwrap();
+        assert!(poll_files(&ctx, &path, &paths).await);
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Settings(file)) if file.detected_cli_hosts.is_empty())
+        );
+        assert!(events.try_recv().is_err());
+        assert!(Arc::ptr_eq(&original_config, &ctx.config()));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn account_and_saved_token_take_effect_together_and_reload_on_rotation_or_deletion() {
+        use perch_core::config_edit::{ProviderEdit, ProviderScope, ProviderValue};
+        use perch_core::{ForgeId, Setting, WriteOnlyToken};
+        use perch_forge::ForgeAuthStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let creds = dir.path().join("credentials.toml");
+        let (ctx, events) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
+        let (base, _) = super::super::tests::serve_by_request(|path, headers| {
+            if path == "/api/v4/user" {
+                for user in ["original", "rotated"] {
+                    if headers
+                        .iter()
+                        .any(|h| h.ends_with(&format!(" {user}-saved-fixture")))
+                    {
+                        return ("200 OK", format!(r#"{{"id":1,"username":"{user}"}}"#));
+                    }
+                }
+                return ("401 Unauthorized", "{}".into());
+            }
+            ("200 OK", "{}".into())
+        });
+        let id = ForgeId::new("lab").unwrap();
+        let token = |secret| Setting::ForgeToken {
+            id: id.clone(),
+            token: Some(WriteOnlyToken::new(secret)),
+        };
+        let add = |host: &str| Setting::Provider {
+            scope: ProviderScope::Forge,
+            id: id.to_string(),
+            edit: ProviderEdit::Add(
+                [
+                    ("kind".into(), Some(ProviderValue::Text("gitlab".into()))),
+                    ("host".into(), Some(ProviderValue::Text(host.into()))),
+                    (
+                        "api_url".into(),
+                        Some(ProviderValue::Text(format!("{base}/api/v4"))),
+                    ),
+                ]
+                .into(),
+            ),
+        };
+        write(
+            &ctx,
+            &path,
+            vec![add("invalid/path"), token("never-written")],
+        )
+        .await;
+        assert!(!creds.exists());
+        let wait_for_viewer = |expected: &'static str| {
+            let id = id.clone();
+            let events = &events;
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        for event in events.try_iter() {
+                            if let Event::Forges(snapshot) = event {
+                                if let Some(s) = snapshot.summaries.iter().find(|s| s.id == id) {
+                                    assert_ne!(s.auth_status, ForgeAuthStatus::Unconfigured);
+                                    if matches!(&s.auth_status, ForgeAuthStatus::Connected { viewer: Some(user) } if user == expected) {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.unwrap();
+            }
+        };
+        write(
+            &ctx,
+            &path,
+            vec![
+                add(base.strip_prefix("http://").unwrap()),
+                token("original-saved-fixture"),
+            ],
+        )
+        .await;
+        wait_for_viewer("original").await;
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("original-saved-fixture"));
+        let sent = ctx.settings.with_last(|file| file.unwrap());
+        assert!(sent
+            .config
+            .as_ref()
+            .unwrap()
+            .forge
+            .saved_token_accounts
+            .contains(&id));
+        assert!(!serde_json::to_string(&sent)
+            .unwrap()
+            .contains("original-saved-fixture"));
+        assert!(!look_again(&ctx, &path).await);
+
+        std::fs::write(&creds, "[forge.lab]\ntoken = 'rotated-saved-fixture'").unwrap();
+        assert!(look_again(&ctx, &path).await);
+        wait_for_viewer("rotated").await;
+        std::fs::remove_file(&creds).unwrap();
+        assert!(look_again(&ctx, &path).await);
+        assert!(!ctx
+            .config()
+            .to_client_config()
+            .forge
+            .saved_token_accounts
+            .contains(&id));
+        let history = perch_http::recent_auth_secrets();
+        for secret in ["original-saved-fixture", "rotated-saved-fixture"] {
+            assert!(history.iter().any(|s| s.expose() == secret));
+        }
+        write(&ctx, &path, vec![token("to-be-removed")]).await;
+        write(
+            &ctx,
+            &path,
+            vec![Setting::Provider {
+                scope: ProviderScope::Forge,
+                id: id.to_string(),
+                edit: ProviderEdit::Remove,
+            }],
+        )
+        .await;
+        assert!(!std::fs::read_to_string(creds)
+            .unwrap_or_default()
+            .contains("to-be-removed"));
+        assert!(!ctx.config().forge.providers.contains_key("lab"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn reloading_unchanged_settings_recovers_an_agent_after_gateway_login() {
@@ -792,7 +1046,14 @@ printf '{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":%s
         };
         let old = config("old");
         let new = config("new");
-        let held = Held::new(None, old.agent.clone(), &[], None, None, |_, _| {});
+        let held = Held::new(
+            Stamps::default(),
+            old.agent.clone(),
+            &[],
+            None,
+            None,
+            |_, _| {},
+        );
         let (events, mut reports) = tokio::sync::mpsc::unbounded_channel();
         let sender = super::super::EventSender::to_sink(move |_, event| {
             if let Event::Usage(board) = event {

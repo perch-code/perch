@@ -71,7 +71,8 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         }
     }).await;
 
-    let (gl_base, gl_srv) = mock_http(|path, _| {
+    let (gl_base, gl_srv) = mock_http(|path, request| {
+        assert!(request.lines().any(|line| line.eq_ignore_ascii_case("private-token: glpat-e2e")));
         if path == "/api/v4/user" {
             r#"{"id":1,"username":"gl-user","avatar_url":""}"#.into()
         } else if path.contains("/merge_requests/42") {
@@ -82,7 +83,9 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     })
     .await;
 
-    let (bb_base, bb_srv) = mock_http(|path, _| {
+    let (bb_base, bb_srv) = mock_http(|path, request| {
+        // Basic authentication combines the configured email with the separately saved token.
+        assert!(request.lines().any(|line| line == "authorization: Basic cGVyY2hAZXhhbXBsZS5jb206YmItZTJl"));
         if path == "/2.0/user" {
             r#"{"username":"bb-user"}"#.into()
         } else if path == "/2.0/repositories/ws/service/commit/bbb222bbb222" {
@@ -95,8 +98,12 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     })
     .await;
 
-    let loaded = Config::parse_loaded(&format!(
-        r#"
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
         [forge.providers.github]
         kind = "github"
         host = "github.com"
@@ -111,9 +118,6 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         host = "gitlab.internal.example"
         api_url = "{gl_base}/api/v4"
         git_protocol = "ssh"
-
-        [forge.providers.work-gitlab.auth]
-        token = "glpat-e2e"
 
         [forge.providers.work-gitlab.access]
         header_name = "cf-access-token"
@@ -137,7 +141,7 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         api_url = "{bb_base}/2.0"
 
         [forge.providers.bb-cloud.auth]
-        token = "bb-e2e"
+        basic_username = "perch@example.com"
 
         [[repo]]
         github = "acme/service"
@@ -152,13 +156,22 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         path = "ws/service"
         name = "bb-service"
         "#
-    ))
+        ),
+    )
     .unwrap();
 
+    let credentials = [("bb-cloud", "bb-e2e"), ("work-gitlab", "glpat-e2e")].map(|(id, value)| {
+        perch_core::Setting::ForgeToken {
+            id: perch_core::ForgeId::new(id).unwrap(),
+            token: Some(perch_core::WriteOnlyToken::new(value)),
+        }
+    });
+    perch_core::write_settings(&path, &credentials, &[]).unwrap();
+    let drivers = perch_forges::default_drivers();
+    let loaded = Config::load_loaded_from_with(&path, drivers.as_ref());
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     let config = loaded.config;
 
-    let drivers = perch_forges::default_drivers();
     let (registry, mut summaries) = build_registry(&config, &drivers);
     assert_eq!(registry.len(), 5);
     assert_eq!(summaries.len(), 5);
@@ -265,7 +278,6 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
     );
 
     // 3. Same leaf name (`service`) on three hosts never collides in `perch-git` `Store`.
-    let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let bare_paths = [
         store.bare_path(&gh_key),

@@ -327,6 +327,7 @@ async fn issue_discussions_use_issue_endpoints() {
         kind = "github"
         api_url = "{base}"
         graphql_url = "{base}/unavailable"
+        auth.token = "fixture-token"
     "#
     ))
     .unwrap();

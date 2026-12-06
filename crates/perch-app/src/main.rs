@@ -118,7 +118,7 @@ fn main() {
         tracing::warn!(%error, "couldn't set the initial theme");
     }
     tracing::info!("perch starting");
-    let config = perch_core::Config::load();
+    let config = crate::client_settings::Local::read().config;
     theme::set_display(config.display);
     let ui = config.ui;
     theme::install_code_font(ui.code_font.as_deref());

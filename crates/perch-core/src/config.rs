@@ -5,10 +5,12 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::credentials::Credentials;
 use crate::id::{
     parse_user_repo_input, ForgeId, ForgeKind, GitProtocol, HostSpec, RepoKey, GITHUB_COM,
     GITLAB_COM,
 };
+use crate::WriteOnlyToken;
 
 /// Validation rules supplied by the active forge drivers without requiring
 /// `perch-core` to depend on driver crates.
@@ -227,6 +229,10 @@ pub struct ClientForgeSection {
     /// redacting credentials, so a private account never appears to use the CLI.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cli_sign_in_accounts: BTreeSet<ForgeId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub saved_token_accounts: BTreeSet<ForgeId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub config_token_accounts: BTreeSet<ForgeId>,
 }
 
 /// Redacted, settings-safe configuration snapshot sent over the wire to windows.
@@ -585,6 +591,9 @@ pub struct ForgeAuthConfig {
     /// Non-interactive command whose stdout is the forge token (e.g. `["glab", "config", "get", "token"]`).
     #[serde(default)]
     pub token_command: Vec<String>,
+    /// From the engine's credentials.toml only. Never accepted in config.toml or sent to clients.
+    #[serde(skip)]
+    pub saved_token: Option<WriteOnlyToken>,
     /// Last-resort static token; read from config, never serialized over the wire.
     #[serde(default, skip_serializing)]
     pub token: Option<String>,
@@ -3152,6 +3161,14 @@ impl RawConfig {
 
     /// Validate a parsed TOML config into a runtime `Config` and collected load warnings.
     pub fn validate(self, rules: &dyn ForgeValidationRules) -> LoadedConfig {
+        self.validate_with_credentials(rules, Ok(&Credentials::default()))
+    }
+
+    fn validate_with_credentials(
+        self,
+        rules: &dyn ForgeValidationRules,
+        credentials: Result<&Credentials, &String>,
+    ) -> LoadedConfig {
         if !self.project.is_empty() {
             return LoadedConfig {
                 config: Config::fallback(),
@@ -3202,6 +3219,28 @@ impl RawConfig {
             keybindings: self.keybindings,
             remote: self.remote,
         };
+        match credentials {
+            Ok(credentials) => {
+                for (name, provider) in &mut config.forge.providers {
+                    if let Ok(id) = ForgeId::new(name) {
+                        provider.connection.auth.saved_token = credentials.get(&id).cloned();
+                    }
+                }
+            }
+            Err(error) => {
+                // We cannot tell which declared accounts own a saved token.
+                // Preserve their routing and never hand them another identity.
+                config.forge.private_auth.extend(
+                    config
+                        .forge
+                        .providers
+                        .keys()
+                        .map(|id| id.to_ascii_lowercase()),
+                );
+                tracing::warn!("{error}");
+                warnings.push(error.clone());
+            }
+        }
         config.validate_forges(rules, &mut warnings);
         config.keep_well_formed_repos(raw_repos, rules, &mut warnings);
         if let Some(id) = &mut config.agent.summary_provider {
@@ -3338,16 +3377,10 @@ impl Config {
 
     /// Read and validate `path` using `rules`, returning fallback defaults if missing or malformed.
     pub fn load_loaded_from_with(path: &Path, rules: &dyn ForgeValidationRules) -> LoadedConfig {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return LoadedConfig {
-                config: Self::fallback(),
-                warnings: Vec::new(),
-            };
-        };
-        match Self::parse_loaded_with(&text, rules) {
+        match Self::read_loaded_with(path, rules) {
             Ok(loaded) => loaded,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "ignoring malformed config");
+                tracing::warn!(path = %path.display(), error = %e, "ignoring unreadable config");
                 LoadedConfig {
                     config: Self::fallback(),
                     warnings: Vec::new(),
@@ -3373,7 +3406,7 @@ impl Config {
         rules: &dyn ForgeValidationRules,
     ) -> Result<LoadedConfig, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse_text_loaded_with(&text, rules),
+            Ok(text) => Self::parse_text_with_credentials(&text, path, rules),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoadedConfig {
                 config: Self::fallback(),
                 warnings: Vec::new(),
@@ -3457,6 +3490,26 @@ impl Config {
     ) -> Result<LoadedConfig, String> {
         Self::parse_loaded_with(text, rules)
             .map_err(|e| toml_error_line(text, e.span(), e.message()))
+    }
+
+    /// Parse engine config with the credentials stored next to its on-disk path.
+    pub fn parse_text_with_credentials(
+        text: &str,
+        path: &Path,
+        rules: &dyn ForgeValidationRules,
+    ) -> Result<LoadedConfig, String> {
+        let credentials = Credentials::read(&credentials_path(path));
+        Self::parse_with_store(text, rules, credentials.as_ref())
+    }
+
+    pub(crate) fn parse_with_store(
+        text: &str,
+        rules: &dyn ForgeValidationRules,
+        credentials: Result<&Credentials, &String>,
+    ) -> Result<LoadedConfig, String> {
+        let raw =
+            RawConfig::parse(text).map_err(|e| toml_error_line(text, e.span(), e.message()))?;
+        Ok(raw.validate_with_credentials(rules, credentials))
     }
 
     /// Parse and validate `text` into runtime config, ignoring load warnings.
@@ -3564,7 +3617,9 @@ impl Config {
             {
                 warnings.push(format!("config.toml: [forge.providers.{id}.tls] client_cert and client_key must be configured together; the connection is unavailable"));
             }
-            if provider.connection.auth.token.is_some() {
+            if provider.connection.auth.token.is_some()
+                || provider.connection.auth.saved_token.is_some()
+            {
                 self.forge.private_auth.insert(id.clone());
             }
             self.forge.providers.insert(id, provider);
@@ -3572,6 +3627,7 @@ impl Config {
         for (id, provider) in &self.forge.providers {
             let connection = &provider.connection;
             if provider.requests_ambient_auth()
+                && !self.forge.private_auth.contains(id)
                 && self.ambient_auth_owner(connection.kind, &connection.host) != Some(id)
             {
                 warnings.push(format!("config.toml: [forge.providers.{id}] needs its own auth on shared host {}. This account is unavailable", connection.host));
@@ -3634,6 +3690,7 @@ impl Config {
             .map(|(id, provider)| {
                 let mut redacted = provider.clone();
                 redacted.connection.auth.token = None;
+                redacted.connection.auth.saved_token = None;
                 (id.clone(), redacted)
             })
             .collect();
@@ -3643,6 +3700,20 @@ impl Config {
             github_host: self.github_host.clone(),
             forge: ClientForgeSection {
                 providers,
+                saved_token_accounts: self
+                    .forge
+                    .providers
+                    .iter()
+                    .filter(|(_, p)| p.connection.auth.saved_token.is_some())
+                    .filter_map(|(id, _)| ForgeId::new(id).ok())
+                    .collect(),
+                config_token_accounts: self
+                    .forge
+                    .providers
+                    .iter()
+                    .filter(|(_, p)| p.connection.auth.token.is_some())
+                    .filter_map(|(id, _)| ForgeId::new(id).ok())
+                    .collect(),
                 cli_sign_in_accounts: self
                     .resolved_forges()
                     .into_iter()
@@ -3869,7 +3940,7 @@ pub fn toml_error_line(text: &str, span: Option<std::ops::Range<usize>>, message
 
 /// Perch's data directory: `$PERCH_HOME`, else `~/.perch`.
 ///
-/// Under it: `config.toml`, `perch.db`, `avatars/`, `repos/`, `homes/`,
+/// Under it: `config.toml`, `credentials.toml`, `perch.db`, `avatars/`, `repos/`, `homes/`,
 /// `updates/`, and `worktrees/` by default.
 pub fn perch_home() -> PathBuf {
     match std::env::var_os("PERCH_HOME").filter(|v| !v.is_empty()) {
@@ -3880,6 +3951,11 @@ pub fn perch_home() -> PathBuf {
 
 pub fn config_path() -> Option<PathBuf> {
     Some(perch_home().join("config.toml"))
+}
+
+/// The engine-owned forge tokens stored beside this configuration file.
+pub fn credentials_path(config: &Path) -> PathBuf {
+    config.with_file_name("credentials.toml")
 }
 
 /// The home, made if it is not there yet.
@@ -6226,8 +6302,13 @@ path = "team/repo"
     }
 
     #[test]
-    fn only_one_gitlab_account_can_inherit_auth_on_each_host() {
-        for host in [GITLAB_COM, "work.example"] {
+    fn only_one_account_can_inherit_cli_auth_on_each_host() {
+        for (kind, host) in [
+            ("gitlab", GITLAB_COM),
+            ("github", GITHUB_COM),
+            ("gitlab", "work.example"),
+            ("github", "work.example"),
+        ] {
             for (primary, sibling, expected) in [
                 ("", "", false),
                 ("default = true", "", true),
@@ -6238,11 +6319,11 @@ path = "team/repo"
                 let cfg = Config::parse(&format!(
                     r#"
                     [forge.providers.first]
-                    kind = "gitlab"
+                    kind = "{kind}"
                     host = "{host}"
                     {primary}
                     [forge.providers.second]
-                    kind = "gitlab"
+                    kind = "{kind}"
                     host = "{host}"
                     {sibling}
                 "#
@@ -6285,6 +6366,19 @@ path = "team/repo"
             .unwrap();
         assert!(ghe.connection.ambient_discovery);
         assert!(!ghe.connection.login_shell_fallback);
+        let explicit =
+            Config::parse("[forge.providers.enterprise]\nkind='github'\nhost='ghe.example'")
+                .unwrap()
+                .forge_by_id("enterprise")
+                .unwrap();
+        assert_eq!(explicit.connection.auth, ghe.connection.auth);
+        assert!(explicit.connection.ambient_discovery);
+        assert!(!explicit.connection.login_shell_fallback);
+        assert!(explicit.connection.auth.token_env.is_empty());
+        assert_eq!(
+            explicit.connection.auth.token_command,
+            ["gh", "auth", "token", "--hostname", "ghe.example"]
+        );
 
         let lab = resolved.iter().find(|f| f.id.as_str() == "lab").unwrap();
         assert!(lab.connection.ambient_discovery);

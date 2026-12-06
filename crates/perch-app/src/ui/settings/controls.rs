@@ -820,6 +820,189 @@ pub(crate) fn entry_input(
         })
 }
 
+fn token_input_text(text: &str, from_clipboard: bool) -> Option<&str> {
+    let text = if from_clipboard { text.trim() } else { text };
+    if from_clipboard && text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text)
+}
+
+/// A write-only field. Floem's text input exposes its buffer to text layout,
+/// accessibility and clipboard commands. Only bullet glyphs reach those
+/// surfaces here. Cursor positions are character offsets.
+pub(crate) fn secret_input(
+    settings: super::SettingsState,
+    enabled: impl Fn() -> bool + 'static,
+    draft: RwSignal<String>,
+    submit: impl Fn() + 'static,
+    debug: String,
+) -> impl View {
+    let selection = RwSignal::new((0usize, 0usize)); // anchor, cursor
+    let focused = RwSignal::new(false);
+    let len = floem::reactive::Memo::new(move |_| draft.with(|s| s.chars().count()));
+    let replace = move |text: &str, from_clipboard: bool| {
+        let Some(text) = token_input_text(text, from_clipboard) else {
+            return;
+        };
+        let (anchor, caret) = selection.get_untracked();
+        let start = anchor.min(caret).min(len.get_untracked());
+        let end = anchor.max(caret);
+        draft.update(|value| {
+            let byte = |pos| {
+                value
+                    .char_indices()
+                    .nth(pos)
+                    .map_or(value.len(), |(i, _)| i)
+            };
+            value.replace_range(byte(start)..byte(end), text);
+        });
+        let pos = start + text.chars().count();
+        selection.set((pos, pos));
+    };
+    // Keep the cursor in view even for a long pasted token.
+    let runs = floem::reactive::Memo::new(move |_| {
+        let n = len.get();
+        let (a, c) = selection.get();
+        let c = c.min(n);
+        let a = a.min(n);
+        let offset = c.saturating_sub(18);
+        let end = n.min(offset + 24);
+        let lo = a.min(c).clamp(offset, end);
+        let hi = a.max(c).clamp(offset, end);
+        (lo - offset, hi - lo, end - hi, c <= a)
+    });
+    let bullets = move |i| {
+        Label::derived(move || {
+            let (before, selected, after, caret_before) = runs.get();
+            let caret = focused.get();
+            match i {
+                0 => format!(
+                    "{}{}",
+                    "•".repeat(before),
+                    if caret && caret_before { "│" } else { "" }
+                ),
+                1 => "•".repeat(selected),
+                _ => format!(
+                    "{}{}",
+                    if caret && !caret_before { "│" } else { "" },
+                    "•".repeat(after)
+                ),
+            }
+        })
+        .style(move |s| {
+            s.selectable(false)
+                .pointer_events_none()
+                .apply_if(i == 1 && focused.get(), |s| {
+                    s.background(theme::selection_bg())
+                })
+        })
+    };
+    let input = Stack::horizontal((
+        Label::new("Paste or type a token").style(move |s| {
+            s.color(theme::fg_subtle())
+                .pointer_events_none()
+                .apply_if(len.get() != 0 || focused.get(), |s| s.hide())
+        }),
+        bullets(0),
+        bullets(1),
+        bullets(2),
+    ))
+    .debug_name(debug);
+    let id = input.view_id();
+    let editing = settings.editing;
+    input
+        .on_event_stop(el::Click, move |_, _| id.request_focus())
+        .on_event_cont(el::FocusGained, move |_, _| {
+            focused.set(true);
+            editing.set(Some(id));
+        })
+        .on_event_cont(el::FocusLost, move |_, _| {
+            focused.set(false);
+            if editing.get_untracked() == Some(id) {
+                editing.set(None);
+            }
+        })
+        .on_event_stop(el::ImeCommit, move |_, text| replace(text, false))
+        .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
+            let (a, c) = selection.get_untracked();
+            let n = len.get_untracked();
+            let (a, c) = (a.min(n), c.min(n));
+            let shift = key.modifiers.contains(Modifiers::SHIFT);
+            let plain = (key.modifiers - Modifiers::SHIFT).is_empty();
+            let command = key.modifiers == crate::ui::OS_MOD;
+            let paste = command
+                || (cfg!(target_os = "linux")
+                    && key.modifiers == (Modifiers::CONTROL | Modifiers::SHIFT));
+            if key.is_composing {
+                return EventPropagation::Continue;
+            }
+            match key.code {
+                Code::KeyV if paste => {
+                    if let Ok(text) = floem::Clipboard::get_contents() {
+                        replace(&text, true);
+                    }
+                }
+                Code::KeyA if command => selection.set((0, n)),
+                Code::KeyC | Code::KeyX if command => {}
+                Code::Backspace | Code::Delete if plain => {
+                    if a == c {
+                        let other = if key.code == Code::Backspace {
+                            c.saturating_sub(1)
+                        } else {
+                            (c + 1).min(n)
+                        };
+                        selection.set((other, c));
+                    }
+                    replace("", false);
+                }
+                Code::ArrowLeft | Code::ArrowRight | Code::Home | Code::End if plain => {
+                    let pos = match key.code {
+                        Code::Home => 0,
+                        Code::End => n,
+                        Code::ArrowLeft if a != c && !shift => a.min(c),
+                        Code::ArrowRight if a != c && !shift => a.max(c),
+                        Code::ArrowLeft => c.saturating_sub(1),
+                        _ => (c + 1).min(n),
+                    };
+                    selection.set((if shift { a } else { pos }, pos));
+                }
+                Code::Enter | Code::NumpadEnter if plain => submit(),
+                Code::Escape if plain => {
+                    draft.set(String::new());
+                    selection.set((0, 0));
+                    id.clear_focus();
+                }
+                _ if plain => match &key.key {
+                    Key::Character(text) => replace(text, false),
+                    _ => return EventPropagation::Continue,
+                },
+                _ => return EventPropagation::Continue,
+            }
+            EventPropagation::Stop
+        })
+        .on_cleanup(move || {
+            if editing.try_get_untracked() == Some(Some(id)) {
+                editing.set(None);
+            }
+        })
+        .style(move |s| {
+            s.width(CONTROL_WIDTH)
+                .max_width_full()
+                .height(CONTROL_HEIGHT)
+                .padding_horiz(10.)
+                .items_center()
+                .font_size(theme::TEXT_META)
+                .background(theme::canvas())
+                .border(1.)
+                .border_color(theme::border())
+                .border_radius(theme::RADIUS)
+                .keyboard_navigable()
+                .focus(|s| s.border_color(theme::accent()))
+                .set_disabled(!enabled())
+        })
+}
+
 /// The keys macOS keeps for itself: Quit, Hide and Hide Others, which the
 /// app menu holds, and the app switcher. They never reach Perch.
 const TAKEN: [&str; 4] = ["super+q", "super+h", "alt+super+h", "super+tab"];
@@ -1147,4 +1330,19 @@ pub(crate) fn open_in_editor_button(page: Page, debug: &'static str) -> impl Vie
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_input_text;
+
+    #[test]
+    fn secret_paste_trims_padding_and_rejects_embedded_controls() {
+        assert_eq!(token_input_text("\r\n  abc\t\n", true), Some("abc"));
+        assert_eq!(token_input_text("ab\tcd", true), None);
+        assert_eq!(token_input_text("ab\ncd", true), None);
+        assert_eq!(token_input_text(" \t\n", true), None);
+        assert_eq!(token_input_text(" ", false), Some(" "));
+        assert_eq!(token_input_text("", false), Some(""));
+    }
 }

@@ -26,6 +26,7 @@ const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum ResolvedTokenSource {
     EnvVar(String),
     Command(String),
+    CredentialsFile,
     ConfigFile,
     LoginShell(String),
 }
@@ -35,6 +36,7 @@ impl ResolvedTokenSource {
         match self {
             Self::EnvVar(name) => name.clone(),
             Self::Command(label) => label.clone(),
+            Self::CredentialsFile => "saved token".to_owned(),
             Self::ConfigFile => "config.toml".to_owned(),
             Self::LoginShell(name) => format!("{name} in the login shell"),
         }
@@ -116,6 +118,11 @@ pub fn recent_auth_secrets() -> Vec<SecretString> {
         .iter()
         .cloned()
         .collect()
+}
+
+/// Retain a configured secret for feedback redaction, including after it is replaced.
+pub fn remember_auth_secret(value: &str) -> Result<(), HttpError> {
+    remember_secret(&SecretString::new(value), true)
 }
 
 fn remember_secret(value: &SecretString, explicit_credential: bool) -> Result<(), HttpError> {
@@ -394,10 +401,19 @@ impl TokenProvider {
         }
         let fallback = self
             .config
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .saved_token
+            .as_ref()
+            .map(|token| token.expose().trim())
+            .filter(|s| !s.is_empty())
+            .map(|value| (value, ResolvedTokenSource::CredentialsFile))
+            .or_else(|| {
+                self.config
+                    .token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|value| (value, ResolvedTokenSource::ConfigFile))
+            });
         let mut config_error = None;
         if !self.config.token_command.is_empty() {
             match self.run_token_command().await {
@@ -428,11 +444,8 @@ impl TokenProvider {
                 _ => {}
             }
         }
-        if let Some(token) = fallback {
-            return Ok(Some((
-                SecretString::new(token),
-                ResolvedTokenSource::ConfigFile,
-            )));
+        if let Some((token, source)) = fallback {
+            return Ok(Some((SecretString::new(token), source)));
         }
         #[cfg(unix)]
         if self.login_shell_fallback && !self.config.token_env.is_empty() {
@@ -448,6 +461,13 @@ impl TokenProvider {
 
     async fn run_token_command(&self) -> Result<Zeroizing<String>, CommandError> {
         let argv = &self.config.token_command;
+        if matches!(argv.as_slice(), [program, auth, token, flag, host]
+            if matches!(Path::new(program).file_name().and_then(OsStr::to_str), Some("gh" | "gh.exe"))
+                && auth == "auth" && token == "token"
+                && flag == "--hostname" && !host.eq_ignore_ascii_case(perch_core::GITHUB_COM))
+        {
+            return run_helper(argv, self.timeout, CommandMode::EnterpriseGhToken).await;
+        }
         let Some(host) = glab_config_host(argv) else {
             return run_command(argv, self.timeout).await;
         };
@@ -834,6 +854,7 @@ impl Drop for CommandGroup {
 #[derive(Clone, Copy)]
 enum CommandMode<'a> {
     Normal,
+    EnterpriseGhToken,
     GlabToken,
     GlabCredential(&'a str),
     GlabStatus,
@@ -877,7 +898,22 @@ async fn run_command_with_path(
     if let Some(child_path) = augmented_path(path_env, extra_dirs) {
         cmd.env("PATH", child_path);
     }
-    let stored_glab = !matches!(mode, CommandMode::Normal);
+    if matches!(mode, CommandMode::EnterpriseGhToken) {
+        // Environment tokens are process-wide. Only the CLI store selects a token by host.
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_HOST",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        ] {
+            cmd.env_remove(name);
+        }
+    }
+    let stored_glab = matches!(
+        mode,
+        CommandMode::GlabCredential(_) | CommandMode::GlabToken | CommandMode::GlabStatus
+    );
     if command_label(argv) == "glab" {
         // Deprecated prompt flags can make glab print warnings alongside the token.
         cmd.env_remove("NO_PROMPT").env_remove("PROMPT_DISABLED");

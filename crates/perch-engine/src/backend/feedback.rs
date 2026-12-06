@@ -27,15 +27,21 @@ static DIAGNOSIS: LazyLock<Mutex<Option<Arc<perch_agent::Run>>>> =
     LazyLock::new(|| Mutex::new(None));
 
 /// Collect, look into it, search, and put the preview together.
-pub(super) async fn prepare(ctx: &Ctx, request: PrepareRequest) {
+pub(super) async fn prepare(ctx: &Ctx, mut request: PrepareRequest) {
     let attempt = request.attempt;
     let step = |step| {
         let _ = ctx.events.send(Event::FeedbackStep { attempt, step });
     };
     step(Step::Collecting);
-    let context = collect(ctx, &request).await;
+    let mut context = collect(ctx, &request).await;
+    let exact = secrets(ctx).exact;
+    let mut redacted = context.redact_credentials(&exact);
+    (request.title, _) = feedback::redact_credentials_and_emails(&request.title, &exact);
+    let (body, found) = feedback::redact_credentials_and_emails(&request.body, &exact);
+    request.body = body;
+    redacted += found;
 
-    let (notes, notes_error) = match (&request.choice, request.diagnose) {
+    let (mut notes, mut notes_error) = match (&request.choice, request.diagnose) {
         (Some(choice), true) => {
             step(Step::Diagnosing);
             match diagnose(ctx, &request, &context, choice.clone()).await {
@@ -56,7 +62,15 @@ pub(super) async fn prepare(ctx: &Ctx, request: PrepareRequest) {
         &context,
         notes.as_ref(),
     );
-    let (preview, redacted) = feedback::redact(&text, &secrets(ctx));
+    let secrets = secrets(ctx);
+    let (preview, found) = feedback::redact(&text, &secrets);
+    redacted += found;
+    if let Some(notes) = &mut notes {
+        notes.text = feedback::redact_credentials_and_emails(&notes.text, &secrets.exact).0;
+    }
+    if let Some(error) = &mut notes_error {
+        *error = feedback::redact_credentials_and_emails(error, &secrets.exact).0;
+    }
     let _ = ctx.events.send(Event::FeedbackReady(Box::new(Prepared {
         attempt,
         context,
@@ -110,7 +124,7 @@ pub(super) async fn file(
         })
     {
         failed(SendError {
-            message: "The text still holds your GitHub token.".into(),
+            message: "The text still contains a forge access token.".into(),
             forbidden: false,
         });
         return;
@@ -480,12 +494,13 @@ fn configured_secrets(
             );
         }
     }
-    exact.extend(
-        config
-            .resolved_forges()
-            .into_iter()
-            .filter_map(|forge| forge.connection.auth.token),
-    );
+    for forge in config.resolved_forges() {
+        let auth = forge.connection.auth;
+        exact.extend(auth.token);
+        if let Some(saved) = auth.saved_token {
+            exact.push(saved.expose().to_owned());
+        }
+    }
     exact.extend(config.token.iter().cloned());
     for backend in perch_agent::Backend::ALL {
         let env = crate::providers::agent_env_config(config, backend);
@@ -1233,17 +1248,25 @@ mod tests {
             [agent.env_commands]
             GATEWAY = ["printf", "private-dynamic-value"]
         "#;
-        let config = perch_core::Config::parse(text).unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        std::fs::write(
+            dir.path().join("credentials.toml"),
+            "[forge.lab]\ntoken = 'private-saved-value'",
+        )
+        .unwrap();
+        let (_, loaded) = super::super::settings::read(&path).unwrap();
+        let config = loaded.config;
         let named = [(
             "PERCH_FEEDBACK_TEST_CUSTOM_NAME".into(),
             "rotating-opaque-value".into(),
         )];
         let exact = configured_secrets(&config, named.into_iter());
         assert!(exact.iter().any(|value| value == "rotating-opaque-value"));
-        let path = dir.path().join("test.toml");
-        std::fs::write(&path, text).unwrap();
+        assert!(exact.iter().any(|value| value == "private-saved-value"));
         let summary = config_summary(&path).join("\n");
         for value in [
+            "private-saved-value",
             "private-helper-argument",
             "private-static-value",
             "private-dynamic-value",
@@ -1257,7 +1280,7 @@ mod tests {
             crate::providers::agent_env_config(&ctx.config(), perch_agent::Backend::ClaudeCode);
         env.resolve_async().await.unwrap();
         let (clean, _) = feedback::redact(
-            "private-static-value private-dynamic-value internal.example/team/private",
+            "private-static-value private-saved-value private-dynamic-value internal.example/team/private",
             &secrets(&ctx),
         );
         assert!(!clean.contains("private"));

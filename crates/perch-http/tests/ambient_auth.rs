@@ -160,3 +160,82 @@ export GITLAB_TOKEN=gitlab-from-shell
     assert_eq!(gh.unwrap().unwrap().expose(), "github-from-shell");
     assert_eq!(gl.unwrap().unwrap().expose(), "gitlab-from-shell");
 }
+
+#[tokio::test]
+async fn host_scoped_gh_uses_only_the_enterprise_hosts_stored_credentials() {
+    const CHILD: &str = "PERCH_TEST_AMBIENT_GH_HOST_DIR";
+    let Ok(dir) = std::env::var(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let status = child("host_scoped_gh_uses_only_the_enterprise_hosts_stored_credentials")
+            .env(CHILD, dir.path())
+            .env("GITHUB_TOKEN", "public-token")
+            .env("GH_TOKEN", "public-token")
+            .env("GH_HOST", "other.example")
+            .env("GH_ENTERPRISE_TOKEN", "other-enterprise")
+            .env("GITHUB_ENTERPRISE_TOKEN", "other-enterprise")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let gh = Path::new(&dir).join("gh");
+    executable(
+        &gh,
+        r#"#!/bin/sh
+[ "$*" = 'auth token --hostname corp.example' ] || exit 1
+[ -z "${GITHUB_TOKEN+x}${GH_TOKEN+x}${GH_HOST+x}${GH_ENTERPRISE_TOKEN+x}${GITHUB_ENTERPRISE_TOKEN+x}" ] || exit 1
+echo stored-corp-token
+"#,
+    );
+    let mut auth =
+        perch_core::Config::parse("[forge.providers.work]\nkind='github'\nhost='corp.example'")
+            .unwrap()
+            .forge_by_id("work")
+            .unwrap()
+            .connection
+            .auth;
+    auth.token_command[0] = gh.to_str().unwrap().into();
+    for ambient in [true, false] {
+        let corp = TokenProvider::new(ForgeId::new("work").unwrap(), auth.clone())
+            .with_ambient_discovery(ambient, false);
+        assert_eq!(
+            corp.resolve().await.unwrap().unwrap().expose(),
+            "stored-corp-token"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_sources_precede_saved_tokens_and_legacy_tokens_are_last() {
+    use perch_core::WriteOnlyToken;
+    let mut config = ForgeAuthConfig {
+        token_env: vec!["PATH".into()],
+        token_command: vec!["printf".into(), "command-value".into()],
+        saved_token: Some(WriteOnlyToken::new("stored-value")),
+        token: Some("legacy-value".into()),
+        ..Default::default()
+    };
+    let path = std::env::var("PATH").unwrap();
+    for (expected_source, expected_value) in [
+        ("PATH", path.as_str()),
+        ("printf", "command-value"),
+        ("saved token", "stored-value"),
+        ("config.toml", "legacy-value"),
+    ] {
+        let provider = TokenProvider::new(ForgeId::new("lab").unwrap(), config.clone());
+        assert_eq!(
+            provider.resolve().await.unwrap().unwrap().expose(),
+            expected_value
+        );
+        assert_eq!(
+            provider.credential_source().as_deref(),
+            Some(expected_source)
+        );
+        match expected_source {
+            "PATH" => config.token_env.clear(),
+            "printf" => config.token_command = vec!["missing-perch-helper".into()],
+            "saved token" => config.saved_token = None,
+            _ => {}
+        }
+    }
+}

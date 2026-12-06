@@ -3875,6 +3875,9 @@ impl AppState {
                 self.forges.set(snapshot.summaries);
                 self.forges_known.set(true);
             }
+            Event::SettingsWritten(request_id) => {
+                self.settings.confirmed_write.set(Some(request_id))
+            }
             Event::Settings(mut file) => {
                 // A file that doesn't parse leaves Perch on the settings
                 // it read last, so the page keeps showing those.
@@ -5323,6 +5326,7 @@ mod tests {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
         }));
         let summary = |id: &str, caps| ForgeSummary {
             id: perch_core::ForgeId::new(id).unwrap(),
@@ -5398,6 +5402,7 @@ mod tests {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
         }));
         let account = |id: &str, login: &str| perch_forge::ForgeSummary {
             id: perch_core::ForgeId::new(id).unwrap(),

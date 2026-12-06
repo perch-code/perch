@@ -21,7 +21,9 @@ use crate::config::{
     toml_error_line, validate_knowledge_dir, validate_knowledge_repos, Appearance, Approvals,
     Config, LoadedConfig, PromptKind, RepoConfig, Theme,
 };
-use crate::id::{HostSpec, RepoKey};
+use crate::credentials::Credentials;
+use crate::id::{ForgeId, HostSpec, RepoKey};
+use crate::WriteOnlyToken;
 
 /// Remote windows write app preferences on the UI thread while the local
 /// engine or `perchd` can edit the same file from another thread or process.
@@ -169,6 +171,11 @@ pub enum Setting {
         scope: ProviderScope,
         id: String,
         edit: ProviderEdit,
+    },
+    /// Replace or clear an account's engine-owned token. Never written to config.toml.
+    ForgeToken {
+        id: ForgeId,
+        token: Option<WriteOnlyToken>,
     },
     AgentSummaryEffort(Option<String>),
     AgentEffort {
@@ -319,39 +326,127 @@ pub fn write_settings(
     changes: &[Setting],
     known: &[RepoConfig],
 ) -> Result<Written, String> {
-    let mut guard =
-        config_write_guard(path).map_err(|e| format!("Couldn't lock {}: {e}", path.display()))?;
-    let read_current = || match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("Couldn't read {}: {e}", path.display())),
-    };
-    let mut text = read_current()?;
-    let (mut edited, mut loaded) = edit_text_loaded(&text, changes, known)?;
-    if edited != text {
-        if guard
-            .ensure_locked(path)
-            .map_err(|e| format!("Couldn't lock {}: {e}", path.display()))?
-        {
-            text = read_current()?;
-            (edited, loaded) = edit_text_loaded(&text, changes, known)?;
-        }
-        if edited != text {
-            replace_file(path, &edited)
-                .map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
-        }
-    }
-    Ok(Written {
-        config: loaded.config,
-        warnings: loaded.warnings,
-    })
+    write_settings_at(path, changes, known, true)
 }
 
-/// `write_settings` on the text alone: the new text, and the loaded config + warnings.
+/// Apply this window's local preferences while connected to an SSH engine.
+/// Only the engine reads its credential store.
+pub fn write_client_settings(path: &Path, changes: &[Setting]) -> Result<(), String> {
+    if !changes.iter().all(Setting::is_client_s) {
+        return Err("Engine settings must be written on the engine".into());
+    }
+    write_settings_at(path, changes, &[], false).map(drop)
+}
+
+fn write_settings_at(
+    path: &Path,
+    changes: &[Setting],
+    known: &[RepoConfig],
+    engine: bool,
+) -> Result<Written, String> {
+    let mut guard =
+        config_write_guard(path).map_err(|e| format!("Couldn't lock {}: {e}", path.display()))?;
+    let credentials_path = crate::config::credentials_path(path);
+    let editing_forges = changes
+        .iter()
+        .any(|s| matches!(s, Setting::Provider { .. } | Setting::ForgeToken { .. }));
+    loop {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Couldn't read {}: {e}", path.display())),
+        };
+        let original = text.as_deref().unwrap_or_default();
+        let stored = if engine {
+            Credentials::read(&credentials_path)
+        } else {
+            Ok(Credentials::default())
+        };
+        let mut update = None;
+        if editing_forges {
+            let stored = stored.as_ref().map_err(Clone::clone)?;
+            let edited = stored.edited(changes)?;
+            // Replacing a token also repairs loose permissions on a hand-written file.
+            if edited != *stored
+                || changes
+                    .iter()
+                    .any(|s| matches!(s, Setting::ForgeToken { token: Some(_), .. }))
+            {
+                update = Some(edited);
+            }
+        }
+        let (edited, loaded) = edit_with_credentials(
+            original,
+            changes,
+            known,
+            stored.as_ref(),
+            update.as_ref().map_or(stored.as_ref(), Ok),
+        )?;
+        let write_config = edited != original;
+        if write_config || update.is_some() {
+            if guard
+                .ensure_locked(path)
+                .map_err(|e| format!("Couldn't lock {}: {e}", path.display()))?
+            {
+                continue;
+            }
+            let staged = update
+                .as_ref()
+                .map(|credentials| credentials.stage(&credentials_path))
+                .transpose()
+                .map_err(|e| format!("Couldn't prepare credentials.toml: {e}"))?;
+            if write_config {
+                replace_file(path, &edited)
+                    .map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
+            }
+            if let Some(temp) = staged {
+                if let Err(error) = temp.persist(&credentials_path) {
+                    if write_config {
+                        let rollback = if text.is_some() {
+                            replace_file(path, original)
+                        } else {
+                            std::fs::remove_file(path)
+                        };
+                        if let Err(e) = rollback {
+                            return Err(format!(
+                                "Couldn't write credentials.toml or restore config.toml: {e}"
+                            ));
+                        }
+                    }
+                    return Err(format!("Couldn't write credentials.toml: {}", error.error));
+                }
+            }
+        }
+        return Ok(Written {
+            config: loaded.config,
+            warnings: loaded.warnings,
+        });
+    }
+}
+
+#[cfg(test)]
 fn edit_text_loaded(
     text: &str,
     changes: &[Setting],
     known: &[RepoConfig],
+) -> Result<(String, LoadedConfig), String> {
+    let stored = Credentials::default();
+    edit_with_credentials(
+        text,
+        changes,
+        known,
+        Ok(&stored),
+        Ok(&stored.edited(changes)?),
+    )
+}
+
+/// `write_settings` on the text alone: the new text, and the loaded config + warnings.
+fn edit_with_credentials(
+    text: &str,
+    changes: &[Setting],
+    known: &[RepoConfig],
+    stored: Result<&Credentials, &String>,
+    updated: Result<&Credentials, &String>,
 ) -> Result<(String, LoadedConfig), String> {
     // toml_edit reads a byte-order mark and CRLF line ends but writes
     // neither, so they come off here and go back on the result. Otherwise
@@ -367,7 +462,7 @@ fn edit_text_loaded(
             toml_error_line(text, e.span(), e.message())
         )
     })?;
-    let before = Config::parse_text_loaded(text)
+    let before = Config::parse_with_store(text, &crate::BuiltinForgeValidationRules, stored)
         .map_err(|e| format!("config.toml doesn't load, so nothing was changed: {e}"))?;
     let loaded_before: Vec<Option<String>> = repo_elements(&doc)
         .zip(loaded(&doc, &before.config))
@@ -382,10 +477,18 @@ fn edit_text_loaded(
     for change in changes {
         apply(&mut doc, change, known, &before.config)?;
     }
+    // Clear the legacy fallback only after every public-field edit has run;
+    // a new account and its token can appear in either order in the batch.
+    for change in changes {
+        if let Setting::ForgeToken { id, .. } = change {
+            providers::remove_legacy_token(&mut doc, id)?;
+        }
+    }
     let edited = doc.to_string();
-    let after = Config::parse_text_loaded(&edited).map_err(|e| {
-        format!("That change would leave config.toml unreadable, so it wasn't made: {e}")
-    })?;
+    let after = Config::parse_with_store(&edited, &crate::BuiltinForgeValidationRules, updated)
+        .map_err(|e| {
+            format!("That change would leave config.toml unreadable, so it wasn't made: {e}")
+        })?;
     providers::validate_changes(&doc, &before, &after, changes)?;
     // An entry the file loaded before has to load after: a rename onto
     // another repository's name would drop one of the two. An entry that
@@ -457,6 +560,9 @@ fn apply(
     known: &[RepoConfig],
     config: &Config,
 ) -> Result<(), String> {
+    if matches!(change, Setting::ForgeToken { .. }) {
+        return Ok(());
+    }
     if let Setting::Provider { scope, id, edit } = change {
         return providers::apply_provider(doc, *scope, id, edit);
     }
@@ -646,7 +752,7 @@ fn place_of(change: &Setting) -> Result<(Place, Option<Value>), String> {
         Setting::GithubHost(host) => (top(&[], "github_host".into()), string(host)),
         Setting::CloneRoot(root) => (top(&[], "clone_root".into()), string(root)),
         Setting::AgentModel(model) => (top(&["agent"], "model".into()), string(model)),
-        Setting::Provider { .. } => unreachable!("handled in apply_provider"),
+        Setting::Provider { .. } | Setting::ForgeToken { .. } => unreachable!("handled in apply"),
         Setting::AgentSummaryProvider(id) => {
             (top(&["agent"], "summary_provider".into()), string(id))
         }

@@ -2703,6 +2703,7 @@ mod tests {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
         }));
         let second = perch_forge::ForgeSummary {
             id: perch_core::ForgeId::new("enterprise").unwrap(),

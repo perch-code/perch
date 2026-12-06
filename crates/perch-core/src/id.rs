@@ -136,7 +136,7 @@ impl ForgeKind {
                 public_host: GITHUB_COM,
                 token_env: ["GITHUB_TOKEN", "GH_TOKEN"],
                 token_command: &["gh", "auth", "token", "--hostname"],
-                discover_on_self_managed: false,
+                discover_on_self_managed: true,
             }),
             Self::GitLab => Some(ForgeCliAuth {
                 public_host: GITLAB_COM,

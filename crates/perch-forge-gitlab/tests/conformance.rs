@@ -312,9 +312,8 @@ fn gitlab_config(api_url: String) -> ForgeConfig {
             web_base_path: None,
             auth: ForgeAuthConfig {
                 basic_username: None,
-                token_env: vec![],
-                token_command: vec![],
                 token: Some("glpat-test".into()),
+                ..Default::default()
             },
             access: Some(ForgeAccessConfig {
                 header_name: Some("cf-access-token".into()),

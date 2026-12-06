@@ -79,7 +79,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// `RemoteId` and `RemoteHandle`, `RemoteThread.reply_handle` is optional, absent for a thread
 /// kept without one, `ReviewComment` gains an optional `reply_handle`, and `RawCommentRef` is
 /// gone.
-pub const PROTOCOL: u32 = 26;
+/// 27: Settings can discover CLI hosts, write account tokens on the engine and confirm a tracked write.
+pub const PROTOCOL: u32 = 27;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

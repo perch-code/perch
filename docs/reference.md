@@ -327,10 +327,10 @@ thread.
 ## Authentication
 
 Perch includes GitHub.com and GitLab.com accounts. Sign in on the machine
-running the engine with `gh auth login` or `glab auth login`. For self-managed
-GitLab, run `glab auth login --hostname <host>` and add that host in
-**Settings → General → Source forges**. You can also add GitHub Enterprise,
-Bitbucket, or additional accounts there.
+running the engine with `gh auth login` or `glab auth login`. For GitHub Enterprise or self-hosted
+GitLab, sign in with the same CLI and `--hostname <host>`. In **Settings →
+General → Source forges**, choose **Connect** beside the detected host. You
+can also select a forge preset and set up CLI or token authentication there.
 Under **Settings → Repositories**, enter a repository URL or use
 `account:path` to choose the account explicitly.
 
@@ -352,15 +352,36 @@ For the default gitlab.com connection, Perch checks these sources in order.
 3. The gitlab.com credential stored by `glab`
 4. `GITLAB_TOKEN`, then `GITLAB_ACCESS_TOKEN`, from the login shell
 
-A self-managed GitLab account with blank credentials looks up the CLI login
-for its own hostname. To use an environment variable there, set `auth.token_env`
-on that account. If GitLab rejects a CLI token, Perch asks `glab` to refresh
-the login and retries when the token changes.
+A self-managed GitLab or GitHub Enterprise account with CLI authentication
+looks up the login for its own hostname on the engine. If GitLab rejects a CLI
+token, Perch asks `glab` to refresh the login and retries when the token changes.
 
-For accounts with explicit credentials, Perch tries the account’s
-`auth.token_env` names in order, then `auth.token_command`, then its configured
-`auth.token`. For Bitbucket Cloud with an Atlassian API token, set
-`auth.basic_username` to your Atlassian account email.
+For accounts with explicit credentials, Perch checks these sources in order.
+
+1. The account’s `auth.token_env` variables, in order
+2. Its `auth.token_command`
+3. Its saved access token in `credentials.toml`
+4. Its legacy `auth.token` in `config.toml`
+
+A saved token belongs to one provider ID. An account with a saved token uses
+only its explicit credential sources. For Bitbucket Cloud with an Atlassian
+API token, enter your Atlassian account email (`auth.basic_username`).
+
+### Where pasted tokens are stored
+
+The engine writes pasted tokens to `$PERCH_HOME/credentials.toml`, beside
+`config.toml` (by default in `~/.perch`). The file contains plaintext tokens
+and is written with owner-only read/write permissions (`0600` on Unix).
+In an SSH window, the file lives on the remote engine. Perch refuses a
+symlink at the credentials path. Settings shows whether a token is saved
+and lets you replace or clear it. Replacing a legacy provider token in Settings
+moves its replacement into `credentials.toml`. Clearing a token also removes the
+provider’s legacy `auth.token`, so it cannot become a fallback. Removing the
+account clears its saved token.
+Switching from **Access token** to **Env var or command** also clears the
+old token. If you configured a token fallback alongside an environment
+variable or command by hand, editing other account fields preserves it.
+Feedback diagnostics redact saved tokens and exclude the credentials file.
 
 ### Signing in from the desktop
 

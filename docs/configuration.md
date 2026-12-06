@@ -222,18 +222,21 @@ picks up the login on its next poll. GitLab.com also accepts `GITLAB_TOKEN`
 and `GITLAB_ACCESS_TOKEN`. See [Authentication](reference.md#authentication)
 for the lookup order.
 
-To connect a self-managed GitLab instance, run `glab auth login --hostname <host>`.
-Open **Settings → General → Source forges**, choose **Add…**, select **GitLab**,
-and enter the host. You can accept the suggested provider ID or enter your own.
-Leave the credentials blank to use the CLI login for that host. When multiple
-accounts share a host, choose a default for CLI discovery and give the other
-accounts their own credentials.
+Open **Settings → General → Source forges**. For GitHub Enterprise or
+self-hosted GitLab, sign in with `gh auth login --hostname <host>` or
+`glab auth login --hostname <host>` on the engine’s machine. Choose **Connect**
+beside the detected host. You can also add a forge account, select the preset,
+and enter its hostname. Perch suggests a provider ID, which you can change
+under **Advanced settings…** before saving.
 
-To override credential discovery, enter environment variable names under
-**Token environment variables**, or a **Token command** that prints the token
-without prompting. Perch tries the variables in order before running the
-command. You can also set `auth.token` in the config file. The account row
-shows the connection status and signed-in username when available.
+Choose **Access token** to create and paste a token. An unconfigured public
+GitHub or GitLab account has a **Use token…** shortcut. The engine saves the token
+in `$PERCH_HOME/credentials.toml` (default `~/.perch/credentials.toml`).
+You can replace or clear it in Settings. With **Env var or command**, supply
+environment variable names or a command that prints the token without prompting.
+When adding a second account for GitHub.com or GitLab.com, Perch keeps your
+existing CLI account and its repository routes. Choose a default for the
+shared host and give the second account its own token or credential source.
 
 Under **Settings → Repositories**, enter a repository URL or use
 `account:path` to select an account explicitly. For example,
@@ -268,10 +271,10 @@ or request changes. On Data Center, Perch loads only the PR description
 into the discussion view. You can post comments from Perch and read the
 comment history on Bitbucket. Open the PR on Bitbucket to merge it.
 
-For Cloud, use your Atlassian account email as `basic_username` and supply its
-API token through the environment or a token command. In Settings,
-**Basic auth username** is under **Advanced settings…**. A bearer access
-token works with `basic_username` omitted.
+Choose **Bitbucket Cloud** and enter your **Atlassian account email** and
+API token. Leave the email blank for a workspace or repository bearer token.
+The email maps to `auth.basic_username`. This example reads the token from the
+engine’s environment.
 [Atlassian API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/)
 
 ```toml
@@ -289,7 +292,7 @@ forge = "bitbucket"
 path = "workspace/repo"
 ```
 
-For Data Center, use the installation's host, a bearer token, and the
+For **Bitbucket Data Center**, use the installation's host, a bearer token, and the
 repository’s project key and slug. Leave `basic_username` unset. Perch
 accepts that setting only for Bitbucket Cloud.
 
@@ -406,8 +409,8 @@ The same `.access` and `.tls` settings apply to GitHub Enterprise.
 A CA file can contain several PEM certificates. Set both `client_cert` and
 `client_key` for mutual TLS.
 
-The legacy `github_host` setting creates an Enterprise provider that runs
-`gh auth token --hostname <host>`. Public GitHub credentials stay with the
+Both an Enterprise provider with empty authentication and the legacy
+`github_host` setting use `gh auth token --hostname <host>`. Public GitHub credentials stay with the
 `github.com` provider. To select another credential source, declare the
 Enterprise provider explicitly.
 

@@ -141,6 +141,7 @@ pub fn alone(path: std::path::PathBuf, local: &Local) -> SettingsFile {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
         },
         local,
     );
@@ -190,6 +191,7 @@ pub fn merge(engine: SettingsFile, local: &Local) -> SettingsFile {
         warnings,
         knowledge_problems: engine.knowledge_problems,
         editable_providers: engine.editable_providers,
+        detected_cli_hosts: engine.detected_cli_hosts,
         client_overlay_only,
     }
 }
@@ -200,7 +202,7 @@ pub fn write_here(changes: &[Setting]) -> Result<(), String> {
     let Some(path) = perch_core::config::config_path() else {
         return Err("Perch has no home folder to keep config.toml in.".to_string());
     };
-    perch_core::write_settings(&path, changes, &[]).map(drop)
+    perch_core::config_edit::write_client_settings(&path, changes)
 }
 
 #[cfg(test)]
@@ -267,6 +269,7 @@ mod tests {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
         };
         let merged = merge(engine, &local);
         assert_eq!(merged.error.as_deref(), Some("line 1: expected `]`"));
@@ -327,6 +330,7 @@ mod tests {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
             config: Some(Arc::new(engine_config)),
             error: None,
         };

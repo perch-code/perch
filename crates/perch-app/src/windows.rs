@@ -310,7 +310,7 @@ fn environment(host: Option<String>) -> Rc<Environment> {
     if let Some(existing) = app.environments.borrow().get(&host) {
         return existing.clone();
     }
-    let mut remote = perch_core::Config::load().remote;
+    let mut remote = crate::client_settings::Local::read().config.remote;
     if remote.host().is_some() && host.as_deref() != remote.host() {
         remote.command = None;
     }

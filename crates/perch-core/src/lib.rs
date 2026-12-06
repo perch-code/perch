@@ -7,6 +7,8 @@ pub mod assignees;
 pub mod comments;
 pub mod config;
 pub mod config_edit;
+mod credentials;
+pub use credentials::WriteOnlyToken;
 pub mod discussion;
 pub mod history;
 pub mod id;

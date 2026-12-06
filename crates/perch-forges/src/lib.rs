@@ -33,10 +33,7 @@ impl ForgeDriver for GitHubDriver {
     }
 
     fn build(&self, config: &ForgeConfig) -> Result<Option<Arc<dyn Forge>>, ForgeError> {
-        if !config.connection.ambient_discovery
-            && config.connection.host == GITHUB_COM
-            && config.connection.auth == Default::default()
-        {
+        if !config.connection.ambient_discovery && config.connection.auth == Default::default() {
             return Ok(None);
         }
         GitHubForge::from_config(config).map(|f| Some(Arc::new(f) as Arc<dyn Forge>))
@@ -189,11 +186,25 @@ mod tests {
     };
 
     #[test]
-    fn gitlab_driver_keeps_ambient_accounts_available_and_denies_unowned_auth() {
-        let config =
-            Config::parse("[forge.providers.work]\nkind='gitlab'\nhost='gitlab.example'").unwrap();
+    fn cli_drivers_keep_ambient_accounts_available_and_deny_unowned_auth() {
+        let config = Config::parse(
+            r#"
+            [forge.providers.work]
+            kind = "gitlab"
+            host = "gitlab.example"
+            [forge.providers.ghe]
+            kind = "github"
+            host = "enterprise.example"
+            "#,
+        )
+        .unwrap();
         let drivers = default_drivers();
-        for (id, public) in [("gitlab", true), ("work", false)] {
+        for (id, public) in [
+            ("gitlab", true),
+            ("work", false),
+            ("github", true),
+            ("ghe", false),
+        ] {
             let mut account = config.forge_by_id(id).unwrap();
             assert!(drivers.build(&account).unwrap().is_some());
             assert_eq!(drivers.is_ambient_public(&account), public);

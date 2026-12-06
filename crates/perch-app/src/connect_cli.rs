@@ -23,7 +23,7 @@ pub fn run(args: &[String]) -> i32 {
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .try_init();
-    let remote = perch_core::Config::load().remote;
+    let remote = crate::client_settings::Local::read().config.remote;
     let host = match args {
         [] => match remote.host() {
             Some(host) => host.to_string(),

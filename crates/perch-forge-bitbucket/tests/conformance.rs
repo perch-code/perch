@@ -151,9 +151,8 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
             web_base_path: None,
             auth: ForgeAuthConfig {
                 basic_username: Some("alice@example.com".into()),
-                token_env: vec![],
-                token_command: vec![],
                 token: Some("bb-token".into()),
+                ..Default::default()
             },
             access: None,
             tls: None,
@@ -332,9 +331,8 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
             web_base_path: None,
             auth: ForgeAuthConfig {
                 basic_username: None,
-                token_env: vec![],
-                token_command: vec![],
                 token: Some("bb-dc-token".into()),
+                ..Default::default()
             },
             access: None,
             tls: None,

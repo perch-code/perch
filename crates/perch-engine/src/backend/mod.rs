@@ -27,6 +27,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
 
 pub use avatar::APP_AVATAR_CORNER;
+pub use cli_hosts::DetectedCliHost;
 pub use connections::{Connection, Engine, Lifetime};
 pub use description_rewrite::{resolve_summary_model, DescriptionRewrite};
 pub use issue_draft::with_found_in;
@@ -38,6 +39,7 @@ pub use windows::{EventSender, WindowId, NO_WINDOW};
 
 mod avatar;
 mod check_watch;
+mod cli_hosts;
 pub(crate) mod client;
 mod connections;
 mod description_rewrite;
@@ -609,6 +611,12 @@ pub enum Command {
     /// Change keys in config.toml, from the Settings page, and take the
     /// file up.
     WriteSettings(Vec<perch_core::Setting>),
+    /// The originating window needs confirmation even when the redacted
+    /// file is unchanged, as it is after rotating a saved token.
+    WriteSettingsTracked {
+        request_id: u64,
+        changes: Vec<perch_core::Setting>,
+    },
     /// The reader's answer to a Work run's request.
     AnswerApproval {
         run_id: String,
@@ -1305,6 +1313,7 @@ pub enum Event {
     /// config.toml as written, for the Settings page: at startup, after
     /// each write, and when an edit made outside Perch is noticed.
     Settings(SettingsFile),
+    SettingsWritten(u64),
     /// Who decides Work requests, whenever config or a pick changes it.
     WorkApprovals(WorkApprovals),
     /// How much of each CLI's plan limits is used, whenever that changes.
@@ -2023,6 +2032,7 @@ impl Event {
         matches!(
             self,
             Event::ReviewProgress { .. }
+                | Event::SettingsWritten(_)
                 | Event::ReviewReady { .. }
                 | Event::PullRequestReady { .. }
                 | Event::ReviewFailed { .. }
@@ -4005,6 +4015,17 @@ impl Backend {
         let _ = self.commands.send(Command::WriteSettings(changes));
     }
 
+    pub fn write_settings_tracked(&self, changes: Vec<perch_core::Setting>) -> Result<u64, String> {
+        let request_id = self.next_attempt();
+        self.commands
+            .send(Command::WriteSettingsTracked {
+                request_id,
+                changes,
+            })
+            .map_err(|_| "The engine is disconnected".to_owned())?;
+        Ok(request_id)
+    }
+
     pub fn answer_approval(&self, run_id: &str, approval_id: &str, answer: ApprovalAnswer) {
         let _ = self.commands.send(Command::AnswerApproval {
             run_id: run_id.to_string(),
@@ -4881,7 +4902,10 @@ async fn run(
     // both. Stamped first, so an edit landing during the read is looked
     // at again.
     let config_file = perch_core::config::config_path();
-    let config_stamp = config_file.as_deref().and_then(settings::stamp);
+    let config_stamp = config_file
+        .as_deref()
+        .map(settings::stamps)
+        .unwrap_or_default();
     let (mut config, mut warnings, config_text, config_error) = match config_file
         .as_deref()
         .map(|p| settings::read_with(p, drivers.as_ref()))
@@ -5960,15 +5984,13 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 });
             }
             Command::WriteSettings(changes) => {
-                ctx.clear_notice();
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    let Some(path) = perch_core::config::config_path() else {
-                        ctx.notice("There is no place for config.toml");
-                        return;
-                    };
-                    settings::write(&ctx, &path, changes).await;
-                });
+                settings::write_in_background(ctx.clone(), changes, None);
+            }
+            Command::WriteSettingsTracked {
+                request_id,
+                changes,
+            } => {
+                settings::write_in_background(ctx.clone(), changes, Some(request_id));
             }
             Command::AnswerApproval {
                 run_id,
@@ -37234,17 +37256,22 @@ read eof || true
         private_repo.forge = Some("github".into());
         private_repo.path = Some("acme/rocket".into());
         let (ctx, received) = ctx_declaring(dir.path(), &base, vec![private_repo]);
+        let saved = "feedback-fixture-access-key";
+        perch_http::remember_auth_secret(saved).unwrap();
         let request = crate::feedback::PrepareRequest {
             attempt: 7,
             kind: crate::feedback::FeedbackKind::Bug,
-            title: "rust-analyzer failed: no answer".into(),
+            title: format!("rust-analyzer failed: {saved}"),
             body: "It hung in acme/rocket. Mail me at someone@example.com.".into(),
             diagnose: true,
             seed: None,
             problems: Vec::new(),
             item_id: None,
             choice: None,
-            facts: Default::default(),
+            facts: crate::feedback::WindowFacts {
+                last_poll: Some(saved.into()),
+                ..Default::default()
+            },
         };
         feedback::prepare(&ctx, request).await;
 
@@ -37253,6 +37280,7 @@ read eof || true
             asked[0].starts_with("/search/issues?q=repo%3Aperch%2Dcode%2Fperch"),
             "{asked:?}"
         );
+        assert!(!asked[0].contains("fixture"));
         assert_eq!(asked[1], "/graphql");
         let events: Vec<Event> = received.try_iter().collect();
         let steps: Vec<_> = events
@@ -37278,6 +37306,7 @@ read eof || true
             })
             .expect("no FeedbackReady");
         assert_eq!(ready.attempt, 7);
+        assert!(!serde_json::to_string(&ready).unwrap().contains(saved));
         assert!(
             ready
                 .preview
@@ -42786,7 +42815,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, received) = ctx_declaring(dir.path(), &nowhere(), Vec::new());
         ctx.settings = Arc::new(settings::Held::new(
-            None,
+            Default::default(),
             perch_core::AgentConfig::default(),
             &[],
             None,

@@ -332,8 +332,9 @@ fn mixed_case_repokey_survives_event_repos_wire_round_trip() {
 
 #[test]
 fn the_token_stays_with_the_engine() {
-    let config = Config::parse_text(
-        r#"
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = r#"
         token = "ghp_secret"
         poll_interval_secs = 90
         [agent.env]
@@ -344,22 +345,37 @@ fn the_token_stays_with_the_engine() {
         [forge.providers.lab.auth]
         token = "glpat_provider_secret"
         token_env = ["LAB_TOKEN"]
-        "#,
-    )
-    .unwrap();
+        "#;
+    std::fs::write(&path, text).unwrap();
+    let lab_id = perch_core::ForgeId::new("lab").unwrap();
+    let write = Command::WriteSettingsTracked {
+        request_id: 42,
+        changes: vec![perch_core::Setting::ForgeToken {
+            id: lab_id.clone(),
+            token: Some(perch_core::WriteOnlyToken::new("saved_wire_fixture")),
+        }],
+    };
+    let payload = serde_json::to_vec(&write).unwrap();
+    let Command::WriteSettingsTracked {
+        request_id: 42,
+        changes,
+    } = serde_json::from_slice(&payload).unwrap()
+    else {
+        panic!("expected settings write")
+    };
+    perch_core::write_settings(&path, &changes, &[]).unwrap();
+    // An older config file may still contain a legacy fallback as well.
+    std::fs::write(&path, text).unwrap();
+    let config = Config::read(&path).unwrap();
     assert_eq!(config.token.as_deref(), Some("ghp_secret"));
-    let settings = Event::Settings(SettingsFile {
-        path: "/home/me/.config/perch/config.toml".into(),
-        config: Some(Arc::new(config.to_client_config())),
-        error: None,
-        present: ["token".to_string()].into(),
-        warnings: Vec::new(),
-        knowledge_problems: Default::default(),
-        client_overlay_only: false,
-        editable_providers: Default::default(),
-    });
+    let settings = Event::Settings(SettingsFile::read(&path, text, &config, &[]));
     let json = serde_json::to_string(&settings).unwrap();
-    for secret in ["ghp_secret", "agent-secret-value", "glpat_provider_secret"] {
+    for secret in [
+        "ghp_secret",
+        "agent-secret-value",
+        "glpat_provider_secret",
+        "saved_wire_fixture",
+    ] {
         assert!(
             !json.contains(secret),
             "settings wire leaked {secret}: {json}"
@@ -371,6 +387,8 @@ fn the_token_stays_with_the_engine() {
     else {
         panic!("not settings");
     };
+    assert!(back.forge.saved_token_accounts.contains(&lab_id));
+    assert!(back.forge.config_token_accounts.contains(&lab_id));
     assert_eq!(back.poll_interval_secs, 90);
     let lab = &back.forge.providers["lab"];
     assert!(lab.connection.auth.token.is_none());

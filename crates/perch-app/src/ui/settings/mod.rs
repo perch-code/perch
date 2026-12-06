@@ -55,6 +55,7 @@ const PANE_PADDING: f64 = 32.0;
 #[derive(Clone, Copy)]
 pub struct SettingsState {
     pub open: RwSignal<bool>,
+    pub(crate) confirmed_write: RwSignal<Option<u64>>,
     show_checks: RwSignal<bool>,
     ssh_draft: RwSignal<String>,
     /// The section on show; kept from one opening to the next.
@@ -102,6 +103,7 @@ impl SettingsState {
     pub fn new() -> Self {
         Self {
             open: RwSignal::new(false),
+            confirmed_write: RwSignal::new(None),
             show_checks: RwSignal::new(false),
             ssh_draft: RwSignal::new(String::new()),
             section: RwSignal::new(Section::General),
@@ -1331,6 +1333,7 @@ mod tests {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
         };
         let broken_host = file(Some("line 1"));
         let whole = file(None);
@@ -1438,6 +1441,7 @@ mod tests {
             knowledge_problems: Default::default(),
             client_overlay_only: false,
             editable_providers: perch_core::config_edit::editable_providers(text),
+            detected_cli_hosts: Vec::new(),
         }
     }
 
@@ -1481,7 +1485,9 @@ mod tests {
     ) -> Vec<Setting> {
         std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                Command::WriteSettings(changes) => Some(changes),
+                Command::WriteSettings(changes) | Command::WriteSettingsTracked { changes, .. } => {
+                    Some(changes)
+                }
                 _ => None,
             })
             .flatten()

@@ -23,6 +23,7 @@ perch-knowledge = { path = "../perch-knowledge" }
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
+yaml_serde = "0.10"
 tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true

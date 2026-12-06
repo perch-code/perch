@@ -11,8 +11,8 @@
 <ul>
 <li><b>GitHub.com.</b> Sign in with <code>gh auth login</code> using the <a href="https://cli.github.com/">GitHub CLI</a>. Perch can also read a token from <code>GITHUB_TOKEN</code> or <code>GH_TOKEN</code>.</li>
 <li><b>GitLab.com.</b> Run <code>glab auth login</code> on the machine running Perch’s engine, or set <code>GITLAB_TOKEN</code> or <code>GITLAB_ACCESS_TOKEN</code>. Perch picks up a CLI login on its next poll.</li>
-<li><b>Self-managed GitLab.</b> Run <code>glab auth login --hostname &lt;host&gt;</code>. Under <b>Settings → General → Source forges → Add…</b>, choose GitLab, enter the host and leave the credentials blank.</li>
-<li><b>GitHub Enterprise or Bitbucket.</b> Open <b>Settings → General → Source forges</b> and choose <b>Add…</b>. Give the account an ID, choose the forge and host, and enter the name of a token environment variable or a command that prints the token. Bitbucket Cloud and Bitbucket Data Center are experimental.</li>
+<li><b>GitHub Enterprise or self-hosted GitLab.</b> Sign in on the engine with <code>gh auth login --hostname &lt;host&gt;</code> or <code>glab auth login --hostname &lt;host&gt;</code>. Open <b>Settings → General → Source forges</b> and choose <b>Connect</b> beside the detected host.</li>
+<li><b>Use an access token.</b> Choose <b>Use token…</b> beside an unconfigured public account, or add a forge account and select its preset. Choose <b>Access token</b> to create and paste a token. For Bitbucket Cloud, enter your Atlassian account email if you use a personal API token. Bitbucket Cloud and Data Center are experimental.</li>
 </ul>
 <p>For token lookup and permissions, see <a href="authentication.html">Authentication</a>. For Bitbucket Cloud API tokens, multiple accounts on one host, and sample config files, see <a href="configuration.html#source-forges">Source forges</a>.</p>
 
