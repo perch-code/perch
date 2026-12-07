@@ -159,11 +159,10 @@ pub(crate) fn row(page: &Page, row: &Row) -> AnyView {
 /// setting is back at its default. There while the file sets the key.
 fn reset_button(page: Page, reset: super::Reset, name: &str) -> impl IntoView {
     let page = if reset.client { page.here() } else { page };
-    let key = reset.key.clone();
-    let run = reset.run.clone();
+    let run = reset.run;
     let shown = {
         let page = page.clone();
-        move || page.writable() && page.present(&key)
+        move || page.writable() && (reset.present)(&page)
     };
     let button = Container::new(
         sidebar_glyph(SidebarIcon::Undo, theme::fg_subtle)
@@ -335,6 +334,17 @@ pub(crate) fn dropdown<T: Clone + PartialEq + 'static>(
     setting: impl Fn(T) -> Setting + 'static,
     debug: impl Into<String>,
 ) -> AnyView {
+    dropdown_when(page, offered, setting, |_| true, debug)
+}
+
+/// A dropdown that also depends on another setting in the file.
+pub(crate) fn dropdown_when<T: Clone + PartialEq + 'static>(
+    page: &Page,
+    offered: impl Fn(&Page) -> (Vec<(String, T)>, T) + 'static,
+    setting: impl Fn(T) -> Setting + 'static,
+    available: impl Fn(&Page) -> bool + Copy + 'static,
+    debug: impl Into<String>,
+) -> AnyView {
     let debug: String = debug.into();
     let offered = Rc::new(offered);
     let setting: Rc<dyn Fn(T) -> Setting> = Rc::new(setting);
@@ -355,10 +365,14 @@ pub(crate) fn dropdown<T: Clone + PartialEq + 'static>(
             choices(
                 offered,
                 &current,
-                Rc::new(move |value| write.write(setting(value))),
+                Rc::new(move |value| {
+                    if write.writable() && available(&write) {
+                        write.write(setting(value));
+                    }
+                }),
             )
         },
-        move || enabled.writable(),
+        move || enabled.writable() && available(&enabled),
         debug,
     )
     .into_any()

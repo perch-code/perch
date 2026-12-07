@@ -150,7 +150,9 @@ pub(super) fn apply_provider(
     edit: &ProviderEdit,
 ) -> Result<(), String> {
     if scope != ProviderScope::Forge {
-        return Err("Custom agent providers are unavailable. Select an installed CLI under Summary provider".into());
+        return Err(
+            "Custom agent providers are unavailable. Choose a CLI in the Summary model menu".into(),
+        );
     }
     if id.trim().is_empty() {
         return Err("Enter a provider ID".into());

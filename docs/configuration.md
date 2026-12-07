@@ -454,15 +454,18 @@ token_command = ["gh", "auth", "token", "--hostname", "git.example.com"]
 
 ## Summary provider and corporate AI gateways
 
-Choose a CLI under **Settings → Agents → Summary provider** to generate the
-automatic description shown when you open a pull request or issue. The model
-and effort settings apply to that CLI. If you select a CLI and leave the
-model on **Auto**, Perch prefers that CLI’s default summary model (Gemini Neon,
-Claude Opus, or Codex Astra), then your default agent model when the CLI offers
-it, or the first model in that CLI’s list. With both settings on automatic,
-Perch looks for Gemini Neon, Claude Opus, then Codex Astra, in that order.
-If you select a specific CLI and it is unavailable, Perch reports that it
-could not generate the summary.
+**Settings → Agents → Summary model** controls the automatic description shown
+when you open a pull request or issue.
+
+- Choose **Auto** in the main menu to let Perch look for Gemini Neon, Claude
+  Opus, then Codex Astra, in that order.
+- Open a CLI’s submenu to choose a specific model, or choose **Auto** there
+  to let Perch pick from that CLI’s models. Perch first looks for the CLI’s preferred
+  summary model (Gemini Neon, Claude Opus, or Codex Astra), then your default
+  agent model, then the first model the CLI offers. If the selected CLI becomes
+  unavailable, Perch reports that it could not generate the summary.
+- Choose **Off** to keep the original description. This also disables the
+  **Summary effort** control until you turn automatic descriptions back on.
 
 Each automatic summary starts in a private, empty directory. Perch supplies the
 issue text or the PR description, commit subjects, diff statistics, and a

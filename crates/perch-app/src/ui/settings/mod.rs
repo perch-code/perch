@@ -387,8 +387,7 @@ pub(crate) struct Row {
     pub description: Rc<dyn Fn() -> String>,
     /// Other words the row is found by, such as its key in the file.
     pub keywords: Vec<&'static str>,
-    /// The key the reset arrow takes out of the file, and the setting
-    /// that does it. The arrow shows while the file sets the key.
+    /// When the reset arrow shows and how it restores the default.
     pub reset: Option<Reset>,
     /// Whether the file now holds a value Perch takes up only when it
     /// starts again. `None` for a row that applies at once.
@@ -400,7 +399,7 @@ pub(crate) struct Row {
 
 #[derive(Clone)]
 pub(crate) struct Reset {
-    pub key: String,
+    pub present: Rc<dyn Fn(&Page) -> bool>,
     pub client: bool,
     pub run: Rc<dyn Fn(&Page)>,
 }
@@ -431,9 +430,10 @@ impl Row {
     }
 
     pub(crate) fn reset(mut self, key: impl Into<String>, setting: Setting) -> Self {
+        let key = key.into();
         let client = setting.is_client_s();
         self.reset = Some(Reset {
-            key: key.into(),
+            present: Rc::new(move |page| page.present(&key)),
             client,
             run: Rc::new(move |page| page.write(setting.clone())),
         });
@@ -442,11 +442,11 @@ impl Row {
 
     pub(crate) fn reset_with(
         mut self,
-        key: impl Into<String>,
+        present: impl Fn(&Page) -> bool + 'static,
         run: impl Fn(&Page) + 'static,
     ) -> Self {
         self.reset = Some(Reset {
-            key: key.into(),
+            present: Rc::new(present),
             client: false,
             run: Rc::new(run),
         });

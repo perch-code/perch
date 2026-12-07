@@ -15,18 +15,13 @@ use perch_core::{AgentBackend, AgentConfig, Setting};
 use super::controls::{dropdown, list_line, select, setting_text, split_list, toggle};
 use super::{Group, Page, Row};
 use crate::review::threads::{model_groups, model_label};
-use crate::ui::menu::Menu;
+use crate::ui::menu::{Item, Menu};
 
 /// The limits on runs at once offered, besides the file's own.
 const MOST_RUNS: usize = 8;
 
 pub(super) fn groups(page: &Page) -> Vec<Group> {
-    let defaults = vec![
-        model(page),
-        summary_provider(page),
-        summary_model(page),
-        summary_effort(page),
-    ];
+    let defaults = vec![model(page), summary_model(page), summary_effort(page)];
     let mut groups = vec![Group::new("Defaults", defaults)];
     groups.extend(AgentBackend::ALL.into_iter().map(|backend| {
         let mut rows = vec![
@@ -98,36 +93,59 @@ fn parts(agent: &AgentConfig, backend: AgentBackend) -> (&str, Option<&str>, &[S
     }
 }
 
+/// Whether `backend`'s executable was found on the engine's host.
+///
+/// A full path typed in `config.toml` stays as typed whether it exists or not;
+/// on a remote host, discovery records `binary_version` when running it
+/// succeeded.
+fn cli_found(
+    place: &crate::remote::Place,
+    file: &AgentConfig,
+    discovered: &AgentConfig,
+    backend: AgentBackend,
+) -> bool {
+    let typed = parts(file, backend).0;
+    let (binary, version, _) = parts(discovered, backend);
+    let path = Path::new(binary);
+    let there = if place.host().is_some() {
+        version.is_some()
+    } else {
+        path.is_file()
+    };
+    path.is_absolute() && (binary != typed || there)
+}
+
+fn opencode_version_supported(discovered: &AgentConfig) -> bool {
+    discovered
+        .opencode
+        .binary_version
+        .as_deref()
+        .and_then(perch_agent::CliVersion::parse)
+        .is_some_and(|v| v >= perch_agent::MIN_OPENCODE_VERSION)
+}
+
 /// What Perch found for a backend: where its executable is and which
 /// version, or that it isn't there. Discovery turns a name it finds into
 /// the full path; one it doesn't find keeps the name as typed.
 pub(super) fn found(page: &Page, backend: AgentBackend) -> String {
-    let typed = page.with_config(|c| parts(&c.agent, backend).0.to_string());
-    page.state.agent.with(|agent| {
-        // The agent config before discovery has said anything.
-        if *agent == AgentConfig::default() {
-            return "Looking for it…".to_string();
-        }
-        let (binary, version, _) = parts(agent, backend);
-        let path = Path::new(binary);
-        // A full path typed is kept as it is, found or not. Whether it is
-        // there is the engine's machine's to say: with the engine on a
-        // host, by the version it got from running it.
-        let there = if page.state.place.get().host().is_some() {
-            version.is_some()
-        } else {
-            path.is_file()
-        };
-        if path.is_absolute() && (binary != typed || there) {
-            match version {
-                Some(version) => {
-                    format!("Found {}, {version}.", page.state.place.get().tilde(path))
-                }
-                None => format!("Found {}.", page.state.place.get().tilde(path)),
+    let place = page.state.place.get();
+    page.with_config(|file| {
+        page.state.agent.with(|agent| {
+            // The agent config before discovery has said anything.
+            if *agent == AgentConfig::default() {
+                return "Looking for it…".to_string();
             }
-        } else {
-            format!("Not found as {binary}. Give its full path if it isn't on PATH.")
-        }
+            let (binary, version, _) = parts(agent, backend);
+            if cli_found(&place, &file.agent, agent, backend) {
+                let path = Path::new(binary);
+                match version {
+                    Some(version) => format!("Found {}, {version}.", place.tilde(path)),
+                    None => format!("Found {}.", place.tilde(path)),
+                }
+            } else {
+                format!("Not found as {binary}. Give its full path if it isn't on PATH.")
+            }
+        })
     })
 }
 
@@ -194,158 +212,112 @@ fn model_menu(page: &Page) -> Menu {
 }
 
 fn is_summary_off(model: &str) -> bool {
+    let model = model.trim();
     model.is_empty() || model.eq_ignore_ascii_case("off") || model.eq_ignore_ascii_case("none")
 }
 
-fn summary_provider(page: &Page) -> Row {
-    let page = page.clone();
-    Row::new(
-        "agent-summary-provider",
-        "Summary provider",
-        || "Choose the installed CLI that rewrites pull request, merge request, and issue descriptions.".into(),
-        move || {
-            let label = page.clone();
-            let menu = page.clone();
-            let enabled = page.clone();
-            select(
-                move || summary_provider_label(&label),
-                move || summary_provider_menu(&menu),
-                move || enabled.writable(),
-                "settings-agent-summary-provider",
-            )
-            .into_any()
-        },
-    )
-    .keywords(&[
-        "summary",
-        "rewrite",
-        "description",
-        "provider",
-        "cli",
-        "claude",
-        "codex",
-        "gemini",
-        "opencode",
-        "agent.summary_provider",
-    ])
-    .reset_with("agent.summary_provider", select_automatic_summary_provider)
+/// Why an empty-catalog CLI cannot offer choices in the summary menu, and
+/// whether it can still run an explicitly configured summary model.
+fn summary_empty_catalog_reason(
+    place: &crate::remote::Place,
+    file: &AgentConfig,
+    discovered: &AgentConfig,
+    backend: AgentBackend,
+) -> (&'static str, bool) {
+    if !cli_found(place, file, discovered, backend) {
+        ("Unavailable on this host", false)
+    } else if backend == AgentBackend::OpenCode && !opencode_version_supported(discovered) {
+        ("Requires OpenCode 2.3.0+", false)
+    } else {
+        ("No models found", true)
+    }
 }
 
-fn summary_provider_label(page: &Page) -> String {
-    page.with_config(|c| {
-        let Some(id) = &c.agent.summary_provider else {
-            return "Automatic".to_owned();
+/// The single choice shown for the two summary keys in the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SummaryChoice<'a> {
+    Auto,
+    Off,
+    Cli {
+        provider: &'a str,
+        model: Option<&'a str>,
+    },
+}
+
+impl<'a> SummaryChoice<'a> {
+    fn configured(file: &'a AgentConfig, discovered: &AgentConfig) -> Self {
+        let model = file.summary_model.as_deref().map(str::trim);
+        if model.is_some_and(is_summary_off) {
+            return Self::Off;
+        }
+        let provider = match file.summary_provider.as_deref().map(str::trim) {
+            Some(id) => AgentBackend::parse(id).map_or(id, |backend| backend.name()),
+            // Older files can name just the model. Follow the engine's routing.
+            None => match model {
+                Some(model) => discovered.backend_of(model),
+                None => return Self::Auto,
+            },
         };
-        match AgentBackend::parse(id) {
-            Some(backend)
-                if page
-                    .state
-                    .agent
-                    .with(|agent| !agent.models_for(backend.name()).is_empty()) =>
-            {
-                title(backend).to_owned()
-            }
-            Some(backend) => format!("{} (unavailable)", title(backend)),
-            None => format!("{id} (unavailable)"),
-        }
-    })
-}
+        Self::Cli { provider, model }
+    }
 
-fn select_automatic_summary_provider(page: &Page) {
-    let (previous_raw, model) = page.with_config(|cfg| {
-        (
-            cfg.agent.summary_provider.clone(),
-            cfg.agent.summary_model.clone(),
-        )
-    });
-    let mut settings = vec![Setting::AgentSummaryProvider(None)];
-    if let Some(previous_raw) = previous_raw {
-        if let Some(model) = model.as_deref().map(str::trim) {
-            if !is_summary_off(model) {
-                let previous = AgentBackend::parse(&previous_raw);
-                let keeps_meaning = page.state.agent.with(|agent| {
-                    let routed = AgentBackend::parse(agent.backend_of(model));
-                    previous.is_some()
-                        && routed == previous
-                        && routed.is_some_and(|backend| {
-                            agent
-                                .models_for(backend.name())
-                                .iter()
-                                .any(|offered| offered == model)
-                        })
-                });
-                if !keeps_meaning {
-                    settings.push(Setting::AgentSummaryModel(None));
-                }
-            }
+    fn keys(self) -> (Option<&'a str>, Option<&'a str>) {
+        match self {
+            Self::Auto => (None, None),
+            Self::Off => (None, Some("off")),
+            Self::Cli { provider, model } => (Some(provider), model),
         }
     }
-    page.write_settings(settings);
-}
 
-fn select_summary_provider(page: &Page, backend: AgentBackend) {
-    let (selected, model) = page.with_config(|cfg| {
-        (
-            cfg.agent
-                .summary_provider
-                .as_deref()
-                .and_then(AgentBackend::parse),
-            cfg.agent.summary_model.clone(),
-        )
-    });
-    let mut settings = vec![Setting::AgentSummaryProvider(Some(
-        backend.name().to_owned(),
-    ))];
-    if selected != Some(backend) {
-        if let Some(model) = model.as_deref().map(str::trim) {
-            if !is_summary_off(model)
-                && !page.state.agent.with(|agent| {
-                    agent
-                        .models_for(backend.name())
-                        .iter()
-                        .any(|offered| offered == model)
-                })
-            {
-                settings.push(Setting::AgentSummaryModel(None));
-            }
+    fn label(
+        self,
+        place: &crate::remote::Place,
+        file: &AgentConfig,
+        discovered: &AgentConfig,
+    ) -> String {
+        if self == Self::Off {
+            return "Off".into();
         }
-    }
-    page.write_settings(settings);
-}
-
-fn summary_provider_menu(page: &Page) -> Menu {
-    let current = page.with_config(|cfg| cfg.agent.summary_provider.clone());
-    let automatic = current.is_none();
-    let write = page.clone();
-    let mut menu = Menu::new().item("Automatic", move |item| {
-        item.checked(automatic)
-            .action(move || select_automatic_summary_provider(&write))
-    });
-    for backend in AgentBackend::ALL {
-        let name = backend.name();
-        let selected = current.as_deref().and_then(AgentBackend::parse) == Some(backend);
-        let available = page
-            .state
-            .agent
-            .with(|agent| !agent.models_for(name).is_empty());
-        let write = page.clone();
-        menu = menu.item(title(backend), move |item| {
-            let item = item.checked(selected).enabled(available);
-            if available {
-                item.action(move || select_summary_provider(&write, backend))
+        let (provider, model) = self.keys();
+        let label = match model {
+            Some(model) => model_label(model),
+            None => {
+                let mut auto = discovered.clone();
+                auto.summary_provider = provider.map(str::to_owned);
+                auto.summary_model = None;
+                perch_engine::backend::resolve_summary_model(&auto)
+                    .map(|(_, model, _)| format!("Auto ({})", model_label(&model)))
+                    .unwrap_or_else(|| "Auto".into())
+            }
+        };
+        let Some(id) = provider else { return label };
+        let Some(backend) = AgentBackend::parse(id) else {
+            return if id.is_empty() {
+                format!("{label} · (unavailable)")
             } else {
-                item.note("Unavailable on this host")
-            }
-        });
+                format!("{label} · {id} (unavailable)")
+            };
+        };
+        let cli = title(backend);
+        let empty_catalog = discovered.models_for(id).is_empty();
+        let unavailable = empty_catalog
+            && (model.is_none()
+                || file.summary_provider.is_none()
+                || !summary_empty_catalog_reason(place, file, discovered, backend).1);
+        if unavailable {
+            format!("{label} · {cli} (unavailable)")
+        } else {
+            format!("{label} · {cli}")
+        }
     }
-    if let Some(id) = current.filter(|id| AgentBackend::parse(id).is_none()) {
-        menu = menu.item(id, |item| {
-            item.checked(true)
-                .enabled(false)
-                .note("Choose an installed CLI")
-        });
+
+    fn settings(self) -> Vec<Setting> {
+        let (provider, model) = self.keys();
+        vec![
+            Setting::AgentSummaryProvider(provider.map(str::to_owned)),
+            Setting::AgentSummaryModel(model.map(str::to_owned)),
+        ]
     }
-    menu
 }
 
 fn summary_model(page: &Page) -> Row {
@@ -354,23 +326,7 @@ fn summary_model(page: &Page) -> Row {
         move || {
             let (label_page, menu_page, enabled) = (page.clone(), page.clone(), page.clone());
             select(
-                move || {
-                    let configured = label_page.with_config(|c| c.agent.summary_model.clone());
-                    match configured.as_deref().map(str::trim) {
-                        None => label_page.state.agent.with(|agent| {
-                            let mut auto = agent.clone();
-                            auto.summary_model = None;
-                            auto.summary_provider =
-                                label_page.with_config(|c| c.agent.summary_provider.clone());
-                            match perch_engine::backend::resolve_summary_model(&auto) {
-                                Some((_, model, _)) => format!("Auto ({})", model_label(&model)),
-                                None => "Auto".to_string(),
-                            }
-                        }),
-                        Some(m) if is_summary_off(m) => "Off".to_string(),
-                        Some(m) => model_label(m),
-                    }
-                },
+                move || summary_model_label(&label_page),
                 move || summary_model_menu(&menu_page),
                 move || enabled.writable(),
                 "settings-agent-summary-model",
@@ -381,7 +337,10 @@ fn summary_model(page: &Page) -> Row {
     Row::new(
         "agent-summary-model",
         "Summary model",
-        || "Select a model for automatic pull request, merge request, and issue description rewrites.".into(),
+        || {
+            "Choose the model that rewrites pull request, merge request, and issue descriptions."
+                .into()
+        },
         control,
     )
     .keywords(&[
@@ -389,87 +348,137 @@ fn summary_model(page: &Page) -> Row {
         "rewrite",
         "description",
         "model",
+        "provider",
+        "cli",
+        "claude",
+        "codex",
+        "gemini",
+        "opencode",
         "neon",
         "opus",
         "astra",
+        "agent.summary_provider",
         "agent.summary_model",
     ])
-    .reset("agent.summary_model", Setting::AgentSummaryModel(None))
+    .reset_with(
+        |page| page.present("agent.summary_provider") || page.present("agent.summary_model"),
+        |page| page.write_settings(SummaryChoice::Auto.settings()),
+    )
+}
+
+fn summary_model_label(page: &Page) -> String {
+    let place = page.state.place.get();
+    page.with_config(|file| {
+        page.state.agent.with(|agent| {
+            SummaryChoice::configured(&file.agent, agent).label(&place, &file.agent, agent)
+        })
+    })
 }
 
 fn summary_model_menu(page: &Page) -> Menu {
-    let (current, provider) = page.with_config(|c| {
-        (
-            c.agent.summary_model.clone(),
-            c.agent.summary_provider.clone(),
-        )
-    });
-    let current_trimmed = current.as_deref().map(str::trim);
-    let is_auto = current_trimmed.is_none();
-    let is_off = current_trimmed.is_some_and(is_summary_off);
-    let offered = page.state.agent.with(|agent| match &provider {
-        None => model_groups(agent),
-        Some(id) => perch_agent::Backend::parse(id)
-            .map(|backend| {
-                agent
-                    .models_for(backend.name())
-                    .iter()
-                    .map(|model| (backend, model.clone()))
-                    .collect()
-            })
-            .into_iter()
-            .collect(),
-    });
-    let mut listed = is_auto || is_off;
-
-    let write_auto = page.clone();
-    let write_off = page.clone();
-    let mut menu = Menu::new()
-        .item("Auto", move |item| {
-            item.checked(is_auto)
-                .detail(if provider.is_some() {
-                    "Provider default"
-                } else {
-                    "Neon → Opus → Astra"
-                })
-                .action(move || write_auto.write(Setting::AgentSummaryModel(None)))
+    let place = page.state.place.get();
+    page.with_config(|file| {
+        page.state.agent.with(|agent| {
+            summary_choices(
+                page,
+                &place,
+                &file.agent,
+                agent,
+                SummaryChoice::configured(&file.agent, agent),
+            )
         })
-        .item("Off", move |item| {
-            item.checked(is_off)
-                .detail("Keep original")
-                .action(move || write_off.write(Setting::AgentSummaryModel(Some("off".into()))))
-        });
+    })
+}
 
-    for group in offered {
-        menu = menu.separator();
-        for (backend, model) in group {
-            let checked = current_trimmed == Some(model.as_str());
-            listed |= checked;
-            let write = page.clone();
-            menu = menu.item(model_label(&model), move |item| {
-                item.checked(checked)
-                    .detail(backend.label())
-                    .action(move || write.write(Setting::AgentSummaryModel(Some(model.clone()))))
+fn summary_choices(
+    page: &Page,
+    place: &crate::remote::Place,
+    file: &AgentConfig,
+    agent: &AgentConfig,
+    current: SummaryChoice<'_>,
+) -> Menu {
+    let option = |item: Item, choice: SummaryChoice<'_>| {
+        let write = page.clone();
+        let settings = choice.settings();
+        item.checked(current == choice)
+            .action(move || write.write_settings(settings.clone()))
+    };
+    let mut menu = Menu::new()
+        .item("Auto", |item| {
+            option(item, SummaryChoice::Auto).detail("Neon → Opus → Astra")
+        })
+        .item("Off", |item| {
+            option(item, SummaryChoice::Off).detail("Keep original")
+        })
+        .separator();
+
+    let (selected_provider, selected_model) = current.keys();
+    let mut unlisted_reason = selected_provider.map(|_| "Unknown CLI");
+    for backend in AgentBackend::ALL {
+        let provider = backend.name();
+        let models = agent.models_for(provider);
+        menu = menu.submenu(title(backend), |sub| {
+            if models.is_empty() {
+                let (reason, _) = summary_empty_catalog_reason(place, file, agent, backend);
+                if selected_provider == Some(provider) {
+                    unlisted_reason = Some(reason);
+                }
+                return sub.enabled(false).detail(reason);
+            }
+            let choice = |model| SummaryChoice::Cli { provider, model };
+            let selectable: Vec<&str> = models
+                .iter()
+                .map(String::as_str)
+                .filter(|m| !is_summary_off(m))
+                .collect();
+            let mut sub = sub.item("Auto", |item| {
+                option(item, choice(None)).detail("CLI default")
             });
-        }
+            if !selectable.is_empty() {
+                sub = sub.separator();
+                for model in selectable {
+                    sub = sub.item(model_label(model), |item| option(item, choice(Some(model))));
+                }
+            }
+            if selected_provider == Some(provider) {
+                unlisted_reason = None;
+                if let Some(model) =
+                    selected_model.filter(|m| !models.iter().any(|offered| offered == m))
+                {
+                    sub = sub.separator().item(model_label(model), |item| {
+                        item.checked(true)
+                            .enabled(false)
+                            .note("Outside the available model catalog")
+                    });
+                }
+                sub = sub.detail(
+                    selected_model
+                        .map(model_label)
+                        .unwrap_or_else(|| "Auto".into()),
+                );
+            }
+            sub
+        });
     }
-    if !listed {
-        if let Some(current) = current_trimmed {
-            menu = menu.separator().item(model_label(current), |item| {
-                item.checked(true)
-                    .enabled(false)
-                    .note("Outside the available model catalog")
+    if let Some(reason) = unlisted_reason {
+        menu = menu
+            .separator()
+            .item(current.label(place, file, agent), |item| {
+                item.checked(true).enabled(false).note(reason)
             });
-        }
     }
     menu
+}
+
+fn summary_effort_available(page: &Page) -> bool {
+    page.with_config(|c| !c.agent.summary_model.as_deref().is_some_and(is_summary_off))
 }
 
 fn summary_effort(page: &Page) -> Row {
     let control = {
         let page = page.clone();
         move || {
-            dropdown(
+            super::controls::dropdown_when(
                 &page,
                 move |page| {
                     let current = page.with_config(|c| {
@@ -491,6 +500,7 @@ fn summary_effort(page: &Page) -> Row {
                     }
                 },
                 move |name| Setting::AgentSummaryEffort(Some(name)),
+                summary_effort_available,
                 "settings-agent-summary-effort".to_string(),
             )
         }
@@ -508,7 +518,10 @@ fn summary_effort(page: &Page) -> Row {
         "description",
         "agent.summary_effort",
     ])
-    .reset("agent.summary_effort", Setting::AgentSummaryEffort(None))
+    .reset_with(
+        |page| page.present("agent.summary_effort") && summary_effort_available(page),
+        |page| page.write(Setting::AgentSummaryEffort(None)),
+    )
 }
 
 fn effort(page: &Page, backend: AgentBackend) -> Row {
@@ -843,163 +856,262 @@ mod tests {
     const FILE: &str = "[agent]\nmodel = \"sonnet\"\neffort = \"max\"\n\n\
                         [agent.codex]\nbinary = \"/opt/perch-test/codex\"\n";
 
+    fn assert_summary_write(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::backend::Command>,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) {
+        let batches: Vec<_> = super::super::tests::sent(commands)
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::backend::Command::WriteSettings(changes)
+                | crate::backend::Command::WriteSettingsTracked { changes, .. } => Some(changes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            batches,
+            [vec![
+                Setting::AgentSummaryProvider(provider.map(str::to_owned)),
+                Setting::AgentSummaryModel(model.map(str::to_owned)),
+            ]],
+        );
+    }
+
     #[test]
-    fn summary_picker_selects_installed_clis_and_uses_their_discovered_models() {
+    fn summary_model_submenus_keep_the_cli_with_each_model() {
+        use super::super::tests::named;
         let (mut ui, state, mut commands) = window(
             1300.,
             2400.,
-            "[agent]\nsummary_provider = 'codex'\nsummary_effort = 'high'\n",
+            "[agent]\nsummary_provider = 'codex'\nsummary_model = 'shared'\n",
         );
         let mut agent = discovered();
-        agent.models = vec!["claude-only".into(), "shared".into()];
+        agent.models.push("shared".into());
         agent.codex.models.push("shared".into());
-        agent.opencode.models = vec!["local-model".into()];
         state.agent.set(agent);
         open_on(&mut ui, state, Section::Agents);
-        assert!(shown(&ui, "settings-agent-summary-effort"));
-        assert!(!shown(&ui, "settings-agent-provider-add-edit"));
+        assert!(shown(&ui, "settings-agent-summary-model"));
+        assert!(!shown(&ui, "settings-row:agent-summary-provider"));
+
         let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
-        let menu = summary_model_menu(&page).outline();
-        assert!(menu.iter().any(|row| row.contains("Shared")), "{menu:?}");
-        assert!(menu.iter().any(|row| row.contains("Sol 6.1")), "{menu:?}");
-        assert!(!menu.iter().any(|row| row.contains("Claude")), "{menu:?}");
-        let options = summary_provider_menu(&page).outline();
-        assert!(
-            options
-                .iter()
-                .any(|row| row.contains("(Gemini (Antigravity))")),
-            "{options:?}"
-        );
-        for (label, id) in [("Claude Code", "claude-code"), ("OpenCode", "opencode")] {
-            pick(&mut ui, "settings-agent-summary-provider", label);
-            assert_eq!(
-                written(&mut commands),
-                [Setting::AgentSummaryProvider(Some(id.into()))]
+        let menu = summary_model_menu(&page);
+        assert!(menu
+            .submenu_named("Claude Code")
+            .unwrap()
+            .outline()
+            .contains(&"Shared".into()));
+        assert!(menu
+            .submenu_named("Codex")
+            .unwrap()
+            .outline()
+            .contains(&"✓ Shared".into()));
+        assert!(menu
+            .outline()
+            .iter()
+            .any(|row| row.starts_with("(Gemini (Antigravity)")));
+        assert_eq!(summary_model_label(&page), "Shared · Codex");
+
+        for (cli, row, provider, model) in [
+            ("Claude Code", "Shared", "claude-code", Some("shared")),
+            ("Codex", "Shared", "codex", Some("shared")),
+            ("Codex", "Auto", "codex", None),
+        ] {
+            pick(&mut ui, "settings-agent-summary-model", cli);
+            // Both levels have an Auto row. Pick the one in this CLI's panel.
+            let panel = named(ui.root_id(), "menu-panel:1").unwrap();
+            let at = named(panel, &format!("menu-row:{row}"))
+                .unwrap()
+                .get_visual_rect_no_clip()
+                .center();
+            ui.click(at.x, at.y);
+            settle(&mut ui);
+            assert_summary_write(&mut commands, Some(provider), model);
+        }
+        for (row, model) in [("Auto", None), ("Off", Some("off"))] {
+            pick(&mut ui, "settings-agent-summary-model", row);
+            assert_summary_write(&mut commands, None, model);
+        }
+    }
+
+    #[test]
+    fn summary_model_reset_clears_either_config_key_and_search_finds_both() {
+        use super::super::tests::file;
+        let (mut ui, state, mut commands) = window(1200., 2300., "");
+        state.agent.set(discovered());
+        open_on(&mut ui, state, Section::Agents);
+        assert!(!shown(&ui, "settings-reset:agent-summary-model"));
+        for settings in [
+            "summary_provider = 'codex'",
+            "summary_model = 'gpt-6.1-sol'",
+            "summary_provider = 'legacy-account'\nsummary_model = 'custom'",
+        ] {
+            state
+                .settings_file
+                .set(Some(file(&format!("[agent]\n{settings}"))));
+            settle(&mut ui);
+            assert!(
+                shown(&ui, "settings-reset:agent-summary-model"),
+                "{settings}"
             );
+            click(&mut ui, "settings-reset:agent-summary-model");
+            assert_summary_write(&mut commands, None, None);
         }
-        pick(&mut ui, "settings-agent-summary-model", "Sol 6.1");
-        assert_eq!(
-            written(&mut commands),
-            [Setting::AgentSummaryModel(Some("gpt-6.1-sol".into()))]
-        );
-        pick(&mut ui, "settings-agent-summary-effort", "High");
-        assert_eq!(
-            written(&mut commands),
-            [Setting::AgentSummaryEffort(Some("high".into()))]
-        );
-        pick(&mut ui, "settings-agent-summary-provider", "Automatic");
-        assert_eq!(
-            written(&mut commands),
-            [Setting::AgentSummaryProvider(None)]
-        );
-    }
 
-    #[test]
-    fn switching_summary_cli_resets_only_an_incompatible_model_in_the_same_write() {
-        use super::super::tests::{file, sent};
-        use crate::backend::Command;
-        let (mut ui, state, mut commands) = window(1200., 2300., "");
         let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
-        let mut agent = discovered();
-        agent.codex.models.push("shared".into());
-        agent.models = vec!["claude-only".into(), "shared".into()];
-        state.agent.set(agent);
-        open_on(&mut ui, state, Section::Agents);
-        for (current, model, reset) in [
-            ("claude-code", "claude-only", true),
-            ("codex", "private-model", false),
-            ("claude-code", "shared", false),
-            ("claude-code", "off", false),
-        ] {
-            let text = format!("[agent]\nsummary_provider = '{current}'\nsummary_model = '{model}'\nsummary_effort = 'high'\n");
-            state.settings_file.set(Some(file(&text)));
-            settle(&mut ui);
-            pick(&mut ui, "settings-agent-summary-provider", "Codex");
-            let writes: Vec<_> = sent(&mut commands)
-                .into_iter()
-                .filter_map(|cmd| match cmd {
-                    Command::WriteSettings(changes) => Some(changes),
-                    _ => None,
-                })
-                .collect();
-            let mut expected = vec![Setting::AgentSummaryProvider(Some("codex".into()))];
-            if reset {
-                expected.push(Setting::AgentSummaryModel(None));
-            }
-            assert_eq!(writes, [expected]);
-        }
-        state
-            .settings_file
-            .set(Some(file("[agent]\nsummary_provider='gemini'")));
-        assert_eq!(
-            summary_provider_label(&page),
-            "Gemini (Antigravity) (unavailable)"
-        );
-    }
-
-    #[test]
-    fn switching_summary_cli_to_automatic_or_resetting_clears_ambiguous_or_unlisted_models() {
-        use super::super::tests::{click, file, sent};
-        use crate::backend::Command;
-        let (mut ui, state, mut commands) = window(1200., 2300., "");
-        let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
-        let mut agent = discovered();
-        agent.codex.models.push("shared".into());
-        agent.models = vec!["claude-only".into(), "shared".into()];
-        state.agent.set(agent);
-        open_on(&mut ui, state, Section::Agents);
-
-        for (provider, model, clears_model) in [
-            ("codex", "shared", true),
-            ("opencode", "company/review-model", true),
-            ("legacy-account", "custom", true),
-            ("codex", "gpt-6.1-sol", false),
-            ("codex", "off", false),
-        ] {
-            let text =
-                format!("[agent]\nsummary_provider = '{provider}'\nsummary_model = '{model}'\n");
-            state.settings_file.set(Some(file(&text)));
-            settle(&mut ui);
-
-            let mut expected = vec![Setting::AgentSummaryProvider(None)];
-            if clears_model {
-                expected.push(Setting::AgentSummaryModel(None));
-            }
-
-            pick(&mut ui, "settings-agent-summary-provider", "Automatic");
-            let writes: Vec<_> = sent(&mut commands)
-                .into_iter()
-                .filter_map(|cmd| match cmd {
-                    Command::WriteSettings(changes) => Some(changes),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(writes, [expected.clone()], "{provider} / {model}");
-
-            click(&mut ui, "settings-reset:agent-summary-provider");
-            let reset_writes: Vec<_> = sent(&mut commands)
-                .into_iter()
-                .filter_map(|cmd| match cmd {
-                    Command::WriteSettings(changes) => Some(changes),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(reset_writes, [expected], "reset {provider} / {model}");
-        }
-
-        state.settings_file.set(Some(file("")));
-        settle(&mut ui);
-        let menu = summary_model_menu(&page).outline();
-        let shared_rows: Vec<_> = menu.iter().filter(|row| row.contains("Shared")).collect();
-        assert_eq!(shared_rows.len(), 1, "{menu:?}");
-
-        let matched: Vec<_> =
-            super::super::found(&page, &super::super::words("agent.summary_provider"))
+        for key in ["agent.summary_provider", "agent.summary_model"] {
+            let matched: Vec<_> = super::super::found(&page, &super::super::words(key))
                 .into_iter()
                 .flat_map(|(_, groups)| groups.into_iter().flat_map(|g| g.rows))
                 .map(|row| row.name)
                 .collect();
-        assert_eq!(matched, ["agent-summary-provider"]);
+            assert_eq!(matched, ["agent-summary-model"]);
+        }
+    }
+
+    #[test]
+    fn summary_model_reflects_existing_config() {
+        use super::super::tests::file;
+        let (_ui, state, _commands) = window(800., 600., "");
+        let mut agent = discovered();
+        agent.models.push("shared".into());
+        agent.codex.models.push("shared".into());
+        agent.opencode.models.push("other-model".into());
+        state.agent.set(agent);
+        let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
+        assert!(summary_model_menu(&page)
+            .outline()
+            .contains(&"✓ Auto".into()));
+
+        state
+            .settings_file
+            .set(Some(file("[agent]\nsummary_provider = 'codex'")));
+        let menu = summary_model_menu(&page);
+        assert!(menu.outline().contains(&"Auto".into()));
+        assert!(menu
+            .submenu_named("Codex")
+            .unwrap()
+            .outline()
+            .contains(&"✓ Auto".into()));
+        assert!(summary_model_label(&page).contains("Codex"));
+
+        // Older configs with just a model still route the same way as the engine.
+        state
+            .settings_file
+            .set(Some(file("[agent]\nsummary_model = 'shared'")));
+        assert_eq!(summary_model_label(&page), "Shared · Claude Code");
+        let menu = summary_model_menu(&page);
+        assert!(menu
+            .submenu_named("Claude Code")
+            .unwrap()
+            .outline()
+            .contains(&"✓ Shared".into()));
+        assert!(menu
+            .submenu_named("Codex")
+            .unwrap()
+            .outline()
+            .contains(&"Shared".into()));
+
+        state.settings_file.set(Some(file(
+            "[agent]\nsummary_provider = 'opencode'\nsummary_model = 'company/review-model'",
+        )));
+        assert_eq!(
+            summary_model_label(&page),
+            "company/review-model · OpenCode"
+        );
+        assert!(summary_model_menu(&page)
+            .submenu_named("OpenCode")
+            .unwrap()
+            .outline()
+            .contains(&"✓ (company/review-model)".into()));
+
+        // An installed gateway can run its configured model with an empty catalog.
+        state.agent.update(|agent| {
+            agent.opencode.binary = "/opt/opencode".into();
+            agent.opencode.binary_version = Some("2.3.0".into());
+            agent.opencode.models.clear();
+        });
+        assert_eq!(
+            summary_model_label(&page),
+            "company/review-model · OpenCode"
+        );
+        assert!(summary_model_menu(&page)
+            .outline()
+            .contains(&"✓ (company/review-model · OpenCode)".into()));
+
+        // OpenCode older than 2.3.0 cannot run summaries, even with an explicit model.
+        state.agent.update(|agent| {
+            agent.opencode.binary_version = Some("2.2.0".into());
+        });
+        assert_eq!(
+            summary_model_label(&page),
+            "company/review-model · OpenCode (unavailable)"
+        );
+        assert!(summary_model_menu(&page)
+            .outline()
+            .contains(&"✓ (company/review-model · OpenCode (unavailable))".into()));
+
+        // A missing explicit absolute binary path is unavailable on this host.
+        state.settings_file.set(Some(file(
+            "[agent]\nsummary_provider = 'codex'\nsummary_model = 'custom-model'\n\
+             [agent.codex]\nbinary = '/opt/perch-test/codex'\n",
+        )));
+        state.agent.update(|agent| {
+            agent.codex.binary = "/opt/perch-test/codex".into();
+            agent.codex.binary_version = None;
+            agent.codex.models.clear();
+        });
+        assert_eq!(
+            summary_model_label(&page),
+            "Custom Model · Codex (unavailable)"
+        );
+
+        // On a remote host, a discovered binary_version marks the explicit path available.
+        state.place.set(crate::remote::Place::Host {
+            host: "halo".into(),
+            home: std::path::PathBuf::new(),
+            data_root: std::path::PathBuf::new(),
+        });
+        state.agent.update(|agent| {
+            agent.codex.binary_version = Some("codex 9".into());
+        });
+        assert_eq!(summary_model_label(&page), "Custom Model · Codex");
+        state.place.set(crate::remote::Place::ThisMac);
+
+        // Model-only config without summary_provider is unavailable when the routed
+        // CLI has an empty catalog, matching description_rewrite::summary_choice.
+        state
+            .settings_file
+            .set(Some(file("[agent]\nsummary_model = 'mystery'\n")));
+        state.agent.update(|agent| {
+            agent.binary = "/usr/local/bin/claude".into();
+            agent.models.clear();
+        });
+        assert_eq!(
+            summary_model_label(&page),
+            "Mystery · Claude Code (unavailable)"
+        );
+
+        state
+            .settings_file
+            .set(Some(file("[agent]\nsummary_provider = 'gemini'")));
+        assert_eq!(
+            summary_model_label(&page),
+            "Auto · Gemini (Antigravity) (unavailable)"
+        );
+
+        state
+            .settings_file
+            .set(Some(file("[agent]\nsummary_provider = 'legacy-account'")));
+        assert!(summary_model_label(&page).contains("legacy-account"));
+
+        state.settings_file.set(Some(file(
+            "[agent]\nsummary_provider = 'codex'\nsummary_model = ' NONE '",
+        )));
+        assert_eq!(summary_model_label(&page), "Off");
+        assert!(summary_model_menu(&page)
+            .outline()
+            .contains(&"✓ Off".into()));
     }
 
     #[test]
@@ -1217,6 +1329,40 @@ mod tests {
             }]
         );
         settle(&mut harness);
+    }
+
+    #[test]
+    fn summary_effort_follows_the_summary_model_setting() {
+        use super::super::tests::{file, named};
+
+        const EFFORT: &str = "settings-agent-summary-effort";
+        const RESET: &str = "settings-reset:agent-summary-effort";
+        let on = "[agent]\nsummary_effort = 'high'\n";
+        let (mut ui, state, mut commands) = window(1300., 1200., on);
+        open_on(&mut ui, state, Section::Agents);
+        assert!(shown(&ui, RESET));
+
+        for off in ["off", " NONE ", ""] {
+            state
+                .settings_file
+                .set(Some(file(&format!("{on}summary_model = '{off}'\n"))));
+            settle(&mut ui);
+            assert!(named(ui.root_id(), EFFORT).unwrap().is_disabled());
+            assert!(!shown(&ui, RESET));
+            click(&mut ui, EFFORT);
+            assert!(!crate::ui::menu::is_open());
+            assert!(written(&mut commands).is_empty());
+        }
+
+        state.settings_file.set(Some(file(on)));
+        settle(&mut ui);
+        assert!(!named(ui.root_id(), EFFORT).unwrap().is_disabled());
+        assert!(shown(&ui, RESET));
+        pick(&mut ui, EFFORT, "Low");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentSummaryEffort(Some("low".into()))]
+        );
     }
 
     #[test]
