@@ -273,7 +273,7 @@ fn status(app: AppState, review: ReviewState) -> (String, bool) {
         Status::Idle if !review.search.query.with(String::is_empty) => {
             match review.files_pending.get() {
                 Some(Preparing::Failed { message }) => (message, true),
-                Some(Preparing::Working { message, .. }) => (message, false),
+                Some(Preparing::Working { message, .. }) if !message.is_empty() => (message, false),
                 _ if checkout(app, review).is_none() || review.files_root().is_none() => {
                     ("Waiting for checkout…".into(), false)
                 }
@@ -452,40 +452,7 @@ fn list(review: ReviewState, visible: Memo<Rc<Vec<Row>>>) -> impl IntoView {
         |item| item.clone(),
         move |(index, row)| {
             let contents = match &row {
-                Row::File(path, count) => {
-                    let path = path.clone();
-                    let count = *count;
-                    let folded = path.clone();
-                    Stack::horizontal((
-                        floem::views::dyn_container(
-                            move || search.collapsed.with(|c| c.contains(&folded)),
-                            |closed| {
-                                let icon = if closed {
-                                    SidebarIcon::ChevronRight
-                                } else {
-                                    SidebarIcon::ChevronDown
-                                };
-                                sidebar_glyph(icon, theme::fg_subtle).style(|s| s.size(10.0, 10.0))
-                            },
-                        ),
-                        Label::new(path.to_string()).style(|s| {
-                            s.flex_grow(1.0_f32)
-                                .min_width(0.0)
-                                .font_size(theme::TEXT_META)
-                                .font_weight(theme::weight_emphasis())
-                                .color(theme::fg())
-                                .text_ellipsis()
-                                .selectable(false)
-                        }),
-                        Label::new(count.to_string()).style(|s| {
-                            s.font_size(theme::TEXT_BADGE)
-                                .color(theme::fg_muted())
-                                .selectable(false)
-                        }),
-                    ))
-                    .style(|s| s.items_center().gap(6.0).width_full())
-                    .into_any()
-                }
+                Row::File(path, count) => file_row(search, path, *count).into_any(),
                 Row::Hit(_, hit) => match_row(hit).into_any(),
             };
             Container::new(contents)
@@ -515,23 +482,88 @@ fn list(review: ReviewState, visible: Memo<Rc<Vec<Row>>>) -> impl IntoView {
     .item_size_fixed(|| theme::REFERENCES_ROW_HEIGHT)
     .style(|s| s.flex_col().width_full())
     .scroll()
+    .class(crate::scrollers::ToEdge)
     .ensure_visible(move || {
         let y = search.selected.get() as f64 * theme::REFERENCES_ROW_HEIGHT;
         Rect::new(0.0, y, 1.0, y + theme::REFERENCES_ROW_HEIGHT)
     })
-    .style(|s| {
-        s.width_full()
-            .flex_grow(1.0_f32)
-            .min_height(0.0)
-            .overflow_x(floem::taffy::Overflow::Hidden)
-    })
+    .style(|s| s.flex_grow(1.0_f32).flex_basis(0.0).min_height(0.0))
+}
+
+fn file_row(search: Search, path: &Rc<str>, count: usize) -> impl IntoView {
+    let folded = path.clone();
+    let (directory, name) = match path.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_string(), name.to_string()),
+        None => (String::new(), path.to_string()),
+    };
+    let has_dir = !directory.is_empty();
+    Stack::horizontal((
+        floem::views::dyn_container(
+            move || search.collapsed.with(|c| c.contains(&folded)),
+            |closed| {
+                let icon = if closed {
+                    SidebarIcon::ChevronRight
+                } else {
+                    SidebarIcon::ChevronDown
+                };
+                sidebar_glyph(icon, theme::fg_subtle).style(|s| s.size(10.0, 10.0))
+            },
+        )
+        .style(|s| s.flex_shrink(0.0_f32)),
+        Label::new(name).style(move |s| {
+            let s = s
+                .min_width(0.0)
+                .font_size(theme::TEXT_META)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg())
+                .text_ellipsis()
+                .selectable(false);
+            if has_dir {
+                s.flex_shrink(0.0_f32).max_width_pct(75.0)
+            } else {
+                s.flex_grow(1.0_f32)
+            }
+        }),
+        if has_dir {
+            Label::new(directory)
+                .style(|s| {
+                    s.flex_grow(1.0_f32)
+                        .min_width(0.0)
+                        .font_size(theme::TEXT_BADGE)
+                        .color(theme::fg_subtle())
+                        .text_ellipsis()
+                        .selectable(false)
+                })
+                .into_any()
+        } else {
+            Empty::new().style(|s| s.hide()).into_any()
+        },
+        Label::new(count.to_string()).style(|s| {
+            s.flex_shrink(0.0_f32)
+                .font_size(theme::TEXT_BADGE)
+                .color(theme::fg_muted())
+                .selectable(false)
+        }),
+    ))
+    .style(|s| s.items_center().gap(6.0).width_full().min_width(0.0))
+}
+
+fn single_line_excerpt(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 fn match_row(hit: &SearchHit) -> impl IntoView {
-    let before = hit.before.trim_start();
+    let before = single_line_excerpt(hit.before.trim_start());
+    let matched = single_line_excerpt(&hit.matched);
+    let after = single_line_excerpt(&hit.after);
     let start = before.chars().count();
-    let end = start + hit.matched.chars().count();
-    let text = format!("{before}{}{}", hit.matched, hit.after);
+    let end = start + matched.chars().count();
+    let text = format!("{before}{matched}{after}");
     Stack::horizontal((
         Label::new((hit.line + 1).to_string()).style(|s| {
             s.font_size(theme::TEXT_BADGE)
@@ -546,11 +578,14 @@ fn match_row(hit: &SearchHit) -> impl IntoView {
             std::slice::from_ref(&(start..end)),
             theme::TEXT_META,
             theme::fg,
-        ),
+        )
+        .clip()
+        .style(|s| s.flex_grow(1.0_f32).min_width(0.0)),
     ))
     .style(|s| {
         s.items_center()
             .width_full()
+            .min_width(0.0)
             .gap(8.0)
             .font_family(theme::CODE_FONT_STACK.to_string())
     })
@@ -801,5 +836,69 @@ mod tests {
         search.query.set(String::new());
         assert!(search.visible().is_empty());
         assert!(status(app, review).0.is_empty());
+    }
+
+    #[test]
+    fn empty_working_message_and_long_nested_rows_stay_bounded() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let review = ReviewState::new();
+        let (backend, _commands) = Backend::recording();
+        let navigation_id = backend.open_item("issue");
+        app.expect_item_navigation("issue", navigation_id);
+        app.drawer_view.set(DrawerView::Search);
+        app.drawer_open.set(true);
+        review.set_phase(Phase::Ready);
+        review.tab.set(ItemTab::Code);
+        review.home.set(Some(Arc::new(HomeCode {
+            path: "/work".into(),
+            branch: "main".into(),
+            head_sha: "abc".into(),
+            fetched_at: None,
+        })));
+        review.files_pending.set(Some(Preparing::Working {
+            message: String::new(),
+            percent: None,
+        }));
+        review.search.query.set("needle".into());
+        assert_eq!(status(app, review), ("Waiting for checkout…".into(), false));
+
+        review.files_pending.set(None);
+        review.checkout_navigation.set(Some(navigation_id));
+        let view = drawer_view(app, review, Rc::new(backend));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 336.0, 400.0);
+        harness.rebuild();
+        let token = review.search.token.get_untracked();
+        review.search.status.set(Status::Searching);
+        app.apply_with_review(
+            Event::SearchResults {
+                token,
+                navigation_id,
+                results: Ok(SearchResults {
+                    files: vec![SearchFile {
+                        path: "crates/perch-engine/src/backend/description_rewrite.rs".into(),
+                        hits: vec![SearchHit {
+                            line: 41,
+                            column: 24,
+                            before: "a\tb\r".into(),
+                            matched: "x".repeat(60),
+                            after: "c\u{2028}d".into(),
+                        }],
+                    }],
+                    truncated: false,
+                }),
+            },
+            review,
+        );
+        harness.rebuild();
+        harness.paint();
+        for index in [0, 1] {
+            let row = named(harness.root_id(), &format!("search-files-row:{index}")).unwrap();
+            let rect = row.get_visual_rect();
+            assert_eq!(rect.height(), theme::REFERENCES_ROW_HEIGHT);
+            assert!(rect.width() <= 336.0);
+        }
+        assert_eq!(single_line_excerpt("a\tb\rc\u{2028}d"), "a b c d");
+        assert!(crate::theme::dark_check::light_left(&mut harness).is_empty());
     }
 }

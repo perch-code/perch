@@ -773,7 +773,7 @@ pub(super) fn option_tiles(
             |o| &mut o.regex,
         ),
     ))
-    .style(|s| s.items_center().gap(2.0))
+    .style(|s| s.items_center().gap(2.0).flex_shrink(0.0_f32))
 }
 
 /// How a toggle's letters are set: the UI font, the UI font with a rule

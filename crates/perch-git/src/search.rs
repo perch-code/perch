@@ -298,9 +298,10 @@ impl<C: Fn() -> bool> Scan<C> {
                     self.results.truncated = true;
                     break 'file;
                 }
-                // Keep the match near the start of the narrow drawer and keep
-                // a match from a minified file from filling the wire message.
-                let prefix = &text[..start];
+                // Trim leading indentation before clipping so deeply indented
+                // matches don't carry a bogus ellipsis and blank padding into
+                // the narrow drawer, while preserving the exact byte column.
+                let prefix = text[..start].trim_start();
                 let before = match prefix.char_indices().rev().nth(15) {
                     Some((at, _)) if at > 0 => format!("…{}", &prefix[at..]),
                     _ => prefix.to_string(),
@@ -437,6 +438,22 @@ mod tests {
             search(dir.path(), "", options, || false).unwrap(),
             SearchResults::default()
         );
+    }
+
+    #[test]
+    fn deeply_indented_lines_trim_leading_whitespace_before_clipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let indent = " ".repeat(24);
+        fs::write(
+            dir.path().join("indented.rs"),
+            format!("{indent}needle();\n{indent}let x = needle();\n"),
+        )
+        .unwrap();
+        let found = search(dir.path(), "needle", SearchOptions::default(), || false).unwrap();
+        let hits = &found.files[0].hits;
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].column, hits[0].before.as_str()), (24, ""));
+        assert_eq!((hits[1].column, hits[1].before.as_str()), (32, "let x = "));
     }
 
     #[test]
