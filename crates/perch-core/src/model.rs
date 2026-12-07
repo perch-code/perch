@@ -56,6 +56,9 @@ pub struct Thread {
     /// reader's own merge, which is no news.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "ts_opt")]
     pub restored_at: Option<Timestamp>,
+    /// When the reader pinned this notification in Perch's inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ts_opt")]
+    pub pinned_at: Option<Timestamp>,
     pub reason: Reason,
     #[serde(with = "ts")]
     pub updated_at: Timestamp,
@@ -91,15 +94,21 @@ impl Thread {
         url.rsplit('/').next()?.parse().ok()
     }
 
+    /// The kind and number of the Perch item this thread is about in its repository.
+    pub fn subject_identity(&self) -> Option<(ItemKind, u64)> {
+        let kind = match self.subject.kind {
+            SubjectKind::Issue => ItemKind::Issue,
+            SubjectKind::PullRequest => ItemKind::PullRequest,
+            _ => return None,
+        };
+        Some((kind, self.number_hint()?))
+    }
+
     /// Whether the thread is the notification about the given pull
     /// request or issue: the one viewing it reads, whichever row it was
     /// opened from, and whose unread state that row shows.
     pub fn is_about(&self, repo: &RepoKey, kind: ItemKind, number: u64) -> bool {
-        let same_kind = match kind {
-            ItemKind::PullRequest => self.subject.kind == SubjectKind::PullRequest,
-            ItemKind::Issue => self.subject.kind == SubjectKind::Issue,
-        };
-        same_kind && &self.repository.key == repo && self.number_hint() == Some(number)
+        &self.repository.key == repo && self.subject_identity() == Some((kind, number))
     }
 
     /// Whether the subject wants looking at: a pull request or an issue
@@ -108,10 +117,7 @@ impl Thread {
     /// the look asked for its churn is taken again too, and a closed one's
     /// from before it asked when it closed and who closed it.
     pub fn wants_snapshot(&self) -> bool {
-        matches!(
-            self.subject.kind,
-            SubjectKind::PullRequest | SubjectKind::Issue
-        ) && self.number_hint().is_some()
+        self.subject_identity().is_some()
             && self.subject_snapshot.as_ref().is_none_or(|snapshot| {
                 snapshot.at < self.updated_at
                     || snapshot.participants.is_none()
@@ -692,6 +698,7 @@ mod tests {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason: Reason::Subscribed,
             updated_at: "2026-09-17T18:00:00Z".parse().unwrap(),
             last_read_at: None,

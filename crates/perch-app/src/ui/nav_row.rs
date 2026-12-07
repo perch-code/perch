@@ -338,10 +338,40 @@ pub fn mark(glyph: SidebarIcon, color: impl theme::Ink) -> impl IntoView {
 
 /// The filled pin beside a pinned row's age: larger and darker than the
 /// other marks, since it is what sets the row apart from the rest.
-pub fn pin_mark() -> impl IntoView {
+pub fn pin_mark(pinned: bool) -> impl IntoView {
+    if !pinned {
+        return Empty::new().into_any();
+    }
     sidebar_glyph(SidebarIcon::Pinned, theme::nav_muted)
         .debug_name("pin mark")
         .style(|s| s.size(15.0, 15.0).flex_shrink(0.0_f32).margin_left(5.0))
+        .into_any()
+}
+
+pub fn pin_menu_item(menu: Menu, pinned: bool, set: impl Fn(bool) + 'static) -> Menu {
+    menu.item(if pinned { "Unpin" } else { "Pin" }, move |entry| {
+        entry
+            .icon(SidebarIcon::Pin)
+            .accelerator_for(crate::keymap::Action::Pin)
+            .action(move || set(!pinned))
+    })
+}
+
+/// The rule under the pinned rows, inset to the rows' text, shown only
+/// when there are rows on both sides of it.
+pub fn pin_divider(shown: impl Fn() -> bool + 'static) -> impl IntoView {
+    Container::new(Empty::new().style(|s| {
+        s.height(1.0)
+            .width_full()
+            .background(theme::nav_control_border())
+    }))
+    .style(move |s| {
+        s.width_full()
+            .padding_horiz(theme::NAV_GUTTER + 12.0)
+            .padding_vert(10.0)
+            .apply_if(!shown(), |s| s.hide())
+    })
+    .debug_name("pin divider")
 }
 
 /// The unread reminder, before the age, in GitHub's blue. Out of the

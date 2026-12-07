@@ -12,7 +12,7 @@ use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::Position;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 
-use perch_core::{Item, ItemKind, ItemSubject, SubjectKind, SubjectState, Thread};
+use perch_core::{Item, ItemSubject, SubjectState, Thread};
 
 use crate::backend::Backend;
 use crate::state::AppState;
@@ -55,7 +55,7 @@ pub fn start_work_with(
 /// Start work from a notification's pull request or issue, which may have
 /// no item until the backend makes one.
 pub fn start_work_on_thread(app: AppState, backend: &Backend, thread: &Thread) {
-    let Some((kind, number)) = thread_subject(thread) else {
+    let Some((kind, number)) = thread.subject_identity() else {
         return;
     };
     let navigation_id = backend.start_work_on_subject(&thread.repository.key, kind, number);
@@ -210,18 +210,6 @@ fn panel(app: AppState, backend: Rc<Backend>) -> impl IntoView {
             .padding(16.0)
             .apply(crate::ui::menu::panel_surface(floem::style::Style::new()))
     })
-}
-
-/// The pull request or the issue a notification is about: what Start work
-/// from its row cuts from. Other kinds of notification have none.
-pub fn thread_subject(thread: &Thread) -> Option<(ItemKind, u64)> {
-    let kind = match thread.subject.kind {
-        SubjectKind::Issue => ItemKind::Issue,
-        SubjectKind::PullRequest => ItemKind::PullRequest,
-        _ => return None,
-    };
-    let number = thread.number_hint()?;
-    Some((kind, number))
 }
 
 /// Whether a notification's subject is still open to work on, as far as a

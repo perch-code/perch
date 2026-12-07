@@ -149,6 +149,10 @@ pub enum Command {
     MarkNotificationUnread {
         thread_id: String,
     },
+    PinNotification {
+        thread_id: String,
+        pinned: bool,
+    },
     /// Remove a notification from GitHub's inbox. `shown_at` is the
     /// revision the reader's row held: the drawer may be holding back a
     /// poll that brought a newer one, and Done does not put away what
@@ -3376,6 +3380,13 @@ impl Backend {
         });
     }
 
+    pub fn pin_notification(&self, thread_id: &str, pinned: bool) {
+        let _ = self.commands.send(Command::PinNotification {
+            thread_id: thread_id.to_string(),
+            pinned,
+        });
+    }
+
     pub fn unsubscribe_notification(&self, thread_id: &str) {
         let _ = self.commands.send(Command::UnsubscribeNotification {
             thread_id: thread_id.to_string(),
@@ -5470,6 +5481,14 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
             Command::MarkNotificationUnread { thread_id } => {
                 ctx.mark_notification_unread(&thread_id);
             }
+            Command::PinNotification { thread_id, pinned } => {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(message) = pin_notification(&ctx, &thread_id, pinned).await {
+                        ctx.notice(format!("Could not save the inbox pin: {message}"));
+                    }
+                });
+            }
             Command::RestoreNotification { thread_id } => {
                 ctx.restore_notification(&thread_id);
             }
@@ -5880,9 +5899,7 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 });
             }
             Command::PinItem { id, pinned } => {
-                edit_item(&ctx, &id, |item| {
-                    item.pinned_at = pinned.then(Timestamp::now);
-                });
+                edit_item(&ctx, &id, |item| set_item_pin(item, pinned));
             }
             Command::EditWorktreeSummary {
                 id,
@@ -9495,6 +9512,78 @@ impl Ctx {
         });
     }
 
+    fn set_thread_pin(&self, thread_id: &str, pinned: bool) {
+        let mut current = self.notifications.lock().unwrap_or_else(|p| p.into_inner());
+        let mut matching = current.iter_mut().filter(|thread| thread.id == thread_id);
+        let Some(thread) = matching.next() else {
+            return;
+        };
+        if matching.next().is_some() || thread.pinned_at.is_some() == pinned {
+            return;
+        }
+        let at = pinned.then(Timestamp::now);
+        match self.with_cache(|cache| cache.set_notification_pin(thread, at)) {
+            Some(Ok(())) => {
+                thread.pinned_at = at;
+                let _ = self.events.send(Event::Notifications(current.clone()));
+            }
+            Some(Err(error)) => self.notice(format!("Could not save the inbox pin: {error}")),
+            None => self.notice("Could not save the inbox pin: Perch's database is not open"),
+        }
+    }
+
+    fn pinned_subject_threads(&self, repo: &RepoKey, kind: ItemKind, number: u64) -> Vec<Thread> {
+        self.notifications
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|thread| thread.pinned_at.is_some() && thread.is_about(repo, kind, number))
+            .cloned()
+            .collect()
+    }
+
+    fn clear_thread_pin(&self, thread: &Thread) {
+        let mut current = self.notifications.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(Err(error)) = self.with_cache(|cache| cache.set_notification_pin(thread, None))
+        {
+            tracing::warn!(thread = %thread.id, %error, "could not clear stale inbox pin");
+            return;
+        }
+        let mut changed = false;
+        for live in current.iter_mut().filter(|live| live.id == thread.id) {
+            if live.pinned_at.is_some() {
+                live.pinned_at = None;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.events.send(Event::Notifications(current.clone()));
+        }
+    }
+
+    /// Record an opened or created subject item, carrying over any inbox-only
+    /// pin its notification held before the item existed.
+    fn record_open_item(&self, item: &mut Item, is_new: bool) -> Option<Result<(), CacheError>> {
+        let adopted = item
+            .subject
+            .as_ref()
+            .filter(|_| is_new)
+            .map(|subject| {
+                self.pinned_subject_threads(subject.repo(), subject.kind(), subject.number())
+            })
+            .unwrap_or_default();
+        if item.pinned_at.is_none() {
+            item.pinned_at = adopted.iter().filter_map(|thread| thread.pinned_at).max();
+        }
+        let result = self.with_cache(|cache| record_open(cache, item, is_new));
+        if matches!(result, Some(Ok(()))) {
+            for thread in &adopted {
+                self.clear_thread_pin(thread);
+            }
+        }
+        result
+    }
+
     /// Hide the revision marked Done. GitHub's list endpoint can return
     /// Done history again under `all=true`, so the local watermark is what
     /// keeps the row out until newer unread activity arrives.
@@ -10674,18 +10763,27 @@ fn send_agent_run_events(ctx: &Ctx, run_id: &str, before_sequence: u64) {
     }
 }
 
+fn set_item_pin(item: &mut Item, pinned: bool) {
+    if item.is_pinned() != pinned {
+        item.pinned_at = pinned.then(Timestamp::now);
+    }
+}
+
 /// Apply one change to an item's row and tell the UI.
 fn edit_item(ctx: &Ctx, id: &str, edit: impl FnOnce(&mut Item)) {
-    let Some(mut item) = ctx.item(id) else {
-        ctx.notice("That item is gone");
-        return;
-    };
-    edit(&mut item);
-    if let Some(Err(e)) = ctx.with_cache(|c| c.update_item(&item)) {
-        ctx.notice(format!("Could not save the change: {e}"));
-        return;
+    match ctx.with_cache(|cache| -> Result<bool, CacheError> {
+        let Some(mut item) = cache.load_item(id)? else {
+            return Ok(false);
+        };
+        edit(&mut item);
+        cache.update_item(&item)?;
+        Ok(true)
+    }) {
+        Some(Ok(true)) => ctx.send_items(),
+        Some(Ok(false)) => ctx.notice("That item is gone"),
+        Some(Err(e)) => ctx.notice(format!("Could not save the change: {e}")),
+        None => ctx.notice("The item cache is unavailable"),
     }
-    ctx.send_items();
 }
 
 /// Make the items table and the disk agree about owned checkouts.
@@ -12011,6 +12109,7 @@ fn record_open(cache: &Cache, item: &mut Item, is_new: bool) -> Result<(), Cache
     }
     found.archived_at = None;
     found.last_opened_at = item.last_opened_at;
+    found.pinned_at = found.pinned_at.or(item.pinned_at);
     cache.update_item(&found)?;
     *item = found;
     Ok(())
@@ -16761,16 +16860,97 @@ async fn subject_item(
         }
         return Ok(item.id);
     }
+    let mut item = fetch_subject_item(ctx, repo, kind, number, Some(navigation_id)).await?;
+    ctx.record_open_item(&mut item, true)
+        .ok_or("The item cache is unavailable")?
+        .map_err(|e| e.to_string())?;
+    ctx.send_items();
+    Ok(item.id)
+}
+
+/// Set the same pin Worktrees shows, without opening the notification.
+/// Recheck the cache after fetching: a branch might have acquired this
+/// subject while the request was in flight.
+async fn pin_notification(ctx: &Ctx, thread_id: &str, pinned: bool) -> Result<(), String> {
+    let thread = {
+        let threads = ctx.notifications.lock().unwrap_or_else(|p| p.into_inner());
+        unique_notification(&threads, thread_id).cloned()
+    };
+    let Some(thread) = thread else { return Ok(()) };
+    let Some((kind, number)) = thread.subject_identity() else {
+        ctx.set_thread_pin(thread_id, pinned);
+        return Ok(());
+    };
+    let repo = &thread.repository.key;
+    let _subject = ctx.lock_subject(repo, kind, number).await;
+    let save = |new: Option<Item>| {
+        ctx.with_cache(|cache| -> Result<(bool, bool), CacheError> {
+            if let Some(mut item) = cache.find_item_by_subject(repo, kind, number)? {
+                if item.is_pinned() != pinned {
+                    set_item_pin(&mut item, pinned);
+                    cache.update_item(&item)?;
+                    Ok((true, true))
+                } else {
+                    Ok((true, false))
+                }
+            } else if let Some(mut item) = new {
+                set_item_pin(&mut item, pinned);
+                cache.insert_item(&item)?;
+                Ok((true, true))
+            } else {
+                Ok((false, false))
+            }
+        })
+        .ok_or("The item cache is unavailable")?
+        .map_err(|e| e.to_string())
+    };
+    let (saved, mut changed) = save(None)?;
+    if !saved {
+        // An issue on a forge without an issue tracker opens in the browser.
+        // It can have an inbox pin without a corresponding item in Recent.
+        let browser_only = kind == ItemKind::Issue
+            && !ctx
+                .forge_for_repo(repo)
+                .is_some_and(|(forge, _)| forge.issues().is_some());
+        if !pinned || browser_only {
+            ctx.set_thread_pin(thread_id, pinned);
+            return Ok(());
+        }
+        let item = fetch_subject_item(ctx, repo, kind, number, None).await?;
+        changed |= save(Some(item))?.1;
+    }
+    if thread.pinned_at.is_some() {
+        // The item now owns the pin, even if this thread was once browser-only
+        // or left the active inbox while fetching its subject.
+        ctx.clear_thread_pin(&thread);
+    }
+    if changed {
+        ctx.send_items();
+    }
+    Ok(())
+}
+
+/// Read a notification's subject into a new item with no checkout. Start
+/// Work reports progress to its navigation; pinning runs in place.
+async fn fetch_subject_item(
+    ctx: &Ctx,
+    repo: &RepoKey,
+    kind: ItemKind,
+    number: u64,
+    navigation_id: Option<u64>,
+) -> Result<Item, String> {
     let reader = ForgeReader::new(ctx, repo, kind, number)
         .ok_or("A forge connection is required to read the notification")?;
-    ctx.send_navigation_event(
-        navigation_id,
-        Event::ReviewProgress {
+    if let Some(navigation_id) = navigation_id {
+        ctx.send_navigation_event(
             navigation_id,
-            message: format!("Reading #{number}"),
-            percent: None,
-        },
-    );
+            Event::ReviewProgress {
+                navigation_id,
+                message: format!("Reading #{number}"),
+                percent: None,
+            },
+        );
+    }
     let subject = match kind {
         ItemKind::Issue => {
             let issues = reader
@@ -16790,11 +16970,7 @@ async fn subject_item(
     }
     let mut item = Item::new(subject.repo(), Timestamp::now());
     item.subject = Some(subject);
-    if let Some(Err(e)) = ctx.with_cache(|c| record_open(c, &mut item, true)) {
-        return Err(e.to_string());
-    }
-    ctx.send_items();
-    Ok(item.id)
+    Ok(item)
 }
 
 /// Cut `perch/issue-<n>` from the default branch and make the item for it,
@@ -17797,6 +17973,7 @@ fn revised(mut now: Thread, held: &Thread) -> Thread {
     }
     now.last_read_at = now.last_read_at.or(held.last_read_at);
     now.restored_at = held.restored_at;
+    now.pinned_at = held.pinned_at;
     now.subject_snapshot = held.subject_snapshot.clone();
     now.run_snapshot = held.run_snapshot.clone();
     now
@@ -19516,16 +19693,17 @@ fn closed_and_quiet(thread: &Thread, viewer: &str, now: Timestamp) -> bool {
         })
 }
 
-/// Whether the reader moved the thread back to the inbox with this close
-/// already on it. A later merge or close is not theirs to keep.
-fn kept_since_closing(thread: &Thread) -> bool {
+/// Whether the reader moved the thread back to the inbox or pinned it with
+/// this close already on it. A later merge or close is not theirs to keep.
+fn kept_since_closing(thread: &Thread, pinned_at: Option<Timestamp>) -> bool {
     let closed_at = thread
         .subject_snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.closed_at);
+    let kept_at = thread.restored_at.max(pinned_at);
     matches!(
-        (thread.restored_at, closed_at),
-        (Some(restored), Some(closed)) if closed <= restored
+        (kept_at, closed_at),
+        (Some(kept), Some(closed)) if closed <= kept
     )
 }
 
@@ -19533,7 +19711,7 @@ fn kept_since_closing(thread: &Thread) -> bool {
 /// reader merged or closed with nothing after, so it leaves github.com's
 /// inbox as it leaves Perch's. Someone else's close stays. Not until the close's notice has had time to come,
 /// so the one request takes it too, and not a row the reader has put back
-/// in the inbox since the close. Each is read first, and one with newer
+/// in the inbox or pinned since the close. Each is read first, and one with newer
 /// unread activity than the poll listed is left for the next. One GitHub
 /// refuses is not tried again until the thread moves on; once GitHub is
 /// out of reach or out of requests the rest wait for the next poll.
@@ -19555,14 +19733,13 @@ async fn done_closed_notifications(ctx: &Ctx, now: Timestamp) {
                     let (id, native) = routes.origin(thread)?;
                     let viewer = connections.registry.verified_login(id)?;
                     if !closed_and_quiet(thread, viewer, now)
-                        || kept_since_closing(thread)
+                        || kept_since_closing(thread, None)
                         || refused.contains(&(thread.id.clone(), thread.updated_at))
                     {
                         return None;
                     }
                     Some((
-                        thread.id.clone(),
-                        thread.updated_at,
+                        thread.clone(),
                         perch_core::RemoteId::new(native),
                         id.clone(),
                         viewer.to_owned(),
@@ -19572,7 +19749,24 @@ async fn done_closed_notifications(ctx: &Ctx, now: Timestamp) {
         })
         .unwrap_or_default();
     let mut stopped = std::collections::HashSet::new();
-    for (thread_id, updated_at, native_id, account, viewer) in due {
+    for (thread, native_id, account, viewer) in due {
+        let pinned_at = thread
+            .subject_identity()
+            .and_then(|(kind, number)| {
+                ctx.with_cache(|cache| {
+                    cache
+                        .find_item_by_subject(&thread.repository.key, kind, number)
+                        .ok()
+                        .flatten()
+                })
+                .flatten()
+            })
+            .map_or(thread.pinned_at, |item| item.pinned_at);
+        if kept_since_closing(&thread, pinned_at) {
+            continue;
+        }
+        let thread_id = thread.id;
+        let updated_at = thread.updated_at;
         if ctx.with_current_forges(&connections, || ()).is_none() {
             break;
         }
@@ -19889,7 +20083,7 @@ async fn open_issue(ctx: &Ctx, repo: RepoKey, number: u64, navigation_id: u64) -
     }
     item.archived_at = None;
     item.last_opened_at = now;
-    let written = ctx.with_cache(|c| record_open(c, &mut item, is_new));
+    let written = ctx.record_open_item(&mut item, is_new);
     if let Some(Err(e)) = written {
         tracing::warn!(id = %item.id, error = %e, "could not record the item");
     }
@@ -20687,7 +20881,7 @@ async fn open_pull_request_at(
     });
     item.archived_at = None;
     item.last_opened_at = now;
-    let written = ctx.with_cache(|c| record_open(c, &mut item, is_new));
+    let written = ctx.record_open_item(&mut item, is_new);
     if let Some(Err(e)) = written {
         tracing::warn!(id = %item.id, error = %e, "could not record the item");
     }
@@ -26620,6 +26814,7 @@ mod tests {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason: Reason::Subscribed,
             updated_at: "2026-09-17T18:00:00Z".parse().unwrap(),
             last_read_at: None,
@@ -27026,6 +27221,36 @@ mod tests {
 
         assert_eq!(backend.open_notification(&browser_only), None);
         assert_eq!(backend.navigations.current(backend.window), Some(current));
+    }
+
+    #[tokio::test]
+    async fn pinning_a_notification_changes_only_its_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
+        let mut row = thread("7", "workflow");
+        row.subject.kind = SubjectKind::CheckSuite;
+        ctx.replace_notifications(vec![row.clone()], Some("etag"));
+
+        pin_notification(&ctx, "7", true).await.unwrap();
+        let published = received
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Notifications(rows) => Some(rows),
+                _ => None,
+            })
+            .unwrap();
+        row.pinned_at = Some(published[0].pinned_at.unwrap());
+        assert_eq!(published, [row.clone()]);
+        pin_notification(&ctx, "7", true).await.unwrap();
+        assert_eq!(*ctx.notifications.lock().unwrap(), [row.clone()]);
+        pin_notification(&ctx, "7", false).await.unwrap();
+        row.pinned_at = None;
+        assert_eq!(
+            ctx.with_cache(|cache| cache.load_threads().unwrap())
+                .unwrap(),
+            [row]
+        );
+        assert_eq!(ctx.notifications_last_modified().as_deref(), Some("etag"));
     }
 
     #[tokio::test]
@@ -44519,6 +44744,133 @@ esac
                 .is_err(),
             "GitHub has no #9"
         );
+    }
+
+    #[tokio::test]
+    async fn pinning_an_unopened_inbox_subject_creates_one_item_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, paths) = serve_by_path(|path| {
+            if path.starts_with("/repos/a/b/issues/5") {
+                (
+                    "200 OK",
+                    r#"{"number":5,"title":"Fence the manifest","state":"open","updated_at":"2026-09-20T00:00:00Z"}"#.into(),
+                )
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        });
+        let (ctx, received) = ctx(dir.path(), &base, &["a/b"]);
+        let repo: RepoKey = "a/b".parse().unwrap();
+        let mut row = thread("5", "issue");
+        row.repository.key = repo.clone();
+        row.subject.kind = SubjectKind::Issue;
+        row.subject.url = Some("https://api.github.com/repos/a/b/issues/5".into());
+        ctx.replace_notifications(vec![row], None);
+        let pin = |pinned| pin_notification(&ctx, "5", pinned);
+        let item = || {
+            ctx.with_cache(|c| c.find_item_by_subject(&repo, ItemKind::Issue, 5))
+                .unwrap()
+                .unwrap()
+        };
+
+        pin(false).await.unwrap();
+        assert!(item().is_none(), "unpin does not create an item");
+        assert!(paths.lock().unwrap().is_empty());
+        let (first, second) = tokio::join!(pin(true), pin(true));
+        first.unwrap();
+        second.unwrap();
+        let pinned = item().unwrap();
+        assert!(pinned.is_pinned());
+        assert_eq!(pinned.issue().unwrap().title, "Fence the manifest");
+        assert!(pinned.checkout.is_none());
+        pin(true).await.unwrap();
+        assert_eq!(item().unwrap().pinned_at, pinned.pinned_at);
+        pin(false).await.unwrap();
+        let unpinned = item().unwrap();
+        assert!(!unpinned.is_pinned());
+        assert_eq!(unpinned.id, pinned.id);
+        assert_eq!(
+            paths
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.starts_with("/repos/a/b/issues/5"))
+                .count(),
+            1
+        );
+        assert!(!received.try_iter().any(|event| matches!(
+            event,
+            Event::ReviewProgress { .. } | Event::ReviewReady { .. }
+        )));
+    }
+
+    #[tokio::test]
+    async fn opening_a_pinned_thread_carries_its_pin_onto_the_new_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _) = serve_by_path(|path| {
+            if path.starts_with("/repos/a/b/issues/5") {
+                (
+                    "200 OK",
+                    r#"{"number":5,"title":"Keep my pin","state":"open","updated_at":"2026-09-20T00:00:00Z"}"#.into(),
+                )
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        });
+        let (ctx, _) = ctx(dir.path(), &base, &["a/b"]);
+        let repo: RepoKey = "a/b".parse().unwrap();
+        let mut row = thread("5", "issue");
+        row.repository.key = repo.clone();
+        row.subject.kind = SubjectKind::Issue;
+        row.subject.url = Some("https://api.github.com/repos/a/b/issues/5".into());
+        ctx.replace_notifications(vec![row.clone()], None);
+        ctx.set_thread_pin("5", true);
+        let thread_pin = ctx.notifications.lock().unwrap()[0].pinned_at.unwrap();
+
+        let id = subject_item(&ctx, &repo, ItemKind::Issue, 5, 0)
+            .await
+            .unwrap();
+        let item = ctx.item(&id).unwrap();
+        assert_eq!(item.pinned_at, Some(thread_pin));
+        assert_eq!(ctx.notifications.lock().unwrap()[0].pinned_at, None);
+        assert_eq!(
+            ctx.with_cache(|c| c.load_threads().unwrap()).unwrap()[0].pinned_at,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pinning_a_closed_notification_keeps_it_from_auto_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, sent) = takes_done();
+        let (ctx, _) = ctx(dir.path(), &base, &[]);
+        reader_is_me(&ctx);
+        let closed_at: Timestamp = "2026-09-17T18:00:00Z".parse().unwrap();
+        let after = |secs: i64| closed_at + jiff::SignedDuration::from_secs(secs);
+
+        let mut seven = thread("7", "seven");
+        seven.unread = false;
+        seven.updated_at = after(-3_600);
+        seven.subject_snapshot = Some(merged(closed_at));
+        ctx.replace_notifications(vec![seven.clone()], Some("first"));
+
+        let mut item = Item::new(&seven.repository.key, closed_at);
+        let mut pr = pull_request(7);
+        pr.repo = seven.repository.key.clone();
+        item.subject = Some(ItemSubject::PullRequest(pr));
+        item.pinned_at = Some(after(10));
+        ctx.with_cache(|c| c.insert_item(&item)).unwrap().unwrap();
+
+        done_closed_notifications(&ctx, after(90)).await;
+        assert!(sent().is_empty(), "pinned after close stays in inbox");
+        assert_eq!(ctx.notifications.lock().unwrap().len(), 1);
+
+        // A pin taken before the close does not block auto-Done once merged.
+        item.pinned_at = Some(after(-60));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        done_closed_notifications(&ctx, after(90)).await;
+        assert_eq!(sent(), ["/notifications/threads/7"]);
+        assert!(ctx.notifications.lock().unwrap().is_empty());
     }
 
     /// Start work leaves the prompt for the new worktree's composer before

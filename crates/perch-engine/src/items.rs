@@ -911,7 +911,7 @@ pub(crate) fn opened(item: &Item) -> bool {
     item.checkout.as_ref().is_none_or(|c| c.owned) || item.last_opened_at > item.created_at
 }
 
-/// Worktrees › Recent: everything opened, worktree or not, pinned first,
+/// Worktrees › Recent: everything pinned or opened, worktree or not, pinned first,
 /// then the `RECENT_LIMIT` most recently opened in the view's sort. The
 /// menu and the search narrow what is shown; an older row is found by
 /// opening it again, which brings it back.
@@ -923,7 +923,7 @@ pub fn recent_items(
     let repo = filters.repository.as_ref();
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) = items
         .iter()
-        .filter(|item| opened(item))
+        .filter(|item| item.is_pinned() || opened(item))
         .partition(|item| item.is_pinned());
     sort_pins(&mut pinned);
     rest.sort_by(|a, b| {
@@ -1417,7 +1417,7 @@ mod tests {
     /// A worktree the root scan found is the reader's checkout, noticed:
     /// it is in Worktrees at once and in Recent once it is opened.
     #[test]
-    fn a_scanned_worktree_is_recent_once_opened() {
+    fn a_scanned_worktree_is_recent_once_pinned_or_opened() {
         let (_, mut items) = fixture();
         items[5].checkout.as_mut().unwrap().owned = false;
         assert!(ids(&worktrees_of(&items, &ItemFilters::default())).contains(&"branch"));
@@ -1425,6 +1425,9 @@ mod tests {
             !ids(&recent_of(&items, "")).contains(&"branch"),
             "found, not opened"
         );
+        items[5].pinned_at = Some(at("2026-09-19T10:00:00Z"));
+        assert_eq!(ids(&recent_of(&items, ""))[0], "branch", "pinned");
+        items[5].pinned_at = None;
         items[5].last_opened_at = at("2026-09-20T10:00:00Z");
         assert_eq!(ids(&recent_of(&items, ""))[0], "branch", "opened");
     }

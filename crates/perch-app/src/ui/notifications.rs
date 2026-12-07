@@ -1,8 +1,8 @@
 //! The Inbox's rows: GitHub's notifications, and a row for each worktree
 //! without a pull request or issue where an agent run or a review ended.
 //!
-//! The order is the order from GitHub, with the local rows fitted in by
-//! time; filtering (`crate::inbox`) only removes rows from that order.
+//! Pinned inbox rows come first. The remaining rows follow the selected
+//! date order, with local activity fitted in among forge notifications.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate};
 use floem::views::{
-    dyn_container, virtual_stack, Container, Decorators, Empty, Label, ScrollExt, Stack,
+    dyn_container, dyn_stack, virtual_stack, Container, Decorators, Empty, Label, ScrollExt, Stack,
     VirtualVector,
 };
 use jiff::Timestamp;
@@ -34,10 +34,8 @@ use crate::ui::widgets::{icon_button, open_in_browser, sidebar_glyph, state_glyp
 use perch_forge::ForgeCapabilities;
 
 /// The notification list under the current search, repository, and reason
-/// filters. GitHub's ordering is retained.
-///
-/// Only the rows in view are built: an inbox can hold thousands, and every
-/// row is a stack of labels, faces and a glyph.
+/// filters. Pinned rows lead the active inbox, separated from the rest by a
+/// rule; unpinned rows stay virtualized because an inbox can hold thousands.
 pub fn notification_list(
     state: AppState,
     backend: Rc<Backend>,
@@ -46,10 +44,28 @@ pub fn notification_list(
     let show = move || state.item_filters.with(|f| f.inbox.view);
     // The virtual stack reads its rows again at every step of a scroll, so
     // they are filtered once here, not there.
-    let rows = Memo::new(move |_| Rows(Arc::new(placed_rows(state, show()))));
+    let rows = Memo::new(move |_| Arc::new(placed_rows(state, show())));
+    let pinned = Memo::new(move |_| {
+        rows.with(|rows| {
+            rows.iter()
+                .take_while(|(row, away, _)| !*away && row.pinned_at().is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let unpinned = Memo::new(move |_| {
+        Rows(Arc::new(rows.with(|rows| {
+            rows.iter()
+                .skip_while(|(row, away, _)| !*away && row.pinned_at().is_some())
+                .cloned()
+                .collect()
+        })))
+    });
+    let pinned_backend = backend.clone();
+    let pinned_open = on_open.clone();
     Stack::vertical((
         dyn_container(
-            move || (rows.with(|r| r.0.is_empty()), show()),
+            move || (rows.with(|r| r.is_empty()), show()),
             |(empty, show)| {
                 if empty {
                     Label::new(match show {
@@ -68,39 +84,29 @@ pub fn notification_list(
                 }
             },
         ),
-        virtual_stack(
-            move || rows.get(),
-            |(row, away, at): &PlacedRow| match row {
-                InboxRow::Thread(thread) => RowKey::Thread(
-                    thread.id.clone(),
-                    *away,
-                    thread.unread,
-                    // Done marks the revision the row holds.
-                    thread.updated_at.to_string(),
-                    at.to_string(),
-                    thread.snoozed_until,
-                    // The face and the state arrive after the row does.
-                    thread.subject_snapshot.clone(),
-                ),
-                // A new run, a read, a rename, or a close redraws it.
-                InboxRow::Local { activity, item } => RowKey::Local(
-                    item.id.clone(),
-                    activity.at.to_string(),
-                    activity.is_unread(),
-                    item.title().to_string(),
-                    crate::ui::items::state_of(item),
-                ),
-            },
+        dyn_stack(
+            move || pinned.get(),
+            row_key,
             move |(row, away, at)| {
-                let row = match row {
-                    InboxRow::Thread(thread) => {
-                        notification_row(state, backend.clone(), thread, away, at).into_any()
-                    }
-                    InboxRow::Local { activity, item } => {
-                        local_row(state, backend.clone(), on_open.clone(), item, activity)
-                            .into_any()
-                    }
-                };
+                inbox_row_view(
+                    state,
+                    pinned_backend.clone(),
+                    pinned_open.clone(),
+                    row,
+                    away,
+                    at,
+                )
+            },
+        )
+        .style(|s| s.flex_col().width_full().gap(1.0)),
+        nav_row::pin_divider(move || {
+            !pinned.with(Vec::is_empty) && !unpinned.with(|r| r.0.is_empty())
+        }),
+        virtual_stack(
+            move || unpinned.get(),
+            row_key,
+            move |(row, away, at)| {
+                let row = inbox_row_view(state, backend.clone(), on_open.clone(), row, away, at);
                 // A virtual stack places rows by their size alone and takes
                 // no gap, so the hairline between rows is part of each.
                 Container::new(row).style(|s| {
@@ -118,6 +124,48 @@ pub fn notification_list(
     .style(|s| nav_row::list_style(s).padding_bottom(16.0 - (ROW_PITCH - theme::ROW_HEIGHT)))
     .scroll()
     .style(|s| s.width_full().flex_grow(1.0_f32).min_height(0.0))
+}
+
+fn row_key((row, away, at): &PlacedRow) -> RowKey {
+    match row {
+        InboxRow::Thread(thread) => RowKey::Thread(
+            thread.id.clone(),
+            *away,
+            thread.unread,
+            thread.pinned_at.is_some(),
+            // Done marks the revision the row holds.
+            thread.updated_at.to_string(),
+            at.to_string(),
+            thread.snoozed_until,
+            // The face and the state arrive after the row does.
+            thread.subject_snapshot.clone(),
+        ),
+        // A new run, a read, a rename, or a close redraws it.
+        InboxRow::Local { activity, item } => RowKey::Local(
+            item.id.clone(),
+            activity.at.to_string(),
+            activity.is_unread(),
+            item.is_pinned(),
+            item.title().to_string(),
+            crate::ui::items::state_of(item),
+        ),
+    }
+}
+
+fn inbox_row_view(
+    state: AppState,
+    backend: Rc<Backend>,
+    on_open: OpenItem,
+    row: InboxRow,
+    away: bool,
+    at: Timestamp,
+) -> impl IntoView {
+    match row {
+        InboxRow::Thread(thread) => notification_row(state, backend, thread, away, at).into_any(),
+        InboxRow::Local { activity, item } => {
+            local_row(state, backend, on_open, item, activity).into_any()
+        }
+    }
 }
 
 /// A row and the gap below it, as the list's `gap` spaced them before it
@@ -169,12 +217,13 @@ enum RowKey {
         String,
         bool,
         bool,
+        bool,
         String,
         String,
         Option<Timestamp>,
         Option<perch_core::SubjectSnapshot>,
     ),
-    Local(String, String, bool, String, Option<SubjectState>),
+    Local(String, String, bool, bool, String, Option<SubjectState>),
 }
 
 /// The rows visible under the shared sidebar controls. Item-only settings
@@ -230,8 +279,8 @@ fn local_row(
     Container::new(row).style(nav_row::row_gutter)
 }
 
-/// A local row's right end: the unread dot and the age, or while the
-/// pointer is over it, Done and the menu.
+/// A local row's right end: the pin mark, unread dot, and age, or while
+/// the pointer is over it, Done and the menu.
 fn local_trailing(
     state: AppState,
     hovered: RwSignal<bool>,
@@ -245,6 +294,7 @@ fn local_trailing(
         move |hovered| {
             if !hovered {
                 return Stack::horizontal((
+                    nav_row::pin_mark(item.is_pinned()),
                     nav_row::unread_dot(move || unread),
                     nav_row::age(state, at),
                 ))
@@ -275,24 +325,28 @@ fn local_menu(backend: Rc<Backend>, item: &Item, unread: bool) -> Menu {
     let done_backend = backend.clone();
     let done_item = item.clone();
     let id = item.id.clone();
-    Menu::new()
-        .item("Done", move |entry| {
-            let backend = done_backend.clone();
-            let item = done_item.clone();
-            entry
-                .icon(SidebarIcon::Check)
-                .accelerator_for(Action::MarkDone)
-                .action(move || local_done(&backend, &item))
-        })
-        .item("Mark Unread", move |entry| {
-            let backend = backend.clone();
-            let id = id.clone();
-            entry
-                .icon(SidebarIcon::Unread)
-                .enabled(!unread)
-                .accelerator_for(Action::MarkUnread)
-                .action(move || backend.mark_item_activity_unread(&id))
-        })
+    let pin_backend = backend.clone();
+    let pin_id = item.id.clone();
+    nav_row::pin_menu_item(Menu::new(), item.is_pinned(), move |pinned| {
+        pin_backend.pin_item(&pin_id, pinned)
+    })
+    .item("Done", move |entry| {
+        let backend = done_backend.clone();
+        let item = done_item.clone();
+        entry
+            .icon(SidebarIcon::Check)
+            .accelerator_for(Action::MarkDone)
+            .action(move || local_done(&backend, &item))
+    })
+    .item("Mark Unread", move |entry| {
+        let backend = backend.clone();
+        let id = id.clone();
+        entry
+            .icon(SidebarIcon::Unread)
+            .enabled(!unread)
+            .accelerator_for(Action::MarkUnread)
+            .action(move || backend.mark_item_activity_unread(&id))
+    })
 }
 
 /// Done on a local row: it goes until the next run ends there. The item
@@ -384,10 +438,7 @@ fn hover(state: AppState, hovered: RwSignal<bool>, key: &str, on: bool) {
 /// Whether the thread's subject opens in Perch, a pull request or an
 /// issue, rather than in the browser.
 pub(crate) fn opens_inside(state: AppState, thread: &Thread) -> bool {
-    matches!(
-        &thread.subject.kind,
-        SubjectKind::PullRequest | SubjectKind::Issue
-    ) && thread.number_hint().is_some()
+    thread.subject_identity().is_some()
         && (thread.subject.kind != SubjectKind::Issue
             || state.repo_supports(&thread.repository.key, ForgeCapabilities::ISSUES))
 }
@@ -433,35 +484,53 @@ pub(crate) enum KeyTarget {
 /// item. Browse's rows have no buttons of their own, so over one it is
 /// the open item too.
 pub(crate) fn key_target(state: AppState) -> Option<KeyTarget> {
-    let (tab, away) = state
-        .item_filters
-        .with_untracked(|f| (f.tab, f.inbox.view.is_put_away()));
-    match tab {
-        crate::items::SidebarTab::Inbox => {
-            if let Some(key) = state.hovered_row.get_untracked() {
-                let row = floem::reactive::Effect::untrack(|| state.visible_inbox())
-                    .into_iter()
-                    .find(|row| row.key() == key);
-                match row {
-                    Some(InboxRow::Thread(thread)) => return Some(KeyTarget::Thread(thread, away)),
-                    Some(InboxRow::Local { activity, item }) => {
-                        return Some(KeyTarget::Local(item, activity))
+    if state.sidebar_open.get_untracked() {
+        let (tab, away) = state
+            .item_filters
+            .with_untracked(|f| (f.tab, f.inbox.view.is_put_away()));
+        match tab {
+            crate::items::SidebarTab::Inbox => {
+                if let Some(key) = state.hovered_row.get_untracked() {
+                    let row = floem::reactive::Effect::untrack(|| state.visible_inbox())
+                        .into_iter()
+                        .find(|row| row.key() == key);
+                    match row {
+                        Some(InboxRow::Thread(thread)) => {
+                            return Some(KeyTarget::Thread(thread, away));
+                        }
+                        Some(InboxRow::Local { activity, item }) => {
+                            return Some(KeyTarget::Local(item, activity));
+                        }
+                        None => {}
                     }
-                    None => {}
                 }
             }
-        }
-        crate::items::SidebarTab::Worktrees => {
-            let hovered = state.hovered_item.get_untracked();
-            if let Some(item) = hovered.and_then(|id| state.item(&id)) {
-                return Some(KeyTarget::Item(item));
+            crate::items::SidebarTab::Worktrees => {
+                let hovered = state.hovered_item.get_untracked();
+                if let Some(item) = hovered.and_then(|id| state.item(&id)) {
+                    return Some(KeyTarget::Item(item));
+                }
             }
+            crate::items::SidebarTab::Browse => {}
         }
-        crate::items::SidebarTab::Browse => {}
     }
     let review = state.review.get_untracked()?;
     let item = review.item.get_untracked()?;
     Some(KeyTarget::Item((*item).clone()))
+}
+
+/// Pin the hovered row, or the currently open item if the pointer is elsewhere.
+pub(crate) fn pin_by_key(state: AppState, backend: &Backend) -> bool {
+    match key_target(state) {
+        Some(KeyTarget::Thread(thread, false)) => {
+            backend.pin_notification(&thread.id, thread.pinned_at.is_none());
+        }
+        Some(KeyTarget::Local(item, _) | KeyTarget::Item(item)) => {
+            backend.pin_item(&item.id, !item.is_pinned());
+        }
+        Some(KeyTarget::Thread(_, true)) | None => return false,
+    }
+    true
 }
 
 /// The inbox's row about `item`: a notification about its pull request or
@@ -771,10 +840,10 @@ fn byline(state: AppState, thread: &Thread) -> impl IntoView {
     )
 }
 
-/// The title's right end: the unread dot and the age, or on a snoozed row
-/// when it comes back; while the pointer is over the row, Done, Snooze
-/// and the menu in their place, or on a Done or snoozed row Move to
-/// Inbox and the menu.
+/// The title's right end: the pin mark, unread dot, and age, or on a
+/// snoozed row when it comes back; while the pointer is over the row,
+/// Done, Snooze and the menu in their place, or on a Done or snoozed row
+/// Move to Inbox and the menu.
 fn notification_trailing(
     state: AppState,
     hovered: RwSignal<bool>,
@@ -799,9 +868,13 @@ fn notification_trailing(
                     Some(until) => snoozed_until_label(state, until).into_any(),
                     None => nav_row::age(state, at).into_any(),
                 };
-                return Stack::horizontal((nav_row::unread_dot(move || unread), when))
-                    .style(|s| s.items_center().flex_shrink(0.0_f32))
-                    .into_any();
+                return Stack::horizontal((
+                    nav_row::pin_mark(!away && thread.pinned_at.is_some()),
+                    nav_row::unread_dot(move || unread),
+                    when,
+                ))
+                .style(|s| s.items_center().flex_shrink(0.0_f32))
+                .into_any();
             }
             let done_backend = backend.clone();
             let done_thread = thread.clone();
@@ -968,7 +1041,7 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
     let mut menu = Menu::new();
     // A pull request's or an issue's row starts work on it, greyed once a
     // look has found it merged or closed. Other kinds have nothing to cut.
-    if opens_inside(state, thread) && start_work::thread_subject(thread).is_some() {
+    if opens_inside(state, thread) {
         let open = start_work::thread_open_for_work(thread);
         let thread = thread.clone();
         menu = menu
@@ -985,6 +1058,10 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
             })
             .separator();
     }
+    let pin_id = thread.id.clone();
+    menu = nav_row::pin_menu_item(menu, thread.pinned_at.is_some(), move |pinned| {
+        backend.pin_notification(&pin_id, pinned)
+    });
     menu.item("Done", move |item| {
         let backend = done_backend.clone();
         let thread = done_thread.clone();
@@ -1217,6 +1294,7 @@ mod tests {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason,
             updated_at: "2026-09-19T12:00:00Z".parse().unwrap(),
             last_read_at: (!unread).then(|| "2026-09-19T11:00:00Z".parse().unwrap()),
@@ -1330,7 +1408,7 @@ mod tests {
     /// nothing to cut from.
     #[test]
     fn work_starts_from_a_pull_request_or_an_issue_still_open() {
-        use crate::review::start_work::{thread_open_for_work, thread_subject};
+        use crate::review::start_work::thread_open_for_work;
         use perch_core::{ItemKind, SubjectSnapshot, SubjectState};
 
         let mut pull = thread(
@@ -1341,7 +1419,7 @@ mod tests {
             Reason::Mention,
             true,
         );
-        assert_eq!(thread_subject(&pull), Some((ItemKind::PullRequest, 42)));
+        assert_eq!(pull.subject_identity(), Some((ItemKind::PullRequest, 42)));
         assert!(
             thread_open_for_work(&pull),
             "not looked at yet: the backend judges"
@@ -1379,7 +1457,7 @@ mod tests {
             Reason::Assign,
             true,
         );
-        assert_eq!(thread_subject(&issue), Some((ItemKind::Issue, 7)));
+        assert_eq!(issue.subject_identity(), Some((ItemKind::Issue, 7)));
         let run = thread(
             "9",
             "org/repo",
@@ -1388,7 +1466,7 @@ mod tests {
             Reason::CiActivity,
             true,
         );
-        assert_eq!(thread_subject(&run), None);
+        assert_eq!(run.subject_identity(), None);
         let talk = thread(
             "3",
             "org/repo",
@@ -1397,7 +1475,7 @@ mod tests {
             Reason::Mention,
             true,
         );
-        assert_eq!(thread_subject(&talk), None);
+        assert_eq!(talk.subject_identity(), None);
     }
 
     #[test]

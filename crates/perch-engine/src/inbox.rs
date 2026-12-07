@@ -1,9 +1,9 @@
 //! The Inbox list: GitHub's threads, and a row for each worktree without
 //! a GitHub subject (pull request or issue) where an agent run or a review
 //! ended, under the View, repository, State, Unread Only and search the
-//! sidebar has picked. GitHub's order is kept and the local rows are fitted
-//! in by time, or the whole list turned over for Oldest first; filtering
-//! only removes rows from it.
+//! sidebar has picked. Pinned rows lead the active inbox, most recently
+//! pinned first. The rest follow GitHub's order with local rows fitted in
+//! by time, reversed for Oldest first.
 
 use std::collections::HashMap;
 
@@ -40,6 +40,13 @@ impl InboxRow {
             InboxRow::Local { .. } => None,
         }
     }
+
+    pub fn pinned_at(&self) -> Option<Timestamp> {
+        match self {
+            InboxRow::Thread(thread) => thread.pinned_at,
+            InboxRow::Local { item, .. } => item.pinned_at,
+        }
+    }
 }
 
 /// The inbox: `threads` in GitHub's order, with the visible activity of
@@ -53,13 +60,18 @@ pub fn rows(
     activity: &HashMap<String, ItemActivity>,
     items: &[Item],
 ) -> Vec<InboxRow> {
-    let items: HashMap<&str, &Item> = items.iter().map(|item| (item.id.as_str(), item)).collect();
-    let mut local: Vec<(&ItemActivity, &Item)> = activity
-        .values()
-        .filter(|a| a.is_visible())
-        .filter_map(|a| items.get(a.item_id.as_str()).map(|item| (a, *item)))
-        .filter(|(_, item)| item.subject.is_none())
-        .collect();
+    let mut subject_pins = HashMap::new();
+    let mut local = Vec::new();
+    for item in items {
+        if let Some(subject) = &item.subject {
+            subject_pins.insert(
+                (subject.repo(), subject.kind(), subject.number()),
+                item.pinned_at,
+            );
+        } else if let Some(activity) = activity.get(&item.id).filter(|a| a.is_visible()) {
+            local.push((activity, item));
+        }
+    }
     // Newest first; ties by item id so the order is stable.
     local.sort_by(|a, b| b.0.at.cmp(&a.0.at).then_with(|| a.1.id.cmp(&b.1.id)));
 
@@ -76,7 +88,14 @@ pub fn rows(
                 item: item.clone(),
             });
         }
-        out.push(InboxRow::Thread(thread.clone()));
+        let mut thread = thread.clone();
+        if let Some(pin) = thread
+            .subject_identity()
+            .and_then(|(kind, number)| subject_pins.get(&(&thread.repository.key, kind, number)))
+        {
+            thread.pinned_at = *pin;
+        }
+        out.push(InboxRow::Thread(thread));
     }
     out.extend(local.map(|(activity, item)| InboxRow::Local {
         activity: activity.clone(),
@@ -150,6 +169,10 @@ pub fn filter_rows_for(
         .collect();
     if filters.direction == Direction::Oldest {
         out.reverse();
+    }
+    if !filters.view.is_put_away() {
+        // A stable sort keeps unpinned rows in the chosen activity order.
+        out.sort_by_key(|row| std::cmp::Reverse(row.pinned_at()));
     }
     out
 }
@@ -401,6 +424,7 @@ mod tests {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason,
             updated_at: "2026-09-19T12:00:00Z".parse().unwrap(),
             last_read_at: (!unread).then(|| "2026-09-19T11:00:00Z".parse().unwrap()),
@@ -870,6 +894,61 @@ mod tests {
         rows.iter().map(InboxRow::key).collect()
     }
 
+    #[test]
+    fn inbox_pins_lead_in_both_directions_and_respect_the_filters() {
+        let notification = |id, unread| {
+            thread(
+                id,
+                "org/one",
+                "Release",
+                SubjectKind::Release,
+                Reason::Subscribed,
+                unread,
+            )
+        };
+        let mut release = notification("2", false);
+        release.pinned_at = Some("2026-09-20T00:00:00Z".parse().unwrap());
+        let mut item = branch("work");
+        item.pinned_at = Some("2026-09-21T00:00:00Z".parse().unwrap());
+        let rows = [
+            InboxRow::Thread(notification("3", true)),
+            InboxRow::Thread(release),
+            InboxRow::Thread(notification("1", true)),
+            InboxRow::Local {
+                activity: ran(&item.id, "2026-09-18T00:00:00Z", ActivityOutcome::Completed),
+                item,
+            },
+        ];
+        let visible = |filters| keys(&filter_rows(&rows, &filters, None, None, ""));
+        let mut filters = InboxFilters::default();
+        assert_eq!(
+            visible(filters.clone()),
+            ["item:work", "thread:2", "thread:3", "thread:1"]
+        );
+        filters.direction = Direction::Oldest;
+        assert_eq!(
+            visible(filters.clone()),
+            ["item:work", "thread:2", "thread:1", "thread:3"]
+        );
+        filters.unread_only = true;
+        assert_eq!(visible(filters), ["item:work", "thread:1", "thread:3"]);
+
+        for view in [
+            crate::items::InboxView::Done,
+            crate::items::InboxView::Snoozed,
+        ] {
+            let threads_only = &rows[..3];
+            let filters = InboxFilters {
+                view,
+                ..Default::default()
+            };
+            assert_eq!(
+                keys(&filter_rows(threads_only, &filters, None, None, "")),
+                ["thread:3", "thread:2", "thread:1"]
+            );
+        }
+    }
+
     /// A local row goes above the first thread it is newer than, by the
     /// time that thread's row shows, and GitHub's order is left alone.
     /// Activity put away with Done has no row.
@@ -1000,6 +1079,37 @@ mod tests {
         )];
         let built = rows(&threads, &activity, &items);
         assert_eq!(keys(&built), ["item:branch", "thread:7"]);
+    }
+
+    #[test]
+    fn notifications_share_their_subjects_pin_across_views() {
+        let mut item = branch("fork");
+        item.subject = Some(perch_core::ItemSubject::PullRequest(
+            crate::test_support::pull_request(7),
+        ));
+        item.pinned_at = Some(item.created_at);
+        let notification = |id: &str, repo, kind| {
+            let mut thread = thread("7", repo, "Update", kind, Reason::Subscribed, false);
+            thread.id = id.into();
+            thread
+        };
+        let mut release = notification("release", "slatedb/slatedb", SubjectKind::Release);
+        release.pinned_at = Some(release.updated_at);
+        let threads = [
+            notification("upstream", "slatedb/slatedb", SubjectKind::PullRequest),
+            notification("issue", "slatedb/slatedb", SubjectKind::Issue),
+            notification("fork", "org/one", SubjectKind::PullRequest),
+            release.clone(),
+        ];
+        let pins = |item: &Item| {
+            rows(&threads, &HashMap::new(), std::slice::from_ref(item))
+                .iter()
+                .map(InboxRow::pinned_at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pins(&item), [item.pinned_at, None, None, release.pinned_at]);
+        item.pinned_at = None;
+        assert_eq!(pins(&item), [None, None, None, release.pinned_at]);
     }
 
     #[test]

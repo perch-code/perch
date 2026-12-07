@@ -415,11 +415,7 @@ fn row_trailing(
         move |hovered| {
             if !hovered {
                 return Stack::horizontal((
-                    if pinned {
-                        nav_row::pin_mark().into_any()
-                    } else {
-                        Empty::new().into_any()
-                    },
+                    nav_row::pin_mark(pinned),
                     nav_row::unread_dot(unread.clone()),
                     nav_row::age(state, at),
                 ))
@@ -556,12 +552,7 @@ pub fn item_menu(state: AppState, backend: Rc<Backend>, item: Item) -> Menu {
 
     {
         let (b, i) = (backend.clone(), id.clone());
-        menu = menu.item(if pinned { "Unpin" } else { "Pin" }, move |m| {
-            let (b, i) = (b.clone(), i.clone());
-            m.icon(SidebarIcon::Pin)
-                .accelerator(key(Code::KeyP))
-                .action(move || b.pin_item(&i, !pinned))
-        });
+        menu = nav_row::pin_menu_item(menu, pinned, move |pinned| b.pin_item(&i, pinned));
     }
     {
         let unread = Unread::of(state, &item);

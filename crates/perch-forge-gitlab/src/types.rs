@@ -668,6 +668,7 @@ impl GitLabTodo {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason,
             updated_at,
             last_read_at: None,

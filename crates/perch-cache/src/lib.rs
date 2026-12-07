@@ -83,7 +83,17 @@ pub fn notifications_cursor_key(forge_id: &str) -> String {
 /// ids in, which no forge reads any more; the next read of an item gives
 /// its rows their handles again. It also moves each kept issue's `node_id`
 /// into its `handle`, which is all an issue keeps to act on it by.
-pub const SCHEMA_VERSION: u32 = 47;
+/// Version 48 keeps notification pins across the forge's replaceable snapshots.
+pub const SCHEMA_VERSION: u32 = 48;
+
+const NOTIFICATION_PIN_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS notification_pins (
+    forge_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    pinned_at TEXT NOT NULL,
+    PRIMARY KEY (forge_id, thread_id)
+);
+";
 
 const DESCRIPTION_REWRITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS description_rewrites (
@@ -316,7 +326,7 @@ fn notification_marks(
 fn parse_mark_time(thread_id: &str, column: &str, value: &str) -> Result<Timestamp, CacheError> {
     value.parse::<Timestamp>().map_err(|error| {
         CacheError::Corrupt(format!(
-            "notification dismissal {thread_id} has invalid {column}: {error}"
+            "notification {thread_id} has invalid {column}: {error}"
         ))
     })
 }
@@ -623,6 +633,7 @@ fn initialize_schema(
         tx.execute_batch(REPO_LSP_TRUST_SCHEMA)?;
         tx.execute_batch(history_store::HISTORY_SCHEMA)?;
         tx.execute_batch(DESCRIPTION_REWRITE_SCHEMA)?;
+        tx.execute_batch(NOTIFICATION_PIN_SCHEMA)?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
@@ -683,6 +694,7 @@ fn initialize_schema(
                 notification_ids::migrate_45_to_46(&tx)?;
             }
             46 => migration_comments::migrate_46_to_47(&tx)?,
+            47 => tx.execute_batch(NOTIFICATION_PIN_SCHEMA)?,
             other => return Err(CacheError::UnsupportedSchema { found: other }),
         }
         from += 1;
@@ -3451,6 +3463,49 @@ impl Cache {
             .map(Option::unwrap_or_default)
     }
 
+    /// Pins outlive the replaceable inbox and Done snapshots.
+    pub fn set_notification_pin(
+        &self,
+        thread: &Thread,
+        pinned_at: Option<Timestamp>,
+    ) -> Result<(), CacheError> {
+        let (owner, native) = notification_ids::thread_owner_native(thread);
+        if let Some(at) = pinned_at {
+            self.conn.execute(
+                "INSERT INTO notification_pins(forge_id, thread_id, pinned_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(forge_id, thread_id) DO UPDATE SET pinned_at=excluded.pinned_at",
+                params![owner, native, at.to_string()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM notification_pins WHERE forge_id=?1 AND thread_id=?2",
+                params![owner, native],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_notification_pins(&self, threads: &mut [Thread]) -> Result<(), CacheError> {
+        if threads.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT forge_id, thread_id, pinned_at FROM notification_pins")?;
+        let mut rows = stmt.query([])?;
+        let mut pins: HashMap<String, HashMap<String, Timestamp>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let native: String = row.get(1)?;
+            let at = parse_mark_time(&native, "pinned_at", &row.get::<_, String>(2)?)?;
+            pins.entry(row.get(0)?).or_default().insert(native, at);
+        }
+        for thread in threads {
+            let (owner, native) = notification_ids::thread_owner_native(thread);
+            thread.pinned_at = pins.get(owner).and_then(|pins| pins.get(native)).copied();
+        }
+        Ok(())
+    }
+
     /// Atomically replace a single account's rows, marks and validator.
     pub fn replace_threads_for_forge(
         &self,
@@ -3643,6 +3698,7 @@ impl Cache {
                 tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
             }
         }
+        self.apply_notification_pins(&mut visible)?;
         if !current() {
             return Ok(None);
         }
@@ -3760,6 +3816,7 @@ impl Cache {
                 .get(&(account.to_owned(), native.to_owned()))
                 .is_none_or(|mark| !mark.hides(thread, now))
         });
+        self.apply_notification_pins(&mut threads)?;
         Ok(threads)
     }
 
@@ -3772,7 +3829,7 @@ impl Cache {
     pub fn visible_threads(&self, threads: &[Thread]) -> Result<Vec<Thread>, CacheError> {
         let marks = self.notification_dismissals()?;
         let now = Timestamp::now();
-        Ok(threads
+        let mut visible = threads
             .iter()
             .filter(|thread| {
                 let (account, native) = notification_ids::thread_owner_native(thread);
@@ -3781,7 +3838,9 @@ impl Cache {
                     .is_none_or(|mark| !mark.hides(thread, now))
             })
             .cloned()
-            .collect())
+            .collect::<Vec<_>>();
+        self.apply_notification_pins(&mut visible)?;
+        Ok(visible)
     }
 
     /// The threads marked Done that GitHub still lists, newest first, as
@@ -3796,6 +3855,7 @@ impl Cache {
         for row in rows {
             threads.push(serde_json::from_str(&row?)?);
         }
+        self.apply_notification_pins(&mut threads)?;
         threads.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -3836,7 +3896,8 @@ impl Cache {
         let Some((owner, native, json)) = found else {
             return Ok(None);
         };
-        let thread = json.map(|json| serde_json::from_str(&json)).transpose()?;
+        let mut thread = json.map(|json| serde_json::from_str(&json)).transpose()?;
+        self.apply_notification_pins(thread.as_mut_slice())?;
         if active(thread.as_ref()) {
             tx.execute(
                 "DELETE FROM notification_dismissals WHERE thread_id=?1 AND forge_id=?2",
@@ -3870,6 +3931,7 @@ impl Cache {
             thread.snoozed_until = Some(parse_mark_time(&thread_id, "snoozed_until", &until)?);
             threads.push(thread);
         }
+        self.apply_notification_pins(&mut threads)?;
         threads.sort_by(|a, b| {
             a.snoozed_until
                 .cmp(&b.snoozed_until)
@@ -3925,6 +3987,7 @@ impl Cache {
             )?;
             threads.extend(thread);
         }
+        self.apply_notification_pins(&mut threads)?;
         tx.commit()?;
         threads.sort_by(|a, b| {
             b.updated_at
@@ -6397,6 +6460,7 @@ mod tests {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason: Reason::Subscribed,
             updated_at: stamp(updated_at),
             last_read_at: None,
@@ -11088,6 +11152,84 @@ mod tests {
         assert_eq!(
             c.meta("last_modified").unwrap().as_deref(),
             Some("Wed, 17 Sep 2026 18:00:00 GMT")
+        );
+    }
+
+    #[test]
+    fn inbox_pins_survive_missing_snapshots_and_restore_within_their_forge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perch.sqlite");
+        let open = || Cache::open(&path, None).unwrap();
+        let pinned = notification_thread("forge:work:7", "2026-09-19T12:00:00Z");
+        let other = notification_thread("forge:other:7", "2026-09-19T12:00:00Z");
+        let at = Some(pinned.updated_at);
+        {
+            let cache = open();
+            cache
+                .store_threads(&[pinned.clone(), other.clone()], None)
+                .unwrap();
+            cache.set_notification_pin(&pinned, at).unwrap();
+            cache.store_threads(&[], None).unwrap();
+        }
+        let cache = open();
+        let restored = cache.store_threads(&[pinned.clone(), other], None).unwrap();
+        assert_eq!(restored[0].pinned_at, at);
+        assert_eq!(restored[1].pinned_at, None);
+        assert_eq!(cache.load_threads().unwrap(), restored);
+
+        cache.snooze_notification(&pinned, Timestamp::MAX).unwrap();
+        assert_eq!(cache.load_snoozed_threads().unwrap()[0].pinned_at, at);
+        let woken = cache.restore_notification(&pinned.id).unwrap().unwrap();
+        assert_eq!(woken.pinned_at, at);
+        cache.dismiss_notification(&woken).unwrap();
+        assert_eq!(cache.load_done_threads().unwrap()[0].pinned_at, at);
+        let shown = cache.restore_notification(&woken.id).unwrap().unwrap();
+        cache
+            .store_local_threads(std::slice::from_ref(&shown))
+            .unwrap();
+        cache.set_notification_pin(&shown, None).unwrap();
+        assert_eq!(cache.load_threads().unwrap()[0].pinned_at, None);
+        assert_eq!(
+            cache.store_threads(&[shown], None).unwrap()[0].pinned_at,
+            None
+        );
+    }
+
+    #[test]
+    fn schema_47_adds_notification_pins_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perch.sqlite");
+        let item = pr_item(48);
+        let thread = notification_thread("forge:work:48", "2026-09-19T12:00:00Z");
+        {
+            let cache = Cache::open(&path, None).unwrap();
+            cache.insert_item(&item).unwrap();
+            cache
+                .store_threads(std::slice::from_ref(&thread), None)
+                .unwrap();
+            cache
+                .conn
+                .execute("DROP TABLE notification_pins", [])
+                .unwrap();
+            cache.set_meta("schema_version", "47").unwrap();
+        }
+
+        let (cache, outcome) = Cache::open_with_outcome(&path, None).unwrap();
+        assert_eq!(
+            outcome,
+            CacheOpen::Migrated {
+                from: 47,
+                to: SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(cache.load_item(&item.id).unwrap(), Some(item));
+        assert_eq!(cache.load_threads().unwrap(), vec![thread.clone()]);
+        cache
+            .set_notification_pin(&thread, Some(thread.updated_at))
+            .unwrap();
+        assert_eq!(
+            cache.load_threads().unwrap()[0].pinned_at,
+            Some(thread.updated_at)
         );
     }
 

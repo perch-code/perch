@@ -814,7 +814,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     return EventPropagation::Stop;
                 }
                 // The sidebar's keys, from anywhere, the code and the empty
-                // pane too: Done and Mark Unread on the row under the
+                // pane too: Done, Mark Unread, and Pin on the row under the
                 // pointer, else the open item, the next and previous rows,
                 // the tabs, and Open on GitHub. Each only where its button
                 // or menu row would do something; elsewhere the key goes on.
@@ -825,6 +825,9 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 if pressed(Action::MarkUnread)
                     && notifications::mark_unread_by_key(state, key_backend)
                 {
+                    return EventPropagation::Stop;
+                }
+                if pressed(Action::Pin) && notifications::pin_by_key(state, key_backend) {
                     return EventPropagation::Stop;
                 }
                 let next_item = pressed(Action::NextItem);
@@ -1158,20 +1161,6 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
             }
 
             let in_box = typing_key(state, review, cx, root_id, key);
-            // `p` pins the sidebar row under the pointer, else the selected
-            // row, or unpins it.
-            if keymap::pressed(Action::Pin, key, in_box) {
-                let target = state
-                    .hovered_item
-                    .get()
-                    .or_else(|| state.open_item.get())
-                    .and_then(|id| state.item(&id));
-                if let Some(item) = target {
-                    key_backend.pin_item(&item.id, !item.is_pinned());
-                    return EventPropagation::Stop;
-                }
-            }
-
             // Show or hide the sidebar drawer.
             if keymap::pressed(Action::ToggleSidebar, key, in_box) {
                 state.toggle_sidebar();
@@ -2945,6 +2934,7 @@ mod tests {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason: Reason::Mention,
             updated_at: "2026-09-19T12:00:00Z".parse().unwrap(),
             last_read_at: (!unread).then(|| "2026-09-19T11:00:00Z".parse().unwrap()),
@@ -3087,6 +3077,132 @@ mod tests {
         press(&mut harness, Code::KeyE, "e", Modifiers::empty());
         assert!(sent(&mut commands).is_empty(), "`e` was typed");
         assert_eq!(state.item_query.get(), "e");
+    }
+
+    #[test]
+    fn inbox_menu_and_shortcut_toggle_the_hovered_pin() {
+        use crate::backend::Command;
+        let state = AppState::new();
+        let review = ReviewState::new();
+        state.notifications.set(vec![issue_thread("1", 42, true)]);
+        let (mut harness, mut commands) = empty_window(state, review);
+        let row =
+            |harness: &HeadlessHarness| named(harness.root_id(), "notification row:1").unwrap();
+        let at = row(&harness).get_visual_rect_no_clip().center();
+        harness.secondary_pointer_down(at.x, at.y);
+        harness.rebuild();
+        harness.paint();
+        assert!(named(harness.root_id(), "menu-row:Pin").is_some());
+        press(&mut harness, Code::KeyP, "p", Modifiers::empty());
+        assert!(matches!(
+            &sent(&mut commands)[..],
+            [Command::PinNotification { thread_id, pinned: true }] if thread_id == "1"
+        ));
+
+        let mut item = issue_item(42);
+        item.pinned_at = Some(item.created_at);
+        harness.pointer_move(0.0, 0.0);
+        state.items.set(vec![item]);
+        harness.rebuild();
+        harness.paint();
+        assert!(named(row(&harness), "pin mark").is_some());
+        harness.secondary_pointer_down(at.x, at.y);
+        harness.rebuild();
+        harness.paint();
+        assert!(named(harness.root_id(), "menu-row:Unpin").is_some());
+        menu::close();
+
+        review.item.set(Some(std::sync::Arc::new(issue_item(7))));
+        state.hovered_row.set(Some("thread:1".into()));
+        press(&mut harness, Code::KeyP, "p", Modifiers::empty());
+        assert!(sent(&mut commands).iter().any(|command| matches!(
+            command,
+            Command::PinNotification { thread_id, pinned: false } if thread_id == "1"
+        )));
+
+        // With the sidebar shut, a stale hovered row does not hijack `P` from the open item.
+        state.sidebar_open.set(false);
+        press(&mut harness, Code::KeyP, "p", Modifiers::empty());
+        assert!(matches!(
+            &sent(&mut commands)[..],
+            [Command::PinItem { id, pinned: true }] if id == "org/repo#7"
+        ));
+
+        // Done and Snoozed rows ignore `P` instead of falling through to the open item.
+        state.sidebar_open.set(true);
+        state
+            .done_notifications
+            .set(vec![issue_thread("1", 42, false)]);
+        state
+            .item_filters
+            .update(|f| f.inbox.view = crate::items::InboxView::Done);
+        state.hovered_row.set(Some("thread:1".into()));
+        press(&mut harness, Code::KeyP, "p", Modifiers::empty());
+        assert!(sent(&mut commands).is_empty());
+
+        // Typing `p` in the sidebar search box writes into the box.
+        state
+            .item_filters
+            .update(|f| f.inbox.view = crate::items::InboxView::Inbox);
+        let search = state.search_box.get().expect("no sidebar search");
+        search.request_focus();
+        harness.rebuild();
+        harness.paint();
+        press(&mut harness, Code::KeyP, "p", Modifiers::empty());
+        assert!(sent(&mut commands).is_empty(), "`p` was typed");
+        assert_eq!(state.item_query.get(), "p");
+    }
+
+    #[test]
+    fn inbox_pin_divider_sits_between_pinned_and_unpinned_rows() {
+        let state = AppState::new();
+        let review = ReviewState::new();
+        let first = issue_thread("1", 1, true);
+        let second = issue_thread("2", 2, true);
+        state.notifications.set(vec![first.clone(), second.clone()]);
+        let (mut harness, _) = empty_window(state, review);
+        let divider_shown = |harness: &HeadlessHarness| {
+            let rule = named(harness.root_id(), "pin divider").unwrap();
+            !rule.get_visual_rect_no_clip().is_zero_area()
+        };
+        assert!(!divider_shown(&harness), "nothing pinned");
+
+        let mut pinned_one = issue_item(1);
+        pinned_one.pinned_at = Some(pinned_one.created_at);
+        state.items.set(vec![pinned_one.clone()]);
+        harness.rebuild();
+        harness.paint();
+        assert!(divider_shown(&harness), "a pin over the rest");
+        let rule = named(harness.root_id(), "pin divider")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let pinned_rect = named(harness.root_id(), "notification row:1")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        let rest_rect = named(harness.root_id(), "notification row:2")
+            .unwrap()
+            .get_visual_rect_no_clip();
+        assert!(
+            pinned_rect.y1 <= rule.y0 && rule.y1 <= rest_rect.y0,
+            "the rule is between: {pinned_rect:?} {rule:?} {rest_rect:?}"
+        );
+
+        let mut pinned_two = issue_item(2);
+        pinned_two.pinned_at = Some(pinned_two.created_at);
+        state.items.set(vec![pinned_one, pinned_two]);
+        harness.rebuild();
+        harness.paint();
+        assert!(!divider_shown(&harness), "everything pinned");
+
+        let mut done_pinned = first;
+        done_pinned.pinned_at = Some(done_pinned.updated_at);
+        state.done_notifications.set(vec![done_pinned, second]);
+        state
+            .item_filters
+            .update(|f| f.inbox.view = crate::items::InboxView::Done);
+        harness.rebuild();
+        harness.paint();
+        assert!(!divider_shown(&harness), "hidden in Done");
     }
 
     /// `j` opens the first row with none open, then the row after the open

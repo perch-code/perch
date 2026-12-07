@@ -337,7 +337,7 @@ impl Action {
             Action::MarkUnread => {
                 "Mark the notification under the pointer, or the open one, unread."
             }
-            Action::Pin => "Pin the item under the pointer, or the open one.",
+            Action::Pin => "Pin or unpin the row under the pointer, or the open item.",
             Action::ShowConversation => "Show the open item's Conversation tab.",
             Action::ShowCode => "Show the open item's Code tab.",
             Action::NextTab => "Go to the next file tab.",

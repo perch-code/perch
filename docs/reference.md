@@ -22,6 +22,10 @@ Click **Refresh** to bring new notifications into the list. Read indicators
 update in place. If the open discussion changes, Perch offers to reload it.
 CI results update automatically for the commit you’re viewing.
 
+Choose **Pin** or **Unpin** from an inbox row’s menu, or press `P` while
+hovering over the row. Pinned rows appear at the top, most recently pinned
+first. Issues and pull requests share their pin with **Worktrees › Recent**.
+
 Perch polls each account separately. The default interval is 60 seconds
 (`poll_interval_secs`). GitHub can request a longer interval with
 `X-Poll-Interval`. Perch fetches all GitHub notification pages at startup and

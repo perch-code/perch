@@ -1314,7 +1314,7 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
             },
         ),
         item_rows(state, backend.clone(), on_open.clone(), pinned),
-        pin_divider(move || {
+        crate::ui::nav_row::pin_divider(move || {
             visible.with(|items| {
                 items.first().is_some_and(Item::is_pinned)
                     && items.last().is_some_and(|item| !item.is_pinned())
@@ -1345,23 +1345,6 @@ fn item_rows(
         move |item| item_row(state, backend.clone(), item, on_open.clone()),
     )
     .style(|s| s.flex_col().width_full().gap(1.0))
-}
-
-/// The rule under the pinned rows, inset to the rows' text, shown only
-/// when there are rows on both sides of it.
-fn pin_divider(shown: impl Fn() -> bool + 'static) -> impl IntoView {
-    Container::new(Empty::new().style(|s| {
-        s.height(1.0)
-            .width_full()
-            .background(theme::nav_control_border())
-    }))
-    .style(move |s| {
-        s.width_full()
-            .padding_horiz(theme::NAV_GUTTER + 12.0)
-            .padding_vert(10.0)
-            .apply_if(!shown(), |s| s.hide())
-    })
-    .debug_name("pin divider")
 }
 
 /// Whether the view would list anything with the menu's narrowing taken
@@ -1585,6 +1568,7 @@ mod tests {
             local_unread: false,
             local_read: false,
             restored_at: None,
+            pinned_at: None,
             reason: Reason::Mention,
             updated_at: "2026-09-19T12:00:00Z".parse().unwrap(),
             last_read_at: (!unread).then(|| "2026-09-19T11:00:00Z".parse().unwrap()),
