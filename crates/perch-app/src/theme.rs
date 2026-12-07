@@ -918,7 +918,7 @@ pub fn property_divider() -> Color {
 pub const SUMMARY_ROW: f64 = 32.0;
 /// The name column: the glyph, its gap, and the longest name with room
 /// to spare.
-pub const SUMMARY_NAME_WIDTH: f64 = 104.0;
+pub const SUMMARY_NAME_WIDTH: f64 = 130.0;
 pub const SUMMARY_GLYPH: f64 = 14.0;
 /// Between the parts of a value: the branches and their churn, the pill
 /// and the number.

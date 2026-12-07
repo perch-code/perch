@@ -1388,6 +1388,9 @@ pub struct ReviewState {
     /// Where opening a pull request has got to, while it is under way.
     pub pull_step: RwSignal<Option<crate::backend::OpenStep>>,
     pub pull_error: RwSignal<Option<String>>,
+    /// Bring the open-pull-request form into view on Conversation, set when
+    /// it is opened from the bar's details.
+    pub pull_reveal: RwSignal<bool>,
     /// How tall the reader has dragged the description's box, and whether
     /// they are dragging it, as `composer_height` and
     /// `composer_resizing` are for a comment's.
@@ -1997,6 +2000,7 @@ impl ReviewState {
             pull_bases: RwSignal::new(None),
             pull_step: RwSignal::new(None),
             pull_error: RwSignal::new(None),
+            pull_reveal: RwSignal::new(false),
             pull_body_height: RwSignal::new(None),
             pull_body_resizing: RwSignal::new(false),
             draft_pending: RwSignal::new(None),
@@ -2243,6 +2247,7 @@ impl ReviewState {
         self.pull_bases.set(None);
         self.pull_step.set(None);
         self.pull_error.set(None);
+        self.pull_reveal.set(false);
         self.draft_pending.set(None);
         self.state_pending.set(None);
         self.push_pending.set(false);

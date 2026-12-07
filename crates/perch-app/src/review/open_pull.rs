@@ -199,11 +199,9 @@ fn standing(readiness: &PullRequestReadiness) -> String {
     }
 }
 
-/// The surface, on a branch that has something to propose. Nothing on
-/// anything else.
-pub fn surface(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    // Asked again when the branch, its head, its dirt or the picked base
-    // changes: the count, the warnings and the refusals all follow.
+/// Ask the backend for the branch's pull-request readiness whenever the
+/// branch, its head, its dirt or the picked base changes.
+pub(crate) fn watch_readiness(app: AppState, state: ReviewState, backend: &Rc<Backend>) {
     let asked = Memo::new(move |_| {
         let item = state.item.with(|i| {
             i.as_ref().filter(|i| is_branch(i)).map(|i| {
@@ -226,26 +224,58 @@ pub fn surface(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
             ask_backend.pull_request_readiness(&item_id, base.as_deref());
         }
     });
+}
+
+/// The branch's item id when the pull-request surface is shown: a branch on a
+/// remote forge with commits past its base or uncommitted files, or whose form
+/// is already unfolded or submitting.
+pub(crate) fn shown_item(app: AppState, state: ReviewState) -> Option<String> {
+    let item_id = branch_id(state)?;
+    let unfolded = app
+        .pull_request_drafts
+        .with(|drafts| drafts.get(&item_id).is_some_and(|d| d.unfolded));
+    let has_commits = state.pull_readiness.with(|r| {
+        r.as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(|r| (r.ahead > 0 || r.dirty_files > 0) && r.base != r.branch)
+    });
+    (unfolded || has_commits || state.pull_step.with(Option::is_some)).then_some(item_id)
+}
+
+/// What the branch has to propose, ready for display.
+pub(crate) fn standing_text(state: ReviewState) -> String {
+    ready(state).map(|r| standing(&r)).unwrap_or_default()
+}
+
+/// The button label while opening a pull request is under way.
+pub(crate) fn step_label(step: OpenStep) -> &'static str {
+    match step {
+        OpenStep::Checking => "Checking…",
+        OpenStep::Committing => "Committing…",
+        OpenStep::Pushing => "Pushing…",
+        OpenStep::Opening => "Opening…",
+    }
+}
+
+/// The surface, on a branch that has something to propose. Nothing on
+/// anything else.
+pub fn surface(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+    // Asked again when the branch, its head, its dirt or the picked base
+    // changes: the count, the warnings and the refusals all follow.
+    watch_readiness(app, state, &backend);
 
     // Shown from the first readiness that finds commits past the base or
     // uncommitted files, and kept while the form is open, so a base
     // picked with nothing past it says so rather than taking the form
     // away.
     let shown = Memo::new(move |_| {
-        let item_id = branch_id(state)?;
-        let unfolded = app
-            .pull_request_drafts
-            .with(|drafts| drafts.get(&item_id).is_some_and(|d| d.unfolded));
-        let has_commits = state.pull_readiness.with(|r| {
-            r.as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .is_some_and(|r| (r.ahead > 0 || r.dirty_files > 0) && r.base != r.branch)
+        let item_id = shown_item(app, state)?;
+        let (unfolded, generation) = app.pull_request_drafts.with(|drafts| {
+            drafts
+                .get(&item_id)
+                .map_or((false, 0), |d| (d.unfolded, d.generation))
         });
-        let generation = app
-            .pull_request_drafts
-            .with(|drafts| drafts.get(&item_id).map_or(0, |d| d.generation));
-        (unfolded || has_commits || state.pull_step.with(Option::is_some))
-            .then_some((item_id, unfolded, generation))
+        Some((item_id, unfolded, generation))
     });
 
     dyn_container(
@@ -259,7 +289,7 @@ pub fn surface(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
             } else {
                 folded(app, state, backend.clone(), item_id).into_any()
             };
-            Container::new(content)
+            let container = Container::new(content)
                 .debug_name("open-pull-request")
                 .style(|s| {
                     s.width_full()
@@ -268,8 +298,29 @@ pub fn surface(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
                         .border(1.0)
                         .border_color(theme::border())
                         .border_radius(theme::RADIUS_LG)
-                })
-                .into_any()
+                });
+            if unfolded {
+                let id = container.id();
+                let laid_out = Rc::new(std::cell::Cell::new(false));
+                let effect_laid_out = laid_out.clone();
+                Effect::new(move |_| {
+                    if state.pull_reveal.get() && effect_laid_out.get() {
+                        state.pull_reveal.set(false);
+                        id.scroll_to(None);
+                    }
+                });
+                container
+                    .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+                        laid_out.set(true);
+                        if state.pull_reveal.get_untracked() {
+                            state.pull_reveal.set(false);
+                            id.scroll_to(None);
+                        }
+                    })
+                    .into_any()
+            } else {
+                container.into_any()
+            }
         },
     )
     .style(|s| s.width_full())
@@ -294,7 +345,7 @@ fn folded(
                     .flex_shrink(0.0_f32)
             },
         ),
-        Label::derived(move || ready(state).map(|r| standing(&r)).unwrap_or_default())
+        Label::derived(move || standing_text(state))
             .debug_name("open-pull-request-ahead")
             .style(|s| {
                 s.font_size(theme::TEXT_META)
@@ -337,6 +388,17 @@ pub(crate) fn unfold(app: AppState, state: ReviewState, backend: &Backend, item_
     });
     state.pull_error.set(None);
     backend.pull_request_bases(item_id);
+}
+
+/// Unfold the form and bring it into view on Conversation, switching from Code
+/// first when needed. Used when opening from the bar's details.
+pub(crate) fn open_and_reveal(app: AppState, state: ReviewState, backend: &Backend, item_id: &str) {
+    unfold(app, state, backend, item_id);
+    if state.tab.get_untracked() != crate::review::model::ItemTab::Conversation {
+        state.conversation_scroll.set(0.0);
+        state.show_tab(crate::review::model::ItemTab::Conversation);
+    }
+    state.pull_reveal.set(true);
 }
 
 fn fold(app: AppState, item_id: &str) {
@@ -428,10 +490,7 @@ fn form(app: AppState, state: ReviewState, backend: Rc<Backend>, item_id: String
             ),
             action_button(
                 move || match state.pull_step.get() {
-                    Some(OpenStep::Checking) => "Checking…".to_string(),
-                    Some(OpenStep::Committing) => "Committing…".to_string(),
-                    Some(OpenStep::Pushing) => "Pushing…".to_string(),
-                    Some(OpenStep::Opening) => "Opening…".to_string(),
+                    Some(step) => step_label(step).to_string(),
                     None => format!("Open {}", state.presentation().change_request_name()),
                 },
                 "open-pull-request-submit",

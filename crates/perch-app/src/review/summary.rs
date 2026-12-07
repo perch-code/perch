@@ -15,10 +15,11 @@
 //! Everything else is `details`, in the popover the bar's details button
 //! opens: a line naming the item, with Open on GitHub and Copy Link at
 //! its end, then rows of a name and a value, as Codex has them: Inbox,
-//! Branch, Worktree, Reviewers, then what GitHub says about the item. A
-//! row is absent when it has nothing. What can be done with the item is
-//! on the row it is about: Done on Inbox, the branch's name copied from
-//! Branch, Start Work on Worktree.
+//! Branch, Worktree, Pull request, Reviewers, then what GitHub says about
+//! the item. A row is absent when it has nothing. What can be done with
+//! the item is on the row it is about: Done on Inbox, the branch's name
+//! copied from Branch, Start Work on Worktree, Open pull request on Pull
+//! request.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -726,6 +727,11 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
         assignable,
         requestable_reviewers,
     } = ask(app, state, &backend);
+    // Asked when details open too, so a branch worked on from Code has its
+    // Pull request row ready.
+    crate::review::open_pull::watch_readiness(app, state, &backend);
+    let open_pull_shown =
+        Memo::new(move |_| crate::review::open_pull::shown_item(app, state).is_some());
     let standing = Memo::new(move |_| {
         state.item.with(|item| {
             item.as_deref()
@@ -736,6 +742,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
         !branches_text(state).is_empty()
             || standing.with(Option::is_some)
             || starts_work(state)
+            || open_pull_shown.get()
             || data.with(|d| d.has_details())
             || grants.with(|g| !g.is_empty())
             || assignable.with(Option::is_some)
@@ -743,6 +750,7 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
     });
     let shown = Memo::new(move |_| rows_shown.get() || url_of(app, state).is_some());
     let inbox_backend = backend.clone();
+    let open_pull_backend = backend.clone();
     let request_backend = backend.clone();
     let grants_backend = backend.clone();
     let assign_backend = backend.clone();
@@ -785,6 +793,13 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                     .col_gap(theme::SUMMARY_GAP)
                     .row_gap(4.0)
             }),
+        ),
+        row_with_name(
+            SidebarIcon::PullRequest,
+            "Pull request",
+            move || state.presentation().change_request_title().to_string(),
+            move || open_pull_shown.get(),
+            open_pull_row(app, state, open_pull_backend),
         ),
         // Shown with nobody in it too when the reader may request
         // reviewers, for the Request menu.
@@ -1084,6 +1099,53 @@ fn start_work_button(app: AppState, state: ReviewState) -> impl IntoView {
     .style(move |s| s.apply_if(!shown.get(), |s| s.hide()))
 }
 
+/// Open pull request, on the Pull request row of a local worktree with commits
+/// or uncommitted files to propose: the button and how far the branch stands
+/// past its base, mirroring the folded surface on Conversation.
+fn open_pull_row(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+    let standing = Memo::new(move |_| crate::review::open_pull::standing_text(state));
+    Stack::horizontal((
+        row_button(
+            None,
+            move || match state.pull_step.get() {
+                Some(step) => crate::review::open_pull::step_label(step).to_string(),
+                None => format!("Open {}…", state.presentation().change_request_name()),
+            },
+            "details-open-pull-request",
+            move || state.pull_step.with(Option::is_none),
+            move || {
+                let Some(item_id) = floem::reactive::Effect::untrack(|| {
+                    crate::review::open_pull::shown_item(app, state)
+                }) else {
+                    return;
+                };
+                dropdown::close(state, false);
+                crate::review::open_pull::open_and_reveal(app, state, &backend, &item_id);
+            },
+        ),
+        Label::derived(move || standing.get())
+            .debug_name("details-open-pull-request-ahead")
+            .style(move |s| {
+                s.font_size(theme::TEXT_BADGE)
+                    .color(theme::fg_subtle())
+                    .selectable(false)
+                    .flex_shrink(0.0_f32)
+                    .max_width_full()
+                    .text_ellipsis()
+                    .apply_if(standing.with(String::is_empty), |s| s.hide())
+            }),
+    ))
+    .style(|s| {
+        s.width_full()
+            .items_center()
+            .min_width(0.0)
+            .flex_wrap(floem::taffy::FlexWrap::Wrap)
+            .col_gap(8.0)
+            .row_gap(4.0)
+            .padding_vert(5.0)
+    })
+}
+
 /// A button on a row of the details: a form's button at a chip's height.
 fn row_button(
     icon: Option<SidebarIcon>,
@@ -1283,6 +1345,16 @@ fn row(
     present: impl Fn() -> bool + 'static,
     value: impl IntoView + 'static,
 ) -> impl IntoView {
+    row_with_name(glyph, name, move || name.to_string(), present, value)
+}
+
+fn row_with_name(
+    glyph: SidebarIcon,
+    debug_name: &'static str,
+    label: impl Fn() -> String + 'static,
+    present: impl Fn() -> bool + 'static,
+    value: impl IntoView + 'static,
+) -> impl IntoView {
     Stack::horizontal((
         Stack::horizontal((
             sidebar_glyph(glyph, theme::fg_subtle).style(|s| {
@@ -1290,13 +1362,13 @@ fn row(
                     .margin_right(10.0)
                     .flex_shrink(0.0_f32)
             }),
-            Label::derived(move || name.to_string()).style(|s| {
+            Label::derived(label).style(|s| {
                 s.font_size(theme::TEXT_META)
                     .color(theme::fg_muted())
                     .selectable(false)
             }),
         ))
-        .debug_name(format!("summary name {name}"))
+        .debug_name(format!("summary name {debug_name}"))
         .style(|s| {
             s.width(theme::SUMMARY_NAME_WIDTH)
                 .height(theme::SUMMARY_ROW)
@@ -1310,7 +1382,7 @@ fn row(
                 .min_width(0.0)
         }),
     ))
-    .debug_name(format!("summary row {name}"))
+    .debug_name(format!("summary row {debug_name}"))
     .style(move |s| {
         s.items_start()
             .width_full()
@@ -7204,5 +7276,344 @@ pub(crate) mod tests {
             Empty::new().view_id(),
         );
         assert_eq!(menu.outline(), ["Close issue"]);
+    }
+
+    fn pull_readiness(
+        ahead: u32,
+        dirty_files: u32,
+        base: &str,
+    ) -> crate::backend::PullRequestReadiness {
+        crate::backend::PullRequestReadiness {
+            cross_repository: false,
+            branch: "fence".into(),
+            base: base.into(),
+            default_base: Some(base.into()),
+            ahead,
+            dirty_files,
+            head_branch: Some("fence".into()),
+            title: "Add the gate".into(),
+            body: "Because the fence had none.".into(),
+        }
+    }
+
+    #[test]
+    fn the_details_show_open_pull_request_on_a_ready_local_worktree() {
+        use crate::backend::{Command, OpenStep};
+        let app = AppState::new();
+        let state = ReviewState::new().with_forges(app);
+        let mut item = branch_item("slatedb/slatedb");
+        item.id = "branch".into();
+        state.item.set(Some(Arc::new(item.clone())));
+        state.ready.set(true);
+        state.phase.set(crate::review::model::Phase::Ready);
+        state.composer_autofocus.set(false);
+        let (backend, mut commands) = Backend::recording();
+        let root = floem::headless::TestRoot::new();
+        let view = crate::ui::app_view(app, state, Rc::new(backend));
+        let mut harness =
+            floem::headless::HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
+        let settle = |harness: &mut floem::headless::HeadlessHarness| {
+            for _ in 0..3 {
+                harness.rebuild();
+                harness.paint();
+            }
+        };
+        settle(&mut harness);
+
+        // Absent before readiness arrives or when nothing is ahead/dirty.
+        open_details(&mut harness, state);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
+        state
+            .pull_readiness
+            .set(Some(Ok(pull_readiness(0, 0, "main"))));
+        settle(&mut harness);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
+
+        // Shown once commits are ahead of the base, matching the main body.
+        state
+            .pull_readiness
+            .set(Some(Ok(pull_readiness(9, 0, "main"))));
+        settle(&mut harness);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Pull request"]);
+        let details = rect(&harness, "item details");
+        let worktree = rect(&harness, "summary row Worktree");
+        let row = rect(&harness, "summary row Pull request");
+        assert_eq!(row.y0, worktree.y1, "Pull request follows Worktree");
+        assert!(within(row, details), "{row:?} is outside {details:?}");
+        let name_col = named(harness.root_id(), "summary name Pull request").unwrap();
+        let name_label = name_col.children()[1].get_visual_rect_no_clip();
+        let button = rect(&harness, "details-open-pull-request");
+        let ahead = rect(&harness, "details-open-pull-request-ahead");
+        assert!(within(button, row), "{button:?} is not in {row:?}");
+        assert!(within(ahead, row), "{ahead:?} is not in {row:?}");
+        assert_eq!(
+            button.x0,
+            row.x0 + theme::SUMMARY_NAME_WIDTH,
+            "button starts after the name column"
+        );
+        assert!(
+            name_label.x1 < button.x0,
+            "name {name_label:?} collides with button {button:?}"
+        );
+        assert!(
+            (button.center().y - (row.y0 + theme::SUMMARY_ROW / 2.0)).abs() <= 0.5,
+            "button {button:?} is not centred on the first line of {row:?}"
+        );
+        assert!(named(harness.root_id(), "Label: \"Open pull request…\"").is_some());
+        assert!(named(harness.root_id(), "Label: \"9 commits ahead of main\"").is_some());
+
+        // Longer standing text wraps onto a second line inside the value column
+        // without squeezing beside the button or spilling past the popover.
+        state
+            .pull_readiness
+            .set(Some(Ok(pull_readiness(9, 4, "main"))));
+        settle(&mut harness);
+        let row = rect(&harness, "summary row Pull request");
+        let button = rect(&harness, "details-open-pull-request");
+        let ahead = rect(&harness, "details-open-pull-request-ahead");
+        assert!(within(button, row));
+        assert!(within(ahead, row));
+        assert!(
+            ahead.x0 >= row.x0 + theme::SUMMARY_NAME_WIDTH - 0.5,
+            "wrapped standing {ahead:?} fell under the name column"
+        );
+        assert!(
+            ahead.x1 <= details.x1 + 0.5,
+            "standing {ahead:?} spilled past {details:?}"
+        );
+        assert!(
+            (button.center().y - (row.y0 + theme::SUMMARY_ROW / 2.0)).abs() <= 0.5,
+            "button {button:?} shifted off line 1 when standing wrapped"
+        );
+
+        // Even an overly long base branch name stays within the popover.
+        state.pull_readiness.set(Some(Ok(pull_readiness(
+            9,
+            4,
+            "release/very-long-branch-name-that-would-overflow-the-details-popover",
+        ))));
+        settle(&mut harness);
+        let details = rect(&harness, "item details");
+        let ahead = rect(&harness, "details-open-pull-request-ahead");
+        assert!(
+            ahead.x1 <= details.x1 + 0.5,
+            "long standing {ahead:?} spilled past {details:?}"
+        );
+
+        // Dark mode leaves no light colours behind.
+        let left = crate::theme::dark_check::light_left(&mut harness);
+        assert!(
+            left.is_empty(),
+            "light colours left in dark:\n{}",
+            left.join("\n")
+        );
+
+        // Clicking closes details, unfolds the form, fills it, and asks for bases.
+        state
+            .pull_readiness
+            .set(Some(Ok(pull_readiness(9, 0, "main"))));
+        settle(&mut harness);
+        std::iter::from_fn(|| commands.try_recv().ok()).for_each(drop);
+        press(&mut harness, "details-open-pull-request");
+        settle(&mut harness);
+        assert!(!state.agents_dropdown_open.get(), "details stayed open");
+        assert!(
+            named(harness.root_id(), "open-pull-request-title").is_some(),
+            "form did not unfold"
+        );
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Command::PullRequestBases { item_id } if item_id == "branch")),
+            "{sent:?}"
+        );
+        let draft = app
+            .pull_request_drafts
+            .with_untracked(|drafts| drafts.get("branch").cloned().unwrap());
+        assert_eq!(draft.title, "Add the gate");
+        assert_eq!(draft.body, "Because the fence had none.");
+
+        // While opening is in flight, the button shows the current step and is disabled.
+        state.pull_step.set(Some(OpenStep::Pushing));
+        open_details(&mut harness, state);
+        let btn = named(harness.root_id(), "details-open-pull-request").unwrap();
+        assert!(named(btn, "Label: \"Pushing…\"").is_some());
+        press(&mut harness, "details-open-pull-request");
+        assert!(
+            state.agents_dropdown_open.get(),
+            "disabled button closed details"
+        );
+
+        // Once a pull request is attached, the row goes away.
+        state.pull_step.set(None);
+        let mut pulled = item.clone();
+        pulled.subject = Some(ItemSubject::PullRequest(pull_request(812)));
+        state.item.set(Some(Arc::new(pulled)));
+        settle(&mut harness);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
+
+        // A local-only repository never offers opening a pull request.
+        let mut local = branch_item("local/notes");
+        local.id = "local-branch".into();
+        state.item.set(Some(Arc::new(local)));
+        settle(&mut harness);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
+    }
+
+    #[test]
+    fn opening_pull_request_from_details_switches_from_code_and_scrolls_into_view() {
+        use crate::backend::Command;
+        let app = AppState::new();
+        let state = ReviewState::new().with_forges(app);
+        let mut item = branch_item("slatedb/slatedb");
+        item.id = "branch".into();
+        item.worktree_description = Some("A short summary.".into());
+        state.item.set(Some(Arc::new(item)));
+        // Add enough commits to make Conversation scrollable past the form.
+        let commits: Vec<_> = (0..40)
+            .map(|i| perch_git::Commit {
+                sha: format!("{i:040x}"),
+                subject: format!("Commit {i}"),
+                body: format!("Details for commit {i}."),
+                author: "Chris".into(),
+                authored_at: "2026-09-20T10:00:00Z".parse().unwrap(),
+            })
+            .collect();
+        state.commits.set(Arc::new(commits));
+        state.ready.set(true);
+        state.phase.set(crate::review::model::Phase::Ready);
+        state.tab.set(ItemTab::Code);
+        state.conversation_scroll.set(800.0);
+        state.composer_autofocus.set(false);
+        let (backend, mut commands) = Backend::recording();
+        let root = floem::headless::TestRoot::new();
+        let view = crate::ui::app_view(app, state, Rc::new(backend));
+        let mut harness =
+            floem::headless::HeadlessHarness::new_with_size(root, view, 1400.0, 600.0);
+        let settle = |harness: &mut floem::headless::HeadlessHarness| {
+            for _ in 0..4 {
+                harness.rebuild();
+                harness.paint();
+            }
+        };
+        settle(&mut harness);
+        assert_eq!(state.tab.get(), ItemTab::Code);
+
+        // Opening details while on Code asks for pull request readiness.
+        std::iter::from_fn(|| commands.try_recv().ok()).for_each(drop);
+        open_details(&mut harness, state);
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter().any(|c| matches!(
+                c,
+                Command::PullRequestReadiness { item_id, base: None } if item_id == "branch"
+            )),
+            "details did not ask readiness on Code: {sent:?}"
+        );
+
+        state
+            .pull_readiness
+            .set(Some(Ok(pull_readiness(3, 0, "main"))));
+        settle(&mut harness);
+        assert_eq!(rows_shown(&harness), ["Branch", "Worktree", "Pull request"]);
+
+        // Clicking from Code switches to Conversation, unfolds the form, and
+        // brings it into the viewport instead of restoring the old scroll.
+        press(&mut harness, "details-open-pull-request");
+        settle(&mut harness);
+        assert_eq!(state.tab.get(), ItemTab::Conversation);
+        assert!(!state.agents_dropdown_open.get());
+        let page = rect(&harness, "conversation");
+        let form = rect(&harness, "open-pull-request");
+        assert!(
+            form.y0 >= page.y0 - 1.0 && form.y0 < page.y1,
+            "form {form:?} not visible in {page:?} after switching from Code"
+        );
+
+        // Scroll far down on Conversation while the form is already unfolded,
+        // then open from details: it scrolls the already-unfolded form back into view.
+        state.paging.set(Some(crate::review::model::Paging::End));
+        settle(&mut harness);
+        assert!(
+            state.conversation_scroll.get() > 200.0,
+            "did not scroll down: {}",
+            state.conversation_scroll.get()
+        );
+        let scrolled_form = rect(&harness, "open-pull-request");
+        assert!(
+            scrolled_form.y1 <= page.y0 + 1.0,
+            "form {scrolled_form:?} was still in view {page:?}"
+        );
+        open_details(&mut harness, state);
+        press(&mut harness, "details-open-pull-request");
+        settle(&mut harness);
+        let revealed = rect(&harness, "open-pull-request");
+        assert!(
+            revealed.y0 >= page.y0 - 1.0 && revealed.y0 < page.y1,
+            "already-unfolded form {revealed:?} not scrolled into {page:?}"
+        );
+
+        // Fold the form, scroll far down again, then open from details:
+        // unfolding from above the viewport must still scroll the form into view.
+        press(&mut harness, "open-pull-request-cancel");
+        settle(&mut harness);
+        state.paging.set(Some(crate::review::model::Paging::End));
+        settle(&mut harness);
+        assert!(state.conversation_scroll.get() > 200.0);
+        open_details(&mut harness, state);
+        press(&mut harness, "details-open-pull-request");
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "open-pull-request-title").is_some());
+        let revealed = rect(&harness, "open-pull-request");
+        assert!(
+            revealed.y0 >= page.y0 - 1.0 && revealed.y0 < page.y1,
+            "freshly unfolded form {revealed:?} not scrolled into {page:?}"
+        );
+    }
+
+    #[test]
+    fn the_details_pull_request_row_uses_merge_request_on_gitlab() {
+        let app = AppState::new();
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::from_summaries(vec![perch_forge::ForgeSummary {
+                id: perch_core::ForgeId::new("gitlab").unwrap(),
+                kind: perch_core::ForgeKind::GitLab,
+                host: "gitlab.example".into(),
+                web_base_path: None,
+                plain_http: false,
+                capabilities: perch_forge::ForgeCapabilities::all(),
+                experimental: false,
+                auth_status: perch_forge::ForgeAuthStatus::Connected { viewer: None },
+                viewer_identity: None,
+            }]),
+        ));
+        let state = ReviewState::new().with_forges(app);
+        let mut item = branch_item("gitlab.example/team/repo");
+        item.id = "gl-branch".into();
+        state.item.set(Some(Arc::new(item)));
+        state.ready.set(true);
+        state.phase.set(crate::review::model::Phase::Ready);
+        state.composer_autofocus.set(false);
+        state
+            .pull_readiness
+            .set(Some(Ok(pull_readiness(2, 0, "main"))));
+        let root = floem::headless::TestRoot::new();
+        let view = crate::ui::app_view(app, state, Rc::new(Backend::detached()));
+        let mut harness =
+            floem::headless::HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
+        harness.rebuild();
+        harness.paint();
+
+        open_details(&mut harness, state);
+        let name_col = named(harness.root_id(), "summary name Pull request").unwrap();
+        assert!(named(name_col, "Label: \"Merge request\"").is_some());
+        let btn = named(harness.root_id(), "details-open-pull-request").unwrap();
+        assert!(named(btn, "Label: \"Open merge request…\"").is_some());
+        let name_label = name_col.children()[1].get_visual_rect_no_clip();
+        let button_rect = btn.get_visual_rect_no_clip();
+        assert!(
+            name_label.x1 + 6.0 <= button_rect.x0,
+            "Merge request label {name_label:?} is too close to button {button_rect:?}"
+        );
     }
 }

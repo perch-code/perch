@@ -1005,8 +1005,10 @@ only there.
 
 ### Fill in the pull request
 
-Check the **Pull request** row in Conversation. It shows how many commits
-your branch is ahead of the base and how many files have uncommitted changes.
+Check the **Pull request** row in Conversation or in the item’s details
+popover. It shows how many commits your branch is ahead of the base and how
+many files have uncommitted changes. Opening it from details switches back to
+Conversation when needed and scrolls the form into view.
 
 ![Pull request status showing nine uncommitted files and no commits past main](../website/img/guide/branch-status-light.png)
 
