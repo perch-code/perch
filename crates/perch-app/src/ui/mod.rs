@@ -665,6 +665,16 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     return EventPropagation::Stop;
                 }
                 let item_shown = review.is_open() && !new_work_open;
+                if item_shown
+                    && review.has_files()
+                    && keymap::pressed(Action::FindInFiles, key, in_box)
+                {
+                    let opener = (!review.search.focused.get_untracked())
+                        .then(|| focused_descendant(cx, root_id))
+                        .flatten();
+                    drawer::find_in_files(state, review, key_backend, opener);
+                    return EventPropagation::Stop;
+                }
                 // Cmd-Shift-B is the tree in the drawer on the right, from
                 // the editor or a composer too. On Code it opens and shuts;
                 // from Conversation it goes to Code with the tree open. An
@@ -675,15 +685,18 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     && item_shown
                     && review.has_files()
                 {
-                    let opener = (!floem::reactive::Effect::untrack(|| state.tree_shown()))
-                        .then(|| focused_descendant(cx, root_id))
-                        .flatten();
+                    let opener = (!review.search.focused.get_untracked()
+                        && !floem::reactive::Effect::untrack(|| {
+                            state.drawer_shows(drawer::DrawerView::Files)
+                        }))
+                    .then(|| focused_descendant(cx, root_id))
+                    .flatten();
                     if review.tab.get_untracked() == crate::review::model::ItemTab::Code {
-                        drawer::toggle(state, key_backend, opener);
+                        drawer::toggle_files(state, key_backend, opener);
                     } else {
                         floem::reactive::Effect::batch(|| {
                             review.show_tab(crate::review::model::ItemTab::Code);
-                            drawer::show(state, key_backend, opener);
+                            drawer::show(state, key_backend, drawer::DrawerView::Files, opener);
                         });
                     }
                     return EventPropagation::Stop;
@@ -723,6 +736,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 // A file with no editor, a picture or one too big to show,
                 // has nowhere to go.
                 let boxed = state.search_focused.get()
+                    || review.search.focused.get()
                     || review.review_open.get()
                     || review.find_focused.get();
                 use crate::review::model::Paging;
@@ -752,7 +766,9 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         return EventPropagation::Stop;
                     }
                 }
+                let find_in_file = keymap::pressed(Action::Find, key, in_box);
                 let typing = state.search_focused.get()
+                    || (review.search.focused.get() && !find_in_file)
                     || review.composer_focused.get()
                     || review.review_open.get();
                 // The find bar's keys, from the page and from the bar alike:
@@ -784,7 +800,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 };
                 if let Some(pane) = finding {
                     let pressed = |action| keymap::pressed(action, key, in_box);
-                    if pressed(Action::Find) {
+                    if find_in_file {
                         crate::review::find::open(review, pane, true);
                         return EventPropagation::Stop;
                     }
@@ -796,22 +812,10 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                         crate::review::find::walk(review, pane, next);
                         return EventPropagation::Stop;
                     }
-                    if find_open {
-                        type Flag = fn(&mut crate::review::find::Options) -> &mut bool;
-                        let toggles: [(Action, Flag); 3] = [
-                            (Action::FindMatchCase, |o| &mut o.match_case),
-                            (Action::FindWholeWord, |o| &mut o.whole_word),
-                            (Action::FindRegex, |o| &mut o.regex),
-                        ];
-                        for (action, flag) in toggles {
-                            if pressed(action) {
-                                review.find_options.update(|o| {
-                                    let flag = flag(o);
-                                    *flag = !*flag;
-                                });
-                                return EventPropagation::Stop;
-                            }
-                        }
+                    if find_open
+                        && crate::review::find::toggle_option(review.find_options, key, in_box)
+                    {
+                        return EventPropagation::Stop;
                     }
                 }
                 // Ctrl-- goes back and Ctrl-Shift-- forward, as in VS Code:
@@ -1181,7 +1185,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 state.begin_close(review, navigation_id);
                 return EventPropagation::Stop;
             }
-            // Cmd-1 is the sidebar's search. With the drawer shut it opens
+            // With the sidebar shut, its search shortcut opens
             // the drawer, and the box takes the keyboard once it is built.
             if keymap::pressed(Action::FocusSearch, key, in_box) {
                 if state.sidebar_open.get() {
@@ -1443,6 +1447,7 @@ fn typing_key(
         && (state.search_focused.get_untracked()
             || review.composer_focused.get_untracked()
             || review.review_open.get_untracked()
+            || review.search.focused.get_untracked()
             || review.find_focused.get_untracked()
             || text_box_focused(cx, root))
 }
@@ -1995,7 +2000,7 @@ mod tests {
         harness.rebuild();
         assert!(!review.go_to.open.get(), "Cmd-P opened over new work");
         assert!(
-            !state.tree_shown(),
+            !state.drawer_shows(drawer::DrawerView::Files),
             "Cmd-Shift-B opened the tree under new work"
         );
         assert!(!review.find_open.get(), "Cmd-F opened under new work");
@@ -2158,6 +2163,147 @@ mod tests {
     }
 
     #[test]
+    fn find_in_files_opens_from_conversation_and_keeps_typing_in_the_drawer() {
+        use crate::review::model::ItemTab;
+        use drawer::DrawerView;
+
+        let (mut harness, app, review) = window_and_state_with_a_file_open();
+        review.show_tab(ItemTab::Conversation);
+        let sidebar = app.search_box.get_untracked().unwrap();
+        sidebar.request_focus();
+        harness.rebuild();
+        let chord = OS_MOD | Modifiers::SHIFT;
+        press(&mut harness, Code::KeyF, "F", chord);
+        assert_eq!(review.tab.get(), ItemTab::Code);
+        assert!(app.drawer_shows(DrawerView::Search));
+        assert!(
+            review.search.focused.get(),
+            "the shortcut must focus the query"
+        );
+        press(&mut harness, Code::KeyA, "a", Modifiers::empty());
+        press(&mut harness, Code::Slash, "/", Modifiers::empty());
+        assert!(review.search.focused.get());
+        assert_eq!(review.search.query.get(), "a/");
+        assert!(review.composer.with(Option::is_none));
+        assert!(app.item_query.with(String::is_empty));
+
+        press(&mut harness, Code::KeyF, "F", chord);
+        harness.dispatch_event(key(
+            Code::Escape,
+            Key::Named(NamedKey::Escape),
+            Modifiers::empty(),
+        ));
+        harness.rebuild();
+        assert!(!app.drawer_open.get());
+        assert!(
+            app.search_focused.get(),
+            "Escape should return to the sidebar query"
+        );
+        press(&mut harness, Code::KeyF, "F", chord);
+        press(&mut harness, Code::KeyE, "E", chord);
+        assert!(app.drawer_shows(DrawerView::Files));
+        assert!(!review.search.focused.get());
+        let tile = named(harness.root_id(), "search tile")
+            .unwrap()
+            .get_visual_rect()
+            .center();
+        harness.click(tile.x, tile.y);
+        harness.rebuild();
+        assert!(app.drawer_shows(DrawerView::Search));
+        assert!(review.search.focused.get());
+    }
+
+    #[test]
+    fn find_in_the_open_file_works_from_repository_search() {
+        let (mut harness, app, review) = window_and_state_with_a_file_open();
+        press(&mut harness, Code::KeyF, "F", OS_MOD | Modifiers::SHIFT);
+        assert!(review.search.focused.get());
+        press(&mut harness, Code::KeyF, "f", OS_MOD);
+        assert!(review.find_focused.get());
+        assert!(app.drawer_shows(drawer::DrawerView::Search));
+    }
+
+    #[test]
+    fn find_in_files_releases_the_keyboard_when_its_input_goes_away() {
+        use crate::review::model::ItemTab;
+        use drawer::DrawerView;
+
+        let (mut harness, app, review) = window_and_state_with_a_file_open();
+        let chord = OS_MOD | Modifiers::SHIFT;
+        let tile = |h: &mut HeadlessHarness| {
+            let at = named(h.root_id(), "search tile")
+                .unwrap()
+                .get_visual_rect()
+                .center();
+            h.click(at.x, at.y);
+            h.rebuild();
+            h.paint();
+        };
+        let bare_shortcut = |h: &mut HeadlessHarness| {
+            press(h, Code::Slash, "/", Modifiers::empty());
+            assert!(
+                app.search_focused.get(),
+                "a bare / must still reach the window"
+            );
+        };
+
+        tile(&mut harness);
+        assert!(review.search.focused.get());
+        tile(&mut harness);
+        assert!(!app.drawer_open.get(), "the lit tile closes the drawer");
+        bare_shortcut(&mut harness);
+
+        tile(&mut harness);
+        press(&mut harness, Code::KeyE, "E", chord);
+        assert!(app.drawer_shows(DrawerView::Files));
+        bare_shortcut(&mut harness);
+
+        tile(&mut harness);
+        press(&mut harness, Code::Digit1, "1", OS_MOD);
+        assert_eq!(review.tab.get(), ItemTab::Conversation);
+        bare_shortcut(&mut harness);
+
+        let page = review.conversation_page.get().unwrap();
+        page.request_focus();
+        harness.rebuild();
+        press(&mut harness, Code::KeyF, "F", chord);
+        assert!(!page.is_valid(), "opening Code removed the original opener");
+        harness.dispatch_event(key(
+            Code::Escape,
+            Key::Named(NamedKey::Escape),
+            Modifiers::empty(),
+        ));
+        harness.rebuild();
+        assert!(!app.drawer_open.get());
+        bare_shortcut(&mut harness);
+    }
+
+    #[test]
+    fn find_in_files_selects_the_new_seed_in_an_existing_search_box() {
+        use floem::views::editor::core::cursor::CursorAffinity;
+        use floem::views::editor::core::selection::Selection;
+
+        let (mut harness, _, review) = window_and_state_with_a_file_open();
+        let chord = OS_MOD | Modifiers::SHIFT;
+        press(&mut harness, Code::KeyF, "F", chord);
+        press(&mut harness, Code::KeyX, "x", Modifiers::empty());
+        let doc = review.docs.get().unwrap().layout.head().clone();
+        let from = doc.doc.get().text.find("alpha").unwrap();
+        doc.content.unwrap().request_focus();
+        harness.rebuild();
+        doc.cursor
+            .update(|c| c.set_insert(Selection::region(from, from + 5, CursorAffinity::Backward)));
+        press(&mut harness, Code::KeyF, "F", chord);
+        assert_eq!(review.search.query.get(), "alpha");
+        press(&mut harness, Code::KeyZ, "z", Modifiers::empty());
+        assert_eq!(
+            review.search.query.get(),
+            "z",
+            "typing must replace the entire seed"
+        );
+    }
+
+    #[test]
     fn toolbar_shows_current_bindings_inline_after_a_modifier_hold() {
         let _keymap = keymap::install(keymap::with_bindings("worktrees = 'alt+x'\nbrowse = []"));
         let (mut harness, app, _) = window_and_state_with_a_file_open();
@@ -2214,6 +2360,7 @@ mod tests {
         for (control, action) in [
             ("drawer toggle", Action::ToggleSidebar),
             ("files tile", Action::ToggleFiles),
+            ("search tile", Action::FindInFiles),
             ("new work", Action::NewWork),
             ("back tip", Action::HistoryBack),
             ("forward tip", Action::HistoryForward),

@@ -18,6 +18,10 @@ tracing.workspace = true
 jiff.workspace = true
 imara-diff = "0.1"
 ignore = "0.4"
+regex = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 rcgen = "0.13"

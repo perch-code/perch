@@ -774,7 +774,7 @@ when you’re writing a comment.
 Settings flags shortcuts that compete in the same place. Some can share a key.
 For example, `super+g` adds a suggestion while composing a line comment and
 finds the next match in the editor. Window actions such as **New Work**,
-**Close**, **Go to File**, and **Toggle Files**, and the **Item** shortcuts
+**Close**, **Go to File**, **Find in Files**, and **Toggle Files**, and the **Item** shortcuts
 such as **Show Conversation** (`super+1`) and **Show Code** (`super+2`), also
 work inside a message box or any other text field and take priority there.
 
@@ -800,8 +800,8 @@ you want several bindings for one action.
 
 Hold Command on macOS or Ctrl on Linux to see shortcuts on the sidebar and view
 tabs and on toolbar buttons. Narrow toolbars hide hints when space is tight.
-Custom shortcuts take priority over the default Inbox, Worktrees, and Browse
-keys.
+Custom shortcuts take priority over the default Inbox, Worktrees, Browse, and
+Find in Files keys.
 
 ### Default shortcuts by view
 
@@ -827,7 +827,7 @@ The tables use the same groups and action IDs as Settings.
 | Action | Default | What it does |
 |---|---|---|
 | `toggle_sidebar` | `super+b` | Shows or hides the sidebar. In the composer, this shortcut formats text as bold. |
-| `focus_search` | `super+shift+f`, `/` | Opens the sidebar and focuses its search box |
+| `focus_search` | `/` | Opens the sidebar and focuses its search box |
 | `inbox` | `ctrl+1` (macOS), `alt+1` (other) | Shows the Inbox, opening the sidebar if needed |
 | `worktrees` | `ctrl+2` (macOS), `alt+2` (other) | Shows Worktrees, opening the sidebar if needed |
 | `browse` | `ctrl+3` (macOS), `alt+3` (other) | Shows Browse, opening the sidebar if needed |
@@ -886,6 +886,7 @@ The tables use the same groups and action IDs as Settings.
 | Action | Default | What it does |
 |---|---|---|
 | `find` | `super+f` | Opens the find bar on the code or Conversation |
+| `find_in_files` | `super+shift+f` | Searches file contents in the open repository |
 | `find_next` | `super+g` | Goes to the next match |
 | `find_previous` | `super+shift+g` | Goes to the match before |
 | `find_match_case` | `alt+super+c` | Turns match case on or off, while the bar is up |
@@ -1779,6 +1780,17 @@ Place the cursor on a name to highlight its other uses in the file.
 If navigation does nothing, check the language server in the status bar. **Go to
 Definition** offers to install a missing server or **Trust and start** a server
 waiting for your approval.
+
+Press `Cmd-Shift-F` on macOS or `Ctrl-Shift-F` on Linux to search file
+contents in the open repository. You can also click the search button beside
+the file tree button. Matches appear in the right drawer, grouped by file.
+Click a match to open its line, or use Up and Down in the search box and
+press Enter. The drawer stays open while you visit results. For changed files,
+search uses the version shown in Code, including staged changes or a selected
+commit. For the rest of the checkout, it includes untracked files and respects
+ignore rules. Perch searches UTF-8 text files up to 2 MiB and shows up to 200
+matches per file and 2,000 overall. Use the case, whole-word, or regular
+expression buttons to narrow your search.
 
 Press `Cmd-F` to search the open file. Select text on one line first to search
 for that text. Use the buttons for case, whole words, or regular expressions.

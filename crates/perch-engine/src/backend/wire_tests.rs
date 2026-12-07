@@ -113,6 +113,15 @@ fn open_subject_sends_a_host_qualified_repository() {
 #[test]
 fn commands_cross_the_wire_whole() {
     for command in [
+        Command::SearchFiles {
+            token: 14,
+            navigation_id: 7,
+            query: "Hello?".into(),
+            options: perch_git::search::SearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+        },
         Command::WindowOpened,
         Command::Resync,
         Command::OpenItem {
@@ -204,6 +213,25 @@ fn events_cross_the_wire_whole() {
         panic!("not a file");
     };
     assert_eq!(back.path, path);
+
+    let result = round_trip(&Event::SearchResults {
+        navigation_id: 7,
+        token: 14,
+        results: Ok(perch_git::search::SearchResults {
+            files: vec![perch_git::search::SearchFile {
+                path: "dir/file".into(),
+                hits: vec![perch_git::search::SearchHit {
+                    line: 3,
+                    column: 4,
+                    before: "hey ".into(),
+                    matched: "Hello".into(),
+                    after: "!".into(),
+                }],
+            }],
+            truncated: false,
+        }),
+    });
+    assert!(result.for_one_window());
 
     let run = perch_core::RunRecord {
         id: "run".into(),

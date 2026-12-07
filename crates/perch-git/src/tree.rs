@@ -32,14 +32,9 @@ pub fn compare_entries(a: &TreeEntry, b: &TreeEntry) -> std::cmp::Ordering {
     compare_paths(&a.path, a.is_dir, &b.path, b.is_dir)
 }
 
-/// Walk a worktree, honouring `.gitignore` and skipping `.git`.
-///
-/// Returns entries sorted so a directory is immediately followed by its
-/// contents, which is the order a collapsible tree wants.
-pub fn list_tree(worktree: &Path, max_entries: usize) -> Result<Vec<TreeEntry>, Error> {
-    let mut paths: Vec<(String, bool)> = Vec::new();
-
-    let walker = ignore::WalkBuilder::new(worktree)
+pub(crate) fn worktree_walker(worktree: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(worktree);
+    builder
         .hidden(false)
         .git_ignore(true)
         // A worktree keeps its git metadata in a file rather than a
@@ -49,10 +44,18 @@ pub fn list_tree(worktree: &Path, max_entries: usize) -> Result<Vec<TreeEntry>, 
         .git_global(false)
         .git_exclude(true)
         .follow_links(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
+        .filter_entry(|e| e.file_name() != ".git");
+    builder
+}
 
-    for entry in walker {
+/// Walk a worktree, honouring `.gitignore` and skipping `.git`.
+///
+/// Returns entries sorted so a directory is immediately followed by its
+/// contents, which is the order a collapsible tree wants.
+pub fn list_tree(worktree: &Path, max_entries: usize) -> Result<Vec<TreeEntry>, Error> {
+    let mut paths: Vec<(String, bool)> = Vec::new();
+
+    for entry in worktree_walker(worktree).build() {
         let Ok(entry) = entry else { continue };
         let Ok(relative) = entry.path().strip_prefix(worktree) else {
             continue;

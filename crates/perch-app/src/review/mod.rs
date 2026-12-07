@@ -40,6 +40,7 @@ pub mod review_launch;
 pub mod review_menu;
 pub mod run_view;
 pub mod scope;
+pub mod search;
 pub mod start_work;
 pub mod sticky;
 pub mod styling;

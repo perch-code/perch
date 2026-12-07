@@ -1318,6 +1318,9 @@ pub struct ReviewState {
     /// metadata events must name this exact generation as well as the item
     /// and navigation request before they can update the view.
     pub scope_gen: RwSignal<Option<u64>>,
+    /// Navigation whose checkout the engine has finished installing. A kept
+    /// page can show its old files while the new navigation is still opening.
+    pub(crate) checkout_navigation: RwSignal<Option<u64>>,
     /// The commits over the base, newest first, for the scope menu.
     pub commits: RwSignal<Arc<Vec<Commit>>>,
     /// Whether the checkout has unstaged or staged work, for greying the
@@ -1744,6 +1747,8 @@ pub struct ReviewState {
     pub conversation_page: RwSignal<Option<floem::ViewId>>,
     /// Cmd-P's palette.
     pub go_to: crate::review::go_to::GoTo,
+    /// Find in Files in the Code drawer.
+    pub search: crate::review::search::Search,
     /// The list an `@` in a composer puts up.
     pub mentions: crate::review::mention::Mentions,
     /// The files each item has had on screen, by item, the most recent
@@ -1975,6 +1980,7 @@ impl ReviewState {
             as_preview: RwSignal::new(HashSet::new()),
             scope: RwSignal::new(Scope::Branch),
             scope_gen: RwSignal::new(None),
+            checkout_navigation: RwSignal::new(None),
             commits: RwSignal::new(Arc::new(Vec::new())),
             dirty: RwSignal::new(Dirt::default()),
             since_head: RwSignal::new(None),
@@ -2114,6 +2120,7 @@ impl ReviewState {
             conversation_find_error: RwSignal::new(None),
             conversation_page: RwSignal::new(None),
             go_to: crate::review::go_to::GoTo::new(),
+            search: crate::review::search::Search::new(),
             mentions: crate::review::mention::Mentions::new(),
             recent_files: RwSignal::new(HashMap::new()),
             pending_jump: RwSignal::new(None),
@@ -2225,6 +2232,7 @@ impl ReviewState {
         self.tab.set(ItemTab::Conversation);
         self.scope.set(Scope::Branch);
         self.scope_gen.set(None);
+        self.checkout_navigation.set(None);
         self.commits.set(Arc::new(Vec::new()));
         self.dirty.set(Dirt::default());
         self.since_head.set(None);
@@ -2342,6 +2350,7 @@ impl ReviewState {
         self.conversation_find_open.set(false);
         // Cmd-P's palette goes too; what each item had open stays.
         self.go_to.reset();
+        self.search.reset();
         // And an `@`'s list, with the people GitHub found in the item's
         // repository.
         self.mentions.reset();
@@ -2395,6 +2404,14 @@ impl ReviewState {
                     findings: self.historical_findings.get_untracked(),
                 }));
         }
+    }
+
+    /// The engine can answer file queries once the selection has settled.
+    pub(crate) fn confirmed_checkout(&self) -> Option<u64> {
+        if self.historical_review_rollback.with(Option::is_some) {
+            return None;
+        }
+        self.checkout_navigation.get()
     }
 
     /// The selected request is now the stable baseline for any later switch.

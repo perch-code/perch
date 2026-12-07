@@ -83,7 +83,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// 28: inbox rows carry their pin time and accept a pin command.
 /// 29: participant lookups distinguish issues and change requests with the same number.
 /// Reference searches and open-item results carry the forge-specific reference namespace.
-pub const PROTOCOL: u32 = 29;
+/// 30: Find in Files requests and results for a window's current checkout.
+pub const PROTOCOL: u32 = 30;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

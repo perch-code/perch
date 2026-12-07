@@ -106,14 +106,7 @@ impl Pane {
     }
 }
 
-/// How the query is read: as itself or as a regular expression, and with
-/// or without regard to case and to the word around a match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Options {
-    pub match_case: bool,
-    pub whole_word: bool,
-    pub regex: bool,
-}
+pub use perch_git::search::{line_matches, pattern, SearchOptions as Options};
 
 // ---------------------------------------------------------------------
 // Matching
@@ -142,93 +135,6 @@ pub fn matches(text: &str, query: &str, options: Options) -> Result<Vec<Match>, 
         }
     }
     Ok(found)
-}
-
-/// The query as `options` read it, ready to match: `None` for a query
-/// that is nothing, and the error in a line for a regular expression
-/// that does not parse.
-pub fn pattern(query: &str, options: Options) -> Result<Option<regex::Regex>, String> {
-    if query.is_empty() {
-        return Ok(None);
-    }
-    let pattern = if options.regex {
-        query.to_string()
-    } else {
-        regex::escape(query)
-    };
-    regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!options.match_case)
-        .build()
-        .map(Some)
-        .map_err(|e| describe(&e))
-}
-
-/// Every match of `regex` along one line, as byte columns, the end
-/// exclusive.
-pub fn line_matches(regex: &regex::Regex, line: &str, whole_word: bool) -> Vec<(usize, usize)> {
-    let mut found = Vec::new();
-    let mut at = 0usize;
-    while at <= line.len() {
-        let Some(m) = regex.find_at(line, at) else {
-            break;
-        };
-        let (start, end) = (m.start(), m.end());
-        let whole = !whole_word || is_whole_word(line, start, end);
-        if start < end && whole {
-            found.push((start, end));
-            at = end;
-        } else {
-            // Past the first character of what was found, so that a
-            // match ruled out for the word around it, or one of no
-            // length, does not hide one starting a character on.
-            at = next_char(line, start);
-        }
-    }
-    found
-}
-
-/// Whether the text around a match makes it a word of its own, by VS
-/// Code's reading: on each side, the character beyond the match is not
-/// one of a word, or the match's own character on that side is not, so
-/// that a query of punctuation is whole against the letters beside it.
-fn is_whole_word(line: &str, start: usize, end: usize) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let before = line[..start].chars().next_back();
-    let first = line[start..end].chars().next();
-    let after = line[end..].chars().next();
-    let last = line[start..end].chars().next_back();
-    let left = before.is_none_or(|c| !word(c)) || first.is_some_and(|c| !word(c));
-    let right = after.is_none_or(|c| !word(c)) || last.is_some_and(|c| !word(c));
-    left && right
-}
-
-/// The byte offset of the character after the one at `at`, or past the
-/// end of the line for the last.
-fn next_char(line: &str, at: usize) -> usize {
-    line[at..]
-        .chars()
-        .next()
-        .map(|c| at + c.len_utf8())
-        .unwrap_or(line.len() + 1)
-}
-
-/// A regular expression's parse error in a line: the regex crate's
-/// message is the pattern drawn with a caret under the fault and the
-/// reason on the last line, and the reason is what fits in the bar.
-fn describe(error: &regex::Error) -> String {
-    let text = error.to_string();
-    let reason = text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().trim_start_matches("error: "))
-        .unwrap_or("invalid regular expression");
-    let mut chars = reason.chars();
-    let first = chars
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default();
-    first + chars.as_str()
 }
 
 /// The match to go to from a place in the file, a display line and a
@@ -481,7 +387,7 @@ pub fn walk(state: ReviewState, pane: Pane, forward: bool) {
 /// over. floem's box selects its text on a focus that came by Tab, and
 /// not on one asked for, so Select All is sent after the focus: both are
 /// messages, taken in order, and the key finds the box focused.
-fn take_keyboard(id: floem::ViewId) {
+pub(super) fn take_keyboard(id: floem::ViewId) {
     id.request_focus();
     id.route_event(
         Event::Key(KeyboardEvent {
@@ -585,7 +491,7 @@ fn caret_in_head(live: &LiveDoc, end: bool) -> Option<(usize, usize)> {
 
 /// What Cmd-F looks for: the active editor's selection, when there is one
 /// and it is on one line, or else the word the caret is on.
-fn seed(state: ReviewState) -> Option<String> {
+pub(super) fn seed(state: ReviewState) -> Option<String> {
     let live = active_live(state)?;
     let (lo, hi) = selection(&live)?;
     live.doc.try_with_untracked(|d| {
@@ -804,9 +710,43 @@ fn query_box(state: ReviewState) -> impl IntoView {
             }
         });
 
-    let toggles = Stack::horizontal((
+    let toggles = option_tiles(state.find_options, state.find_box)
+        .style(|s| s.position(Position::Absolute).inset_right(3.0));
+    Stack::horizontal((input, toggles)).style(|s| s.items_center().position(Position::Relative))
+}
+
+/// Both find boxes use the same options and shortcuts.
+pub(crate) fn toggle_option(
+    options: floem::reactive::RwSignal<Options>,
+    key: &KeyboardEvent,
+    in_box: bool,
+) -> bool {
+    use crate::keymap::{pressed, Action};
+    type Flag = fn(&mut Options) -> &mut bool;
+    let toggles: [(Action, Flag); 3] = [
+        (Action::FindMatchCase, |o| &mut o.match_case),
+        (Action::FindWholeWord, |o| &mut o.whole_word),
+        (Action::FindRegex, |o| &mut o.regex),
+    ];
+    for (action, flag) in toggles {
+        if pressed(action, key, in_box) {
+            options.update(|o| {
+                let flag = flag(o);
+                *flag = !*flag;
+            });
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn option_tiles(
+    options: floem::reactive::RwSignal<Options>,
+    text_box: floem::reactive::RwSignal<Option<floem::ViewId>>,
+) -> impl IntoView {
+    Stack::horizontal((
         toggle_tile(
-            state,
+            (options, text_box),
             "Aa",
             Face::Text,
             "Match case",
@@ -815,7 +755,7 @@ fn query_box(state: ReviewState) -> impl IntoView {
             |o| &mut o.match_case,
         ),
         toggle_tile(
-            state,
+            (options, text_box),
             "ab",
             Face::Underlined,
             "Match whole word",
@@ -824,7 +764,7 @@ fn query_box(state: ReviewState) -> impl IntoView {
             |o| &mut o.whole_word,
         ),
         toggle_tile(
-            state,
+            (options, text_box),
             ".*",
             Face::Code,
             "Use regular expression",
@@ -833,13 +773,7 @@ fn query_box(state: ReviewState) -> impl IntoView {
             |o| &mut o.regex,
         ),
     ))
-    .style(|s| {
-        s.position(Position::Absolute)
-            .inset_right(3.0)
-            .items_center()
-            .gap(2.0)
-    });
-    Stack::horizontal((input, toggles)).style(|s| s.items_center().position(Position::Relative))
+    .style(|s| s.items_center().gap(2.0))
 }
 
 /// How a toggle's letters are set: the UI font, the UI font with a rule
@@ -854,7 +788,10 @@ enum Face {
 /// One of the toggles: its letters in a tile, lit while `flag` is on,
 /// which a click flips.
 fn toggle_tile(
-    state: ReviewState,
+    (options, text_box): (
+        floem::reactive::RwSignal<Options>,
+        floem::reactive::RwSignal<Option<floem::ViewId>>,
+    ),
     letters: &'static str,
     face: Face,
     tip_text: &'static str,
@@ -863,7 +800,7 @@ fn toggle_tile(
     flag: fn(&mut Options) -> &mut bool,
 ) -> impl IntoView {
     let on = move || {
-        let mut options = state.find_options.get();
+        let mut options = options.get();
         *flag(&mut options)
     };
     let color = move || if on() { theme::fg() } else { theme::fg_muted() };
@@ -880,11 +817,13 @@ fn toggle_tile(
     });
     let tile = Container::new(label)
         .on_event_stop(el::Click, move |_, _| {
-            state.find_options.update(|o| {
+            options.update(|o| {
                 let flag = flag(o);
                 *flag = !*flag;
             });
-            keep_keyboard(state);
+            if let Some(id) = text_box.get_untracked() {
+                id.request_focus();
+            }
         })
         .debug_name(name)
         .style(move |s| {

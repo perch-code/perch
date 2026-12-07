@@ -461,14 +461,14 @@ pub struct AppState {
     /// Per-detail pagination state. Event pages are retained only for runs
     /// the reader has opened, and fetched from newest toward oldest.
     pub agent_run_events_pages: RwSignal<HashMap<String, HistoryPage>>,
-    /// Whether the reader asked for the tree in the drawer on the right.
-    /// Whether it shows is `tree_shown`: only on Code.
-    pub tree_open: RwSignal<bool>,
+    /// The right drawer keeps its contents while it slides shut.
+    pub drawer_view: RwSignal<crate::ui::drawer::DrawerView>,
+    pub drawer_open: RwSignal<bool>,
     /// How much of the drawer on the right is in the window while it
     /// slides open or shut, from 0 to 1. None at rest.
-    pub tree_slide: RwSignal<Option<f64>>,
+    pub drawer_slide: RwSignal<Option<f64>>,
     /// Counts its slides, so a slide stops when the next one starts.
-    pub tree_slide_run: RwSignal<u64>,
+    pub drawer_slide_run: RwSignal<u64>,
     /// How wide the drawer is. Dragged, so a signal rather than a constant;
     /// docked, it may be shown narrower than this to leave the main pane
     /// its minimum.
@@ -500,7 +500,7 @@ pub struct AppState {
     pub item_runs: RwSignal<HashMap<String, HistoryPage>>,
     pub pending_agent_navigation: RwSignal<Option<PendingAgentNavigation>>,
     pub agent_navigation_token: RwSignal<u64>,
-    expected_navigation_id: RwSignal<Option<u64>>,
+    pub(crate) expected_navigation_id: RwSignal<Option<u64>>,
     open_expectation: RwSignal<OpenExpectation>,
     /// What Start work leaves in the new branch's composer, by the
     /// navigation that opens the branch. Taken when that navigation lands.
@@ -691,9 +691,10 @@ impl AppState {
             description_rewrites: RwSignal::new(HashMap::new()),
             agent_run_events: RwSignal::new(HashMap::new()),
             agent_run_events_pages: RwSignal::new(HashMap::new()),
-            tree_open: RwSignal::new(false),
-            tree_slide: RwSignal::new(None),
-            tree_slide_run: RwSignal::new(0),
+            drawer_view: RwSignal::new(crate::ui::drawer::DrawerView::Files),
+            drawer_open: RwSignal::new(false),
+            drawer_slide: RwSignal::new(None),
+            drawer_slide_run: RwSignal::new(0),
             drawer_width: RwSignal::new(crate::theme::DRAWER_WIDTH),
             drawer_resizing: RwSignal::new(false),
             shortcut_hints: RwSignal::new(ShortcutHints::Hidden),
@@ -821,7 +822,8 @@ impl AppState {
         copy(self.now, data.now);
         copy(self.new_work.prefix, data.new_work.prefix);
         copy(self.item_filters, settings.item_filters);
-        copy(self.tree_open, settings.tree_open);
+        copy(self.drawer_view, settings.drawer_view);
+        copy(self.drawer_open, settings.drawer_open);
         copy(self.drawer_width, settings.drawer_width);
         copy(self.sidebar_open, settings.sidebar_open);
         copy(self.sidebar_width, settings.sidebar_width);
@@ -947,8 +949,13 @@ impl AppState {
                 }
             }
             "drawer.view" => {
-                self.tree_open
-                    .set(value.is_some_and(|value| crate::ui::drawer::saved_open(&value)));
+                let view = value
+                    .as_deref()
+                    .and_then(crate::ui::drawer::DrawerView::parse);
+                if let Some(view) = view {
+                    self.drawer_view.set(view);
+                }
+                self.drawer_open.set(view.is_some());
             }
             "drawer.width" => match value.map(|value| value.parse::<f64>()) {
                 Some(Ok(width)) => self.drawer_width.set(width.clamp(
@@ -1824,10 +1831,8 @@ impl AppState {
         self.drop_toasts(|kind| matches!(kind, ToastKind::AgentRun(id) if removed.contains(id)));
     }
 
-    /// Whether the open item has a tree to show: it is open, on Code, with
-    /// files. An item on its way has none, so the tree waits for Code.
-    /// Tracked.
-    pub fn tree_available(&self) -> bool {
+    /// The right drawer belongs to an open item’s Code tab.
+    pub fn drawer_available(&self) -> bool {
         self.review.get().is_some_and(|review| {
             review.is_open()
                 && review.tab.get() == crate::review::model::ItemTab::Code
@@ -1869,31 +1874,31 @@ impl AppState {
         self.show_sidebar(!self.sidebar_open.get_untracked());
     }
 
-    /// Whether the drawer shows the tree: asked for, and on Code. Asked
-    /// for on Conversation, or on an item with no files, the wish is kept
-    /// for when there is a tree to show. Tracked.
-    pub fn tree_shown(&self) -> bool {
-        self.tree_open.get() && self.tree_available()
+    pub fn drawer_shows(&self, view: crate::ui::drawer::DrawerView) -> bool {
+        self.drawer_open.get() && self.drawer_view.get() == view && self.drawer_available()
     }
 
     /// Whether the drawer on the right is in the tree: showing, or
     /// sliding shut. Tracked.
-    pub fn tree_present(&self) -> bool {
-        self.tree_available() && (self.tree_open.get() || self.tree_slide.get().is_some())
+    pub fn drawer_present(&self) -> bool {
+        self.drawer_available() && (self.drawer_open.get() || self.drawer_slide.get().is_some())
     }
 
     /// How much of the drawer on the right is in the window, from 0 to 1:
     /// where its slide has got to, or all or none of it at rest. Tracked.
-    pub fn tree_slid(&self) -> f64 {
-        let rest = if self.tree_open.get() { 1.0 } else { 0.0 };
-        self.tree_slide.get().unwrap_or(rest).clamp(0.0, 1.0)
+    pub fn drawer_slid(&self) -> f64 {
+        let rest = if self.drawer_open.get() { 1.0 } else { 0.0 };
+        self.drawer_slide.get().unwrap_or(rest).clamp(0.0, 1.0)
     }
 
-    /// Ask for the tree in the drawer on the right, or shut it, sliding
-    /// it there. Only the asking slides: a tree that comes and goes with
-    /// Code does so at once.
-    pub fn show_tree(&self, open: bool) {
-        slide_to(self.tree_open, self.tree_slide, self.tree_slide_run, open);
+    /// Opening or closing animates the drawer. Switching tabs hides it immediately.
+    pub fn show_drawer(&self, open: bool) {
+        slide_to(
+            self.drawer_open,
+            self.drawer_slide,
+            self.drawer_slide_run,
+            open,
+        );
     }
 
     pub fn active_agent_counts(&self) -> (usize, usize) {
@@ -2082,6 +2087,7 @@ impl AppState {
                     // Last, after every field the editor reads as it is
                     // built in place of the progress.
                     review.files_pending.set(None);
+                    review.checkout_navigation.set(Some(navigation_id));
                     return;
                 }
                 // The item's pane comes back unless it is the one open
@@ -2128,6 +2134,7 @@ impl AppState {
                 }
                 review.ready.set(true);
                 review.set_phase(Phase::Ready);
+                review.checkout_navigation.set(Some(navigation_id));
                 // Start work's branch opens with the issue in its composer,
                 // for the reader to send or edit.
                 let draft = self.start_work_draft.with_untracked(|d| {
@@ -2276,6 +2283,7 @@ impl AppState {
                 review.tree.set(tree);
                 review.home_refreshing.set(false);
                 review.home.set(Some(home));
+                review.checkout_navigation.set(Some(navigation_id));
                 let paths = match moved {
                     None => review
                         .files_reload
@@ -2580,6 +2588,7 @@ impl AppState {
                     }
                     review.tree.set(tree);
                     review.show_tab(ItemTab::Code);
+                    review.checkout_navigation.set(Some(request_id));
                 }
             }
             Event::HistoricalReviewFailed {
@@ -3664,6 +3673,15 @@ impl AppState {
                     notice,
                 });
             }
+            Event::SearchResults {
+                token,
+                navigation_id,
+                results,
+            } => {
+                if self.accepts_navigation(navigation_id) {
+                    review.search.apply(token, results);
+                }
+            }
             Event::LspReferences { token, locations } => {
                 review.finish_references(token, locations);
             }
@@ -4157,6 +4175,7 @@ impl AppState {
             | Event::CommitsReady { .. }
             | Event::ScopeReady { .. }
             | Event::ViewedReady { .. }
+            | Event::SearchResults { .. }
             | Event::LspReferences { .. } => {}
             // Reopening each window's item when connected again is the
             // window list's, which holds the handles.
@@ -9728,9 +9747,11 @@ mod tests {
         app.apply_with_review(event("wt", "selected", 6, "src/repeated.rs"), review);
         app.apply_with_review(event("other", "selected", 7, "src/other.rs"), review);
         assert_eq!(review.changed_files.get()[0].path, "src/current.rs");
+        assert_eq!(review.confirmed_checkout(), None);
 
         app.apply_with_review(event("wt", "selected", 7, "src/historical.rs"), review);
         assert_eq!(review.scope_gen.get(), Some(7));
+        assert_eq!(review.confirmed_checkout(), Some(7));
         assert_eq!(review.changed_files.get()[0].path, "src/historical.rs");
         assert_eq!(review.tree.get()[0].path, "src/historical.rs");
         assert_eq!(review.tab.get(), crate::review::model::ItemTab::Code);
@@ -9813,9 +9834,11 @@ mod tests {
         review.historical_review_request.set(Some(7));
         review.historical_findings.set(Some(Arc::new(Vec::new())));
         app.expect_item_navigation("wt", 7);
+        review.checkout_navigation.set(Some(7));
 
         app.begin_historical_review(review, historical_summary("selected"), 8);
         app.begin_historical_review(review, historical_summary("latest"), 9);
+        assert_eq!(review.confirmed_checkout(), None);
 
         app.apply_with_review(
             Event::HistoricalReviewFailed {
@@ -9855,6 +9878,7 @@ mod tests {
         assert_eq!(review.historical_review_request.get(), Some(7));
         assert!(review.historical_findings.with(Option::is_some));
         assert_eq!(app.expected_navigation_id.get(), Some(7));
+        assert_eq!(review.confirmed_checkout(), Some(7));
         assert_eq!(app.notice().as_deref(), Some("retained source missing"));
     }
 
@@ -10385,10 +10409,10 @@ mod tests {
     #[test]
     fn asking_for_the_tree_under_test_moves_it_at_once() {
         let state = AppState::new();
-        state.show_tree(true);
-        assert!(state.tree_open.get() && state.tree_slide.get().is_none());
-        assert_eq!(state.tree_slid(), 1.0);
-        state.show_tree(false);
-        assert_eq!(state.tree_slid(), 0.0);
+        state.show_drawer(true);
+        assert!(state.drawer_open.get() && state.drawer_slide.get().is_none());
+        assert_eq!(state.drawer_slid(), 1.0);
+        state.show_drawer(false);
+        assert_eq!(state.drawer_slid(), 0.0);
     }
 }

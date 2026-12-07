@@ -133,7 +133,14 @@ pub fn editor_pane(
         Effect::new(move |_| {
             if state.tree_wanted.get() {
                 state.tree_wanted.set(false);
-                crate::ui::drawer::show(app, &backend, None);
+                if !app.drawer_open.get_untracked() {
+                    crate::ui::drawer::show(
+                        app,
+                        &backend,
+                        crate::ui::drawer::DrawerView::Files,
+                        None,
+                    );
+                }
             }
         });
     }

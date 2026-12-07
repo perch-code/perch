@@ -368,6 +368,29 @@ async fn two_bridged_clients_share_a_served_engine_that_stops_cleanly() {
     .await;
     assert_eq!(opened.id, item.id);
 
+    a_window.search_files(42, "more".into(), Default::default());
+    wait(&a.events, |window, event| {
+        let Event::SearchResults {
+            navigation_id,
+            token,
+            results,
+        } = event
+        else {
+            return None;
+        };
+        assert_eq!(
+            (window, *navigation_id, *token),
+            (a_window.window(), navigation, 42)
+        );
+        let files = &results.as_ref().unwrap().files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "README.md");
+        let hit = &files[0].hits[0];
+        assert_eq!((hit.line, hit.column, hit.matched.as_str()), (0, 7, "more"));
+        Some(())
+    })
+    .await;
+
     // And goes, as an ssh session would, with the item open.
     let Client {
         mut bridge,

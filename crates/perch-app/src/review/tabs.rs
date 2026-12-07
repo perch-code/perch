@@ -520,6 +520,7 @@ fn tiles(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoVi
                 .gap(TILE_GAP)
                 .apply_if(!on_file(state), |s| s.hide())
         }),
+        search_tile(app, state, backend.clone()),
         tree_tile(app, backend),
     ))
     .style(|s| {
@@ -724,17 +725,43 @@ fn set_layout(app: AppState, state: ReviewState, layout: Layout) {
         .set(Some(("review.layout".into(), layout.name().into())));
 }
 
+fn search_tile(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
+    let active = move || app.drawer_shows(drawer::DrawerView::Search);
+    tip_with(
+        tile(
+            SidebarIcon::Search,
+            Some(Action::FindInFiles),
+            active,
+            move || {
+                if floem::reactive::Effect::untrack(active) {
+                    drawer::close(app, &backend, true);
+                } else {
+                    drawer::find_in_files(app, review, &backend, None);
+                }
+            },
+        )
+        .debug_name("search tile"),
+        move || {
+            if active() {
+                "Hide search".to_string()
+            } else {
+                keymap::tip("Find in files", Action::FindInFiles)
+            }
+        },
+    )
+}
+
 /// The tree in the drawer on the right: filled while it shows, and a
 /// click shuts it; otherwise a click opens it. Nothing to give the
 /// keyboard back to afterwards: a tile is not a control it can rest on.
 fn tree_tile(app: AppState, backend: std::rc::Rc<Backend>) -> impl IntoView {
-    let active = move || app.tree_shown();
+    let active = move || app.drawer_shows(drawer::DrawerView::Files);
     tip_with(
         tile(
             SidebarIcon::Folder,
             Some(Action::ToggleFiles),
             active,
-            move || drawer::toggle(app, &backend, None),
+            move || drawer::toggle_files(app, &backend, None),
         )
         .debug_name("files tile"),
         move || {
@@ -816,7 +843,7 @@ mod tests {
         )]));
         harness.rebuild();
         harness.paint();
-        assert!(!app.tree_shown());
+        assert!(!app.drawer_shows(drawer::DrawerView::Files));
         let tabs = rect(&harness, "tab strip");
         assert_eq!(tabs.x1, 1400.0);
         let view = rect(&harness, "view tile");
@@ -831,7 +858,7 @@ mod tests {
         harness.click(files.center().x, files.center().y);
         harness.rebuild();
         harness.paint();
-        assert!(app.tree_shown());
+        assert!(app.drawer_shows(drawer::DrawerView::Files));
         let drawer = rect(&harness, "right-drawer");
         assert_eq!(drawer.x1, 1400.0);
         assert_eq!(drawer.width(), theme::DRAWER_WIDTH);
@@ -861,7 +888,7 @@ mod tests {
         state.show_tab(ItemTab::Conversation);
         harness.rebuild();
         harness.paint();
-        assert!(app.tree_open.get() && !app.tree_shown());
+        assert!(app.drawer_open.get() && !app.drawer_shows(drawer::DrawerView::Files));
         assert_eq!(rect(&harness, "right-drawer").width(), 0.0);
         state.show_tab(ItemTab::Code);
         harness.rebuild();
@@ -872,7 +899,7 @@ mod tests {
         harness.click(files.center().x, files.center().y);
         harness.rebuild();
         harness.paint();
-        assert!(!app.tree_open.get());
+        assert!(!app.drawer_open.get());
         assert!(named(harness.root_id(), "files-panel").is_none());
         assert_eq!(rect(&harness, "pane-body").x1, 1400.0);
         assert_eq!(state.tab.get(), ItemTab::Code);
@@ -880,11 +907,11 @@ mod tests {
         // Half way shut on a slide: the tree is still there at its full
         // width, half of it past the box, and the body has the half it
         // left.
-        app.tree_open.set(true);
+        app.drawer_open.set(true);
         harness.rebuild();
         let panel = named(harness.root_id(), "files-panel").expect("no tree");
-        app.tree_slide.set(Some(0.5));
-        app.tree_open.set(false);
+        app.drawer_slide.set(Some(0.5));
+        app.drawer_open.set(false);
         harness.rebuild();
         harness.paint();
         assert_eq!(
@@ -902,10 +929,10 @@ mod tests {
         );
 
         // There: the tree is gone. A slide cut off by Conversation is too.
-        app.tree_slide.set(None);
+        app.drawer_slide.set(None);
         harness.rebuild();
         assert!(named(harness.root_id(), "files-panel").is_none());
-        app.tree_slide.set(Some(0.5));
+        app.drawer_slide.set(Some(0.5));
         state.show_tab(ItemTab::Conversation);
         harness.rebuild();
         harness.paint();
@@ -919,11 +946,11 @@ mod tests {
     fn a_tree_stays_shut_on_an_issue_and_keeps_its_wish() {
         let (mut harness, app, state) = issue_harness();
         app.sidebar_open.set(false);
-        app.tree_open.set(true);
+        app.drawer_open.set(true);
         harness.rebuild();
         harness.paint();
-        assert!(!app.tree_available());
-        assert!(!app.tree_shown());
+        assert!(!app.drawer_available());
+        assert!(!app.drawer_shows(drawer::DrawerView::Files));
         assert_eq!(
             rect(&harness, "pane-body").x1,
             1400.0,
@@ -933,8 +960,8 @@ mod tests {
         state.begin("Reading the issue");
         harness.rebuild();
         harness.paint();
-        assert!(!app.tree_available(), "an item on its way has no tree");
-        assert!(app.tree_open.get() && !app.tree_shown());
+        assert!(!app.drawer_available(), "an item on its way has no tree");
+        assert!(app.drawer_open.get() && !app.drawer_shows(drawer::DrawerView::Files));
         assert_eq!(
             rect(&harness, "pane-body").x1,
             1400.0,

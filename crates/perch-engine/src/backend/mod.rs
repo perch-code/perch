@@ -22,6 +22,7 @@ use perch_core::{
     RunMode, RunOwner, RunPurpose, RunRecord, RunStatus, RunSummary, SubjectKind, TerminalReason,
     Thread, ThreadOrigin,
 };
+use perch_git::search::MAX_FILE_BYTES;
 use perch_git::{Preparer, ReviewSnapshotStore, Store};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
@@ -56,6 +57,7 @@ mod knowledge;
 pub(crate) mod open_pull;
 pub mod reviews;
 pub(crate) mod runs;
+mod search;
 mod settings;
 mod star;
 pub(crate) mod update;
@@ -382,6 +384,14 @@ pub enum Command {
     OpenFile {
         path: String,
         navigation_id: u64,
+    },
+    /// Search the checkout displayed by this window. An empty query cancels
+    /// its previous search without starting another walk.
+    SearchFiles {
+        navigation_id: u64,
+        token: u64,
+        query: String,
+        options: perch_git::search::SearchOptions,
     },
     /// Read and highlight a file outside the checkout, reached from a
     /// definition: a dependency's, or the standard library's. Whole, with
@@ -1175,6 +1185,11 @@ pub enum Event {
     GitHubPreview {
         key: String,
         answer: LinkPreviewAnswer,
+    },
+    SearchResults {
+        navigation_id: u64,
+        token: u64,
+        results: Result<perch_git::search::SearchResults, String>,
     },
     /// What came of reading a code snippet for a hovered code link.
     CodePreview {
@@ -2051,6 +2066,7 @@ impl Event {
                 | Event::IssueHome { .. }
                 | Event::FileLoaded { .. }
                 | Event::FileFailed { .. }
+                | Event::SearchResults { .. }
                 | Event::CodePreview { .. }
                 | Event::CommitsReady { .. }
                 | Event::ScopeReady { .. }
@@ -3789,6 +3805,21 @@ impl Backend {
         });
     }
 
+    pub fn search_files(
+        &self,
+        token: u64,
+        query: String,
+        options: perch_git::search::SearchOptions,
+    ) {
+        let navigation_id = self.navigations.current(self.window).unwrap_or(0);
+        let _ = self.commands.send(Command::SearchFiles {
+            navigation_id,
+            token,
+            query,
+            options,
+        });
+    }
+
     pub fn open_outside_file(&self, path: &str) {
         let navigation_id = self.navigations.current(self.window).unwrap_or(0);
         let _ = self.commands.send(Command::OpenOutsideFile {
@@ -5115,6 +5146,7 @@ async fn run(
         review_snapshots,
         navigation_requests: fencing.navigation.clone(),
         scope_requests: fencing.scopes.clone(),
+        search_generation: Default::default(),
         status_requests: Arc::default(),
         discussion_requests: Arc::default(),
         merge_attempts: Arc::default(),
@@ -6458,6 +6490,12 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 let ctx = ctx.clone();
                 tokio::spawn(async move { star::add(&ctx).await });
             }
+            Command::SearchFiles {
+                navigation_id,
+                token,
+                query,
+                options,
+            } => search::start(&ctx, navigation_id, token, query, options),
             Command::OpenFile {
                 path,
                 navigation_id,
@@ -7640,6 +7678,8 @@ struct Ctx {
     /// Latest requested diff scope, registered synchronously so concurrent
     /// Git reads cannot publish out of selection order.
     scope_requests: Arc<ScopeRequests>,
+    /// Rises on each Find in Files query, including a clear.
+    search_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Latest live checks/mergeability read for each item.
     status_requests: Arc<PullRequestStatusRequests>,
     /// Latest full discussion read for each item. Review mutations invalidate
@@ -10005,6 +10045,7 @@ impl Ctx {
             language_servers: view.language_servers.clone(),
             navigation_requests: view.navigation_requests.clone(),
             scope_requests: view.scope_requests.clone(),
+            search_generation: view.search_generation.clone(),
             review_navigation: view.review_navigation.clone(),
             window_key: view.window_key.clone(),
             events: self.events.for_window(view.window),
@@ -18005,9 +18046,6 @@ async fn start_work_on_pull(ctx: &Ctx, id: &str, navigation_id: u64) -> Result<S
     ctx.send_items();
     Ok(item.id)
 }
-
-/// A file larger than this opens as a notice rather than as text.
-const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// How many items' contexts a window keeps, as the view keeps their pages.
 const KEPT_CONTEXTS: usize = 8;
@@ -27353,6 +27391,7 @@ mod tests {
             review_snapshots: Arc::new(ReviewSnapshotStore::new(dir.join("store"))),
             navigation_requests: Arc::default(),
             scope_requests: Arc::default(),
+            search_generation: Default::default(),
             status_requests: Arc::default(),
             discussion_requests: Arc::default(),
             merge_attempts: Arc::default(),

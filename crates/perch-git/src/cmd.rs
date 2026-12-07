@@ -207,6 +207,15 @@ impl Git {
         stdout(self.command_for_run(cwd, args).await, timeout).await
     }
 
+    /// Read many revision/path pairs without starting a git process per file.
+    pub fn blob_reader(&self, cwd: &Path) -> BlobReader {
+        BlobReader {
+            git: self.clone(),
+            cwd: cwd.to_owned(),
+            process: None,
+        }
+    }
+
     /// Read the start of a potentially large textual result. Stop and reap git
     /// as soon as the byte budget is exhausted, even for a single long line.
     pub async fn run_preview<I, S>(
@@ -490,6 +499,96 @@ impl Git {
     }
 }
 
+/// A reusable `cat-file --batch` stream. Dropping the reader (including on
+/// cancellation) kills the child. Only one bounded blob is buffered at a time.
+pub struct BlobReader {
+    git: Git,
+    cwd: std::path::PathBuf,
+    process: Option<(
+        tokio::process::Child,
+        BufReader<tokio::process::ChildStdout>,
+    )>,
+}
+
+impl BlobReader {
+    /// The raw bytes of `spec` (e.g. `:0:<path>` for the index), or None if
+    /// it is missing, exceeds the limit or names something other than a blob.
+    pub async fn read(&mut self, spec: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+        // Batch records use newlines on every supported git version. Resolve a
+        // path containing one separately so it can be passed as an object id.
+        let resolved;
+        let spec = if spec.contains('\n') || spec.ends_with('\r') {
+            resolved = match self
+                .git
+                .run(
+                    Some(&self.cwd),
+                    ["rev-parse", "--verify", "--quiet", "--end-of-options", spec],
+                    Duration::from_secs(30),
+                )
+                .await
+            {
+                Ok(id) => id,
+                Err(Error::Git { status: 1, .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            resolved.trim_end()
+        } else {
+            spec
+        };
+        let (mut child, mut stdout) = match self.process.take() {
+            Some(process) => process,
+            None => {
+                let mut command = self.git.command(
+                    Some(&self.cwd),
+                    ["cat-file", "--batch=%(objecttype) %(objectsize)"],
+                );
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| Error::Spawn(e.to_string()))?;
+                let stdout = BufReader::new(child.stdout.take().expect("piped git stdout"));
+                (child, stdout)
+            }
+        };
+        let read = async {
+            let stdin = child.stdin.as_mut().expect("piped git stdin");
+            stdin.write_all(spec.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            let mut header = String::new();
+            if stdout.read_line(&mut header).await? == 0 {
+                return Err(std::io::Error::other(
+                    "git cat-file stopped before answering",
+                ));
+            }
+            let Some(size) = header
+                .strip_prefix("blob ")
+                .and_then(|size| size.trim_end().parse::<usize>().ok())
+                .filter(|size| *size <= max_bytes)
+            else {
+                // Drop the process without reading an oversized or non-blob
+                // body. The next blob gets a fresh stream.
+                return Ok(None);
+            };
+            let mut bytes = vec![0; size];
+            stdout.read_exact(&mut bytes).await?;
+            if stdout.read_u8().await? != b'\n' {
+                return Err(std::io::Error::other("invalid git cat-file record"));
+            }
+            Ok(Some(bytes))
+        };
+        let result = tokio::time::timeout(Duration::from_secs(30), read)
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|e| Error::Io(e.to_string()))?;
+        if result.is_some() {
+            self.process = Some((child, stdout));
+        }
+        Ok(result)
+    }
+}
+
 /// Run `command` to its end and return its stdout, failing on a timeout
 /// or a non-zero exit.
 async fn stdout(mut command: Command, timeout: Duration) -> Result<Vec<u8>, Error> {
@@ -547,6 +646,52 @@ fn parse_progress(line: &str) -> Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch_blob_reads_recover_after_skipped_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        let git = Git::plain();
+        let wait = Duration::from_secs(5);
+        git.run(Some(cwd), ["init", "-q"], wait).await.unwrap();
+        std::fs::write(cwd.join("small"), b"abcd").unwrap();
+        git.run(Some(cwd), ["add", "small"], wait).await.unwrap();
+        #[cfg(unix)]
+        let unusual_paths = ["two\nlines", "trailing\r", "1:notes.txt"];
+        #[cfg(unix)]
+        for path in unusual_paths {
+            std::fs::write(cwd.join(path), b"multi").unwrap();
+            git.run(Some(cwd), ["add", "--", path], wait).await.unwrap();
+        }
+        let mut reader = git.blob_reader(cwd);
+        assert_eq!(reader.read(":small", 3).await.unwrap(), None);
+        assert_eq!(reader.read(":missing", 4).await.unwrap(), None);
+        for _ in 0..2 {
+            assert_eq!(
+                reader.read(":small", 4).await.unwrap().as_deref(),
+                Some(b"abcd".as_slice())
+            );
+        }
+        #[cfg(unix)]
+        {
+            for path in unusual_paths {
+                let spec = crate::Rev::Index.blob_spec(path).unwrap();
+                assert_eq!(
+                    reader.read(&spec, 5).await.unwrap().as_deref(),
+                    Some(b"multi".as_slice()),
+                    "{path:?}"
+                );
+                assert_eq!(
+                    crate::read_side(&git, cwd, &crate::Rev::Index, path)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("multi"),
+                    "{path:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn status_diff_and_fetch_leave_the_inside_of_submodules_alone() {

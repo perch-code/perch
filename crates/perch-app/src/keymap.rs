@@ -181,7 +181,7 @@ actions! {
     SendFeedback { id: "send_feedback", title: "Send Feedback", group: General, context: Window, keys: [] },
 
     ToggleSidebar { id: "toggle_sidebar", title: "Toggle Sidebar", group: Sidebar, context: Window, keys: ["super+b"] },
-    FocusSearch { id: "focus_search", title: "Search the Sidebar", group: Sidebar, context: Window, keys: ["super+shift+f", "/"] },
+    FocusSearch { id: "focus_search", title: "Search the Sidebar", group: Sidebar, context: Window, keys: ["/"] },
     Inbox { id: "inbox", title: "Show Inbox", group: Sidebar, context: Window, keys: ["ctrl+1"], other_keys: ["alt+1"] },
     Worktrees { id: "worktrees", title: "Show Worktrees", group: Sidebar, context: Window, keys: ["ctrl+2"], other_keys: ["alt+2"] },
     Browse { id: "browse", title: "Show Browse", group: Sidebar, context: Window, keys: ["ctrl+3"], other_keys: ["alt+3"] },
@@ -224,6 +224,7 @@ actions! {
     CallHierarchy { id: "call_hierarchy", title: "Show Call Hierarchy", group: Code, context: Window, keys: ["alt+shift+h"] },
 
     Find { id: "find", title: "Find", group: Find, context: Window, keys: ["super+f"] },
+    FindInFiles { id: "find_in_files", title: "Find in Files", group: Find, context: Window, keys: ["super+shift+f"] },
     FindNext { id: "find_next", title: "Find Next", group: Find, context: Window, keys: ["super+g"] },
     FindPrevious { id: "find_previous", title: "Find Previous", group: Find, context: Window, keys: ["super+shift+g"] },
     FindMatchCase { id: "find_match_case", title: "Match Case", group: Find, context: Window, keys: ["alt+super+c"] },
@@ -292,6 +293,7 @@ impl Action {
                 | Action::PageUp
                 | Action::PageDown
                 | Action::GoToFile
+                | Action::FindInFiles
                 | Action::ToggleFiles
                 | Action::ToggleWrap
         )
@@ -370,6 +372,7 @@ impl Action {
             Action::FindReferences => "List where the symbol is used.",
             Action::CallHierarchy => "Show what calls the function, and what it calls.",
             Action::Find => "Find text in the code or the conversation.",
+            Action::FindInFiles => "Search the contents of files in the open repository.",
             Action::FindNext => "Go to the next match.",
             Action::FindPrevious => "Go to the match before.",
             Action::FindMatchCase => "Find with case, or without.",
@@ -476,10 +479,14 @@ impl Keymap {
             }
             overrides.push((action, keys));
         }
-        // The sidebar tabs gained defaults after these keys were available
-        // for custom shortcuts. Only take a default if the key is still free.
-        for tab in [Action::Inbox, Action::Worktrees, Action::Browse] {
-            keymap.bindings[tab.index()]
+        // These defaults arrived after readers could assign the keys themselves.
+        for action in [
+            Action::Inbox,
+            Action::Worktrees,
+            Action::Browse,
+            Action::FindInFiles,
+        ] {
+            keymap.bindings[action.index()]
                 .retain(|key| !overrides.iter().any(|(_, keys)| keys.contains(key)));
         }
         for (action, keys) in overrides {
@@ -765,13 +772,14 @@ mod tests {
         assert_eq!(one(Action::Pin), Shortcut::key(Code::KeyP));
         assert_eq!(
             keymap.keys(Action::FocusSearch),
-            &[
-                Shortcut {
-                    modifiers: os | Modifiers::SHIFT,
-                    code: Code::KeyF
-                },
-                Shortcut::key(Code::Slash)
-            ]
+            &[Shortcut::key(Code::Slash)]
+        );
+        assert_eq!(
+            one(Action::FindInFiles),
+            Shortcut {
+                modifiers: os | Modifiers::SHIFT,
+                code: Code::KeyF,
+            }
         );
         assert!(keymap.keys(Action::GoToTypeDefinition).is_empty());
         assert_eq!(keymap.label(Action::GoToTypeDefinition), None);
@@ -820,6 +828,14 @@ mod tests {
         // Two explicitly assigned keys still get the usual conflict report.
         let keymap = with_bindings(&format!("browse = '{browse}'\nfocus_search = '{browse}'"));
         assert_eq!(keymap.conflicts(Action::Browse), vec![Action::FocusSearch]);
+    }
+
+    #[test]
+    fn find_in_files_respects_an_existing_assignment_for_its_new_default() {
+        let map = with_bindings("focus_search = ['super+shift+f', '/']");
+        assert!(map.keys(Action::FindInFiles).is_empty());
+        assert!(map.matches(Action::FocusSearch, &press("super+shift+f"), false));
+        assert!(map.conflicts(Action::FocusSearch).is_empty());
     }
 
     #[test]
@@ -873,7 +889,7 @@ mod tests {
         // `/` searches, but not from a box.
         assert!(keymap.matches(Action::FocusSearch, &press("/"), false));
         assert!(!keymap.matches(Action::FocusSearch, &press("/"), true));
-        assert!(keymap.matches(Action::FocusSearch, &press("super+shift+f"), true));
+        assert!(keymap.matches(Action::FindInFiles, &press("super+shift+f"), true));
         assert!(!keymap.matches(Action::NextUnviewed, &press("shift+]"), true));
         // Keys that don't type are heard while typing.
         assert!(keymap.matches(Action::GoToDefinition, &press("f12"), true));

@@ -12,6 +12,7 @@ pub mod review_snapshot;
 pub mod sandbox;
 pub mod scan;
 pub mod scope;
+pub mod search;
 pub mod store;
 mod transport;
 pub mod tree;

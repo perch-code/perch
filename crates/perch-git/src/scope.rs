@@ -34,6 +34,18 @@ pub enum Rev {
     Worktree,
 }
 
+impl Rev {
+    /// The Git object naming this path. Specify index stage zero explicitly
+    /// because a filename can itself start with a stage prefix like `1:`.
+    pub fn blob_spec(&self, path: &str) -> Option<String> {
+        match self {
+            Self::Sha(sha) => Some(format!("{sha}:{path}")),
+            Self::Index => Some(format!(":0:{path}")),
+            Self::Worktree => None,
+        }
+    }
+}
+
 /// What the scope menu offers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Scope {
@@ -624,16 +636,12 @@ pub async fn read_side(
     rev: &Rev,
     path: &str,
 ) -> Result<Option<String>, Error> {
-    let spec = match rev {
-        Rev::Sha(sha) => format!("{sha}:{path}"),
-        Rev::Index => format!(":{path}"),
-        Rev::Worktree => {
-            return match worktree_blob(&worktree.join(path)).await {
-                Ok((bytes, _)) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(Error::Io(e.to_string())),
-            };
-        }
+    let Some(spec) = rev.blob_spec(path) else {
+        return match worktree_blob(&worktree.join(path)).await {
+            Ok((bytes, _)) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e.to_string())),
+        };
     };
 
     match git

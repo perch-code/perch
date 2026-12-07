@@ -147,6 +147,7 @@ pub(super) struct View {
     pub(super) language_servers: Servers,
     pub(super) navigation_requests: Arc<NavigationRequests>,
     pub(super) scope_requests: Arc<ScopeRequests>,
+    pub(super) search_generation: Arc<std::sync::atomic::AtomicU64>,
     pub(super) review_navigation: Arc<tokio::sync::Mutex<()>>,
     pub(super) window_key: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -163,6 +164,7 @@ impl View {
             language_servers: Default::default(),
             navigation_requests: Default::default(),
             scope_requests: Default::default(),
+            search_generation: Default::default(),
             review_navigation: Default::default(),
             // A window is made to be looked at.
             window_key: Arc::new(std::sync::atomic::AtomicBool::new(true)),

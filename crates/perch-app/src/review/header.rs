@@ -819,7 +819,7 @@ pub(crate) mod tests {
         assert!(rect(&harness, "item switch").width() > 0.0, "no switch");
 
         state.show_tab(ItemTab::Code);
-        app.tree_open.set(true);
+        app.drawer_open.set(true);
         harness.rebuild();
         harness.paint();
         assert!(named(harness.root_id(), "home-row").is_some());

@@ -1,4 +1,4 @@
-//! The drawer on the right: the open item's files, as a tree, on Code.
+//! The right drawer on Code shows the file tree or Find in Files.
 //!
 //! It is part of the main pane, under Code's tabs and beside the file,
 //! so opening it moves the body over rather than covering what is being
@@ -6,10 +6,8 @@
 //! body's edge instead. The body is keyed elsewhere, so the open file,
 //! its scroll and a composer survive the drawer opening and shutting.
 //!
-//! The tile at the right end of Code's tabs opens the tree, where Codex
-//! has its folder, and Cmd-Shift-B does from anywhere, going to Code
-//! first from Conversation. Both are toggles on Code. On Conversation the
-//! drawer is hidden, and comes back with Code.
+//! The folder and search buttons sit at the right of Code's file tabs.
+//! The drawer hides on Conversation and returns with Code.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -26,14 +24,27 @@ use crate::review::model::ReviewState;
 use crate::state::AppState;
 use crate::theme;
 
-/// The word `meta` keeps under `drawer.view` for an open tree. Anything
-/// else, `closed` or the `agents` or `walkthrough` an older Perch wrote,
-/// is a shut drawer.
-const OPEN: &str = "files";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawerView {
+    Files,
+    Search,
+}
 
-/// Whether the saved word is an open tree.
-pub fn saved_open(value: &str) -> bool {
-    value == OPEN
+impl DrawerView {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "files" => Some(Self::Files),
+            "search" => Some(Self::Search),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Search => "search",
+        }
+    }
 }
 
 /// Where the drawer goes, and how wide.
@@ -85,28 +96,50 @@ fn current_placement(state: AppState) -> Placement {
     )
 }
 
-/// Open the tree. `opener` is what to give the keyboard back to when it
-/// shuts; with none given, whatever was recorded when it opened stands.
-pub fn show(state: AppState, backend: &Backend, opener: Option<floem::ViewId>) {
+/// Remember which drawer to restore on launch, and where Escape returns focus.
+pub fn show(state: AppState, backend: &Backend, view: DrawerView, opener: Option<floem::ViewId>) {
     if let Some(opener) = opener {
         state.drawer_opener.set(Some(opener));
     }
-    state.show_tree(true);
-    backend.set_meta("drawer.view", OPEN);
+    if state.drawer_open.get_untracked() && state.drawer_view.get_untracked() == view {
+        return;
+    }
+    floem::reactive::Effect::batch(|| {
+        state.drawer_view.set(view);
+        state.show_drawer(true);
+    });
+    backend.set_meta("drawer.view", view.name());
 }
 
-/// A control's press: shut the tree when it shows, else open it.
-pub fn toggle(state: AppState, backend: &Backend, opener: Option<floem::ViewId>) {
-    if floem::reactive::Effect::untrack(|| state.tree_shown()) {
+pub fn toggle_files(state: AppState, backend: &Backend, opener: Option<floem::ViewId>) {
+    if floem::reactive::Effect::untrack(|| state.drawer_shows(DrawerView::Files)) {
         close(state, backend, true);
     } else {
-        show(state, backend, opener);
+        show(state, backend, DrawerView::Files, opener);
     }
+}
+
+/// From Conversation the shortcut takes the reader straight to the search box on Code.
+pub fn find_in_files(
+    state: AppState,
+    review: ReviewState,
+    backend: &Backend,
+    opener: Option<floem::ViewId>,
+) {
+    floem::reactive::Effect::batch(|| {
+        review.show_tab(crate::review::model::ItemTab::Code);
+        show(state, backend, DrawerView::Search, opener);
+    });
+    // The text input must receive the new query before its Select All event.
+    crate::review::search::focus(review);
 }
 
 /// Shut the drawer.
 pub fn close(state: AppState, backend: &Backend, restore_focus: bool) {
-    state.show_tree(false);
+    if let Some(review) = state.review.get_untracked() {
+        review.search.release_keyboard();
+    }
+    state.show_drawer(false);
     backend.set_meta("drawer.view", "closed");
     if restore_focus {
         restore_opener(state);
@@ -118,7 +151,7 @@ pub fn close(state: AppState, backend: &Backend, restore_focus: bool) {
 fn restore_opener(state: AppState) {
     let opener = state.drawer_opener.get_untracked();
     state.drawer_opener.set(None);
-    if let Some(opener) = opener {
+    if let Some(opener) = opener.filter(|id| id.is_valid() && !id.is_hidden()) {
         opener.request_focus();
     }
 }
@@ -133,18 +166,22 @@ fn restore_opener(state: AppState) {
 /// the tree keeps its width with the rest off the box's right, and the
 /// body follows the box's left edge.
 pub fn panel(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let present = Memo::new(move |_| state.tree_present());
+    let present = Memo::new(move |_| state.drawer_present());
     let placement = Memo::new(move |_| current_placement(state));
 
+    let contents = Memo::new(move |_| present.get().then(|| state.drawer_view.get()));
     let content_backend = backend.clone();
     let content = dyn_container(
-        move || present.get(),
-        move |present| {
-            if present {
+        move || contents.get(),
+        move |view| match view {
+            Some(DrawerView::Files) => {
                 crate::review::rail::drawer_view(state, review, content_backend.clone()).into_any()
-            } else {
-                Empty::new().into_any()
             }
+            Some(DrawerView::Search) => {
+                crate::review::search::drawer_view(state, review, content_backend.clone())
+                    .into_any()
+            }
+            None => Empty::new().into_any(),
         },
     )
     .style(|s| s.size_full().flex_col().min_width(0.0));
@@ -152,7 +189,7 @@ pub fn panel(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl
     Container::new(
         Stack::horizontal((resize_handle(state, backend), content)).style(move |s| {
             // Sliding, the width it has at rest: the box less its border.
-            match state.tree_slide.get() {
+            match state.drawer_slide.get() {
                 Some(_) => s
                     .height_full()
                     .flex_shrink(0.0_f32)
@@ -167,9 +204,9 @@ pub fn panel(state: AppState, review: ReviewState, backend: Rc<Backend>) -> impl
         }
         // Only mid-slide is the box narrower than the tree, and only
         // then does it clip: the resize handle hangs out of it at rest.
-        let sliding = state.tree_slide.get().is_some();
+        let sliding = state.drawer_slide.get().is_some();
         let placement = placement.get();
-        let width = placement.width() * state.tree_slid();
+        let width = placement.width() * state.drawer_slid();
         let s = s
             .height_full()
             .flex_shrink(0.0_f32)
@@ -373,13 +410,13 @@ mod tests {
         );
     }
 
-    /// The tree open is saved as `files`, as the drawer on it was. The
-    /// `agents` and `walkthrough` an older Perch saved are a shut drawer.
     #[test]
-    fn the_saved_word_is_an_open_tree_and_anything_else_is_shut() {
-        assert!(saved_open(OPEN));
-        for shut in ["closed", "agents", "walkthrough", ""] {
-            assert!(!saved_open(shut), "{shut} opened the drawer");
+    fn saved_drawer_views_round_trip_and_old_views_stay_closed() {
+        for view in [DrawerView::Files, DrawerView::Search] {
+            assert_eq!(DrawerView::parse(view.name()), Some(view));
+        }
+        for closed in ["closed", "agents", "walkthrough", ""] {
+            assert_eq!(DrawerView::parse(closed), None);
         }
     }
 }
