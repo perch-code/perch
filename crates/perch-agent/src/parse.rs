@@ -388,11 +388,17 @@ pub(crate) fn short_path(path: &str) -> String {
 }
 
 pub(crate) fn one_line(text: &str, max: usize) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
+    let line = text
+        .split([
+            '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ])
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
     if line.chars().count() <= max {
         line.to_string()
     } else {
-        let cut: String = line.chars().take(max - 1).collect();
+        let cut: String = line.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
     }
 }
@@ -525,6 +531,12 @@ mod tests {
         assert!(!s.contains('\n'));
         assert!(s.chars().count() <= 120);
         assert!(s.ends_with('…'));
+
+        assert_eq!(
+            summarize_tool_call("Bash", &json!({"command": "\n  cargo test\rsecond"})),
+            "Ran cargo test"
+        );
+        assert_eq!(one_line("\n  first\u{2028}second\rthird", 120), "first");
     }
 
     #[test]

@@ -1041,8 +1041,10 @@ fn reviewer(
             let run = run.get();
             match run
                 .latest_activity
-                .clone()
+                .as_deref()
                 .filter(|_| run.status.is_active())
+                .map(crate::review::run_view::single_line)
+                .filter(|activity| !activity.is_empty())
             {
                 Some(activity) => activity,
                 None => {

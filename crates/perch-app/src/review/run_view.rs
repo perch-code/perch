@@ -102,6 +102,26 @@ const VERBS: &[(&str, StepKind, &str, &str, bool)] = &[
     ),
 ];
 
+/// Collapse text meant for a single-line label onto its first non-empty
+/// line, marking hidden lines with an ellipsis.
+pub(crate) fn single_line(text: &str) -> String {
+    let mut lines = text
+        .split([
+            '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ])
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let more = lines.next().is_some();
+    if more && !first.ends_with('…') {
+        format!("{first}…")
+    } else {
+        first.to_string()
+    }
+}
+
 pub fn step_line(summary: &str) -> StepLine {
     let (nested, text) = match summary.strip_prefix("↳ ") {
         Some(rest) => (true, rest),
@@ -111,10 +131,11 @@ pub fn step_line(summary: &str) -> StepLine {
         let Some(arg) = text.strip_prefix(prefix) else {
             continue;
         };
+        let arg = single_line(arg);
         let (arg, counts) = if kind == StepKind::Edit {
-            split_counts(arg)
+            split_counts(&arg)
         } else {
-            (arg.to_string(), None)
+            (arg, None)
         };
         return StepLine {
             kind,
@@ -127,11 +148,12 @@ pub fn step_line(summary: &str) -> StepLine {
             nested,
         };
     }
+    let text = single_line(text);
     StepLine {
         kind: StepKind::Other,
-        verb: text.to_string(),
-        done: text.to_string(),
-        doing: text.to_string(),
+        verb: text.clone(),
+        done: text.clone(),
+        doing: text,
         arg: String::new(),
         path: false,
         counts: None,
@@ -183,7 +205,7 @@ pub fn doing_now(run: &RunRecord) -> (String, String, bool) {
             .as_deref()
             .and_then(|activity| activity.strip_prefix("Waiting "))
         {
-            Some(what) => ("Waiting".to_string(), what.to_string(), false),
+            Some(what) => ("Waiting".to_string(), single_line(what), false),
             None => word("Queued"),
         },
         RunStatus::Starting => word("Starting"),
@@ -1280,5 +1302,142 @@ mod tests {
             )];
         });
         check_bounds(&mut harness, "back to unmatched step");
+    }
+
+    /// Multiline step summaries — such as approval steps persisted before
+    /// approval commands were flattened — stay on one line inside their
+    /// header and step rows and never spill vertically over neighbouring rows.
+    #[test]
+    fn multiline_steps_stay_inside_their_rows_and_header() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+
+        let script = "BASE=$(git merge-base main HEAD)\necho \"=== DIFF STAT VS MERGE-BASE ($BASE) ===\"\ngit diff --stat $BASE\necho \"=== UNTRACKED FILES ===\"\nls -la .github/workflows/";
+
+        let asked = step_line(&format!("Asked: Run outside the sandbox: {script}"));
+        assert_eq!(
+            asked.doing,
+            "Asked: Run outside the sandbox: BASE=$(git merge-base main HEAD)…"
+        );
+        assert_eq!(asked.arg, "");
+
+        let ran = step_line(&format!("Ran \n  {script}"));
+        assert_eq!(ran.doing, "Running");
+        assert_eq!(ran.arg, "BASE=$(git merge-base main HEAD)…");
+
+        let trailing = step_line("Asked: Run outside the sandbox: git status\n");
+        assert_eq!(trailing.doing, "Asked: Run outside the sandbox: git status");
+
+        let unicode = step_line("Asked: Run outside the sandbox: first\u{2028}second\rthird");
+        assert_eq!(unicode.doing, "Asked: Run outside the sandbox: first…");
+
+        let queued = RunRecord {
+            status: RunStatus::Queued,
+            latest_activity: Some("Waiting for worktree\nextra line".into()),
+            ..RunRecord::default()
+        };
+        assert_eq!(
+            doing_now(&queued),
+            ("Waiting".into(), "for worktree…".into(), false)
+        );
+
+        let steps = vec![
+            step(&format!("Asked: Run outside the sandbox: {script}"), false),
+            step(
+                &format!("Allowed once: Run outside the sandbox: {script}"),
+                false,
+            ),
+            step(&format!("Ran {script}"), true),
+            step(&format!("Asked: Run outside the sandbox: {script}"), true),
+        ];
+
+        for width in [300.0, 800.0] {
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let run = RwSignal::new(RunRecord {
+                status: RunStatus::Running,
+                steps: steps.clone(),
+                ..RunRecord::default()
+            });
+            let live = Memo::new(move |_| run.get());
+            let view = Container::new(
+                Stack::vertical((
+                    run_header(app, Rc::new(Backend::detached()), live),
+                    tools_box(rows(ReviewState::new(), &steps, true)),
+                ))
+                .style(|s| s.flex_col().width_full().gap(4.0)),
+            )
+            .debug_name("page")
+            .style(move |s| s.width(width).height_full());
+            let mut harness = HeadlessHarness::new_with_size(root, view, width + 100.0, 400.0);
+            for _ in 0..2 {
+                harness.rebuild();
+                harness.paint();
+            }
+
+            fn check_inside(container: floem::ViewId, label: &str) {
+                let bounds = container.get_visual_rect_no_clip();
+                fn walk(id: floem::ViewId, bounds: floem::kurbo::Rect, label: &str) {
+                    let name = id.debug_name();
+                    if name.starts_with("Label: ") {
+                        assert!(
+                            !name.contains("\\n") && !name.contains("\\r"),
+                            "{label}: label rendered multiple lines: {name}"
+                        );
+                    }
+                    let rect = id.get_visual_rect_no_clip();
+                    assert!(
+                        rect.y0 >= bounds.y0 - 0.5 && rect.y1 <= bounds.y1 + 0.5,
+                        "{label}: descendant {name} spans y={}..{}, outside container y={}..{}",
+                        rect.y0,
+                        rect.y1,
+                        bounds.y0,
+                        bounds.y1
+                    );
+                    assert!(
+                        rect.x1 <= bounds.x1 + 0.5,
+                        "{label}: descendant {name} ends at x={}, past container x={}",
+                        rect.x1,
+                        bounds.x1
+                    );
+                    for child in id.children() {
+                        walk(child, bounds, label);
+                    }
+                }
+                walk(container, bounds, label);
+            }
+
+            let header =
+                crate::review::header::tests::named(harness.root_id(), "run-header").unwrap();
+            check_inside(header, &format!("run-header@{width}"));
+
+            let steps_box =
+                crate::review::header::tests::named(harness.root_id(), "run-steps").unwrap();
+            check_inside(steps_box, &format!("run-steps@{width}"));
+
+            fn find_all(id: floem::ViewId, name: &str, out: &mut Vec<floem::ViewId>) {
+                if id.debug_name().split_whitespace().any(|part| part == name) {
+                    out.push(id);
+                }
+                for child in id.children() {
+                    find_all(child, name, out);
+                }
+            }
+            let mut step_rows = Vec::new();
+            find_all(steps_box, "run-step", &mut step_rows);
+            assert_eq!(step_rows.len(), 4);
+            for (i, row) in step_rows.iter().enumerate() {
+                check_inside(*row, &format!("run-step[{i}]@{width}"));
+                if i > 0 {
+                    let prev = step_rows[i - 1].get_visual_rect_no_clip();
+                    let cur = row.get_visual_rect_no_clip();
+                    assert!(
+                        prev.y1 <= cur.y0 + 0.5,
+                        "run-step[{i}]@{width} overlaps previous row ({} > {})",
+                        prev.y1,
+                        cur.y0
+                    );
+                }
+            }
+        }
     }
 }

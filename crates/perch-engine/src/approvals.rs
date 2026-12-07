@@ -61,14 +61,57 @@ pub fn title(request: &ApprovalRequest) -> String {
     }
 }
 
+/// Maximum length of an approval's one-line summary or grant label.
+const MAX_LINE: usize = 200;
+
+/// Collapse `text` to its first non-empty line, bounded to `max`
+/// characters, with `…` when later lines or trailing characters are cut.
+fn collapse_line(text: &str, max: usize) -> String {
+    let mut lines = text
+        .split([
+            '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ])
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let more = lines.next().is_some();
+    let count = first.chars().count();
+    if count > max {
+        let cut: String = first.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    } else if more && !first.ends_with('…') {
+        if count >= max {
+            let cut: String = first.chars().take(max.saturating_sub(1)).collect();
+            format!("{cut}…")
+        } else {
+            format!("{first}…")
+        }
+    } else {
+        first.to_string()
+    }
+}
+
 /// The request in one line, for a step and a run's activity: the heading,
 /// and the command when that is what it is about.
 pub fn one_line(request: &ApprovalRequest) -> String {
-    match &request.kind {
-        ApprovalKind::Command => format!("Run outside the sandbox: {}", request.subject),
-        ApprovalKind::Tool { .. } => format!("{}: {}", title(request), request.subject),
-        _ => title(request),
-    }
+    let subject = collapse_line(&request.subject, MAX_LINE);
+    let line = match &request.kind {
+        ApprovalKind::Command if subject.is_empty() => "Run outside the sandbox".to_string(),
+        ApprovalKind::Command => format!("Run outside the sandbox: {subject}"),
+        ApprovalKind::Tool { name } => {
+            let heading = format!("Use {}", collapse_line(name, MAX_LINE));
+            if subject.is_empty() {
+                heading
+            } else {
+                format!("{heading}: {subject}")
+            }
+        }
+        ApprovalKind::Host => format!("Connect to {subject}"),
+        ApprovalKind::Edit => format!("Edit {subject}"),
+    };
+    collapse_line(&line, MAX_LINE)
 }
 
 /// Git subcommands that record the worktree in the repository, which the
@@ -199,18 +242,21 @@ pub fn always(request: &ApprovalRequest) -> (String, String) {
     match &request.kind {
         ApprovalKind::Host => (
             format!("network:{}", request.subject),
-            request.subject.clone(),
+            collapse_line(&request.subject, MAX_LINE),
         ),
         ApprovalKind::Command if is_git_write(&request.subject) => {
             ("commit".to_string(), "commit".to_string())
         }
         ApprovalKind::Command => (
             format!("command:{}", request.subject),
-            request.subject.clone(),
+            collapse_line(&request.subject, MAX_LINE),
         ),
         ApprovalKind::Edit => (
             format!("tool:Edit:{}", request.subject),
-            format!("edit {}", request.subject),
+            collapse_line(
+                &format!("edit {}", collapse_line(&request.subject, MAX_LINE)),
+                MAX_LINE,
+            ),
         ),
         ApprovalKind::Tool { name } => {
             let what = request
@@ -220,9 +266,16 @@ pub fn always(request: &ApprovalRequest) -> (String, String) {
             // A grant for the whole tool comes back named after the
             // tool, which would read "AskUserQuestion AskUserQuestion".
             let label = if what == *name {
-                name.clone()
+                collapse_line(name, MAX_LINE)
             } else {
-                format!("{name} {what}")
+                collapse_line(
+                    &format!(
+                        "{} {}",
+                        collapse_line(name, MAX_LINE),
+                        collapse_line(&what, MAX_LINE)
+                    ),
+                    MAX_LINE,
+                )
             };
             (format!("tool:{name}:{what}"), label)
         }
@@ -494,6 +547,66 @@ mod tests {
                 "AskUserQuestion".to_string()
             )
         );
+    }
+
+    #[test]
+    fn multiline_and_long_requests_flatten_to_one_line_while_keys_stay_exact() {
+        let script = "BASE=$(git merge-base main HEAD)\necho \"=== DIFF STAT VS MERGE-BASE ($BASE) ===\"\ngit diff --stat $BASE";
+        let cmd = request(ApprovalKind::Command, script);
+        assert_eq!(
+            one_line(&cmd),
+            "Run outside the sandbox: BASE=$(git merge-base main HEAD)…"
+        );
+        // The grant key still matches only the exact full command, while its
+        // display label stays on one line.
+        assert_eq!(
+            always(&cmd),
+            (
+                format!("command:{script}"),
+                "BASE=$(git merge-base main HEAD)…".to_string()
+            )
+        );
+        assert!(covering(&[grant(&format!("command:{script}"))], &cmd).is_some());
+        assert!(covering(
+            &[grant(&format!("command:{script}"))],
+            &request(ApprovalKind::Command, "BASE=$(git merge-base main HEAD)"),
+        )
+        .is_none());
+
+        let leading_blank = request(ApprovalKind::Command, "\n  git status --short\r\necho hi");
+        assert_eq!(
+            one_line(&leading_blank),
+            "Run outside the sandbox: git status --short…"
+        );
+
+        let trailing_newline = request(ApprovalKind::Command, "git status --short\n");
+        assert_eq!(
+            one_line(&trailing_newline),
+            "Run outside the sandbox: git status --short"
+        );
+
+        let unicode_break = request(ApprovalKind::Command, "first line\u{2028}second line");
+        assert_eq!(
+            one_line(&unicode_break),
+            "Run outside the sandbox: first line…"
+        );
+
+        let long = request(ApprovalKind::Command, &"x".repeat(300));
+        let line = one_line(&long);
+        assert!(!line.contains('\n'));
+        assert!(line.chars().count() <= MAX_LINE);
+        assert!(line.ends_with('…'));
+
+        let empty = request(ApprovalKind::Command, "  \n\t ");
+        assert_eq!(one_line(&empty), "Run outside the sandbox");
+
+        let tool = request(
+            ApprovalKind::Tool {
+                name: "RunScript".into(),
+            },
+            "step 1\nstep 2",
+        );
+        assert_eq!(one_line(&tool), "Use RunScript: step 1…");
     }
 
     #[test]

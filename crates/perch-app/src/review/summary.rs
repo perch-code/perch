@@ -3944,7 +3944,7 @@ const GRANTS_MENU_HEIGHT: f64 = 460.0;
 /// `approvals::always` makes it.
 fn grants_summary(grants: &[WorkGrantRecord]) -> String {
     if let [grant] = grants {
-        return grant.label.clone();
+        return crate::review::run_view::single_line(&grant.label);
     }
     // Commit, hosts, commands, edits, tools, then any other.
     let mut counts = [0usize; 6];
@@ -4028,9 +4028,10 @@ fn grants_menu(
         .max_height(GRANTS_MENU_HEIGHT);
     let menu = grants.iter().fold(menu, |menu, grant| {
         let (id, revoke) = (grant.id.clone(), revoke.clone());
-        menu.item(grant.label.clone(), move |item| {
-            item.removable(move || revoke(id.clone()))
-        })
+        menu.item(
+            crate::review::run_view::single_line(&grant.label),
+            move |item| item.removable(move || revoke(id.clone())),
+        )
     });
     menu.footer().item("Manage in Settings", move |item| {
         item.action(move || manage())
@@ -5218,6 +5219,10 @@ pub(crate) mod tests {
         assert_eq!(
             some(&[("command:cargo test --workspace", "cargo test --workspace")]),
             "cargo test --workspace"
+        );
+        assert_eq!(
+            some(&[("command:git status\necho hi", "git status\necho hi")]),
+            "git status…"
         );
         assert_eq!(
             some(&[("network:example.com", "example.com")]),

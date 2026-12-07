@@ -757,10 +757,12 @@ pub fn summarize(name: &str, args: &Value) -> String {
         .map(|p| short_path(&p))
     };
     let summary = match name {
-        "shell" => format!("Ran {}", field(&["command"]).unwrap_or_default()),
+        "shell" => format!("Ran {}", field(&["command"]).unwrap_or_default().trim()),
         "run_command" => format!(
             "Ran {}",
-            field(&["CommandLine", "Command"]).unwrap_or_default()
+            field(&["CommandLine", "Command"])
+                .unwrap_or_default()
+                .trim()
         ),
         "read" | "view_file" | "read_file" | "view_file_outline" | "view_code_item" => {
             format!("Read {}", path().unwrap_or_default())

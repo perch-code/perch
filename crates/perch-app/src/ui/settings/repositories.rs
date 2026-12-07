@@ -652,8 +652,8 @@ fn grant_line(backend: &Rc<Backend>, grant: WorkGrantRecord) -> impl IntoView {
     // A command is shown as it was typed.
     let code = grant.key.starts_with("command:");
     let (id, backend) = (grant.id, backend.clone());
-    let debug = format!("settings-revoke-grant:{}", grant.label);
-    let label = grant.label;
+    let label = crate::review::run_view::single_line(&grant.label);
+    let debug = format!("settings-revoke-grant:{label}");
     Stack::horizontal((
         Label::derived(move || label.clone()).style(move |s| {
             s.font_size(if code {
