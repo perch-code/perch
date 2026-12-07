@@ -1,6 +1,6 @@
 //! Back and Forward, as VS Code has them: through the places the window
-//! has shown, across items, Conversation and Code, and the files and
-//! lines in them. `Ctrl--` and `Ctrl-Shift--`, the mouse's back and
+//! has shown, across items, Conversation and Code, the files and lines in
+//! them, and the new-work view. `Ctrl--` and `Ctrl-Shift--`, the mouse's back and
 //! forward buttons, and the arrows in the bar. The history itself is the
 //! review's (`review::model::History`); what is here is the part that
 //! opens another item, which takes the backend.
@@ -13,7 +13,7 @@ use floem::views::{Container, Decorators, Stack};
 use crate::backend::Backend;
 use crate::icons::{self, SidebarIcon};
 use crate::keymap::{self, Action};
-use crate::review::model::{ReviewState, HISTORY_CAP};
+use crate::review::model::{ReviewState, Spot, HISTORY_CAP};
 use crate::state::AppState;
 use crate::theme;
 
@@ -24,6 +24,10 @@ pub fn travel(state: AppState, review: ReviewState, backend: &Rc<Backend>, back:
         let Some(place) = review.travel(back) else {
             return;
         };
+        if place.spot == Spot::NewWork {
+            review.travel_to_new_work(|| super::new_work::open(state, backend));
+            return;
+        }
         let Some(item) = place.item.as_deref().and_then(|id| state.item(id)) else {
             continue;
         };
@@ -45,13 +49,11 @@ pub fn buttons(state: AppState, review: ReviewState, backend: Rc<Backend>) -> im
 
 fn arrow(state: AppState, review: ReviewState, backend: Rc<Backend>, back: bool) -> impl IntoView {
     let can = move || {
-        review.history.with(|h| {
-            if back {
-                h.can_go_back()
-            } else {
-                h.can_go_forward()
-            }
-        })
+        if back {
+            review.can_go_back()
+        } else {
+            review.history.with(|h| h.can_go_forward())
+        }
     };
     let (glyph, action) = if back {
         (SidebarIcon::Back, Action::HistoryBack)

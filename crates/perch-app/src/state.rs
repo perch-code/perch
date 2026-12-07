@@ -4189,8 +4189,9 @@ impl AppState {
     pub fn begin_review(&self, review: crate::review::model::ReviewState, message: &str) {
         self.pending_restore.set(None);
         self.drop_trust_offers(None);
-        self.new_work.open.set(false);
+        // Begun under new work, so Back from what opens comes to it.
         review.begin(message);
+        self.new_work.open.set(false);
     }
 
     /// Open a known item. Its id is installed before the asynchronous work so
@@ -4204,8 +4205,9 @@ impl AppState {
     ) {
         self.expect_item_navigation(item_id, navigation_id);
         self.open_item.set(Some(item_id.to_string()));
-        self.new_work.open.set(false);
+        // Begun under new work, so Back from the item comes to it.
         review.begin_item(item_id, message);
+        self.new_work.open.set(false);
     }
 
     /// The progress card, over the open review or the empty main area, for
@@ -4218,10 +4220,11 @@ impl AppState {
         self.agent_archived_owner.set(None);
         self.open_expectation.set(OpenExpectation::Any);
         self.open_item.set(None);
-        self.new_work.open.set(false);
+        // Begun under new work, so Back from what opens comes to it.
         if let Some(review) = self.review.get_untracked() {
             review.begin(message);
         }
+        self.new_work.open.set(false);
         // With no connection to the engine's host, the ask was refused.
         let down = self.link.with_untracked(|link| match link {
             Some(crate::backend::EngineLink::Down { host, .. }) => Some(host.clone()),
@@ -6635,6 +6638,294 @@ mod tests {
         app.apply_with_review(review_ready("c", 85), review);
         assert!(!review.history.with(|h| h.can_go_forward()));
         assert_eq!(review.tab.get(), ItemTab::Conversation, "c's own pane");
+    }
+
+    /// New work is a place: Back from it shuts it, over the place it
+    /// covered, Forward opens it again, and Back from an item opened
+    /// from it comes back to it before the item it covered.
+    #[test]
+    fn new_work_is_a_step_back_and_forward() {
+        use crate::review::model::{ItemTab, Spot};
+        let backend = crate::backend::Backend::detached();
+        let app = AppState::new();
+        let review = ReviewState::new().with_forges(app);
+        app.review.set(Some(review));
+        app.begin_item_review(review, "Open", "a", 81);
+        app.apply_with_review(review_ready("a", 81), review);
+        review.show_tab(ItemTab::Code);
+        review.open_tab("src/x.rs");
+        let on_a = review.current_place().expect("a place on a");
+        let before = review.history.get_untracked();
+
+        // Cmd-N: the place it covers is a step back.
+        crate::ui::new_work::open(app, &backend);
+        assert!(app.new_work.open.get_untracked());
+        assert_eq!(review.current_place().map(|p| p.spot), Some(Spot::NewWork));
+        // Cmd-N again, over itself, is no step.
+        let covering = review.history.get_untracked();
+        crate::ui::new_work::open(app, &backend);
+        assert_eq!(review.history.get_untracked(), covering);
+
+        // Back shuts it, on a where it was, with no step on a taken.
+        assert_eq!(review.travel(true), None);
+        assert!(!app.new_work.open.get_untracked(), "new work is still up");
+        assert_eq!(review.current_place(), Some(on_a.clone()));
+        assert_eq!(review.active.get_untracked().as_deref(), Some("src/x.rs"));
+        assert_eq!(review.tab.get_untracked(), ItemTab::Code);
+
+        // Forward opens it again.
+        let place = review.travel(false).expect("new work ahead");
+        assert_eq!(place.spot, Spot::NewWork);
+        review.travel_to_new_work(|| crate::ui::new_work::open(app, &backend));
+        assert!(app.new_work.open.get_untracked());
+        assert!(!review.history.with_untracked(|h| h.can_go_forward()));
+
+        // An item opened from it: Back comes to new work, over b.
+        app.begin_item_review(review, "Open", "b", 82);
+        app.apply_with_review(review_ready("b", 82), review);
+        assert!(!app.new_work.open.get_untracked());
+        let on_b = review.current_place().expect("a place on b");
+        let place = review.travel(true).expect("new work behind");
+        assert_eq!(place.spot, Spot::NewWork);
+        review.travel_to_new_work(|| crate::ui::new_work::open(app, &backend));
+        assert!(app.new_work.open.get_untracked());
+        assert!(review.is_item("b"), "b is under it");
+
+        // Back again: a, where it was left, and new work shut.
+        let place = review.travel(true).expect("a behind");
+        assert_eq!(place, on_a);
+        review.travel_to(place, |id| app.begin_item_review(review, "Open", id, 83));
+        app.apply_with_review(review_ready("a", 83), review);
+        assert!(review.is_item("a"));
+        assert!(!app.new_work.open.get_untracked());
+        assert_eq!(
+            review.history.get_untracked().back(None),
+            before.clone().back(None),
+            "the same steps behind a"
+        );
+
+        // Forward, Forward: new work, then b.
+        let place = review.travel(false).expect("new work ahead");
+        assert_eq!(place.spot, Spot::NewWork);
+        review.travel_to_new_work(|| crate::ui::new_work::open(app, &backend));
+        let place = review.travel(false).expect("b ahead");
+        assert_eq!(place, on_b);
+        review.travel_to(place, |id| app.begin_item_review(review, "Open", id, 84));
+        app.apply_with_review(review_ready("b", 84), review);
+        assert!(review.is_item("b"));
+        assert!(!app.new_work.open.get_untracked());
+        assert!(!review.history.with_untracked(|h| h.can_go_forward()));
+
+        // Opened by Cmd-N, it is a new step: what was ahead is gone.
+        review.travel(true).expect("new work behind");
+        crate::ui::new_work::open(app, &backend);
+        assert!(!review.history.with_untracked(|h| h.can_go_forward()));
+    }
+
+    /// New work shut by its X or Escape is no step: Back and Forward are
+    /// as they were before it showed, with no dead step left behind, and
+    /// an item closed under it is no step either.
+    #[test]
+    fn dismissing_new_work_leaves_no_step() {
+        let backend = crate::backend::Backend::detached();
+        let app = AppState::new();
+        let review = ReviewState::new().with_forges(app);
+        app.review.set(Some(review));
+        app.begin_item_review(review, "Open", "a", 81);
+        app.apply_with_review(review_ready("a", 81), review);
+        assert!(!review.can_go_back());
+        crate::ui::new_work::open(app, &backend);
+        crate::ui::new_work::close(app);
+        assert!(!app.new_work.open.get_untracked());
+        assert!(!review.can_go_back(), "Back is lit with nowhere to go");
+
+        // What was ahead is still ahead.
+        app.begin_item_review(review, "Open", "b", 82);
+        app.apply_with_review(review_ready("b", 82), review);
+        let place = review.travel(true).expect("a behind");
+        review.travel_to(place, |id| app.begin_item_review(review, "Open", id, 83));
+        app.apply_with_review(review_ready("a", 83), review);
+        let history = review.history.get_untracked();
+        crate::ui::new_work::open(app, &backend);
+        crate::ui::new_work::close(app);
+        assert_eq!(review.history.get_untracked(), history);
+        assert!(review.history.with_untracked(|h| h.can_go_forward()));
+
+        // Shown again by Forward, then shut: as it was before Forward.
+        crate::ui::new_work::open(app, &backend);
+        assert_eq!(review.travel(true), None);
+        let shut = review.history.get_untracked();
+        review.travel(false).expect("new work ahead");
+        review.travel_to_new_work(|| crate::ui::new_work::open(app, &backend));
+        crate::ui::new_work::close(app);
+        assert_eq!(review.history.get_untracked(), shut);
+
+        // The item under it closed, then new work shut: no step to it.
+        crate::ui::new_work::open(app, &backend);
+        app.leave_review(review);
+        crate::ui::new_work::close(app);
+        assert_eq!(review.history.get_untracked(), shut);
+    }
+
+    /// Cmd-N while an item is on its way: Back from new work comes to that
+    /// item, loaded under it (keeping its saved pane) or still on its way,
+    /// not the one before it; Forward back to new work while it is still
+    /// loading remembers it too.
+    #[test]
+    fn back_from_new_work_comes_to_the_item_on_its_way_under_it() {
+        use crate::review::model::ItemTab;
+        let backend = std::rc::Rc::new(crate::backend::Backend::detached());
+        let app = AppState::new();
+        let review = ReviewState::new().with_forges(app);
+        app.review.set(Some(review));
+        let item = |id: &str| {
+            let mut item = Item::new(
+                &"slatedb/slatedb".parse().unwrap(),
+                "2026-09-18T09:59:00Z".parse().unwrap(),
+            );
+            item.id = id.into();
+            item
+        };
+        app.items.set(vec![item("z"), item("a"), item("b")]);
+        // Give `a` a saved Code pane before returning to `z`.
+        app.begin_item_review(review, "Open", "a", 80);
+        app.apply_with_review(review_ready("a", 80), review);
+        review.show_tab(ItemTab::Code);
+        review.open_tab("src/x.rs");
+        app.begin_item_review(review, "Open", "z", 81);
+        app.apply_with_review(review_ready("z", 81), review);
+        review.forget_page("a");
+
+        // Ready under new work: keeps its restored Code pane.
+        app.begin_item_review(review, "Open", "a", 82);
+        crate::ui::new_work::open(app, &backend);
+        app.apply_with_review(review_ready("a", 82), review);
+        crate::ui::history::travel(app, review, &backend, true);
+        assert!(!app.new_work.open.get_untracked());
+        assert!(review.is_item("a"), "Back went past a");
+        assert_eq!(review.tab.get_untracked(), ItemTab::Code);
+        assert_eq!(review.active.get_untracked().as_deref(), Some("src/x.rs"));
+
+        // Still on its way: Back uncovers it, Forward returns to new work,
+        // and Back again still comes back to it rather than skipping to a.
+        app.begin_item_review(review, "Open", "b", 83);
+        crate::ui::new_work::open(app, &backend);
+        crate::ui::history::travel(app, review, &backend, true);
+        assert!(!app.new_work.open.get_untracked());
+        assert_eq!(app.open_item.get_untracked().as_deref(), Some("b"));
+        crate::ui::history::travel(app, review, &backend, false);
+        assert!(app.new_work.open.get_untracked());
+        crate::ui::history::travel(app, review, &backend, true);
+        assert!(!app.new_work.open.get_untracked());
+        assert_eq!(
+            app.open_item.get_untracked().as_deref(),
+            Some("b"),
+            "second Back skipped loading b"
+        );
+        app.apply_with_review(review_ready("b", 83), review);
+        assert!(review.is_item("b"));
+    }
+
+    /// Over the empty pane, with nowhere before it, Back still shuts new
+    /// work, and Forward opens it again; opening an item from the empty
+    /// pane clears that forward step. After opening an item from new work
+    /// and going Back to new work, Back stops there rather than looping
+    /// back into the item.
+    #[test]
+    fn back_shuts_new_work_over_the_empty_pane() {
+        use crate::review::model::{History, Spot};
+        let backend = std::rc::Rc::new(crate::backend::Backend::detached());
+        let app = AppState::new();
+        let review = ReviewState::new().with_forges(app);
+        app.review.set(Some(review));
+        assert!(!review.can_go_back());
+        crate::ui::new_work::open(app, &backend);
+        assert!(review.can_go_back(), "Back is faded over new work");
+        assert_eq!(review.travel(true), None);
+        assert!(!app.new_work.open.get_untracked());
+        assert!(!review.can_go_back());
+        assert!(review.history.with_untracked(History::can_go_forward));
+        let place = review.travel(false).expect("new work ahead");
+        assert_eq!(place.spot, Spot::NewWork);
+        review.travel_to_new_work(|| crate::ui::new_work::open(app, &backend));
+
+        // Back to the empty pane, then opening an item clears Forward.
+        assert_eq!(review.travel(true), None);
+        assert!(review.history.with_untracked(History::can_go_forward));
+        app.begin_item_review(review, "Open", "a", 81);
+        app.apply_with_review(review_ready("a", 81), review);
+        assert!(
+            !review.history.with_untracked(History::can_go_forward),
+            "opening from the empty pane kept new work ahead"
+        );
+
+        // Fresh window: empty pane -> Cmd-N -> open b -> Back to new work.
+        // Nothing is behind new work; Back must not uncover b or corrupt
+        // history, while Forward returns to b.
+        let app = AppState::new();
+        let review = ReviewState::new().with_forges(app);
+        app.review.set(Some(review));
+        crate::ui::new_work::open(app, &backend);
+        app.begin_item_review(review, "Open", "b", 82);
+        app.apply_with_review(review_ready("b", 82), review);
+        crate::ui::history::travel(app, review, &backend, true);
+        assert!(app.new_work.open.get_untracked());
+        assert!(
+            !review.can_go_back(),
+            "Back is lit with nothing behind new work"
+        );
+        let at_start = review.history.get_untracked();
+        crate::ui::history::travel(app, review, &backend, true);
+        assert!(app.new_work.open.get_untracked(), "Back looped back into b");
+        assert_eq!(review.history.get_untracked(), at_start);
+        crate::ui::history::travel(app, review, &backend, false);
+        assert!(!app.new_work.open.get_untracked());
+        assert!(review.is_item("b"));
+    }
+
+    /// Back from new work to a different spot on the item underneath moves
+    /// to that spot rather than leaving the item where it drifted.
+    #[test]
+    fn back_from_new_work_to_a_different_spot_moves_within_the_same_item() {
+        use crate::review::model::ItemTab;
+        let backend = std::rc::Rc::new(crate::backend::Backend::detached());
+        let app = AppState::new();
+        let review = ReviewState::new().with_forges(app);
+        app.review.set(Some(review));
+        let loaded = || {
+            Arc::new(crate::backend::build_loaded_file(
+                "src/x.rs".into(),
+                "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n".into(),
+                "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n".into(),
+                Some(perch_git::ChangeStatus::Modified),
+                false,
+                perch_git::Scope::Branch,
+                String::new(),
+            ))
+        };
+        app.begin_item_review(review, "Open", "a", 81);
+        app.apply_with_review(review_ready("a", 81), review);
+        review.show_tab(ItemTab::Code);
+        review.open_tab("src/x.rs");
+        review.finish_load("src/x.rs", loaded());
+        review.last_position.set(Some((2, 0)));
+        review.last_position_base.set(false);
+        crate::ui::new_work::open(app, &backend);
+        // Reload the same item from new work, then move the caret within it.
+        app.begin_item_review(review, "Open", "a", 82);
+        app.apply_with_review(review_ready("a", 82), review);
+        review.finish_load("src/x.rs", loaded());
+        review.last_position.set(Some((8, 0)));
+        // Back to new work, then Back to line 2 on a.
+        crate::ui::history::travel(app, review, &backend, true);
+        assert!(app.new_work.open.get_untracked());
+        crate::ui::history::travel(app, review, &backend, true);
+        assert!(!app.new_work.open.get_untracked());
+        assert_eq!(
+            review.pending_jump.get_untracked(),
+            Some(("src/x.rs".into(), 2, 0)),
+            "Back did not return to line 2"
+        );
     }
 
     /// A click that shows Code and then a file is one step back to where

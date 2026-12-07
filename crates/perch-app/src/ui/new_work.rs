@@ -107,11 +107,15 @@ impl Default for NewWorkState {
 }
 
 /// Show the view, on the open item's repository when there is one, else
-/// on the last one chosen, else the first declared.
+/// on the last one chosen, else the first declared. Where it covers is
+/// remembered for Back, which shuts it.
 pub fn open(state: AppState, backend: &Backend) {
     state.pending_restore.set(None);
     let nw = state.new_work;
     nw.error.set(None);
+    if let Some(review) = state.review.get_untracked() {
+        review.leave_for_new_work();
+    }
     let open_repo = state.review.get_untracked().and_then(|review| {
         review
             .item
@@ -132,6 +136,16 @@ pub fn open(state: AppState, backend: &Backend) {
         choose_repo(state, backend, repo);
     }
     nw.open.set(true);
+}
+
+/// Shut the view, with what was typed kept, as its X, Escape and Back to
+/// the sidebar do: no step, so Back and Forward are as they were before
+/// it showed.
+pub fn close(state: AppState) {
+    if let Some(review) = state.review.get_untracked() {
+        review.dismiss_new_work();
+    }
+    state.new_work.open.set(false);
 }
 
 /// Pick a repository and ask for its branches, unless they are in hand.
@@ -449,14 +463,10 @@ pub fn bar_title() -> impl IntoView {
     .style(|s| s.items_center().gap(8.0).min_width(0.0))
 }
 
-/// Shut the view, with what was typed kept, as Escape and Cmd-[ do.
+/// Shut the view, with what was typed kept, as Escape and Cmd-W do.
 pub fn close_button(state: AppState) -> impl IntoView {
     tip_with(
-        icon_button(
-            || SidebarIcon::Close,
-            theme::fg_muted,
-            move || state.new_work.open.set(false),
-        ),
+        icon_button(|| SidebarIcon::Close, theme::fg_muted, move || close(state)),
         || crate::keymap::tip("Close", crate::keymap::Action::Back),
     )
     .debug_name("new-work-close")
@@ -496,7 +506,7 @@ fn message_box(state: AppState, start: Rc<dyn Fn()>) -> impl IntoView {
             },
             move |_, key: &KeyboardEvent| {
                 if key.code == Code::Escape && key.modifiers.is_empty() {
-                    nw.open.set(false);
+                    close(state);
                     EventPropagation::Stop
                 } else {
                     EventPropagation::Continue

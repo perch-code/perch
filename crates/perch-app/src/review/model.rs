@@ -430,7 +430,8 @@ pub struct GotoAsk {
 }
 
 /// Somewhere the reader was, for Back and Forward: an item, and where on
-/// it. The item is `None` only for a review with no item, as in tests.
+/// it. The item is `None` for new work, which is over whatever item is
+/// open, and for a review with no item, as in tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub item: Option<String>,
@@ -443,7 +444,16 @@ pub struct Place {
 pub enum Spot {
     Conversation,
     Code,
-    Line { path: String, line: usize },
+    Line {
+        path: String,
+        line: usize,
+    },
+    /// An item left while still loading: returning to it leaves whatever
+    /// pane it opens with rather than forcing Conversation.
+    Opening,
+    /// The new-work view, over the main pane: Back from it goes to what
+    /// it covers, and Forward opens it again.
+    NewWork,
 }
 
 /// How many places Back remembers.
@@ -489,8 +499,29 @@ impl History {
         !self.back.is_empty()
     }
 
+    pub fn peek_back(&self) -> Option<&Place> {
+        self.back.last()
+    }
+
+    /// Back from `current` with nothing before it, as from new work over
+    /// the empty pane, which shuts it: `current` is kept for Forward.
+    pub fn back_to_nothing(&mut self, current: Place) {
+        if self.forward.last() != Some(&current) {
+            self.forward.push(current);
+        }
+    }
+
+    /// A step from nowhere, the empty pane: what was ahead is gone.
+    pub fn clear_forward(&mut self) {
+        self.forward.clear();
+    }
+
     pub fn can_go_forward(&self) -> bool {
         !self.forward.is_empty()
+    }
+
+    pub fn peek_forward(&self) -> Option<&Place> {
+        self.forward.last()
     }
 
     fn step(from: &mut Vec<Place>, to: &mut Vec<Place>, current: Option<Place>) -> Option<Place> {
@@ -1431,6 +1462,18 @@ pub struct ReviewState {
     /// Where the reader has been, for Back and Forward: across the items
     /// the window has shown, so it lives as long as the window.
     pub history: RwSignal<History>,
+    /// Whether the new-work view covers the pane: `AppState::new_work`'s
+    /// own signal once the app has wired it. Back and Forward count it a
+    /// place.
+    pub new_work_open: RwSignal<bool>,
+    /// The item the window has asked to open: `AppState::open_item` once
+    /// the app has wired it, so stepping over a loading item remembers it.
+    open_item: RwSignal<Option<String>>,
+    /// The history from before and after the step that last showed new
+    /// work, by Cmd-N or by Back or Forward: shutting it with no other
+    /// step taken puts the history back, so a dismissed view leaves no
+    /// step behind. See `dismiss_new_work`.
+    new_work_step: RwSignal<Option<(History, History)>>,
     /// Set while a move is under way that has remembered where it left,
     /// or needs nothing remembered: Back or Forward opening another item,
     /// or a click that shows Code and then a file. See `one_move`.
@@ -1784,8 +1827,12 @@ impl Default for ReviewState {
 }
 
 impl ReviewState {
+    /// Wired to the window's `app`: its forges, its open item, and its
+    /// new-work view, which Back and Forward step through.
     pub(crate) fn with_forges(mut self, app: crate::state::AppState) -> Self {
         self.forge_routing = Some(app.forge_routing());
+        self.new_work_open = app.new_work.open;
+        self.open_item = app.open_item;
         self
     }
 
@@ -1980,6 +2027,9 @@ impl ReviewState {
             hierarchy_ask: RwSignal::new(None),
             pending_calls: RwSignal::new(Vec::new()),
             history: RwSignal::new(History::default()),
+            new_work_open: RwSignal::new(false),
+            open_item: RwSignal::new(None),
+            new_work_step: RwSignal::new(None),
             quiet: RwSignal::new(false),
             arrival: RwSignal::new(None),
             references_height: RwSignal::new(crate::theme::REFERENCES_HEIGHT),
@@ -2107,6 +2157,7 @@ impl ReviewState {
         if !self.quiet.get_untracked() {
             self.arrival.set(None);
         }
+        self.new_work_step.set(None);
         self.reset_checkout();
         // Whatever the last item still has on its way, a discussion or a
         // list of commits, must not land on the one being opened. Until
@@ -2580,6 +2631,7 @@ impl ReviewState {
         if !self.quiet.get_untracked() {
             self.arrival.set(None);
         }
+        self.new_work_step.set(None);
         self.reset_checkout();
         let page = self
             .pages
@@ -3080,9 +3132,20 @@ impl ReviewState {
         self.opening.get() || self.is_open()
     }
 
+    fn is_showing_untracked(&self) -> bool {
+        self.opening.get_untracked() || self.ready.get_untracked()
+    }
+
     /// Leave the review view for the sidebar's empty main area.
     pub fn close(&self) {
-        self.reset_checkout();
+        // Under new work the reader is not on the item, and does not
+        // leave it: new work's own step already remembered it. With
+        // nothing showing, there is nothing to leave either.
+        if self.new_work_open.get_untracked() || self.current_place().is_none() {
+            self.quietly(|| self.reset_checkout());
+        } else {
+            self.reset_checkout();
+        }
         self.opening.set(false);
         self.item.set(None);
         self.preparing.set(Preparing::Idle);
@@ -3245,6 +3308,12 @@ impl ReviewState {
     /// Code at the caret's head line in the active file. `None` with no
     /// item open.
     pub fn current_place(&self) -> Option<Place> {
+        if self.new_work_open.get_untracked() {
+            return Some(Place {
+                item: None,
+                spot: Spot::NewWork,
+            });
+        }
         floem::reactive::Effect::untrack(|| {
             let item = self.item.with(|i| i.as_ref().map(|i| i.id.clone()));
             let spot = match self.tab.get() {
@@ -3299,14 +3368,76 @@ impl ReviewState {
         })
     }
 
-    /// Remember the place the reader is about to leave, for Back.
+    /// Remember the place the reader is about to leave, for Back. From
+    /// nowhere, the empty pane, nothing is pushed, but what was ahead is
+    /// gone.
     pub fn remember_here(&self) {
         if self.quiet.get_untracked() {
             return;
         }
-        if let Some(from) = self.current_place() {
-            self.history.update(|h| h.push(from));
+        match self.current_place() {
+            Some(from) => self.history.update(|h| h.push(from)),
+            None => {
+                if self.history.with_untracked(History::can_go_forward) {
+                    self.history.update(History::clear_forward);
+                }
+            }
         }
+    }
+
+    /// Remember the place new work is about to cover, for Back: where the
+    /// reader is, or the item still on its way. Over the empty pane nothing
+    /// is remembered, but it is still a new step: what was ahead is gone.
+    pub fn leave_for_new_work(&self) {
+        if self.quiet.get_untracked() || self.new_work_open.get_untracked() {
+            return;
+        }
+        let from = self.current_place().or_else(|| {
+            self.open_item.get_untracked().map(|item| Place {
+                item: Some(item),
+                spot: Spot::Opening,
+            })
+        });
+        let before = self.history.get_untracked();
+        self.history.update(|h| match from {
+            Some(from) => h.push(from),
+            None => h.clear_forward(),
+        });
+        self.new_work_step
+            .set(Some((before, self.history.get_untracked())));
+    }
+
+    /// Leave new work for the item already open under it, remembering new
+    /// work for Back.
+    pub fn leave_new_work(&self) {
+        if !self.new_work_open.get_untracked() {
+            return;
+        }
+        self.remember_here();
+        self.new_work_step.set(None);
+        self.new_work_open.set(false);
+    }
+
+    /// New work shut by its X, Escape or Back to the sidebar, which is no
+    /// step: the step that showed it is taken back, unless another step
+    /// has been taken since.
+    pub fn dismiss_new_work(&self) {
+        if let Some((before, after)) = self.new_work_step.get_untracked() {
+            self.new_work_step.set(None);
+            if self.history.with_untracked(|h| *h == after) {
+                self.history.set(before);
+            }
+        }
+        self.new_work_open.set(false);
+    }
+
+    /// Run `steps` remembering nothing, then as before.
+    fn quietly<R>(&self, steps: impl FnOnce() -> R) -> R {
+        let was = self.quiet.get_untracked();
+        self.quiet.set(true);
+        let done = steps();
+        self.quiet.set(was);
+        done
     }
 
     /// Take `steps` as one move: the place they leave is remembered once,
@@ -3343,28 +3474,99 @@ impl ReviewState {
     }
 
     /// Back, `Ctrl--`, or Forward, `Ctrl-Shift--`. A place on the open
-    /// item is gone to here. One on another item is answered, for the
-    /// caller to open with `travel_to`, which has the means to.
+    /// item is gone to here, and new work over it shut; an item still on
+    /// its way under new work is uncovered rather than opened again. One on
+    /// another item, or new work itself, is answered, for the caller to
+    /// open with `travel_to` or `travel_to_new_work`, which have the means
+    /// to. Back from new work over the empty pane with nothing before it
+    /// shuts it.
     pub fn travel(&self, back: bool) -> Option<Place> {
         let current = self.current_place();
+        let from_new_work = current.as_ref().is_some_and(|p| p.spot == Spot::NewWork);
+        let before = self.history.get_untracked();
         let place = self
             .history
             .try_update(|h| {
+                // Moving to new work over an item still on its way keeps
+                // that item in history, so stepping back returns to it.
+                let current = current.clone().or_else(|| {
+                    let to_new_work = if back {
+                        h.peek_back()
+                    } else {
+                        h.peek_forward()
+                    }
+                    .is_some_and(|p| p.spot == Spot::NewWork);
+                    to_new_work
+                        .then(|| self.open_item.get_untracked())
+                        .flatten()
+                        .map(|item| Place {
+                            item: Some(item),
+                            spot: Spot::Opening,
+                        })
+                });
                 if back {
                     h.back(current)
                 } else {
                     h.forward(current)
                 }
             })
-            .flatten()?;
+            .flatten();
+        let Some(place) = place else {
+            if back && from_new_work && !self.is_showing_untracked() {
+                if let Some(current) = current {
+                    self.history.update(|h| h.back_to_nothing(current));
+                }
+                self.new_work_step.set(None);
+                self.new_work_open.set(false);
+            }
+            return None;
+        };
+        if place.spot == Spot::NewWork {
+            self.new_work_step
+                .set(Some((before, self.history.get_untracked())));
+            return Some(place);
+        }
         let open = self
             .item
             .with_untracked(|i| i.as_ref().map(|i| i.id.clone()));
         if place.item == open {
-            self.go_to_spot(place.spot);
+            self.new_work_open.set(false);
+            if from_new_work {
+                self.new_work_step.set(None);
+            }
+            if self.current_place().as_ref() != Some(&place) {
+                self.go_to_spot(place.spot);
+            }
             return None;
         }
+        if open.is_none()
+            && from_new_work
+            && place.item.is_some()
+            && place.item == self.open_item.get_untracked()
+        {
+            self.new_work_open.set(false);
+            self.new_work_step.set(None);
+            if place.spot != Spot::Opening {
+                self.arrival.set(Some(place));
+            }
+            return None;
+        }
+        if from_new_work {
+            self.new_work_step.set(None);
+        }
         Some(place)
+    }
+
+    /// Whether Back goes anywhere: a place behind, or new work over the
+    /// empty pane to shut. Tracked.
+    pub fn can_go_back(&self) -> bool {
+        (self.new_work_open.get() && !self.is_showing()) || self.history.with(History::can_go_back)
+    }
+
+    /// Show new work again as a travel answered it, through `open`,
+    /// remembering nothing: the travel kept where it left.
+    pub fn travel_to_new_work(&self, open: impl FnOnce()) {
+        self.quietly(open);
     }
 
     /// Open the item a travel answered, through `open`, and go to its
@@ -3400,6 +3602,10 @@ impl ReviewState {
                     self.tab.set(ItemTab::Code);
                 }
             }
+            // Left while still loading: keep whatever pane it opens with.
+            Spot::Opening => {}
+            // Not on an item: `travel` answers it for the caller.
+            Spot::NewWork => {}
         }
     }
 

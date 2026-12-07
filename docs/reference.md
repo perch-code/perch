@@ -918,7 +918,9 @@ Choose a repository and base, then describe the task.
 
 **Start** creates the worktree and sends your task to the agent. The first
 line names the item. For an empty checkout, leave the message blank and click
-**Create worktree**. Closing the form keeps your draft until you quit.
+**Create worktree**. Closing the form keeps your draft until you quit. The form
+is a step in Back and Forward: `Cmd-[` returns to what you had open, and
+`Cmd-]` brings the form back.
 
 - **Repository** defaults to the current or last-used repository. The menu
   follows configuration order, marks local-only repositories, and lets you add a folder.

@@ -238,6 +238,9 @@ pub fn go_to_run(app: AppState, review: ReviewState, backend: &Backend, run: &Ag
     // A retained snapshot of the item is not where its threads are: the
     // item is opened again, as it is.
     if same_item && review.historical_review.with_untracked(Option::is_none) {
+        if review.new_work_open.get_untracked() && review.item.with_untracked(Option::is_none) {
+            review.leave_new_work();
+        }
         review.pending_run_reveal.set(Some(run.id.clone()));
         return;
     }
@@ -1241,6 +1244,56 @@ mod tests {
         settle(&mut harness);
         assert!(review.review_open.get());
         assert_eq!(review.review_expanded.get().as_deref(), Some("group-3"));
+    }
+
+    /// Picking a run or review for the covered item from Agents while new
+    /// work is up shuts new work and leaves it one step back.
+    #[test]
+    fn picking_covered_item_from_agents_closes_new_work_as_one_step() {
+        use crate::review::model::Spot;
+        let (mut harness, app, _, _) = window();
+        let review = app.review.get_untracked().expect("window review");
+        review.set_comment_threads(std::sync::Arc::new(vec![thread(
+            "t-d",
+            "Why the fence?",
+            4,
+        )]));
+        set_reviews(app, vec![review_summary(2, &[])]);
+        review.show_tab(ItemTab::Code);
+        settle(&mut harness);
+
+        // Thread run on the covered item: shuts new work and switches to
+        // Conversation in one history step back to new work.
+        crate::ui::new_work::open(app, &Backend::detached());
+        settle(&mut harness);
+        assert!(app.new_work.open.get());
+        open(&mut harness);
+        click(&mut harness, "agents-dropdown-run:d");
+        settle(&mut harness);
+        assert!(!app.new_work.open.get(), "new work stayed over the thread");
+        assert_eq!(review.tab.get(), ItemTab::Conversation);
+        assert_eq!(review.focus_card.get(), Some(CardId::Thread("t-d".into())));
+        assert_eq!(
+            review.travel(true).map(|p| p.spot),
+            Some(Spot::NewWork),
+            "Back did not return straight to new work"
+        );
+
+        // Review row on the covered item: shuts new work and opens the
+        // Review popover with new work one step back.
+        review.travel_to_new_work(|| crate::ui::new_work::open(app, &Backend::detached()));
+        settle(&mut harness);
+        assert!(app.new_work.open.get());
+        open(&mut harness);
+        click(&mut harness, "agents-dropdown-review:group-2");
+        settle(&mut harness);
+        assert!(!app.new_work.open.get(), "new work stayed over the review");
+        assert!(review.review_open.get());
+        assert_eq!(
+            review.travel(true).map(|p| p.spot),
+            Some(Spot::NewWork),
+            "Back did not return to new work"
+        );
     }
 
     /// Older runs of the open item load a page at a time while it has more.

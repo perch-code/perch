@@ -634,16 +634,21 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     settings::show(state, focused_descendant(cx, root_id));
                     return EventPropagation::Stop;
                 }
-                // Cmd-[ shuts it, with what was typed kept, from its
-                // message box too.
-                if keymap::pressed(Action::Back, key, in_box) && state.new_work.open.get_untracked()
+                let new_work_open = state.new_work.open.get_untracked();
+                // Back to the sidebar and Cmd-W shut new work, with what
+                // was typed kept, from its message box too.
+                if new_work_open
+                    && (keymap::pressed(Action::Back, key, in_box)
+                        || keymap::pressed(Action::Close, key, in_box))
                 {
-                    state.new_work.open.set(false);
+                    new_work::close(state);
                     return EventPropagation::Stop;
                 }
                 // Cmd-P puts it up, app-wide, as the tree's key is; Escape
-                // gives the keyboard back to whatever had it.
-                if keymap::pressed(Action::GoToFile, key, in_box)
+                // gives the keyboard back to whatever had it. Not under new
+                // work, which hides the item.
+                if !new_work_open
+                    && keymap::pressed(Action::GoToFile, key, in_box)
                     && crate::review::go_to::available(review)
                 {
                     crate::review::go_to::open(review, focused_descendant(cx, root_id));
@@ -659,6 +664,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     agents::dropdown::toggle(review, key_backend, opener);
                     return EventPropagation::Stop;
                 }
+                let item_shown = review.is_open() && !new_work_open;
                 // Cmd-Shift-B is the tree in the drawer on the right, from
                 // the editor or a composer too. On Code it opens and shuts;
                 // from Conversation it goes to Code with the tree open. An
@@ -666,7 +672,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 // gets it back when the tree shuts, so it is noted as it
                 // opens.
                 if keymap::pressed(Action::ToggleFiles, key, in_box)
-                    && review.is_open()
+                    && item_shown
                     && review.has_files()
                 {
                     let opener = (!floem::reactive::Effect::untrack(|| state.tree_shown()))
@@ -733,7 +739,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     matches!(p, Paging::Up | Paging::Down)
                         || !(review.composer_focused.get() || text_box_focused(cx, root_id))
                 })
-                .filter(|_| !boxed && review.is_open());
+                .filter(|_| !boxed && item_shown);
                 if let Some(paging) = paging {
                     let showing = match review.tab.get() {
                         crate::review::model::ItemTab::Conversation => true,
@@ -756,7 +762,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 // the keyboard when it is down; Alt-Cmd-C, -W and -R are its
                 // toggles. On Code, only with a file that has an editor to
                 // find anything in; a text box elsewhere keeps its own keys.
-                let finding = if typing || !review.is_open() {
+                let finding = if typing || !item_shown {
                     None
                 } else {
                     match review.tab.get() {
@@ -856,7 +862,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 // anywhere, a box in one of them too, where the button is
                 // showing, not under new work; whatever had the keyboard
                 // gets it back as each shuts.
-                let bar_shown = review.is_open() && !state.new_work.open.get_untracked();
+                let bar_shown = item_shown;
                 if pressed(Action::ToggleReview)
                     && bar_shown
                     && crate::review::header::offers_review(review)
@@ -944,7 +950,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 // Any box that takes typing keeps the keys below: `a` typed
                 // in the close-as-issue title is an `a`, not a composer.
                 let typing = typing || review.find_focused.get() || text_box_focused(cx, root_id);
-                if typing || !review.is_open() {
+                if typing || !item_shown {
                     if keymap::pressed(Action::Close, key, in_box) {
                         close_item_or_window(state, review, key_backend, root_id);
                         return EventPropagation::Stop;
@@ -1928,6 +1934,84 @@ mod tests {
         // Nothing was open to come back to: Forward has nowhere to go.
         harness.dispatch_event(press(PointerButton::X2, toggle, true));
         assert_eq!(state.open_item.get().as_deref(), Some("a"));
+    }
+
+    /// Cmd-N over a file, then Cmd-[: new work shuts, on the file it
+    /// covered, rather than moving the item under it unseen. Cmd-] opens
+    /// it again, and the bar's Back is live over it.
+    #[test]
+    fn history_back_from_new_work_shuts_it_on_the_place_it_covered() {
+        use crate::review::model::ItemTab;
+        let (mut harness, state, _) = window_and_state_with_a_file_open();
+        let review = state.review.get_untracked().expect("the window's review");
+        let on_file = review.current_place();
+        harness.dispatch_event(key(Code::KeyN, Key::Character("n".into()), OS_MOD));
+        harness.rebuild();
+        harness.paint();
+        assert!(state.new_work.open.get(), "Cmd-N opened no new work");
+        assert!(review.can_go_back());
+
+        harness.dispatch_event(key(Code::BracketLeft, Key::Character("[".into()), OS_MOD));
+        harness.rebuild();
+        harness.paint();
+        assert!(!state.new_work.open.get(), "Cmd-[ left new work up");
+        assert!(review.is_showing());
+        assert_eq!(review.tab.get(), ItemTab::Code);
+        assert_eq!(review.current_place(), on_file, "the item moved under it");
+
+        harness.dispatch_event(key(Code::BracketRight, Key::Character("]".into()), OS_MOD));
+        harness.rebuild();
+        harness.paint();
+        assert!(state.new_work.open.get(), "Cmd-] did not open it again");
+        assert!(named(harness.root_id(), "new-work-title").is_some());
+    }
+
+    /// While new work covers an item, item shortcuts do not reach the
+    /// hidden item, and Cmd-W shuts new work alone without leaving a dead
+    /// history step behind.
+    #[test]
+    fn new_work_shields_hidden_item_shortcuts_and_closes_on_cmd_w() {
+        let (mut harness, state, _) = window_and_state_with_a_file_open();
+        let review = state.review.get_untracked().expect("the window's review");
+        let before = review.history.get_untracked();
+
+        harness.dispatch_event(key(Code::KeyN, Key::Character("n".into()), OS_MOD));
+        harness.rebuild();
+        harness.paint();
+        assert!(state.new_work.open.get());
+        let covering_history = review.history.get_untracked();
+
+        // Drop focus so item keys are not merely held by the message box.
+        harness.root_id().clear_focus();
+        harness.rebuild();
+
+        harness.dispatch_event(key(Code::KeyP, Key::Character("p".into()), OS_MOD));
+        harness.dispatch_event(key(
+            Code::KeyB,
+            Key::Character("b".into()),
+            OS_MOD | Modifiers::SHIFT,
+        ));
+        harness.dispatch_event(key(Code::KeyF, Key::Character("f".into()), OS_MOD));
+        harness.rebuild();
+        assert!(!review.go_to.open.get(), "Cmd-P opened over new work");
+        assert!(
+            !state.tree_shown(),
+            "Cmd-Shift-B opened the tree under new work"
+        );
+        assert!(!review.find_open.get(), "Cmd-F opened under new work");
+        assert_eq!(review.history.get_untracked(), covering_history);
+
+        harness.dispatch_event(cmd_w());
+        harness.rebuild();
+        harness.paint();
+        assert!(!state.new_work.open.get(), "Cmd-W left new work up");
+        assert!(review.is_showing(), "Cmd-W closed the hidden item");
+        assert_eq!(review.active.get().as_deref(), Some("src/x.rs"));
+        assert_eq!(
+            review.history.get_untracked(),
+            before,
+            "Cmd-W left a history step behind"
+        );
     }
 
     /// A label anywhere in the window selects in the editor's blue, not

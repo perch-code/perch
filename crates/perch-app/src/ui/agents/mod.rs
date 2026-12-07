@@ -108,13 +108,23 @@ pub(crate) fn reveal(app: AppState, review: ReviewState, backend: &Backend, run:
         return;
     }
     match (&run.item_id, &run.thread_id) {
-        (Some(_), Some(thread_id)) => show_thread(review, thread_id),
+        (Some(_), Some(thread_id)) => {
+            if review.new_work_open.get_untracked() {
+                review.one_move(|| {
+                    review.leave_new_work();
+                    show_thread(review, thread_id);
+                });
+            } else {
+                show_thread(review, thread_id);
+            }
+        }
         _ => show_output(app, review, backend, &run.id),
     }
 }
 
 /// Open the Review popover on its `Agents` tab with review `key` open.
 pub(crate) fn open_review(review: ReviewState, key: String) {
+    review.leave_new_work();
     floem::reactive::Effect::batch(|| {
         review
             .review_tab
