@@ -57,25 +57,32 @@ pub fn model_label(model: &str) -> String {
     words.join(" ")
 }
 
-/// A model with its maker first: "Claude Opus 5.5", "Codex Sol 6.1". The
-/// maker is the backend's, or the id's when the backend is not known.
-pub fn model_name(backend: &str, model: &str) -> String {
-    let maker = match perch_agent::Backend::parse(backend) {
-        Some(backend) => Some(backend.label()),
-        None if backend.eq_ignore_ascii_case("claude") => Some("Claude"),
+/// The backend behind a message or run: what `backend` names, or what
+/// `model` identifies when the backend was not stored.
+pub fn agent_backend(backend: &str, model: &str) -> Option<perch_agent::Backend> {
+    let backend = backend.trim();
+    match perch_agent::Backend::parse(backend) {
+        Some(backend) => Some(backend),
+        None if backend.eq_ignore_ascii_case("claude") => Some(perch_agent::Backend::ClaudeCode),
         None => {
             let model = model.trim().to_ascii_lowercase();
             if model.starts_with("claude") {
-                Some("Claude")
-            } else if model.starts_with("gpt") {
-                Some("Codex")
+                Some(perch_agent::Backend::ClaudeCode)
+            } else if model.starts_with("gpt") || model.starts_with("codex") {
+                Some(perch_agent::Backend::Codex)
             } else if model.starts_with("gemini") {
-                Some("Gemini")
+                Some(perch_agent::Backend::Gemini)
             } else {
                 None
             }
         }
-    };
+    }
+}
+
+/// A model with its maker first: "Claude Opus 5.5", "Codex Sol 6.1". The
+/// maker is the backend's, or the id's when the backend is not known.
+pub fn model_name(backend: &str, model: &str) -> String {
+    let maker = agent_backend(backend, model).map(perch_agent::Backend::label);
     let label = model_label(model);
     match maker {
         Some(maker) if label.is_empty() => maker.to_string(),
@@ -188,5 +195,32 @@ mod tests {
             "Claude Opus 5.5 (medium)",
             "what it ran with"
         );
+    }
+
+    #[test]
+    fn agent_backend_resolves_explicit_and_inferred_providers() {
+        use perch_agent::Backend;
+        assert_eq!(
+            agent_backend("claude-code", "opus"),
+            Some(Backend::ClaudeCode)
+        );
+        assert_eq!(agent_backend("claude", "sonnet"), Some(Backend::ClaudeCode));
+        assert_eq!(agent_backend("codex", "gpt-5.5"), Some(Backend::Codex));
+        assert_eq!(
+            agent_backend("gemini", "gemini-4-neon"),
+            Some(Backend::Gemini)
+        );
+        assert_eq!(
+            agent_backend("opencode", "anthropic/claude-sonnet-4"),
+            Some(Backend::OpenCode)
+        );
+        assert_eq!(
+            agent_backend("", "claude-sonnet-5"),
+            Some(Backend::ClaudeCode)
+        );
+        assert_eq!(agent_backend("", "gpt-5.5"), Some(Backend::Codex));
+        assert_eq!(agent_backend("", "codex-mini"), Some(Backend::Codex));
+        assert_eq!(agent_backend("", "gemini-4-neon"), Some(Backend::Gemini));
+        assert_eq!(agent_backend("", "unknown-model"), None);
     }
 }

@@ -27,21 +27,38 @@ fn hex(c: Color) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
+fn agent_mark(backend: perch_agent::Backend) -> Option<&'static str> {
+    match backend {
+        perch_agent::Backend::ClaudeCode => Some(CLAUDE_MARK),
+        perch_agent::Backend::Codex => Some(OPENAI_MARK),
+        perch_agent::Backend::Gemini => Some(GEMINI_MARK),
+        perch_agent::Backend::OpenCode => None,
+    }
+}
+
+/// Whether Perch carries a company mark for `backend`.
+pub fn has_agent_logo(backend: perch_agent::Backend) -> bool {
+    agent_mark(backend).is_some()
+}
+
 /// The mark of the company behind an agent CLI, in one colour like every
 /// other glyph: Claude's spark, OpenAI's blossom for Codex, and Gemini's
 /// sparkle. Marks are the exception to building from primitives: a mark
 /// is only itself drawn as its owner draws it. OpenCode has none here.
 pub fn agent_logo(backend: perch_agent::Backend, color: Color) -> Option<String> {
     let c = hex(color);
-    let path = match backend {
-        perch_agent::Backend::ClaudeCode => CLAUDE_MARK,
-        perch_agent::Backend::Codex => OPENAI_MARK,
-        perch_agent::Backend::Gemini => GEMINI_MARK,
-        perch_agent::Backend::OpenCode => return None,
-    };
+    let path = agent_mark(backend)?;
     Some(format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16"><path d="{path}" fill="{c}"/></svg>"#
     ))
+}
+
+/// The glyph for an agent avatar: its provider's mark when Perch carries
+/// one, or the generic agent sparkles otherwise.
+pub fn agent_avatar_icon(backend: Option<perch_agent::Backend>, color: Color) -> String {
+    backend
+        .and_then(|backend| agent_logo(backend, color))
+        .unwrap_or_else(|| sidebar_icon(SidebarIcon::Agents, color))
 }
 
 /// Claude's spark, on a 24px grid.
@@ -1005,5 +1022,34 @@ mod tests {
     #[test]
     fn colours_render_as_six_digit_hex() {
         assert_eq!(hex(Color::from_rgb8(0x09, 0x69, 0xda)), "#0969da");
+    }
+
+    #[test]
+    fn agent_avatar_uses_provider_marks_and_falls_back_to_generic_sparkles() {
+        use perch_agent::Backend;
+        let color = theme::fg_muted();
+        let claude = agent_logo(Backend::ClaudeCode, color).expect("Claude mark");
+        let codex = agent_logo(Backend::Codex, color).expect("Codex mark");
+        let gemini = agent_logo(Backend::Gemini, color).expect("Gemini mark");
+        assert!(agent_logo(Backend::OpenCode, color).is_none());
+        assert!(has_agent_logo(Backend::ClaudeCode));
+        assert!(has_agent_logo(Backend::Codex));
+        assert!(has_agent_logo(Backend::Gemini));
+        assert!(!has_agent_logo(Backend::OpenCode));
+        assert_ne!(claude, codex);
+        assert_ne!(claude, gemini);
+        assert_ne!(codex, gemini);
+        for svg in [&claude, &codex, &gemini] {
+            assert!(svg.starts_with("<svg"));
+            assert!(svg.ends_with("</svg>"));
+            assert!(svg.contains("viewBox=\"0 0 24 24\""));
+            assert!(svg.contains("<path "));
+        }
+        assert_eq!(agent_avatar_icon(Some(Backend::ClaudeCode), color), claude);
+        assert_eq!(agent_avatar_icon(Some(Backend::Codex), color), codex);
+        assert_eq!(agent_avatar_icon(Some(Backend::Gemini), color), gemini);
+        let fallback = sidebar_icon(SidebarIcon::Agents, color);
+        assert_eq!(agent_avatar_icon(Some(Backend::OpenCode), color), fallback);
+        assert_eq!(agent_avatar_icon(None, color), fallback);
     }
 }

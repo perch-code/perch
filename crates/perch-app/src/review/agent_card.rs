@@ -12,7 +12,7 @@ use perch_core::RunRecord;
 use crate::icons::SidebarIcon;
 use crate::review::model::ReviewState;
 use crate::review::threads::{
-    agent_avatar, live_permission, model_name, reported_or_requested, RunPermission,
+    agent_avatar, live_permission, model_name, reported_or_requested, run_backend, RunPermission,
 };
 use crate::state::AppState;
 use crate::theme;
@@ -32,11 +32,12 @@ pub fn with_agent_card<V: IntoView + 'static>(
 }
 
 fn body(run: Memo<RunRecord>, permission: Memo<Option<RunPermission>>) -> AnyView {
-    let (name, model, effort) = run.with_untracked(|run| {
+    let (backend, name, model, effort) = run.with_untracked(|run| {
         let model = reported_or_requested(&run.model, &run.requested_model)
             .trim()
             .to_string();
         (
+            run_backend(run),
             model_name(&run.backend, &model),
             model,
             effort_label(reported_or_requested(&run.effort, &run.requested_effort)),
@@ -88,7 +89,7 @@ fn body(run: Memo<RunRecord>, permission: Memo<Option<RunPermission>>) -> AnyVie
     )
     .style(move |s| s.apply_if(usage.get().is_none(), |s| s.hide()));
     Stack::vertical((
-        agent_avatar(FACE),
+        agent_avatar(backend, FACE),
         names,
         effort,
         permission_line,
@@ -177,5 +178,36 @@ mod tests {
             usage_text(&run).as_deref(),
             Some("18.2k in \u{00b7} 950 out \u{00b7} 1.4M cached \u{00b7} $0.42")
         );
+    }
+
+    #[test]
+    fn hover_card_avatar_uses_the_runs_provider_mark() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+
+        use crate::review::header::tests::named;
+
+        for (backend, model, expected_logo) in [
+            ("claude-code", "claude-opus-5-5", "agent-logo:claude-code"),
+            ("codex", "gpt-5.5", "agent-logo:codex"),
+            ("gemini", "gemini-4-neon", "agent-logo:gemini"),
+            ("opencode", "provider/model", "agent-logo:generic"),
+        ] {
+            let root = TestRoot::new();
+            let run = RunRecord {
+                backend: backend.into(),
+                model: model.into(),
+                ..RunRecord::default()
+            };
+            let run_memo = Memo::new(move |_| run.clone());
+            let perm_memo = Memo::new(|_| None);
+            let view = body(run_memo, perm_memo);
+            let mut harness = HeadlessHarness::new_with_size(root, view, 300.0, 200.0);
+            harness.rebuild();
+            harness.paint();
+            assert!(
+                named(harness.root_id(), expected_logo).is_some(),
+                "{backend}/{model}: expected {expected_logo}"
+            );
+        }
     }
 }

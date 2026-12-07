@@ -23,10 +23,12 @@ use perch_core::{
     Author, CommentMessage, CommentThread, IssueCloseReason, RunRecord, RunStatus, ThreadOrigin,
 };
 
-pub use perch_engine::review::threads::{agent_name, model_label, model_name, run_agent_name};
+pub use perch_engine::review::threads::{
+    agent_backend, agent_name, model_label, model_name, run_agent_name,
+};
 
 use crate::backend::Backend;
-use crate::icons::SidebarIcon;
+use crate::icons::{self, SidebarIcon};
 use crate::review::agent_card::with_agent_card;
 use crate::review::cards;
 use crate::review::doc::CardId;
@@ -36,7 +38,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::MenuExt;
 use crate::ui::widgets::{
-    badge, clickable, confirmation, editor_box, icon_button, name_label, prose_editor,
+    badge, clickable, confirmation, editor_box, icon_button, icon_in, name_label, prose_editor,
     sidebar_glyph, text_button, Name,
 };
 
@@ -2531,7 +2533,13 @@ fn collapsed_row(app: AppState, state: ReviewState, thread: CommentThread) -> im
     ))
     .style(|s| s.items_center().flex_shrink(0.0_f32))
     .into_any();
-    let avatar = author_avatar(app, state, &author, theme::COLLAPSED_CARD_AVATAR);
+    let avatar = author_avatar(
+        app,
+        state,
+        &author,
+        run.as_ref(),
+        theme::COLLAPSED_CARD_AVATAR,
+    );
     collapsed_card_row(
         state,
         card_id,
@@ -2620,6 +2628,11 @@ fn run_model_name(run: &RunRecord) -> Name {
     Name::Plain(model_name(&run.backend, model))
 }
 
+pub(super) fn run_backend(run: &RunRecord) -> Option<perch_agent::Backend> {
+    let model = reported_or_requested(&run.model, &run.requested_model);
+    agent_backend(&run.backend, model)
+}
+
 pub(super) fn reported_or_requested<'a>(reported: &'a str, requested: &'a str) -> &'a str {
     if reported.trim().is_empty() {
         requested
@@ -2634,6 +2647,7 @@ pub(crate) fn author_avatar(
     app: AppState,
     state: ReviewState,
     author: &Author,
+    run: Option<&RunRecord>,
     size: f64,
 ) -> floem::AnyView {
     match author {
@@ -2645,7 +2659,12 @@ pub(crate) fn author_avatar(
         )
         .into_any(),
         Author::User => viewer_avatar(app, size).into_any(),
-        Author::Agent { .. } => agent_avatar(size).into_any(),
+        Author::Agent { backend, model } => {
+            let resolved = run
+                .and_then(run_backend)
+                .or_else(|| agent_backend(backend, model));
+            agent_avatar(resolved, size).into_any()
+        }
     }
 }
 
@@ -2670,11 +2689,21 @@ fn viewer_login(app: AppState) -> Option<String> {
         .filter(|l| !l.is_empty())
 }
 
-/// An agent's mark in place of a face: its glyph on a grey disc.
-pub(crate) fn agent_avatar(size: f64) -> impl IntoView {
+/// An agent's mark in place of a face: its provider's mark on a grey disc,
+/// or the generic agent sparkles when the provider has none.
+pub(crate) fn agent_avatar(backend: Option<perch_agent::Backend>, size: f64) -> impl IntoView {
+    let logo_backend = backend.filter(|backend| icons::has_agent_logo(*backend));
+    let mark_name = match logo_backend {
+        Some(backend) => format!("agent-logo:{}", backend.name()),
+        None => "agent-logo:generic".to_string(),
+    };
     Container::new(
-        sidebar_glyph(SidebarIcon::Agents, theme::fg_muted)
-            .style(move |s| s.size(size * 0.6, size * 0.6)),
+        icon_in(
+            move || icons::agent_avatar_icon(logo_backend, theme::fg_muted()),
+            theme::fg_muted,
+        )
+        .debug_name(mark_name)
+        .style(move |s| s.size(size * 0.6, size * 0.6)),
     )
     .debug_name("agent-avatar")
     .style(move |s| {
@@ -3682,7 +3711,7 @@ fn local_message_view(
         after.push(perch_only_label().into_any());
     }
     after.push(after_review_label(state, message.created_at).into_any());
-    let avatar = author_avatar(app, state, &author, face.avatar());
+    let avatar = author_avatar(app, state, &author, message.run.as_ref(), face.avatar());
     let name = name_label(
         move || match agent_run {
             Some(run) => run.with(run_model_name),
@@ -3753,7 +3782,13 @@ fn pending_answer_view(
     let frame = comment_frame(
         face,
         place,
-        with_agent_card(agent_avatar(face.avatar()), app, state, live).into_any(),
+        with_agent_card(
+            agent_avatar(run_backend(&run), face.avatar()),
+            app,
+            state,
+            live,
+        )
+        .into_any(),
         byline,
         run_block(app, state, backend, run).into_any(),
     );
@@ -10536,5 +10571,110 @@ mod tests {
 
         let offsets = type_into(&mut harness, lines, "abc");
         assert_eq!(offsets, vec![mid_way; 3], "the box held still");
+    }
+
+    #[test]
+    fn agent_avatars_show_the_providers_mark_across_messages_pending_runs_and_collapsed_cards() {
+        for (backend, model, expected_logo) in [
+            ("claude-code", "claude-opus-5-5", "agent-logo:claude-code"),
+            ("codex", "gpt-5.5", "agent-logo:codex"),
+            ("gemini", "gemini-4-neon", "agent-logo:gemini"),
+            ("", "gemini-4-neon", "agent-logo:gemini"),
+            ("", "gpt-5.5", "agent-logo:codex"),
+            ("claude", "sonnet", "agent-logo:claude-code"),
+            ("opencode", "provider/model", "agent-logo:generic"),
+            ("", "unknown-model", "agent-logo:generic"),
+        ] {
+            // Completed answer in an expanded thread.
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let state = state_with_item();
+            let mut thread = github_thread_with_private_messages();
+            thread.messages[2].author = Author::Agent {
+                backend: backend.into(),
+                model: model.into(),
+            };
+            thread.messages[2].run = Some(RunRecord {
+                id: "run-done".into(),
+                status: RunStatus::Completed,
+                backend: backend.into(),
+                model: model.into(),
+                ..RunRecord::default()
+            });
+            state.comment_threads.set(Arc::new(vec![thread.clone()]));
+            let (cmd_backend, _) = crate::backend::Backend::recording();
+            let view = messages_view(
+                app,
+                state,
+                Rc::new(cmd_backend),
+                thread.id.clone(),
+                ThreadFace::Card,
+            )
+            .style(|s| s.width(600.0));
+            let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+            harness.rebuild();
+            harness.paint();
+            assert!(
+                find(harness.root_id(), expected_logo).is_some(),
+                "completed message for {backend}/{model}: expected {expected_logo}"
+            );
+
+            // Pending answer while a run is in flight.
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let state = state_with_item();
+            let mut pending_thread = github_thread_with_private_messages();
+            pending_thread.messages.truncate(2);
+            pending_thread.messages[1].run = Some(RunRecord {
+                id: "run-live".into(),
+                status: RunStatus::Running,
+                backend: backend.into(),
+                requested_model: model.into(),
+                ..RunRecord::default()
+            });
+            state
+                .comment_threads
+                .set(Arc::new(vec![pending_thread.clone()]));
+            let (cmd_backend, _) = crate::backend::Backend::recording();
+            let view = messages_view(
+                app,
+                state,
+                Rc::new(cmd_backend),
+                pending_thread.id.clone(),
+                ThreadFace::Card,
+            )
+            .style(|s| s.width(600.0));
+            let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 600.0);
+            harness.rebuild();
+            harness.paint();
+            assert!(
+                find(harness.root_id(), expected_logo).is_some(),
+                "pending run for {backend}/{model}: expected {expected_logo}"
+            );
+
+            // Collapsed card whose first message is from an agent reviewer.
+            let root = TestRoot::new();
+            let app = AppState::new();
+            let state = state_with_item();
+            let mut review_thread = github_thread_with_private_messages();
+            review_thread.messages.truncate(1);
+            review_thread.messages[0].origin = ThreadOrigin::Local;
+            review_thread.messages[0].author = Author::Agent {
+                backend: backend.into(),
+                model: model.into(),
+            };
+            review_thread.messages[0].run = None;
+            state
+                .comment_threads
+                .set(Arc::new(vec![review_thread.clone()]));
+            let view = collapsed_row(app, state, review_thread).style(|s| s.width(600.0));
+            let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 120.0);
+            harness.rebuild();
+            harness.paint();
+            assert!(
+                find(harness.root_id(), expected_logo).is_some(),
+                "collapsed card for {backend}/{model}: expected {expected_logo}"
+            );
+        }
     }
 }
