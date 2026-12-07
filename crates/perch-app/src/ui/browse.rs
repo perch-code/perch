@@ -193,8 +193,8 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     hit.kind,
                     hit.number,
                     hit.updated_at,
-                    hit.state.clone(),
-                    hit.merged,
+                    hit.subject_state(),
+                    hit.title.clone(),
                 )
             },
             move |hit| search_row(state, backend.clone(), hit),
@@ -672,5 +672,160 @@ mod tests {
         assert!(opened);
         assert!(!state.open_box.open.get(), "no box goes up");
         assert_eq!(review.phase.get(), crate::review::model::Phase::Preparing);
+    }
+
+    /// Merging a pull request, toggling draft, or renaming it updates its
+    /// visible Browse row immediately without waiting for GitHub search to
+    /// reindex.
+    #[test]
+    fn a_browse_row_reflects_a_merged_or_updated_pull_request() {
+        let root = TestRoot::new();
+        let state = AppState::new();
+        let review = crate::review::model::ReviewState::new();
+        state.review.set(Some(review));
+        state.sidebar_width.set(theme::SIDEBAR_MIN_WIDTH);
+        state.now.set("2026-09-20T12:00:00Z".parse().unwrap());
+        state.repos.set(vec![DeclaredRepo {
+            identity: "a/b".parse().unwrap(),
+            name: "b".into(),
+        }]);
+        state.item_filters.update(|f| {
+            f.tab = SidebarTab::Browse;
+            f.browse.view = BrowseView::All;
+        });
+        let (backend, _commands) = Backend::recording();
+        let view = crate::ui::sidebar::sidebar(state, Rc::new(backend), Rc::new(|_| {}));
+        let mut harness =
+            HeadlessHarness::new_with_size(root, view, theme::SIDEBAR_MIN_WIDTH, 700.0);
+        repaint(&mut harness);
+
+        let query = state.browse_query().unwrap();
+        state.apply(Event::BrowseResults {
+            account_revision: 0,
+            cursor: None,
+            query: query.clone(),
+            page: 1,
+            poll: false,
+            result: Ok(perch_forge::BrowsePage {
+                discovery_limited: false,
+                hits: vec![hit(1, "Fence"), hit(2, "Spans")],
+                next_cursor: None,
+            }),
+        });
+        repaint(&mut harness);
+
+        let row = find(harness.root_id(), "browse row:a/b#1").expect("no row");
+        assert!(find(row, "Merged").is_none());
+        let draft_row = find(harness.root_id(), "browse row:a/b#2").expect("no draft row");
+        assert!(find(draft_row, "Draft").is_some());
+
+        // Toggle draft #2 to ready-for-review and rename it at the same timestamp.
+        let ready_pr = perch_core::PullRequest {
+            number: 2,
+            title: "Spans ready".into(),
+            html_url: String::new(),
+            author_login: "rohan".into(),
+            author_account: None,
+            author_avatar_url: String::new(),
+            diff_refs: None,
+            head_sha: "abc".into(),
+            head_ref: "feat".into(),
+            base_sha: "def".into(),
+            base_ref: "main".into(),
+            draft: false,
+            merged: false,
+            state: "open".into(),
+            additions: 1,
+            deletions: 0,
+            changed_files: 1,
+            repo: "a/b".parse().unwrap(),
+            head_repo: None,
+            updated_at: Some("2026-09-19T12:00:00Z".parse().unwrap()),
+            review_requested: false,
+            checks: None,
+            review_decision: None,
+            merged_at: None,
+            merged_by: None,
+            closed_at: None,
+            requested_reviewers: Vec::new(),
+            milestone: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let mut ready_item = perch_core::Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-19T11:00:00Z".parse().unwrap(),
+        );
+        ready_item.id = "pr-2".into();
+        ready_item.subject = Some(perch_core::ItemSubject::PullRequest(ready_pr.clone()));
+        state.apply_with_review(
+            Event::PullRequestUpdated {
+                item_id: ready_item.id.clone(),
+                item: std::sync::Arc::new(ready_item),
+                pull_request: std::sync::Arc::new(ready_pr),
+                merge_attempt_id: None,
+            },
+            review,
+        );
+        repaint(&mut harness);
+        let ready_row = find(harness.root_id(), "browse row:a/b#2").expect("no row");
+        assert!(find(ready_row, "Draft").is_none());
+        assert!(find(ready_row, "Spans ready").is_some());
+
+        // Merge PR #1 and verify the Browse row immediately shows Merged.
+        let merged_pr = perch_core::PullRequest {
+            number: 1,
+            title: "Fence".into(),
+            html_url: String::new(),
+            author_login: "rohan".into(),
+            author_account: None,
+            author_avatar_url: String::new(),
+            diff_refs: None,
+            head_sha: "abc".into(),
+            head_ref: "feat".into(),
+            base_sha: "def".into(),
+            base_ref: "main".into(),
+            draft: false,
+            merged: true,
+            state: "closed".into(),
+            additions: 1,
+            deletions: 0,
+            changed_files: 1,
+            repo: "a/b".parse().unwrap(),
+            head_repo: None,
+            updated_at: Some("2026-09-20T12:00:00Z".parse().unwrap()),
+            review_requested: false,
+            checks: None,
+            review_decision: None,
+            merged_at: Some("2026-09-20T12:00:00Z".parse().unwrap()),
+            merged_by: Some("rohan".into()),
+            closed_at: Some("2026-09-20T12:00:00Z".parse().unwrap()),
+            requested_reviewers: Vec::new(),
+            milestone: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let mut merged_item = perch_core::Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-19T11:00:00Z".parse().unwrap(),
+        );
+        merged_item.id = "pr-1".into();
+        merged_item.subject = Some(perch_core::ItemSubject::PullRequest(merged_pr.clone()));
+        state.apply_with_review(Event::Items(vec![merged_item.clone()]), review);
+        state.apply_with_review(
+            Event::PullRequestUpdated {
+                item_id: merged_item.id.clone(),
+                item: std::sync::Arc::new(merged_item),
+                pull_request: std::sync::Arc::new(merged_pr),
+                merge_attempt_id: Some(1),
+            },
+            review,
+        );
+        repaint(&mut harness);
+        let merged_row = find(harness.root_id(), "browse row:a/b#1").expect("no merged row");
+        assert!(
+            find(merged_row, "Merged").is_some(),
+            "a merged PR says Merged in the Browse sidebar"
+        );
     }
 }

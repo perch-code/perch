@@ -2043,6 +2043,9 @@ impl AppState {
                 offline,
                 shown_early,
             } => {
+                if let Some(pull_request) = pull_request.as_deref() {
+                    self.reconcile_browse_with_pull_request(pull_request, false);
+                }
                 if !self.accepts_open_item(navigation_id, &item.id) {
                     tracing::debug!(item = %item.id, "ignored a stale item-open result");
                     return;
@@ -2151,6 +2154,7 @@ impl AppState {
                 item,
                 pull_request,
             } => {
+                self.reconcile_browse_with_pull_request(&pull_request, false);
                 if !self.accepts_open_item(navigation_id, &item.id) {
                     tracing::debug!(item = %item.id, "ignored a stale pull-request-open result");
                     return;
@@ -2210,6 +2214,7 @@ impl AppState {
                 offline,
                 fetched_at,
             } => {
+                self.reconcile_browse_with_issue(&issue);
                 if !self.accepts_open_item(navigation_id, &item.id) {
                     tracing::debug!(item = %item.id, "ignored a stale issue-open result");
                     return;
@@ -2667,6 +2672,7 @@ impl AppState {
             }
             Event::ItemsPolled(items) => {
                 if self.holds_items(&items) {
+                    self.reconcile_browse_with_items(&items);
                     self.pending_items.set(Some(items));
                 } else {
                     self.apply_with_review(Event::Items(items), review);
@@ -3089,6 +3095,7 @@ impl AppState {
                 pull_request,
                 merge_attempt_id,
             } => {
+                self.reconcile_browse_with_pull_request(&pull_request, true);
                 if review.is_item(&item_id) {
                     // The row's checkout is not the view's until the files
                     // it is waiting on arrive.
@@ -3410,6 +3417,7 @@ impl AppState {
                 item,
                 issue,
             } => {
+                self.reconcile_browse_with_issue(&issue);
                 let same_issue = review.issue.with_untracked(|current| {
                     current.as_ref().is_some_and(|current| {
                         current.repo == issue.repo && current.number == issue.number
@@ -3816,11 +3824,13 @@ impl AppState {
             // What the reader did sends the whole list, so whatever a poll
             // was holding back is in it.
             Event::Items(items) => {
+                self.reconcile_browse_with_items(&items);
                 self.items.set(items);
                 self.pending_items.set(None);
             }
             Event::ItemsPolled(items) => {
                 if self.holds_items(&items) {
+                    self.reconcile_browse_with_items(&items);
                     self.pending_items.set(Some(items));
                 } else {
                     self.apply(Event::Items(items));
@@ -3829,6 +3839,7 @@ impl AppState {
             // What the reader did sends the whole inbox, so whatever a
             // poll or a run's end was holding back goes up with it.
             Event::Notifications(notifications) => {
+                self.reconcile_browse_with_threads(&notifications);
                 self.notifications.set(notifications);
                 self.pending_notifications.set(None);
                 if let Some(activity) = self.pending_item_activity.get_untracked() {
@@ -3844,12 +3855,19 @@ impl AppState {
                     self.set_item_activity(activity);
                 }
             }
-            Event::DoneNotifications(threads) => self.done_notifications.set(threads),
-            Event::SnoozedNotifications(threads) => self.snoozed_notifications.set(threads),
+            Event::DoneNotifications(threads) => {
+                self.reconcile_browse_with_threads(&threads);
+                self.done_notifications.set(threads);
+            }
+            Event::SnoozedNotifications(threads) => {
+                self.reconcile_browse_with_threads(&threads);
+                self.snoozed_notifications.set(threads);
+            }
             Event::NotificationsPolled(notifications) => {
                 let first = !self.notifications_polled.get_untracked();
                 self.notifications_polled.set(true);
                 if !first && self.holds_notifications(&notifications) {
+                    self.reconcile_browse_with_threads(&notifications);
                     self.pending_notifications.set(Some(notifications));
                 } else {
                     self.apply(Event::Notifications(notifications));
@@ -3929,20 +3947,25 @@ impl AppState {
                 query,
                 page,
                 poll,
-                result,
-            } => self.browse.update(|all| {
+                mut result,
+            } => {
                 if account_revision != self.browse_revision.get_untracked() {
                     return;
                 }
-                let shown = all.entry(query).or_default();
-                if page == 1
-                    || cursor
-                        .as_ref()
-                        .is_some_and(|c| Some(c) == shown.next_cursor.as_ref())
-                {
-                    shown.take(page, poll, result)
+                if let Ok(found) = &mut result {
+                    self.reconcile_incoming_browse_hits(&mut found.hits);
                 }
-            }),
+                self.browse.update(|all| {
+                    let shown = all.entry(query).or_default();
+                    if page == 1
+                        || cursor
+                            .as_ref()
+                            .is_some_and(|c| Some(c) == shown.next_cursor.as_ref())
+                    {
+                        shown.take(page, poll, result)
+                    }
+                });
+            }
             Event::Meta { key, value } => self.take_meta(&key, value),
             // An empty notice is the backend saying the last one has been
             // read: the reader has moved on to something else.
@@ -4057,6 +4080,20 @@ impl AppState {
             Event::StarAsk => self.ask_for_star(),
             Event::Starred { added } => self.apply_starred(added),
             Event::UpdateInstalled => crate::windows::quit_app(),
+            Event::ReviewReady { pull_request, .. } => {
+                if let Some(pull_request) = pull_request.as_deref() {
+                    self.reconcile_browse_with_pull_request(pull_request, false);
+                }
+            }
+            Event::PullRequestReady { pull_request, .. } => {
+                self.reconcile_browse_with_pull_request(&pull_request, false);
+            }
+            Event::PullRequestUpdated { pull_request, .. } => {
+                self.reconcile_browse_with_pull_request(&pull_request, true);
+            }
+            Event::IssueReady { issue, .. } | Event::IssueUpdated { issue, .. } => {
+                self.reconcile_browse_with_issue(&issue);
+            }
             Event::CommentThreads { .. }
             | Event::AgentStep { .. }
             | Event::AgentSteer { .. }
@@ -4077,11 +4114,8 @@ impl AppState {
             | Event::HistoricalReviewFailed { .. }
             | Event::OpenItemChanged { .. }
             | Event::OpenItemRefreshed { .. }
-            | Event::IssueReady { .. }
             | Event::IssueHome { .. } => {}
             Event::ReviewProgress { .. }
-            | Event::ReviewReady { .. }
-            | Event::PullRequestReady { .. }
             | Event::ReviewFailed { .. }
             | Event::FileLoaded { .. }
             | Event::FileFailed { .. }
@@ -4107,7 +4141,6 @@ impl AppState {
             | Event::PullRequestOverviewLoading { .. }
             | Event::PullRequestOverviewReady { .. }
             | Event::PullRequestOverviewFailed { .. }
-            | Event::PullRequestUpdated { .. }
             | Event::PullRequestMergeStarted { .. }
             | Event::PullRequestMergeFailed { .. }
             | Event::PullRequestReviewStarted { .. }
@@ -4120,7 +4153,6 @@ impl AppState {
             | Event::DraftSaved { .. }
             | Event::ReplyPosted { .. }
             | Event::SuggestionCommitted { .. }
-            | Event::IssueUpdated { .. }
             | Event::IssueClosable { .. }
             | Event::CommitsReady { .. }
             | Event::ScopeReady { .. }
@@ -4774,6 +4806,222 @@ impl AppState {
         }
     }
 
+    fn reconcile_browse_with_pull_request(&self, pr: &perch_core::PullRequest, live: bool) {
+        let key = perch_core::SubjectKey::new(
+            pr.repo.clone(),
+            perch_core::ItemKind::PullRequest,
+            pr.number,
+        );
+        self.update_browse_subject(&key, |hit| hit.apply_pull_request(pr, live));
+    }
+
+    fn reconcile_browse_with_issue(&self, issue: &perch_core::Issue) {
+        let key = perch_core::SubjectKey::new(
+            issue.repo.clone(),
+            perch_core::ItemKind::Issue,
+            issue.number,
+        );
+        self.update_browse_subject(&key, |hit| hit.apply_issue(issue));
+    }
+
+    fn update_browse_subject(
+        &self,
+        key: &perch_core::SubjectKey,
+        mut update: impl FnMut(&mut perch_core::SearchHit) -> bool,
+    ) {
+        let changed = self.browse.with_untracked(|all| {
+            all.values().any(|page| {
+                page.hits
+                    .iter()
+                    .chain(page.held.iter().flat_map(|held| held.hits.iter()))
+                    .any(|hit| {
+                        if hit_key(hit) != *key {
+                            return false;
+                        }
+                        let mut probe = hit.clone();
+                        update(&mut probe)
+                    })
+            })
+        });
+        if !changed {
+            return;
+        }
+        self.browse.update(|all| {
+            for page in all.values_mut() {
+                page.reconcile(|hit| hit_key(hit) == *key && update(hit));
+            }
+        });
+    }
+
+    fn reconcile_browse_with_items(&self, items: &[Item]) {
+        let keys: HashSet<_> = self.browse.with_untracked(|all| {
+            all.values()
+                .flat_map(|page| {
+                    page.hits
+                        .iter()
+                        .chain(page.held.iter().flat_map(|held| held.hits.iter()))
+                })
+                .map(hit_key)
+                .collect()
+        });
+        if keys.is_empty() {
+            return;
+        }
+        let mut matching: HashMap<perch_core::SubjectKey, Vec<&perch_core::ItemSubject>> =
+            HashMap::new();
+        for item in items {
+            let Some(subject) = item.subject.as_ref() else {
+                continue;
+            };
+            let key = subject_key(subject);
+            if keys.contains(&key) {
+                matching.entry(key).or_default().push(subject);
+            }
+        }
+        if matching.is_empty() {
+            return;
+        }
+        let changed = self.browse.with_untracked(|all| {
+            all.values().any(|page| {
+                page.hits
+                    .iter()
+                    .chain(page.held.iter().flat_map(|held| held.hits.iter()))
+                    .any(|hit| {
+                        let Some(subjects) = matching.get(&hit_key(hit)) else {
+                            return false;
+                        };
+                        let mut probe = hit.clone();
+                        subjects.iter().fold(false, |acc, subject| {
+                            acc | probe.apply_subject(subject, false)
+                        })
+                    })
+            })
+        });
+        if !changed {
+            return;
+        }
+        self.browse.update(|all| {
+            for page in all.values_mut() {
+                page.reconcile(|hit| {
+                    let Some(subjects) = matching.get(&hit_key(hit)) else {
+                        return false;
+                    };
+                    subjects.iter().fold(false, |acc, subject| {
+                        acc | hit.apply_subject(subject, false)
+                    })
+                });
+            }
+        });
+    }
+
+    fn reconcile_browse_with_threads(&self, threads: &[Thread]) {
+        let keys: HashSet<_> = self.browse.with_untracked(|all| {
+            all.values()
+                .flat_map(|page| {
+                    page.hits
+                        .iter()
+                        .chain(page.held.iter().flat_map(|held| held.hits.iter()))
+                })
+                .map(hit_key)
+                .collect()
+        });
+        if keys.is_empty() {
+            return;
+        }
+        let mut matching: HashMap<perch_core::SubjectKey, Vec<&Thread>> = HashMap::new();
+        for thread in threads {
+            if thread.subject_snapshot.is_none() {
+                continue;
+            }
+            let Some((kind, number)) = thread.subject_identity() else {
+                continue;
+            };
+            let key = perch_core::SubjectKey::new(thread.repository.key.clone(), kind, number);
+            if keys.contains(&key) {
+                matching.entry(key).or_default().push(thread);
+            }
+        }
+        if matching.is_empty() {
+            return;
+        }
+        let changed = self.browse.with_untracked(|all| {
+            all.values().any(|page| {
+                page.hits
+                    .iter()
+                    .chain(page.held.iter().flat_map(|held| held.hits.iter()))
+                    .any(|hit| {
+                        let Some(threads) = matching.get(&hit_key(hit)) else {
+                            return false;
+                        };
+                        let mut probe = hit.clone();
+                        threads
+                            .iter()
+                            .fold(false, |acc, thread| acc | probe.apply_thread(thread))
+                    })
+            })
+        });
+        if !changed {
+            return;
+        }
+        self.browse.update(|all| {
+            for page in all.values_mut() {
+                page.reconcile(|hit| {
+                    let Some(threads) = matching.get(&hit_key(hit)) else {
+                        return false;
+                    };
+                    threads
+                        .iter()
+                        .fold(false, |acc, thread| acc | hit.apply_thread(thread))
+                });
+            }
+        });
+    }
+
+    fn reconcile_incoming_browse_hits(&self, hits: &mut [perch_core::SearchHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        let keys: HashSet<_> = hits.iter().map(hit_key).collect();
+        self.items.with_untracked(|items| {
+            apply_items_to_hits(hits, &keys, items);
+        });
+        self.pending_items.with_untracked(|pending| {
+            if let Some(items) = pending {
+                apply_items_to_hits(hits, &keys, items);
+            }
+        });
+        if let Some(review) = self.review.get_untracked() {
+            review.pull_request.with_untracked(|pull_request| {
+                if let Some(pr) = pull_request.as_deref() {
+                    for hit in hits.iter_mut() {
+                        hit.apply_pull_request(pr, false);
+                    }
+                }
+            });
+            review.issue.with_untracked(|issue| {
+                if let Some(issue) = issue.as_deref() {
+                    for hit in hits.iter_mut() {
+                        hit.apply_issue(issue);
+                    }
+                }
+            });
+        }
+        for source in [
+            self.notifications,
+            self.done_notifications,
+            self.snoozed_notifications,
+        ] {
+            source.with_untracked(|threads| {
+                apply_threads_to_hits(hits, &keys, threads);
+            });
+        }
+        self.pending_notifications.with_untracked(|pending| {
+            if let Some(threads) = pending {
+                apply_threads_to_hits(hits, &keys, threads);
+            }
+        });
+    }
+
     /// Put up the items a poll was holding back.
     fn show_pending_items(&self) {
         let Some(items) = self.pending_items.get_untracked() else {
@@ -5141,11 +5389,70 @@ impl BrowsePage {
             self.pages = 1;
         }
     }
+
+    /// Reconcile both the shown hits and any held refetch against fresher
+    /// subject state Perch has learned directly.
+    fn reconcile(&mut self, mut update: impl FnMut(&mut perch_core::SearchHit) -> bool) -> bool {
+        let mut changed = false;
+        for hit in &mut self.hits {
+            changed |= update(hit);
+        }
+        if let Some(held) = self.held.as_mut() {
+            for hit in &mut held.hits {
+                changed |= update(hit);
+            }
+        }
+        changed
+    }
 }
 
 /// A search result's identity: its repository and number.
 fn hit_key(hit: &perch_core::SearchHit) -> perch_core::SubjectKey {
     perch_core::SubjectKey::new(hit.repo.clone(), hit.kind, hit.number)
+}
+
+fn subject_key(subject: &perch_core::ItemSubject) -> perch_core::SubjectKey {
+    perch_core::SubjectKey::new(subject.repo().clone(), subject.kind(), subject.number())
+}
+
+fn apply_items_to_hits(
+    hits: &mut [perch_core::SearchHit],
+    keys: &HashSet<perch_core::SubjectKey>,
+    items: &[Item],
+) {
+    for item in items {
+        let Some(subject) = item.subject.as_ref() else {
+            continue;
+        };
+        if !keys.contains(&subject_key(subject)) {
+            continue;
+        }
+        for hit in hits.iter_mut() {
+            hit.apply_subject(subject, false);
+        }
+    }
+}
+
+fn apply_threads_to_hits(
+    hits: &mut [perch_core::SearchHit],
+    keys: &HashSet<perch_core::SubjectKey>,
+    threads: &[Thread],
+) {
+    for thread in threads {
+        if thread.subject_snapshot.is_none() {
+            continue;
+        }
+        let Some((kind, number)) = thread.subject_identity() else {
+            continue;
+        };
+        let key = perch_core::SubjectKey::new(thread.repository.key.clone(), kind, number);
+        if !keys.contains(&key) {
+            continue;
+        }
+        for hit in hits.iter_mut() {
+            hit.apply_thread(thread);
+        }
+    }
 }
 
 /// Activity as the backend sends it, by item.
@@ -5986,6 +6293,208 @@ mod tests {
         app.show_held_back();
         assert_eq!(app.held_back_news(), None);
         assert_eq!(app.browse.with(|all| numbers(&all[&query])), [2, 1]);
+    }
+
+    #[test]
+    fn merged_pull_request_updates_browse_rows_and_survives_lagging_search_polls() {
+        let app = AppState::new();
+        let review = ReviewState::new();
+        app.review.set(Some(review));
+        app.item_filters.update(|f| {
+            f.tab = SidebarTab::Browse;
+            f.browse.view = crate::items::BrowseView::Yours;
+        });
+        let query = app.browse_query().unwrap();
+        let browse_event = |hits, poll| Event::BrowseResults {
+            account_revision: 0,
+            cursor: None,
+            query: query.clone(),
+            page: 1,
+            poll,
+            result: found(hits, false),
+        };
+
+        // Load page 1 and hold a newer poll that also includes PR #1 as open.
+        app.apply(browse_event(vec![hit(1, "one")], false));
+        app.apply(browse_event(vec![hit(2, "two"), hit(1, "one")], true));
+        assert_eq!(app.held_back_news().as_deref(), Some("1 new result"));
+
+        // Merge PR #1 and send both Items and PullRequestUpdated, as the backend does.
+        let mut merged = pull_request(1, "head", "closed");
+        merged.repo = "a/b".parse().unwrap();
+        merged.merged = true;
+        merged.updated_at = Some("2026-09-20T10:05:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
+        item.id = "pr-1".into();
+        item.subject = Some(perch_core::ItemSubject::PullRequest(merged.clone()));
+        app.apply_with_review(Event::Items(vec![item.clone()]), review);
+        app.apply_with_review(
+            Event::PullRequestUpdated {
+                item_id: item.id.clone(),
+                item: Arc::new(item),
+                pull_request: Arc::new(merged.clone()),
+                merge_attempt_id: Some(1),
+            },
+            review,
+        );
+
+        // Both the shown row and the held refetch row reflect the merge.
+        let shown_state = app.browse.with(|all| all[&query].hits[0].subject_state());
+        assert_eq!(shown_state, perch_core::SubjectState::PrMerged);
+        let held_state = app.browse.with(|all| {
+            all[&query]
+                .held
+                .as_ref()
+                .unwrap()
+                .hits
+                .iter()
+                .find(|h| h.number == 1)
+                .unwrap()
+                .subject_state()
+        });
+        assert_eq!(held_state, perch_core::SubjectState::PrMerged);
+
+        // Showing the held poll keeps #1 merged.
+        app.show_held_back();
+        let after_held = app.browse.with(|all| {
+            all[&query]
+                .hits
+                .iter()
+                .find(|h| h.number == 1)
+                .unwrap()
+                .subject_state()
+        });
+        assert_eq!(after_held, perch_core::SubjectState::PrMerged);
+
+        // A lagging poll whose search index still reports #1 as open must not revert it.
+        app.apply(browse_event(vec![hit(2, "two"), hit(1, "one")], true));
+        let after_lagging_poll = app.browse.with(|all| {
+            all[&query]
+                .hits
+                .iter()
+                .find(|h| h.number == 1)
+                .unwrap()
+                .subject_state()
+        });
+        assert_eq!(after_lagging_poll, perch_core::SubjectState::PrMerged);
+    }
+
+    #[test]
+    fn stale_cached_item_does_not_overwrite_newer_browse_search_hit() {
+        let app = AppState::new();
+        app.item_filters.update(|f| {
+            f.tab = SidebarTab::Browse;
+            f.browse.view = crate::items::BrowseView::Yours;
+        });
+        let query = app.browse_query().unwrap();
+
+        // An older cached item from before the PR was closed externally.
+        let mut stale_open = pull_request(1, "head", "open");
+        stale_open.repo = "a/b".parse().unwrap();
+        stale_open.updated_at = Some("2026-09-20T09:00:00Z".parse().unwrap());
+        let mut item = Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-20T08:00:00Z".parse().unwrap(),
+        );
+        item.id = "pr-1".into();
+        item.subject = Some(perch_core::ItemSubject::PullRequest(stale_open));
+        app.apply(Event::Items(vec![item]));
+
+        let mut closed_hit = hit(1, "closed externally");
+        closed_hit.state = "closed".into();
+        closed_hit.updated_at = "2026-09-20T10:00:00Z".parse().unwrap();
+        app.apply(Event::BrowseResults {
+            account_revision: 0,
+            cursor: None,
+            query: query.clone(),
+            page: 1,
+            poll: false,
+            result: found(vec![closed_hit], false),
+        });
+
+        let state = app.browse.with(|all| all[&query].hits[0].subject_state());
+        assert_eq!(state, perch_core::SubjectState::PrClosed);
+    }
+
+    #[test]
+    fn issue_update_and_merged_notification_update_browse_rows() {
+        let app = AppState::new();
+        app.item_filters.update(|f| {
+            f.tab = SidebarTab::Browse;
+            f.browse.view = crate::items::BrowseView::Yours;
+        });
+        let query = app.browse_query().unwrap();
+        let mut issue_hit = hit(7, "an issue");
+        issue_hit.kind = perch_core::ItemKind::Issue;
+        app.apply(Event::BrowseResults {
+            account_revision: 0,
+            cursor: None,
+            query: query.clone(),
+            page: 1,
+            poll: false,
+            result: found(vec![hit(1, "a pr"), issue_hit], false),
+        });
+
+        let mut thread = notification("t1", false);
+        thread.repository.key = "a/b".parse().unwrap();
+        thread.subject.kind = perch_core::SubjectKind::PullRequest;
+        thread.subject.url = Some("https://api.github.com/repos/a/b/pulls/1".into());
+        thread.subject_snapshot = Some(perch_core::SubjectSnapshot {
+            author_login: "u".into(),
+            author_account: None,
+            author_avatar_url: String::new(),
+            state: perch_core::SubjectState::PrMerged,
+            churn: None,
+            review_requested: false,
+            participants: None,
+            closed_at: Some("2026-09-20T10:05:00Z".parse().unwrap()),
+            closed_by: None,
+            at: "2026-09-20T10:05:00Z".parse().unwrap(),
+        });
+        app.apply(Event::Notifications(vec![thread]));
+        assert_eq!(
+            app.browse.with(|all| all[&query].hits[0].subject_state()),
+            perch_core::SubjectState::PrMerged
+        );
+
+        let closed_issue = perch_core::Issue {
+            number: 7,
+            remote_id: None,
+            handle: None,
+            title: "an issue".into(),
+            body: String::new(),
+            reactions: Default::default(),
+            viewer_can_update: false,
+            state: "closed".into(),
+            state_reason: Some("not_planned".into()),
+            author_login: "u".into(),
+            author_avatar_url: String::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            comments: 0,
+            created_at: None,
+            html_url: None,
+            updated_at: "2026-09-20T10:06:00Z".parse().unwrap(),
+            repo: "a/b".parse().unwrap(),
+        };
+        let mut issue_item = Item::new(
+            &"a/b".parse().unwrap(),
+            "2026-09-20T09:00:00Z".parse().unwrap(),
+        );
+        issue_item.id = "issue-7".into();
+        issue_item.subject = Some(perch_core::ItemSubject::Issue(closed_issue.clone()));
+        app.apply(Event::IssueUpdated {
+            item_id: issue_item.id.clone(),
+            item: Arc::new(issue_item),
+            issue: Arc::new(closed_issue),
+        });
+        assert_eq!(
+            app.browse.with(|all| all[&query].hits[1].subject_state()),
+            perch_core::SubjectState::IssueNotPlanned
+        );
     }
 
     #[test]
