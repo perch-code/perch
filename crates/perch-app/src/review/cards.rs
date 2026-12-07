@@ -2864,7 +2864,11 @@ fn event_parts(
                 let goes = Some(reference.html_url.clone())
                     .filter(|url| !url.is_empty())
                     .map(Goes::Url);
-                let mut runs = vec![Run::new(reference.slug(), Face::Strong, goes.clone())];
+                let mut runs = vec![Run::new(
+                    reference.slug(state.forge_kind()),
+                    Face::Strong,
+                    goes.clone(),
+                )];
                 if !reference.title.is_empty() {
                     runs.push(Run::new(" ", Face::Muted, goes.clone()));
                     runs.push(Run::new(reference.title.clone(), Face::Muted, goes));
@@ -2878,7 +2882,12 @@ fn event_parts(
         add(
             &mut text,
             vec![Run::new(
-                format!("#{number}"),
+                (if state.issue.with(Option::is_some) {
+                    perch_core::ItemKind::Issue
+                } else {
+                    perch_core::ItemKind::PullRequest
+                })
+                .reference(state.forge_kind(), *number),
                 Face::Strong,
                 Some(Goes::Browser(url.clone())),
             )],

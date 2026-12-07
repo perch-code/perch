@@ -29,6 +29,14 @@ pub fn browse(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     .style(|s| s.flex_col().width_full().flex_grow(1.0_f32).min_height(0.0))
 }
 
+pub(super) fn open_repository_settings(state: AppState) {
+    state
+        .settings
+        .section
+        .set(super::settings::Section::Repositories);
+    super::settings::show(state, None);
+}
+
 /// The first row while the search box holds something Open… reads: a
 /// URL, `owner/repo#57` or `#57`. It opens as a result's row does, under
 /// the progress card, which says what is wrong if it can't.
@@ -38,7 +46,14 @@ fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         let hosts = state.configured_forge_hosts();
         crate::reference::parse(&text, &hosts)?;
         Some(match crate::ui::open_box::target(state, &text) {
-            Ok((repo, reference)) => format!("Open {}#{}", repo.display_name(), reference.number),
+            Ok((repo, reference)) => format!(
+                "Open {}{}",
+                repo.display_name(),
+                reference
+                    .kind
+                    .unwrap_or(ItemKind::Issue)
+                    .reference(state.forge_kind_for_repo(&repo), reference.number)
+            ),
             Err(_) => format!("Open {}", text.trim()),
         })
     };
@@ -106,7 +121,14 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         let hits = page().map(|page| page.hits).unwrap_or_default();
         state
             .item_query
-            .with(|q| crate::items::search_hits(&hits, q))
+            .with(|q| crate::items::search_hits(&hits, q, |repo| state.forge_kind_for_repo(repo)))
+    };
+    let needs_repository = move || {
+        query.get().is_none()
+            && state.item_filters.with(|f| f.repository.is_none())
+            && state
+                .repos
+                .with(|repos| repos.iter().all(|r| r.identity.is_local()))
     };
     let more_backend = backend.clone();
     Stack::vertical((
@@ -155,6 +177,14 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                 .padding(24.0)
                 .apply_if(!empty, |s| s.hide())
         }),
+        super::widgets::action_button(
+            || "Add a repository in Settings".into(),
+            "browse-add-repository",
+            false,
+            || true,
+            move || open_repository_settings(state),
+        )
+        .style(move |s| s.margin(12.0).apply_if(!needs_repository(), |s| s.hide())),
         dyn_stack(
             visible,
             |hit: &SearchHit| {
@@ -170,6 +200,10 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             move |hit| search_row(state, backend.clone(), hit),
         )
         .style(|s| s.flex_col().width_full().gap(1.0)),
+        Label::new("Bitbucket repository discovery was limited. Select a repository to search it directly.")
+            .debug_name("browse repository limit")
+            .style(move |s| s.font_size(theme::TEXT_META).color(theme::nav_subtle()).padding(8.0)
+                .apply_if(!page().is_some_and(|p| p.discovery_limited), |s| s.hide())),
         Label::new("Show more")
             .debug_name("browse more")
             .on_event_stop(el::Click, move |_, _| {
@@ -218,9 +252,13 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
     let note = match subject_state {
         SubjectState::PrDraft => Some("Draft"),
         SubjectState::PrMerged => Some("Merged"),
-        SubjectState::PrClosed | SubjectState::IssueClosed | SubjectState::IssueNotPlanned => {
-            Some("Closed")
-        }
+        SubjectState::PrClosed => Some(
+            state
+                .forge_kind_for_repo(&repo)
+                .unwrap_or_else(perch_core::ForgeKind::local)
+                .change_closed_label(),
+        ),
+        SubjectState::IssueClosed | SubjectState::IssueNotPlanned => Some("Closed"),
         _ => None,
     };
     let content = Stack::horizontal((
@@ -240,7 +278,7 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
                     // Who acted last once a look has found them; whoever
                     // opened it until then.
                     let author = nav_row::Face::new(avatar, hit.author_login.clone());
-                    let key = (repo.clone(), number);
+                    let key = (repo.clone(), kind, number);
                     move || {
                         state
                             .participants
@@ -255,7 +293,7 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
                 },
                 repo.display_name().to_owned(),
                 None,
-                nav_row::reference(Some(number)),
+                kind.reference(state.forge_kind_for_repo(&repo), number),
                 nav_row::note(note.map(str::to_string), theme::nav_muted),
                 Empty::new(),
             ),
@@ -270,7 +308,11 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
     let open_repo = repo.clone();
     let menu_backend = backend.clone();
     let row = Container::new(content)
-        .debug_name(format!("browse row:{}#{number}", repo.display_name()))
+        .debug_name(format!(
+            "browse row:{}{}",
+            repo.display_name(),
+            kind.reference(state.forge_kind_for_repo(&repo), number)
+        ))
         .on_event_stop(el::Click, move |_, _| {
             open_hit(state, &backend, &open_repo, kind, number)
         })
@@ -298,10 +340,7 @@ pub(crate) fn open_hit(
     }
     let navigation_id = backend.open_subject(repo, kind, number);
     state.begin_open(
-        match kind {
-            ItemKind::PullRequest => "Reading the pull request",
-            ItemKind::Issue => "Reading the issue",
-        },
+        crate::ui::open_box::reading(kind, state.forge_kind_for_repo(repo)),
         navigation_id,
     );
     crate::review::notified::follow_subject(state, repo, kind, number);
@@ -318,7 +357,7 @@ pub(crate) fn visible_hits(state: AppState) -> Vec<SearchHit> {
         .unwrap_or_default();
     state
         .item_query
-        .with(|q| crate::items::search_hits(&hits, q))
+        .with(|q| crate::items::search_hits(&hits, q, |repo| state.forge_kind_for_repo(repo)))
 }
 
 /// A Browse result offers the inbox action for its current notification state.
@@ -348,7 +387,10 @@ fn search_menu(
                     .action(move || super::notifications::done(state, &backend, &thread))
             })
             .separator();
-    } else if let Some(id) = state.put_away_thread(repo, kind, number) {
+    } else if let Some(id) = state
+        .put_away_thread(repo, kind, number)
+        .filter(|_| state.repo_supports(repo, perch_forge::ForgeCapabilities::NOTIFICATIONS))
+    {
         menu = menu
             .item("Move to Inbox", move |item| {
                 let backend = backend.clone();
@@ -472,6 +514,7 @@ mod tests {
             page: 1,
             poll: false,
             result: Ok(perch_forge::BrowsePage {
+                discovery_limited: false,
                 hits: vec![hit(1, "Fence"), hit(2, "Spans")],
                 next_cursor: Some("opaque-page".into()),
             }),
@@ -526,6 +569,11 @@ mod tests {
         repaint(&mut harness);
         assert!(searches(&mut commands).is_empty());
         assert!(find(harness.root_id(), "No forge repository to search").is_some());
+        state.repos.set(Vec::new());
+        crate::ui::sidebar::set_filters(state, |f| f.repository = None);
+        repaint(&mut harness);
+        assert!(find(harness.root_id(), "Pick a repository").is_some());
+        assert!(shown(&harness, "browse-add-repository"));
     }
 
     /// Browse can mark active notifications Done and restore Done or snoozed ones.

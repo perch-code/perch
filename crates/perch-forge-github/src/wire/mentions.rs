@@ -53,6 +53,8 @@ impl MentionableUsersData {
             .flatten()
             .filter(|n| !n.login.is_empty())
             .map(|n| MentionableUser {
+                mention_username: None,
+                bitbucket_account: None,
                 login: n.login,
                 name: n.name.filter(|name| !name.trim().is_empty()),
                 avatar_url: n.avatar_url,
@@ -81,16 +83,22 @@ mod tests {
             data.into_users(),
             vec![
                 MentionableUser {
+                    mention_username: None,
+                    bitbucket_account: None,
                     login: "cadonna".into(),
                     name: Some("Bruno Cadonna".into()),
                     avatar_url: "https://avatars/1".into(),
                 },
                 MentionableUser {
+                    mention_username: None,
+                    bitbucket_account: None,
                     login: "agavra".into(),
                     name: None,
                     avatar_url: String::new(),
                 },
                 MentionableUser {
+                    mention_username: None,
+                    bitbucket_account: None,
                     login: "calavera".into(),
                     name: None,
                     avatar_url: String::new(),

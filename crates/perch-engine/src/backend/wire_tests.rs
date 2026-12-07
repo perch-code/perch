@@ -24,6 +24,63 @@ fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T
 }
 
 #[test]
+fn protocol_28_preserves_forge_references_and_defaults_older_messages() {
+    let event = Event::OpenReferenceResolved {
+        forge: Some(perch_core::ForgeKind::GitLab),
+        navigation_id: 4,
+        kind: ItemKind::PullRequest,
+    };
+    round_trip(&event);
+    let mut json = serde_json::to_value(&event).unwrap();
+    json["OpenReferenceResolved"]
+        .as_object_mut()
+        .unwrap()
+        .remove("forge");
+    let old: Event = serde_json::from_value(json).unwrap();
+    assert!(matches!(
+        old,
+        Event::OpenReferenceResolved { forge: None, .. }
+    ));
+    let command = Command::IssueReferences {
+        item_id: "item".into(),
+        repo: "gitlab.com/org/repo".parse().unwrap(),
+        query: "review".into(),
+        merge_requests: true,
+    };
+    round_trip(&command);
+    let mut json = serde_json::to_value(&command).unwrap();
+    json["IssueReferences"]
+        .as_object_mut()
+        .unwrap()
+        .remove("merge_requests");
+    assert!(matches!(
+        serde_json::from_value::<Command>(json).unwrap(),
+        Command::IssueReferences {
+            merge_requests: false,
+            ..
+        }
+    ));
+    let results = Event::IssueReferences {
+        item_id: "item".into(),
+        merge_requests: true,
+        query: "review".into(),
+        references: vec![],
+    };
+    round_trip(&results);
+    let mut json = serde_json::to_value(&results).unwrap();
+    json["IssueReferences"]
+        .as_object_mut()
+        .unwrap()
+        .remove("merge_requests");
+    assert!(matches!(
+        serde_json::from_value::<Event>(json).unwrap(),
+        Event::IssueReferences {
+            merge_requests: false,
+            ..
+        }
+    ));
+}
+#[test]
 fn image_requests_and_replies_from_older_peers_have_no_account_context() {
     let cmd = serde_json::from_str::<Command>(r#"{"WantPicture":{"url":"image"}}"#).unwrap();
     assert!(matches!(cmd, Command::WantPicture { item_id: None, .. }));
@@ -1148,7 +1205,7 @@ async fn a_resync_gives_a_late_client_what_one_there_all_along_has() {
     let (engine, _) = engine_with(dir.path(), |ctx| {
         // A look at who acted last happened before the client came.
         ctx.participants.lock().unwrap().insert(
-            ("a/b".parse().unwrap(), 7),
+            ("a/b".parse().unwrap(), ItemKind::Issue, 7),
             vec![perch_core::Participant {
                 login: "octocat".into(),
                 avatar_url: String::new(),
@@ -1173,7 +1230,10 @@ async fn a_resync_gives_a_late_client_what_one_there_all_along_has() {
         }
         None
     });
-    assert_eq!(participants[0].0, ("a/b".parse().unwrap(), 7));
+    assert_eq!(
+        participants[0].0,
+        ("a/b".parse().unwrap(), ItemKind::Issue, 7)
+    );
     // The runs replace what the client has, and every kept setting is
     // said, one never kept as none, so a reconnecting client's goes back.
     assert_eq!(whole_runs, Some(true));
@@ -1393,6 +1453,7 @@ async fn a_hung_notification_poll_does_not_block_open_reference() {
             Event::OpenReferenceResolved {
                 navigation_id: 77,
                 kind: perch_core::ItemKind::PullRequest,
+                ..
             }
         ) {
             assert_eq!(window, 1);

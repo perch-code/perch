@@ -49,16 +49,13 @@ impl InboxRow {
     }
 }
 
-/// The inbox: `threads` in GitHub's order, with the visible activity of
-/// items that have no GitHub subject (pull request or issue) fitted in by
-/// time. An item with a pull request or issue has GitHub's notifications
-/// instead, so a row it had before one was opened goes. `threads` is the
-/// whole list, before any filter, so a row's place doesn't depend on what
-/// is hidden.
+/// Interleave remote notifications with local activity by timestamp. A subject
+/// on a notification-enabled forge gets its activity from the remote inbox.
 pub fn rows(
     threads: &[Thread],
     activity: &HashMap<String, ItemActivity>,
     items: &[Item],
+    has_notifications: impl Fn(&RepoKey) -> bool,
 ) -> Vec<InboxRow> {
     let mut subject_pins = HashMap::new();
     let mut local = Vec::new();
@@ -68,8 +65,15 @@ pub fn rows(
                 (subject.repo(), subject.kind(), subject.number()),
                 item.pinned_at,
             );
-        } else if let Some(activity) = activity.get(&item.id).filter(|a| a.is_visible()) {
-            local.push((activity, item));
+        }
+        if item
+            .subject
+            .as_ref()
+            .is_none_or(|s| !has_notifications(s.repo()))
+        {
+            if let Some(activity) = activity.get(&item.id).filter(|a| a.is_visible()) {
+                local.push((activity, item));
+            }
         }
     }
     // Newest first; ties by item id so the order is stable.
@@ -121,6 +125,7 @@ pub fn filter_rows(
         rows,
         filters,
         |_| viewer.map(|s| AccountIdentity::Login(s.to_owned())),
+        |repo| perch_forge::web::unconfigured_public_kind(repo.host()),
         repository,
         query,
     )
@@ -131,6 +136,7 @@ pub fn filter_rows_for(
     rows: &[InboxRow],
     filters: &InboxFilters,
     mut viewer_for: impl FnMut(&RepoKey) -> Option<AccountIdentity>,
+    forge_for: impl Fn(&RepoKey) -> Option<perch_core::ForgeKind>,
     repository: Option<&RepoKey>,
     query: &str,
 ) -> Vec<InboxRow> {
@@ -140,28 +146,47 @@ pub fn filter_rows_for(
         .filter(|row| {
             let repo = match row {
                 InboxRow::Thread(t) => &t.repository.key,
-                InboxRow::Local { item, .. } => &item.repo,
+                InboxRow::Local { item, .. } => item.subject_repo(),
             };
             let account = viewer_for(repo);
             let viewer = account.as_ref();
             match row {
-                InboxRow::Thread(thread) => {
-                    admits_thread(thread, filters, viewer, repository, &search)
-                }
+                InboxRow::Thread(thread) => admits_thread(
+                    thread,
+                    filters,
+                    viewer,
+                    repository,
+                    &search,
+                    forge_for(repo),
+                ),
                 InboxRow::Local { activity, item } => {
+                    let (login, mine) = match &item.subject {
+                        Some(perch_core::ItemSubject::PullRequest(pr)) => (
+                            pr.author_login.as_str(),
+                            viewer.is_some_and(|v| {
+                                v.matches_author(&pr.author_login, pr.author_account.as_deref())
+                            }),
+                        ),
+                        Some(perch_core::ItemSubject::Issue(issue)) => (
+                            issue.author_login.as_str(),
+                            viewer.is_some_and(|v| v.matches_author(&issue.author_login, None)),
+                        ),
+                        None => (viewer.map_or("", AccountIdentity::login), viewer.is_some()),
+                    };
                     (!filters.unread_only || activity.is_unread())
                         && matches!(filters.whose, BrowseView::Yours | BrowseView::All)
-                        && repository.is_none_or(|key| *key == item.repo)
+                        && repository.is_none_or(|key| key == repo)
                         && filters.kind.is_none_or(|kind| {
                             item.subject.as_ref().is_some_and(|s| s.kind() == kind)
                         })
                         && filters.state.admits(item.is_closed())
-                        && search.admits_author(
-                            viewer.map_or("", AccountIdentity::login),
-                            viewer.is_some(),
-                        )
+                        && search.admits_author(login, mine)
                         && (search.text.is_empty()
-                            || search.text.matches_item(item, Some(&chip(&activity.event))))
+                            || search.text.matches_item(
+                                item,
+                                forge_for(item.subject_repo()),
+                                Some(&chip(&activity.event)),
+                            ))
                 }
             }
         })
@@ -218,13 +243,25 @@ impl Search {
             })
     }
 
-    fn matches_thread_text(&self, thread: &Thread, author: &str) -> bool {
+    fn matches_thread_text(
+        &self,
+        thread: &Thread,
+        author: &str,
+        forge: Option<perch_core::ForgeKind>,
+    ) -> bool {
         if self.text.is_empty() {
             return true;
         }
         let number = thread
             .number_hint()
-            .map(|number| format!("#{number}"))
+            .map(|number| {
+                let kind = if thread.subject.kind == perch_core::SubjectKind::PullRequest {
+                    perch_core::ItemKind::PullRequest
+                } else {
+                    perch_core::ItemKind::Issue
+                };
+                kind.reference(forge, number)
+            })
             .unwrap_or_default();
         self.text.matches(&[
             &thread.subject.title,
@@ -246,6 +283,7 @@ fn admits_thread(
     viewer: Option<&AccountIdentity>,
     repository: Option<&RepoKey>,
     search: &Search,
+    forge: Option<perch_core::ForgeKind>,
 ) -> bool {
     let author = thread
         .subject_snapshot
@@ -266,7 +304,7 @@ fn admits_thread(
         })
         && filters.state.admits(closed(thread))
         && search.admits_author(author, viewer_authored(thread, viewer))
-        && search.matches_thread_text(thread, author)
+        && search.matches_thread_text(thread, author, forge)
 }
 
 /// What a local row's chip says happened: `Claude · Work · 3 files`,
@@ -385,7 +423,7 @@ pub fn row_repository_options(rows: &[InboxRow]) -> Vec<RepoKey> {
         .iter()
         .map(|row| match row {
             InboxRow::Thread(thread) => thread.repository.key.clone(),
-            InboxRow::Local { item, .. } => item.repo.clone(),
+            InboxRow::Local { item, .. } => item.subject_repo().clone(),
         })
         .filter(|repo| seen.insert(repo.clone()))
         .collect();
@@ -680,7 +718,14 @@ mod tests {
             ..Default::default()
         };
         for (filters, query) in [(&yours, ""), (&InboxFilters::default(), "author:@me")] {
-            let hits = filter_rows_for(&rows, filters, |_| Some(viewer.clone()), None, query);
+            let hits = filter_rows_for(
+                &rows,
+                filters,
+                |_| Some(viewer.clone()),
+                |_| None,
+                None,
+                query,
+            );
             assert_eq!(hits, rows[..1]);
         }
     }
@@ -1014,7 +1059,7 @@ mod tests {
         .into_iter()
         .map(|a| (a.item_id.clone(), a))
         .collect();
-        let rows = rows(&threads, &activity, &items);
+        let rows = rows(&threads, &activity, &items, |_| true);
         assert_eq!(
             keys(&rows),
             ["thread:2", "thread:1", "item:a", "thread:0", "item:b"]
@@ -1054,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn items_with_a_github_subject_do_not_produce_local_rows() {
+    fn local_activity_on_subjects_depends_on_their_forges_notifications() {
         let mut issue_item = Item::new(
             &"org/one".parse().unwrap(),
             "2026-09-19T12:00:00Z".parse().unwrap(),
@@ -1087,8 +1132,11 @@ mod tests {
             Reason::Mention,
             false,
         )];
-        let built = rows(&threads, &activity, &items);
+        let built = rows(&threads, &activity, &items, |_| true);
         assert_eq!(keys(&built), ["item:branch", "thread:7"]);
+        let mut local = keys(&rows(&[], &activity, &items, |_| false));
+        local.sort();
+        assert_eq!(local, ["item:branch", "item:issue", "item:pr"]);
     }
 
     #[test]
@@ -1112,10 +1160,15 @@ mod tests {
             release.clone(),
         ];
         let pins = |item: &Item| {
-            rows(&threads, &HashMap::new(), std::slice::from_ref(item))
-                .iter()
-                .map(InboxRow::pinned_at)
-                .collect::<Vec<_>>()
+            rows(
+                &threads,
+                &HashMap::new(),
+                std::slice::from_ref(item),
+                |_| true,
+            )
+            .iter()
+            .map(InboxRow::pinned_at)
+            .collect::<Vec<_>>()
         };
         assert_eq!(pins(&item), [item.pinned_at, None, None, release.pinned_at]);
         item.pinned_at = None;

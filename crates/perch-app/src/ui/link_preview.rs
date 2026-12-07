@@ -969,7 +969,11 @@ fn resolve_github(
     }
     (
         CardContent::Loading {
-            header: link.header_label(),
+            header: link.header_label(
+                state
+                    .and_then(|app| app.forge_kind_for_repo(link.repo()))
+                    .or_else(|| perch_forge::web::unconfigured_public_kind(link.repo().host())),
+            ),
             subtitle: "Loading preview\u{2026}".into(),
         },
         Some(WaitingFor::GitHub(key)),
@@ -1107,6 +1111,17 @@ fn github_preview_view(
     state: Option<AppState>,
     close: impl Fn() + Clone + 'static,
 ) -> AnyView {
+    let forge = match &target {
+        Target::Url(url)
+        | Target::Local {
+            link: Some(url), ..
+        } => state
+            .map(|app| app.configured_forge_hosts())
+            .unwrap_or_else(|| crate::reference::ForgeHosts::configured(&[], &[]))
+            .subject(url)
+            .map(|(forge, _)| forge),
+        _ => None,
+    };
     match preview.as_ref() {
         GitHubPreview::Issue {
             repo,
@@ -1123,7 +1138,7 @@ fn github_preview_view(
         } => subject_card_view(
             SubjectCard {
                 repo: repo.clone(),
-                number: *number,
+                reference: perch_core::ItemKind::Issue.reference(forge, *number),
                 title: title.clone(),
                 state: *subject_state,
                 author_login: author_login.clone(),
@@ -1166,7 +1181,12 @@ fn github_preview_view(
             let (when, when_verb) = if merged_at.is_some() {
                 (*merged_at, "merged")
             } else if closed_at.is_some() {
-                (*closed_at, "closed")
+                (
+                    *closed_at,
+                    forge
+                        .map(perch_core::ForgeKind::change_closed_past_verb)
+                        .unwrap_or("closed"),
+                )
             } else {
                 (*created_at, "opened")
             };
@@ -1178,7 +1198,7 @@ fn github_preview_view(
             subject_card_view(
                 SubjectCard {
                     repo: repo.clone(),
-                    number: *number,
+                    reference: perch_core::ItemKind::PullRequest.reference(forge, *number),
                     title: title.clone(),
                     state: *subject_state,
                     author_login: author_login.clone(),
@@ -1300,6 +1320,7 @@ fn github_preview_view(
             focus_end,
             lines,
             total_lines,
+            truncated,
             binary,
         } => {
             let short_rev = if rev.len() > 10 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1309,7 +1330,11 @@ fn github_preview_view(
             };
             let code = Rc::new(CodePreview {
                 path: path.clone(),
-                outside: Some(format!("{repo}@{short_rev}")),
+                outside: Some(if *truncated {
+                    format!("{repo}@{short_rev} · partial preview")
+                } else {
+                    format!("{repo}@{short_rev}")
+                }),
                 start_line: *start_line,
                 focus_start: *focus_start,
                 focus_end: *focus_end,
@@ -1324,7 +1349,7 @@ fn github_preview_view(
 
 struct SubjectCard {
     repo: String,
-    number: u64,
+    reference: String,
     title: String,
     state: SubjectState,
     author_login: String,
@@ -1350,7 +1375,7 @@ fn subject_card_view(
             .unwrap_or_else(jiff::Timestamp::now);
         format!("{} {}", card.when_verb, timefmt::relative(at, now))
     });
-    let repo_and_num = format!("{} #{}", card.repo, card.number);
+    let repo_and_num = format!("{} {}", card.repo, card.reference);
     let header_left = Stack::horizontal((
         Label::derived(move || repo_and_num.clone()).style(|s| {
             s.font_size(theme::TEXT_BADGE)

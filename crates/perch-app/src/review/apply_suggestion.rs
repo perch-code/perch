@@ -44,22 +44,20 @@ pub fn foot(
     state: ReviewState,
     backend: Rc<Backend>,
     thread: &CommentThread,
-    original: Option<Original>,
 ) -> Option<Foot> {
     let anchor = thread.anchor.clone()?;
-    let original = original?;
     if thread.outdated || anchor.side != Side::Right {
         return None;
     }
     let thread_id = thread.id.clone();
-    Some(Foot::new(move |lines| {
+    Some(Foot::new(move |original, lines| {
         bar(
             app,
             state,
             backend.clone(),
             thread_id.clone(),
             anchor.path.clone(),
-            original.clone(),
+            original,
             lines,
         )
     }))
@@ -80,7 +78,7 @@ fn refusal(
     } else if state.is_resolved(thread_id) {
         Some("This suggestion has been applied or marked resolved.")
     } else if !may_push_head(app, state) {
-        Some("You can't push to this pull request's branch, so its suggestions can't be committed.")
+        Some("You can't push to the source branch, so its suggestions can't be committed.")
     } else {
         None
     }
@@ -98,6 +96,12 @@ fn supports_commit(state: ReviewState) -> bool {
 }
 
 fn may_push_head(app: AppState, state: ReviewState) -> bool {
+    if state
+        .pull_request
+        .with(|p| p.as_ref().is_some_and(|pr| pr.head_sha.is_empty()))
+    {
+        return false;
+    }
     let can_push = state.pull_request_overview.with(|overview| {
         overview.as_ref().map_or_else(
             || {
@@ -739,6 +743,73 @@ mod tests {
         settle(&mut harness);
         assert!(!is_open(), "committed, it goes");
         assert!(named(harness.root_id(), "apply-suggestion-popover").is_none());
+    }
+
+    #[test]
+    fn applying_a_gitlab_offset_suggestion_sends_the_displayed_range() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_suggestion("```suggestion:-1+0\nreplacement\n```").with_forges(app);
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities as Cap, ForgeSummary};
+        let repo = perch_core::RepoKey::new("gitlab.com", "acme/repo").unwrap();
+        let mut mr = pull();
+        mr.repo = repo.clone();
+        mr.head_repo = Some(repo.clone());
+        mr.html_url = "https://gitlab.com/acme/repo/-/merge_requests/12".into();
+        state.pull_request.set(Some(Arc::new(mr.clone())));
+        state.item.update(|item| {
+            let item = Arc::make_mut(item.as_mut().unwrap());
+            item.repo = repo;
+            item.subject = Some(ItemSubject::PullRequest(mr));
+        });
+        app.forges.set(vec![ForgeSummary {
+            id: perch_core::ForgeId::new("lab").unwrap(),
+            kind: perch_core::ForgeKind::GitLab,
+            host: "gitlab.com".into(),
+            web_base_path: None,
+            plain_http: false,
+            capabilities: Cap::SUGGESTIONS | Cap::REMOTE_FILE_COMMIT,
+            experimental: false,
+            auth_status: ForgeAuthStatus::Connected { viewer: None },
+            viewer_identity: None,
+        }]);
+        let (backend, mut commands) = Backend::recording();
+        let view = crate::review::threads::messages_view(
+            app,
+            state,
+            Rc::new(backend),
+            "t1".into(),
+            ThreadFace::Card,
+        );
+        let mut harness = HeadlessHarness::new_with_size(root, view, 1000.0, 800.0);
+        settle(&mut harness);
+        click(&mut harness, "apply-suggestion");
+        click(&mut harness, "apply-suggestion-commit");
+        let Command::CommitSuggestion { commit, token, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a suggestion commit");
+        };
+        assert_eq!(commit.original.first, 39);
+        assert_eq!(commit.original.lines, ["a", "let c = 2;"]);
+        assert_eq!(commit.lines, ["replacement"]);
+        state.settle_suggestion_commit(token, Ok(()));
+        settle(&mut harness);
+    }
+
+    #[test]
+    fn github_offset_fences_have_no_apply_action() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_suggestion("```suggestion:-1+0\nreplacement\n```");
+        let view = crate::review::threads::messages_view(
+            app,
+            state,
+            Rc::new(Backend::detached()),
+            "t1".into(),
+            ThreadFace::Card,
+        );
+        let mut harness = HeadlessHarness::new_with_size(root, view, 1000.0, 800.0);
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "apply-suggestion").is_none());
     }
 
     /// A press outside or Escape puts it away before anything is sent.

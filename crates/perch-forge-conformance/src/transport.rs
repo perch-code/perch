@@ -116,6 +116,7 @@ pub async fn assert_transport_contract<F: Forge>(
         connection: ForgeConnectionConfig {
             kind,
             host: "forge.example.test".into(),
+            plain_http: None,
             ssh_port: None,
             ssh_user: None,
             web_base_path: None,

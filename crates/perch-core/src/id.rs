@@ -114,7 +114,214 @@ impl ForgeCliAuth {
     }
 }
 
+/// Static mention syntax rules for a forge dialect, shared across composer
+/// autocomplete and Markdown rendering without branching on concrete kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MentionSyntax {
+    pub extended_query_limit: bool,
+    pub allows_dot: bool,
+    pub prose_extra_chars: &'static [char],
+    pub allows_directory_at: bool,
+    pub allows_display_name_spaces: bool,
+    pub uses_account_id_braces: bool,
+    pub supports_org_team: bool,
+    pub supports_group_paths: bool,
+    pub requires_mention_username: bool,
+    pub supports_empty_prefix_search: bool,
+}
+
 impl ForgeKind {
+    pub const fn local() -> Self {
+        Self::Local
+    }
+
+    pub const fn change_request_name(self) -> &'static str {
+        match self {
+            Self::GitLab => "merge request",
+            _ => "pull request",
+        }
+    }
+
+    pub const fn change_request_title(self) -> &'static str {
+        match self {
+            Self::GitLab => "Merge request",
+            _ => "Pull request",
+        }
+    }
+
+    pub const fn change_request_plural_title(self) -> &'static str {
+        match self {
+            Self::GitLab => "Merge Requests",
+            _ => "Pull Requests",
+        }
+    }
+
+    pub const fn reading_change_label(self) -> &'static str {
+        match self {
+            Self::GitLab => "Reading the merge request",
+            _ => "Reading the pull request",
+        }
+    }
+
+    pub const fn reopen_change_label(self) -> &'static str {
+        match self {
+            Self::GitLab => "Reopen merge request",
+            _ => "Reopen pull request",
+        }
+    }
+
+    pub const fn close_as_issue_default_comment(self) -> &'static str {
+        match self {
+            Self::GitLab => {
+                "Thanks for finding this. I've opened {issue} for the bug, so I'm closing this merge request."
+            }
+            _ => {
+                "Thanks for finding this. I've opened {issue} for the bug, so I'm closing this pull request."
+            }
+        }
+    }
+
+    pub const fn uses_decline_terminology(self) -> bool {
+        matches!(self, Self::BitbucketCloud | Self::BitbucketDataCenter)
+    }
+
+    pub const fn change_closed_past_verb(self) -> &'static str {
+        if self.uses_decline_terminology() {
+            "declined"
+        } else {
+            "closed"
+        }
+    }
+
+    pub const fn close_with_comment_label(self) -> &'static str {
+        if self.uses_decline_terminology() {
+            "Decline with comment"
+        } else {
+            "Close with comment"
+        }
+    }
+
+    pub const fn close_without_merging_label(self) -> &'static str {
+        if self.uses_decline_terminology() {
+            "Decline without merging"
+        } else {
+            "Close without merging"
+        }
+    }
+
+    pub const fn supports_graphql_url(self) -> bool {
+        matches!(self, Self::GitHub | Self::GitLab)
+    }
+
+    pub const fn supports_offset_suggestions(self) -> bool {
+        matches!(self, Self::GitLab)
+    }
+
+    pub const fn supports_workspace_reviewer_search(self) -> bool {
+        matches!(self, Self::BitbucketCloud)
+    }
+
+    pub const fn mention_syntax(self) -> MentionSyntax {
+        match self {
+            Self::GitHub => MentionSyntax {
+                extended_query_limit: false,
+                allows_dot: false,
+                prose_extra_chars: &[],
+                allows_directory_at: false,
+                allows_display_name_spaces: false,
+                uses_account_id_braces: false,
+                supports_org_team: true,
+                supports_group_paths: false,
+                requires_mention_username: false,
+                supports_empty_prefix_search: false,
+            },
+            Self::GitLab => MentionSyntax {
+                extended_query_limit: true,
+                allows_dot: true,
+                prose_extra_chars: &['_', '.'],
+                allows_directory_at: false,
+                allows_display_name_spaces: false,
+                uses_account_id_braces: false,
+                supports_org_team: false,
+                supports_group_paths: true,
+                requires_mention_username: false,
+                supports_empty_prefix_search: false,
+            },
+            Self::BitbucketCloud => MentionSyntax {
+                extended_query_limit: true,
+                allows_dot: true,
+                prose_extra_chars: &['_', '.'],
+                allows_directory_at: false,
+                allows_display_name_spaces: true,
+                uses_account_id_braces: true,
+                supports_org_team: false,
+                supports_group_paths: false,
+                requires_mention_username: false,
+                supports_empty_prefix_search: false,
+            },
+            Self::BitbucketDataCenter => MentionSyntax {
+                extended_query_limit: true,
+                allows_dot: true,
+                prose_extra_chars: &['_', '.'],
+                allows_directory_at: true,
+                allows_display_name_spaces: false,
+                uses_account_id_braces: false,
+                supports_org_team: false,
+                supports_group_paths: false,
+                requires_mention_username: true,
+                supports_empty_prefix_search: true,
+            },
+            Self::Local => MentionSyntax {
+                extended_query_limit: false,
+                allows_dot: false,
+                prose_extra_chars: &['_', '.'],
+                allows_directory_at: false,
+                allows_display_name_spaces: false,
+                uses_account_id_braces: false,
+                supports_org_team: false,
+                supports_group_paths: false,
+                requires_mention_username: false,
+                supports_empty_prefix_search: false,
+            },
+        }
+    }
+
+    pub const fn change_closed_label(self) -> &'static str {
+        match self {
+            Self::BitbucketCloud | Self::BitbucketDataCenter => "Declined",
+            _ => "Closed",
+        }
+    }
+
+    pub const fn close_change_verb(self) -> &'static str {
+        match self {
+            Self::BitbucketCloud | Self::BitbucketDataCenter => "decline",
+            _ => "close",
+        }
+    }
+
+    pub const fn closing_change_label(self) -> &'static str {
+        match self {
+            Self::BitbucketCloud | Self::BitbucketDataCenter => "Declining…",
+            _ => "Closing…",
+        }
+    }
+
+    pub const fn close_change_label(self) -> &'static str {
+        match self {
+            Self::GitLab => "Close merge request",
+            Self::BitbucketCloud | Self::BitbucketDataCenter => "Decline pull request",
+            _ => "Close pull request",
+        }
+    }
+
+    pub const fn checks_label(self) -> &'static str {
+        match self {
+            Self::GitLab => "Pipelines",
+            _ => "Checks",
+        }
+    }
+
     /// Whether matching login strings identify a single user account.
     pub fn has_unique_logins(self) -> bool {
         !matches!(self, Self::BitbucketCloud)
@@ -201,8 +408,13 @@ impl ForgeKind {
         }
     }
 
+    /// Whether subjects use the forge's own notification inbox, even while disconnected.
+    pub fn has_remote_inbox(self) -> bool {
+        matches!(self, Self::GitHub | Self::GitLab)
+    }
+
     pub const fn experimental(self) -> bool {
-        matches!(self, Self::BitbucketCloud | Self::BitbucketDataCenter)
+        false
     }
 
     pub const fn display_name(self) -> &'static str {
@@ -213,8 +425,8 @@ impl ForgeKind {
         match self {
             Self::GitHub => "GitHub / Enterprise",
             Self::GitLab => "GitLab",
-            Self::BitbucketCloud => "Bitbucket Cloud (Experimental)",
-            Self::BitbucketDataCenter => "Bitbucket Data Center (Experimental)",
+            Self::BitbucketCloud => "Bitbucket Cloud",
+            Self::BitbucketDataCenter => "Bitbucket Data Center",
             Self::Local => "Local",
         }
     }

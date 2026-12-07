@@ -202,7 +202,7 @@ fn summary_provider(page: &Page) -> Row {
     Row::new(
         "agent-summary-provider",
         "Summary provider",
-        || "Choose the installed CLI that rewrites pull request and issue descriptions.".into(),
+        || "Choose the installed CLI that rewrites pull request, merge request, and issue descriptions.".into(),
         move || {
             let label = page.clone();
             let menu = page.clone();
@@ -381,7 +381,7 @@ fn summary_model(page: &Page) -> Row {
     Row::new(
         "agent-summary-model",
         "Summary model",
-        || "Select a model for automatic pull request and issue description rewrites.".into(),
+        || "Select a model for automatic pull request, merge request, and issue description rewrites.".into(),
         control,
     )
     .keywords(&[

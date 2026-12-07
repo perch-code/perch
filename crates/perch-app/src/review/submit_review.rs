@@ -47,9 +47,10 @@ pub(crate) fn is_available(state: ReviewState) -> bool {
             .item
             .with(|item| item.as_ref().is_none_or(|item| item.divergence().is_none()))
         && state.historical_review.with(Option::is_none)
-        && state
-            .pull_request
-            .with(|pull| pull.as_ref().is_some_and(|pull| pull.is_open()))
+        && state.pull_request.with(|pull| {
+            pull.as_ref()
+                .is_some_and(|pull| pull.is_open() && !pull.head_sha.is_empty())
+        })
 }
 
 /// Whether the section is drawn: live, or holding drafts for a pull
@@ -210,7 +211,8 @@ fn unavailable_note(state: ReviewState) -> Option<(String, bool)> {
         Some((
             format!(
                 "Review #{number}'s snapshot is read-only. Go back to the current \
-                 pull request to submit; the drafts are kept."
+                 {} to submit; the drafts are kept.",
+                state.presentation().change_request_name()
             ),
             true,
         ))
@@ -232,7 +234,10 @@ fn unavailable_note(state: ReviewState) -> Option<(String, bool)> {
             }
             _ => "The pull request has new commits. Update it to submit; the drafts are kept.",
         };
-        Some((note.into(), false))
+        Some((
+            note.replace("pull request", state.presentation().change_request_name()),
+            false,
+        ))
     }
 }
 
@@ -565,7 +570,7 @@ fn review_editor(
                 phases: floem::context::Phases::CAPTURE,
             },
             move |_, key: &KeyboardEvent| {
-                if key_mentioner.key(key) || key_tabs.key(key) {
+                if key_mentioner.key(key) || key_tabs.key(key, state) {
                     return EventPropagation::Stop;
                 }
                 if key.code == Code::Escape && key.modifiers.is_empty() {
@@ -821,6 +826,7 @@ fn can_submit(state: ReviewState) -> bool {
         return false;
     }
     review_body_is_valid(
+        state.forge_kind(),
         event,
         &state.submit_review_draft.get(),
         state.comment_threads.with(|threads| {
@@ -833,8 +839,9 @@ fn can_submit(state: ReviewState) -> bool {
 }
 
 /// Approve needs nothing. Comment needs a summary or a draft on a line.
-/// Request changes needs a summary.
+/// The forge decides whether requesting changes needs a summary.
 fn review_body_is_valid(
+    kind: Option<perch_core::ForgeKind>,
     event: PullReviewEvent,
     body: &str,
     has_drafts: bool,
@@ -843,7 +850,11 @@ fn review_body_is_valid(
     match event {
         PullReviewEvent::Approve => true,
         PullReviewEvent::Comment => has_drafts || !body.trim().is_empty(),
-        PullReviewEvent::RequestChanges => summary_posted || !body.trim().is_empty(),
+        PullReviewEvent::RequestChanges => {
+            summary_posted
+                || !body.trim().is_empty()
+                || kind.is_some_and(|kind| !kind.descriptor().request_changes_requires_body)
+        }
     }
 }
 
@@ -852,6 +863,9 @@ fn submit(state: ReviewState, backend: &Backend) {
         return;
     }
     let event = state.submit_review_event.get_untracked();
+    if !supports_outcome(state, event) {
+        return;
+    }
     let body = state.submit_review_draft.get_untracked();
     let has_drafts = state.comment_threads.with_untracked(|threads| {
         threads
@@ -859,6 +873,7 @@ fn submit(state: ReviewState, backend: &Backend) {
             .any(|t| t.messages.iter().any(|m| m.is_draft()))
     });
     if !review_body_is_valid(
+        state.forge_kind(),
         event,
         &body,
         has_drafts,
@@ -877,15 +892,17 @@ fn submit(state: ReviewState, backend: &Backend) {
         .item
         .with_untracked(|item| item.as_ref().map(|item| item.id.clone()))
     else {
-        state
-            .submit_review_error
-            .set(Some("This pull request is no longer open in Perch.".into()));
+        state.submit_review_error.set(Some(format!(
+            "This {} is no longer open in Perch.",
+            state.presentation().change_request_name()
+        )));
         return;
     };
     let Some(pull) = state.pull_request.get_untracked() else {
-        state
-            .submit_review_error
-            .set(Some("This pull request is no longer open in Perch.".into()));
+        state.submit_review_error.set(Some(format!(
+            "This {} is no longer open in Perch.",
+            state.presentation().change_request_name()
+        )));
         return;
     };
     if let Some((note, _)) = unavailable_note(state) {
@@ -1072,32 +1089,37 @@ mod tests {
     }
 
     #[test]
-    fn only_approval_allows_an_empty_body_without_drafts() {
+    fn github_only_allows_empty_body_for_approval_without_drafts() {
         assert!(!review_body_is_valid(
+            Some(perch_core::ForgeKind::GitHub),
             PullReviewEvent::Comment,
             " \n",
             false,
             false
         ));
         assert!(review_body_is_valid(
+            Some(perch_core::ForgeKind::GitHub),
             PullReviewEvent::Comment,
             "Looks good overall",
             false,
             false
         ));
         assert!(review_body_is_valid(
+            Some(perch_core::ForgeKind::GitHub),
             PullReviewEvent::Approve,
             "",
             false,
             false
         ));
         assert!(!review_body_is_valid(
+            Some(perch_core::ForgeKind::GitHub),
             PullReviewEvent::RequestChanges,
             "",
             false,
             false
         ));
         assert!(review_body_is_valid(
+            Some(perch_core::ForgeKind::GitHub),
             PullReviewEvent::RequestChanges,
             "Please cover the failure path",
             false,
@@ -1106,12 +1128,14 @@ mod tests {
         // Drafts on lines are a comment review's content; a request for
         // changes still says what to change.
         assert!(review_body_is_valid(
+            Some(perch_core::ForgeKind::GitHub),
             PullReviewEvent::Comment,
             "",
             true,
             false
         ));
         assert!(!review_body_is_valid(
+            Some(perch_core::ForgeKind::GitHub),
             PullReviewEvent::RequestChanges,
             "",
             true,
@@ -1290,6 +1314,11 @@ mod tests {
         assert!(is_available(state));
         // The reader's worktree has a commit the pull request hasn't.
         with_pr_head("head-41");
+        assert!(!is_available(state));
+        with_pr_head("");
+        let mut deleted = pull();
+        deleted.head_sha.clear();
+        state.pull_request.set(Some(Arc::new(deleted)));
         assert!(!is_available(state));
     }
 
@@ -2113,6 +2142,11 @@ mod tests {
         assert_eq!(
             state.submit_review_event.get_untracked(),
             PullReviewEvent::RequestChanges
+        );
+
+        assert!(
+            can_submit(state),
+            "GitLab accepts a verdict without a summary"
         );
 
         // Probe finishes without REVIEW_REQUEST_CHANGES: active verdict resets to Comment and

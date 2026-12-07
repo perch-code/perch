@@ -5,6 +5,7 @@ mod agents_cli;
 mod app_icon;
 mod app_menu;
 mod ask_cli;
+mod cli_checkout;
 mod client_settings;
 mod connect_cli;
 mod icons;
@@ -239,7 +240,13 @@ fn launch_hooks(
             };
             let navigation_id =
                 backend.open_subject(&repo, perch_core::ItemKind::PullRequest, number);
-            state.begin_open("Reading the pull request", navigation_id);
+            state.begin_open(
+                ui::open_box::reading(
+                    perch_core::ItemKind::PullRequest,
+                    state.forge_kind_for_repo(&repo),
+                ),
+                navigation_id,
+            );
 
             // Optionally open a file once the checkout lands, so the
             // whole path can be exercised without a pointer.

@@ -193,7 +193,10 @@ pub async fn probe_forge_summaries(
     let mut summaries = summaries;
     let mut probes = tokio::task::JoinSet::new();
     for (index, summary) in summaries.iter().enumerate() {
-        if !matches!(summary.auth_status, ForgeAuthStatus::Connected { .. }) {
+        if !matches!(
+            summary.auth_status,
+            ForgeAuthStatus::Connected { .. } | ForgeAuthStatus::Unconfigured
+        ) {
             continue;
         }
         let Some(forge) = registry.by_id(&summary.id).filter(|f| {
@@ -782,6 +785,9 @@ mod tests {
         let (mut test_registry, mut test_summaries) =
             rebuild_registry_with(&cfg, &drivers, &ForgeRegistry::new(), false, adjust);
         assert_eq!(test_summaries[0].auth_status, ForgeAuthStatus::Unconfigured);
+        assert!(test_summaries[0]
+            .capabilities
+            .contains(ForgeCapabilities::BROWSE_MENTIONS));
         let forge = test_registry.by_id(&github_summary.id).unwrap();
         let probe = probe_viewer(forge.as_ref()).await;
         assert_eq!(probe.status, ForgeAuthStatus::Unconfigured);

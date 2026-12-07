@@ -629,7 +629,7 @@ fn merge_content(
     };
     // Nothing is left to decide once it is merged or closed: it says so,
     // with no button that can never be pressed.
-    if let Some((state, title, detail)) = finished_copy(pull) {
+    if let Some((state, title, detail)) = finished_copy(pull, state.presentation()) {
         return status_row(
             state_glyph(state, move || state_color(state)),
             title,
@@ -646,6 +646,7 @@ fn merge_content(
     }
     let decision = merge_decision(&snapshot, pull, item);
     let status = merge_status(
+        state.presentation(),
         decision,
         snapshot.overview.as_deref(),
         item.divergence(),
@@ -688,7 +689,11 @@ fn moved_content(
 ) -> AnyView {
     let status = status_row(
         sidebar_glyph(SidebarIcon::Warning, theme::draft),
-        format!("The pull request moved to {}", short_sha(head)),
+        format!(
+            "The {} moved to {}",
+            state.presentation().change_request_name(),
+            short_sha(head)
+        ),
         "New commits were pushed since it was read here. Refresh to review them before merging."
             .to_string(),
     );
@@ -709,6 +714,7 @@ fn moved_content(
 }
 
 fn merge_status(
+    forge: perch_core::ForgeKind,
     decision: MergeDecision,
     overview: Option<&PullRequestOverview>,
     diverged: Option<perch_core::Diverged>,
@@ -731,7 +737,7 @@ fn merge_status(
             SidebarIcon::Check,
             theme::open,
             "Ready to merge".to_string(),
-            ready_detail(overview),
+            ready_detail(overview, forge),
         ),
         MergeDecision::Bypass => (
             SidebarIcon::Warning,
@@ -740,7 +746,7 @@ fn merge_status(
             blocker_detail(overview),
         ),
         MergeDecision::Disabled(reason) => {
-            let (title, detail) = disabled_copy(reason, overview, diverged);
+            let (title, detail) = disabled_copy(reason, overview, diverged, forge);
             (SidebarIcon::Warning, theme::fg_subtle, title, detail)
         }
     };
@@ -750,7 +756,10 @@ fn merge_status(
 
 /// What a merged or closed pull request's box says, or None while it is
 /// open.
-fn finished_copy(pull: &PullRequest) -> Option<(SubjectState, String, String)> {
+fn finished_copy(
+    pull: &PullRequest,
+    forge: perch_core::ForgeKind,
+) -> Option<(SubjectState, String, String)> {
     if pull.merged {
         let detail = match pull.merged_by.as_deref().filter(|by| !by.is_empty()) {
             Some(by) => format!("{by} merged this into {}.", pull.base_ref),
@@ -761,8 +770,12 @@ fn finished_copy(pull: &PullRequest) -> Option<(SubjectState, String, String)> {
     (!pull.is_open()).then(|| {
         (
             SubjectState::PrClosed,
-            "Closed".to_string(),
-            "This pull request was closed without merging.".to_string(),
+            forge.change_closed_label().to_string(),
+            format!(
+                "This {} was {} without merging.",
+                forge.change_request_name(),
+                forge.change_closed_label().to_lowercase()
+            ),
         )
     })
 }
@@ -1580,7 +1593,7 @@ fn request_is_current(state: ReviewState, request: &MergeConfirmation) -> bool {
         }
 }
 
-fn ready_detail(overview: Option<&PullRequestOverview>) -> String {
+fn ready_detail(overview: Option<&PullRequestOverview>, forge: perch_core::ForgeKind) -> String {
     match overview.map(|overview| overview.merge_state) {
         Some(MergeState::Behind) => {
             "The branch is behind its base. It will be verified again when merging.".to_string()
@@ -1588,7 +1601,7 @@ fn ready_detail(overview: Option<&PullRequestOverview>) -> String {
         Some(MergeState::Unstable) => {
             "Some checks are not successful, but they are not required for this merge.".to_string()
         }
-        Some(MergeState::HasHooks) => "This pull request is mergeable.".to_string(),
+        Some(MergeState::HasHooks) => format!("This {} is mergeable.", forge.change_request_name()),
         _ => "All merge requirements are met.".to_string(),
     }
 }
@@ -1617,13 +1630,15 @@ fn disabled_copy(
     reason: DisabledReason,
     overview: Option<&PullRequestOverview>,
     diverged: Option<perch_core::Diverged>,
+    forge: perch_core::ForgeKind,
 ) -> (String, String) {
+    let request = forge.change_request_name();
     let title = "Merging is unavailable".to_string();
     if let (DisabledReason::StaleCheckout, Some(diverged)) = (reason, diverged) {
         return (
             title,
             format!(
-                "The worktree isn't at the pull request's head: {}.",
+                "The worktree isn't at the {request}'s head: {}.",
                 diverged.label()
             ),
         );
@@ -1645,7 +1660,7 @@ fn disabled_copy(
             return ("Merging is blocked".to_string(), blocker_detail(overview))
         }
     };
-    (title, detail.to_string())
+    (title, detail.replace("pull request", request))
 }
 
 fn push_label(ahead: Option<u32>) -> String {
@@ -1949,12 +1964,22 @@ mod tests {
             ahead: Some(1),
             behind: Some(0),
         };
-        let (_, detail) = disabled_copy(DisabledReason::StaleCheckout, None, Some(diverged));
+        let (_, detail) = disabled_copy(
+            DisabledReason::StaleCheckout,
+            None,
+            Some(diverged),
+            perch_core::ForgeKind::GitHub,
+        );
         assert_eq!(
             detail,
             "The worktree isn't at the pull request's head: 1 unpushed."
         );
-        let (_, detail) = disabled_copy(DisabledReason::StaleCheckout, None, None);
+        let (_, detail) = disabled_copy(
+            DisabledReason::StaleCheckout,
+            None,
+            None,
+            perch_core::ForgeKind::GitHub,
+        );
         assert_eq!(
             detail,
             "The files on screen do not match the current pull request head."
@@ -2641,7 +2666,7 @@ mod tests {
         assert!(named(harness.root_id(), "merge-finished").is_some());
         assert!(named(harness.root_id(), "merge-action:Merge-unavailable").is_none());
         assert_eq!(
-            finished_copy(&merged),
+            finished_copy(&merged, perch_core::ForgeKind::GitHub),
             Some((
                 SubjectState::PrMerged,
                 "Merged".to_string(),
@@ -2651,9 +2676,13 @@ mod tests {
 
         merged.merged = false;
         assert_eq!(
-            finished_copy(&merged).map(|(state, title, _)| (state, title)),
+            finished_copy(&merged, perch_core::ForgeKind::GitHub)
+                .map(|(state, title, _)| (state, title)),
             Some((SubjectState::PrClosed, "Closed".to_string()))
         );
-        assert_eq!(finished_copy(&pull_request("head-42")), None);
+        assert_eq!(
+            finished_copy(&pull_request("head-42"), perch_core::ForgeKind::GitHub),
+            None
+        );
     }
 }

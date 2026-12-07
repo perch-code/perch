@@ -1,30 +1,16 @@
-//! `@` in a composer: the people GitHub would suggest, and the files
-//! Cmd-P would find, in a list under what is being typed.
+//! Composer suggestions for people, files, references and emoji.
 //!
-//! An `@` at the start of the text or after a space starts a mention,
-//! and what is typed after it, up to the caret, is what the list is for.
-//! The item's own people come first, its author and then whoever has
-//! written on it, then the rest of the repository's people that GitHub
-//! finds for the letters, as GitHub's own box lists them; then the
-//! worktree's files, as Cmd-P ranks them. The arrows move the pick,
-//! Enter or Tab takes it, and Escape puts the list away until another
-//! `@` is typed.
+//! An `@` offers matching participants first, then repository members and
+//! worktree files. People are inserted as `@login` or, on Bitbucket Cloud,
+//! as `@{account_id}`. Files are inserted as `@path` for agents and as
+//! code spans in review comments.
 //!
-//! A person goes in as `@login`. A file goes in as `@path` for an agent,
-//! as Claude Code and Codex take one, and as a code span for GitHub,
-//! where `@` would be a mention and a code span links to Code.
+//! A `#` offers issues and, on forges with a shared number space, pull
+//! requests. On GitLab a `!` offers merge requests. Each reference retains
+//! its sigil when inserted. A `:` followed by shortcode letters offers emoji.
 //!
-//! A `#` lists the repository's issues and pull requests the same way:
-//! the recently updated ones before anything is typed, then those whose
-//! number starts with the digits or whose title has the letters, and
-//! whatever GitHub's search found for them. One goes in as `#number`.
-//!
-//! A `:` and a letter list the emoji whose GitHub shortcodes have the
-//! letters, as GitHub's box does. One goes in as the emoji itself, which
-//! reads the same on GitHub and to an agent.
-//!
-//! The list is drawn over the window, not in the composer, so a composer
-//! in a card in the code does not cut it off.
+//! The list overlays the window so cards do not clip it. Arrow keys change
+//! the selection, Enter or Tab accepts it, and Escape dismisses it.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -40,7 +26,7 @@ use floem::views::editor::core::cursor::{Cursor, CursorAffinity, CursorMode};
 use floem::views::editor::core::selection::Selection;
 use floem::views::editor::Editor;
 use floem::views::{dyn_container, Container, Decorators, Empty, ScrollExt, Stack};
-use perch_core::{IssueReference, MentionableUser};
+use perch_core::{AccountIdentity, BitbucketAccount, ForgeKind, IssueReference, MentionableUser};
 
 use crate::backend::Backend;
 use crate::review::emoji::{self, EmojiHit};
@@ -76,6 +62,7 @@ const ASK_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 pub enum Trigger {
     At,
     Hash,
+    Bang,
     Colon,
 }
 
@@ -84,6 +71,7 @@ impl Trigger {
         match self {
             Trigger::At => '@',
             Trigger::Hash => '#',
+            Trigger::Bang => '!',
             Trigger::Colon => ':',
         }
     }
@@ -93,17 +81,33 @@ impl Trigger {
 /// and what is typed between it and the caret. One starts only at the
 /// start of the text or after a space, so an address is not one. A `:`
 /// needs a shortcode's letters after it, so a smiley is not one.
-pub fn token(text: &str, caret: usize) -> Option<(usize, Trigger, &str)> {
+fn token(text: &str, caret: usize, forge: Option<ForgeKind>) -> Option<(usize, Trigger, &str)> {
     let before = text.get(..caret)?;
     let start = before
         .char_indices()
         .rev()
         .find(|(_, c)| c.is_whitespace())
         .map_or(0, |(i, c)| i + c.len_utf8());
+    let syntax = forge.map(ForgeKind::mention_syntax);
+    // Cloud members are searchable by display name. Continue the same @
+    // through spaces, but never across a line, another trigger or a path.
+    let start = if syntax.is_some_and(|s| s.allows_display_name_spaces) {
+        before
+            .rmatch_indices('@')
+            .next()
+            .filter(|(at, _)| *at == 0 || before[..*at].ends_with(char::is_whitespace))
+            .filter(|(at, _)| names_someone(&before[*at + 1..], forge))
+            .map_or(start, |(at, _)| at)
+    } else {
+        start
+    };
     let word = &before[start..];
     let trigger = match word.chars().next()? {
         '@' => Trigger::At,
         '#' => Trigger::Hash,
+        '!' if forge.is_some_and(|kind| kind.descriptor().change_request_sigil == "!") => {
+            Trigger::Bang
+        }
         ':' => Trigger::Colon,
         _ => return None,
     };
@@ -111,16 +115,38 @@ pub fn token(text: &str, caret: usize) -> Option<(usize, Trigger, &str)> {
     if trigger == Trigger::Colon && !emoji::is_shortcode(query) {
         return None;
     }
-    (!query.contains(trigger.char()) && query.len() <= MAX_QUERY).then_some((start, trigger, query))
+    let directory_username = trigger == Trigger::At
+        && syntax.is_some_and(|s| s.allows_directory_at)
+        && names_someone(query, forge);
+    ((!query.contains(trigger.char()) || directory_username) && query.len() <= MAX_QUERY)
+        .then_some((start, trigger, query))
 }
 
-/// Whether GitHub could have someone for `query`: a login's letters, or
-/// a name's. A path is not asked about.
-fn names_someone(query: &str) -> bool {
-    query.chars().count() <= MAX_LOGIN
-        && query
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+/// Whether the query can name a repository member on this forge.
+fn names_someone(query: &str, forge: Option<ForgeKind>) -> bool {
+    let syntax = forge.map(ForgeKind::mention_syntax);
+    let limit = if syntax.is_some_and(|s| s.extended_query_limit) {
+        MAX_QUERY
+    } else {
+        MAX_LOGIN
+    };
+    query.chars().count() <= limit
+        && query.chars().all(|c| {
+            c.is_alphanumeric()
+                || c == '-'
+                || c == '_'
+                || (c == '.' && syntax.is_some_and(|s| s.allows_dot))
+                || (c == '@'
+                    && syntax.is_some_and(|s| s.allows_directory_at)
+                    && !query.starts_with('@')
+                    && query.matches('@').count() == 1)
+                || (c == ' ' && syntax.is_some_and(|s| s.allows_display_name_spaces))
+        })
+}
+
+fn display_name_prefix<'a>(query: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
+    let query = query.to_lowercase();
+    names.any(|name| name.to_lowercase().starts_with(&query))
 }
 
 /// Whether GitHub's search is asked about `query` after a `#`: a number,
@@ -139,6 +165,8 @@ fn names_a_reference(query: &str) -> bool {
 /// Someone the list can offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
+    mention_username: Option<String>,
+    account: Option<BitbucketAccount>,
     pub login: String,
     pub name: Option<String>,
     pub avatar_url: String,
@@ -147,9 +175,36 @@ pub struct Person {
 impl From<&MentionableUser> for Person {
     fn from(user: &MentionableUser) -> Self {
         Person {
+            mention_username: user.mention_username.clone(),
+            account: user.bitbucket_account.clone(),
             login: user.login.clone(),
             name: user.name.clone(),
             avatar_url: user.avatar_url.clone(),
+        }
+    }
+}
+
+impl Person {
+    fn key(&self) -> String {
+        if let Some(account) = &self.account {
+            if let Some(id) = account.account_id.as_ref().filter(|id| !id.is_empty()) {
+                return id.clone();
+            }
+            if let Some(uuid) = &account.uuid {
+                return uuid.trim_matches(['{', '}']).to_ascii_lowercase();
+            }
+        }
+        self.login.to_lowercase()
+    }
+
+    fn mention_login(&self) -> &str {
+        self.mention_username.as_deref().unwrap_or(&self.login)
+    }
+
+    fn mention(&self) -> String {
+        match self.account.as_ref().and_then(BitbucketAccount::id) {
+            Some(id) => format!("@{{{}}}", id.trim_matches(['{', '}'])),
+            None => format!("@{}", self.mention_login()),
         }
     }
 }
@@ -189,7 +244,7 @@ fn rank(person: &Person, query: &str) -> Option<Rank> {
     if q.is_empty() {
         return Some((0, Vec::new(), Vec::new()));
     }
-    let login = folded(&person.login);
+    let login = folded(person.mention_login());
     let run = |i: usize| vec![i..i + q.len()];
     if login.starts_with(&q) {
         return Some((0, run(0), Vec::new()));
@@ -220,11 +275,10 @@ pub fn people(
     participants: &[Person],
     found: &[Person],
     exact: bool,
-    viewer: Option<&str>,
+    viewer: Option<&AccountIdentity>,
 ) -> Vec<PersonHit> {
-    let names: HashMap<String, &Person> =
-        found.iter().map(|p| (p.login.to_lowercase(), p)).collect();
-    let mut seen: HashSet<String> = viewer.map(str::to_lowercase).into_iter().collect();
+    let names: HashMap<String, &Person> = found.iter().map(|p| (p.key(), p)).collect();
+    let mut seen = HashSet::new();
     let mut ranked: Vec<(u8, u8, PersonHit)> = Vec::new();
     let found = if query.is_empty() { &[][..] } else { found };
     for (group, person) in participants
@@ -232,8 +286,12 @@ pub fn people(
         .map(|p| (0u8, p))
         .chain(found.iter().map(|p| (1u8, p)))
     {
-        let key = person.login.to_lowercase();
-        if is_bot(&person.login) || !seen.insert(key.clone()) {
+        let key = person.key();
+        if is_bot(&person.login)
+            || viewer
+                .is_some_and(|viewer| viewer.matches_author(&person.login, person.account.as_ref()))
+            || !seen.insert(key.clone())
+        {
             continue;
         }
         // Someone of the item's is offered with the name GitHub has for
@@ -274,14 +332,26 @@ pub fn people(
 /// whoever has commented, reviewed or written on a line.
 fn participants(state: ReviewState) -> Vec<Person> {
     let mut out: Vec<Person> = Vec::new();
-    let mut add = |login: &str, avatar_url: &str| {
-        if login.is_empty() {
+    let cloud = state
+        .forge_kind()
+        .is_some_and(|k| k.mention_syntax().uses_account_id_braces);
+    let mut add = |login: &str, avatar_url: &str, account: Option<&BitbucketAccount>| {
+        // A display name from a comment cannot identify a Cloud account.
+        if login.is_empty() || (cloud && account.and_then(BitbucketAccount::id).is_none()) {
             return;
         }
-        match out.iter_mut().find(|p| p.login == login) {
+        match out
+            .iter_mut()
+            .find(|p| match (p.account.as_ref(), account) {
+                (Some(a), Some(b)) => a.matches(b),
+                (None, None) => p.login.eq_ignore_ascii_case(login),
+                _ => false,
+            }) {
             Some(p) if p.avatar_url.is_empty() => p.avatar_url = avatar_url.to_string(),
             Some(_) => {}
             None => out.push(Person {
+                mention_username: None,
+                account: account.cloned(),
                 login: login.to_string(),
                 name: None,
                 avatar_url: avatar_url.to_string(),
@@ -291,27 +361,40 @@ fn participants(state: ReviewState) -> Vec<Person> {
     state.item.with(|item| {
         let Some(item) = item else { return };
         if let Some(pr) = item.pull_request() {
-            add(&pr.author_login, &pr.author_avatar_url);
+            add(
+                &pr.author_login,
+                &pr.author_avatar_url,
+                pr.author_account.as_deref(),
+            );
+            if cloud {
+                for reviewer in &pr.requested_reviewers {
+                    add(
+                        &reviewer.login,
+                        &reviewer.avatar_url,
+                        reviewer.bitbucket_account.as_ref(),
+                    );
+                }
+            }
         }
         if let Some(issue) = item.issue() {
-            add(&issue.author_login, &issue.author_avatar_url);
+            add(&issue.author_login, &issue.author_avatar_url, None);
         }
     });
     state.discussion.with(|d| {
         let Some(d) = d else { return };
         for c in &d.comments {
-            add(&c.user, &c.user_avatar_url);
+            add(&c.user, &c.user_avatar_url, None);
         }
         for r in &d.reviews {
-            add(&r.user, "");
+            add(&r.user, "", None);
         }
         for c in &d.review_comments {
-            add(&c.user, &c.user_avatar_url);
+            add(&c.user, &c.user_avatar_url, None);
         }
     });
     state.issue_comments.with(|comments| {
         for c in comments.iter() {
-            add(&c.user, &c.user_avatar_url);
+            add(&c.user, &c.user_avatar_url, None);
         }
     });
     out
@@ -345,7 +428,8 @@ fn known(found: &HashMap<String, Option<Arc<Vec<MentionableUser>>>>) -> HashMap<
         .values()
         .flatten()
         .flat_map(|users| users.iter())
-        .map(|u| (u.login.to_lowercase(), Person::from(u)))
+        .map(Person::from)
+        .map(|p| (p.key(), p))
         .collect()
 }
 
@@ -354,7 +438,8 @@ fn named(own: &[Person], known: &HashMap<String, Person>) -> Vec<Person> {
     own.iter()
         .map(|p| {
             let mut p = p.clone();
-            if let Some(k) = known.get(&p.login.to_lowercase()) {
+            if let Some(k) = known.get(&p.key()) {
+                p.mention_username.clone_from(&k.mention_username);
                 p.name = p.name.or_else(|| k.name.clone());
                 if p.avatar_url.is_empty() {
                     p.avatar_url = k.avatar_url.clone();
@@ -376,6 +461,17 @@ pub struct ReferenceHit {
     pub reference: IssueReference,
     pub title_matches: Vec<Range<usize>>,
     pub number_matches: Vec<Range<usize>>,
+}
+
+impl ReferenceHit {
+    fn label(&self, forge: Option<ForgeKind>) -> String {
+        use perch_core::{ItemKind, SubjectState::*};
+        let kind = match self.reference.state {
+            PrOpen | PrClosed | PrMerged | PrDraft => ItemKind::PullRequest,
+            _ => ItemKind::Issue,
+        };
+        kind.reference(forge, self.reference.number)
+    }
 }
 
 /// The issues and pull requests to offer for `query`: those GitHub
@@ -542,10 +638,13 @@ pub struct Mentions {
     pub found: RwSignal<HashMap<String, Option<Arc<Vec<MentionableUser>>>>>,
     /// The issues and pull requests GitHub found for each query after a
     /// `#`, as `found` has people.
-    pub references: RwSignal<HashMap<String, Option<Arc<Vec<IssueReference>>>>>,
+    pub references: ReferenceCache,
+    merge_requests: ReferenceCache,
     /// The query GitHub is to be asked about once typing rests on it.
     pub waiting: RwSignal<Option<Ask>>,
 }
+
+type ReferenceCache = RwSignal<HashMap<String, Option<Arc<Vec<IssueReference>>>>>;
 
 /// A query for GitHub, and the item and repository it is for, and
 /// whether it is for people or for issues.
@@ -570,6 +669,7 @@ impl Mentions {
             selected: RwSignal::new(0),
             found: RwSignal::new(HashMap::new()),
             references: RwSignal::new(HashMap::new()),
+            merge_requests: RwSignal::new(HashMap::new()),
             waiting: RwSignal::new(None),
         }
     }
@@ -582,8 +682,10 @@ impl Mentions {
         if !self.found.with_untracked(HashMap::is_empty) {
             self.found.set(HashMap::new());
         }
-        if !self.references.with_untracked(HashMap::is_empty) {
-            self.references.set(HashMap::new());
+        for cache in [self.references, self.merge_requests] {
+            if !cache.with_untracked(HashMap::is_empty) {
+                cache.set(HashMap::new());
+            }
         }
         self.stop_waiting();
     }
@@ -603,27 +705,93 @@ impl Mentions {
         }
         match ask.trigger {
             Trigger::At => {
-                self.found
-                    .update(|f| drop(f.insert(ask.query.clone(), None)));
-                backend.mentionable_users(&ask.item_id, &ask.repo, &ask.query);
+                let key = ask.query.to_lowercase();
+                self.found.update(|f| drop(f.insert(key.clone(), None)));
+                backend.mentionable_users(&ask.item_id, &ask.repo, &key);
             }
-            Trigger::Hash => {
-                self.references
+            Trigger::Hash | Trigger::Bang => {
+                self.reference_cache(ask.trigger == Trigger::Bang)
                     .update(|f| drop(f.insert(ask.query.clone(), None)));
-                backend.issue_references(&ask.item_id, &ask.repo, &ask.query);
+                backend.issue_references(
+                    &ask.item_id,
+                    &ask.repo,
+                    &ask.query,
+                    ask.trigger == Trigger::Bang,
+                );
             }
             Trigger::Colon => {}
+        }
+    }
+
+    /// Use the composer's item-scoped account cache for the reviewer picker.
+    /// Ignore a delayed lookup after the text, active item, or menu changes.
+    pub(super) fn reviewer_matches(
+        &self,
+        state: ReviewState,
+        backend: Rc<Backend>,
+        item_id: &str,
+        repo: &perch_core::RepoKey,
+        input: RwSignal<String>,
+    ) -> Option<Arc<Vec<MentionableUser>>> {
+        let query = input.with(|s| s.trim().to_lowercase());
+        if query.is_empty() || query.len() > MAX_QUERY {
+            return Some(Arc::new(Vec::new()));
+        }
+        if let Some(answer) = self.found.with(|cache| cache.get(&query).cloned()) {
+            return answer;
+        }
+        let ask = Ask {
+            item_id: item_id.to_owned(),
+            repo: repo.clone(),
+            trigger: Trigger::At,
+            query,
+        };
+        floem::action::exec_after(ASK_DELAY, move |_| {
+            state
+                .mentions
+                .ask_reviewer_if_current(state, &backend, &ask, input);
+        });
+        None
+    }
+
+    fn ask_reviewer_if_current(
+        &self,
+        state: ReviewState,
+        backend: &Backend,
+        ask: &Ask,
+        input: RwSignal<String>,
+    ) {
+        if input.try_with_untracked(|s| s.is_some_and(|s| s.trim().to_lowercase() == ask.query))
+            && state.is_item(&ask.item_id)
+            && !self.is_asked(Trigger::At, &ask.query)
+        {
+            self.found
+                .update(|f| drop(f.insert(ask.query.clone(), None)));
+            backend.mentionable_users(&ask.item_id, &ask.repo, &ask.query);
         }
     }
 
     /// Whether GitHub has been asked about `query` after `trigger`.
     fn is_asked(&self, trigger: Trigger, query: &str) -> bool {
         match trigger {
-            Trigger::At => self.found.with_untracked(|f| f.contains_key(query)),
-            Trigger::Hash => self.references.with_untracked(|f| f.contains_key(query)),
+            Trigger::At => {
+                let key = query.to_lowercase();
+                self.found.with_untracked(|f| f.contains_key(&key))
+            }
+            Trigger::Hash | Trigger::Bang => self
+                .reference_cache(trigger == Trigger::Bang)
+                .with_untracked(|f| f.contains_key(query)),
             // The shortcodes are all here.
             Trigger::Colon => true,
         }
+    }
+
+    pub fn clear_pending(&self) {
+        self.found.update(|found| found.retain(|_, v| v.is_some()));
+        self.references
+            .update(|found| found.retain(|_, v| v.is_some()));
+        self.merge_requests
+            .update(|found| found.retain(|_, v| v.is_some()));
     }
 
     fn stop_waiting(&self) {
@@ -634,13 +802,27 @@ impl Mentions {
 
     /// GitHub's answer for `query`.
     pub fn install(&self, query: String, users: Vec<MentionableUser>) {
+        let key = query.to_lowercase();
         self.found
-            .update(|found| drop(found.insert(query, Some(Arc::new(users)))));
+            .update(|found| drop(found.insert(key, Some(Arc::new(users)))));
     }
 
     /// GitHub's answer for `query` after a `#`.
-    pub fn install_references(&self, query: String, references: Vec<IssueReference>) {
-        self.references
+    fn reference_cache(&self, merge_requests: bool) -> ReferenceCache {
+        if merge_requests {
+            self.merge_requests
+        } else {
+            self.references
+        }
+    }
+
+    pub fn install_references(
+        &self,
+        merge_requests: bool,
+        query: String,
+        references: Vec<IssueReference>,
+    ) {
+        self.reference_cache(merge_requests)
             .update(|found| drop(found.insert(query, Some(Arc::new(references)))));
     }
 
@@ -796,14 +978,18 @@ pub fn attach(
         let text = ed.doc().text().to_string();
         let mention = caret
             .filter(|_| focused && !ed.read_only.get())
-            .and_then(|caret| token(&text, caret))
+            .and_then(|caret| token(&text, caret, state.forge_kind()))
             .filter(|(at, _, _)| dismissed.get() != Some(*at));
         let Some((at, trigger, query)) = mention else {
             if last.with_untracked(Option::is_some) {
                 last.set(None);
             }
-            if dismissed.get_untracked().is_some() && caret.and_then(|c| token(&text, c)).is_none()
-            {
+            if dismissed.get_untracked().is_some_and(|at| {
+                caret.is_none_or(|c| c <= at)
+                    || !text
+                        .get(at..)
+                        .is_some_and(|s| s.starts_with(['@', '#', '!', ':']))
+            }) {
                 dismissed.set(None);
             }
             state.mentions.stop_waiting();
@@ -818,24 +1004,69 @@ pub fn attach(
             .item
             .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.subject_repo().clone())));
         // After a `#`, nothing typed asks for the recent ones.
+        // Search the first word of a Cloud display name first; if that word
+        // saturated the 20-user cap or matched a known name prefix, refine
+        // with the full multi-word query (up to 3 words).
+        let mention_syntax = state.forge_kind().map(ForgeKind::mention_syntax);
+        let search_owned: String;
+        let search = if trigger == Trigger::At
+            && mention_syntax.is_some_and(|s| s.allows_display_name_spaces)
+        {
+            if let Some((first, _)) = query.split_once(' ') {
+                let first_key = first.to_lowercase();
+                let full_key = query.to_lowercase();
+                let refine_full = query.split_whitespace().count() <= 3
+                    && state
+                        .mentions
+                        .found
+                        .with_untracked(|cache| match cache.get(&first_key) {
+                            Some(Some(users)) => {
+                                users.len() >= 20
+                                    || display_name_prefix(
+                                        query,
+                                        users.iter().flat_map(|u| {
+                                            [u.name.as_deref(), Some(u.login.as_str())]
+                                                .into_iter()
+                                                .flatten()
+                                        }),
+                                    )
+                            }
+                            _ => false,
+                        });
+                search_owned = if refine_full { full_key } else { first_key };
+            } else {
+                search_owned = query.to_lowercase();
+            }
+            search_owned.as_str()
+        } else if trigger == Trigger::At {
+            search_owned = query.to_lowercase();
+            search_owned.as_str()
+        } else {
+            query
+        };
         let askable = match trigger {
-            Trigger::At => !query.is_empty() && names_someone(query),
-            Trigger::Hash => {
+            Trigger::At => {
+                (!search.is_empty()
+                    || mention_syntax.is_some_and(|s| s.supports_empty_prefix_search))
+                    && names_someone(search, state.forge_kind())
+            }
+            Trigger::Hash | Trigger::Bang => {
                 names_a_reference(query)
                     && state.supports(perch_forge::ForgeCapabilities::BROWSE_TEXT)
             }
             Trigger::Colon => false,
         };
         let ask = repo.filter(|(_, repo)| {
-            askable && !repo.is_local() && !state.mentions.is_asked(trigger, query)
+            askable && !repo.is_local() && !state.mentions.is_asked(trigger, search)
         });
+        let asking = ask.is_some();
         match ask {
             Some((item_id, repo)) => {
                 let ask = Ask {
                     item_id,
                     repo,
                     trigger,
-                    query: query.to_string(),
+                    query: search.to_string(),
                 };
                 if state
                     .mentions
@@ -852,16 +1083,55 @@ pub fn attach(
             None => state.mentions.stop_waiting(),
         }
 
+        // A space after a login normally starts prose. Only offer to replace
+        // multiple words if they match a known display name/nickname (or while
+        // a refined multi-word lookup is still in flight).
+        if trigger == Trigger::At && query.contains(' ') {
+            let own_people = participants(state);
+            let query_key = query.to_lowercase();
+            let pending_full = asking
+                || state
+                    .mentions
+                    .found
+                    .with(|cache| matches!(cache.get(&query_key), Some(None)));
+            let matches_known = state.mentions.found.with(|cache| {
+                display_name_prefix(
+                    query,
+                    cache
+                        .values()
+                        .flatten()
+                        .flat_map(|users| users.iter())
+                        .flat_map(|u| {
+                            [u.name.as_deref(), Some(u.login.as_str())]
+                                .into_iter()
+                                .flatten()
+                        })
+                        .chain(own_people.iter().flat_map(|p| {
+                            [p.name.as_deref(), Some(p.login.as_str())]
+                                .into_iter()
+                                .flatten()
+                        })),
+                )
+            });
+            if !matches_known && !pending_full {
+                state.mentions.put_away(owner);
+                return;
+            }
+        }
+
         let suggestions = match trigger {
             Trigger::At => people_and_files(app, state, query, &files),
-            Trigger::Hash => state.mentions.references.with(|f| {
-                let (found, exact) = found_for(query, f);
-                let recent = f.get("").cloned().flatten().unwrap_or_default();
-                references(query, &found, exact, &recent)
-                    .into_iter()
-                    .map(Suggestion::Reference)
-                    .collect()
-            }),
+            Trigger::Hash | Trigger::Bang => state
+                .mentions
+                .reference_cache(trigger == Trigger::Bang)
+                .with(|f| {
+                    let (found, exact) = found_for(query, f);
+                    let recent = f.get("").cloned().flatten().unwrap_or_default();
+                    references(query, &found, exact, &recent)
+                        .into_iter()
+                        .map(Suggestion::Reference)
+                        .collect()
+                }),
             Trigger::Colon => emoji::emoji(query)
                 .into_iter()
                 .map(Suggestion::Emoji)
@@ -873,7 +1143,8 @@ pub fn attach(
         }
 
         // A new query picks the first row again.
-        let key = (at, query.to_string());
+        let typed = format!("{}{query}", trigger.char());
+        let key = (at, typed.clone());
         if last.with_untracked(|l| l.as_ref() != Some(&key)) {
             last.set(Some(key));
             state.mentions.selected.set(0);
@@ -898,12 +1169,14 @@ pub fn attach(
                 return;
             };
             let text = match pick {
-                Suggestion::Person(hit) => format!("@{} ", hit.person.login),
+                Suggestion::Person(hit) => format!("{} ", hit.person.mention()),
                 Suggestion::File(hit) => file_text(&hit.path),
-                Suggestion::Reference(hit) => format!("#{} ", hit.reference.number),
+                Suggestion::Reference(hit) => {
+                    format!("{}{} ", trigger.char(), hit.reference.number)
+                }
                 Suggestion::Emoji(hit) => format!("{} ", hit.emoji),
             };
-            replace_mention(&accept_ed, &text);
+            replace_mention(&accept_ed, at, &typed, &text);
         });
         state.mentions.shown.set(Some(Shown {
             owner,
@@ -929,14 +1202,39 @@ fn people_and_files(
     query: &str,
     files: &impl Fn() -> Arc<go_to::Files>,
 ) -> Vec<Suggestion> {
+    let kind = state.forge_kind();
+    let syntax = kind.map(ForgeKind::mention_syntax);
+    let query_key = query.to_lowercase();
     let (found, exact, known) = state.mentions.found.with(|f| {
-        let (found, exact) = found_for(query, f);
-        let found: Vec<Person> = found.iter().map(Person::from).collect();
+        let (found, exact) = found_for(&query_key, f);
+        let cloud = syntax.is_some_and(|s| s.uses_account_id_braces);
+        let requires_username = syntax.is_some_and(|s| s.requires_mention_username);
+        let found: Vec<Person> = found
+            .iter()
+            .filter(|user| {
+                if requires_username {
+                    return user.mention_username.is_some();
+                }
+                !cloud
+                    || user
+                        .bitbucket_account
+                        .as_ref()
+                        .and_then(BitbucketAccount::id)
+                        .is_some()
+            })
+            .map(Person::from)
+            .collect();
         (found, exact, known(f))
     });
-    let own = named(&participants(state), &known);
-    let viewer = app.review_viewer(state).map(|(login, _)| login);
-    let mut suggestions: Vec<Suggestion> = people(query, &own, &found, exact, viewer.as_deref())
+    let mut own = named(&participants(state), &known);
+    if syntax.is_some_and(|s| s.requires_mention_username) {
+        // Discussion author IDs are slugs. Only a directory match supplies an @username.
+        own.retain(|person| person.mention_username.is_some());
+    }
+    let viewer = app
+        .review_repo(state)
+        .and_then(|repo| app.account_for_repo(&repo));
+    let mut suggestions: Vec<Suggestion> = people(query, &own, &found, exact, viewer.as_ref())
         .into_iter()
         .map(Suggestion::Person)
         .collect();
@@ -968,12 +1266,18 @@ fn people_and_files(
 /// Put `text` in place of the mention the caret is in, as if it were
 /// typed over it, and give the box the keyboard back after a press on
 /// the list.
-fn replace_mention(editor: &Editor, text: &str) {
-    let caret = editor.cursor.with_untracked(|c| c.offset());
-    let whole = editor.doc().text().to_string();
-    let Some((at, _, _)) = token(&whole, caret) else {
+fn replace_mention(editor: &Editor, at: usize, typed: &str, text: &str) {
+    let selection = editor.cursor.with_untracked(|cursor| {
+        (cursor.get_selection_count() == 1)
+            .then(|| cursor.get_selection())
+            .flatten()
+    });
+    let Some((start, caret)) = selection else {
         return;
     };
+    if start != caret || editor.doc().text().to_string().get(at..caret) != Some(typed) {
+        return;
+    }
     editor.cursor.set(Cursor::new(
         CursorMode::Insert(Selection::region(at, caret, CursorAffinity::Backward)),
         None,
@@ -1045,12 +1349,37 @@ pub fn popup(app: AppState, state: ReviewState) -> impl IntoView {
 }
 
 fn list(app: AppState, state: ReviewState, suggestions: Arc<Vec<Suggestion>>) -> impl IntoView {
-    Stack::vertical_from_iter(
-        suggestions
-            .iter()
-            .enumerate()
-            .map(|(index, s)| row(app, state, index, s)),
-    )
+    let mut person_counts: HashMap<(String, String), usize> = HashMap::new();
+    for s in suggestions.iter() {
+        if let Suggestion::Person(hit) = s {
+            let key = (
+                hit.person.mention_login().to_ascii_lowercase(),
+                hit.person
+                    .name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+            );
+            *person_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    Stack::vertical_from_iter(suggestions.iter().enumerate().map(|(index, s)| {
+        let disambiguate = match s {
+            Suggestion::Person(hit) => {
+                let key = (
+                    hit.person.mention_login().to_ascii_lowercase(),
+                    hit.person
+                        .name
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase(),
+                );
+                person_counts.get(&key).copied().unwrap_or(0) > 1
+            }
+            _ => false,
+        };
+        row(app, state, index, s, disambiguate)
+    }))
     .style(|s| s.flex_col().width_full())
     .scroll()
     .ensure_visible(move || {
@@ -1066,17 +1395,23 @@ fn list(app: AppState, state: ReviewState, suggestions: Arc<Vec<Suggestion>>) ->
     })
 }
 
-fn row(app: AppState, state: ReviewState, index: usize, suggestion: &Suggestion) -> impl IntoView {
+fn row(
+    app: AppState,
+    state: ReviewState,
+    index: usize,
+    suggestion: &Suggestion,
+    disambiguate: bool,
+) -> impl IntoView {
     let selected = move || state.mentions.selected.get() == index;
     let (name, content) = match suggestion {
         Suggestion::Person(hit) => (
-            format!("@{}", hit.person.login),
-            person_row(app, hit).into_any(),
+            hit.person.mention(),
+            person_row(app, hit, disambiguate).into_any(),
         ),
         Suggestion::File(hit) => (hit.path.clone(), go_to::file_row(hit, None).into_any()),
         Suggestion::Reference(hit) => (
-            format!("#{}", hit.reference.number),
-            reference_row(hit).into_any(),
+            hit.label(state.forge_kind()),
+            reference_row(hit, state.forge_kind()).into_any(),
         ),
         Suggestion::Emoji(hit) => (format!(":{}:", hit.shortcode), emoji_row(hit).into_any()),
     };
@@ -1109,14 +1444,23 @@ fn row(app: AppState, state: ReviewState, index: usize, suggestion: &Suggestion)
 
 /// A person's row: the avatar, the login, and the name in the subtle
 /// colour, as GitHub's list has them.
-fn person_row(app: AppState, hit: &PersonHit) -> impl IntoView {
+fn person_row(app: AppState, hit: &PersonHit, disambiguate: bool) -> impl IntoView {
     let url = hit.person.avatar_url.clone();
-    let name = hit.person.name.clone().unwrap_or_default();
+    let mut name = hit.person.name.clone().unwrap_or_default();
+    if disambiguate {
+        if let Some(id) = hit.person.account.as_ref().and_then(BitbucketAccount::id) {
+            if name.is_empty() {
+                name = id.to_owned();
+            } else {
+                name = format!("{name} · {id}");
+            }
+        }
+    }
     Stack::horizontal((
         avatar(app, move || url.clone(), 16.0, hit.person.login.clone())
             .style(|s| s.flex_shrink(0.0_f32).margin_right(8.0)),
         go_to::highlighted(
-            &hit.person.login,
+            hit.person.mention_login(),
             &hit.login_matches,
             theme::TEXT_META,
             theme::fg,
@@ -1148,9 +1492,9 @@ fn emoji_row(hit: &EmojiHit) -> impl IntoView {
 
 /// An issue's or a pull request's row: the state glyph, the title, and
 /// the number in the subtle colour, as GitHub's list has them.
-pub(crate) fn reference_row(hit: &ReferenceHit) -> impl IntoView {
+pub(crate) fn reference_row(hit: &ReferenceHit, forge: Option<ForgeKind>) -> impl IntoView {
     let state = hit.reference.state;
-    let number = format!("#{}", hit.reference.number);
+    let number = hit.label(forge);
     Stack::horizontal((
         state_glyph(state, move || crate::icons::state_color(state))
             .style(|s| s.flex_shrink(0.0_f32).margin_right(8.0)),
@@ -1183,6 +1527,8 @@ mod tests {
 
     fn person(login: &str, name: Option<&str>) -> Person {
         Person {
+            mention_username: None,
+            account: None,
             login: login.into(),
             name: name.map(Into::into),
             avatar_url: String::new(),
@@ -1196,42 +1542,84 @@ mod tests {
     #[test]
     fn an_at_starts_a_mention_only_at_the_start_or_after_a_space() {
         use Trigger::At;
-        assert_eq!(token("@", 1), Some((0, At, "")));
-        assert_eq!(token("hi @cad", 7), Some((3, At, "cad")));
-        assert_eq!(token("hi\n@src/sl", 10), Some((3, At, "src/sl")));
-        assert_eq!(token("mail me@example.com", 19), None);
-        assert_eq!(token("@a@b", 4), None);
-        assert_eq!(token("@cad done", 9), None, "a space ends it");
+        assert_eq!(token("@", 1, None), Some((0, At, "")));
+        assert_eq!(token("hi @cad", 7, None), Some((3, At, "cad")));
+        assert_eq!(token("hi\n@src/sl", 10, None), Some((3, At, "src/sl")));
+        assert_eq!(token("mail me@example.com", 19, None), None);
+        assert_eq!(token("@a@b", 4, None), None);
+        assert_eq!(token("@cad done", 9, None), None, "a space ends it");
         assert_eq!(
-            token("@cadonna", 4),
+            token("@cadonna", 4, None),
             Some((0, At, "cad")),
             "up to the caret"
         );
-        assert_eq!(token("é @x", 5), Some((3, At, "x")));
+        assert_eq!(token("é @x", 5, None), Some((3, At, "x")));
     }
 
     #[test]
     fn a_hash_starts_one_for_issues_the_same_way() {
         use Trigger::Hash;
-        assert_eq!(token("#", 1), Some((0, Hash, "")));
-        assert_eq!(token("see #rf", 7), Some((4, Hash, "rf")));
-        assert_eq!(token("see #12", 7), Some((4, Hash, "12")));
-        assert_eq!(token("a#12", 4), None, "not inside a word");
-        assert_eq!(token("## Heading", 2), None, "a heading's marks");
-        assert_eq!(token("# Heading", 9), None);
-        assert_eq!(token("#a@b", 4), Some((0, Hash, "a@b")));
+        assert_eq!(token("#", 1, None), Some((0, Hash, "")));
+        assert_eq!(token("see #rf", 7, None), Some((4, Hash, "rf")));
+        assert_eq!(token("see #12", 7, None), Some((4, Hash, "12")));
+        assert_eq!(token("a#12", 4, None), None, "not inside a word");
+        assert_eq!(token("## Heading", 2, None), None, "a heading's marks");
+        assert_eq!(token("# Heading", 9, None), None);
+        assert_eq!(token("#a@b", 4, None), Some((0, Hash, "a@b")));
     }
 
     #[test]
     fn a_colon_and_a_letter_start_one_for_emoji() {
         use Trigger::Colon;
-        assert_eq!(token("ship it :f", 10), Some((8, Colon, "f")));
-        assert_eq!(token(":+1", 3), Some((0, Colon, "+1")));
-        assert_eq!(token(":", 1), None, "nothing typed yet");
-        assert_eq!(token("nice :)", 7), None, "a smiley");
-        assert_eq!(token("Note:fi", 7), None, "not inside a word");
-        assert_eq!(token(":fire:", 6), None, "closed");
-        assert_eq!(token("::fire", 6), None);
+        assert_eq!(token("ship it :f", 10, None), Some((8, Colon, "f")));
+        assert_eq!(token(":+1", 3, None), Some((0, Colon, "+1")));
+        assert_eq!(token(":", 1, None), None, "nothing typed yet");
+        assert_eq!(token("nice :)", 7, None), None, "a smiley");
+        assert_eq!(token("Note:fi", 7, None), None, "not inside a word");
+        assert_eq!(token(":fire:", 6, None), None, "closed");
+        assert_eq!(token("::fire", 6, None), None);
+    }
+
+    #[test]
+    fn native_mention_tokens_keep_their_namespace_and_display_name() {
+        assert_eq!(
+            token("see !12", 7, Some(ForgeKind::GitLab)),
+            Some((4, Trigger::Bang, "12"))
+        );
+        assert_eq!(token("see !12", 7, Some(ForgeKind::BitbucketCloud)), None);
+        assert_eq!(
+            token("hi @Ada Lee", 11, Some(ForgeKind::BitbucketCloud)),
+            Some((3, Trigger::At, "Ada Lee"))
+        );
+        assert!(names_someone("ada.lee", Some(ForgeKind::GitLab)));
+        assert!(names_someone(
+            "ada.lee",
+            Some(ForgeKind::BitbucketDataCenter)
+        ));
+        let dc = Some(ForgeKind::BitbucketDataCenter);
+        let mail = "ada.lee@example.org";
+        assert_eq!(
+            token(&format!("@{mail}"), mail.len() + 1, dc),
+            Some((0, Trigger::At, mail))
+        );
+        assert!(names_someone(mail, dc));
+        assert_eq!(token("@@ada", 5, dc), None);
+        let names = ["Ada Lee", "alice"];
+        assert!(display_name_prefix("ada L", names.into_iter()));
+        assert!(!display_name_prefix("alice ", names.into_iter()));
+        assert!(!display_name_prefix(
+            "ada Lee please review",
+            names.into_iter()
+        ));
+        let long_name = "the very long display name of a workspace member";
+        assert_eq!(
+            token(
+                &format!("@{long_name}"),
+                long_name.len() + 1,
+                Some(ForgeKind::BitbucketCloud)
+            ),
+            Some((0, Trigger::At, long_name)),
+        );
     }
 
     fn reference(number: u64, title: &str) -> IssueReference {
@@ -1298,11 +1686,11 @@ mod tests {
 
     #[test]
     fn only_a_login_or_a_name_is_asked_of_github() {
-        assert!(names_someone("cadonna"));
-        assert!(names_someone("gunnar-morling"));
-        assert!(!names_someone("src/sl"));
-        assert!(!names_someone("lib.rs"));
-        assert!(!names_someone(&"a".repeat(40)));
+        assert!(names_someone("cadonna", None));
+        assert!(names_someone("gunnar-morling", None));
+        assert!(!names_someone("src/sl", None));
+        assert!(!names_someone("lib.rs", None));
+        assert!(!names_someone(&"a".repeat(40), None));
     }
 
     #[test]
@@ -1317,7 +1705,13 @@ mod tests {
             person("agavra", Some("Almog Gavra")),
             person("apurva", None),
         ];
-        let hits = people("a", &own, &found, true, Some("criccomini"));
+        let hits = people(
+            "a",
+            &own,
+            &found,
+            true,
+            Some(&AccountIdentity::Login("criccomini".into())),
+        );
         assert_eq!(logins(&hits), ["agavra", "almog", "apurva"]);
         assert_eq!(
             hits[0].person.name.as_deref(),
@@ -1338,6 +1732,60 @@ mod tests {
         assert_eq!(logins(&hits), ["cadonna", "bruno", "xcad"]);
         assert_eq!(hits[1].name_matches, [6..9]);
         assert_eq!(hits[2].login_matches, [1..4]);
+    }
+
+    #[test]
+    fn dc_participant_mentions_use_directory_usernames_and_keep_the_reviewer_slug() {
+        let slug = "ada.lee_example.org";
+        let member = MentionableUser {
+            bitbucket_account: None,
+            mention_username: Some("ada.lee@example.org".into()),
+            login: slug.into(),
+            name: None,
+            avatar_url: String::new(),
+        };
+        let found = Person::from(&member);
+        let own = named(
+            &[person(slug, None)],
+            &HashMap::from([(found.key(), found.clone())]),
+        );
+        let hits = people("ada.lee@", &own, &[found], true, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].person.mention(), "@ada.lee@example.org");
+        assert_eq!(member.reviewer_id(), slug);
+        assert!(people(
+            "",
+            &own,
+            &[],
+            true,
+            Some(&AccountIdentity::Login(slug.into()))
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn cloud_members_with_the_same_nickname_insert_distinct_mentions() {
+        let member = |id: &str| Person {
+            mention_username: None,
+            account: Some(BitbucketAccount {
+                account_id: Some(id.into()),
+                uuid: None,
+            }),
+            ..person("sam", Some("Sam Lee"))
+        };
+        let users = [member("a1"), member("a2")];
+        let hits = people("Sam Lee", &[], &users, true, None);
+        assert_eq!(
+            hits.iter().map(|h| h.person.mention()).collect::<Vec<_>>(),
+            ["@{a1}", "@{a2}"]
+        );
+        let viewer = AccountIdentity::BitbucketCloud {
+            login: "sam".into(),
+            account: users[0].account.clone().unwrap(),
+        };
+        let hits = people("sam", &[], &users, true, Some(&viewer));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].person.mention(), "@{a2}");
     }
 
     #[test]
@@ -1363,6 +1811,8 @@ mod tests {
     #[test]
     fn a_query_github_has_not_answered_uses_the_longest_one_before_it() {
         let user = |login: &str| MentionableUser {
+            mention_username: None,
+            bitbucket_account: None,
             login: login.into(),
             name: None,
             avatar_url: String::new(),
@@ -1397,6 +1847,41 @@ mod tests {
             placement((900.0, 200.0, 220.0), (400.0, 100.0), window).0,
             592.0
         );
+    }
+
+    #[test]
+    fn reviewer_search_debounce_checks_query_item_and_cache_before_sending() {
+        let _root = floem::headless::TestRoot::new();
+        let state = ReviewState::new();
+        let repo = perch_core::RepoKey::new("bitbucket.org", "ws/repo").unwrap();
+        let item = perch_core::Item::new(&repo, "2026-09-18T09:59:00Z".parse().unwrap());
+        let ask = Ask {
+            query: "alice".into(),
+            item_id: item.id.clone(),
+            repo,
+            trigger: Trigger::At,
+        };
+        let input = RwSignal::new("alice".to_owned());
+        let (backend, mut commands) = Backend::recording();
+        state
+            .mentions
+            .ask_reviewer_if_current(state, &backend, &ask, input);
+        state.item.set(Some(Arc::new(item)));
+        input.set("alicia".into());
+        state
+            .mentions
+            .ask_reviewer_if_current(state, &backend, &ask, input);
+        assert!(commands.try_recv().is_err());
+        input.set(" Alice ".into());
+        for _ in 0..2 {
+            state
+                .mentions
+                .ask_reviewer_if_current(state, &backend, &ask, input);
+        }
+        assert!(
+            matches!(commands.try_recv(), Ok(crate::backend::Command::MentionableUsers {item_id, repo, query}) if item_id == ask.item_id && repo == ask.repo && query == ask.query)
+        );
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

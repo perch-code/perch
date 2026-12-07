@@ -517,7 +517,10 @@ mod tests {
         let PullEventKind::CrossReferenced { reference } = e.kind else {
             panic!("{e:?}")
         };
-        assert_eq!(reference.slug(), "slatedb/slatedb#2098");
+        assert_eq!(
+            reference.slug(Some(perch_core::ForgeKind::GitHub)),
+            "slatedb/slatedb#2098"
+        );
         assert_eq!(reference.title, "Use remote_seq");
         assert!(reference.pull);
 

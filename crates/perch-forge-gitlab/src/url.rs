@@ -41,16 +41,8 @@ impl GitLabUrls {
         perch_forge::web::dialect(ForgeKind::GitLab).web_base(&self.remote, self.plain_http)
     }
 
-    /// An explicit plaintext API on this same web authority also serves the
-    /// instance's issue links. An HTTP reverse proxy on another host does not.
-    pub fn with_api_origin(mut self, api: Option<&str>) -> Self {
-        let local = url::Url::parse(&format!("http://{}", self.host())).ok();
-        let api = api.and_then(|raw| url::Url::parse(raw).ok());
-        if api.zip(local).is_some_and(|(api, web)| {
-            api.username().is_empty() && api.password().is_none() && api.origin() == web.origin()
-        }) {
-            self.plain_http = true;
-        }
+    pub fn with_plain_http(mut self, plain_http: bool) -> Self {
+        self.plain_http = plain_http;
         self
     }
 
@@ -59,7 +51,12 @@ impl GitLabUrls {
     }
 
     pub fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
-        perch_forge::web::dialect(ForgeKind::GitLab).clone_url(&self.remote, repo, protocol)
+        perch_forge::web::dialect(ForgeKind::GitLab).clone_url(
+            &self.remote,
+            repo,
+            protocol,
+            self.plain_http,
+        )
     }
 
     pub fn web_url(&self, target: &WebUrlTarget) -> String {

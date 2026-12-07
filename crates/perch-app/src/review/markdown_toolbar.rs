@@ -389,9 +389,9 @@ pub fn format(editor: &Editor, format: Format) {
 
 /// Put a suggestion of `original`'s lines in at the caret, as typed,
 /// with the caret after the last of them.
-pub fn suggest(editor: &Editor, original: &Original) {
+fn suggest(editor: &Editor, original: &Original, kind: Option<perch_core::ForgeKind>) {
     edit(editor, |text, selection| {
-        let (out, at) = suggestion::insert(text, selection, &original.lines);
+        let (out, at) = suggestion::insert(text, selection, &original.lines, kind);
         (out, (at, at))
     });
 }
@@ -462,7 +462,7 @@ pub struct Tabs {
     refocus: Rc<Cell<bool>>,
     /// The lines a suggestion in this box would change, for a box with
     /// Suggest; `None` from it while there are none to suggest on.
-    original: Option<Rc<dyn Fn() -> Option<Original>>>,
+    original: Option<suggestion::OriginalAt>,
 }
 
 impl Tabs {
@@ -491,7 +491,10 @@ impl Tabs {
 
     /// Give the box Suggest, on the lines `original` says, for as long as
     /// it says some. Tracked, so the button follows the composer.
-    pub fn suggesting(mut self, original: impl Fn() -> Option<Original> + 'static) -> Self {
+    pub fn suggesting(
+        mut self,
+        original: impl Fn(suggestion::SuggestionRange) -> Option<Original> + 'static,
+    ) -> Self {
         self.original = Some(Rc::new(original));
         self
     }
@@ -499,7 +502,7 @@ impl Tabs {
     /// The lines a suggestion would change, now.
     fn original_now(&self) -> Option<Original> {
         let original = self.original.clone()?;
-        Effect::untrack(move || original())
+        Effect::untrack(move || original(suggestion::SuggestionRange::Selection))
     }
 
     /// The keys the bar answers to while the box has the keyboard: a
@@ -508,12 +511,12 @@ impl Tabs {
     /// and Escape from Preview back to Write, the keymap saying which keys
     /// but Escape. Whether one was taken. In Preview the styles' keys do
     /// nothing, as there is nothing to style.
-    pub fn key(&self, key: &KeyboardEvent) -> bool {
+    pub fn key(&self, key: &KeyboardEvent, state: ReviewState) -> bool {
         let previewing = self.previewing;
         if keymap::pressed(Action::Suggest, key, true) {
             if let Some(original) = self.original_now() {
                 if !previewing.get_untracked() {
-                    suggest(&self.editor, &original);
+                    suggest(&self.editor, &original, state.forge_kind());
                 }
                 return true;
             }
@@ -591,6 +594,7 @@ impl Tabs {
         let original = self.original.clone();
         Stack::vertical((
             bar(
+                state,
                 self.editor.clone(),
                 previewing,
                 self.original.clone(),
@@ -620,9 +624,10 @@ impl Tabs {
 /// right, in two groups as GitHub has them, after Suggest where the box
 /// has it. `title` sits after the tabs and `end` after the styles.
 fn bar(
+    state: ReviewState,
     editor: Editor,
     previewing: RwSignal<bool>,
-    original: Option<Rc<dyn Fn() -> Option<Original>>>,
+    original: Option<suggestion::OriginalAt>,
     title: impl IntoView + 'static,
     end: impl IntoView + 'static,
     gap: f64,
@@ -688,16 +693,22 @@ fn bar(
     // anchor can go as its thread moves.
     let offered = {
         let original = original.clone();
-        Memo::new(move |_| original.as_ref().is_some_and(|o| o().is_some()))
+        Memo::new(move |_| {
+            original
+                .as_ref()
+                .is_some_and(|o| o(suggestion::SuggestionRange::Selection).is_some())
+        })
     };
     let suggest_button = Container::new(icon(
         SidebarIcon::Suggest,
         "composer-suggest".to_string(),
         Rc::new(|| keymap::tip("Add a suggestion", Action::Suggest)),
         Box::new(move || {
-            let lines = original.as_ref().and_then(|o| Effect::untrack(|| o()));
+            let lines = original
+                .as_ref()
+                .and_then(|o| Effect::untrack(|| o(suggestion::SuggestionRange::Selection)));
             if let Some(lines) = lines {
-                suggest(&suggest_editor, &lines);
+                suggest(&suggest_editor, &lines, state.forge_kind());
             }
         }),
     ))
@@ -759,7 +770,7 @@ fn bar(
 fn preview(
     state: ReviewState,
     text: impl Fn() -> String + 'static,
-    original: Option<Rc<dyn Fn() -> Option<Original>>>,
+    original: Option<suggestion::OriginalAt>,
     previewing: RwSignal<bool>,
     height: impl Fn() -> f64 + 'static,
     tallest: f64,
@@ -777,8 +788,8 @@ fn preview(
                     .style(|s| s.font_size(theme::TEXT_BODY).color(theme::fg_muted()))
                     .into_any()
             } else if let Some(original) = original.as_ref() {
-                let lines = Effect::untrack(|| original());
-                crate::review::markdown::render_suggesting(&body, state, lines, None).into_any()
+                crate::review::markdown::render_suggesting(&body, state, original.clone(), None)
+                    .into_any()
             } else {
                 crate::review::markdown::render_linked(&body, state).into_any()
             };

@@ -34,10 +34,11 @@ pub(super) async fn prepare(ctx: &Ctx, mut request: PrepareRequest) {
     };
     step(Step::Collecting);
     let mut context = collect(ctx, &request).await;
-    let exact = secrets(ctx).exact;
-    let mut redacted = context.redact_credentials(&exact);
-    (request.title, _) = feedback::redact_credentials_and_emails(&request.title, &exact);
-    let (body, found) = feedback::redact_credentials_and_emails(&request.body, &exact);
+    let private = secrets(ctx);
+    let mut redacted = context.redact_credentials(&private.exact);
+    // The title supplies search terms for a request to the public issue tracker.
+    (request.title, _) = feedback::redact(&request.title, &private);
+    let (body, found) = feedback::redact_credentials_and_emails(&request.body, &private.exact);
     request.body = body;
     redacted += found;
 
@@ -427,6 +428,104 @@ fn secrets(ctx: &Ctx) -> Secrets {
         });
     let mut repos = Vec::new();
     let mut repo_paths = Vec::new();
+    let mut metadata = Vec::new();
+    let mut identifiers = Vec::new();
+    let add_host = |values: &mut Vec<String>, ids: &mut Vec<String>, authority: &str| {
+        let parsed = perch_forge::web::browser_url(&format!("https://{authority}"));
+        for host in std::iter::once(authority).chain(parsed.as_ref().and_then(|u| u.host_str())) {
+            if host.is_empty() || perch_forge::web::is_unconfigured_public_host(host) {
+                continue;
+            }
+            if host.contains('.') || host.contains(':') {
+                values.push(host.to_owned());
+            } else {
+                ids.push(host.to_owned());
+            }
+        }
+    };
+    let add_path = |paths: &mut Vec<String>, ids: &mut Vec<String>, raw: String| {
+        if std::path::Path::new(&raw).components().count() > 1 {
+            paths.push(raw);
+        } else {
+            ids.push(raw);
+        }
+    };
+    let add_username = |values: &mut Vec<String>, ids: &mut Vec<String>, username: &str| {
+        if username.contains('@') || username.contains('.') || username.contains('/') {
+            values.push(username.to_owned());
+        } else {
+            ids.push(username.to_owned());
+        }
+    };
+    for (id, host) in config.forge.skipped_providers() {
+        identifiers.push(id.clone());
+        add_host(&mut metadata, &mut identifiers, host);
+    }
+    for username in config.forge.rejected_usernames() {
+        add_username(&mut metadata, &mut identifiers, username);
+    }
+    for endpoint in config.forge.rejected_endpoints() {
+        metadata.push(endpoint.clone());
+        if let Some(parsed) = perch_forge::web::browser_url(endpoint) {
+            if let Some(host) = parsed.host_str() {
+                add_host(&mut metadata, &mut identifiers, host);
+            }
+        }
+    }
+    for path in config.forge.rejected_paths() {
+        add_path(
+            &mut repo_paths,
+            &mut identifiers,
+            path.to_string_lossy().into_owned(),
+        );
+    }
+    for key in config.forge.unavailable_repositories() {
+        add_repo_spellings(&mut repos, key);
+    }
+    for (id, provider) in &config.forge.providers {
+        identifiers.push(id.clone());
+        let c = &provider.connection;
+        add_host(&mut metadata, &mut identifiers, &c.host);
+        identifiers.extend(provider.routing.owners.iter().cloned());
+        if let Some(username) = c.auth.basic_username.as_deref() {
+            add_username(&mut metadata, &mut identifiers, username);
+        }
+        for endpoint in c.api_url.iter().chain(&c.graphql_url) {
+            metadata.push(endpoint.clone());
+            if let Some(parsed) = perch_forge::web::browser_url(endpoint) {
+                if let Some(host) = parsed.host_str() {
+                    add_host(&mut metadata, &mut identifiers, host);
+                }
+            }
+        }
+        if let Some(tls) = &c.tls {
+            for path in tls
+                .ca_cert
+                .iter()
+                .chain(&tls.client_cert)
+                .chain(&tls.client_key)
+            {
+                add_path(
+                    &mut repo_paths,
+                    &mut identifiers,
+                    path.to_string_lossy().into_owned(),
+                );
+            }
+        }
+    }
+    if let Some(host) = &config.github_host {
+        add_host(&mut metadata, &mut identifiers, host);
+    }
+    for knowledge in &config.knowledge {
+        add_path(
+            &mut repo_paths,
+            &mut identifiers,
+            knowledge.dir.to_string_lossy().into_owned(),
+        );
+        for key in knowledge.repos.iter().flatten() {
+            add_repo_spellings(&mut repos, key);
+        }
+    }
     for entry in &config.repo {
         if let Some(key) = entry.repo_key(&config) {
             if key == *feedback::REPO_KEY {
@@ -435,15 +534,26 @@ fn secrets(ctx: &Ctx) -> Secrets {
             add_repo_spellings(&mut repos, &key);
         }
         if let Some(root) = &entry.root {
-            repo_paths.push(expand(root, home.as_deref()));
+            add_path(&mut repo_paths, &mut identifiers, root.clone());
+            add_path(
+                &mut repo_paths,
+                &mut identifiers,
+                expand(root, home.as_deref()),
+            );
         }
     }
     if let Some(items) = ctx.with_cache(|cache| cache.load_items().unwrap_or_default()) {
         for item in items {
-            if item.repo == *crate::feedback::REPO_KEY {
-                continue;
+            for key in [
+                Some(&item.repo),
+                Some(item.subject_repo()),
+                item.pull_request().and_then(|pr| pr.head_repo.as_ref()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                add_repo_spellings(&mut repos, key);
             }
-            add_repo_spellings(&mut repos, &item.repo);
             if let Some(checkout) = item.checkout {
                 repo_paths.push(checkout.path.display().to_string());
             }
@@ -453,12 +563,18 @@ fn secrets(ctx: &Ctx) -> Secrets {
     repos.dedup();
     repo_paths.sort();
     repo_paths.dedup();
+    metadata.sort();
+    metadata.dedup();
+    identifiers.sort();
+    identifiers.dedup();
     Secrets {
         exact,
         home: home.map(|h| h.display().to_string()),
         user,
         repos,
         repo_paths,
+        metadata,
+        identifiers,
     }
 }
 
@@ -501,6 +617,13 @@ fn configured_secrets(
             exact.push(saved.expose().to_owned());
         }
     }
+    exact.extend(
+        config
+            .forge
+            .rejected_tokens()
+            .iter()
+            .map(|token| token.expose().to_owned()),
+    );
     exact.extend(config.token.iter().cloned());
     for backend in perch_agent::Backend::ALL {
         let env = crate::providers::agent_env_config(config, backend);
@@ -518,6 +641,9 @@ fn configured_secrets(
 }
 
 fn add_repo_spellings(repos: &mut Vec<String>, key: &perch_core::RepoKey) {
+    if key == &*feedback::REPO_KEY {
+        return;
+    }
     repos.push(key.as_str().to_owned());
     if !key.is_local() {
         repos.push(key.path().to_owned());
@@ -589,32 +715,32 @@ async fn collect(ctx: &Ctx, request: &PrepareRequest) -> FeedbackContext {
 
     let servers = language_servers(ctx, request).await;
 
-    let github_forge = ctx.forge_for_repo(&REPO_KEY).map(|(forge, _)| forge);
-    let mut github = vec![format!(
-        "Hosts: {}",
-        std::iter::once("github.com".to_string())
-            .chain(config.github_host.clone())
-            .collect::<Vec<_>>()
-            .join(", ")
-    )];
-    github.push(format!(
-        "Token from: {}",
-        github_forge
+    let connections = ctx.forge_connections();
+    let mut accounts = Vec::new();
+    for (index, summary) in connections.registry.summaries().iter().enumerate() {
+        let account = connections.registry.by_id(&summary.id);
+        let source = account.as_ref().and_then(|f| f.credential_source());
+        let rate_limit = account
             .as_ref()
-            .and_then(|f| f.credential_source())
-            .as_deref()
-            .unwrap_or("none found")
-    ));
-    if let Some(poll) = &request.facts.last_poll {
-        github.push(format!("Last poll: {poll}"));
+            .and_then(|f| f.rate_limited_until())
+            .map_or_else(
+                || "not in force".to_owned(),
+                |until| format!("in force until {}", clock(Some(until))),
+            );
+        accounts.push(format!(
+            "Account {} ({}): credentials {}; rate limit {rate_limit}",
+            index + 1,
+            summary.kind.display_name(),
+            if source.is_some() {
+                "found"
+            } else {
+                "unavailable"
+            }
+        ));
     }
-    github.push(format!(
-        "Rate limit: {}",
-        match github_forge.as_ref().and_then(|f| f.rate_limited_until()) {
-            Some(until) => format!("in force until {}", clock(Some(until))),
-            None => "not in force".to_string(),
-        }
-    ));
+    if let Some(poll) = &request.facts.last_poll {
+        accounts.push(format!("Last poll: {poll}"));
+    }
 
     let config_lines = config_summary(&perch_core::config::perch_home().join("config.toml"));
 
@@ -622,7 +748,9 @@ async fn collect(ctx: &Ctx, request: &PrepareRequest) -> FeedbackContext {
     match request.item_id.as_deref().and_then(|id| ctx.item(id)) {
         Some(open) => {
             let kind = match open.subject.as_ref().map(|s| s.kind()) {
-                Some(perch_core::ItemKind::PullRequest) => "pull request",
+                Some(perch_core::ItemKind::PullRequest) => {
+                    ctx.change_request_name(open.subject_repo())
+                }
                 Some(perch_core::ItemKind::Issue) => "issue",
                 None => "branch",
             };
@@ -685,8 +813,8 @@ async fn collect(ctx: &Ctx, request: &PrepareRequest) -> FeedbackContext {
                 lines: servers,
             },
             Section {
-                heading: "GitHub".into(),
-                lines: github,
+                heading: "Source forges".into(),
+                lines: accounts,
             },
             Section {
                 heading: "Config".into(),
@@ -1057,13 +1185,49 @@ fn config_summary(path: &Path) -> Vec<String> {
     };
     let table: toml::Table = match text.parse() {
         Ok(table) => table,
-        Err(e) => return vec![format!("Unreadable: {}", e.message())],
+        Err(_) => return vec!["Unreadable TOML".into()],
     };
     let mut lines = Vec::new();
     for (key, value) in &table {
         match key.as_str() {
             "token" => lines.push("token: set (not shown)".to_string()),
             "repo" => lines.push(repo_summary(value)),
+            "forge" => {
+                for (i, provider) in value
+                    .get("providers")
+                    .and_then(toml::Value::as_table)
+                    .into_iter()
+                    .flat_map(|p| p.values())
+                    .enumerate()
+                {
+                    let kind = provider
+                        .get("kind")
+                        .and_then(toml::Value::as_str)
+                        .filter(|s| {
+                            matches!(
+                                *s,
+                                "github"
+                                    | "gitlab"
+                                    | "bitbucket_cloud"
+                                    | "bitbucket_data_center"
+                                    | "local"
+                            )
+                        })
+                        .unwrap_or("unknown");
+                    lines.push(format!(
+                        "forge account {}: {kind}, auth {}, access {}, TLS {}",
+                        i + 1,
+                        provider.get("auth").is_some(),
+                        provider.get("access").is_some(),
+                        provider.get("tls").is_some()
+                    ));
+                }
+            }
+            "github_host" => lines.push("Enterprise host configured".into()),
+            "knowledge" => lines.push(format!(
+                "knowledge: {} sources",
+                value.as_array().map_or(0, Vec::len)
+            )),
             _ => flatten(key, value, &mut lines),
         }
     }
@@ -1100,7 +1264,10 @@ fn repo_summary(value: &toml::Value) -> String {
         return "repo: not a list".to_string();
     };
     let tables: Vec<&toml::Table> = repos.iter().filter_map(|r| r.as_table()).collect();
-    let on_github = tables.iter().filter(|t| t.contains_key("github")).count();
+    let hosted = tables
+        .iter()
+        .filter(|t| t.contains_key("github") || (t.contains_key("forge") && t.contains_key("path")))
+        .count();
     let rooted = tables
         .iter()
         .filter(|t| {
@@ -1116,7 +1283,7 @@ fn repo_summary(value: &toml::Value) -> String {
         .count();
     let work = tables.iter().filter(|t| t.contains_key("work")).count();
     format!(
-        "repo: {} entries, {on_github} on GitHub, {rooted} with a root, {trusted} with trust, {work} with [repo.work]",
+        "repo: {} entries, {hosted} on a forge, {rooted} with a root, {trusted} with trust, {work} with [repo.work]",
         tables.len()
     )
 }
@@ -1238,10 +1405,33 @@ mod tests {
             [forge.providers.lab]
             kind = "gitlab"
             host = "internal.example"
+            api_url = "https://api.corporate.example/api/v4"
+            graphql_url = "https://queries.corporate.example/api/graphql"
+            owners = ["team","private-department"]
+            [forge.providers.lab.tls]
+            ca_cert = "/private/certs/forge-ca.pem"
             [forge.providers.lab.auth]
             token = "private-static-value"
             token_command = ["my-login", "private-helper-argument"]
             token_env = ["PERCH_FEEDBACK_TEST_CUSTOM_NAME"]
+            [forge.providers.rejected-office]
+            kind = "gitlab"
+            host = "discarded.example:8443"
+            api_url = "invalid"
+            [[repo]]
+            forge = "rejected-office"
+            path = "discarded-team/project"
+            [forge.providers.bucket]
+            kind = "bitbucket_cloud"
+            host = "bitbucket.org"
+            [forge.providers.bucket.auth]
+            basic_username = "repo"
+            [forge.providers.corp]
+            kind = "bitbucket_data_center"
+            host = "bitbucket:7990"
+            [[knowledge]]
+            dir = "corporate-handbook"
+            repos = ["internal.example/team/private", "undisclosed.example/private/rejected"]
             [[repo]]
             forge = "lab"
             path = "team/private"
@@ -1256,6 +1446,12 @@ mod tests {
         )
         .unwrap();
         let (_, loaded) = super::super::settings::read(&path).unwrap();
+        let knowledge_warning = loaded
+            .warnings
+            .iter()
+            .find(|warning| warning.contains("skipped repo"))
+            .expect("rejected knowledge repository warning")
+            .clone();
         let config = loaded.config;
         let named = [(
             "PERCH_FEEDBACK_TEST_CUSTOM_NAME".into(),
@@ -1276,6 +1472,47 @@ mod tests {
         }
         let (ctx, _) = super::super::tests::ctx(dir.path(), "http://127.0.0.1:1", &[]);
         ctx.replace_config(config);
+        let private = secrets(&ctx);
+        let fixture = "Bitbucket at https://bitbucket.org. Its host=bitbucket:7990 and username=repo do not name every repo.";
+        let expected = "Bitbucket at https://bitbucket.org. Its host=‹repo› and username=‹repo› do not name every repo.";
+        assert_eq!(feedback::redact(fixture, &private), (expected.into(), 2));
+        assert_eq!(feedback::redact(expected, &private), (expected.into(), 0));
+        let (clean, count) = feedback::redact(&knowledge_warning, &private);
+        assert_eq!(count, 1);
+        assert_eq!(clean, "config.toml: configuration entry omitted");
+        assert_eq!(feedback::redact(&clean, &private), (clean, 0));
+
+        for value in [
+            "internal.example",
+            "private-department",
+            "api.corporate.example",
+            "queries.corporate.example",
+            "/private/certs/forge-ca.pem",
+            "corporate-handbook",
+        ] {
+            assert!(
+                !summary.contains(value),
+                "{value} appeared in the structural summary"
+            );
+            let context = format!("directory={value}");
+            let (redacted, count) = feedback::redact(&context, &private);
+            assert!(
+                count > 0 && redacted == "directory=‹repo›",
+                "diagnostics retained {value}"
+            );
+        }
+        for value in [
+            "discarded.example",
+            "discarded.example:8443",
+            "discarded-team/project",
+            "[forge.providers.rejected-office]",
+        ] {
+            assert!(!feedback::redact(value, &private).0.contains(value));
+        }
+        assert_eq!(
+            feedback::redact("GitHub to GitLab migration", &private).1,
+            0
+        );
         let env =
             crate::providers::agent_env_config(&ctx.config(), perch_agent::Backend::ClaudeCode);
         env.resolve_async().await.unwrap();
@@ -1301,6 +1538,8 @@ github = "acme/rocket"
 root = "~/Code/rocket"
 trust = true
 [[repo]]
+forge = "lab"
+path = "acme/private-side"
 roots = ["~/Code/side"]
 [repo.work]
 paths = ["/tmp"]
@@ -1315,7 +1554,7 @@ paths = ["/tmp"]
         assert!(lines.contains("`agent.model = \"sonnet\"`"), "{lines}");
         assert!(
             lines.contains(
-                "repo: 2 entries, 1 on GitHub, 2 with a root, 1 with trust, 1 with [repo.work]"
+                "repo: 2 entries, 2 on a forge, 2 with a root, 1 with trust, 1 with [repo.work]"
             ),
             "{lines}"
         );

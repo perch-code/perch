@@ -44,6 +44,8 @@ use crate::icons::SidebarIcon;
 use crate::theme;
 use crate::ui::widgets::sidebar_glyph;
 
+type SearchRows = Rc<dyn Fn(RwSignal<String>) -> Menu>;
+
 /// A menu, or a submenu: its entries in order, whether it can be opened
 /// at all (a submenu greyed as a whole), and a submenu's icon.
 pub struct Menu {
@@ -56,6 +58,8 @@ pub struct Menu {
     return_focus: Option<ViewId>,
     /// What the filter box shows while it is empty, for a menu with one.
     filter: Option<String>,
+    search_rows: Option<SearchRows>,
+    empty_text: &'static str,
     /// The most rows that may be checked at once.
     most_checked: Option<usize>,
     /// The tallest the panel may be, short of the window; a longer list
@@ -122,6 +126,8 @@ impl Menu {
             detail: None,
             return_focus: None,
             filter: None,
+            search_rows: None,
+            empty_text: "No matches",
             most_checked: None,
             max_height: None,
             foot: None,
@@ -200,6 +206,23 @@ impl Menu {
         self
     }
 
+    /// A filter whose choices come from a reactive search. The input and
+    /// keyboard focus stay in place while asynchronous results replace the list.
+    pub fn search(
+        placeholder: impl Into<String>,
+        rows: impl Fn(RwSignal<String>) -> Menu + 'static,
+    ) -> Self {
+        let mut menu = Menu::new().filter(placeholder);
+        menu.search_rows = Some(Rc::new(rows));
+        menu
+    }
+
+    /// What the filter displays while no result row matches.
+    pub fn empty_text(mut self, text: &'static str) -> Self {
+        self.empty_text = text;
+        self
+    }
+
     /// No more than `most` rows checked at once: with that many, the rows
     /// that are not are greyed.
     pub fn most_checked(mut self, most: usize) -> Self {
@@ -230,7 +253,7 @@ impl Menu {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.entries.iter().any(|e| !matches!(e, Entry::Separator))
+        self.search_rows.is_none() && !self.entries.iter().any(|e| !matches!(e, Entry::Separator))
     }
 
     /// The entries as drawn: no separator first, last or twice.
@@ -1238,6 +1261,7 @@ impl Host {
             }
             Code::ArrowLeft | Code::Escape if plain && depth > 0 => self.collapse(depth - 1),
             Code::Escape if plain => self.close(),
+            Code::Tab => {}
             Code::Enter | Code::NumpadEnter | Code::Space if plain => {
                 if let Some(at) = at {
                     self.activate(depth, at, true);
@@ -1362,74 +1386,53 @@ fn host_view(host: Rc<Host>) -> impl View {
 /// One panel: the rows of a menu or a submenu, placed once measured.
 fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
     let menu = level.menu.clone();
-    let checks = menu
-        .entries
-        .iter()
-        .any(|e| matches!(e, Entry::Item(i) if i.checked.is_some()));
-    let icons = menu.entries.iter().any(|e| match e {
-        Entry::Item(i) => i.icon.is_some(),
-        Entry::Submenu { menu, .. } => menu.icon.is_some(),
-        Entry::Separator => false,
-    });
-    let foot = menu.foot.unwrap_or(menu.entries.len());
-    let mut rows = menu
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| match entry {
-            Entry::Separator => separator(&level, index).into_any(),
-            _ => row(host.clone(), &level, index, entry, checks, icons).into_any(),
-        })
-        .collect::<Vec<_>>();
-    let footer_rows = rows.split_off(foot);
-    rows.extend(menu.filter.is_some().then(|| no_matches(&level).into_any()));
-    let footer = (!footer_rows.is_empty()).then(|| {
-        Stack::vertical_from_iter(footer_rows)
-            .debug_name("menu-footer")
-            .style(|s| {
-                s.flex_col()
-                    .flex_shrink(0.0_f32)
-                    .padding(GUTTER)
-                    .border_top(1.0)
-                    .border_color(theme::menu_separator())
-            })
-    });
     let filter = menu
         .filter
         .clone()
         .filter(|_| level.depth == 0)
         .map(|placeholder| filter_box(&host, &level, placeholder));
     let highlight = level.highlight;
-    let scroll_level = level.clone();
-    let content = Stack::vertical_from_iter(rows)
-        .style(|s| {
-            s.flex_col()
-                .min_width_full()
-                .max_width_full()
-                .padding(GUTTER)
-        })
-        .scroll()
-        // A footer row lit keeps the list at its end, where the keys
-        // left it on the way down.
-        .ensure_visible(move || match highlight.get() {
-            Some(i) => {
-                let i = i.min(foot.saturating_sub(1));
-                let top = scroll_level.row_top(i);
-                let height = scroll_level.menu.entries[i].height();
-                Rect::new(0.0, top - GUTTER, 1.0, top + height + GUTTER)
-            }
-            None => Rect::ZERO,
-        })
-        .style(|s| {
-            s.flex_col()
-                .min_height(0.0)
-                .flex_shrink(1.0_f32)
-                .overflow_x(floem::taffy::Overflow::Hidden)
-                // No gutter kept for a bar, which would narrow every row;
-                // like a native menu's, a long one scrolls with no bar.
-                .scrollbar_width(0.0)
-        });
-
+    let dynamic = menu.search_rows.is_some();
+    let (content, footer) = if let Some(search) = menu.search_rows.clone() {
+        let root = level.clone();
+        let query = level.query;
+        let results_host = host.clone();
+        let results = floem::views::dyn_container(
+            move || search(query).tidy(),
+            move |mut results| {
+                results.filter.clone_from(&root.menu.filter);
+                results.on_close.clone_from(&root.menu.on_close);
+                let level = Level {
+                    rows: Rc::new(RefCell::new(vec![None; results.entries.len()])),
+                    menu: Rc::new(results),
+                    ..root.clone()
+                };
+                // An unrelated answer can wake a search while the reader is
+                // navigating its results. Keep the same choice if still present.
+                let highlighted = results_host.levels.with_untracked(|levels| {
+                    let previous = levels.get(level.depth)?;
+                    let index = previous.highlight.get_untracked()?;
+                    let Entry::Item(old) = previous.menu.entries.get(index)? else { return None };
+                    let typed = level.typed();
+                    level.menu.entries.iter().enumerate().position(|(i, e)| {
+                        matches!(e, Entry::Item(item) if item.label == old.label && item.detail == old.detail)
+                            && level.selectable(i, &typed)
+                    })
+                });
+                // Event dispatch and the new rows must use the same indices.
+                results_host
+                    .levels
+                    .update(|levels| levels[level.depth] = level.clone());
+                level.highlight.set(highlighted.or_else(|| level.step(None, 1)));
+                let (content, footer) = panel_rows(results_host.clone(), level);
+                Stack::vertical((content, footer)).style(|s| s.flex_col().min_height(0.0))
+            },
+        )
+        .style(|s| s.flex_col().min_height(0.0).flex_shrink(1.0_f32));
+        (results.into_any(), Empty::new().into_any())
+    } else {
+        panel_rows(host.clone(), level.clone())
+    };
     let measured = level.measured;
     let anchor = level.anchor;
     let depth = level.depth;
@@ -1443,7 +1446,7 @@ fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
     let panel = Stack::vertical((
         filter.map_or_else(|| Empty::new().into_any(), IntoView::into_any),
         content,
-        footer.map_or_else(|| Empty::new().into_any(), IntoView::into_any),
+        footer,
     ));
     let panel_id = panel.id();
     let enter_host = host.clone();
@@ -1460,9 +1463,17 @@ fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
         })
         .on_event_stop(el::PointerWheel, |_, _| {})
         .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-            if measured.get_untracked().is_none() {
-                let size = panel_id.get_layout_rect().size();
-                if size.width > 0.0 && size.height > 0.0 {
+            let size = panel_id.get_layout_rect().size();
+            if size.width > 0.0 && size.height > 0.0 {
+                let update = match measured.get_untracked() {
+                    None => true,
+                    Some(prev) if dynamic => {
+                        (prev.width - size.width).abs() > 0.5
+                            || (prev.height - size.height).abs() > 0.5
+                    }
+                    Some(_) => false,
+                };
+                if update {
                     measured.set(Some(size));
                 }
             }
@@ -1509,14 +1520,26 @@ fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
             match measured.get() {
                 Some(size) if window.width > 0.0 => {
                     let at = place(anchor, size, window);
-                    let s = s.inset_left(at.x).width(size.width);
+                    let s = s
+                        .inset_left(at.x)
+                        .apply_if(!dynamic, |s| s.width(size.width));
                     // Over the view it hangs from, it keeps its bottom
                     // edge by the view as rows go.
                     match anchor {
                         Anchor::Below(r) if at.y + size.height <= r.y0 => {
+                            let room = (r.y0 - EDGE).max(0.0);
                             s.inset_bottom(window.height - at.y - size.height)
+                                .apply_if(dynamic && window.height > 2.0 * EDGE, |s| {
+                                    s.max_height(most_height.map_or(room, |most| most.min(room)))
+                                })
                         }
-                        _ => s.inset_top(at.y),
+                        _ => {
+                            let room = (window.height - at.y - EDGE).max(0.0);
+                            s.inset_top(at.y)
+                                .apply_if(dynamic && window.height > 2.0 * EDGE, |s| {
+                                    s.max_height(most_height.map_or(room, |most| most.min(room)))
+                                })
+                        }
                     }
                 }
                 // Laid out once in the corner to be measured, where the
@@ -1524,6 +1547,77 @@ fn panel(host: Rc<Host>, level: Level) -> impl IntoView {
                 _ => s.inset_left(0.0).inset_top(0.0).pointer_events_none(),
             }
         })
+}
+
+fn panel_rows(host: Rc<Host>, level: Level) -> (floem::AnyView, floem::AnyView) {
+    let menu = level.menu.clone();
+    let checks = menu
+        .entries
+        .iter()
+        .any(|e| matches!(e, Entry::Item(i) if i.checked.is_some()));
+    let icons = menu.entries.iter().any(|e| match e {
+        Entry::Item(i) => i.icon.is_some(),
+        Entry::Submenu { menu, .. } => menu.icon.is_some(),
+        Entry::Separator => false,
+    });
+    let foot = menu.foot.unwrap_or(menu.entries.len());
+    let mut rows = menu
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| match entry {
+            Entry::Separator => separator(&level, index).into_any(),
+            _ => row(host.clone(), &level, index, entry, checks, icons).into_any(),
+        })
+        .collect::<Vec<_>>();
+    let footer_rows = rows.split_off(foot);
+    rows.extend(menu.filter.is_some().then(|| no_matches(&level).into_any()));
+    let footer = (!footer_rows.is_empty()).then(|| {
+        Stack::vertical_from_iter(footer_rows)
+            .debug_name("menu-footer")
+            .style(|s| {
+                s.flex_col()
+                    .flex_shrink(0.0_f32)
+                    .padding(GUTTER)
+                    .border_top(1.0)
+                    .border_color(theme::menu_separator())
+            })
+    });
+    let highlight = level.highlight;
+    let scroll_level = level.clone();
+    let content = Stack::vertical_from_iter(rows)
+        .style(|s| {
+            s.flex_col()
+                .min_width_full()
+                .max_width_full()
+                .padding(GUTTER)
+        })
+        .scroll()
+        // A footer row lit keeps the list at its end, where the keys
+        // left it on the way down.
+        .ensure_visible(move || match highlight.get() {
+            Some(i) if foot > 0 && i < scroll_level.menu.entries.len() => {
+                let i = i.min(foot.saturating_sub(1));
+                let top = scroll_level.row_top(i);
+                let height = scroll_level.menu.entries[i].height();
+                Rect::new(0.0, top - GUTTER, 1.0, top + height + GUTTER)
+            }
+            _ => Rect::ZERO,
+        })
+        .style(|s| {
+            s.flex_col()
+                .min_height(0.0)
+                .flex_shrink(1.0_f32)
+                .overflow_x(floem::taffy::Overflow::Hidden)
+                // No gutter kept for a bar, which would narrow every row;
+                // like a native menu's, a long one scrolls with no bar.
+                .scrollbar_width(0.0)
+        });
+
+    (
+        content.into_any(),
+        footer.map_or_else(|| Empty::new().into_any(), IntoView::into_any),
+    )
 }
 
 /// The line at `index`, gone with every row on one side of it.
@@ -1568,7 +1662,10 @@ fn filter_box(host: &Host, level: &Level, placeholder: String) -> impl IntoView 
     let level = level.clone();
     Effect::new(move |last: Option<String>| {
         let typed = level.query.get();
-        if last.is_some_and(|last| last != typed) && !typed.trim().is_empty() {
+        if level.menu.search_rows.is_none()
+            && last.is_some_and(|last| last != typed)
+            && !typed.trim().is_empty()
+        {
             let first = Effect::untrack(|| level.step(None, 1));
             level.highlight.set(first);
         }
@@ -1580,8 +1677,9 @@ fn filter_box(host: &Host, level: &Level, placeholder: String) -> impl IntoView 
 /// What a filter shows when no row has what is typed.
 fn no_matches(level: &Level) -> impl IntoView {
     let level = level.clone();
+    let empty_text = level.menu.empty_text;
     Container::new(
-        Label::derived(|| "No matches".to_string())
+        Label::derived(move || empty_text.to_string())
             .style(|s| s.color(theme::fg_subtle()).selectable(false)),
     )
     .debug_name("menu-no-matches")
@@ -1739,7 +1837,9 @@ fn row(
                 .style(|s| {
                     s.color(theme::fg_subtle())
                         .margin_left(20.0)
-                        .flex_shrink(0.0_f32)
+                        .min_width(0.0)
+                        .flex_shrink(1.0_f32)
+                        .text_ellipsis()
                         .selectable(false)
                 })
                 .into_any()
@@ -2284,14 +2384,6 @@ mod tests {
         assert!(is_open(), "a greyed row does nothing");
         assert!(log.borrow().is_empty());
 
-        for n in [
-            "menu-row:Pin",
-            "menu-row:Rename",
-            "menu-row:Open in",
-            "menu-row:Delete",
-        ] {
-            eprintln!("DBG {n} {:?}", rect(&harness, n));
-        }
         let pin = rect(&harness, "menu-row:Pin").center();
         harness.click(pin.x, pin.y);
         settle(&mut harness);

@@ -9,6 +9,7 @@ mod browse;
 mod discussion;
 mod history;
 mod lifecycle;
+mod metadata;
 mod notifications;
 pub use notifications::valid_notification_id;
 mod position;
@@ -64,6 +65,7 @@ pub struct GitLabForge {
     http: HttpClient,
     graphql: String,
     mention_searches: browse::MentionSearches,
+    server_version: tokio::sync::OnceCell<(u32, u32)>,
     cached_viewer:
         tokio::sync::Mutex<Option<(Option<perch_forge::CredentialVersion>, ViewerIdentity)>>,
     probed_request_changes: AtomicU8,
@@ -110,7 +112,7 @@ impl GitLabForge {
         .ok_or_else(|| {
             ForgeError::InvalidRequest("invalid GitLab web or SSH configuration".into())
         })?;
-        let urls = urls.with_api_origin(config.connection.api_url.as_deref());
+        let urls = urls.with_plain_http(config.connection.uses_plain_http());
         let api_base = config
             .connection
             .api_url
@@ -144,6 +146,7 @@ impl GitLabForge {
             http,
             graphql,
             mention_searches: Default::default(),
+            server_version: Default::default(),
             cached_viewer: Default::default(),
             probed_request_changes: AtomicU8::new(REQUEST_CHANGES_UNPROBED),
             probed_request_changes_version: Default::default(),
@@ -205,13 +208,15 @@ impl GitLabForge {
                             )
                         }
                     }
-                    Err(ForgeError::NotFound(_) | ForgeError::Forbidden(_)) => None,
-                    Err(error) => return Err(error),
+                    // The REST response already identifies the MR. Leave the source
+                    // unavailable for checkout and writes until its identity is known.
+                    Err(_) => None,
                 }
             }
             None => None,
         };
-        Ok(mr.into_pull_request(repo, head_repo))
+        self.enrich_pull(mr.into_pull_request(repo, head_repo))
+            .await
     }
 
     /// Multi-response reads represent one account. If either credential
@@ -377,6 +382,16 @@ impl GitLabForge {
         let mut page = Some(1);
         while let Some(number) = page {
             let (pipelines, next) = self.page::<GitLabPipeline>(&url, number).await?;
+            if number == 1
+                && !pipelines
+                    .first()
+                    .and_then(|p| p.sha.as_deref())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(head_sha))
+            {
+                if let Some(pipeline) = self.merged_pipeline(key, head_sha).await? {
+                    return Ok(Some(pipeline));
+                }
+            }
             if let Some(pipeline) = pipelines.into_iter().find(|p| {
                 p.sha
                     .as_ref()
@@ -389,28 +404,160 @@ impl GitLabForge {
         Ok(None)
     }
 
-    async fn checks_once(&self, key: &SubjectKey, head_sha: &str) -> Result<Checks, ForgeError> {
-        let Some(pipeline) = self.pipeline_for_head(key, head_sha).await? else {
-            return Ok(build_checks(None, Vec::new()));
+    /// Merged-results and merge-train pipelines run on a synthetic commit in
+    /// the target project. The MR may have advanced since that commit was built.
+    async fn merged_pipeline(
+        &self,
+        key: &SubjectKey,
+        head: &str,
+    ) -> Result<Option<GitLabPipeline>, ForgeError> {
+        #[derive(serde::Deserialize)]
+        struct Current {
+            sha: Option<String>,
+            head_pipeline: Option<GitLabPipeline>,
+        }
+        let current = match self.http.get_json::<Current>(&self.mr_url(key)?).await {
+            Ok(mr) => mr,
+            Err(perch_forge::HttpError::Forbidden(_) | perch_forge::HttpError::NotFound(_)) => {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
         };
-        // An MR may run in its source fork. Job and bridge endpoints
-        // belong to the pipeline's project.
+        if !current
+            .sha
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(head))
+        {
+            return Ok(None);
+        }
+        let Some(pipeline) = current.head_pipeline else {
+            return Ok(None);
+        };
+        let Some(sha) = pipeline.sha.as_deref() else {
+            return Ok(None);
+        };
+        if sha.eq_ignore_ascii_case(head) {
+            return Ok(Some(pipeline));
+        }
         let project = pipeline
             .project_id
-            .map(|id| id.to_string())
+            .map(|p| p.to_string())
             .unwrap_or_else(|| encode_project_path(key.repo.path()));
         let url = format!(
-            "{}/projects/{project}/pipelines/{}",
-            self.api_base, pipeline.id
+            "{}/projects/{project}/repository/commits/{}",
+            self.api_base,
+            encode_project_path(sha)
         );
-        let jobs_url = format!("{url}/jobs");
-        let bridges_url = format!("{url}/bridges");
-        let (mut jobs, bridges) = tokio::try_join!(
-            self.all_pages::<GitLabJob>(&jobs_url),
-            self.all_pages::<GitLabJob>(&bridges_url),
-        )?;
-        jobs.extend(bridges);
-        Ok(build_checks(Some(pipeline), jobs))
+        #[derive(serde::Deserialize)]
+        struct Parents {
+            parent_ids: Vec<String>,
+        }
+        let parents = match self.http.get_json::<Parents>(&url).await {
+            Ok(commit) => commit.parent_ids,
+            Err(perch_forge::HttpError::Forbidden(_) | perch_forge::HttpError::NotFound(_)) => {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(
+            (parents.len() >= 2 && parents.iter().any(|p| p.eq_ignore_ascii_case(head)))
+                .then_some(pipeline),
+        )
+    }
+
+    async fn server_version(&self) -> Result<(u32, u32), ForgeError> {
+        #[derive(serde::Deserialize)]
+        struct Version {
+            version: String,
+        }
+        self.server_version
+            .get_or_try_init(|| async {
+                let response: Version = self
+                    .http
+                    .get_json(&format!("{}/version", self.api_base))
+                    .await?;
+                let mut components = response.version.split('.');
+                let mut number = || {
+                    components
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or_else(|| ForgeError::Decode("invalid GitLab version".into()))
+                };
+                Ok((number()?, number()?))
+            })
+            .await
+            .copied()
+    }
+
+    async fn statuses_are_scoped(&self, base: &str, sha: &str, id: u64) -> bool {
+        if self.server_version().await.is_ok_and(|v| v >= (17, 9)) {
+            return true;
+        }
+        // Older servers ignore pipeline_id and return no provenance in some
+        // status rows. A single pipeline for this exact revision is unambiguous.
+        let url = format!("{base}/pipelines?sha={}", encode_project_path(sha));
+        matches!(self.page::<GitLabPipeline>(&url, 1).await, Ok((rows, None)) if rows.len()==1 && rows[0].id==id && rows[0].sha.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sha)))
+    }
+
+    async fn checks_once(&self, key: &SubjectKey, head_sha: &str) -> Result<Checks, ForgeError> {
+        let pipeline = self.pipeline_for_head(key, head_sha).await?;
+        if head_sha.is_empty() {
+            return Ok(build_checks(None, Vec::new()));
+        }
+        // The pipeline and its jobs may belong to the source fork.
+        let project = pipeline
+            .as_ref()
+            .and_then(|p| p.project_id)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| encode_project_path(key.repo.path()));
+        let base = format!("{}/projects/{project}", self.api_base);
+        let pipeline_id = pipeline.as_ref().map(|p| p.id);
+        let status_sha = pipeline
+            .as_ref()
+            .and_then(|p| p.sha.clone())
+            .unwrap_or_else(|| head_sha.to_owned());
+        let mut statuses_url = format!(
+            "{base}/repository/commits/{}/statuses",
+            encode_project_path(&status_sha)
+        );
+        if let Some(id) = pipeline_id {
+            statuses_url.push_str(&format!("?pipeline_id={id}"));
+        }
+        let (jobs, statuses) = tokio::join!(
+            async {
+                let Some(ref p) = pipeline else {
+                    return Ok::<_, ForgeError>(Vec::new());
+                };
+                let url = format!("{base}/pipelines/{}", p.id);
+                let jobs_url = format!("{url}/jobs");
+                let bridges_url = format!("{url}/bridges");
+                let (mut jobs, bridges) = tokio::try_join!(
+                    self.all_pages::<GitLabJob>(&jobs_url),
+                    self.all_pages::<GitLabJob>(&bridges_url),
+                )?;
+                jobs.extend(bridges);
+                Ok(jobs)
+            },
+            self.all_pages::<metadata::CommitStatus>(&statuses_url)
+        );
+        let jobs = jobs?;
+        let ids = jobs.iter().filter_map(|job| job.id).collect();
+        let mut checks = build_checks(pipeline, jobs);
+        match statuses {
+            Ok(mut rows) => {
+                if let Some(id) = pipeline_id {
+                    if rows.iter().any(|s| s.pipeline_id.is_none())
+                        && !self.statuses_are_scoped(&base, &status_sha, id).await
+                    {
+                        rows.retain(|s| s.pipeline_id == Some(id));
+                    }
+                }
+                metadata::add_statuses(&mut checks, rows, pipeline_id, &status_sha, ids);
+            }
+            Err(ForgeError::NotFound(_) | ForgeError::Forbidden(_)) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(checks)
     }
 }
 
@@ -430,6 +577,8 @@ impl Forge for GitLabForge {
     fn core_features(&self) -> CoreFeatures {
         CoreFeatures {
             browse_involvement: true,
+            browse_mentions: true,
+            browse_assigned: true,
             browse_text: true,
             browse_all_repos: true,
             cross_repo_change_request: true,
@@ -523,7 +672,11 @@ impl Forge for GitLabForge {
         Box::pin(async move {
             let revision = self.credential_version();
             if self.probed_request_changes.load(Ordering::Acquire) != REQUEST_CHANGES_UNPROBED
-                && *self.probed_request_changes_version.lock().unwrap() == Some(revision)
+                && *self
+                    .probed_request_changes_version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    == Some(revision)
             {
                 return;
             }
@@ -548,7 +701,10 @@ impl Forge for GitLabForge {
             };
             if self.credential_version() == revision {
                 self.probed_request_changes.store(state, Ordering::Release);
-                *self.probed_request_changes_version.lock().unwrap() = Some(revision);
+                *self
+                    .probed_request_changes_version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(revision);
             }
         })
     }
@@ -583,9 +739,10 @@ impl Forge for GitLabForge {
                         )))
                     }
                     Target::Subject { number, .. } => {
-                        let issue = self
-                            .fetch_issue(&SubjectKey::new(repo.clone(), ItemKind::Issue, *number))
-                            .await?;
+                        let url = self.project_url(repo, &format!("/issues/{number}"))?;
+                        let row: GitLabIssue = self.http.get_json(&url).await?;
+                        let closed_at = types::parse_ts(row.closed_at.as_deref());
+                        let issue = row.into_issue(repo);
                         Ok(Some(Preview::Issue {
                             repo: repo.to_string(),
                             number: *number,
@@ -594,13 +751,13 @@ impl Forge for GitLabForge {
                             author_login: issue.author_login,
                             author_avatar_url: issue.author_avatar_url,
                             created_at: issue.created_at,
-                            closed_at: None,
+                            closed_at,
                             body_excerpt: excerpt(&issue.body, EXCERPT_CHARS),
                             labels: issue.labels,
                             comments: issue.comments,
                         }))
                     }
-                    _ => Ok(None),
+                    _ => self.preview_resource(target).await,
                 }
             }
             .await;
@@ -612,23 +769,41 @@ impl Forge for GitLabForge {
     }
 
     fn profile<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<Profile>, ForgeError>> {
-        Box::pin(async move {
+        Box::pin(self.consistent_read(move |_| async move {
             let encoded =
                 percent_encoding::utf8_percent_encode(login, percent_encoding::NON_ALPHANUMERIC);
             let users: Vec<GitLabUser> = self
                 .http
                 .get_json(&format!("{}/users?username={encoded}", self.api_base))
                 .await?;
-            Ok(users.into_iter().next().map(|u| {
-                Profile::new(
-                    u.username,
-                    u.avatar_url.unwrap_or_default(),
-                    u.name,
-                    None,
-                    None,
-                )
-            }))
-        })
+            let Some(mut user) = users
+                .into_iter()
+                .find(|u| u.username.eq_ignore_ascii_case(login))
+            else {
+                return Ok(None);
+            };
+            if let Some(id) = user.id {
+                // The list endpoint returns the basic user, the ID endpoint the profile.
+                match self
+                    .http
+                    .get_json(&format!("{}/users/{id}", self.api_base))
+                    .await
+                {
+                    Ok(profile) => user = profile,
+                    Err(
+                        perch_forge::HttpError::NotFound(_) | perch_forge::HttpError::Forbidden(_),
+                    ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(Some(Profile::new(
+                user.username,
+                user.avatar_url.unwrap_or_default(),
+                user.name,
+                user.organization,
+                user.location,
+            )))
+        }))
     }
 
     fn authenticates_media(&self, url: &str) -> bool {
@@ -649,7 +824,8 @@ impl Forge for GitLabForge {
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<PullRequest, ForgeError>> {
         Box::pin(self.consistent_read(move |_| async move {
-            let mr = self.fetch_mr_raw(key).await?;
+            let url = format!("{}?with_labels_details=true", self.mr_url(key)?);
+            let mr = self.http.get_json(&url).await?;
             self.pull_from_mr(&key.repo, mr).await
         }))
     }
@@ -662,11 +838,20 @@ impl Forge for GitLabForge {
         Box::pin(
             self.conditional_read(validator, move |owned_validator| async move {
                 let validator = owned_validator.as_deref();
-                let url =
-                    self.project_url(&key.repo, &format!("/merge_requests/{}", key.number))?;
+                let url = format!("{}?with_labels_details=true", self.mr_url(key)?);
+                // The upstream ETag covers REST fields. Re-read auxiliary resources
+                // periodically even if GitLab keeps returning the same ETag.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
                 let headers: Vec<_> = validator
-                    .and_then(|v| v.strip_prefix("gl:mr-etag:"))
-                    .filter(|tag| entity_tag(tag))
+                    .and_then(|v| v.strip_prefix("gl:mr-v3:"))
+                    .and_then(|v| v.split_once(':'))
+                    .and_then(|(at, tag)| {
+                        let elapsed = now.checked_sub(at.parse().ok()?)?;
+                        (elapsed < 60 && entity_tag(tag)).then_some(tag)
+                    })
                     .map(|tag| ("If-None-Match", tag))
                     .into_iter()
                     .collect();
@@ -676,21 +861,12 @@ impl Forge for GitLabForge {
                 }
                 let mr: GitLabMergeRequest = serde_json::from_slice(&response.body)
                     .map_err(|e| ForgeError::Decode(e.to_string()))?;
-                // Fork names are resolved independently. The MR ETag covers the
-                // whole projection only when it has no separate source project.
                 let etag = response
                     .headers
                     .get(http::header::ETAG)
                     .and_then(|h| h.to_str().ok())
                     .filter(|tag| entity_tag(tag))
-                    .filter(|_| {
-                        mr.source_project_id.is_none()
-                            || mr.source_project_id == mr.target_project_id
-                    })
-                    .map(|tag| format!("gl:mr-etag:{tag}"));
-                if etag.is_some() && etag.as_deref() == validator {
-                    return Ok(Conditional::Unchanged);
-                }
+                    .map(|tag| format!("gl:mr-v3:{now}:{tag}"));
                 let value = self.pull_from_mr(&key.repo, mr).await?;
                 if etag.is_some() {
                     Ok(Conditional::Changed {
@@ -709,10 +885,11 @@ impl Forge for GitLabForge {
         key: &'a SubjectKey,
     ) -> BoxFuture<'a, Result<PullRequestOverview, ForgeError>> {
         Box::pin(self.consistent_read(move |_| async move {
-            let url = self.project_url(&key.repo, &format!("/merge_requests/{}", key.number))?;
+            let url = self.mr_url(key)?;
             let approvals_url = format!("{url}/approvals");
             let reviewers_url = format!("{url}/reviewers");
-            let (mr_checks, approvals, reviewers, can_update) = tokio::join!(
+            let project_url = self.project_url(&key.repo, "")?;
+            let (mr_checks, approvals, reviewers, can_update, project) = tokio::join!(
                 async {
                     let mr = self.merge_status_for_overview(key).await?;
                     let head = mr
@@ -727,6 +904,7 @@ impl Forge for GitLabForge {
                     .get_json::<Option<GitLabApprovals>>(&approvals_url),
                 self.all_pages::<GitLabReviewer>(&reviewers_url),
                 self.can_update_change(key),
+                self.http.get_json::<metadata::Project>(&project_url),
             );
             let (mr, checks) = mr_checks?;
             let approvals = match approvals.map_err(ForgeError::from) {
@@ -737,13 +915,15 @@ impl Forge for GitLabForge {
                 Err(ForgeError::NotFound(_)) => Vec::new(),
                 result => result?,
             };
-            Ok(build_overview(
-                &mr,
-                approvals.as_ref(),
-                &reviewers,
-                checks,
-                can_update?,
-            ))
+            let mut overview =
+                build_overview(&mr, approvals.as_ref(), &reviewers, checks, can_update?);
+            match project {
+                Ok(project) => project.configure_overview(&mut overview),
+                Err(perch_forge::HttpError::NotFound(_) | perch_forge::HttpError::Forbidden(_)) => {
+                }
+                Err(error) => return Err(error.into()),
+            }
+            Ok(overview)
         }))
     }
 
@@ -754,7 +934,7 @@ impl Forge for GitLabForge {
         branch: &'a str,
         validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Conditional<Option<PullRequest>>, ForgeError>> {
-        Box::pin(self.find_open(repo, head_repo, branch, validator))
+        Box::pin(self.find_branch_change(repo, head_repo, branch, validator))
     }
 
     fn create_change_request(
@@ -962,12 +1142,18 @@ impl Forge for GitLabForge {
             Ok(users
                 .into_iter()
                 .map(|u| MentionableUser {
+                    mention_username: None,
+                    bitbucket_account: None,
                     login: u.username,
                     name: u.name,
                     avatar_url: u.avatar_url.unwrap_or_default(),
                 })
                 .collect())
         })
+    }
+
+    fn participants(&self) -> Option<&dyn perch_forge::ParticipantForge> {
+        Some(self)
     }
 
     fn history(&self) -> Option<&dyn perch_forge::HistoryForge> {

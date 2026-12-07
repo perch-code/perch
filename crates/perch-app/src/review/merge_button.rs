@@ -448,8 +448,10 @@ fn popover(
         .with_untracked(|pull| {
             pull.as_ref().map(|pull| {
                 format!(
-                    "#{} into {} from {}",
-                    pull.number, pull.base_ref, pull.head_ref
+                    "{} into {} from {}",
+                    perch_core::ItemKind::PullRequest.reference(state.forge_kind(), pull.number),
+                    pull.base_ref,
+                    pull.head_ref
                 )
             })
         })

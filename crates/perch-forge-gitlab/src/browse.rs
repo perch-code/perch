@@ -313,6 +313,7 @@ impl GitLabForge {
                         });
                         hits.sort_by(|a, b| query.sort.compare(a, b));
                         Ok(BrowsePage {
+                            discovery_limited: false,
                             hits,
                             next_cursor: next.map(|n| n.to_string()),
                         })

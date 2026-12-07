@@ -385,6 +385,8 @@ pub struct RawForgeProviderConfig {
     pub kind: ForgeKind,
     pub host: String,
     #[serde(default)]
+    pub plain_http: Option<bool>,
+    #[serde(default)]
     pub ssh_port: Option<u16>,
     #[serde(default)]
     pub ssh_user: Option<String>,
@@ -418,6 +420,7 @@ impl RawForgeProviderConfig {
             connection: ForgeConnectionConfig {
                 kind: self.kind,
                 host: self.host,
+                plain_http: self.plain_http,
                 ssh_port: self.ssh_port,
                 ssh_user: self.ssh_user,
                 web_base_path: self.web_base_path,
@@ -452,11 +455,44 @@ pub struct ForgeSection {
     private_auth: BTreeSet<String>,
     /// Secret variable names still belong to a forge even when its declaration is invalid.
     rejected_token_env: BTreeSet<String>,
+    /// Inline or saved tokens from skipped providers, retained only for feedback redaction.
+    rejected_tokens: Vec<WriteOnlyToken>,
+    /// Endpoints, usernames, and TLS paths from skipped providers, retained only for redaction.
+    rejected_endpoints: Vec<String>,
+    rejected_usernames: Vec<String>,
+    rejected_paths: Vec<PathBuf>,
     /// A rejected account still occupies its host and the routes it claimed.
     pub(crate) rejected_routes: BTreeMap<String, RejectedRoutes>,
     /// A cached item or pasted URL can revisit an explicitly declared repo
     /// even after its rejected provider and sidebar entry have been skipped.
     pub(crate) unavailable_repos: BTreeSet<RepoKey>,
+}
+
+impl ForgeSection {
+    /// Rejected declarations can still be named in diagnostics and cached items.
+    pub fn skipped_providers(&self) -> &[(String, String)] {
+        &self.skipped_providers
+    }
+
+    pub fn unavailable_repositories(&self) -> impl Iterator<Item = &RepoKey> {
+        self.unavailable_repos.iter()
+    }
+
+    pub fn rejected_tokens(&self) -> &[WriteOnlyToken] {
+        &self.rejected_tokens
+    }
+
+    pub fn rejected_endpoints(&self) -> &[String] {
+        &self.rejected_endpoints
+    }
+
+    pub fn rejected_usernames(&self) -> &[String] {
+        &self.rejected_usernames
+    }
+
+    pub fn rejected_paths(&self) -> &[PathBuf] {
+        &self.rejected_paths
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -474,6 +510,10 @@ pub struct ForgeConnectionConfig {
     pub kind: ForgeKind,
     /// Hostname (lowercase), e.g. `"github.com"` or `"gitlab.internal.example"`.
     pub host: String,
+    /// Scheme for the web UI and derived API URLs of a self-hosted forge.
+    /// When omitted, a same-host HTTP API retains its legacy web scheme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_http: Option<bool>,
     /// Port and login for SSH clone URLs on this host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_port: Option<u16>,
@@ -540,12 +580,65 @@ impl ForgeConnectionConfig {
 
     /// Whether this forge speaks plain HTTP directly to its host.
     pub fn uses_plain_http(&self) -> bool {
-        self.api_url
-            .as_deref()
-            .and_then(|api| api.strip_prefix("http://"))
-            .and_then(|s| s.split('/').next())
-            .is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
+        forge_uses_plain_http(
+            self.kind,
+            &self.host,
+            self.plain_http,
+            self.api_url.as_deref(),
+        )
     }
+}
+
+/// Whether a web link may use HTTP for this authority. Public installations
+/// always use HTTPS, including when a port is written explicitly.
+pub fn permits_http_web_links(host: &str) -> bool {
+    RepoKey::normalize_host(host.trim()).is_ok_and(|host| {
+        let name = host.split(':').next().unwrap_or_default();
+        !matches!(
+            name,
+            GITHUB_COM | GITLAB_COM | "bitbucket.org" | crate::id::LOCAL_HOST
+        )
+    })
+}
+
+/// Forge types whose self-hosted installations offer a scheme setting.
+pub fn allows_plain_http(kind: ForgeKind, host: &str) -> bool {
+    matches!(
+        kind,
+        ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::BitbucketDataCenter
+    ) && permits_http_web_links(host)
+}
+
+/// Resolve the same web scheme in the settings editor and the forge adapters.
+pub fn forge_uses_plain_http(
+    kind: ForgeKind,
+    host: &str,
+    setting: Option<bool>,
+    api_url: Option<&str>,
+) -> bool {
+    let Ok(host) = RepoKey::normalize_host(host.trim()) else {
+        return false;
+    };
+    if !allows_plain_http(kind, &host) {
+        return false;
+    }
+    if let Some(setting) = setting {
+        return setting;
+    }
+    api_url
+        .and_then(|raw| url::Url::parse(raw.trim()).ok())
+        .is_some_and(|api| {
+            api.scheme() == "http"
+                && api.username().is_empty()
+                && api.password().is_none()
+                && api
+                    .host_str()
+                    .zip(url::Url::parse(&format!("http://{host}")).ok())
+                    .is_some_and(|(name, web)| {
+                        Some(name.trim_end_matches('.')) == web.host_str()
+                            && api.port_or_known_default() == web.port_or_known_default()
+                    })
+        })
 }
 
 /// Host-level routing claims for one forge provider.
@@ -606,6 +699,7 @@ impl ForgeConfig {
             connection: ForgeConnectionConfig {
                 kind,
                 host: host.to_owned(),
+                plain_http: None,
                 ssh_port: None,
                 ssh_user: None,
                 web_base_path: None,
@@ -2068,8 +2162,8 @@ repeat what is already stated above and avoid generic filler."
 /// description (`[prompts] pr_description`). Perch wraps this with its
 /// read-only, untrusted-data, and title/body output format boundaries.
 pub const DEFAULT_PR_DESCRIPTION_PROMPT: &str = "Write the title yourself from the whole change, \
-in under 72 characters, saying what it does for someone scanning a list of pull requests; don't \
-copy a commit's subject unless it already says that. Write the description in GitHub Markdown for \
+in under 72 characters, saying what it does for someone scanning a list of proposed changes; don't \
+copy a commit's subject unless it already says that. Write the description in Markdown for \
 the people who will review it: what changed, why, and anything they should look at closely.";
 
 /// Default editorial instructions for drafting a GitHub issue when closing a
@@ -2077,7 +2171,7 @@ the people who will review it: what changed, why, and anything they should look 
 /// its read-only, untrusted-data, and title/body output format boundaries.
 pub const DEFAULT_ISSUE_DRAFT_PROMPT: &str = "Describe the bug as it stands on the base branch, \
 in your own words: what goes wrong, how to reproduce it when you can tell, and where it is, as \
-paths and line numbers on the base. Don't copy the pull request's description, don't repeat its \
+paths and line numbers on the base. Don't copy the original description, don't repeat its \
 links, and don't present its patch as the fix.";
 
 /// One customizable prompt key under `[prompts]` in `config.toml`.
@@ -3597,6 +3691,26 @@ impl Config {
                     self.forge
                         .rejected_token_env
                         .extend(provider.connection.auth.token_env);
+                    if let Some(token) = provider.connection.auth.token {
+                        self.forge.rejected_tokens.push(WriteOnlyToken::new(token));
+                    }
+                    if let Some(saved) = provider.connection.auth.saved_token {
+                        self.forge.rejected_tokens.push(saved);
+                    }
+                    if let Some(username) = provider.connection.auth.basic_username {
+                        self.forge.rejected_usernames.push(username);
+                    }
+                    self.forge
+                        .rejected_endpoints
+                        .extend(provider.connection.api_url);
+                    self.forge
+                        .rejected_endpoints
+                        .extend(provider.connection.graphql_url);
+                    if let Some(tls) = provider.connection.tls {
+                        self.forge.rejected_paths.extend(tls.ca_cert);
+                        self.forge.rejected_paths.extend(tls.client_cert);
+                        self.forge.rejected_paths.extend(tls.client_key);
+                    }
                     self.forge.skipped_providers.push((raw_id, host));
                     continue;
                 }
@@ -5948,6 +6062,37 @@ identity = "someone/else"
             owned.connection.tls.unwrap().client_key.unwrap(),
             home_dir().join("work.key")
         );
+    }
+
+    #[test]
+    fn http_scheme_inference_uses_the_normalized_self_hosted_authority() {
+        let infer = |kind, host, api| forge_uses_plain_http(kind, host, None, Some(api));
+        assert!(infer(
+            ForgeKind::GitLab,
+            " LAB.EXAMPLE.:8080 ",
+            "http://lab.example:8080/api/v4"
+        ));
+        assert!(!infer(
+            ForgeKind::GitLab,
+            "lab.example:8080",
+            "http://lab.example:8090/api/v4"
+        ));
+        assert!(!infer(
+            ForgeKind::GitHub,
+            "github.com.",
+            "http://github.com/api/v3"
+        ));
+        assert!(!infer(
+            ForgeKind::BitbucketCloud,
+            "bb.example",
+            "http://bb.example/2.0"
+        ));
+        assert!(!forge_uses_plain_http(
+            ForgeKind::BitbucketCloud,
+            "bb.example",
+            Some(true),
+            None
+        ));
     }
 
     #[test]

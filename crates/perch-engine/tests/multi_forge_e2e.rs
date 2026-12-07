@@ -75,6 +75,8 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         assert!(request.lines().any(|line| line.eq_ignore_ascii_case("private-token: glpat-e2e")));
         if path == "/api/v4/user" {
             r#"{"id":1,"username":"gl-user","avatar_url":""}"#.into()
+        } else if path == "/api/graphql" {
+            r#"{"data":{"project":{"mergeRequest":{"diffHeadSha":"aaa111","diffStatsSummary":{"additions":12,"deletions":3,"fileCount":1}}}}}"#.into()
         } else if path.contains("/merge_requests/42") {
             r#"{"iid":42,"title":"GitLab MR","state":"opened","draft":false,"web_url":"https://gitlab.internal.example/org/sub/service/-/merge_requests/42","sha":"aaa111","source_branch":"feat","target_branch":"main","author":{"id":1,"username":"gl-user","avatar_url":""}}"#.into()
         } else {
@@ -245,6 +247,10 @@ async fn simultaneous_github_gitlab_and_bitbucket_work_without_collisions() {
         .await
         .unwrap();
     assert_eq!(gl_mr.title, "GitLab MR");
+    assert_eq!(
+        (gl_mr.additions, gl_mr.deletions, gl_mr.changed_files),
+        (12, 3, 1)
+    );
     assert_eq!(gl_forge.kind(), ForgeKind::GitLab);
 
     let bb_pr = bb_forge

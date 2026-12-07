@@ -111,10 +111,13 @@ async fn merge_base(git: &Git, worktree: &Path, item: &Item, head: &str) -> Resu
         candidates.push(format!("refs/perch/base/{}", pr.number));
     }
     candidates.push(perch_git::home_ref(&checkout.base_ref));
-    let hosts = perch_core::Config::load().configured_hosts();
-    let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    let drivers = perch_forges::default_drivers();
+    let config = perch_core::Config::load_with(drivers.as_ref());
+    let (registry, _) = perch_engine::forges::build_registry(&config, &drivers);
     let remotes = perch_git::remotes(git, worktree).await.unwrap_or_default();
-    if let Some((remote, _)) = perch_git::forge_remote(&remotes, &hosts) {
+    if let Some((remote, _)) = perch_git::forge_remote_with(&remotes, |url| {
+        perch_engine::repos::remote_key(&registry, url)
+    }) {
         candidates.push(format!("{remote}/{}", checkout.base_ref));
     }
     let origin = format!("origin/{}", checkout.base_ref);

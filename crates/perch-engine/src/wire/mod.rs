@@ -81,7 +81,9 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// gone.
 /// 27: Settings can discover CLI hosts, write account tokens on the engine and confirm a tracked write.
 /// 28: inbox rows carry their pin time and accept a pin command.
-pub const PROTOCOL: u32 = 28;
+/// 29: participant lookups distinguish issues and change requests with the same number.
+/// Reference searches and open-item results carry the forge-specific reference namespace.
+pub const PROTOCOL: u32 = 29;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

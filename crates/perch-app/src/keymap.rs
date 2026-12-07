@@ -318,7 +318,9 @@ impl Action {
         match self {
             Action::NewWork => "Open New Work, to start an agent on a new branch.",
             Action::NewWindow => "Open another window.",
-            Action::Open => "Open a pull request or issue from its link or number.",
+            Action::Open => {
+                "Open an issue, pull request, or merge request from its link or number."
+            }
             Action::Settings => "Open this page.",
             Action::Close => "Close the open file, then the open item, then the window.",
             Action::Back => "Close the open item or New Work, back to the sidebar.",
@@ -345,7 +347,7 @@ impl Action {
             Action::Refresh => "Fetch the open item from its forge again.",
             Action::OpenInBrowser => "Open the item in the browser.",
             Action::CopyLink => "Copy the open item's link.",
-            Action::CopyBranchName => "Copy the open pull request's branch name.",
+            Action::CopyBranchName => "Copy the current branch name.",
             Action::StartWork => "Start work on the open item in a new worktree.",
             Action::ToggleReview => "Open or close the Review box.",
             Action::ToggleMerge => "Open or close the Merge box.",

@@ -87,8 +87,8 @@ pub(crate) struct Found {
     /// The forge and source of its token, or `None`
     /// with none. Never the token.
     pub token: Option<String>,
-    /// Provider-managed credentials can satisfy setup without a public token.
-    pub provider_handles_auth: bool,
+    /// A host configured exclusively for local repositories needs no forge token.
+    pub local_only: bool,
     /// The first line `git --version` printed, when git ran.
     pub git: Option<String>,
     /// Each `[[repo]]` with a root, by what the sidebar calls it, and
@@ -243,7 +243,7 @@ fn install(installer: Option<Installer>, packages: &[&str]) -> String {
 pub(crate) fn checks(found: &Found) -> Vec<HostCheck> {
     let mut checks = Vec::new();
 
-    if !found.provider_handles_auth {
+    if !found.local_only {
         checks.push(match &found.token {
             Some(source) => HostCheck {
                 what: "Forge token".into(),
@@ -257,7 +257,7 @@ pub(crate) fn checks(found: &Found) -> Vec<HostCheck> {
                 ok: false,
                 required: true,
                 detail:
-                    "Run `gh auth login` for GitHub or `glab auth login` for GitLab on this host."
+                    "Check the account in Source forges settings. For Bitbucket, configure its access token. For GitHub or GitLab, run `gh auth login` or `glab auth login` on this host."
                         .into(),
                 fix: None,
             },
@@ -598,14 +598,20 @@ where
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
-    let providers = config.resolved_forges();
-    let has_ambient_public = providers.iter().any(|p| drivers.is_ambient_public(p));
-    let has_other_remote = providers
-        .iter()
-        .any(|p| !p.connection.kind.is_local() && !drivers.is_ambient_public(p));
-    let provider_handles_auth = !has_ambient_public || has_other_remote;
+    let local_only = config.github_host.is_none()
+        && config.token.is_none()
+        && (!config.repo.is_empty() || !config.forge.providers.is_empty())
+        && config
+            .forge
+            .providers
+            .values()
+            .all(|p| p.connection.kind.is_local())
+        && config
+            .repo
+            .iter()
+            .all(|repo| repo.repo_key(config).is_none_or(|k| k.is_local()));
     let token = async {
-        if provider_handles_auth {
+        if local_only {
             return None;
         }
         tokio::time::timeout(TOKEN_LOOK, token())
@@ -634,7 +640,7 @@ where
     );
     let mut found = on_disk.ok().and_then(Result::ok).unwrap_or_default();
     found.token = token;
-    found.provider_handles_auth = provider_handles_auth;
+    found.local_only = local_only;
     found.git = git;
     found.logind = logind;
     found.user = user;
@@ -680,7 +686,12 @@ fn on_disk(
                         settings.connection.ssh_user.as_deref(),
                         settings.connection.ssh_port,
                     )?;
-                    Some(dialect.clone_url(&endpoint, &key, settings.connection.git_protocol))
+                    Some(dialect.clone_url(
+                        &endpoint,
+                        &key,
+                        settings.connection.git_protocol,
+                        settings.connection.uses_plain_http(),
+                    ))
                 }),
                 root,
                 exists,
@@ -800,7 +811,7 @@ mod tests {
     fn all_there() -> Found {
         Found {
             token: Some("GitLab token from glab".into()),
-            provider_handles_auth: false,
+            local_only: false,
             git: Some("git version 2.43.0".into()),
             repos: vec![RepoRoot {
                 name: "perch".into(),
@@ -845,8 +856,8 @@ mod tests {
             async { None }
         })
         .await;
-        assert!(!invoked.load(Ordering::Relaxed));
-        assert!(!checks.iter().any(|c| c.what == "Forge token"));
+        assert!(invoked.load(Ordering::Relaxed));
+        assert!(named(&checks, "Forge token").blocks());
         let expected = format!(
             "git clone https://code.example:8443/tools/lab/Team/Sub/Project.git '{}'",
             root.display()
@@ -857,10 +868,22 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn local_only_repositories_do_not_probe_credentials() {
+        let cfg = Config::parse("[[repo]]\nroot='/tmp/local-repository'").unwrap();
+        let checks = look(
+            &cfg,
+            &perch_forge::ForgeDriverRegistry::default(),
+            || async { panic!("local repository requested a token") },
+        )
+        .await;
+        assert!(!checks.iter().any(|c| c.what == "Forge token"));
+    }
+
     #[test]
-    fn provider_managed_credentials_satisfy_the_host_token_requirement() {
+    fn a_local_only_host_needs_no_forge_token() {
         let found = Found {
-            provider_handles_auth: true,
+            local_only: true,
             ..all_there()
         };
         let checks = checks(&found);

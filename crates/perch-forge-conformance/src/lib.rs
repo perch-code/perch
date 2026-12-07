@@ -99,6 +99,16 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
         involvement: Involvement::AuthoredByMe,
         ..Default::default()
     };
+    let browse_mentions = BrowseQuery {
+        repos: vec![repo.clone()],
+        involvement: Involvement::MentioningMe,
+        ..Default::default()
+    };
+    let browse_assigned = BrowseQuery {
+        repos: vec![repo.clone()],
+        involvement: Involvement::AssignedToMe,
+        ..Default::default()
+    };
     let browse_text = BrowseQuery {
         repos: vec![repo.clone()],
         text: Some("fix".into()),
@@ -479,6 +489,22 @@ pub async fn assert_capability_consistency(forge: &dyn Forge, repo: &RepoKey) {
             }),
         },
         AbsentCheck {
+            reported: core.browse_mentions,
+            name: "browse by mentions without CoreFeatures::browse_mentions",
+            check: Box::new(|| {
+                let query = &browse_mentions;
+                Box::pin(async move { Some(forge.browse(query, None).await.map(|_| ())) })
+            }),
+        },
+        AbsentCheck {
+            reported: core.browse_assigned,
+            name: "browse by assigned without CoreFeatures::browse_assigned",
+            check: Box::new(|| {
+                let query = &browse_assigned;
+                Box::pin(async move { Some(forge.browse(query, None).await.map(|_| ())) })
+            }),
+        },
+        AbsentCheck {
             reported: core.browse_text,
             name: "browse by text without CoreFeatures::browse_text",
             check: Box::new(|| {
@@ -770,25 +796,26 @@ async fn reply_by_receipt(
 pub async fn assert_comment_mutations(forge: &dyn Forge, target: &perch_core::CommentRef) {
     let features = forge.core_features();
     let edited = forge.update_comment(target, "contract edit").await;
-    if features.edit_comments {
+    let current = if features.edit_comments {
         let edited = edited.unwrap();
-        assert_eq!(
-            edited.target, *target,
-            "an edit receipt must name the comment it edited"
-        );
+        assert_eq!(edited.target.id, target.id);
+        assert_eq!(edited.target.subject, target.subject);
+        assert_eq!(edited.target.kind, target.kind);
         assert_eq!(edited.body, "contract edit");
+        edited.target
     } else {
         assert!(matches!(edited, Err(ForgeError::Unsupported(_))));
-    }
+        target.clone()
+    };
     if let Some(reactions) = forge.reactions() {
         for add in [true, false] {
             reactions
-                .set_reaction(target, perch_core::ReactionKind::Heart, add)
+                .set_reaction(&current, perch_core::ReactionKind::Heart, add)
                 .await
                 .unwrap();
         }
     }
-    let deleted = forge.delete_comment(target).await;
+    let deleted = forge.delete_comment(&current).await;
     if features.delete_comments {
         deleted.unwrap();
     } else {

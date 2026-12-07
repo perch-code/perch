@@ -72,7 +72,7 @@ pub fn provider_field_type(scope: ProviderScope, key: &str) -> Option<FieldType>
         | "access.header_command"
         | "access.headers_json_command" => List,
         "ssh_port" | "access.ttl_secs" | "connect_timeout_secs" | "request_timeout_secs" => Number,
-        "default" => Bool,
+        "default" | "plain_http" => Bool,
         _ => return None,
     })
 }

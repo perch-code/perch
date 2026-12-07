@@ -77,9 +77,21 @@ pub struct PullRequest {
 /// Someone asked to review, for the item's summary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Reviewer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitbucket_account: Option<crate::BitbucketAccount>,
     pub login: String,
     #[serde(default)]
     pub avatar_url: String,
+}
+
+impl Reviewer {
+    /// Stable identity for reviewer writes. Cloud nicknames need not be unique.
+    pub fn reviewer_id(&self) -> &str {
+        self.bitbucket_account
+            .as_ref()
+            .and_then(crate::BitbucketAccount::id)
+            .unwrap_or(&self.login)
+    }
 }
 
 /// The CI chip.
@@ -157,14 +169,16 @@ impl PullRequestOverview {
     /// write access to the repository and, for a branch on a fork, its
     /// author's leave for maintainers to edit it.
     pub fn viewer_can_push_head(&self) -> bool {
-        matches!(
-            self.viewer_permission,
-            Some(
-                RepositoryPermission::Write
-                    | RepositoryPermission::Maintain
-                    | RepositoryPermission::Admin
+        !self.head_sha.is_empty()
+            && matches!(
+                self.viewer_permission,
+                Some(
+                    RepositoryPermission::Write
+                        | RepositoryPermission::Maintain
+                        | RepositoryPermission::Admin
+                )
             )
-        ) && (!self.cross_repository || self.maintainer_can_modify)
+            && (!self.cross_repository || self.maintainer_can_modify)
     }
 
     /// The message GitHub would write for `method`; None for a rebase,

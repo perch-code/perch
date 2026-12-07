@@ -216,6 +216,44 @@ mod tests {
     }
 
     #[test]
+    fn self_hosted_web_links_follow_http_setting_and_legacy_api_origin() {
+        let drivers = default_drivers();
+        for kind in ["github", "gitlab", "bitbucket_data_center"] {
+            for (fields, scheme) in [
+                ("", "https"),
+                ("plain_http = true", "http"),
+                ("api_url = \"http://code.example:8080/custom\"", "http"),
+                ("api_url = \"http://proxy.example/custom\"", "https"),
+                (
+                    "plain_http = false\napi_url = \"http://code.example:8080/custom\"",
+                    "https",
+                ),
+            ] {
+                let source = format!(
+                    r#"
+[forge.providers.office]
+kind = "{kind}"
+host = "code.example:8080"
+web_base_path = "/tools"
+auth.token_env = ["OFFICE_TOKEN"]
+{fields}
+"#
+                );
+                let config = Config::parse(&source)
+                    .unwrap()
+                    .forge_for_host("code.example:8080")
+                    .unwrap();
+                let forge = drivers.build(&config).unwrap().unwrap();
+                let url = forge.web_url(&perch_forge::WebUrlTarget::User("alice".into()));
+                assert!(
+                    url.starts_with(&format!("{scheme}://code.example:8080/tools/")),
+                    "{kind} {fields}: {url}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn default_drivers_cover_all_remote_forges_and_rules() {
         let drivers = default_drivers();
         for kind in ForgeKind::SELECTABLE {

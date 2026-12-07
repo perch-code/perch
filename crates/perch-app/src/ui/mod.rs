@@ -64,7 +64,10 @@ pub(crate) fn open_item(
     let message = match &item.subject {
         _ if item.is_archived() => "Checking out the files",
         Some(perch_core::ItemSubject::Issue(_)) => "Reading the issue",
-        Some(perch_core::ItemSubject::PullRequest(_)) => "Reading the pull request",
+        Some(perch_core::ItemSubject::PullRequest(pr)) => open_box::reading(
+            perch_core::ItemKind::PullRequest,
+            state.forge_kind_for_repo(&pr.repo),
+        ),
         None => "Reading the worktree",
     };
     let navigation_id = if item.is_archived() {
@@ -1483,7 +1486,7 @@ fn nothing_open(state: AppState, backend: Rc<Backend>, no_repos: bool) -> impl I
     widgets::centered_message_with(
         SidebarIcon::Branch,
         || "Nothing open".to_string(),
-        || "Pick a pull request, an issue, or a worktree from the sidebar.".to_string(),
+        || "Pick a review, an issue, or a worktree from the sidebar.".to_string(),
         under,
     )
 }
@@ -1515,6 +1518,7 @@ fn token_help(state: AppState) -> impl IntoView {
                 s.font_size(theme::TEXT_BODY)
                     .color(theme::fg_muted())
                     .max_width(420.0)
+                    .text_wrap()
                     .margin_bottom(16.0)
             }),
             Stack::vertical((
@@ -1534,6 +1538,16 @@ fn token_help(state: AppState) -> impl IntoView {
                 s.font_size(theme::TEXT_META)
                     .color(theme::fg_muted())
                     .margin_vert(12.0)
+            }),
+            Label::new(
+                "For Bitbucket Cloud or Data Center, add your account in Source forge settings.",
+            )
+            .style(|s| {
+                s.font_size(theme::TEXT_BODY)
+                    .color(theme::fg_muted())
+                    .text_wrap()
+                    .max_width(420.0)
+                    .margin_bottom(8.0)
             }),
             widgets::action_button(
                 || "Source forge settings…".into(),
@@ -1642,6 +1656,11 @@ mod tests {
         let ways = named(harness.root_id(), "sign-in ways").expect("no ways of signing in");
         assert!(named(ways, "gh auth login").is_some());
         assert!(named(ways, "glab auth login").is_some());
+        assert!(named(
+            harness.root_id(),
+            "For Bitbucket Cloud or Data Center, add your account in Source forge settings."
+        )
+        .is_some());
         state.settings.section.set(settings::Section::Appearance);
         let button = named(harness.root_id(), "sign-in-forge-settings").unwrap();
         let center = button.get_visual_rect_no_clip().center();

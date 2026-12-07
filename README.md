@@ -8,12 +8,13 @@ made Perch to combine them into one native application.
 ## Connect your repositories
 
 You can work with repositories from several hosts in the same window.
+Compare supported actions in the [forge capability matrix](docs/reference.md#forge-capability-matrix).
 
 | Where your code lives | Where to start |
 | --- | --- |
 | GitHub.com or GitHub Enterprise Server | Open a notification in **Inbox**, or find a pull request or issue in **Browse**. Draft line comments and submit them with your review. |
 | GitLab.com or self-managed GitLab | Open a to-do in **Inbox**, or find a merge request or issue in **Browse**. Review a diff, submit inline drafts, and resolve discussions. Subgroups are supported. |
-| Bitbucket Cloud or Bitbucket Data Center (experimental) | Select a repository in **Browse** to find its pull requests and inspect build statuses. Cloud also supports approvals and requests for changes. Use Bitbucket itself to merge. |
+| Bitbucket Cloud or Bitbucket Data Center | Find your PRs in **Browse → Yours** or **Review requested**. Read discussions and build statuses, submit a review, and merge. Data Center 9.x and later can also queue eligible PRs for auto-merge. |
 | A local Git checkout | Add its folder to work on a branch or review a worktree with an agent. |
 
 ## Install and open your first review

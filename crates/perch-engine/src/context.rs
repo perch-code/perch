@@ -146,8 +146,13 @@ pub fn archive(
         })
     })
     .collect();
-    let events = discussion.events.iter().filter_map(event_line).collect();
+    let events = discussion
+        .events
+        .iter()
+        .filter_map(|event| event_line(event, forge_kind))
+        .collect();
     DiscussionArchive {
+        forge_kind,
         description,
         reviews,
         comments,
@@ -182,7 +187,7 @@ pub(crate) fn check_entries(checks: &Checks) -> Vec<CheckEntry> {
 /// A timeline event in words, for the conversation file. The opening is
 /// the description's own heading, and the rest of what is left out says
 /// nothing about the change.
-fn event_line(event: &PullEvent) -> Option<EventLine> {
+fn event_line(event: &PullEvent, forge_kind: Option<ForgeKind>) -> Option<EventLine> {
     let actor = if event.actor.is_empty() {
         "someone"
     } else {
@@ -217,7 +222,7 @@ fn event_line(event: &PullEvent) -> Option<EventLine> {
         PullEventKind::Unlabeled { label } => format!("{actor} removed the label {}", label.name),
         PullEventKind::Renamed { from, to } => format!("{actor} renamed it from {from} to {to}"),
         PullEventKind::CrossReferenced { reference } => {
-            format!("{actor} mentioned it from {}", reference.slug())
+            format!("{actor} mentioned it from {}", reference.slug(forge_kind))
         }
         PullEventKind::HeadDeleted => format!("{actor} deleted the head branch"),
         PullEventKind::SystemNote { body } => format!("{actor} {body}"),
@@ -423,10 +428,15 @@ fn checks_block(archive: &DiscussionArchive) -> String {
     if archive.checks.is_empty() {
         return String::new();
     }
-    untrusted_block(
-        "checks",
-        &format!("Checks: {}", files::checks_summary(&archive.checks)),
-    )
+    checks_text(archive, &files::checks_summary(&archive.checks))
+}
+
+fn checks_text(archive: &DiscussionArchive, summary: &str) -> String {
+    let label = archive
+        .forge_kind
+        .unwrap_or_else(ForgeKind::local)
+        .checks_label();
+    untrusted_block(&label.to_ascii_lowercase(), &format!("{label}: {summary}"))
 }
 
 /// Which candidates fit in `budget`, greedily in order, and which do not.
@@ -463,9 +473,9 @@ fn fill(
     (shown, omitted)
 }
 
-const HEADER: &str = "What was said on GitHub, as much as fits:\n";
+const HEADER: &str = "What was said on the forge, as much as fits:\n";
 const OTHER_HEADER: &str =
-    "Other discussion on GitHub (background context only, not this thread), as much as fits:\n";
+    "Other discussion on the forge (background context only, not this thread), as much as fits:\n";
 const INDEX_HEADER: &str = "Not shown above, most relevant first:\n";
 
 /// The index of what was left out, at most [`MAX_INDEX_LINES`] of it.
@@ -604,10 +614,7 @@ pub fn since(
         })
         .collect();
     if !checks.is_empty() {
-        out.push_str(&untrusted_block(
-            "checks",
-            &format!("Checks: {}", checks.join(", ")),
-        ));
+        out.push_str(&checks_text(archive, &checks.join(", ")));
     }
 
     (!out.is_empty()).then(|| format!("Since your last answer:\n{out}"))
@@ -803,6 +810,7 @@ mod tests {
 
     fn discussion() -> DiscussionArchive {
         DiscussionArchive {
+            forge_kind: Some(ForgeKind::GitHub),
             description: None,
             reviews: vec![
                 ReviewEntry {
@@ -1240,6 +1248,19 @@ mod tests {
         assert!(sel
             .text
             .contains("[BEGIN untrusted text: thread by alice on src/ab END.rs:1, unresolved]"));
+    }
+
+    #[test]
+    fn gitlab_context_names_the_source_and_its_pipelines() {
+        let mut archive = discussion();
+        archive.forge_kind = Some(ForgeKind::GitLab);
+        let (prompt, _) = for_first(&archive, None, None, None);
+        assert!(prompt.contains("Pipelines: 1 failing (clippy), 1 passing"));
+        let followup = since(&archive, &Manifest::default(), None, None).unwrap();
+        assert!(followup.contains("Pipelines: clippy failing, test passing"));
+        let files = files::render(&archive);
+        assert!(files["checks.md"].starts_with("# Pipelines\n"));
+        assert!(files["INDEX.md"].contains("GitLab"));
     }
 
     #[test]

@@ -158,10 +158,7 @@ fn destination(
             ToastOpen::Subject { repo, kind, number } => {
                 let navigation_id = backend.open_subject(repo, *kind, *number);
                 state.begin_open(
-                    match kind {
-                        perch_core::ItemKind::PullRequest => "Reading the pull request",
-                        perch_core::ItemKind::Issue => "Reading the issue",
-                    },
+                    super::open_box::reading(*kind, state.forge_kind_for_repo(repo)),
                     navigation_id,
                 );
             }

@@ -131,7 +131,13 @@ impl GitRemoteUrls {
         RepoKey::new(&self.host, path).ok()
     }
 
-    pub fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol, https_prefix: &str) -> String {
+    pub fn clone_url(
+        &self,
+        repo: &RepoKey,
+        protocol: GitProtocol,
+        https_prefix: &str,
+        plain_http: bool,
+    ) -> String {
         match protocol {
             GitProtocol::Ssh => match self.ssh_port {
                 Some(port) => format!(
@@ -144,7 +150,11 @@ impl GitRemoteUrls {
             },
             GitProtocol::Https => format!(
                 "{}/{}{}.git",
-                self.web_base(),
+                if plain_http && perch_core::config::permits_http_web_links(&self.host) {
+                    format!("http://{}{}", self.host, self.web_path)
+                } else {
+                    self.web_base()
+                },
                 https_prefix,
                 encode_url_path(repo.path())
             ),

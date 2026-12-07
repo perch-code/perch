@@ -67,17 +67,17 @@ class GitIntegration(unittest.TestCase):
                 pr = pulls(url, body={"title": "Test Git transport", "source": {"branch": {"name": "topic"}},
                                       "destination": {"branch": {"name": "main"}}})
                 resource = f"/{pr['id']}"
-                self.assertEqual(pr["source"]["commit"]["hash"], git("rev-parse", "HEAD"))
+                self.assertEqual(pr["source"]["commit"]["hash"], git("rev-parse", "HEAD")[:12])
                 (work / "perch.txt").write_text("new content\n")
                 git("commit", "-qam", "Update the branch after opening its PR")
                 git("-c", "http.postBuffer=256", "push", "-q", "origin", "topic")
                 head = git("rev-parse", "HEAD")
-                self.assertEqual(pulls(url, resource)["source"]["commit"]["hash"], head)
+                self.assertEqual(pulls(url, resource)["source"]["commit"]["hash"], head[:12])
                 pulls(url, resource + "/decline", {})
             with serve(state) as url:
                 persisted = pulls(url, resource)
                 self.assertEqual(persisted["state"], "DECLINED")
-                self.assertEqual(persisted["source"]["commit"]["hash"], head)
+                self.assertEqual(persisted["source"]["commit"]["hash"], head[:12])
 
 
 if __name__ == "__main__":

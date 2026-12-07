@@ -247,7 +247,14 @@ impl GitLabForge {
                 });
             let absent = |e: &Value| {
                 e["extensions"]["code"] == "undefinedField"
-                    && operation.is_some_and(|op| e["extensions"]["fieldName"] == op)
+                    && operation.is_some_and(|op| {
+                        e["extensions"]["fieldName"] == op
+                            || (op == "diffStatsSummary"
+                                && matches!(
+                                    e["extensions"]["fieldName"].as_str(),
+                                    Some("diffHeadSha" | "fileCount")
+                                ))
+                    })
             };
             // GitLab also reports the operation's orphaned input variables
             // whenever this mutation is absent from the schema.

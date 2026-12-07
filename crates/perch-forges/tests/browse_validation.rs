@@ -1,8 +1,4 @@
-//! `perch_forge::validate_browse` took over from each adapter's own browse
-//! check. This pins that it refuses exactly the queries each adapter refused
-//! before: GitHub and GitLab refused none, and Bitbucket, Cloud and Data
-//! Center alike, refused issues, a browse without a repository, and
-//! involvement or non-blank text filters.
+//! Browse validation for all combinations of scope, kind, involvement, text, and state.
 
 use std::sync::Arc;
 
@@ -24,25 +20,25 @@ fn forge_for(kind: &str, host: &str) -> Arc<dyn Forge> {
         .expect("a configured forge with credentials builds")
 }
 
-/// Which browse check an adapter ran before the free function.
+/// The browse filters available on each family of forges.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Before {
+enum Expected {
     /// The trait's default, which refused nothing (GitHub and GitLab).
     Default,
     /// Bitbucket's own.
     Bitbucket,
 }
 
-impl Before {
+impl Expected {
     fn refused(self, query: &BrowseQuery) -> bool {
         match self {
             Self::Default => false,
-            // Bitbucket's `validate_browse` as it was before it moved.
             Self::Bitbucket => {
                 query.kind == Some(ItemKind::Issue)
-                    || query.repos.is_empty()
-                    || query.involvement != Involvement::Any
-                    || query.text.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || matches!(
+                        query.involvement,
+                        Involvement::AssignedToMe | Involvement::MentioningMe
+                    )
             }
         }
     }
@@ -79,32 +75,32 @@ fn queries(repo: &RepoKey) -> Vec<BrowseQuery> {
     all
 }
 
-const ADAPTERS: [(&str, &str, &str, Before); 5] = [
-    ("github", "github.com", "owner/repo", Before::Default),
-    ("github", "ghe.example.com", "owner/repo", Before::Default),
+const ADAPTERS: [(&str, &str, &str, Expected); 5] = [
+    ("github", "github.com", "owner/repo", Expected::Default),
+    ("github", "ghe.example.com", "owner/repo", Expected::Default),
     (
         "gitlab",
         "gitlab.example.com",
         "group/sub/repo",
-        Before::Default,
+        Expected::Default,
     ),
     (
         "bitbucket_cloud",
         "bitbucket.org",
         "workspace/repo",
-        Before::Bitbucket,
+        Expected::Bitbucket,
     ),
     (
         "bitbucket_data_center",
         "bitbucket.example.com",
         "PROJ/repo",
-        Before::Bitbucket,
+        Expected::Bitbucket,
     ),
 ];
 
 #[test]
-fn validate_browse_refuses_what_each_adapter_refused() {
-    for (kind, host, path, before) in ADAPTERS {
+fn validate_browse_refuses_unavailable_filters() {
+    for (kind, host, path, expected) in ADAPTERS {
         let forge = forge_for(kind, host);
         let repo = RepoKey::new(host, path).unwrap();
         let mut refusals = 0;
@@ -112,7 +108,7 @@ fn validate_browse_refuses_what_each_adapter_refused() {
             let checked = perch_forge::validate_browse(&*forge, &query);
             assert_eq!(
                 checked.is_err(),
-                before.refused(&query),
+                expected.refused(&query),
                 "{kind} at {host}: {query:?} gave {checked:?}"
             );
             if let Err(error) = checked {
@@ -124,7 +120,7 @@ fn validate_browse_refuses_what_each_adapter_refused() {
             }
         }
         // Bitbucket refuses most of the matrix; the others none of it.
-        assert_eq!(refusals > 0, before == Before::Bitbucket, "{kind}");
+        assert_eq!(refusals > 0, expected == Expected::Bitbucket, "{kind}");
     }
 }
 
@@ -132,13 +128,13 @@ fn validate_browse_refuses_what_each_adapter_refused() {
 /// credential or asking the network.
 #[tokio::test]
 async fn bitbucket_browse_refuses_what_validate_browse_refuses() {
-    for (kind, host, path, before) in ADAPTERS {
-        if before != Before::Bitbucket {
+    for (kind, host, path, expected) in ADAPTERS {
+        if expected != Expected::Bitbucket {
             continue;
         }
         let forge = forge_for(kind, host);
         let repo = RepoKey::new(host, path).unwrap();
-        for query in queries(&repo).into_iter().filter(|q| before.refused(q)) {
+        for query in queries(&repo).into_iter().filter(|q| expected.refused(q)) {
             let browsed = forge.browse(&query, None).await;
             assert!(
                 matches!(browsed, Err(ForgeError::Unsupported(_))),

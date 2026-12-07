@@ -1,5 +1,4 @@
-//! The Inbox's rows: GitHub's notifications, and a row for each worktree
-//! without a pull request or issue where an agent run or a review ended.
+//! The Inbox combines forge notifications with local agent and review activity.
 //!
 //! Pinned inbox rows come first. The remaining rows follow the selected
 //! date order, with local activity fitted in among forge notifications.
@@ -33,9 +32,9 @@ use crate::ui::nav_row;
 use crate::ui::widgets::{icon_button, open_in_browser, sidebar_glyph, state_glyph};
 use perch_forge::ForgeCapabilities;
 
-/// The notification list under the current search, repository, and reason
-/// filters. Pinned rows lead the active inbox, separated from the rest by a
-/// rule; unpinned rows stay virtualized because an inbox can hold thousands.
+/// Remote notifications and local activity under the current inbox filters.
+/// Pinned rows lead the active inbox, separated from the rest by a rule;
+/// unpinned rows stay virtualized because an inbox can hold thousands.
 pub fn notification_list(
     state: AppState,
     backend: Rc<Backend>,
@@ -65,23 +64,30 @@ pub fn notification_list(
     let pinned_open = on_open.clone();
     Stack::vertical((
         dyn_container(
-            move || (rows.with(|r| r.is_empty()), show()),
-            |(empty, show)| {
-                if empty {
-                    Label::new(match show {
+            move || {
+                if let Some(message) = local_inbox_note(state, show()) {
+                    Some(message)
+                } else if rows.with(|r| r.is_empty()) {
+                    Some(match show() {
                         InboxView::Done => "No notifications marked Done",
                         InboxView::Snoozed => "No snoozed notifications",
                         InboxView::Inbox => "No matching notifications",
                     })
+                } else {
+                    None
+                }
+            },
+            |message| match message {
+                Some(message) => Label::new(message)
                     .style(|s| {
                         s.font_size(theme::TEXT_META)
                             .color(theme::nav_subtle())
                             .padding(24.0)
+                            .text_wrap()
+                            .width_full()
                     })
-                    .into_any()
-                } else {
-                    Empty::new().into_any()
-                }
+                    .into_any(),
+                None => Empty::new().into_any(),
             },
         ),
         dyn_stack(
@@ -166,6 +172,62 @@ fn inbox_row_view(
             local_row(state, backend, on_open, item, activity).into_any()
         }
     }
+}
+
+/// Explain a local-only inbox while leaving its activity rows available.
+fn local_inbox_note(state: AppState, view: InboxView) -> Option<&'static str> {
+    let repo = state
+        .item_filters
+        .with(|filters| filters.repository.clone());
+    if view != InboxView::Inbox
+        || state.item_query.with(|q| !q.trim().is_empty())
+        || state.inbox_supports(repo.as_ref(), ForgeCapabilities::NOTIFICATIONS)
+    {
+        return None;
+    }
+    if repo.is_none()
+        && state.forges.with(|forges| {
+            forges.iter().any(|forge| {
+                forge.kind.has_remote_inbox()
+                    && matches!(
+                        forge.auth_status,
+                        perch_forge::ForgeAuthStatus::Unauthorized
+                            | perch_forge::ForgeAuthStatus::AccessExpired { .. }
+                            | perch_forge::ForgeAuthStatus::Error { .. }
+                    )
+            })
+        })
+    {
+        return None;
+    }
+    let local_activity_only_remote =
+        |kind: perch_core::ForgeKind| !kind.is_local() && !kind.has_remote_inbox();
+    let bitbucket = match &repo {
+        Some(repo) => state
+            .forge_kind_for_repo(repo)
+            .is_some_and(local_activity_only_remote),
+        None => state.forges.with(|forges| {
+            forges.iter().any(|f| {
+                matches!(
+                    f.auth_status,
+                    perch_forge::ForgeAuthStatus::Connected { .. }
+                ) && local_activity_only_remote(f.kind)
+            })
+        }),
+    };
+    let local = repo.as_ref().is_some_and(|r| r.is_local())
+        || (repo.is_none()
+            && state
+                .repos
+                .with(|repos| !repos.is_empty() && repos.iter().all(|r| r.identity.is_local())));
+    if !local && !bitbucket {
+        return None;
+    }
+    Some(if bitbucket {
+        "Bitbucket has no remote notifications in Perch. Your local agent and review activity appears here."
+    } else {
+        "Local agent and review activity appears here. This inbox has no remote notifications."
+    })
 }
 
 /// A row and the gap below it, as the list's `gap` spaced them before it
@@ -537,14 +599,17 @@ pub(crate) fn pin_by_key(state: AppState, backend: &Backend) -> bool {
 /// issue, or the row for its last run. The whole inbox, filters aside.
 fn inbox_row_of(state: AppState, item: &Item) -> Option<InboxRow> {
     let rows = floem::reactive::Effect::untrack(|| state.inbox_rows(InboxView::Inbox));
-    row_about(rows, item)
+    row_about(state, rows, item)
 }
 
-/// GitHub's notification first when one is present, else the local row
-/// for a branch without a GitHub subject.
-fn row_about(rows: Vec<InboxRow>, item: &Item) -> Option<InboxRow> {
+/// Prefer an available forge notification, falling back to local activity.
+fn row_about(state: AppState, rows: Vec<InboxRow>, item: &Item) -> Option<InboxRow> {
+    let subject = item
+        .subject
+        .as_ref()
+        .filter(|subject| state.repo_supports(subject.repo(), ForgeCapabilities::NOTIFICATIONS));
     let about = |row: &InboxRow| match row {
-        InboxRow::Thread(thread) => item.subject.as_ref().is_some_and(|subject| {
+        InboxRow::Thread(thread) => subject.is_some_and(|subject| {
             thread.is_about(subject.repo(), subject.kind(), subject.number())
         }),
         InboxRow::Local { item: local, .. } => local.id == item.id,
@@ -561,8 +626,7 @@ fn row_about(rows: Vec<InboxRow>, item: &Item) -> Option<InboxRow> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum InboxStanding {
     /// The inbox has a row about it. `notification` is whether the row is
-    /// GitHub's, which can be snoozed and unsubscribed from, rather than
-    /// the row for a worktree's last run; `read` is whether Mark Unread
+    /// remote and can be snoozed; `read` is whether Mark Unread
     /// has anything to do.
     Here { notification: bool, read: bool },
     /// Its notification was marked Done.
@@ -574,12 +638,7 @@ pub(crate) enum InboxStanding {
 /// Where `item` stands in the inbox, tracked. None when the inbox never
 /// had anything about it, or has nothing left to bring back.
 pub(crate) fn standing(state: AppState, item: &Item) -> Option<InboxStanding> {
-    if let Some(subject) = &item.subject {
-        if !state.repo_supports(subject.repo(), ForgeCapabilities::NOTIFICATIONS) {
-            return None;
-        }
-    }
-    if let Some(row) = row_about(state.inbox_rows(InboxView::Inbox), item) {
+    if let Some(row) = row_about(state, state.inbox_rows(InboxView::Inbox), item) {
         return Some(match row {
             InboxRow::Thread(thread) => InboxStanding::Here {
                 notification: true,
@@ -596,6 +655,9 @@ pub(crate) fn standing(state: AppState, item: &Item) -> Option<InboxStanding> {
         });
     }
     let subject = item.subject.as_ref()?;
+    if !state.repo_supports(subject.repo(), ForgeCapabilities::NOTIFICATIONS) {
+        return None;
+    }
     let about = |thread: &Thread| thread.is_about(subject.repo(), subject.kind(), subject.number());
     if state
         .done_notifications
@@ -643,44 +705,40 @@ pub(crate) fn snooze_menu_of(state: AppState, backend: Rc<Backend>, item: &Item)
 /// The rest of what `item`'s row in the inbox offers: Mark Unread, on
 /// that row alone, and on a notification of GitHub's, Unsubscribe.
 pub(crate) fn more_menu_of(state: AppState, backend: Rc<Backend>, item: &Item) -> Menu {
-    let row = inbox_row_of(state, item);
-    let read = match &row {
-        Some(InboxRow::Thread(thread)) => {
-            !thread.unread
-                && state.repo_supports(
-                    &thread.repository.key,
-                    ForgeCapabilities::NOTIFICATION_UNREAD,
-                )
-        }
-        Some(InboxRow::Local { activity, .. }) => !activity.is_unread(),
-        None => false,
-    };
-    let unread_backend = backend.clone();
-    let unread_row = row.clone();
-    let mut menu = Menu::new().item("Mark Unread", move |entry| {
-        entry
-            .icon(SidebarIcon::Unread)
-            .enabled(read)
-            .accelerator_for(Action::MarkUnread)
-            .action(move || match &unread_row {
-                Some(InboxRow::Thread(thread)) => {
-                    unread_backend.mark_notification_unread(&thread.id)
-                }
-                Some(InboxRow::Local { item, .. }) => {
-                    unread_backend.mark_item_activity_unread(&item.id)
-                }
-                None => {}
-            })
-    });
-    if let Some(InboxRow::Thread(thread)) = row.filter(|row| {
-        row.thread().is_some_and(|thread| {
-            state.repo_supports(
-                &thread.repository.key,
-                ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE,
-            )
-        })
-    }) {
-        let id = thread.id;
+    match inbox_row_of(state, item) {
+        Some(InboxRow::Thread(thread)) => remote_more_actions(Menu::new(), state, backend, &thread),
+        Some(InboxRow::Local { activity, item }) => Menu::new().item("Mark Unread", move |entry| {
+            entry
+                .icon(SidebarIcon::Unread)
+                .enabled(!activity.is_unread())
+                .accelerator_for(Action::MarkUnread)
+                .action(move || backend.mark_item_activity_unread(&item.id))
+        }),
+        None => Menu::new(),
+    }
+}
+
+fn remote_more_actions(
+    mut menu: Menu,
+    state: AppState,
+    backend: Rc<Backend>,
+    thread: &Thread,
+) -> Menu {
+    let caps = state.forge_routing().capabilities(&thread.repository.key);
+    if caps.contains(ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNREAD) {
+        let unread_backend = backend.clone();
+        let id = thread.id.clone();
+        menu = menu.item("Mark Unread", move |entry| {
+            entry
+                .icon(SidebarIcon::Unread)
+                .enabled(!thread.unread)
+                .accelerator_for(Action::MarkUnread)
+                .action(move || unread_backend.mark_notification_unread(&id))
+        });
+    }
+    if caps.contains(ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE)
+    {
+        let id = thread.id.clone();
         menu = menu.item("Unsubscribe", move |entry| {
             entry
                 .icon(SidebarIcon::BellOff)
@@ -834,8 +892,24 @@ fn byline(state: AppState, thread: &Thread) -> impl IntoView {
         move || faces.clone(),
         thread.repository.key.display_name().to_owned(),
         None,
-        nav_row::reference(number(thread)),
-        nav_row::chips(None, review),
+        nav_row::reference(
+            number(thread).map(|n| {
+                (
+                    if thread.subject.kind == SubjectKind::PullRequest {
+                        perch_core::ItemKind::PullRequest
+                    } else {
+                        perch_core::ItemKind::Issue
+                    },
+                    n,
+                )
+            }),
+            state.forge_kind_for_repo(&thread.repository.key),
+        ),
+        nav_row::chips(
+            None,
+            review,
+            state.forge_kind_for_repo(&thread.repository.key),
+        ),
         nav_row::churn(snapshot.and_then(|snapshot| snapshot.churn)),
     )
 }
@@ -1020,24 +1094,9 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
                 .action(move || backend.restore_notification(&id))
         });
     }
-    let unread_backend = backend.clone();
-    let unread_id = thread.id.clone();
-    let unread = thread.unread
-        || !state.repo_supports(
-            &thread.repository.key,
-            ForgeCapabilities::NOTIFICATION_UNREAD,
-        );
     let has_inbox = state.repo_supports(&thread.repository.key, ForgeCapabilities::NOTIFICATIONS);
-    let can_unsubscribe = state.repo_supports(
-        &thread.repository.key,
-        ForgeCapabilities::NOTIFICATIONS | ForgeCapabilities::NOTIFICATION_UNSUBSCRIBE,
-    );
     let done_backend = backend.clone();
     let done_thread = thread.clone();
-    let unsubscribe_backend = backend.clone();
-    let unsubscribe_id = thread.id.clone();
-    let snooze_backend = backend.clone();
-    let snooze_thread = thread.clone();
     let mut menu = Menu::new();
     // A pull request's or an issue's row starts work on it, greyed once a
     // look has found it merged or closed. Other kinds have nothing to cut.
@@ -1059,35 +1118,22 @@ fn notification_menu(state: AppState, backend: Rc<Backend>, thread: &Thread, awa
             .separator();
     }
     let pin_id = thread.id.clone();
+    let pin_backend = backend.clone();
     menu = nav_row::pin_menu_item(menu, thread.pinned_at.is_some(), move |pinned| {
-        backend.pin_notification(&pin_id, pinned)
+        pin_backend.pin_notification(&pin_id, pinned)
     });
-    menu.item("Done", move |item| {
-        let backend = done_backend.clone();
-        let thread = done_thread.clone();
+    menu = menu.item("Done", move |item| {
         item.icon(SidebarIcon::Check)
             .enabled(has_inbox)
             .accelerator_for(Action::MarkDone)
-            .action(move || done(state, &backend, &thread))
-    })
-    .submenu("Snooze", move |_| {
-        snooze_menu(state, snooze_backend, &snooze_thread).icon(SidebarIcon::Clock)
-    })
-    .item("Mark Unread", move |item| {
-        let backend = unread_backend.clone();
-        let id = unread_id.clone();
-        item.icon(SidebarIcon::Unread)
-            .enabled(!unread)
-            .accelerator_for(Action::MarkUnread)
-            .action(move || backend.mark_notification_unread(&id))
-    })
-    .item("Unsubscribe", move |item| {
-        let backend = unsubscribe_backend.clone();
-        let id = unsubscribe_id.clone();
-        item.icon(SidebarIcon::BellOff)
-            .enabled(can_unsubscribe)
-            .action(move || backend.unsubscribe_notification(&id))
-    })
+            .action(move || done(state, &done_backend, &done_thread))
+    });
+    if has_inbox {
+        menu = menu.submenu("Snooze", |_| {
+            snooze_menu(state, backend.clone(), thread).icon(SidebarIcon::Clock)
+        });
+    }
+    remote_more_actions(menu, state, backend, thread)
 }
 
 /// The number GitHub shows for the subject: a pull request's, an issue's
@@ -1172,10 +1218,8 @@ mod tests {
     use super::*;
     use perch_core::{Reason, Repository, Subject};
 
-    /// An issue's run never creates a local inbox row, so even with stored
-    /// activity it has no duplicate row and stands only by GitHub's
-    /// notification. A branch without a GitHub subject still stands by its
-    /// local row.
+    /// A connected GitHub issue uses its notification. When notifications
+    /// become unavailable, its stored local activity supplies the inbox row.
     #[test]
     fn an_item_with_a_run_and_a_notification_stands_by_the_notification() {
         use crate::backend::Command;
@@ -1263,7 +1307,11 @@ mod tests {
         state.apply(crate::backend::Event::Forges(
             perch_forge::ForgeSnapshot::empty(),
         ));
-        assert!(standing(state, &item).is_none());
+        assert_eq!(standing(state, &item), None);
+        assert!(more_menu_of(state, backend.clone(), &item)
+            .outline()
+            .is_empty());
+        assert!(commands.try_recv().is_err());
         assert!(snooze_menu_of(state, backend, &item).outline().is_empty());
         assert!(matches!(
             standing(state, &branch),
@@ -1546,13 +1594,16 @@ mod tests {
             Some("https://code.example:8443/engineering/org/repo/-/issues/42")
         );
         assert!(menu().contains(&"Done".into()));
-        assert!(menu().contains(&"(Mark Unread)".into()));
+        assert!(menu().contains(&"Snooze ▸".into()));
+        assert!(menu()
+            .iter()
+            .all(|s| !s.contains("Mark Unread") && !s.contains("Unsubscribe")));
         forge.capabilities = ForgeCapabilities::empty();
         state.apply(crate::backend::Event::Forges(
             perch_forge::ForgeSnapshot::from_summaries(vec![forge]),
         ));
         assert!(!opens_inside(state, &thread));
-        assert!(menu().contains(&"(Done)".into()));
+        assert_eq!(menu(), ["Pin", "(Done)"]);
         done_all(state, &backend, &[InboxRow::Thread(thread)]);
         assert!(commands.try_recv().is_err());
     }

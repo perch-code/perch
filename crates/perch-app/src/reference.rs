@@ -82,6 +82,15 @@ impl ForgeHosts {
         }
     }
 
+    pub(crate) fn kind_on(&self, host: &str) -> Option<ForgeKind> {
+        let mut matches = self
+            .sites
+            .iter()
+            .filter(|(_, ep, _)| ep.host().eq_ignore_ascii_case(host));
+        let first = matches.next()?.0;
+        matches.all(|(kind, _, _)| *kind == first).then_some(first)
+    }
+
     /// Configured hosts and whether each accepts nested repository paths.
     pub fn host_specs(&self) -> Vec<HostSpec> {
         let mut specs: Vec<HostSpec> = Vec::new();
@@ -100,7 +109,7 @@ impl ForgeHosts {
 
     /// Match the most specific mount first, including unsupported URLs under it.
     /// Distinct dialects or canonical authorities tied at that mount are ambiguous.
-    fn endpoint(&self, url: &url::Url) -> Option<(ForgeKind, &GitRemoteUrls)> {
+    pub(crate) fn endpoint(&self, url: &url::Url) -> Option<(ForgeKind, &GitRemoteUrls)> {
         let matches = || {
             self.sites.iter().filter_map(|(kind, endpoint, _)| {
                 Some((*kind, endpoint, endpoint.web_path(url)?.len()))
@@ -144,8 +153,10 @@ impl ForgeHosts {
                 if candidates.next().is_some() {
                     return None;
                 }
-                let first = path.split('/').next()?;
-                let hostless = !first.contains(['.', ':', '['])
+                let (first, rest) = path.split_once('/')?;
+                let hostless = self.kind_on(first).is_none()
+                    && !first.contains([':', '['])
+                    && (!first.contains('.') || !rest.contains('/'))
                     && matches!(
                         err,
                         RepoInputError::HostRequired(_) | RepoInputError::UnconfiguredHost(_)
@@ -194,11 +205,12 @@ pub fn parse(text: &str, hosts: &ForgeHosts) -> Option<Reference> {
     if text.is_empty() {
         return None;
     }
-    if let Some((_, subject)) = hosts.subject(text) {
+    if let Some((forge, subject)) = hosts.subject(text) {
         return Some(Reference {
             repo: Some(subject.repo),
             number: subject.number,
-            kind: Some(subject.kind),
+            kind: (forge != ForgeKind::GitHub || subject.kind != ItemKind::Issue)
+                .then_some(subject.kind),
         });
     }
     if let Some((repo, number)) = text.split_once('!') {
@@ -280,7 +292,7 @@ mod tests {
         );
         assert_eq!(
             parse("https://github.com/slatedb/slatedb/issues/9", none),
-            named("slatedb/slatedb", 9, Some(ItemKind::Issue))
+            named("slatedb/slatedb", 9, None)
         );
         assert_eq!(
             parse("  github.com/slatedb/slatedb/pull/57/files  ", none),
@@ -289,7 +301,7 @@ mod tests {
         );
         assert_eq!(
             parse("https://www.github.com/a/b/issues/3#issuecomment-12", none),
-            named("a/b", 3, Some(ItemKind::Issue)),
+            named("a/b", 3, None),
             "a fragment"
         );
         assert_eq!(
@@ -363,6 +375,19 @@ mod tests {
                 Some(ItemKind::PullRequest)
             )
         );
+        assert_eq!(
+            parse("my.group/project!42", &with_lab),
+            named(
+                "gitlab.example/my.group/project",
+                42,
+                Some(ItemKind::PullRequest)
+            )
+        );
+        assert_eq!(
+            parse("unconfigured.example/team/project!42", &with_lab),
+            None
+        );
+        assert_eq!(parse("github.com/project!42", &with_lab), None);
         with_lab.public_gitlab_has_auth = true;
         assert_eq!(parse("group/project!42", &with_lab), None);
         let mut two_labs = ForgeHosts::configured(&[], &[]);
@@ -437,7 +462,7 @@ mod tests {
             ),
         ] {
             let key = RepoKey::parse_canonical(identity).unwrap();
-            assert_eq!(parse(input, &hosts), named(identity, 42, Some(kind)), "{input}");
+            assert_eq!(parse(input, &hosts), named(identity, 42, (!input.contains("/apps/ghe/") || kind != ItemKind::Issue).then_some(kind)), "{input}");
             assert_eq!(launch_hook(input, &hosts), Some((key.clone(), 42)));
             assert_eq!(hosts.preview(input).unwrap().repo(), &key);
         }

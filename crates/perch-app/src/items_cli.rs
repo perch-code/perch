@@ -70,14 +70,34 @@ fn print(filters: &ItemFilters) -> Result<(), String> {
     // What Unread Only goes by: an unread notification about the item, as
     // the window's dot has it.
     let threads = cache.load_threads().map_err(|e| e.to_string())?;
-    let unread = |item: &Item| {
-        item.subject.as_ref().is_some_and(|subject| {
-            threads.iter().any(|thread| {
-                thread.unread && thread.is_about(subject.repo(), subject.kind(), subject.number())
-            })
-        })
+    let config = perch_core::Config::load_with(perch_forges::default_drivers().as_ref());
+    let forge_for = |repo: &perch_core::RepoKey| {
+        config
+            .forge_for_repo(repo)
+            .map(|p| p.connection.kind)
+            .or_else(|| perch_forge::web::unconfigured_public_kind(repo.host()))
     };
-    let visible = items::local_items(&items, filters, &unread);
+    let activity: std::collections::HashSet<_> = cache
+        .load_item_activity()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|a| a.is_visible() && a.is_unread())
+        .map(|a| a.item_id)
+        .collect();
+    let unread = |item: &Item| {
+        (activity.contains(&item.id)
+            && item
+                .subject
+                .as_ref()
+                .is_none_or(|s| forge_for(s.repo()).is_some_and(|kind| !kind.has_remote_inbox())))
+            || item.subject.as_ref().is_some_and(|subject| {
+                threads.iter().any(|thread| {
+                    thread.unread
+                        && thread.is_about(subject.repo(), subject.kind(), subject.number())
+                })
+            })
+    };
+    let visible = items::local_items(&items, filters, &unread, &forge_for);
 
     // What the list below was made under, on stderr so stdout stays the
     // sidebar alone.
@@ -89,15 +109,23 @@ fn print(filters: &ItemFilters) -> Result<(), String> {
     }
 
     let mut out = String::new();
-    render(&mut out, &visible);
+    render(&mut out, &visible, forge_for);
     print!("{out}");
     Ok(())
 }
 
 /// Rows have no section headings; each reference names its repository.
-fn render(out: &mut String, visible: &[Item]) {
+fn render(
+    out: &mut String,
+    visible: &[Item],
+    forge_for: impl Fn(&perch_core::RepoKey) -> Option<perch_core::ForgeKind>,
+) {
     for item in visible {
-        row(out, item, &items::full_reference(item));
+        row(
+            out,
+            item,
+            &items::full_reference(item, forge_for(item.subject_repo())),
+        );
     }
 }
 
@@ -218,9 +246,9 @@ mod tests {
     }
 
     fn text(filters: &ItemFilters) -> String {
-        let visible = items::local_items(&fixture(), filters, &|_| false);
+        let visible = items::local_items(&fixture(), filters, &|_| false, &|_| None);
         let mut out = String::new();
-        render(&mut out, &visible);
+        render(&mut out, &visible, |_| None);
         out
     }
 

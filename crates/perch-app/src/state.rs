@@ -21,13 +21,21 @@ use crate::ui::agents::model::AgentRunSummary;
 /// and defaults are resolved by the engine and carried in `routes`.
 #[derive(Clone, Copy)]
 pub(crate) struct ForgeRouting {
+    legacy_hosts: RwSignal<Vec<String>>,
     summaries: RwSignal<Vec<perch_forge::ForgeSummary>>,
     routes: RwSignal<Option<perch_core::ForgeRoutes>>,
     known: RwSignal<bool>,
 }
 
 impl ForgeRouting {
-    fn summary(self, repo: &perch_core::RepoKey) -> Option<perch_forge::ForgeSummary> {
+    pub(crate) fn hosts(self) -> crate::reference::ForgeHosts {
+        self.legacy_hosts.with(|legacy| {
+            self.summaries
+                .with(|summaries| crate::reference::ForgeHosts::configured(legacy, summaries))
+        })
+    }
+
+    pub(crate) fn summary(self, repo: &perch_core::RepoKey) -> Option<perch_forge::ForgeSummary> {
         self.routes.with(|routes| {
             let route_id = routes.as_ref().and_then(|r| r.for_repo(repo).cloned());
             self.summaries.with(|summaries| {
@@ -98,6 +106,8 @@ impl ForgeRouting {
         if !known && empty {
             return perch_forge::ForgeCapabilities::github_defaults().contains(capability);
         }
+        // The engine retains capabilities while a CLI credential probe is
+        // pending and clears them when the account is confirmed unconfigured.
         self.summaries.with(|summaries| {
             summaries
                 .iter()
@@ -346,7 +356,9 @@ pub struct AppState {
     /// most recent first, by repository and number: the faces an item's
     /// or a search hit's row stacks. A notification keeps its own on its
     /// snapshot.
-    pub participants: RwSignal<HashMap<(perch_core::RepoKey, u64), Vec<perch_core::Participant>>>,
+    pub participants: RwSignal<
+        HashMap<(perch_core::RepoKey, perch_core::ItemKind, u64), Vec<perch_core::Participant>>,
+    >,
     /// Declared repository identities and display names, also offered by
     /// the sidebar's Repository filter when they have no cached items.
     pub repos: RwSignal<Vec<DeclaredRepo>>,
@@ -2897,12 +2909,15 @@ impl AppState {
                 }
             }
             Event::IssueReferences {
+                merge_requests,
                 item_id,
                 query,
                 references,
             } => {
                 if review.is_item(&item_id) {
-                    review.mentions.install_references(query, references);
+                    review
+                        .mentions
+                        .install_references(merge_requests, query, references);
                 }
             }
             Event::ReactionsUpdated {
@@ -3306,8 +3321,10 @@ impl AppState {
                     let message = if is_current_head {
                         message
                     } else {
-                        "The pull request moved; refresh and review the new head before submitting"
-                            .into()
+                        format!(
+                            "The {} moved; refresh and review the new head before submitting",
+                            review.presentation().change_request_name()
+                        )
                     };
                     review.fail_submit_review(attempt_id, message);
                 }
@@ -3642,6 +3659,10 @@ impl AppState {
             Event::LspReferences { token, locations } => {
                 review.finish_references(token, locations);
             }
+            Event::Forges(snapshot) => {
+                review.mentions.clear_pending();
+                self.apply(Event::Forges(snapshot));
+            }
             other => self.apply(other),
         }
     }
@@ -3841,9 +3862,6 @@ impl AppState {
             Event::TrustedServers(trusted) => self.trusted_servers.set(trusted),
             Event::GithubHosts(hosts) => self.github_hosts.set(hosts),
             Event::Forges(snapshot) => {
-                self.browse.update(|pages| pages.clear());
-                self.browse_revision
-                    .update(|revision| *revision = revision.wrapping_add(1));
                 crate::ui::link_preview::reset_remote_previews();
                 crate::ui::profile_card::reset();
                 for forge in &snapshot.summaries {
@@ -3870,10 +3888,15 @@ impl AppState {
                             identity.avatar_url.clone().unwrap_or_default(),
                         )
                     });
-                self.viewer.set(viewer);
-                self.forge_routes.set(snapshot.routes);
-                self.forges.set(snapshot.summaries);
-                self.forges_known.set(true);
+                floem::reactive::Effect::batch(move || {
+                    self.viewer.set(viewer);
+                    self.forge_routes.set(snapshot.routes);
+                    self.forges.set(snapshot.summaries);
+                    self.forges_known.set(true);
+                    self.browse.update(|pages| pages.clear());
+                    self.browse_revision
+                        .update(|revision| *revision = revision.wrapping_add(1));
+                });
             }
             Event::SettingsWritten(request_id) => {
                 self.settings.confirmed_write.set(Some(request_id))
@@ -3894,7 +3917,8 @@ impl AppState {
             Event::OpenReferenceResolved {
                 navigation_id,
                 kind,
-            } => crate::ui::open_box::resolved(*self, navigation_id, kind),
+                forge,
+            } => crate::ui::open_box::resolved(*self, navigation_id, kind, forge),
             Event::OpenReferenceFailed {
                 navigation_id,
                 message,
@@ -4436,13 +4460,65 @@ impl AppState {
         }
     }
 
+    pub(crate) fn inbox_supports(
+        &self,
+        repository: Option<&perch_core::RepoKey>,
+        capability: perch_forge::ForgeCapabilities,
+    ) -> bool {
+        let routing = self.forge_routing();
+        match repository {
+            Some(repo) => routing.capabilities(repo).contains(capability),
+            None => routing.any_forge_supports(capability),
+        }
+    }
+
+    pub(crate) fn inbox_has_read_state(&self, repository: Option<&perch_core::RepoKey>) -> bool {
+        use perch_forge::ForgeCapabilities as Cap;
+        if (!self.forges_known.get() && self.forges.with(Vec::is_empty))
+            || self.inbox_supports(repository, Cap::NOTIFICATION_UNREAD)
+        {
+            return true;
+        }
+        if let Some(repo) = repository {
+            if repo.is_local() || !self.has_remote_inbox(repo) {
+                return true;
+            }
+        } else if self.forges.with(|forges| {
+            let mut configured = forges.iter().filter(|f| {
+                !matches!(f.auth_status, perch_forge::ForgeAuthStatus::Unconfigured)
+                    || !f.capabilities.is_empty()
+            });
+            configured.clone().next().is_none() || configured.any(|f| !f.kind.has_remote_inbox())
+        }) {
+            return true;
+        }
+        self.item_activity.with(|activity| {
+            self.items.with(|items| {
+                items.iter().any(|item| {
+                    activity.contains_key(&item.id)
+                        && repository.is_none_or(|r| r == &item.repo || r == item.subject_repo())
+                        && item
+                            .subject
+                            .as_ref()
+                            .is_none_or(|s| !self.has_remote_inbox(s.repo()))
+                })
+            })
+        })
+    }
+
+    fn effective_inbox_filters(&self) -> (crate::items::InboxFilters, Option<perch_core::RepoKey>) {
+        let (mut inbox, repository) = self
+            .item_filters
+            .with(|f| (f.inbox.clone(), f.repository.clone()));
+        inbox.unread_only &= self.inbox_has_read_state(repository.as_ref());
+        (inbox, repository)
+    }
+
     /// The inbox's rows under the drawer's filters: GitHub's threads and
     /// the local rows among them, or under View › Done and View › Snoozed
     /// the threads put away so.
     pub fn visible_inbox(&self) -> Vec<crate::inbox::InboxRow> {
-        let (inbox, repository) = self
-            .item_filters
-            .with(|f| (f.inbox.clone(), f.repository.clone()));
+        let (inbox, repository) = self.effective_inbox_filters();
         let query = self.item_query.get();
         let mut viewers = HashMap::new();
         crate::inbox::filter_rows_for(
@@ -4454,6 +4530,7 @@ impl AppState {
                     .or_insert_with(|| self.account_for_repo(repo))
                     .clone()
             },
+            |repo| self.forge_kind_for_repo(repo),
             repository.as_ref(),
             &query,
         )
@@ -4472,8 +4549,9 @@ impl AppState {
         }
         self.notifications.with(|threads| {
             self.item_activity.with(|activity| {
-                self.items
-                    .with(|items| crate::inbox::rows(threads, activity, items))
+                self.items.with(|items| {
+                    crate::inbox::rows(threads, activity, items, |repo| self.has_remote_inbox(repo))
+                })
             })
         })
     }
@@ -4495,17 +4573,16 @@ impl AppState {
         threads: &[Thread],
         activity: &HashMap<String, perch_core::ItemActivity>,
     ) -> Vec<String> {
-        let (inbox, repository) = self
-            .item_filters
-            .with_untracked(|f| (f.inbox.clone(), f.repository.clone()));
+        let (inbox, repository) =
+            floem::reactive::Effect::untrack(|| self.effective_inbox_filters());
         if inbox.view.is_put_away() {
             return Vec::new();
         }
         let query = self.item_query.get_untracked();
         let mut viewers = HashMap::new();
-        let rows = self
-            .items
-            .with_untracked(|items| crate::inbox::rows(threads, activity, items));
+        let rows = self.items.with_untracked(|items| {
+            crate::inbox::rows(threads, activity, items, |repo| self.has_remote_inbox(repo))
+        });
         crate::inbox::filter_rows_for(
             &rows,
             &inbox,
@@ -4515,6 +4592,7 @@ impl AppState {
                     .or_insert_with(|| self.account_for_repo(repo))
                     .clone()
             },
+            |repo| self.forge_kind_for_repo(repo),
             repository.as_ref(),
             &query,
         )
@@ -4526,7 +4604,9 @@ impl AppState {
     /// Whether the item has local activity the reader hasn't opened it
     /// since, with no pull request or issue to have notifications instead.
     pub fn activity_unread(&self, item: &Item) -> bool {
-        item.subject.is_none()
+        item.subject
+            .as_ref()
+            .is_none_or(|s| !self.has_remote_inbox(s.repo()))
             && self
                 .item_activity
                 .with(|all| all.get(&item.id).is_some_and(|a| a.is_unread()))
@@ -4549,20 +4629,30 @@ impl AppState {
         let mut filters = self.item_filters.get_untracked();
         filters.query = self.item_query.get_untracked();
         let unread = |item: &Item| self.item_unread(item);
-        crate::items::local_items(items, &filters, &unread)
-            .into_iter()
-            .map(|item| item.id)
-            .collect()
+        crate::items::local_items(items, &filters, &unread, &|repo| {
+            self.forge_kind_for_repo(repo)
+        })
+        .into_iter()
+        .map(|item| item.id)
+        .collect()
     }
 
-    /// Whether involvement filters (`Yours`, etc.) are supported for the current Browse target.
-    pub(crate) fn browse_supports_involvement(&self, f: &crate::items::ItemFilters) -> bool {
+    pub(crate) fn supports_browse_view(
+        &self,
+        repository: Option<&perch_core::RepoKey>,
+        view: crate::items::BrowseView,
+    ) -> bool {
+        use crate::items::BrowseView;
         use perch_forge::ForgeCapabilities as Cap;
-        match f.repository.as_ref() {
-            Some(key) => self.repo_supports(key, Cap::BROWSE_INVOLVEMENT),
-            None => self
-                .forge_routing()
-                .any_forge_supports(Cap::BROWSE_INVOLVEMENT),
+        let cap = match view {
+            BrowseView::ReviewRequested | BrowseView::Yours => Cap::BROWSE_INVOLVEMENT,
+            BrowseView::Mentioned => Cap::BROWSE_MENTIONS,
+            BrowseView::Assigned => Cap::BROWSE_ASSIGNED,
+            BrowseView::All => return true,
+        };
+        match repository {
+            Some(key) => self.repo_supports(key, cap),
+            None => self.forge_routing().any_forge_supports(cap),
         }
     }
 
@@ -4571,11 +4661,20 @@ impl AppState {
         &self,
         f: &crate::items::ItemFilters,
     ) -> crate::items::BrowseView {
-        if self.browse_supports_involvement(f) {
+        if (!self.forges_known.get() && self.forges.with(Vec::is_empty))
+            || self.supports_browse_view(f.repository.as_ref(), f.browse.view)
+        {
             f.browse.view
         } else {
             crate::items::BrowseView::All
         }
+    }
+
+    pub(crate) fn effective_sidebar_filters(&self) -> crate::items::ItemFilters {
+        let mut filters = self.item_filters.get();
+        filters.inbox = self.effective_inbox_filters().0;
+        filters.browse.view = self.effective_browse_view(&filters);
+        filters
     }
 
     /// The search Browse is showing, if it is the tab and has one.
@@ -4609,7 +4708,7 @@ impl AppState {
                     .unwrap_or_default()
             });
             (
-                held.0
+                held.hits
                     .iter()
                     .filter(|hit| !shown.contains(&hit_key(hit)))
                     .count(),
@@ -4700,12 +4799,16 @@ impl AppState {
         let mut filters = self.item_filters.get();
         filters.query = self.item_query.get();
         let unread = |item: &Item| self.item_unread(item);
-        self.items
-            .with(|items| crate::items::local_items(items, &filters, &unread))
+        self.items.with(|items| {
+            crate::items::local_items(items, &filters, &unread, &|repo| {
+                self.forge_kind_for_repo(repo)
+            })
+        })
     }
 
     pub(crate) fn forge_routing(self) -> ForgeRouting {
         ForgeRouting {
+            legacy_hosts: self.github_hosts,
             summaries: self.forges,
             routes: self.forge_routes,
             known: self.forges_known,
@@ -4729,6 +4832,14 @@ impl AppState {
         repo: &perch_core::RepoKey,
     ) -> perch_forge::ForgeCapabilities {
         self.forge_routing().capabilities(repo)
+    }
+
+    pub(crate) fn has_remote_inbox(&self, repo: &perch_core::RepoKey) -> bool {
+        self.repo_supports(repo, perch_forge::ForgeCapabilities::NOTIFICATIONS)
+            || self
+                .forge_kind_for_repo(repo)
+                .or_else(|| perch_forge::web::unconfigured_public_kind(repo.host()))
+                .is_none_or(perch_core::ForgeKind::has_remote_inbox)
     }
 
     pub(crate) fn repo_supports(
@@ -4788,6 +4899,9 @@ impl AppState {
     }
 
     pub(crate) fn viewer_for_repo(&self, repo: &perch_core::RepoKey) -> Option<(String, String)> {
+        if repo.is_local() {
+            return self.unscoped_viewer();
+        }
         if let Some(forge) = self.forge_for_repo(repo) {
             let perch_forge::ForgeAuthStatus::Connected {
                 viewer: Some(login),
@@ -4853,20 +4967,48 @@ impl AppState {
         )
     }
 
-    fn unscoped_viewer(&self) -> Option<(String, String)> {
+    fn unscoped_forge_viewer(&self) -> Option<(perch_core::ForgeId, String, String)> {
         self.forges.with(|forges| {
-            if forges.is_empty() {
-                return self.viewer.get();
-            }
-            let mut verified = forges.iter().filter_map(|f| f.viewer_identity.as_ref());
-            let viewer = verified.next()?;
-            verified.next().is_none().then(|| {
-                (
-                    viewer.login.clone(),
-                    viewer.avatar_url.clone().unwrap_or_default(),
-                )
+            forges.iter().find_map(|forge| {
+                let perch_forge::ForgeAuthStatus::Connected {
+                    viewer: Some(login),
+                } = &forge.auth_status
+                else {
+                    return None;
+                };
+                let avatar = forge
+                    .viewer_identity
+                    .as_ref()
+                    .filter(|v| v.login.eq_ignore_ascii_case(login))
+                    .and_then(|v| v.avatar_url.clone())
+                    .unwrap_or_default();
+                Some((forge.id.clone(), login.clone(), avatar))
             })
         })
+    }
+
+    fn unscoped_viewer(&self) -> Option<(String, String)> {
+        if self.forges.with(Vec::is_empty) {
+            return self.viewer.get();
+        }
+        self.unscoped_forge_viewer()
+            .map(|(_, login, avatar)| (login, avatar))
+    }
+
+    pub(crate) fn current_viewer_avatar(&self, url: &str) -> Option<CachedAvatar> {
+        if let Some(repo) = self.current_repo().filter(|r| !r.is_local()) {
+            return self.avatar_for_repo(Some(repo.as_str()), url);
+        }
+        if let Some((account, _, avatar)) = self.unscoped_forge_viewer() {
+            if avatar != url || url.is_empty() {
+                return None;
+            }
+            let key = format!("account:{account}\0{url}");
+            if let Some(image) = self.avatars.with(|cache| cache.get(&key).cloned()) {
+                return Some(image);
+            }
+        }
+        self.avatar_for_repo(None, url)
     }
 
     pub fn avatar_for(&self, url: &str) -> Option<CachedAvatar> {
@@ -4918,6 +5060,7 @@ fn avatar_key(repo: Option<&str>, url: &str) -> String {
 /// A Browse view's results so far.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BrowsePage {
+    pub discovery_limited: bool,
     pub hits: Vec<perch_core::SearchHit>,
     /// Whether Show more has anything to show.
     pub next_cursor: Option<String>,
@@ -4927,7 +5070,7 @@ pub struct BrowsePage {
     pub error: Option<String>,
     /// A refetch's first page that would move the rows, and its `more`,
     /// until the reader asks for it.
-    pub held: Option<(Vec<perch_core::SearchHit>, Option<String>)>,
+    pub held: Option<perch_forge::BrowsePage>,
 }
 
 impl BrowsePage {
@@ -4960,17 +5103,20 @@ impl BrowsePage {
                     .map(hit_key)
                     .eq(found.hits.iter().map(hit_key));
             if poll && self.pages > 0 && !same_rows {
-                self.held = Some((found.hits, found.next_cursor));
+                self.held = Some(found);
             } else if poll && same_rows && self.pages > 1 {
+                self.discovery_limited |= found.discovery_limited;
                 self.hits.splice(..first, found.hits);
                 self.held = None;
             } else {
+                self.discovery_limited = found.discovery_limited;
                 self.hits = found.hits;
                 self.next_cursor = found.next_cursor;
                 self.pages = 1;
                 self.held = None;
             }
         } else if page == self.pages + 1 {
+            self.discovery_limited |= found.discovery_limited;
             let known: HashSet<_> = self.hits.iter().map(hit_key).collect();
             self.hits.extend(
                 found
@@ -4985,9 +5131,10 @@ impl BrowsePage {
 
     /// Put up what a poll's refetch was holding back.
     fn show_held(&mut self) {
-        if let Some((hits, more)) = self.held.take() {
-            self.hits = hits;
-            self.next_cursor = more;
+        if let Some(page) = self.held.take() {
+            self.discovery_limited = page.discovery_limited;
+            self.hits = page.hits;
+            self.next_cursor = page.next_cursor;
             self.pages = 1;
         }
     }
@@ -5473,6 +5620,15 @@ mod tests {
             &[1]
         );
         assert!(state.avatar_for_repo(None, "https://avatar/me").is_none());
+        assert_eq!(state.current_viewer().unwrap().0, "outside");
+        assert_eq!(
+            state
+                .current_viewer_avatar("https://avatar/me")
+                .unwrap()
+                .bytes
+                .as_slice(),
+            &[1]
+        );
         assert!(state
             .viewer_for_repo(&"elsewhere.example/team/app".parse().unwrap())
             .is_none());
@@ -5707,6 +5863,7 @@ mod tests {
         more: bool,
     ) -> Result<perch_forge::BrowsePage, String> {
         Ok(perch_forge::BrowsePage {
+            discovery_limited: false,
             hits,
             next_cursor: more.then(|| "next".to_owned()),
         })
@@ -5749,15 +5906,18 @@ mod tests {
         assert_eq!(numbers(&page), [1, 2, 3], "and the later page stays");
         assert!(page.held.is_none());
 
-        page.take(
-            1,
-            true,
-            found(vec![hit(4, "four"), hit(1, "one"), hit(2, "two")], true),
+        let mut limited = found(vec![hit(4, "four"), hit(1, "one"), hit(2, "two")], true).unwrap();
+        limited.discovery_limited = true;
+        page.take(1, true, Ok(limited));
+        assert!(
+            !page.discovery_limited,
+            "the notice belongs to the displayed results"
         );
         assert_eq!(numbers(&page), [1, 2, 3], "the rows stay put");
         assert!(page.held.is_some());
         page.show_held();
         assert_eq!(numbers(&page), [4, 1, 2]);
+        assert!(page.discovery_limited);
         assert_eq!(page.pages, 1);
 
         page.take(1, false, Err("Offline".into()));
@@ -8322,10 +8482,8 @@ mod tests {
         assert_eq!(
             app.notice().as_deref(),
             Some(
-                "Posted the review and 1 comment. GitHub takes comments only on files the pull \
-                 request changes, so 1 comment is still a draft. 1 comment did not \
-                 post: GitHub returned 422: no. 1 comment could not be matched to what GitHub \
-                 returned and is still a draft."
+                "Posted the review and 1 comment. The forge accepts inline comments only on changed files, so 1 comment is still a draft. 1 comment did not \
+                 post: GitHub returned 422: no. 1 comment could not be matched to the posted review and is still a draft."
             )
         );
         assert!(app.toasts.with(|toasts| toasts.iter().any(|toast| matches!(
@@ -9273,7 +9431,11 @@ mod tests {
         data.snoozed_notifications
             .set(vec![notification("snoozed", false)]);
         data.participants.set(HashMap::from([(
-            ("slatedb/slatedb".parse().unwrap(), 7),
+            (
+                "slatedb/slatedb".parse().unwrap(),
+                perch_core::ItemKind::Issue,
+                7,
+            ),
             vec![perch_core::Participant {
                 login: "u".into(),
                 avatar_url: "https://example.com/u.png".into(),

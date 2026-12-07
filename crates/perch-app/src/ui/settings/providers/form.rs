@@ -2,6 +2,7 @@
 //! into a provider patch, and the write-only token travels as a separate setting.
 use super::*;
 use floem::reactive::{Effect, Memo};
+use perch_core::config::{allows_plain_http, forge_uses_plain_http};
 use perch_core::{ForgeId, WriteOnlyToken};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,7 +71,7 @@ enum TokenEdit {
     Clear,
 }
 
-pub(super) fn token_url(kind: &str, host: &str, mount: &str) -> Option<String> {
+pub(super) fn token_url(kind: &str, host: &str, mount: &str, plain_http: bool) -> Option<String> {
     if kind == "bitbucket_cloud" {
         return Some("https://id.atlassian.com/manage-profile/security/api-tokens".into());
     }
@@ -85,14 +86,19 @@ pub(super) fn token_url(kind: &str, host: &str, mount: &str) -> Option<String> {
         "bitbucket_data_center" => "/account",
         _ => return None,
     };
-    Some(format!("https://{host}{mount}{path}"))
+    let scheme = if plain_http && allows_plain_http(form_kind(kind)?, &host) {
+        "http"
+    } else {
+        "https"
+    };
+    Some(format!("{scheme}://{host}{mount}{path}"))
 }
 
 fn scopes(kind: &str) -> &'static str {
     match kind {
         "gitlab" => "Select the api scope.",
         "github" => "Select repo, read:org and notifications.",
-        "bitbucket_cloud" => "Select read:user:bitbucket, read:repository:bitbucket and read:pullrequest:bitbucket. Add write:pullrequest:bitbucket for pull request actions and write:repository:bitbucket to push.",
+        "bitbucket_cloud" => "Select read:user:bitbucket, read:workspace:bitbucket, read:repository:bitbucket and read:pullrequest:bitbucket. Add write:pullrequest:bitbucket for pull request actions and write:repository:bitbucket to push.",
         "bitbucket_data_center" => "Under Manage account → HTTP access tokens, select Repository read or write.",
         _ => "",
     }
@@ -157,6 +163,14 @@ impl Form {
             .value
     }
 
+    fn plain_http(&self) -> bool {
+        let host = self.signal("host").get();
+        let setting = self.signal("plain_http").get().parse().ok();
+        let api = self.signal("api_url").get();
+        form_kind(&self.signal("kind").get())
+            .is_some_and(|kind| forge_uses_plain_http(kind, host.trim(), setting, Some(api.trim())))
+    }
+
     fn submit(&self) {
         if !self.page.writable() {
             return;
@@ -179,11 +193,14 @@ impl Form {
         }
         let forge_id = ForgeId::new(&id).map_err(|e| e.to_string())?;
         let method = self.method.get_untracked();
+        let plain_http_allowed = form_kind(&self.signal("kind").get_untracked())
+            .is_some_and(|kind| allows_plain_http(kind, &host));
         let mut patch = ProviderFields::new();
         for field in &self.fields {
             let key = field.field.0;
-            let value = if method != Method::Source
-                && matches!(key, "auth.token_env" | "auth.token_command")
+            let value = if (key == "plain_http" && !plain_http_allowed)
+                || (method != Method::Source
+                    && matches!(key, "auth.token_env" | "auth.token_command"))
             {
                 String::new()
             } else {
@@ -276,13 +293,22 @@ impl Form {
         let enabled = self.page.clone();
         let debug = format!("settings-{}-{key}", self.slug);
         let input = match key {
-            "default" => controls::toggle(
-                move || value.get() == "true",
-                move || enabled.writable(),
-                move |v| value.set(v.to_string()),
-                debug,
-            )
-            .into_any(),
+            "default" | "plain_http" => {
+                let form = self.clone();
+                controls::toggle(
+                    move || {
+                        if key == "plain_http" {
+                            form.plain_http()
+                        } else {
+                            value.get() == "true"
+                        }
+                    },
+                    move || enabled.writable(),
+                    move |v| value.set(v.to_string()),
+                    debug,
+                )
+                .into_any()
+            }
             "git_protocol" => {
                 const OPTIONS: [(&str, &str); 3] =
                     [("Forge default", ""), ("SSH", "ssh"), ("HTTPS", "https")];
@@ -475,7 +501,10 @@ impl Form {
         let kind = self.signal("kind");
         let host = self.signal("host");
         let mount = self.signal("web_base_path");
-        let url = Memo::new(move |_| token_url(&kind.get(), &host.get(), &mount.get()));
+        let form = self.clone();
+        let url = Memo::new(move |_| {
+            token_url(&kind.get(), &host.get(), &mount.get(), form.plain_http())
+        });
         let edit = self.token_edit;
         let token = self.token;
         let submit = self.clone();
@@ -777,12 +806,19 @@ pub(super) fn form(
         ));
     }
     advanced.push(form.routing(move || !shared.get()));
-    advanced.extend(
-        FORGE_ADVANCED
-            .iter()
-            .chain(TRANSPORT)
-            .map(|f| form.field(f.0)),
-    );
+    advanced.extend(FORGE_ADVANCED.iter().chain(TRANSPORT).map(|&(key, _, _)| {
+        form.field(key)
+            .style(move |s| {
+                let kind = form_kind(&kind.get());
+                let show = match key {
+                    "graphql_url" => kind.is_some_and(ForgeKind::supports_graphql_url),
+                    "plain_http" => kind.is_some_and(|kind| allows_plain_http(kind, &host.get())),
+                    _ => true,
+                };
+                s.apply_if(!show, |s| s.hide())
+            })
+            .into_any()
+    }));
     rows.push(
         Stack::vertical_from_iter(advanced)
             .style(move |s| {

@@ -140,6 +140,8 @@ impl RequestableData {
                 continue;
             }
             users.push(MentionableUser {
+                mention_username: None,
+                bitbucket_account: None,
                 login: n.login,
                 name: n.name.filter(|name| !name.trim().is_empty()),
                 avatar_url: n.avatar_url,
@@ -176,6 +178,7 @@ impl RequestedReviewersPayload {
             .into_iter()
             .filter(|u| !u.login.is_empty())
             .map(|u| Reviewer {
+                bitbucket_account: None,
                 login: u.login,
                 avatar_url: u.avatar_url,
             })
@@ -285,6 +288,7 @@ mod tests {
         assert_eq!(
             parsed.requested_reviewers,
             vec![Reviewer {
+                bitbucket_account: None,
                 login: "agavra".into(),
                 avatar_url: "https://avatars/3".into(),
             }]

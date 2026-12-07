@@ -12,7 +12,7 @@
 <li><b>GitHub.com.</b> Run <code>gh auth login</code> on the machine running Perch’s engine using the <a href="https://cli.github.com/">GitHub CLI</a>, or set <code>GITHUB_TOKEN</code> or <code>GH_TOKEN</code>. Perch picks up a CLI login on its next poll.</li>
 <li><b>GitLab.com.</b> Run <code>glab auth login</code> on the engine’s machine, or set <code>GITLAB_TOKEN</code> or <code>GITLAB_ACCESS_TOKEN</code>. Perch picks up a CLI login on its next poll.</li>
 <li><b>GitHub Enterprise or self-hosted GitLab.</b> Sign in on the engine with <code>gh auth login --hostname &lt;host&gt;</code> or <code>glab auth login --hostname &lt;host&gt;</code>. Open <b>Settings → General → Source forges</b> and choose <b>Connect</b> beside the detected host, or choose <b>Add…</b> and select its preset.</li>
-<li><b>Use an access token.</b> Choose <b>Use token…</b> beside an unconfigured public account, or choose <b>Add…</b> under <b>Add a forge account</b> and select a preset. Under <b>Access token</b>, use <b>Create token ↗</b> to create a token and paste it in (saved to <code>$PERCH_HOME/credentials.toml</code> on the engine). For Bitbucket Cloud, enter your Atlassian account email if you use a personal API token. Bitbucket Cloud and Data Center are experimental.</li>
+<li><b>Use an access token.</b> Choose <b>Use token…</b> beside an unconfigured public account, or choose <b>Add…</b> under <b>Add a forge account</b> and select a preset. Under <b>Access token</b>, use <b>Create token ↗</b> to create a token and paste it in (saved to <code>$PERCH_HOME/credentials.toml</code> on the engine). For Bitbucket Cloud, enter your Atlassian account email if you use a personal API token.</li>
 </ul>
 <p>For token lookup, where pasted tokens are stored, and required permissions, see <a href="authentication.html">Authentication</a>. For multiple accounts on one host, custom endpoints, and sample config files, see <a href="configuration.html#source-forges">Source forges</a>.</p>
 
@@ -24,7 +24,7 @@
     <img src="../img/guide/inbox-light.png" width="318" height="330" loading="lazy" alt="Inbox tab selected beside Worktrees and Browse, above a list of GitHub notifications">
   </picture>
 </figure>
-<p><b>Inbox</b> collects GitHub notifications and GitLab To-Dos. For a Bitbucket pull request, select its repository under <b>Browse</b> or paste its URL into <b>Open…</b>.</p>
+<p><b>Inbox</b> collects GitHub notifications and GitLab To-Dos. For a Bitbucket pull request, choose <b>Browse → Review requested</b> or paste its URL into <b>Open…</b>. See the <a href="authentication.html#forge-capability-matrix">forge capability matrix</a> for the actions available on each account.</p>
 
 <h2 id="tools">4. Set up optional tools</h2>
 <p>Agents are optional. To use one, sign in on the machine with your checkout.</p>

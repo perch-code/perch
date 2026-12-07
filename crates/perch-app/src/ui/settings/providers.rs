@@ -39,7 +39,8 @@ const FORGE_ROUTING: &[Field] = &[
 const FORGE_ADVANCED: &[Field] = &[
     ("api_url", "REST API URL", "Use the forge default"),
     ("graphql_url", "GraphQL URL", "Use the forge default"),
-    ("web_base_path", "Web base path", "/gitlab"),
+    ("web_base_path", "Web base path", "/"),
+    ("plain_http", "Use HTTP for web and default API URLs", ""),
     ("git_protocol", "Git protocol", ""),
     ("ssh_user", "SSH user", "git"),
     ("ssh_port", "SSH port", "22"),
@@ -215,16 +216,7 @@ fn forge_status(page: &Page, id: &str, implicit: bool) -> String {
                     AccessExpired { remediation } => format!("Access expired. {remediation}"),
                     Error { message } => message.clone(),
                 };
-                format!(
-                    "{} · {}{} · {status}",
-                    forge.host,
-                    forge.kind.display_name(),
-                    if forge.experimental || forge.kind.experimental() {
-                        " (Experimental)"
-                    } else {
-                        ""
-                    }
-                )
+                format!("{} · {} · {status}", forge.host, forge.kind.display_name())
             })
             .unwrap_or_default()
     })
@@ -431,11 +423,15 @@ struct Draft {
     value: RwSignal<String>,
 }
 
-fn form_cli(kind: &str) -> Option<perch_core::id::ForgeCliAuth> {
+fn form_kind(kind: &str) -> Option<ForgeKind> {
     ForgeKind::SELECTABLE
         .iter()
-        .find(|k| k.as_str() == kind)?
-        .cli_auth()
+        .copied()
+        .find(|k| k.as_str() == kind)
+}
+
+fn form_cli(kind: &str) -> Option<perch_core::id::ForgeCliAuth> {
+    form_kind(kind)?.cli_auth()
 }
 
 fn placeholder(key: &str, kind: &str, host: &str, fallback: &str) -> String {
@@ -447,6 +443,9 @@ fn placeholder(key: &str, kind: &str, host: &str, fallback: &str) -> String {
     };
     match key {
         "host" => example.into(),
+        "ssh_port" if kind == "bitbucket_data_center" => "7999".into(),
+        "web_base_path" if kind == "gitlab" => "/gitlab".into(),
+        "web_base_path" if kind == "bitbucket_data_center" => "/bitbucket".into(),
         "auth.token_env" if kind == "bitbucket_cloud" => "BITBUCKET_API_TOKEN".into(),
         "auth.token_env" if kind == "bitbucket_data_center" => "BITBUCKET_DC_TOKEN".into(),
         "auth.token_env" => form_cli(kind)
@@ -577,6 +576,62 @@ token_env=["TEAM_TOKEN"]
                 edit: ProviderEdit::Remove
             }]
         );
+    }
+
+    #[test]
+    fn self_hosted_http_round_trips_without_changing_explicit_routes() {
+        let source = r#"
+[forge.providers.office]
+kind = "bitbucket_data_center"
+host = "code.example:7990"
+web_base_path = "/bitbucket"
+api_url = "https://proxy.example/rest/api/1.0"
+graphql_url = "https://proxy.example/unused"
+auth.token_env = ["DC_TOKEN"]
+"#;
+        let (mut ui, state, mut commands) = window(1120., 2200., source);
+        open_on(&mut ui, state, Section::General);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, source).unwrap();
+        for enabled in [true, false] {
+            click(&mut ui, "settings-forge-provider-entry-office-edit");
+            click(&mut ui, "settings-forge-provider-entry-office-advanced");
+            assert!(!shown(
+                &ui,
+                "settings-forge-provider-entry-office-graphql_url"
+            ));
+            click(&mut ui, "settings-forge-provider-entry-office-plain_http");
+            click(&mut ui, "settings-forge-provider-entry-office-save");
+            let (request, changes) = submitted(&mut commands);
+            assert_eq!(
+                changes,
+                [Setting::Provider {
+                    scope: ProviderScope::Forge,
+                    id: "office".into(),
+                    edit: ProviderEdit::Edit(ProviderFields::from([(
+                        "plain_http".into(),
+                        Some(ProviderValue::Bool(enabled))
+                    )])),
+                }]
+            );
+            perch_core::write_settings(&path, &changes, &[]).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let config = perch_core::Config::parse(&text).unwrap();
+            let connection = &config.forge.providers["office"].connection;
+            assert_eq!(connection.uses_plain_http(), enabled);
+            assert_eq!(
+                connection.api_url.as_deref(),
+                Some("https://proxy.example/rest/api/1.0")
+            );
+            assert_eq!(
+                connection.graphql_url.as_deref(),
+                Some("https://proxy.example/unused")
+            );
+            state.settings_file.set(Some(file(&text)));
+            state.apply(crate::backend::Event::SettingsWritten(request));
+            settle(&mut ui);
+        }
     }
 
     #[test]
@@ -975,7 +1030,7 @@ token_env=["TEAM_TOKEN"]
             ]
         );
         assert_eq!(
-            form::token_url("bitbucket_cloud", "bitbucket.org", "").as_deref(),
+            form::token_url("bitbucket_cloud", "bitbucket.org", "", true).as_deref(),
             Some("https://id.atlassian.com/manage-profile/security/api-tokens")
         );
     }
@@ -1047,12 +1102,30 @@ host = "shared.example"
             "glab config get token --host example.org:8443"
         );
         assert_eq!(
-            form::token_url("gitlab", "gitlab.com", "").as_deref(),
+            form::token_url("gitlab", "gitlab.com", "", true).as_deref(),
             Some("https://gitlab.com/-/user_settings/personal_access_tokens?name=Perch&scopes=api")
         );
-        assert_eq!(form::token_url("gitlab","Example.ORG:8443", "/lab").as_deref(), Some("https://example.org:8443/lab/-/user_settings/personal_access_tokens?name=Perch&scopes=api"));
-        assert!(form::token_url("gitlab", "example.org@elsewhere", "").is_none());
-        assert!(form::token_url("gitlab", "example.org", "//elsewhere").is_none());
+        assert_eq!(
+            placeholder("web_base_path", "bitbucket_data_center", "", ""),
+            "/bitbucket"
+        );
+        assert_eq!(placeholder("web_base_path", "gitlab", "", ""), "/gitlab");
+        assert_eq!(
+            form::token_url(
+                "bitbucket_data_center",
+                "code.example:7990",
+                "/bitbucket",
+                true
+            )
+            .as_deref(),
+            Some("http://code.example:7990/bitbucket/account")
+        );
+        assert!(form::token_url("github", "GitHub.com.:80", "", true)
+            .unwrap()
+            .starts_with("https://github.com:80/"));
+        assert_eq!(form::token_url("gitlab","Example.ORG:8443", "/lab", false).as_deref(), Some("https://example.org:8443/lab/-/user_settings/personal_access_tokens?name=Perch&scopes=api"));
+        assert!(form::token_url("gitlab", "example.org@elsewhere", "", true).is_none());
+        assert!(form::token_url("gitlab", "example.org", "//elsewhere", false).is_none());
         assert_eq!(
             suggested_id("example.org", &["Example-org".into()]),
             "example-org-2"

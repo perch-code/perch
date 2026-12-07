@@ -88,6 +88,9 @@ impl<T: Serialize> Conditional<T> {
 /// Paginated browse response.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowsePage {
+    /// Repository discovery reached the provider's fan-out limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discovery_limited: bool,
     pub hits: Vec<SearchHit>,
     pub next_cursor: Option<String>,
 }

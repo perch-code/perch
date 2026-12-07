@@ -311,6 +311,7 @@ impl GitHub {
             connection: ForgeConnectionConfig {
                 kind: ForgeKind::GitHub,
                 host: host.into(),
+                plain_http: None,
                 api_url: Some(base_uri.into()),
                 graphql_url: Some(format!("{}/graphql", base_uri.trim_end_matches('/'))),
                 connect_timeout_secs: None,
@@ -344,7 +345,8 @@ impl GitHub {
         .ok_or_else(|| {
             Error::InvalidRequest("invalid GitHub repository URL configuration".into())
         })?;
-        let web_url = web.web_base();
+        let web_url = perch_forge::web::dialect(ForgeKind::GitHub)
+            .web_base(&web, config.connection.uses_plain_http());
         let public = config.connection.host.eq_ignore_ascii_case(GITHUB_COM);
         let rest = config.connection.api_url.clone().unwrap_or_else(|| {
             if public {
@@ -2759,9 +2761,13 @@ impl GitHub {
     /// or so a request. A subject GitHub cannot resolve is passed over.
     pub async fn look_at_participants(
         &self,
-        subjects: &[(perch_core::RepoKey, u64)],
-    ) -> Result<Vec<((perch_core::RepoKey, u64), Vec<crate::model::Participant>)>, Error> {
-        let Some(look) = SubjectLook::of_subjects(&self.identity_host, subjects) else {
+        subjects: &[(perch_core::RepoKey, perch_core::ItemKind, u64)],
+    ) -> Result<perch_forge::SubjectParticipants, Error> {
+        let numbers: Vec<_> = subjects
+            .iter()
+            .map(|(repo, _, n)| (repo.clone(), *n))
+            .collect();
+        let Some(look) = SubjectLook::of_subjects(&self.identity_host, &numbers) else {
             return Ok(Vec::new());
         };
         let payload = serde_json::json!({ "query": look.query() });
@@ -3643,6 +3649,7 @@ impl GitHub {
                             PREVIEW_CODE_LINES,
                         );
                     Ok(Some(GitHubPreview::Blob {
+                        truncated: false,
                         repo: repo.display_name().to_owned(),
                         rev: rev.clone(),
                         path: path.clone(),
@@ -3655,6 +3662,7 @@ impl GitHub {
                     }))
                 }
                 Err(crate::commits::Unreadable::Binary) => Ok(Some(GitHubPreview::Blob {
+                    truncated: false,
                     repo: repo.display_name().to_owned(),
                     rev: rev.clone(),
                     path: path.clone(),

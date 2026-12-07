@@ -149,16 +149,18 @@ pub fn open_from_search(state: AppState, backend: &Backend, text: &str) {
     };
     let navigation_id = backend.open_reference(&repo, reference.number, reference.kind);
     let message = match reference.kind {
-        Some(kind) => reading(kind).to_string(),
+        Some(kind) => reading(kind, state.forge_kind_for_repo(&repo)).to_string(),
         None => format!("Reading {}#{}", repo.display_name(), reference.number),
     };
     state.begin_open(&message, navigation_id);
 }
 
 /// What the progress card says while an item of `kind` is read.
-fn reading(kind: ItemKind) -> &'static str {
+pub(crate) fn reading(kind: ItemKind, forge: Option<perch_core::ForgeKind>) -> &'static str {
     match kind {
-        ItemKind::PullRequest => "Reading the pull request",
+        ItemKind::PullRequest => forge
+            .map(perch_core::ForgeKind::reading_change_label)
+            .unwrap_or("Reading the pull request"),
         ItemKind::Issue => "Reading the issue",
     }
 }
@@ -222,7 +224,7 @@ pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
     let navigation_id = backend.open_reference(&subject.repo, subject.number, kind);
     if let Some(kind) = kind {
         state.open_box.link.set(None);
-        state.begin_open(reading(kind), navigation_id);
+        state.begin_open(reading(kind, Some(forge)), navigation_id);
     } else {
         state
             .open_box
@@ -235,7 +237,12 @@ pub fn open_link(state: AppState, backend: &Backend, url: &str) -> bool {
 /// GitHub has it: the box goes, and the open it asked for goes ahead
 /// under the progress card. The search's card is up already, and now
 /// says which kind of item it is reading.
-pub fn resolved(state: AppState, navigation_id: u64, kind: ItemKind) {
+pub fn resolved(
+    state: AppState,
+    navigation_id: u64,
+    kind: ItemKind,
+    forge: Option<perch_core::ForgeKind>,
+) {
     let link = state
         .open_box
         .link
@@ -248,7 +255,7 @@ pub fn resolved(state: AppState, navigation_id: u64, kind: ItemKind) {
         // The search's, given up for another open since.
         return;
     }
-    state.begin_open(reading(kind), navigation_id);
+    state.begin_open(reading(kind, forge), navigation_id);
 }
 
 /// It can't be opened: the box says why and keeps what was typed, and
@@ -361,7 +368,7 @@ fn panel(state: AppState) -> impl IntoView {
 
 fn text_box(state: AppState) -> impl IntoView {
     let input = TextInput::new(state.open_box.text)
-        .placeholder("Pull request or issue URL, or owner/repo#57")
+        .placeholder("URL, owner/repo#57, or group/project!57")
         .debug_name("open-box-text")
         .style(|s| {
             s.width_full()
@@ -520,7 +527,7 @@ mod tests {
         let Ok(Command::OpenReference { navigation_id, .. }) = commands.try_recv() else {
             panic!("no OpenReference");
         };
-        resolved(state, navigation_id, ItemKind::PullRequest);
+        resolved(state, navigation_id, ItemKind::PullRequest, None);
         assert!(!state.open_box.open.get(), "the box goes");
         assert!(
             state.accepts_navigation(navigation_id),
@@ -581,7 +588,7 @@ mod tests {
             },
             "before GitHub says which kind it is"
         );
-        resolved(state, navigation_id, ItemKind::Issue);
+        resolved(state, navigation_id, ItemKind::Issue, None);
         assert_eq!(
             review.preparing.get(),
             Preparing::Working {
@@ -758,7 +765,7 @@ mod tests {
         assert_eq!(crate::ui::widgets::opened(), Vec::<String>::new());
 
         let (_, _, _, navigation_id) = asked("https://github.com/a/b/issues/3");
-        resolved(state, navigation_id, ItemKind::PullRequest);
+        resolved(state, navigation_id, ItemKind::PullRequest, None);
         assert!(
             state.accepts_navigation(navigation_id),
             "the open is the window's"

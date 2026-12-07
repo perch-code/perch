@@ -45,8 +45,8 @@ use crate::query::{BrowsePage, BrowseQuery, Conditional};
 /// Boxed `Send` future for object-safe async trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Recent actors grouped by their repository and subject number.
-pub type SubjectParticipants = Vec<((RepoKey, u64), Vec<perch_core::Participant>)>;
+/// Recent actors keyed by repository, subject kind, and number.
+pub type SubjectParticipants = Vec<((RepoKey, ItemKind, u64), Vec<perch_core::Participant>)>;
 /// The notification revision considered and the associated run, if found.
 pub type NotificationRun = (String, Timestamp, Option<perch_core::RunSnapshot>);
 
@@ -330,7 +330,7 @@ pub trait Forge: Send + Sync {
         pull: &PullRequest,
     ) -> Result<ChangeRefSpec, perch_core::ChangeRefError> {
         let spec = self.change_ref_spec(pull.number, &pull.head_sha)?;
-        if spec.primary_ref().is_some() {
+        if spec.primary_ref().is_some() || pull.head_ref.is_empty() {
             return Ok(spec);
         }
         let Some(source) = pull.head_repo.as_ref() else {
@@ -626,6 +626,16 @@ pub trait Forge: Send + Sync {
         cursor: Option<&'a str>,
     ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>>;
 
+    /// Refresh a background Browse view. Adapters may reuse a recent page
+    /// for an expensive query. Explicit navigation and refresh use `browse`.
+    fn browse_for_poll<'a>(
+        &'a self,
+        query: &'a BrowseQuery,
+        cursor: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BrowsePage, ForgeError>> {
+        self.browse(query, cursor)
+    }
+
     fn mentionable_users<'a>(
         &'a self,
         repo: &'a RepoKey,
@@ -641,18 +651,29 @@ pub trait Forge: Send + Sync {
         text: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
+        let kind = if self.issues().is_some() {
+            ItemKind::Issue
+        } else {
+            ItemKind::PullRequest
+        };
+        self.browse_references(repo, kind, text, limit)
+    }
+
+    /// Search a single reference namespace, including GitLab's separate MR numbers.
+    fn browse_references<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        kind: ItemKind,
+        text: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<perch_core::IssueReference>, ForgeError>> {
         Box::pin(async move {
             if !self.core_features().browse_text {
                 return Err(ForgeError::Unsupported("browse text search"));
             }
             let query = BrowseQuery {
                 repos: vec![repo.clone()],
-                // Native # references follow the same namespace as subject_kind.
-                kind: Some(if self.issues().is_some() {
-                    ItemKind::Issue
-                } else {
-                    ItemKind::PullRequest
-                }),
+                kind: Some(kind),
                 text: (!text.is_empty()).then(|| text.into()),
                 limit: Some(u32::try_from(limit).unwrap_or(u32::MAX)),
                 ..Default::default()
@@ -661,7 +682,7 @@ pub trait Forge: Send + Sync {
             Ok(page
                 .hits
                 .into_iter()
-                .filter(|hit| &hit.repo == repo)
+                .filter(|hit| &hit.repo == repo && hit.kind == kind)
                 .take(limit)
                 .map(|hit| perch_core::IssueReference {
                     number: hit.number,
@@ -778,7 +799,7 @@ pub trait ParticipantForge: Send + Sync {
     /// Most recent actors on change requests and issues, grouped by account.
     fn fetch_participants<'a>(
         &'a self,
-        subjects: &'a [(RepoKey, u64)],
+        subjects: &'a [(RepoKey, ItemKind, u64)],
     ) -> BoxFuture<'a, Result<SubjectParticipants, ForgeError>>;
 }
 
@@ -847,17 +868,23 @@ pub trait ReviewerForge: Forge {
                 ));
             }
             let mut users = pull.requested_reviewers;
-            let had = users.iter().any(|u| u.login.eq_ignore_ascii_case(login));
+            let had = users
+                .iter()
+                .any(|u| u.reviewer_id().eq_ignore_ascii_case(login));
             if request != had {
                 if request {
                     users.push(perch_core::Reviewer {
+                        bitbucket_account: None,
                         login: login.to_string(),
                         avatar_url: String::new(),
                     });
                 } else {
-                    users.retain(|u| !u.login.eq_ignore_ascii_case(login));
+                    users.retain(|u| !u.reviewer_id().eq_ignore_ascii_case(login));
                 }
-                let logins = users.iter().map(|u| u.login.clone()).collect::<Vec<_>>();
+                let logins = users
+                    .iter()
+                    .map(|u| u.reviewer_id().to_owned())
+                    .collect::<Vec<_>>();
                 self.set_requested_reviewers(key, &logins).await?;
                 let fresh = self
                     .fetch_change_request(key)

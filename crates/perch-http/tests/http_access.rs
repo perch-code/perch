@@ -63,6 +63,7 @@ async fn access_header_is_cached_and_sent_with_gitlab_private_token() {
         connection: ForgeConnectionConfig {
             kind: ForgeKind::GitLab,
             host: "127.0.0.1".into(),
+            plain_http: None,
             api_url: Some(base.clone()),
             graphql_url: None,
             connect_timeout_secs: None,
@@ -136,6 +137,7 @@ async fn sso_redirect_invalidates_cached_access_header_and_surfaces_access_expir
         connection: ForgeConnectionConfig {
             kind: ForgeKind::GitLab,
             host: "gitlab.internal.example".into(),
+            plain_http: None,
             api_url: Some(base.clone()),
             graphql_url: None,
             connect_timeout_secs: None,
@@ -206,6 +208,7 @@ async fn hanging_access_command_times_out_cleanly() {
         connection: ForgeConnectionConfig {
             kind: ForgeKind::GitLab,
             host: "gitlab.internal.example".into(),
+            plain_http: None,
             api_url: None,
             graphql_url: None,
             connect_timeout_secs: None,
@@ -255,6 +258,7 @@ async fn rate_limit_429_preserves_retry_after() {
         connection: ForgeConnectionConfig {
             kind: ForgeKind::GitLab,
             host: "127.0.0.1".into(),
+            plain_http: None,
             api_url: Some(base.clone()),
             graphql_url: None,
             connect_timeout_secs: None,
@@ -292,6 +296,7 @@ fn configured(base: &str) -> ForgeConfig {
         connection: ForgeConnectionConfig {
             kind: ForgeKind::GitHub,
             host: "internal.example".into(),
+            plain_http: None,
             api_url: Some(base.to_owned()),
             graphql_url: None,
             connect_timeout_secs: None,
@@ -311,6 +316,52 @@ fn configured(base: &str) -> ForgeConfig {
         },
         routing: ForgeRouteConfig::default(),
     }
+}
+
+#[tokio::test]
+async fn denied_data_center_media_preserves_the_authenticated_account() {
+    let (base, server) = start_mock_server(|request| {
+        if request.starts_with("GET /restricted") {
+            "HTTP/1.1 401 Unauthorized\r\nX-AUSERNAME: alice%40example.org\r\nContent-Length: 0\r\n\r\n".into()
+        } else if request.starts_with("GET /anonymous") {
+            "HTTP/1.1 401 Unauthorized\r\nX-AUSERNAME: anonymous\r\nContent-Length: 0\r\n\r\n".into()
+        } else {
+            assert!(request.to_lowercase().contains("authorization: bearer api-secret"));
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".into()
+        }
+    })
+    .await;
+    let client = HttpClient::new(&configured(&base), AuthScheme::Bearer, &[&base])
+        .unwrap()
+        .with_bitbucket_dc_permissions();
+    client.get_json::<serde_json::Value>(&base).await.unwrap();
+    let version = client.credential_version().unwrap();
+    let restricted = format!("{base}/restricted");
+    assert!(matches!(
+        client.get_json::<serde_json::Value>(&restricted).await,
+        Err(HttpError::Forbidden(_))
+    ));
+    assert!(matches!(
+        client.fetch_media(&restricted, 1024).await,
+        Err(HttpError::Forbidden(_))
+    ));
+    assert!(matches!(
+        client.fetch_media(&format!("{base}/anonymous"), 1024).await,
+        Err(HttpError::Unauthorized { .. })
+    ));
+    assert_eq!(client.credential_version(), Some(version));
+    client
+        .send_for_credentials(http::Method::POST, &base, None, version)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .get_json::<serde_json::Value>(&format!("{base}/anonymous"))
+            .await,
+        Err(HttpError::Unauthorized { .. })
+    ));
+    assert!(client.credential_version().is_none());
+    server.abort();
 }
 
 #[tokio::test]

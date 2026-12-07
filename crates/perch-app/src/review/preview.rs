@@ -103,7 +103,7 @@ impl Diff {
     }
 
     /// The blocks to draw, in order, each marked.
-    fn blocks(&self, repo: Option<&str>, commits: &[String]) -> Vec<(Block, Mark)> {
+    fn blocks(&self, repo: &markdown::Links, commits: &[String]) -> Vec<(Block, Mark)> {
         let starts: Vec<usize> = std::iter::once(0)
             .chain(self.head.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
@@ -113,7 +113,7 @@ impl Diff {
             first..=line_of(range.end.saturating_sub(1)).max(first)
         };
 
-        let sourced = markdown::parse_sourced(&self.head, repo, commits);
+        let sourced = markdown::parse_sourced_with(&self.head, repo, commits);
         // The lines each block was written on, first to last; the
         // footnotes, gathered from wherever they were defined, by each
         // definition's.
@@ -146,7 +146,10 @@ impl Diff {
             match inside {
                 Some(block) => {
                     taken_inside[block] = true;
-                    let mut blocks = markdown::parse_naming(&run.1, repo, commits);
+                    let mut blocks: Vec<_> = markdown::parse_sourced_with(&run.1, repo, commits)
+                        .into_iter()
+                        .map(|(b, _)| b)
+                        .collect();
                     let starts_in_block =
                         run.1.lines().next().is_some_and(|l| !l.trim().is_empty());
                     if starts_in_block && !blocks.is_empty() {
@@ -202,14 +205,14 @@ impl Diff {
 /// Lines taken out, as the blocks they made.
 fn removed_blocks(
     text: &str,
-    repo: Option<&str>,
+    repo: &markdown::Links,
     commits: &[String],
     out: &mut Vec<(Block, Mark)>,
 ) {
     out.extend(
-        markdown::parse_naming(text, repo, commits)
+        markdown::parse_sourced_with(text, repo, commits)
             .into_iter()
-            .map(|block| (block, Mark::Removed)),
+            .map(|(block, _)| (block, Mark::Removed)),
     );
 }
 
@@ -221,7 +224,7 @@ mod tests {
         let diff = perch_git::file_diff(base, head);
         let buffer = DisplayBuffer::unified(head, base, &diff);
         Diff::of(&buffer)
-            .blocks(None, &[])
+            .blocks(&markdown::Links::new(None, None), &[])
             .into_iter()
             .map(|(block, mark)| (first_words(&block), mark))
             .collect()

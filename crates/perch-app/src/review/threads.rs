@@ -468,8 +468,11 @@ pub fn composer_view(
             // is the reader's own edit: it goes into the file at once,
             // as Commit suggestion puts it there on github.com.
             if composer.anchor.is_some() && state.pull_request.with_untracked(Option::is_none) {
-                if let Some(lines) = crate::review::suggestion::only_suggestion(&question) {
-                    match Effect::untrack(|| composer_original(state)) {
+                if let Some((range, lines)) =
+                    crate::review::suggestion::single_suggestion(&question)
+                        .filter(|(range, _)| range.supported_on(state.forge_kind()))
+                {
+                    match Effect::untrack(|| composer_original(state, range)) {
                         Some((anchor, original)) => {
                             let token =
                                 backend.apply_suggestion(&item_id, &anchor.path, original, lines);
@@ -529,7 +532,7 @@ pub fn composer_view(
                         && composer.anchor.is_some() =>
                 {
                     let (Some(anchor), Some(picked)) =
-                        (composer.anchor.clone(), composer.picked.clone())
+                        (composer_anchor(state, &composer), composer.picked.clone())
                     else {
                         return;
                     };
@@ -543,8 +546,11 @@ pub fn composer_view(
                 // review form posts it.
                 Destination::GitHub => backend.save_draft(
                     &item_id,
-                    composer.thread_id.clone(),
-                    composer.anchor.clone(),
+                    composer
+                        .thread_id
+                        .clone()
+                        .filter(|_| single_remote_line(state, &composer).is_none()),
+                    composer_anchor(state, &composer),
                     question.trim(),
                     composer.editing.clone(),
                 ),
@@ -561,14 +567,14 @@ pub fn composer_view(
     // A composer on lines has Suggest, on its thread's lines where it is
     // a follow-up, since those are the ones GitHub's hunk has.
     let tabs = crate::review::markdown_toolbar::Tabs::new(editor.editor(), posting_here)
-        .suggesting(move || {
+        .suggesting(move |range| {
             let remote = state
                 .composer
                 .with(|c| c.as_ref().is_some_and(|c| c.destination.is_github()));
             if remote && !state.supports(perch_forge::ForgeCapabilities::SUGGESTIONS) {
                 return None;
             }
-            composer_original(state).map(|(_, original)| original)
+            composer_original(state, range).map(|(_, original)| original)
         });
     let key_tabs = tabs.clone();
     let editor = editor
@@ -636,7 +642,7 @@ pub fn composer_view(
                 if key_mentioner.key(key) {
                     return floem::event::EventPropagation::Stop;
                 }
-                if key_tabs.key(key) {
+                if key_tabs.key(key, state) {
                     return floem::event::EventPropagation::Stop;
                 }
                 if key.code == Code::Escape && key.modifiers.is_empty() {
@@ -758,6 +764,21 @@ pub fn composer_view(
             theme::COMPOSER_MAX_HEIGHT,
             title,
             close,
+        ),
+        dyn_container(
+            move || {
+                state
+                    .composer
+                    .with(|c| c.as_ref().and_then(|c| single_remote_line(state, c)))
+            },
+            |line| match line {
+                Some(line) => Label::new(format!(
+                    "This forge will attach the comment to line {line}."
+                ))
+                .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_muted()))
+                .into_any(),
+                None => Empty::new().style(|s| s.hide()).into_any(),
+            },
         ),
         composer_error_line(state),
         composer_footer(
@@ -1130,7 +1151,13 @@ fn composer_footer(
                     .map(|(repo, kind, number)| {
                         app.subject_web_url(&repo, kind, number)
                             .and_then(|s| s.split_once("://").map(|(_, target)| target.to_owned()))
-                            .unwrap_or_else(|| format!("{}#{number}", repo.display_name()))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{}{}",
+                                    repo.display_name(),
+                                    kind.reference(app.forge_kind_for_repo(&repo), number)
+                                )
+                            })
                     })
                     .unwrap_or_else(|| state.forge_name().to_owned());
                 // An issue says why it closes, but for completed, the
@@ -1144,12 +1171,19 @@ fn composer_footer(
                 } else {
                     String::new()
                 };
+                let decline = declining(state);
                 if !state.composer_closing.get() {
                     format!("Post to {target}?")
                 } else if state.composer_draft.with(|d| d.trim().is_empty()) {
-                    format!("Close {target}{why}?")
+                    format!(
+                        "{} {target}{why}?",
+                        if decline { "Decline" } else { "Close" }
+                    )
                 } else {
-                    format!("Comment on and close {target}{why}?")
+                    format!(
+                        "Comment on and {} {target}{why}?",
+                        if decline { "decline" } else { "close" }
+                    )
                 }
             })
             .style(|s| {
@@ -1171,7 +1205,7 @@ fn composer_footer(
             send_button(
                 move || {
                     if state.composer_closing.get() {
-                        "Close".to_string()
+                        if declining(state) { "Decline" } else { "Close" }.to_string()
                     } else {
                         "Post".to_string()
                     }
@@ -1194,7 +1228,12 @@ fn composer_footer(
                         .map_or((false, false), |p| (p.closing, p.applying))
                 });
                 if closing {
-                    "Closing\u{2026}".to_string()
+                    if declining(state) {
+                        "Declining…"
+                    } else {
+                        "Closing…"
+                    }
+                    .to_string()
                 } else if applying {
                     "Applying\u{2026}".to_string()
                 } else {
@@ -1471,7 +1510,7 @@ pub fn composer_on(state: ReviewState, face: ThreadFace) -> bool {
 
 pub fn subject_word(state: ReviewState) -> &'static str {
     if state.pull_request.with(Option::is_some) {
-        "pull request"
+        state.presentation().change_request_name()
     } else if state.issue.with(Option::is_some) {
         "issue"
     } else {
@@ -1582,24 +1621,56 @@ pub(crate) fn agent_face(
     .style(|s| s.items_center().gap(5.0))
 }
 
+fn declining(state: ReviewState) -> bool {
+    state.issue.with(Option::is_none)
+        && state
+            .forge_kind()
+            .is_some_and(perch_core::ForgeKind::uses_decline_terminology)
+}
+
+/// Single-line forges publish a local thread at the last selected line.
+fn single_remote_line(state: ReviewState, composer: &Composer) -> Option<u32> {
+    let anchor = composer.anchor.as_ref()?;
+    (composer.destination.is_github()
+        && composer.editing.is_none()
+        && !state.posts_reply(composer)
+        && anchor.start_line != anchor.line
+        && !state.supports(perch_forge::ForgeCapabilities::INLINE_MULTILINE_COMMENTS))
+    .then_some(anchor.line)
+}
+
+fn composer_anchor(state: ReviewState, composer: &Composer) -> Option<perch_core::Anchor> {
+    let mut anchor = composer.anchor.clone()?;
+    if let Some(line) = single_remote_line(state, composer) {
+        anchor.start_line = line;
+    }
+    Some(anchor)
+}
+
 /// The open composer's anchor and the lines under it, as a suggestion
 /// replaces them: on its thread's lines where it is a follow-up, since
 /// those are the ones GitHub's hunk has. Tracked.
 fn composer_original(
     state: ReviewState,
+    range: crate::review::suggestion::SuggestionRange,
 ) -> Option<(perch_core::Anchor, crate::review::suggestion::Original)> {
-    let (thread_id, anchor) = state
-        .composer
-        .with(|c| c.as_ref().map(|c| (c.thread_id.clone(), c.anchor.clone())))?;
-    let anchor = anchor?;
+    let (thread_id, anchor) = state.composer.with(|c| {
+        let c = c.as_ref()?;
+        let anchor = composer_anchor(state, c)?;
+        let thread_id = c
+            .thread_id
+            .clone()
+            .filter(|_| c.anchor.as_ref() == Some(&anchor));
+        Some((thread_id, anchor))
+    })?;
     let thread = thread_id.and_then(|id| {
         state
             .comment_threads
             .with(|t| t.iter().find(|t| t.id == id).cloned())
     });
     let original = match thread {
-        Some(thread) => crate::review::suggestion::original_of(state, &thread),
-        None => crate::review::suggestion::original(state, &anchor, false, None),
+        Some(thread) => crate::review::suggestion::original_of(state, &thread, range),
+        None => crate::review::suggestion::original(state, &anchor, range, false, None),
     }?;
     Some((anchor, original))
 }
@@ -4120,30 +4191,18 @@ fn message_body(
     body: &str,
     applying: Option<(AppState, Rc<Backend>)>,
 ) -> floem::AnyView {
-    if thread.anchor.is_none() || !crate::review::suggestion::has_suggestion(body) {
+    if thread.anchor.is_none()
+        || !crate::review::suggestion::has_suggestion(body, state.forge_kind())
+    {
         return crate::review::markdown::render_linked(body, state).into_any();
     }
-    let (thread, body) = (thread.clone(), body.to_string());
-    let original_thread = thread.clone();
+    let foot = applying.and_then(|(app, backend)| {
+        crate::review::apply_suggestion::foot(app, state, backend, thread)
+    });
+    let thread = thread.clone();
     let original =
-        Memo::new(move |_| crate::review::suggestion::original_of(state, &original_thread));
-    dyn_container(
-        move || original.get(),
-        move |original| {
-            let foot = applying.clone().and_then(|(app, backend)| {
-                crate::review::apply_suggestion::foot(
-                    app,
-                    state,
-                    backend,
-                    &thread,
-                    original.clone(),
-                )
-            });
-            crate::review::markdown::render_suggesting(&body, state, original, foot).into_any()
-        },
-    )
-    .style(|s| s.width_full())
-    .into_any()
+        Rc::new(move |range| crate::review::suggestion::original_of(state, &thread, range));
+    crate::review::markdown::render_suggesting(body, state, original, foot).into_any()
 }
 
 /// The Draft mark after a draft's author, in GitHub's colour: this is
@@ -6031,11 +6090,15 @@ mod tests {
             "c".into(),
             vec![
                 perch_core::MentionableUser {
+                    mention_username: None,
+                    bitbucket_account: None,
                     login: "calavera".into(),
                     name: Some("David Calavera".into()),
                     avatar_url: String::new(),
                 },
                 perch_core::MentionableUser {
+                    mention_username: None,
+                    bitbucket_account: None,
                     login: "cadonna".into(),
                     name: Some("Bruno Cadonna".into()),
                     avatar_url: String::new(),
@@ -6106,7 +6169,7 @@ mod tests {
         );
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::IssueReferences { item_id, repo, query })
+            Ok(Command::IssueReferences { item_id, repo, query, merge_requests: false })
                 if item_id == "item-1" && repo.display_name() == "acme/repo" && query.is_empty()
         ));
         let reference = |number: u64, title: &str| perch_core::IssueReference {
@@ -6115,6 +6178,7 @@ mod tests {
             state: perch_core::SubjectState::PrOpen,
         };
         state.mentions.install_references(
+            false,
             String::new(),
             vec![
                 reference(634, "Add RFC for CDC"),
@@ -6870,6 +6934,77 @@ mod tests {
         assert!(
             !state.github_offered(&state.composer.get().unwrap()),
             "nor a reply on its thread"
+        );
+    }
+
+    #[test]
+    fn single_line_forges_preserve_the_selection_when_switching_back_to_an_agent() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_pull_request().with_forges(app);
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
+        let mut item = (*state.item.get().unwrap()).clone();
+        item.checkout = Some(perch_core::ItemCheckout {
+            branch: "feature".into(),
+            base_ref: "main".into(),
+            head_sha: "h".into(),
+            path: "/tmp/nowhere".into(),
+            owned: false,
+            on_disk: true,
+            churn: None,
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        state.item.set(Some(Arc::new(item)));
+        let file = crate::backend::build_loaded_file(
+            "src/x.rs".into(),
+            "a\nb\nc\n".into(),
+            "a\nb\nc\n".into(),
+            Some(perch_git::ChangeStatus::Modified),
+            false,
+            perch_git::Scope::Branch,
+            String::new(),
+        );
+        state.files.update(|m| {
+            m.insert(file.path.clone(), Arc::new(file));
+        });
+        state.active.set(Some("src/x.rs".into()));
+        state.selection.set(Some((0, 2)));
+        let anchor = state.anchor_from_selection().unwrap();
+        assert_eq!((anchor.start_line, anchor.line), (1, 3));
+        let mut thread = finding_thread("review these lines");
+        thread.anchor = Some(anchor.clone());
+        let thread_id = thread.id.clone();
+        state.comment_threads.set(Arc::new(vec![thread]));
+        state.open_composer(
+            Some(thread_id),
+            Some(anchor.clone()),
+            "please".into(),
+            sonnet_medium(),
+        );
+        let composer = state.composer.get().unwrap();
+        let (backend, mut commands) = Backend::recording();
+        let view = composer_view(app, state, Rc::new(backend), composer, ThreadFace::Card);
+        let mut ui = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
+        ui.rebuild();
+        state.set_destination(Destination::GitHub);
+        ui.rebuild();
+        ui.paint();
+        assert!(shown(&ui, "This forge will attach the comment to line 3."));
+        state.set_destination(Destination::agent(sonnet_medium()));
+        ui.rebuild();
+        assert_eq!(
+            composer_anchor(state, &state.composer.get().unwrap()),
+            Some(anchor)
+        );
+        state.set_destination(Destination::GitHub);
+        ui.rebuild();
+        ui.dispatch_event(enter(crate::ui::OS_MOD));
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::SaveDraft {thread_id: None, anchor: Some(a), ..}) if a.start_line == 3 && a.line == 3)
         );
     }
 
@@ -9815,6 +9950,7 @@ mod tests {
         click(&mut harness, "close-as-duplicate");
         assert!(shown(&harness, "close-duplicate"));
         state.mentions.install_references(
+            false,
             String::new(),
             vec![
                 reference(43, SubjectState::IssueOpen),

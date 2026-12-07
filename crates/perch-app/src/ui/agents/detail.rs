@@ -510,7 +510,7 @@ fn result_section(
                 state.agent_run_events_page_state(&page_state_id).has_more,
             )
         },
-        |(run, events, has_more)| result_content(run, events, has_more).into_any(),
+        move |(run, events, has_more)| result_content(state, run, events, has_more).into_any(),
     )
 }
 
@@ -570,6 +570,7 @@ fn response_text(
 }
 
 fn result_content(
+    app: AppState,
     run: AgentRunSummary,
     events: Arc<Vec<RunEventRecord>>,
     has_more: bool,
@@ -602,7 +603,7 @@ fn result_content(
                     .border_color(outcome_color().with_alpha(0.30))
                     .border_radius(theme::RADIUS)
             }),
-            crate::review::markdown::render_in(&result, &repository),
+            crate::review::markdown::render_in(&result, &repository, app.forge_routing()),
         ))
         .style(|s| s.flex_col().width_full().gap(12.0))
         .into_any(),
@@ -633,7 +634,9 @@ fn result_content(
         })
         .style(|s| s.font_size(theme::TEXT_META).color(theme::fg_subtle()))
         .into_any(),
-        (None, false) => crate::review::markdown::render_in(&result, &repository).into_any(),
+        (None, false) => {
+            crate::review::markdown::render_in(&result, &repository, app.forge_routing()).into_any()
+        }
     };
     let content = if let Some(message) = incomplete {
         Stack::vertical((

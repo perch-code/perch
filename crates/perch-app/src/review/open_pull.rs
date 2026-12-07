@@ -117,6 +117,14 @@ pub(crate) fn refusal(app: AppState, state: ReviewState, title: &str) -> Option<
         Some(Err(message)) => return Some(message),
         Some(Ok(readiness)) => readiness,
     };
+    if readiness.cross_repository
+        && !state.supports(perch_forge::ForgeCapabilities::CROSS_REPO_CHANGE_REQUEST)
+    {
+        return Some(format!(
+            "This forge does not support cross-repository {}s.",
+            state.presentation().change_request_name()
+        ));
+    }
     let working = app.agent_runs.with(|runs| {
         runs.iter().any(|run| {
             run.item_id.as_deref() == Some(item_id.as_str())
@@ -143,7 +151,10 @@ pub(crate) fn refusal(app: AppState, state: ReviewState, title: &str) -> Option<
         Some(_) => {}
     }
     if readiness.base == readiness.branch {
-        return Some("A pull request needs a base other than its own branch.".into());
+        return Some(format!(
+            "A {} needs a base other than its own branch.",
+            state.presentation().change_request_name()
+        ));
     }
     if readiness.ahead == 0 && !commits_dirt(app, &item_id, &readiness) {
         return Some(format!(
@@ -152,7 +163,10 @@ pub(crate) fn refusal(app: AppState, state: ReviewState, title: &str) -> Option<
         ));
     }
     if title.trim().is_empty() {
-        return Some("The pull request needs a title.".into());
+        return Some(format!(
+            "The {} needs a title.",
+            state.presentation().change_request_name()
+        ));
     }
     None
 }
@@ -271,13 +285,15 @@ fn folded(
     Stack::horizontal((
         sidebar_glyph(SidebarIcon::PullRequest, theme::fg_muted)
             .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32)),
-        Label::derived(|| "Pull request".to_string()).style(|s| {
-            s.font_size(theme::TEXT_META)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-                .selectable(false)
-                .flex_shrink(0.0_f32)
-        }),
+        Label::derived(move || state.presentation().change_request_title().to_string()).style(
+            |s| {
+                s.font_size(theme::TEXT_META)
+                    .font_weight(theme::weight_emphasis())
+                    .color(theme::fg())
+                    .selectable(false)
+                    .flex_shrink(0.0_f32)
+            },
+        ),
         Label::derived(move || ready(state).map(|r| standing(&r)).unwrap_or_default())
             .debug_name("open-pull-request-ahead")
             .style(|s| {
@@ -289,7 +305,7 @@ fn folded(
                     .flex_grow(1.0_f32)
             }),
         action_button(
-            || "Open pull request…".to_string(),
+            move || format!("Open {}…", state.presentation().change_request_name()),
             "open-pull-request-unfold",
             false,
             || true,
@@ -416,7 +432,7 @@ fn form(app: AppState, state: ReviewState, backend: Rc<Backend>, item_id: String
                     Some(OpenStep::Committing) => "Committing…".to_string(),
                     Some(OpenStep::Pushing) => "Pushing…".to_string(),
                     Some(OpenStep::Opening) => "Opening…".to_string(),
-                    None => "Open pull request".to_string(),
+                    None => format!("Open {}", state.presentation().change_request_name()),
                 },
                 "open-pull-request-submit",
                 true,
@@ -434,12 +450,13 @@ fn form(app: AppState, state: ReviewState, backend: Rc<Backend>, item_id: String
 
     let escape_id = item_id.clone();
     Stack::vertical((
-        Label::derived(|| "Open a pull request".to_string()).style(|s| {
-            s.font_size(theme::TEXT_META)
-                .font_weight(theme::weight_emphasis())
-                .color(theme::fg())
-                .selectable(false)
-        }),
+        Label::derived(move || format!("Open a {}", state.presentation().change_request_name()))
+            .style(|s| {
+                s.font_size(theme::TEXT_META)
+                    .font_weight(theme::weight_emphasis())
+                    .color(theme::fg())
+                    .selectable(false)
+            }),
         title_input,
         body,
         commit_box(app, state, item_id.clone()),
@@ -512,7 +529,7 @@ fn body_editor(
                 phases: floem::context::Phases::CAPTURE,
             },
             move |_, key: &KeyboardEvent| {
-                if key_mentioner.key(key) || key_tabs.key(key) {
+                if key_mentioner.key(key) || key_tabs.key(key, state) {
                     EventPropagation::Stop
                 } else {
                     EventPropagation::Continue
@@ -815,9 +832,13 @@ fn notes(
         ready(state)
             .filter(|r| r.dirty_files > 0 && !commits_dirt(app, &item_id, r))
             .map(|r| match r.dirty_files {
-                1 => "1 file has uncommitted changes. It won't be in the pull request.".to_string(),
+                1 => format!(
+                    "1 file has uncommitted changes. It won't be in the {}.",
+                    state.presentation().change_request_name()
+                ),
                 n => format!(
-                    "{n} files have uncommitted changes. They won't be in the pull request."
+                    "{n} files have uncommitted changes. They won't be in the {}.",
+                    state.presentation().change_request_name()
                 ),
             })
     });
@@ -920,6 +941,7 @@ mod tests {
 
     fn readiness(ahead: u32) -> PullRequestReadiness {
         PullRequestReadiness {
+            cross_repository: false,
             branch: "feature".into(),
             base: "main".into(),
             default_base: Some("main".into()),
@@ -1185,6 +1207,26 @@ mod tests {
             refusal(app, state, "Title"),
             Some("A Work run is running here. Wait for the run to finish.".into())
         );
+    }
+
+    #[test]
+    fn opening_a_fork_requires_cross_repository_support() {
+        let _root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_on(branch()).with_forges(app);
+        let mut ready = readiness(1);
+        ready.cross_repository = true;
+        state.pull_readiness.set(Some(Ok(ready)));
+        assert_eq!(refusal(app, state, "Title"), None);
+        app.apply(crate::backend::Event::Forges(
+            perch_forge::ForgeSnapshot::empty(),
+        ));
+        assert_eq!(
+            refusal(app, state, "Title").as_deref(),
+            Some("This forge does not support cross-repository pull requests.")
+        );
+        state.pull_readiness.set(Some(Ok(readiness(1))));
+        assert_eq!(refusal(app, state, "Title"), None);
     }
 
     #[test]

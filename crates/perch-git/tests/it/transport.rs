@@ -334,7 +334,7 @@ async fn scoped_git_uses_mtls_headers_and_credentials_for_real_smart_http_reads_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_fork_fallback_uses_only_the_fork_account() {
     let dir = tempfile::tempdir().unwrap();
-    let (_base, _, _) = seed(dir.path());
+    let (_base, base_sha, _) = seed(dir.path());
     let fork_path = dir.path().join("gate/team/fork.git");
     std::fs::create_dir_all(&fork_path).unwrap();
     git(&fork_path, &["init", "--bare", "-b", "main"]);
@@ -362,6 +362,23 @@ async fn private_fork_fallback_uses_only_the_fork_account() {
         .fetch_change(&base, &bare, "origin", 9, &spec, "main")
         .await
         .is_err());
+    let denied = preparer
+        .with_source_transport_result(&fork, Err("fork account requires sign-in".into()))
+        .unwrap();
+    let error = denied
+        .fetch_change(&base, &bare, "origin", 9, &spec, "main")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("fork account requires sign-in"), "{error}");
+    let available = ChangeRefSpec::sha_only(&base_sha)
+        .unwrap()
+        .with_source(fork.clone(), "topic")
+        .unwrap();
+    denied
+        .fetch_change(&base, &bare, "origin", 10, &available, "main")
+        .await
+        .unwrap();
     assert!(!server
         .requests
         .lock()

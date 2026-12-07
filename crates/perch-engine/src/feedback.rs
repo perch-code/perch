@@ -456,6 +456,10 @@ pub struct Secrets {
     pub repos: Vec<String>,
     /// Their checkouts' directories, as absolute paths.
     pub repo_paths: Vec<String>,
+    /// Private account names, authorities and other configured identifiers.
+    pub metadata: Vec<String>,
+    /// Names that identify private configuration only when used as names or paths.
+    pub identifiers: Vec<String>,
 }
 
 fn token_patterns() -> &'static [Regex] {
@@ -464,6 +468,9 @@ fn token_patterns() -> &'static [Regex] {
         [
             r"\bgh[opusr]_[A-Za-z0-9]{20,}",
             r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"\bgl(?:pat|oas|dt|rt|ft|imt|cbt)-[A-Za-z0-9_\-]{10,}(?:\.[0-9]{2}\.[A-Za-z0-9_.\-]+)?",
+            r"\bBBDC-[A-Za-z0-9_+\-/=]{10,}",
+            r"\bAT(?:BB|ATT|CTT)[A-Za-z0-9_\-=]{20,}",
             r"\bsk-ant-[A-Za-z0-9_\-]{10,}",
             r"\bsk-[A-Za-z0-9_\-]{20,}",
             r"\bxox[abp]-[A-Za-z0-9\-]{10,}",
@@ -475,12 +482,24 @@ fn token_patterns() -> &'static [Regex] {
     })
 }
 
+/// Capture the credential separately from its field name, quoting and scheme.
+/// A scheme-less Authorization value must occupy a header line or a quoted
+/// field so a sentence about requiring authorization retains its next word.
 fn header_pattern() -> &'static Regex {
-    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?i)\b(authorization:\s*(?:bearer\s+|token\s+|basic\s+)?|bearer\s+)([A-Za-z0-9._~+/=\-]{8,})")
-            .expect("header pattern")
-    })
+    static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r#"(?imx)
+            (?: \bauthorization(?:\\?["'])?[\x20\t]*[:=][\x20\t]*(?:\\?["'])?(?:bearer|basic|token|negotiate)[\x20\t]+
+              | \b(?:private|job)[_-]token(?:\\?["'])?[\x20\t]*[:=][\x20\t]*(?:\\?["'])?
+            ) (?P<header>[^\s"',;\]}&\\‹›]+)
+            | ^[\x20\t]*authorization[\x20\t]*[:=][\x20\t]*(?:\\?["'])?(?P<raw_line>[a-z0-9._~+/=\-]+)(?:\\?["'])?[\x20\t]*\r?$
+            | \bauthorization(?:\\?["'])?[\x20\t]*[:=][\x20\t]*(?:\\?["'])(?P<raw_quoted>[a-z0-9._~+/=\-]+)(?:\\?["'])
+            | \bbearer[\x20\t]+(?P<bearer>[a-z0-9._~+/=\-]{8,})
+        "#,
+        )
+        .expect("header pattern")
+    });
+    &PATTERN
 }
 
 fn email_pattern() -> &'static Regex {
@@ -496,48 +515,121 @@ fn email_pattern() -> &'static Regex {
 /// since nothing is hidden by it.
 pub fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
     let (mut out, mut count) = redact_credentials_and_emails(text, &secrets.exact);
+    // Parser warnings can quote rejected values which Config never retained.
+    static CONFIG_WARNING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?im)(config\.toml:[ \t]*)([^\r\n]*(?:was skipped|entry was skipped|names a rejected forge|skipped repo\b|which was not read|was read as root =|was left out|is unavailable)[^\r\n]*)").unwrap()
+    });
+    count += CONFIG_WARNING.find_iter(&out).count();
+    out = CONFIG_WARNING
+        .replace_all(&out, "${1}configuration entry omitted")
+        .into_owned();
 
-    let mut paths: Vec<&String> = secrets.repo_paths.iter().filter(|p| p.len() > 1).collect();
-    paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    for path in paths {
-        count += replace_all(&mut out, path, "‹repo›");
+    let mut path_matches = Vec::new();
+    for path in secrets.repo_paths.iter().filter(|p| p.len() > 1) {
+        for (start, matched) in out.match_indices(path.as_str()) {
+            path_matches.push((start, start + matched.len(), "‹repo›"));
+        }
     }
+    let (next, found) = replace_matches(&out, path_matches);
+    out = next;
+    count += found;
 
     if let Some(home) = secrets.home.as_deref().filter(|h| h.len() > 1) {
         let home = home.trim_end_matches('/');
         replace_all(&mut out, home, "~");
     }
 
+    // Collect ranges before replacing them: adjacent path components share
+    // separators, and configured words may also occur inside our markers.
+    let mut matches = Vec::new();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     if let Some(user) = secrets.user.as_deref().filter(|u| u.len() >= 3) {
-        let pattern =
-            Regex::new(&format!(r"/{}(/|\b)", regex::escape(user))).expect("user pattern");
-        let found = pattern.find_iter(&out).count();
-        if found > 0 {
-            out = pattern.replace_all(&out, "/‹user›$1").into_owned();
-            count += found;
+        let pattern = Regex::new(&format!(r"/({})", regex::escape(user))).expect("user pattern");
+        for capture in pattern.captures_iter(&out) {
+            let name = capture.get(1).unwrap();
+            if !out[name.end()..].starts_with(is_word) {
+                matches.push((name.start(), name.end(), "‹user›"));
+            }
         }
     }
 
-    let mut repos: Vec<&String> = secrets
+    let repos = secrets
         .repos
         .iter()
-        .filter(|r| r.contains('/') && !r.eq_ignore_ascii_case(REPO))
-        .collect();
-    repos.sort_by_key(|r| std::cmp::Reverse(r.len()));
-    for repo in repos {
-        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let start = if repo.starts_with(is_word) { r"\b" } else { "" };
-        let end = if repo.ends_with(is_word) { r"\b" } else { "" };
-        let pattern =
-            Regex::new(&format!("(?i){start}{}{end}", regex::escape(repo))).expect("repo pattern");
-        let found = pattern.find_iter(&out).count();
-        if found > 0 {
-            out = pattern.replace_all(&out, "‹repo›").into_owned();
-            count += found;
+        .filter(|v| v.contains('/') && !v.eq_ignore_ascii_case(REPO))
+        .map(|v| (v, false));
+    let metadata = secrets.metadata.iter().map(|v| {
+        let simple_name = v.chars().all(|c| is_word(c) || c == '-');
+        (v, simple_name)
+    });
+    let identifiers = secrets.identifiers.iter().map(|v| (v, true));
+    for (value, contextual) in repos
+        .chain(metadata)
+        .chain(identifiers)
+        .filter(|(v, _)| !v.is_empty())
+    {
+        let start = if value.starts_with(is_word) {
+            r"\b"
+        } else {
+            ""
+        };
+        let end = if value.ends_with(is_word) { r"\b" } else { "" };
+        let literal = Regex::new(&format!("(?i){start}{}{end}", regex::escape(value)))
+            .expect("configured value");
+        for found in literal.find_iter(&out) {
+            if !contextual || identifier_context(&out[..found.start()], &out[found.end()..]) {
+                matches.push((found.start(), found.end(), "‹repo›"));
+            }
         }
     }
+    let (out, found) = replace_matches(&out, matches);
+    (out, count + found)
+}
 
-    (out, count)
+/// Names such as "repo" and "Bitbucket" are private when they are a path
+/// component or a configuration value. The same words can occur in prose.
+fn identifier_context(before: &str, after: &str) -> bool {
+    let component = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if after.starts_with(['/', '\\']) && !before.ends_with(component) {
+        return true;
+    }
+    let table = "forge.providers.";
+    let in_table = before
+        .get(before.len().saturating_sub(table.len())..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(table));
+    if after.starts_with(component)
+        && !(after.starts_with('.') && (in_table || !after[1..].starts_with(component)))
+    {
+        return false;
+    }
+    if in_table || before.ends_with(['/', '\\', '@']) {
+        return true;
+    }
+
+    let lead = before.trim_end_matches([' ', '\t', '"', '\'', '`']);
+    let after_sep = lead.trim_end_matches(['=', ':']);
+    if after_sep.len() == lead.len() {
+        return false;
+    }
+    let label = after_sep.trim_end_matches([' ', '\t', '"', '\'', '`']);
+    let key = label
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    [
+        "forge",
+        "provider",
+        "owner",
+        "directory",
+        "dir",
+        "knowledge",
+        "host",
+        "user",
+        "username",
+        "basic_username",
+    ]
+    .iter()
+    .any(|name| key.eq_ignore_ascii_case(name))
 }
 
 /// Find credentials and addresses in the original text. One may contain part
@@ -557,17 +649,52 @@ pub(crate) fn redact_credentials_and_emails(text: &str, exact: &[String]) -> (St
                 .map(|m| (m.start(), m.end(), REDACTED)),
         );
     }
+    static URL_LOGIN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?i)\b[a-z][a-z0-9+.\-]*://([^/\s?#"'<>]+)@"#).unwrap()
+    });
+    for capture in URL_LOGIN.captures_iter(text) {
+        let login = capture.get(1).unwrap();
+        matches.push((login.start(), login.end(), REDACTED));
+    }
     for capture in header_pattern().captures_iter(text) {
-        let value = capture.get(2).expect("header value capture");
+        if let Some(bearer) = capture.name("bearer") {
+            let s = bearer.as_str();
+            if s.len() < 20 && s.bytes().all(|b| b.is_ascii_lowercase()) {
+                continue;
+            }
+            matches.push((bearer.start(), bearer.end(), REDACTED));
+            continue;
+        }
+        let value = capture
+            .name("header")
+            .or_else(|| capture.name("raw_line"))
+            .or_else(|| capture.name("raw_quoted"))
+            .expect("header value");
         matches.push((value.start(), value.end(), REDACTED));
     }
     for email in email_pattern().find_iter(text) {
         let lower = email.as_str().to_ascii_lowercase();
-        if !lower.ends_with("noreply.github.com") && !lower.starts_with("git@") {
+        let domain = lower.rsplit_once('@').map(|(_, domain)| domain);
+        if !matches!(
+            domain,
+            Some(
+                "noreply.github.com"
+                    | "users.noreply.github.com"
+                    | "users.noreply.gitlab.com"
+                    | "noreply.gitlab.com"
+                    | "noreply.bitbucket.org"
+                    | "users.noreply.bitbucket.org"
+            )
+        ) && !lower.starts_with("git@")
+        {
             matches.push((email.start(), email.end(), "‹email›"));
         }
     }
 
+    replace_matches(text, matches)
+}
+
+fn replace_matches(text: &str, mut matches: Vec<(usize, usize, &'static str)>) -> (String, usize) {
     // A previously prepared report can be submitted for another redaction pass.
     // A short configured secret may appear inside the placeholder itself.
     static MARKERS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -746,7 +873,7 @@ pub fn prompt(
         body.trim()
     };
     format!(
-        "Someone using Perch, a desktop app for GitHub pull requests with coding agents, is \
+        "Someone using Perch, a desktop app for code review with coding agents, is \
 reporting a {kind} to Perch's maintainers. Find out why it happened on this machine.\n\n\
 ## Their report\n\nTitle: {title}\n\n{body}\n\n\
 ## What Perch collected\n\n{summary}\n\n{diagnostics}\n\
@@ -823,8 +950,77 @@ mod tests {
     }
 
     #[test]
+    fn scrub_credentials_and_rejected_configuration_without_changing_product_names() {
+        let secrets = Secrets {
+            identifiers: vec!["github".into(), "team".into()],
+            ..Default::default()
+        };
+        let text = "GitHub reported BBDC-0123456789+still-secret==\nAuthorization: Bearer 123456789\nhttps://user:password@private.example/x\n[forge.providers.github] owner=team\nconfig.toml: private/repo names a rejected forge";
+        let (clean, count) = redact(text, &secrets);
+        assert!(count >= 5);
+        for word in [
+            "still-secret",
+            "user:password",
+            "private/repo",
+            "123456789",
+            "owner=team",
+            "providers.github",
+        ] {
+            assert!(!clean.contains(word));
+        }
+        assert!(clean.starts_with("GitHub reported"));
+        assert_eq!(redact(&clean, &secrets), (clean, 0));
+        let public = "Open GitHub at https://github.com";
+        assert_eq!(redact(public, &secrets), (public.to_owned(), 0));
+    }
+
+    #[test]
+    fn redact_adjacent_identifier_values_once_and_keep_ordinary_words() {
+        let secrets = Secrets {
+            identifiers: vec!["owner".into(), "repo".into(), "bitbucket".into()],
+            ..Default::default()
+        };
+        let original = "A repo owner can use Bitbucket at https://bitbucket.org.\n[forge.providers.repo.auth] basic_username = 'repo'\nowner=owner/owner/owner dir=repo/owner/other host=bitbucket https://bitbucket/ host: repo repo, ‹repo›";
+        let expected = "A repo owner can use Bitbucket at https://bitbucket.org.\n[forge.providers.‹repo›.auth] basic_username = '‹repo›'\nowner=‹repo›/‹repo›/‹repo› dir=‹repo›/‹repo›/other host=‹repo› https://‹repo›/ host: ‹repo› repo, ‹repo›";
+        assert_eq!(redact(original, &secrets), (expected.into(), 10));
+        assert_eq!(redact(expected, &secrets), (expected.into(), 0));
+    }
+
+    #[test]
+    fn credential_headers_preserve_scheme_structure_and_authorization_prose() {
+        for (original, expected) in [
+            (
+                "Authorization: Negotiate YQ==",
+                "Authorization: Negotiate ‹redacted›",
+            ),
+            ("Authorization: opaque", "Authorization: ‹redacted›"),
+            (
+                "Authorization: Basic Zg==",
+                "Authorization: Basic ‹redacted›",
+            ),
+            (
+                r#"{"Authorization": "Negotiate YQ==", "private-token": "alpha", "job-token":"b"}"#,
+                r#"{"Authorization": "Negotiate ‹redacted›", "private-token": "‹redacted›", "job-token":"‹redacted›"}"#,
+            ),
+            (
+                "private-token=secret JOB-TOKEN='j' Authorization: token ok",
+                "private-token=‹redacted› JOB-TOKEN='‹redacted›' Authorization: token ‹redacted›",
+            ),
+        ] {
+            let (clean, count) = redact(original, &Secrets::default());
+            assert!(count > 0);
+            assert_eq!(clean, expected);
+            assert_eq!(redact(&clean, &Secrets::default()), (clean, 0));
+        }
+        let ordinary = "This request requires authorization: see the docs. It needs authorization: authentication depends on the server.";
+        assert_eq!(redact(ordinary, &Secrets::default()), (ordinary.into(), 0));
+    }
+
+    #[test]
     fn redaction_replaces_and_counts_each_kind() {
         let secrets = Secrets {
+            metadata: Vec::new(),
+            identifiers: Vec::new(),
             exact: vec!["s3cret-value-123".into()],
             home: Some("/Users/alice".into()),
             user: Some("alice".into()),
@@ -833,6 +1029,8 @@ mod tests {
         };
         let text = "\
 token s3cret-value-123
+gl glpat_unchanged glpat-abcdefghijklmnopqrstuvwxyz
+bb ATATT012345678901234567890123
 gh ghp_abcdefghijklmnopqrstuvwxyz0123456789
 pat github_pat_11ABCDEFG0123456789_abcdefghijklmnop
 claude sk-ant-api03-abcdefghijklmnop
@@ -840,11 +1038,15 @@ Authorization: Bearer abcdef0123456789
 path /Users/alice/.perch/logs/perch.log
 root /Users/alice/Code/rocket/src
 other /private/tmp/alice/x
-mail alice@example.com and 123+alice@users.noreply.github.com
+mail alice@example.com and 123+alice@users.noreply.github.com 123-alice@users.noreply.gitlab.com 123@users.noreply.bitbucket.org
 remote git@github.com:acme/rocket.git
 repo ACME/rocket and perch-code/perch";
         let (out, count) = redact(text, &secrets);
         assert!(!out.contains("s3cret"), "{out}");
+        assert!(
+            !out.contains("glpat-") && !out.contains("ATATT0123"),
+            "{out}"
+        );
         assert!(!out.contains("ghp_"), "{out}");
         assert!(!out.contains("github_pat_"), "{out}");
         assert!(!out.contains("sk-ant-"), "{out}");
@@ -853,13 +1055,13 @@ repo ACME/rocket and perch-code/perch";
         assert!(out.contains("root ‹repo›/src"), "{out}");
         assert!(out.contains("other /private/tmp/‹user›/x"), "{out}");
         assert!(
-            out.contains("mail ‹email› and 123+alice@users.noreply.github.com"),
+            out.contains("mail ‹email› and 123+alice@users.noreply.github.com 123-alice@users.noreply.gitlab.com 123@users.noreply.bitbucket.org"),
             "{out}"
         );
         assert!(out.contains("git@github.com:‹repo›.git"), "{out}");
         assert!(out.contains("repo ‹repo› and perch-code/perch"), "{out}");
-        // token, ghp, pat, sk-ant, bearer, root path, user, email, two repos
-        assert_eq!(count, 10, "{out}");
+        // Seven credentials, root path, user, email, and two repositories.
+        assert_eq!(count, 12, "{out}");
     }
 
     #[test]
@@ -875,6 +1077,22 @@ repo ACME/rocket and perch-code/perch";
     }
 
     #[test]
+    fn forge_credentials_including_routing_suffixes_are_redacted_in_full() {
+        for secret in [
+            "BBDC-abcdefghijklmnopqrstuvwxyz",
+            "ATCTTabcdefghijklmnopqrstuvwxyz",
+            "glpat-abcdefghijklmnop.01.internal-routing",
+            "PRIVATE-TOKEN: opaque-secret",
+            "job-token: opaque-secret",
+        ] {
+            let (out, n) = redact(secret, &Secrets::default());
+            assert_eq!(n, 1);
+            assert!(out.ends_with(REDACTED));
+            assert!(!out.contains("routing"));
+        }
+    }
+
+    #[test]
     fn redacting_twice_finds_nothing_new() {
         let secrets = Secrets {
             exact: vec!["s3cret-value-123".into()],
@@ -882,6 +1100,8 @@ repo ACME/rocket and perch-code/perch";
             user: Some("alice".into()),
             repos: vec!["acme/rocket".into()],
             repo_paths: vec![],
+            metadata: Vec::new(),
+            identifiers: Vec::new(),
         };
         let (once, _) = redact(
             "a s3cret-value-123 b /Users/alice/x acme/rocket bob@x.io",
@@ -890,6 +1110,58 @@ repo ACME/rocket and perch-code/perch";
         let (twice, count) = redact(&once, &secrets);
         assert_eq!(once, twice);
         assert_eq!(count, 0, "{twice}");
+    }
+
+    #[test]
+    fn url_userinfo_headers_prose_and_short_repo_paths_are_safe_and_idempotent() {
+        let secrets = Secrets {
+            repo_paths: vec!["repo".into(), "red".into(), "~/Code/secret".into()],
+            identifiers: vec!["github".into(), "bitbucket".into(), "repo".into()],
+            ..Default::default()
+        };
+        let input = concat!(
+            "https://alice@corp.com:s3cr3t@bitbucket.org/team/app.git\n",
+            "https://user:p@ssword@gitlab.example/org/app.git\n",
+            "Authorization: opaque-crlf-token\r\n",
+            "foo authorization = \"quoted-raw-token\"\n",
+            r#"\"Authorization\": \"Bearer escaped-json-secret\""#,
+            "\n",
+            r#"\"private-token\": \"escaped-private-secret\""#,
+            "\n",
+            "GET /api/v4/projects?private_token=query-secret&job_token=job-secret&page=2\n",
+            "Bearer authentication failed on The forge GitHub and host Bitbucket\n",
+            "forge = \"github\" host: bitbucket path ~/Code/secret\n",
+        );
+        let (once, count) = redact(input, &secrets);
+        assert!(count > 0);
+        for leaked in [
+            "s3cr3t",
+            "alice@corp.com",
+            "p@ssword",
+            "ssword",
+            "opaque-crlf-token",
+            "quoted-raw-token",
+            "escaped-json-secret",
+            "escaped-private-secret",
+            "query-secret",
+            "job-secret",
+            "~/Code/secret",
+        ] {
+            assert!(!once.contains(leaked), "leaked {leaked:?} in:\n{once}");
+        }
+        assert!(
+            once.contains("Bearer authentication failed on The forge GitHub and host Bitbucket"),
+            "over-redacted prose:\n{once}"
+        );
+        assert!(
+            once.contains("forge = \"‹repo›\" host: ‹repo› path ‹repo›"),
+            "context identifiers should still redact:\n{once}"
+        );
+        assert!(once.contains("&page=2"), "kept non-secret query:\n{once}");
+        assert!(!once.contains("‹‹"), "corrupted marker:\n{once}");
+        let (twice, second_count) = redact(&once, &secrets);
+        assert_eq!(once, twice);
+        assert_eq!(second_count, 0, "not idempotent:\n{twice}");
     }
 
     #[test]

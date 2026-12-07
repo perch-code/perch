@@ -2,7 +2,7 @@
 //! and then, download and unpack it when it's newer, and swap it in when
 //! the reader restarts.
 //!
-//! The app's own engine does this with the reader's token. An app whose
+//! The app's own engine uses a github.com token when available. An app whose
 //! engine is on a host does it itself, with no token (the repository is
 //! public), since the host's engine has no app of this Mac's to replace
 //! (`wire::remote`). The host's engine updates nothing: the app installs
@@ -36,7 +36,10 @@ const TICK: Duration = Duration::from_secs(15 * 60);
 pub(crate) enum Releases {
     /// Through the engine's GitHub client, with the reader's token, which
     /// may not be there yet: the app's own engine.
-    Token(Arc<dyn Fn() -> Option<Arc<dyn perch_forge::Forge>> + Send + Sync>),
+    Token {
+        current: Arc<dyn Fn() -> Option<Arc<dyn perch_forge::Forge>> + Send + Sync>,
+        latest: String,
+    },
     /// With no token, `latest` answering with the release: the app whose
     /// engine is on a host, which holds the token.
     Anonymous { latest: String },
@@ -46,9 +49,10 @@ impl Releases {
     /// With the token `ctx` has when it looks.
     fn of(ctx: &Ctx) -> Releases {
         let ctx = ctx.clone();
-        Releases::Token(Arc::new(move || {
-            ctx.forge_for_repo(&REPO_KEY).map(|(forge, _)| forge)
-        }))
+        Releases::Token {
+            current: Arc::new(move || ctx.forge_for_repo(&REPO_KEY).map(|(forge, _)| forge)),
+            latest: perch_http::releases::PERCH_LATEST.to_owned(),
+        }
     }
 
     /// Perch's own repository, with no token.
@@ -58,57 +62,71 @@ impl Releases {
         }
     }
 
-    /// The latest release. No token is an error, not an answer: it says
-    /// nothing of what was downloaded before.
-    async fn latest(&self) -> Result<Option<Release>, String> {
-        match self {
-            Releases::Token(github) => {
-                let Some(github) = github() else {
-                    return Err("there's no GitHub token to ask with".into());
-                };
-                github
-                    .releases()
-                    .ok_or("repository account does not support releases")?
-                    .latest(&REPO_KEY)
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-            Releases::Anonymous { latest } => perch_http::releases::latest(latest)
-                .await
-                .map_err(|e| e.to_string()),
+    /// Re-evaluate credentials for each update so login and logout take effect.
+    async fn authenticated(&self) -> Option<Arc<dyn perch_forge::Forge>> {
+        let Releases::Token { current, .. } = self else {
+            return None;
+        };
+        let forge = current()?;
+        if !perch_forge::web::is_public_github(forge.kind(), forge.host()) {
+            return None;
         }
+        forge.git_http_credentials().await.ok()?.token?;
+        Some(forge)
     }
 
-    /// `asset`, whole: anything short of the size the release lists is an
-    /// error, so a dropped connection never passes for the file.
-    async fn download(&self, asset: &ReleaseAsset) -> Result<Vec<u8>, String> {
-        match self {
-            Releases::Token(github) => {
-                let Some(github) = github() else {
-                    return Err("there's no GitHub token to ask with".into());
-                };
-                github
-                    .releases()
-                    .ok_or("repository account does not support releases")?
-                    .download(&REPO_KEY, asset)
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-            Releases::Anonymous { .. } => {
-                let bytes = perch_http::releases::download(&asset.browser_download_url, asset.size)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if bytes.len() as u64 != asset.size {
-                    return Err(format!(
-                        "{} came to {} bytes, not the {} its release lists",
-                        asset.name,
-                        bytes.len(),
-                        asset.size
-                    ));
-                }
-                Ok(bytes)
+    async fn latest(&self) -> Result<Option<Release>, String> {
+        if let Some(forge) = self.authenticated().await {
+            match forge
+                .releases()
+                .ok_or("repository account does not support releases")?
+                .latest(&REPO_KEY)
+                .await
+            {
+                Err(
+                    perch_forge::ForgeError::Unauthorized { .. }
+                    | perch_forge::ForgeError::Forbidden(_)
+                    | perch_forge::ForgeError::AccessExpired { .. },
+                ) => {}
+                result => return result.map_err(|e| e.to_string()),
             }
         }
+        let latest = match self {
+            Releases::Anonymous { latest } | Releases::Token { latest, .. } => latest,
+        };
+        perch_http::releases::latest(latest)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn download(&self, asset: &ReleaseAsset) -> Result<Vec<u8>, String> {
+        if let Some(forge) = self.authenticated().await {
+            match forge
+                .releases()
+                .ok_or("repository account does not support releases")?
+                .download(&REPO_KEY, asset)
+                .await
+            {
+                Err(
+                    perch_forge::ForgeError::Unauthorized { .. }
+                    | perch_forge::ForgeError::Forbidden(_)
+                    | perch_forge::ForgeError::AccessExpired { .. },
+                ) => {}
+                result => return result.map_err(|e| e.to_string()),
+            }
+        }
+        let bytes = perch_http::releases::download(&asset.browser_download_url, asset.size)
+            .await
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != asset.size {
+            return Err(format!(
+                "{} came to {} bytes, not the {} its release lists",
+                asset.name,
+                bytes.len(),
+                asset.size
+            ));
+        }
+        Ok(bytes)
     }
 }
 
@@ -317,6 +335,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoked_credentials_fall_back_to_anonymous_release_and_asset_reads() {
+        let (api, authenticated) = serve_by_method(|_, _, headers| {
+            assert!(headers
+                .iter()
+                .any(|h| h.to_ascii_lowercase().starts_with("authorization:")));
+            ("401 Unauthorized", "{}".into())
+        });
+        let (public, anonymous) = serve_by_method(|_, path, headers| {
+            assert!(!headers
+                .iter()
+                .any(|h| h.to_ascii_lowercase().starts_with("authorization:")));
+            match path {
+                "/latest" => (
+                    "200 OK",
+                    r#"{"tag_name":"v9.9.9","html_url":"release","assets":[]}"#.into(),
+                ),
+                "/file" => ("200 OK", "abc".into()),
+                _ => ("404 Not Found", String::new()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx(dir.path(), &api, &[]);
+        let Releases::Token { current, .. } = Releases::of(&ctx) else {
+            unreachable!()
+        };
+        let releases = Releases::Token {
+            current,
+            latest: format!("{public}/latest"),
+        };
+        assert_eq!(releases.latest().await.unwrap().unwrap().tag_name, "v9.9.9");
+        let asset = ReleaseAsset {
+            id: 7,
+            name: "perch".into(),
+            size: 3,
+            url: format!("{api}/repos/perch-code/perch/releases/assets/7"),
+            browser_download_url: format!("{public}/file"),
+        };
+        assert_eq!(releases.download(&asset).await.unwrap(), b"abc");
+        assert_eq!(authenticated.lock().unwrap().len(), 2);
+        assert_eq!(anonymous.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn the_apps_own_engine_asks_with_the_token_and_updates_its_app() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, received) = ctx(dir.path(), &nowhere(), &[]);
@@ -324,9 +385,7 @@ mod tests {
         ctx.set_test_public_auth(crate::backend::TestPublicAuth::None);
         ctx.forges.write().unwrap().registry = Arc::new(perch_forge::ForgeRegistry::new());
 
-        // Only the token's way of asking needs one.
-        let asked = fetch(&Releases::of(&ctx), |_| {}).await;
-        assert_eq!(asked.err().unwrap(), "there's no GitHub token to ask with");
+        assert!(Releases::of(&ctx).authenticated().await.is_none());
 
         // A test runs from no app, so the engine says so, as ever.
         check_in(&ctx).await;

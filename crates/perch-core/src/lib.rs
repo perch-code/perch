@@ -59,9 +59,9 @@ pub use discussion::{
 pub use history::{HistoryPage, HistoryStream, HistorySubject};
 pub use id::{
     parse_user_repo_input, ChangeRefError, ChangeRefSpec, CommentKind, CommentRef, DiffRefs,
-    ForgeDescriptor, ForgeId, ForgeIdError, ForgeKind, GitProtocol, HostSpec, RemoteHandle,
-    RemoteId, RepoInputError, RepoKey, RepoKeyError, SubjectKey, ThreadRef, GITHUB_COM, GITLAB_COM,
-    LOCAL_HOST,
+    ForgeDescriptor, ForgeId, ForgeIdError, ForgeKind, GitProtocol, HostSpec, MentionSyntax,
+    RemoteHandle, RemoteId, RepoInputError, RepoKey, RepoKeyError, SubjectKey, ThreadRef,
+    GITHUB_COM, GITLAB_COM, LOCAL_HOST,
 };
 pub use items::{
     Checkout as ItemCheckout, Diverged, Divergence, Issue, IssueCloseReason, IssueRights, Item,

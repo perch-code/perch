@@ -44,6 +44,47 @@ async fn reads_private_nested_project_and_both_conversations() {
     let pull = forge.fetch_change_request(&mr).await.unwrap();
     assert_eq!(pull.head_ref, "perch-feature");
     assert_eq!(pull.base_ref, "main");
+    assert!(pull.changed_files > 0 && pull.additions > 0);
+    let people = forge
+        .participants()
+        .unwrap()
+        .fetch_participants(&[
+            (mr.repo.clone(), mr.kind, mr.number),
+            (issue.repo.clone(), issue.kind, issue.number),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(people.len(), 2);
+    assert_ne!(people[0].0, people[1].0);
+    assert!(people.iter().all(|(_, users)| !users.is_empty()));
+    use perch_forge::preview::{Preview, Target};
+    let blob = Target::Blob {
+        repo: mr.repo.clone(),
+        rev: pull.head_sha.clone(),
+        path: "perch.txt".into(),
+        line: Some(1),
+        end_line: None,
+    };
+    assert!(
+        matches!(forge.link_preview(&blob).await.unwrap(), Some(Preview::Blob { lines, .. }) if lines == ["read contract"])
+    );
+    let commit = Target::Commit {
+        repo: mr.repo.clone(),
+        sha: pull.head_sha.clone(),
+    };
+    assert!(
+        matches!(forge.link_preview(&commit).await.unwrap(), Some(Preview::Commit { sha, .. }) if sha == pull.head_sha)
+    );
+    let repository = Target::Repository {
+        repo: mr.repo.clone(),
+    };
+    assert!(matches!(
+        forge.link_preview(&repository).await.unwrap(),
+        Some(Preview::Repository {
+            is_private: true,
+            ..
+        })
+    ));
     let base = env::var("GITLAB_TEST_URL").unwrap();
     let mut media_url = Url::parse(base.trim_end_matches('/')).unwrap();
     media_url
@@ -702,7 +743,7 @@ async fn lifecycle_creates_files_and_merges_a_disposable_fork_mr() {
             .find_change_for_branch(&repo, &fork, branch, None)
             .await
             .unwrap(),
-        Conditional::Changed { value: None, .. }
+        Conditional::Changed { value: Some(pr), .. } if pr.number == key.number && pr.merged
     ));
     forge
         .set_change_state(
@@ -850,14 +891,24 @@ async fn browse_and_todos_honor_repositories_mentions_cursors_and_stable_targets
             let Conditional::Changed { value, .. } = poll.threads else {
                 panic!("initial poll")
             };
-            if let Some(row) = value.into_iter().find(|row| row.id == id) {
-                break row;
+            // GitLab enqueues the description and note mentions independently.
+            // Wait for both To-Dos before dismissing their shared inbox row.
+            if poll
+                .legacy_ids
+                .values()
+                .filter(|group| *group == &id)
+                .count()
+                >= 2
+            {
+                if let Some(row) = value.into_iter().find(|row| row.id == id) {
+                    break row;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     })
     .await
-    .expect("mentioned issue has a To-Do");
+    .expect("both fixture mentions have produced To-Dos for the issue");
     assert_eq!(group.number_hint(), Some(issue.number));
     assert!(!group.subject_snapshot.unwrap().author_login.is_empty());
     let mentions = reviewer.browse(&query, None).await.unwrap();

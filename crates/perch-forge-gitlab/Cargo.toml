@@ -9,6 +9,7 @@ license.workspace = true
 perch-core = { path = "../perch-core" }
 perch-forge = { path = "../perch-forge" }
 base64 = "0.22"
+futures-util = "0.3"
 http = "1"
 ring = "0.17"
 jiff.workspace = true

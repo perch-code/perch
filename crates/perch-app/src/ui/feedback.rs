@@ -341,8 +341,7 @@ fn redact_here(
         exact: vec![host.to_string()],
         home: Some(home.display().to_string()),
         user,
-        repos: Vec::new(),
-        repo_paths: Vec::new(),
+        ..Default::default()
     };
     let clean = |text: &mut String| *text = crate::feedback::redact(text, &secrets).0;
     for problem in request.problems.iter_mut().chain(request.seed.as_mut()) {

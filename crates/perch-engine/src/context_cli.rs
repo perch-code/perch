@@ -66,7 +66,7 @@ your drafts not yet posted. INDEX.md lists every entry and its file.
 pub fn main(args: &[String], drivers: &perch_forge::ForgeDriverRegistry) -> u8 {
     let config = perch_core::Config::load_with(drivers);
     let (registry, _) = crate::forges::build_registry(&config, drivers);
-    let args = match parse_args_with(args, &registry) {
+    let args = match parse_args_with(args, &registry, &config) {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
             println!("{USAGE}");
@@ -112,17 +112,23 @@ enum Parsed {
 
 /// A pull request or issue named on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Target {
-    repo: RepoKey,
-    number: u64,
+pub struct Target {
+    pub repo: RepoKey,
+    pub number: u64,
     /// A pull request when its link said so; `None` for `owner/repo#N`
     /// and an issue's link, which GitHub gives pull requests too.
-    kind: Option<SubjectKind>,
+    pub kind: Option<SubjectKind>,
 }
 
 impl Target {
-    fn label(&self) -> String {
-        format!("{}#{}", self.repo.display_name(), self.number)
+    fn label(&self, forge: Option<perch_core::ForgeKind>) -> String {
+        format!(
+            "{}{}",
+            self.repo.display_name(),
+            self.kind
+                .unwrap_or(SubjectKind::Issue)
+                .reference(forge, self.number)
+        )
     }
 }
 
@@ -130,11 +136,12 @@ impl Target {
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let drivers = perch_forges::default_drivers();
     let (registry, _) = crate::forges::build_registry(&perch_core::Config::default(), &drivers);
-    parse_args_with(args, &registry)
+    parse_args_with(args, &registry, &perch_core::Config::default())
 }
 fn parse_args_with(
     args: &[String],
     registry: &perch_forge::ForgeRegistry,
+    config: &perch_core::Config,
 ) -> Result<Parsed, String> {
     let mut parsed = Args::default();
     let mut positional: Vec<&str> = Vec::new();
@@ -171,11 +178,24 @@ fn parse_args_with(
         }
     }
     for arg in positional {
-        if let Some(target) = parse_target_with(arg, registry) {
+        let checkout = arg
+            .contains('!')
+            .then(|| {
+                let dir = parsed.dir.as_deref().unwrap_or(Path::new("."));
+                let remotes = perch_git::scan::parse_remotes(
+                    &git(dir, &["remote", "-v"]).unwrap_or_default(),
+                );
+                perch_git::forge_remote_with(&remotes, |url| {
+                    crate::repos::remote_key(registry, url)
+                })
+                .map(|(_, key)| key)
+            })
+            .flatten();
+        if let Some(target) = parse_target_configured(arg, registry, config, checkout.as_ref())? {
             set(&mut parsed.target, target, "an item")?;
-        } else if arg.contains('#') && !Path::new(arg).exists() {
+        } else if arg.contains(['#', '!']) && !Path::new(arg).exists() {
             return Err(format!(
-                "{arg} is neither owner/repo#N nor a path; name an item as owner/repo#N"
+                "{arg} is neither owner/repo#N nor a path; use owner/repo#N or group/project!N"
             ));
         } else {
             set(&mut parsed.filter, arg.to_string(), "a path")?;
@@ -226,7 +246,82 @@ fn registry_host_specs(registry: &perch_forge::ForgeRegistry) -> Vec<perch_core:
     specs
 }
 
-fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option<Target> {
+/// Resolve hostless MR references against the checkout and declared routes
+/// before considering a public account discovered by a credential helper.
+pub fn parse_target_configured(
+    arg: &str,
+    registry: &perch_forge::ForgeRegistry,
+    config: &perch_core::Config,
+    checkout: Option<&RepoKey>,
+) -> Result<Option<Target>, String> {
+    let arg = arg.trim();
+    if let Some((path, number)) = arg.rsplit_once('!') {
+        let first = path.split('/').next().unwrap_or("");
+        let slash_count = path.matches('/').count();
+        if !first.is_empty()
+            && slash_count >= 1
+            && !first.contains([':', '['])
+            && !registry
+                .iter()
+                .any(|f| f.host().eq_ignore_ascii_case(first))
+            && number.parse::<u64>().ok().is_some_and(|n| n > 0)
+        {
+            let lab = |key: &RepoKey| {
+                registry
+                    .for_repo(key)
+                    .is_some_and(|f| f.kind().descriptor().change_request_sigil == "!")
+            };
+            let declared = config.declared();
+            let checkout = checkout.filter(|r| lab(r));
+            let mut hosts: Vec<_> = declared
+                .iter()
+                .filter(|r| r.path().eq_ignore_ascii_case(path) && lab(r))
+                .map(RepoKey::host)
+                .collect();
+            if let Some(current) = checkout.filter(|r| r.path().eq_ignore_ascii_case(path)) {
+                hosts = vec![current.host()];
+            } else if hosts.is_empty() {
+                // An undeclared dotted prefix with enough segments for a host
+                // and repo could name an unrelated server.
+                if slash_count >= 2 && first.contains('.') {
+                    return Ok(None);
+                }
+                if let Some(current) = checkout {
+                    hosts.push(current.host());
+                } else {
+                    hosts.extend(
+                        config
+                            .forge
+                            .providers
+                            .iter()
+                            .filter(|(id, p)| {
+                                p.connection.kind.descriptor().change_request_sigil == "!"
+                                    && registry.iter().any(|f| {
+                                        f.id().as_str() == id.as_str()
+                                            && f.kind().descriptor().change_request_sigil == "!"
+                                    })
+                            })
+                            .map(|(_, p)| p.connection.host.as_str()),
+                    );
+                }
+            }
+            hosts.sort_unstable();
+            hosts.dedup();
+            match hosts.as_slice() {
+                [host] => return Ok(parse_target_with(&format!("{host}/{arg}"), registry)),
+                [] => {}
+                _ => {
+                    return Err(format!(
+                        "More than one GitLab host matches {path}. Include the host in host/{arg}."
+                    ))
+                }
+            }
+        }
+    }
+    Ok(parse_target_with(arg, registry))
+}
+
+pub fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option<Target> {
     if let Some((forge, link)) = registry.parse_web_url(arg) {
         let kind = if forge.kind().descriptor().shared_issue_pr_numbers
             && link.subject.kind == SubjectKind::Issue
@@ -279,7 +374,48 @@ fn parse_target_with(arg: &str, registry: &perch_forge::ForgeRegistry) -> Option
         (r, n, None)
     };
     let specs = registry_host_specs(registry);
-    let repo = perch_core::parse_user_repo_input(repo, &specs).ok()?;
+    let repo = if kind == Some(SubjectKind::PullRequest) {
+        let first = repo.split('/').next()?;
+        if specs
+            .iter()
+            .any(|spec| spec.host.eq_ignore_ascii_case(first))
+        {
+            let key = perch_core::parse_user_repo_input(repo, &specs).ok()?;
+            (registry
+                .for_repo(&key)?
+                .kind()
+                .descriptor()
+                .change_request_sigil
+                == "!")
+                .then_some(key)?
+        } else {
+            let slash_count = repo.matches('/').count();
+            if first.contains([':', '[']) || (slash_count >= 2 && first.contains('.')) {
+                return None;
+            }
+            let mut hosts: Vec<_> = registry
+                .iter()
+                .filter(|f| f.kind().descriptor().change_request_sigil == "!")
+                .map(|f| f.host())
+                .collect();
+            hosts.sort_unstable();
+            hosts.dedup();
+            if hosts.len() > 1
+                && registry.summaries().iter().any(|s| {
+                    s.host == perch_core::GITLAB_COM
+                        && matches!(s.auth_status, perch_forge::ForgeAuthStatus::Unconfigured)
+                })
+            {
+                hosts.retain(|host| *host != perch_core::GITLAB_COM);
+            }
+            let [host] = hosts.as_slice() else {
+                return None;
+            };
+            RepoKey::new(host, repo).ok()?
+        }
+    } else {
+        perch_core::parse_user_repo_input(repo, &specs).ok()?
+    };
     let kind = kind.or_else(|| {
         registry
             .for_repo(&repo)
@@ -692,6 +828,7 @@ impl PrivateThread {
 /// Everything the files are made from.
 #[derive(Debug, Default)]
 pub(crate) struct Gathered {
+    forge_kind: Option<perch_core::ForgeKind>,
     item: Option<Item>,
     /// The item's subject, or what `--fetch` read when Perch has no item.
     subject: Option<Subject>,
@@ -765,10 +902,26 @@ fn run(
 
     // The item and what Perch has of it, from one snapshot: a review
     // the engine records meanwhile is all there or not there at all.
+    let target_label = args
+        .target
+        .as_ref()
+        .map(|target| {
+            let forge = registry
+                .for_repo(&target.repo)
+                .map(|forge| forge.kind())
+                .or_else(|| {
+                    config
+                        .forge_for_repo(&target.repo)
+                        .map(|p| p.connection.kind)
+                });
+            target.label(forge)
+        })
+        .unwrap_or_default();
     let found = match &cache {
         Some(cache) => cache
             .read_snapshot(|cache| {
-                let (item, elsewhere) = lookup(Some(cache), args, here.as_ref(), &dir, &db)?;
+                let (item, elsewhere) =
+                    lookup(Some(cache), args, here.as_ref(), &dir, &db, &target_label)?;
                 let gathered = match &item {
                     Some(item) => {
                         let kind = registry.for_repo(&item.repo).map(|f| f.kind()).or_else(|| {
@@ -782,7 +935,7 @@ fn run(
             })
             .map_err(|e| format!("{}: {e}", db.display()))??,
         None => {
-            let (item, elsewhere) = lookup(None, args, here.as_ref(), &dir, &db)?;
+            let (item, elsewhere) = lookup(None, args, here.as_ref(), &dir, &db, &target_label)?;
             (item, elsewhere, Gathered::default())
         }
     };
@@ -800,20 +953,21 @@ fn run(
     };
 
     if args.fetch {
-        let target =
-            match (&args.target, &gathered.subject) {
-                (Some(target), _) => target.clone(),
-                (None, Some(subject)) => Target {
-                    repo: subject.repo().clone(),
-                    number: subject.number(),
-                    kind: Some(subject.kind()),
-                },
-                (None, None) => return Err(
-                    "this branch has no pull request or issue in Perch, so there is nothing to \
+        let target = match (&args.target, &gathered.subject) {
+            (Some(target), _) => target.clone(),
+            (None, Some(subject)) => Target {
+                repo: subject.repo().clone(),
+                number: subject.number(),
+                kind: Some(subject.kind()),
+            },
+            (None, None) => {
+                return Err(
+                    "this branch has no review or issue in Perch, so there is nothing to \
                      fetch; leave out --fetch for what Perch has"
                         .into(),
-                ),
-            };
+                )
+            }
+        };
         let item_id = item.as_ref().map_or("fetched", |item| item.id.as_str());
         let (subject, discussion, checks) = fetch(config, registry, &target)?;
         let kind = registry
@@ -824,6 +978,7 @@ fn run(
                     .forge_for_repo(subject.repo())
                     .map(|p| p.connection.kind)
             });
+        gathered.forge_kind = kind;
         gathered.discussion = Some(archive_of(
             item_id,
             &subject,
@@ -897,6 +1052,7 @@ fn lookup(
     here: Option<&Live>,
     dir: &Path,
     db: &Path,
+    target: &str,
 ) -> Result<(Option<Item>, bool), String> {
     let (item, elsewhere) = match (&args.target, cache, here) {
         (Some(target), Some(cache), _) => (item_for_target(cache, target)?, false),
@@ -936,7 +1092,6 @@ fn lookup(
         },
     };
     if item.is_none() && !args.fetch {
-        let target = args.target.as_ref().map(Target::label).unwrap_or_default();
         return Err(format!(
             "Perch has no item for {target}. Use --fetch to read it from its forge."
         ));
@@ -969,6 +1124,7 @@ pub(crate) fn gather_history(
     forge_kind: Option<perch_core::ForgeKind>,
 ) -> Gathered {
     Gathered {
+        forge_kind,
         discussion: Some(archive_of(id, &subject, discussion, None, forge_kind)),
         subject_url,
         subject: Some(subject),
@@ -983,6 +1139,7 @@ fn gather_item(
     forge_kind: Option<perch_core::ForgeKind>,
 ) -> Result<Gathered, perch_cache::CacheError> {
     let mut gathered = Gathered {
+        forge_kind,
         item: Some(item.clone()),
         subject: item.subject.clone(),
         ..Gathered::default()
@@ -1158,7 +1315,11 @@ fn fetch(
     runtime.block_on(async {
         let subject = |kind| perch_core::SubjectKey::new(target.repo.clone(), kind, target.number);
         let failed = |e: perch_forge::ForgeError| {
-            format!("could not read {} from {}: {e}", target.label(), forge.id())
+            format!(
+                "could not read {} from {}: {e}",
+                target.label(Some(forge.kind())),
+                forge.id()
+            )
         };
         if target.kind != Some(SubjectKind::Issue) {
             let key = subject(SubjectKind::PullRequest);
@@ -1172,7 +1333,8 @@ fn fetch(
                     };
                     return Ok((Subject::PullRequest(pr), discussion, checks));
                 }
-                Err(perch_forge::ForgeError::NotFound(_)) if target.kind.is_none() => {}
+                Err(perch_forge::ForgeError::NotFound(_))
+                    if target.kind.is_none() && forge.issues().is_some() => {}
                 Err(e) => return Err(failed(e)),
             }
         }
@@ -1183,9 +1345,12 @@ fn fetch(
             .fetch_issue_view(&subject(SubjectKind::Issue))
             .await
             .map_err(failed)?;
-        let discussion = view
-            .discussion
-            .ok_or_else(|| format!("could not read the discussion of {}", target.label()))?;
+        let discussion = view.discussion.ok_or_else(|| {
+            format!(
+                "could not read the discussion of {}",
+                target.label(Some(forge.kind()))
+            )
+        })?;
         Ok((Subject::Issue(view.issue), discussion, None))
     })
 }
@@ -1274,7 +1439,10 @@ pub(crate) fn render(gathered: &Gathered, mode: Mode<'_>) -> BTreeMap<String, St
         let checks = &gathered.checks_without_discussion;
         writeln!(index, "\n# On {source}\n\n## Other files\n").unwrap();
         writeln!(index, "- checks.md: {}", files::checks_summary(checks)).unwrap();
-        out.insert("checks.md".to_string(), files::render_checks(checks));
+        out.insert(
+            "checks.md".to_string(),
+            files::render_checks_for(checks, gathered.forge_kind),
+        );
     }
 
     if gathered.item.is_some() {
@@ -1355,9 +1523,13 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
             };
             writeln!(
                 out,
-                "- Pull request: {}#{} · {state}{decision} · `{}` into `{}` · head `{}` · {}",
+                "- {}: {}{} · {state}{decision} · `{}` into `{}` · head `{}` · {}",
+                gathered
+                    .forge_kind
+                    .unwrap_or_else(perch_core::ForgeKind::local)
+                    .change_request_title(),
                 text_line(pr.repo.display_name()),
-                pr.number,
+                SubjectKind::PullRequest.reference(gathered.forge_kind, pr.number),
                 text_line(&pr.head_ref),
                 text_line(&pr.base_ref),
                 short(&pr.head_sha),
@@ -1385,7 +1557,11 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
         }
         None => writeln!(
             out,
-            "- No pull request or issue: a branch with nothing on {source} for Perch to show"
+            "- No {} or issue: a branch with nothing on {source} for Perch to show",
+            gathered
+                .forge_kind
+                .unwrap_or_else(perch_core::ForgeKind::local)
+                .change_request_name()
         )
         .unwrap(),
     }
@@ -1394,7 +1570,16 @@ fn header(gathered: &Gathered, mode: Mode<'_>) -> String {
         .as_ref()
         .map_or(&gathered.checks_without_discussion, |d| &d.checks);
     if !checks.is_empty() {
-        writeln!(out, "- Checks: {}", files::checks_summary(checks)).unwrap();
+        writeln!(
+            out,
+            "- {}: {}",
+            gathered
+                .forge_kind
+                .unwrap_or_else(perch_core::ForgeKind::local)
+                .checks_label(),
+            files::checks_summary(checks)
+        )
+        .unwrap();
     }
     let worktree = if archive {
         gathered
@@ -1475,7 +1660,15 @@ fn worktree_line(gathered: &Gathered) -> Option<String> {
         .filter(|pr| pr.is_open() && !pr.merged);
     if let (Some(pr), Some(head)) = (pr.filter(|pr| !pr.head_sha.is_empty()), &live.head) {
         if *head == pr.head_sha {
-            line.push_str("; the pull request's head");
+            write!(
+                line,
+                "; the {}'s head",
+                gathered
+                    .forge_kind
+                    .unwrap_or_else(perch_core::ForgeKind::local)
+                    .change_request_name()
+            )
+            .unwrap();
         } else {
             // Perch's count, when it was taken for these two heads.
             let counted = gathered
@@ -1494,7 +1687,11 @@ fn worktree_line(gathered: &Gathered) -> Option<String> {
                 Some(diverged) => write!(line, "; {}", diverged.label()).unwrap(),
                 None => write!(
                     line,
-                    "; not the pull request's head, `{}`",
+                    "; not the {}'s head, `{}`",
+                    gathered
+                        .forge_kind
+                        .unwrap_or_else(perch_core::ForgeKind::local)
+                        .change_request_name(),
                     short(&pr.head_sha)
                 )
                 .unwrap(),
@@ -1902,6 +2099,83 @@ mod tests {
     }
 
     #[test]
+    fn hostless_merge_requests_prefer_declared_and_checkout_routes_over_ambient_gitlab() {
+        let config = perch_core::Config::parse(
+            r#"
+            [forge.providers.work]
+            kind = "gitlab"
+            host = "work.example"
+            [forge.providers.other]
+            kind = "gitlab"
+            host = "other.example"
+            [[repo]]
+            forge = "work"
+            path = "team/a"
+            [[repo]]
+            forge = "work"
+            path = "my.group/sub/project"
+        "#,
+        )
+        .unwrap();
+        let drivers = perch_forges::default_drivers();
+        let (mut registry, mut summaries) = crate::forges::build_registry(&config, &drivers);
+        let public = summaries
+            .iter_mut()
+            .find(|s| s.host == "gitlab.com")
+            .unwrap();
+        public.auth_status = perch_forge::ForgeAuthStatus::Connected {
+            viewer: Some("reader".into()),
+        };
+        registry.set_summaries(summaries);
+        let other = RepoKey::new("other.example", "team/b").unwrap();
+        let resolve = |spec, checkout| parse_target_configured(spec, &registry, &config, checkout);
+        assert_eq!(
+            resolve("team/a!1", None).unwrap().unwrap().repo.host(),
+            "work.example"
+        );
+        assert_eq!(
+            resolve("team/a!1", Some(&other))
+                .unwrap()
+                .unwrap()
+                .repo
+                .host(),
+            "work.example"
+        );
+        assert_eq!(
+            resolve("team/b!1", Some(&other)).unwrap().unwrap().repo,
+            other
+        );
+        assert_eq!(
+            resolve("my.group/project!5", Some(&other))
+                .unwrap()
+                .unwrap()
+                .repo,
+            RepoKey::new("other.example", "my.group/project").unwrap()
+        );
+        assert_eq!(
+            resolve("my.group/sub/project!5", None)
+                .unwrap()
+                .unwrap()
+                .repo,
+            RepoKey::new("work.example", "my.group/sub/project").unwrap()
+        );
+        assert!(resolve("unknown.example/sub/project!5", Some(&other))
+            .unwrap()
+            .is_none());
+        assert!(resolve("team/b!1", None)
+            .unwrap_err()
+            .contains("Include the host"));
+        assert_eq!(
+            resolve("gitlab.com/team/a!1", None)
+                .unwrap()
+                .unwrap()
+                .repo
+                .host(),
+            "gitlab.com"
+        );
+    }
+
+    #[test]
     fn mounted_gitlab_targets_and_tracking_refs_preserve_subgroup_and_subject_kind() {
         let config=perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='code.example:8443'\nweb_base_path='/tools/lab'").unwrap();
         let drivers = perch_forges::default_drivers();
@@ -1916,6 +2190,7 @@ mod tests {
             ),
             (format!("{repo}#7"), SubjectKind::Issue),
             (format!("{repo}!7"), SubjectKind::PullRequest),
+            ("Team/Group/Project!7".to_string(), SubjectKind::PullRequest),
         ] {
             assert_eq!(
                 parse_target_with(&input, &registry),
@@ -1983,14 +2258,20 @@ mod tests {
         assert_eq!(parse_target("a/b#0"), None);
         assert_eq!(parse_target("src/lib.rs"), None);
         assert_eq!(parse_target("a/b/c#1"), None);
-        assert_eq!(parse_target("org/sub/repo!42"), None);
+        assert_eq!(
+            parse_target("org/sub/repo!42"),
+            parse_target("gitlab.com/org/sub/repo!42")
+        );
         let gitlab_config =
             perch_core::Config::parse("[forge.providers.lab]\nkind='gitlab'\nhost='gitlab.com'")
                 .unwrap();
         let drivers = perch_forges::default_drivers();
         let (gitlab_registry, _) = crate::forges::build_registry(&gitlab_config, &drivers);
         assert_eq!(parse_target_with("a/b/c#1", &gitlab_registry), None);
-        assert_eq!(parse_target_with("org/sub/repo!42", &gitlab_registry), None);
+        assert_eq!(
+            parse_target_with("org/sub/repo!42", &gitlab_registry),
+            parse_target_with("gitlab.com/org/sub/repo!42", &gitlab_registry)
+        );
         assert_eq!(
             parse_target_with("gitlab.com/a/b/c#1", &gitlab_registry),
             Some(Target {

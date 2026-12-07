@@ -146,7 +146,7 @@ impl GitLabForge {
             })
     }
 
-    pub(super) async fn find_open(
+    pub(super) async fn find_branch_change(
         &self,
         repo: &RepoKey,
         head_repo: &RepoKey,
@@ -160,16 +160,40 @@ impl GitLabForge {
             &format!("/merge_requests?state=opened&source_branch={branch}"),
         )?;
         let url = url.as_str();
+        let branch = branch.as_str();
         self.conditional_read(previous, |validator| async move {
             let source: ProjectId = self
                 .http
                 .get_json(&self.project_url(head_repo, "")?)
                 .await?;
-            let changes: Vec<GitLabMergeRequest> = self.all_pages(url).await?;
-            let chosen = changes
-                .into_iter()
-                .find(|m| m.state == "opened" && m.source_project_id == Some(source.id))
-                .map(|mr| mr.into_pull_request(repo, Some(head_repo.clone())));
+            const MAX_BRANCH_LOOKUP_PAGES: usize = 5;
+            let mut chosen = None;
+            let recent = self.project_url(repo, &format!(
+                "/merge_requests?state=all&source_branch={branch}&order_by=updated_at&sort=desc"
+            ))?;
+            for (url, opened_only) in [(url, true), (recent.as_str(), false)] {
+                let mut page = Some(1);
+                for _ in 0..MAX_BRANCH_LOOKUP_PAGES {
+                    let Some(n) = page else { break };
+                    let (rows, next) = self.page::<GitLabMergeRequest>(url, n).await?;
+                    chosen = rows.into_iter().find(|mr| {
+                        mr.source_project_id == Some(source.id) && (!opened_only || mr.state == "opened")
+                    });
+                    if chosen.is_some() {
+                        break;
+                    }
+                    page = next;
+                }
+                if chosen.is_some() {
+                    break;
+                }
+                if opened_only && page.is_some() {
+                    return Err(ForgeError::Conflict(
+                        "Too many merge requests share this branch name to identify its source project. Open the merge request by number or URL.".into()
+                    ));
+                }
+            }
+            let chosen = chosen.map(|mr| mr.into_pull_request(repo, Some(head_repo.clone())));
             Conditional::from_snapshot(chosen, validator.as_deref())
         })
         .await
@@ -211,7 +235,6 @@ impl GitLabForge {
         key: &SubjectKey,
         opts: MergeOptions,
     ) -> Result<MergeResult, ForgeError> {
-        let account = self.account_version()?;
         let url = self.mr_url(key)?;
         // The overview never allows Rebase, so a request for it is a caller
         // bug rather than a missing feature.
@@ -236,7 +259,14 @@ impl GitLabForge {
             "should_remove_source_branch": opts.delete_source_branch,
         });
         if opts.auto_merge {
-            payload["auto_merge"] = Value::Bool(true);
+            // Older v4 servers ignore unknown request fields. Use the older,
+            // still-supported v4 spelling if the server version is unavailable.
+            let field = if self.server_version().await.is_ok_and(|v| v >= (17, 11)) {
+                "auto_merge"
+            } else {
+                "merge_when_pipeline_succeeds"
+            };
+            payload[field] = Value::Bool(true);
         }
         if let Some(message) = opts.commit_message.filter(|m| !m.title.is_empty()) {
             let text = if message.body.is_empty() {
@@ -250,6 +280,7 @@ impl GitLabForge {
                 "merge_commit_message"
             }] = Value::String(text);
         }
+        let account = self.account_version()?;
         let mut response: Value = self
             .account_json(
                 Method::PUT,
@@ -299,8 +330,12 @@ impl GitLabForge {
             // CE 19.x still serializes the setting under its legacy REST name.
             let enabled = response
                 .get("auto_merge_enabled")
-                .or_else(|| response.get("merge_when_pipeline_succeeds"))
-                .and_then(Value::as_bool);
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    response
+                        .get("merge_when_pipeline_succeeds")
+                        .and_then(Value::as_bool)
+                });
             if enabled != Some(true) {
                 return Err(ForgeError::Conflict(
                     "GitLab did not enable auto-merge".into(),
@@ -538,6 +573,8 @@ impl GitLabForge {
             let (users, next) = self.page::<GitLabUser>(&url, n).await?;
             members.extend(users.into_iter().take(limit - members.len()).map(|u| {
                 MentionableUser {
+                    mention_username: None,
+                    bitbucket_account: None,
                     login: u.username,
                     name: u.name,
                     avatar_url: u.avatar_url.unwrap_or_default(),

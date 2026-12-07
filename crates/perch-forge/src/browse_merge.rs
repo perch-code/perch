@@ -12,6 +12,8 @@ use crate::{BrowsePage, BrowseQuery, ForgeError};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Position {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discovery_limited: bool,
     cursor: Option<String>,
     skip: usize,
     done: bool,
@@ -43,6 +45,7 @@ impl Stream {
                 return Err(ForgeError::Decode("browse cursor repeated".into()));
             }
             let page = fetch(index, cursor).await?;
+            self.position.discovery_limited |= page.discovery_limited;
             self.rows = page.hits.into_iter().skip(self.position.skip).collect();
             self.next = page.next_cursor;
             if self.rows.is_empty() {
@@ -131,6 +134,7 @@ where
             }
         }
     }
+    let discovery_limited = streams.iter().any(|s| s.position.discovery_limited);
     let next_cursor = if streams.iter().all(|s| s.position.done) {
         None
     } else {
@@ -142,5 +146,9 @@ where
             .map_err(|e| ForgeError::Decode(e.to_string()))?,
         )
     };
-    Ok(BrowsePage { hits, next_cursor })
+    Ok(BrowsePage {
+        hits,
+        next_cursor,
+        discovery_limited,
+    })
 }

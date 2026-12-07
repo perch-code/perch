@@ -14,7 +14,8 @@ Open **Inbox** to see GitHub notifications and GitLab To-Dos from connected
 accounts in activity order. Perch shows cached threads immediately and remembers
 Done and Snooze per account. GitLab groups pending To-Dos for the same issue or
 merge request. Marking the row done completes each To-Do in that group.
-For Bitbucket pull requests, open **Browse** and select a configured repository.
+For Bitbucket pull requests, open **Browse**. Inbox shows local agent and review
+activity for Bitbucket worktrees.
 
 ![Inbox with thread titles, unread dots, repositories, and diff counts](../website/img/guide/inbox-light.png)
 
@@ -78,16 +79,27 @@ Each space-separated search term can match part of a field on the same row.
 All terms must match, but order and capitalization don’t matter. In Browse,
 the search box filters only the results loaded so far.
 
-- **Inbox** shows active, snoozed, or done notifications. Filter by unread
-  status or reason (review requested, yours, assigned, or mentioned). **Yours**
-  includes items you opened. Sort newest or oldest first.
+- **Inbox** shows active, snoozed, or done notifications. Filter by reason
+  (review requested, yours, assigned, or mentioned), or by unread status when
+  the inbox has read/unread state (GitHub notifications or local activity rows).
+  **Yours** includes items you opened. Sort newest or oldest first.
 - **Worktrees** lists your worktrees. **Recent** lists everything you’ve
   opened. Each view remembers its sort order (last activity, last opened, or
   created). Both have an unread filter.
-- **Browse** searches GitHub and GitLab for items you own, need to review,
-  were assigned, or were mentioned in. For Bitbucket Cloud and Data Center,
-  choose **All** to list pull requests in your configured repositories. Sort
-  by last activity or creation date.
+- **Browse** offers **Review requested**, **Yours**, and **All** on every
+  forge. GitHub and GitLab also offer **Assigned** and **Mentioned**. Enter
+  text to narrow the results or sort by last activity or creation date.
+
+With **All repositories** selected, the **All** view searches the repositories
+declared in Settings. For an account-wide involvement search, Bitbucket Data
+Center uses your PR dashboard. Bitbucket Cloud checks up to 32 workspaces and
+searches up to 32 accessible repositories per account. Background polls can reuse
+the first page of a multi-repository search for up to five minutes. Refreshing
+manually or opening the next page fetches current results. Browse shows a notice
+when discovery reaches its limit. Select a repository to search it directly.
+On Data Center, when sorting by creation date, if more than 200 pull requests
+match a repository or dashboard state, narrow the search or sort by last activity
+to page through the results.
 
 The repository filter applies across tabs and includes repositories known from
 Inbox or Worktrees. State defaults to **Any** in Inbox and Worktrees and
@@ -127,7 +139,8 @@ merge request.
 ### Finished runs on your own work
 
 When an agent finishes an Ask, Work, or review run on a worktree without a pull
-request, Perch adds a local notification. The row names the repository, branch,
+request, or on a Bitbucket worktree with a PR, Perch adds a local notification.
+The row names the repository, pull request number or branch,
 and result, such as `Claude · Work · 3 files` or `Review · 2 findings`.
 Failures use the error color. Perch skips runs you were watching in the
 foreground, canceled runs, runs interrupted when you quit, and sessions started
@@ -139,8 +152,8 @@ it until another run finishes. Look under **View › Inbox** with **Yours** or
 **All** selected. Local rows appear in time order alongside forge notifications
 and have no Snooze option.
 
-Once the worktree has a pull request, its local row disappears. On GitHub or
-GitLab, the forge supplies its inbox notifications from then on. Perch still
+Once a GitHub or GitLab worktree has a PR or merge request, its local row
+disappears. The forge supplies its inbox notifications from then on. Perch still
 shows a notice when a run finishes.
 
 Perch fetches a pull request or issue when you open a notification or open
@@ -152,6 +165,10 @@ the item by repository and number. For agents, you can also enable
 At the top of an item, choose **Conversation** to read its description,
 timeline, and threads, or **Code** to open its files. In Code, file tabs sit
 above the editor and the [file tree](#the-file-tree) opens on the right.
+
+If Bitbucket Cloud loses the source commit when a fork is deleted, you can still
+open the PR and read its conversation. Code can reopen an existing checkout.
+Without a checkout, Code explains why the files are unavailable.
 
 On an issue, **Code** shows a read-only checkout of the repository’s default
 branch. Perch creates it when you first open an issue in that repository. The
@@ -186,8 +203,8 @@ names the host the engine will contact. For images outside the configured
 forge endpoints, the engine connects directly to public addresses and checks
 each redirect. This also applies to images in generated summaries.
 GitLab system notes appear as timeline events alongside the discussion.
-Bitbucket Cloud includes PR comments. On Data Center, open the PR on the
-server for its full activity feed. On GitHub, timeline events show who acted
+On both Bitbucket editions, Perch shows PR comments, inline discussions,
+and activity such as approvals, declines, and merges. On GitHub, timeline events show who acted
 and when. You can see commits, label and
 assignment changes, review requests and dismissals, renames, milestones,
 force-pushes, linked issues and PRs, and when an item opened, merged, or closed.
@@ -219,7 +236,11 @@ Conversation, a forge comment posts when you confirm.
 Type `@` to mention a participant, another repository user, or a file, in that
 order. Your own account is excluded. Move with the arrows or `Ctrl-N` and
 `Ctrl-P`, select with Enter or Tab, or dismiss with Escape. People appear as
-`@login`. Files appear as `@path` for agents or as a code-formatted path
+`@login`. On Bitbucket Cloud, select the person from the list so the mention
+uses their account ID even if another member shares their nickname.
+In **Reviewers → Request**, you can also search the workspace by nickname or
+display name to find someone outside the initial list.
+Files appear as `@path` for agents or as a code-formatted path
 in a posted comment.
 
 Message boxes start at five lines and grow as you type. Drag the bottom edge
@@ -228,12 +249,11 @@ to set a height (about 2–24 lines) for all boxes until you quit.
 ### Offline review drafts
 
 To comment on a line in an open PR or merge request, choose the forge in the
-composer. Click **Add to review** on GitHub or GitLab, or **Save draft** on
-Bitbucket. You can edit or delete the draft, close Perch, or work offline.
+composer. Click **Add to review**, or **Save draft** on Bitbucket Cloud.
+You can edit or delete the draft, close Perch, or work offline.
 The **Review** button counts your drafts. Open it to check the comments and
 choose a verdict. **Comment** needs a draft or a summary. **Approve** can
-stand alone. The **Request changes** button requires a summary explaining
-what needs to change.
+stand alone. GitHub requires a summary for **Request changes**.
 
 On GitHub, comments on an older commit stay on that commit. For a comment
 on the current commit, GitHub requires the selection to fall within one diff
@@ -244,23 +264,27 @@ was posted.
 On GitLab, Perch publishes inline drafts together when the server supports
 draft notes and you have no pending draft notes on the server. Otherwise it
 posts the comments individually. **Request changes** depends on the GitLab
-server. Bitbucket inline drafts attach to a single line. A selection spanning
-several lines is reduced to one, so check the line beside the composer before
-saving. Perch posts the comments individually before the verdict. Cloud supports **Approve** and
-**Request changes**. Data Center supports comment-only reviews.
+server.
+
+Both Bitbucket editions support **Approve** and **Request changes**. Cloud
+accepts multiline inline comments and posts each draft before the verdict.
+Data Center accepts one line per inline comment and publishes pending comments
+together with the review. If you already have pending comments on Data Center,
+Perch posts its own comments individually and leaves your pending review intact.
+Private agent threads can span several lines on either edition.
 
 ### Inline suggestions
 
-Select lines and click **Suggest**. When posting to the forge, this control
-is available on GitHub and GitLab. Edit the prefilled `suggestion` block to
+Select lines and click **Suggest**. Edit the prefilled `suggestion` block to
 show what the lines should say. On a worktree without a PR, sending just that
 block applies your edit directly to the file. The edit appears under
 **Uncommitted**. If the original lines have changed, Perch keeps your draft and
 explains why it couldn’t apply it. Add text outside the block to send it to the
 agent as a message instead.
 
-On an open GitHub PR or GitLab merge request, **Apply suggestion** lets you
-commit a suggestion to the source branch. Edit the default message
+On an open PR or merge request, **Apply suggestion** lets you commit a
+suggestion when you can write to the source branch. GitLab suggestions can
+include line offsets such as `suggestion:-1+2`. Edit the default message
 (`Update <path>`), optionally add a description, and click **Commit changes**.
 Perch checks that the branch and target lines still match and resolves the
 thread if the forge permits. Pull to
@@ -276,11 +300,11 @@ post after confirmation. To quote the description, a review summary, or a
 comment, hover over it and choose **Quote reply**. Select a passage first to
 quote just that text. Perch appends the quote to your message.
 
-On GitHub, GitLab, and Bitbucket Cloud, **Close with comment** posts your
-comment and closes the PR when you have permission. With an empty box it
-reads **Close pull request**. On Bitbucket Cloud this declines the PR and
-Perch cannot reopen it. On Data Center, use the PR’s web page to change its
-state.
+On GitHub and GitLab, **Close with comment** posts your comment and closes
+the PR or merge request when you have permission. On Bitbucket, choose
+**Decline with comment**, or decline the PR with an empty composer. Data
+Center also lets you reopen a declined PR. On Cloud, declining is final
+in Perch.
 
 On a GitLab issue, choose **Close issue**, or **Close with comment** if you’ve
 typed a message. On a GitHub issue you authored or can triage, the arrow
@@ -290,9 +314,8 @@ check its number in the confirmation.
 
 To keep track of a bug from a GitHub PR or GitLab merge request you’re closing,
 choose **Close as issue…**. Edit the proposed issue title and body and the
-closing comment. The body includes a reference such as `Found in #12.`
-On GitLab, change it to `Found in !12.` or paste the source merge request’s
-URL. GitLab uses `#12` for the issue. In the closing comment, `{issue}`
+closing comment. The body links back to the source with `Found in #12.`
+on GitHub or `Found in !12.` on GitLab. In the closing comment, `{issue}`
 becomes the new issue number. Choose a model and click **Write with Claude**
 or the corresponding button for your selected agent to draft the issue on the
 base branch. Perch asks before replacing your edits.
@@ -327,8 +350,8 @@ In Code, the thread sits under the relevant lines. Conversation shows the file
 and line numbers. In a split diff, `L12` refers to the old file and `R12` to
 the new one.
 
-**Resolve** and **Unresolve** take effect immediately on GitHub, GitLab, and
-Bitbucket Cloud when you have permission. Perch restores the previous state
+**Resolve** and **Unresolve** take effect immediately on all four forges
+when you have permission. Perch restores the previous state
 if the forge rejects the change.
 Resolving a Perch-only thread affects only Perch. Review findings use
 **Dismiss** and **Reopen**.
@@ -351,11 +374,38 @@ choose **Connect** beside the detected host. You can also choose **Use token…*
 beside an unconfigured public account, or choose **Add…** under **Add a forge
 account** to pick a forge preset (**GitHub Enterprise**, **Self-hosted GitLab**,
 **Bitbucket Cloud**, **Bitbucket Data Center**, **GitHub.com**, or
-**GitLab.com**) and choose **CLI**, **Access token**, or **Env var or command**
-authentication. Under **Access token**, **Create token ↗** opens the forge’s
+**GitLab.com**) and choose **Access token** or **Env var or command**.
+GitHub and GitLab accounts also offer **CLI** authentication.
+Under **Access token**, **Create token ↗** opens the forge’s
 token page with the needed scopes or instructions. Under
 **Settings → Repositories**, enter a repository URL or use `account:path` to
 choose the account explicitly.
+
+### Forge capability matrix
+
+These are the actions Perch offers for each account. Repository permissions,
+branch protections, and server settings determine which actions you can take
+on an individual change.
+
+| In Perch | GitHub / GitHub Enterprise | GitLab | Bitbucket Cloud | Bitbucket Data Center |
+| --- | --- | --- | --- | --- |
+| Inbox | Notifications, Done, Snooze, unread reminders, unsubscribe | To-Dos, Done, Snooze | Local activity only | Local activity only |
+| Browse by text across repositories | Yes | Yes, including subgroups | Repository by repository | Dashboard or repository by repository |
+| Browse by involvement | Yours, review requested, assigned, mentioned | Yours, review requested, assigned, mentioned | Yours, review requested | Yours, review requested |
+| Issues and assignees | Yes, with issue close reasons | Yes | No | No |
+| Request reviewers, approve, request changes | Yes | Yes, request changes depends on the server | Yes | Yes |
+| Submit inline drafts | Batched, multiline | Batched when available, multiline | Individually, multiline | Batched when available, single line |
+| Edit descriptions and comments, delete comments, resolve threads | Yes | Yes | Yes | Yes |
+| Apply a suggestion as a commit | Yes | Yes | Yes | Yes |
+| Reactions | Yes | Yes | No | No |
+| CI results | Checks and statuses | Pipelines, jobs and commit statuses | Build statuses | Build statuses |
+| Open a change from a fork | Yes | Yes | Yes | Yes |
+| Draft, close or reopen a change | All three | All three | Draft and decline | Draft on 8.18+, decline and reopen |
+| Merge immediately | Yes | Yes | Yes | Yes |
+| Auto-merge | Yes | Yes | No | 9.x and later, when enabled |
+| Administrator merge bypass | When permitted | No | No | No |
+| Sync repository history | Issues and PRs | Issues and merge requests | PRs | PRs |
+| Stars and release data in Perch | Yes | No | No | No |
 
 ### Where Perch looks for a token
 
@@ -446,33 +496,31 @@ Restart Perch after adding an export to your shell profile.
 
 ### Required GitHub permissions
 
-Your token needs permission to read your repositories and to read and update
-notifications. Other actions need write access on the repository where you take
-the action.
-
-- `Contents: write` lets you merge a pull request or push a branch from a clone
-  Perch manages.
-- `Pull requests: write` lets you open a pull request, comment, approve,
-  request changes, resolve a thread, or add a reaction to a PR or its comments.
-- `Issues: write` lets you react to an issue, close it, or use **Close as issue**
-  or **Convert to issue**.
+**Create token ↗** opens GitHub’s classic personal access token form with
+`repo`, `read:org`, and `notifications` selected. These scopes cover repository
+actions, organization membership, and the notification inbox. Your account
+still needs permission to write or merge in the repository. GitHub’s
+notification endpoints require a classic token when using a personal access
+token. [GitHub notification API](https://docs.github.com/en/rest/activity/notifications)
 
 ### GitLab token scopes
 
-For a GitLab personal access token, `read_api` lets Perch read merge requests,
-issues, and To-Dos. Use `api` to post reviews, complete To-Dos, or make other
-API changes. For a read-only token that also clones over HTTPS, add
-`read_repository`. A personal token with `api` includes Git-over-HTTPS read
-and write access. SSH clones use your SSH key. Project membership and branch
+**Create token ↗** opens GitLab’s personal access token form with `api`
+selected. This scope lets Perch post reviews, complete To-Dos, merge, and
+read or write the repository over HTTPS. For a read-only account, choose
+`read_api` for merge requests, issues, and To-Dos, and add `read_repository`
+to clone over HTTPS. SSH clones use your SSH key. Project membership and branch
 protections still apply. [GitLab access token scopes](https://docs.gitlab.com/security/tokens/access_token_scopes/)
 
 ### Bitbucket token permissions
 
 For a Bitbucket Cloud **API token**, select `read:user:bitbucket` for account
 lookup, `read:repository:bitbucket` for repository access, and
-`read:pullrequest:bitbucket` for PRs. Add `write:pullrequest:bitbucket` to
-create, approve, or decline a PR. To push over HTTPS with the same token, add
-`write:repository:bitbucket`. Select the read scopes explicitly alongside
+`read:pullrequest:bitbucket` for PRs. Add `read:workspace:bitbucket` to
+browse across workspaces and find members for mentions and reviewer requests. Use
+`write:pullrequest:bitbucket` for PR actions such as reviewing or merging,
+and `write:repository:bitbucket` to commit suggestions or push over HTTPS.
+Select the read scopes explicitly alongside
 the write scopes. [Bitbucket Cloud API token permissions](https://support.atlassian.com/bitbucket-cloud/docs/api-token-permissions/)
 
 For a Bitbucket Data Center **HTTP access token**, repository read permission
@@ -497,9 +545,9 @@ root = "~/Code/slatedb"
 ```
 
 Set `name` for the sidebar label and `root` to the path of your clone. Perch
-scans that clone for local branches and worktrees. A worktree without a PR
-appears under **Authored**. Once it has
-a PR, the PR author determines where it appears. The base branch has no row. A
+scans that clone for local branches and worktrees. Open **Worktrees** to find a
+branch with or without a PR. Use **Browse → Yours** to find PRs you opened.
+The base branch has no row. A
 local-only repository appears as `local/<name>` and supports worktrees and
 agents.
 
@@ -907,7 +955,8 @@ menu. You can also use the sidebar row’s menu, including on an issue or PR
 notification. The starting branch depends on the item.
 
 - **Issue.** Perch creates `perch/issue-<n>` from the default branch.
-- **Pull request.** Perch creates `perch/pr-<n>-work` from the PR checkout,
+- **Pull request or merge request.** Perch creates `perch/pr-<n>-work` (or
+  `perch/mr-<n>-work` on GitLab) from the PR checkout,
   including unpushed commits, or from the head on the forge if there’s no
   checkout. The diff uses the original PR’s base, so it includes the original
   changes. This also works on forks and other people’s PRs.
@@ -968,12 +1017,13 @@ default. Clear it to publish only the commits already on your branch.
 - **Description** uses your forge’s template, such as
   `.github/PULL_REQUEST_TEMPLATE.md`, `.gitlab/merge_request_templates/Default.md`,
   or `.bitbucket/PULL_REQUEST_TEMPLATE.md`. Without a template, it uses the
-  single commit’s body or a list of commit subjects. **Start Work** adds
-  `Closes #<n>` for the source
-  issue or PR. You can mention people with `@` or insert file paths as inline
-  code.
+  single commit’s body or a list of commit subjects. When you **Start Work**
+  from an issue, the description includes `Closes #12` for issue 12.
+  Starting from GitLab merge request 12 adds `Follow-up to !12`. You can mention
+  people with `@` or insert file paths as inline code.
 - **Base** starts with the branch you worked from. You can choose another base branch.
-- **Draft** is available on GitHub, GitLab, and Bitbucket Cloud. Turn it on to open a draft.
+- Turn on **Draft** to open a draft PR or merge request. On Bitbucket Data
+  Center this requires version 8.18 or later.
 - Choose a model, then click the button named for its agent, such as
   **Write with Codex**, to draft a title and description from a read-only inspection of the branch. Perch asks
   before replacing your edits. **Stop** cancels the request. These runs stay
@@ -985,9 +1035,8 @@ Perch keeps your edits when you collapse the form or switch items, until you
 quit. Click **Open pull request** or press `Cmd-Enter` in the description to
 submit.
 
-1. On GitHub and GitLab, Perch checks for an open PR or merge request from the
-   branch and opens it if found, skipping the push. On Bitbucket, check
-   **Browse** for an existing PR before you submit the form.
+1. Perch checks for an open PR or merge request from the branch and opens it
+   if found, skipping the push.
 2. If you selected the commit option, Perch commits the files with the title
    you entered as the commit message. It pushes the branch without force. In
    your clone, Git uses your credentials and sets the upstream branch. In a
@@ -996,9 +1045,9 @@ submit.
    with its threads and agent runs intact.
 
 Finish any active Work run, switch back to the worktree’s branch, and enter
-a title to enable the button. A PR from a fork needs a forge that supports
-cross-repository requests and the same Perch account for the source and target.
-For Bitbucket, push a branch in the target repository.
+a title to enable the button. When opening a PR or merge request from a fork,
+use the same Perch account for the source and target repositories. On Bitbucket
+Data Center, Perch follows the fork parent when the server supplies it.
 
 If the remote has commits you don’t have, pull or rebase in a terminal. If Git
 needs a password or SSH passphrase, push from the terminal, then click **Open
@@ -1013,15 +1062,30 @@ refreshes the PR afterwards so you can submit a review or merge. If the branches
 have diverged or you’re behind, update the branch first. Perch never
 force-pushes.
 
+### Merge immediately
+
+On an open PR or merge request, use the chevron beside **Merge** to choose
+a method the repository allows. Open the merge button, review the commit
+message, then choose **Confirm merge**. GitLab controls the merge and squash
+options at the project level and enforces its merge checks.
+
+On both Bitbucket editions, Perch fetches the PR immediately before submitting
+the merge and compares its source commit with the one you reviewed. If they
+differ, refresh the PR and review the new head. This check and the merge are
+separate requests. Data Center also receives the PR version. If Cloud accepts
+the merge as a background task, Perch polls for its result.
+
 ### Queue a merge
 
-When a GitHub or GitLab change is waiting on requirements and the repository
-allows automatic merging, choose **Enable auto-merge**, then **Confirm auto-merge**.
-The change stays open until the forge merges it. Perch sends the head commit
-you reviewed with the request. On GitLab, Perch offers merge or squash
-according to project settings. GitLab sets rebase policy at the project
-level and enforces the project’s merge checks. Use Bitbucket’s web interface
-to merge a Bitbucket PR.
+When a change is waiting on requirements, choose **Enable auto-merge**, then
+**Confirm auto-merge**. GitHub, GitLab, and Bitbucket Data Center 9.x and
+later offer this action when the repository allows it. Bitbucket Cloud offers
+only immediate merge in Perch.
+
+On Data Center, Perch performs the same head check and asks Bitbucket to
+auto-merge. If the PR is ready, Bitbucket can merge it immediately. Otherwise,
+an accepted request stays open in Bitbucket’s auto-merge queue until the
+required checks pass.
 
 ## Agents
 
@@ -1127,10 +1191,10 @@ If you run frequent PR reviews with Gemini, use `GEMINI_API_KEY` or
 launching an agent. `perch --ask owner/repo#N path:start-end "question"`
 asks a question from a terminal. Omit the line range to ask about the whole
 item, or add `--print-prompt` to see the prompt without running an agent.
-For another forge, pass `host/path#N`. This command takes a repository and
-number using `#`. It looks for a PR or merge request first, then an issue.
-If a GitLab issue and MR share a number, open the issue’s URL in the desktop
-app to ask about the issue.
+You can also pass a full item URL. On GitLab, use `host/group/project#12`
+for the issue or `'host/group/project!12'` for the merge request, including
+any subgroups. To print a reviewed file, pass a PR or merge request to
+`perch --dump-file`, for example `perch --dump-file 'gitlab.example/team/app!12' src/lib.rs`.
 
 ### Context for agents outside Perch
 
@@ -1236,17 +1300,19 @@ item's files. At startup Perch rebuilds missing files from `perch.db` and
 cleans up files for deleted items. It also removes the old `knowledge/reviews/`
 export, whose contents are now in each item's `findings.md`.
 
-On GitHub and GitLab, with [repository history sync](configuration.md#repository-history) enabled, the
-engine also imports the repository's open and closed issues and pull
-requests, including conversation comments, submitted reviews, and inline
-review comments. These entries are listed in the same repository index
+With [repository history sync](configuration.md#repository-history) enabled,
+the engine also imports open and finished items and their discussions. GitHub
+and GitLab include issues and pull or merge requests. Bitbucket Cloud and
+Data Center include PRs across their lifecycle, including merged and declined
+PRs. These entries are listed in the same repository index
 under `github/issues/` and `github/pulls/` for github.com. Other hosts use
 `history/issues/` and `history/pulls/`. A GitLab issue and merge request can
 share a number and have separate archive entries. Agents can search both.
 
 The first import saves its progress in `perch.db` and can resume after an
-interruption. Subsequent passes run at startup and about once an hour. GitHub uses issue and comment update listings. GitLab
-revisits each issue and merge request to pick up edits to older notes. When a
+interruption. Subsequent passes run at startup and about once an hour. GitHub
+uses issue and comment update listings. GitLab and Bitbucket revisit the
+items in their history listings to pick up edits to older comments. When a
 GitLab subject disappears, Perch checks that the project is still readable
 before removing that subject from the archive. Sync pauses when API capacity is low. Turning it off stops future
 syncs and leaves the downloaded history available.
@@ -1743,6 +1809,13 @@ in Code. Hover to check the destination first. Press `Cmd-[` to return to the
 discussion. Links work in inline code, code blocks, and Markdown link
 destinations.
 
+In GitLab discussions, `#12` links to the issue and `!12` links to the merge
+request. Use a project path such as `team/subgroup/app!12` for a reference
+in another project on the same host. Links to commits and profiles use the
+configured GitLab host and web base path. Project links for pipelines,
+releases, and security alerts open GitLab’s `/-/pipelines`, `/-/releases`,
+and `/-/security/vulnerability_report` pages.
+
 Perch recognizes paths such as `src/db.rs:17`, `src/db.rs:17:5`, and
 `src/db.rs#L17`. A range opens at its first line in the head version of the
 file. Short paths such as `gc.rs` work when they identify one file in the
@@ -1923,12 +1996,11 @@ terminal, run `perch --connect`.
 The remote engine checks the host at startup, after a configuration change, and
 when an account connects.
 
-- **Source forge authentication** (`Forge token` in `perch --connect`). When
-  the host relies on the built-in public accounts, a credential for either
-  GitHub.com or GitLab.com satisfies this check. The app shows the forge and
-  credential source. Run `gh auth login` or `glab auth login` on the host if the
-  check fails, or connect an account and save a token in **Settings → General →
-  Source forges**.
+- **Source forge authentication** (`Forge token` in `perch --connect`). The
+  engine looks for a credential for a connected account, including configured
+  Bitbucket and self-hosted accounts. To connect Bitbucket, set its access
+  token in **Settings → General → Source forges**. GitHub and GitLab can also
+  use a `gh` or `glab` login on the host.
 - **Git.** The engine runs `git --version`. If Git is missing, Perch shows the
   install command for the host’s package manager (apt-get, dnf, yum, pacman,
   zypper, or apk).

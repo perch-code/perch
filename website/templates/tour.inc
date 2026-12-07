@@ -9,7 +9,7 @@
         <div class="tour-copy">
           <div class="tour-intro">
             <h1>Agent PRs suck. <em>Perch helps you review them.</em></h1>
-            <p>Read GitHub pull requests and GitLab merge requests, follow the code, and ask an agent about a line in the diff. Bitbucket Cloud and Data Center support is experimental.</p>
+            <p>Read GitHub and Bitbucket pull requests or GitLab merge requests, follow the code, and ask an agent about a line in the diff.</p>
             <a class="button" href="#install"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Install Perch</a>
           </div>
         </div>

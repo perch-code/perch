@@ -6,9 +6,7 @@ use perch_core::{
     ForgeAuthConfig, ForgeConfig, ForgeConnectionConfig, ForgeId, ForgeKind, ForgeRouteConfig,
     GitProtocol, ItemKind, RepoKey, SubjectKey,
 };
-use perch_forge::{
-    ChangeStateAction, ChangeStateForge, Forge, ForgeCapabilities, ThreadResolutionForge,
-};
+use perch_forge::{ChangeStateAction, Forge, ForgeCapabilities};
 use perch_forge_bitbucket::BitbucketForge;
 use perch_forge_conformance::{
     assert_capability_consistency, assert_core_read_contract, assert_url_and_identity_contract,
@@ -17,14 +15,29 @@ use perch_forge_conformance::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<()>) {
+async fn start_mock_bitbucket(
+    is_dc: bool,
+) -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let received = requests.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
+        let staged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resolved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
+            received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let staged = staged.clone();
+            let resolved = resolved.clone();
+            let listed = listed.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16384];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -38,25 +51,51 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                     .unwrap_or("/");
 
                 let method = req.split_whitespace().next().unwrap_or("");
+                let discovery;
                 let body = if !is_dc {
-                    if method=="PUT" && path=="/2.0/repositories/my-ws/service/pullrequests/5" {
-                        if req.ends_with(r#"{"description":"Edited body"}"#) {r#"{"id":5,"description":"Edited body"}"#}else{"{}"}
+                    if path == "/2.0/user/workspaces?pagelen=33" {
+                        r#"{"values":[{"workspace":{"slug":"my-ws"}}]}"#
+                    } else if path == "/2.0/user/workspaces/my-ws/permissions/repositories?pagelen=33" {
+                        let values: Vec<_> = (0..33).map(|n| {
+                            let slug = if n == 0 { "service".into() } else { format!("hidden-{n}") };
+                            serde_json::json!({"repository":{"full_name":format!("my-ws/{slug}")}})
+                        }).collect();
+                        discovery = serde_json::json!({"values":values}).to_string();
+                        &discovery
+                    } else if path == "/2.0/workspaces/my-ws/members?pagelen=100" {
+                        let values: Vec<_> = (0..100).map(|n| serde_json::json!({
+                            "user": {"account_id":format!("id-{n}"),"nickname":format!("member-{n}")}
+                        })).collect();
+                        discovery = serde_json::json!({"values":values,"next":"?page=2"}).to_string();
+                        &discovery
+                    } else if path == "/2.0/workspaces/my-ws/members?page=2" {
+                        r#"{"values":[{"user":{"account_id":"id-100","nickname":"member-100","display_name":"Later member"}}]}"#
+                    } else if path.ends_with("/activity?pagelen=50") { r#"{"values":[]}"# } else if method=="PUT" && path=="/2.0/repositories/my-ws/service/pullrequests/5" {
+                        if req.contains(r#""description":"Edited body""#) && req.contains(r#""title":"Bitbucket Cloud PR""#) && req.contains(r#""close_source_branch":true"#) {r#"{"id":5,"description":"Edited body"}"#}else{"{}"}
                     } else if path=="/2.0/repositories/my-ws/service/pullrequests?state=OPEN&sort=-updated_on&pagelen=1" {
                         r#"{"values":[{"id":5,"title":"one","state":"OPEN","updated_on":"2026-10-02T00:00:00Z"}],"next":"?page=2"}"#
                     } else if path == "/2.0/repositories/my-ws/service/pullrequests?state=MERGED&state=DECLINED&state=SUPERSEDED&sort=-updated_on&pagelen=30" {
                         r#"{"values":[{"id":12,"title":"merged","state":"MERGED"},{"id":13,"title":"declined","state":"DECLINED"}]}"#
                     } else if path=="/2.0/repositories/my-ws/service/pullrequests?page=2" {
                         r#"{"values":[{"id":3,"title":"two","state":"OPEN","updated_on":"2026-10-01T00:00:00Z"}]}"#
+                    } else if path.starts_with("/2.0/repositories/my-ws/service/diffstat/..") {
+                        r#"{"error":"Invalid empty comparison"}"#
+                    } else if path.starts_with("/2.0/repositories/my-ws/service/diffstat/") {
+                        r#"{"values":[{"lines_added":3,"lines_removed":1},{"lines_added":null,"lines_removed":null}]}"#
                     } else if path == "/2.0/user" {
                         r#"{"username":"alice","display_name":"Alice"}"#
                     } else if path=="/2.0/repositories/my-ws/service/commit/0123456789abcdef0123456789abcdef01234567/statuses?pagelen=100" {
                         r#"{"values":[]}"#
                     } else if path.ends_with("/pullrequests/5") {
-                        r#"{"id":5,"title":"Bitbucket Cloud PR","description":"Cloud body","state":"OPEN","draft":false,"author":{"username":"alice"},"source":{"repository":{"full_name":"Other/Service"},"branch":{"name":"feat"},"commit":{"hash":"0123456789ab"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"def456"}}}"#
+                        r#"{"id":5,"title":"Bitbucket Cloud PR","description":"Cloud body","state":"OPEN","close_source_branch":true,"draft":false,"reviewers":[],"author":{"username":"alice"},"source":{"repository":{"full_name":"Other/Service"},"branch":{"name":"feat"},"commit":{"hash":"0123456789ab"}},"destination":{"branch":{"name":"main"},"commit":{"hash":"def456"}}}"#
                     } else if path == "/2.0/repositories/my-ws/service/pullrequests/5/commits?pagelen=100" {
                         r#"{"values":[{"hash":"0123456789abcdef0123456789abcdef01234567"}]}"#
+                    } else if path.ends_with("/pullrequests/7") {
+                        r#"{"id":7,"title":"Deleted fork","description":"Archived conversation","state":"DECLINED","source":{"repository":null,"branch":{"name":"gone"},"commit":null},"destination":{"branch":{"name":"main"},"commit":{"hash":"abcdef012345"}}}"#
+                    } else if path.ends_with("/pullrequests/7/comments?pagelen=100") {
+                        r#"{"values":[]}"#
                     } else if path.ends_with("/pullrequests/6") {
-                        r#"{"id":6,"source":{"branch":{"name":"feature"},"commit":{"hash":"0123456789ab"}}}"#
+                        r#"{"id":6,"source":{"repository":{"full_name":"My-WS/Service"},"branch":{"name":"feature"},"commit":{"hash":"0123456789ab"}}}"#
                     } else if path == "/2.0/repositories/my-ws/service/commit/0123456789ab" {
                         r#"{"hash":"123456789abcdef0123456789abcdef012345678"}"#
                     } else if path == "/2.0/repositories/my-ws/service/pullrequests/5/comments?pagelen=100" {
@@ -68,25 +107,97 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                     } else {
                         "{}"
                     }
-                } else if path=="/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=OPEN&limit=100&start=0" {
-                    r#"{"values":[{"id":8,"title":"two","state":"OPEN","updatedDate":1000000}],"isLastPage":false,"nextPageStart":33}"#
-                } else if path=="/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=OPEN&limit=100&start=33" {
-                    r#"{"values":[{"id":9,"title":"one","state":"OPEN","updatedDate":2000000}],"isLastPage":true}"#
-                } else if path == "/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=MERGED&limit=100&start=0" {
+                } else if path=="/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=OPEN&order=NEWEST&limit=1&start=0" {
+                    r#"{"values":[{"id":9,"title":"one","state":"OPEN","updatedDate":2000000}],"isLastPage":false,"nextPageStart":33}"#
+                } else if path=="/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=OPEN&order=NEWEST&limit=1&start=33" {
+                    r#"{"values":[{"id":8,"title":"two","state":"OPEN","updatedDate":1000000}],"isLastPage":true}"#
+                } else if path == "/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=MERGED&order=NEWEST&limit=30&start=0" {
                     r#"{"values":[{"id":12,"title":"merged","state":"MERGED"}],"isLastPage":true}"#
-                } else if path == "/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=DECLINED&limit=100&start=0" {
+                } else if path == "/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=DECLINED&order=NEWEST&limit=30&start=0" {
                     r#"{"values":[{"id":13,"title":"declined","state":"DECLINED"}],"isLastPage":true}"#
+                } else if path == "/rest/api/1.0/projects/PROJ/repos/service" {
+                    r#"{"name":"Service Project","slug":"service","project":{"key":"PROJ"}}"#
+                } else if path.starts_with("/rest/api/1.0/repos?projectkey=PROJ&permission=REPO_WRITE&name=Service+Project&") {
+                    r#"{"isLastPage":true,"values":[{"slug":"service","project":{"key":"PROJ"}}]}"#
+                } else if path.ends_with("/pull-requests/91") {
+                    r#"{"id":91,"version":1,"fromRef":{"latestCommit":"111aaa111aaa111aaa111aaa111aaa111aaa111a"}}"#
+                } else if path.ends_with("/pull-requests/91/review?limit=100&start=0") {
+                    if staged.load(std::sync::atomic::Ordering::SeqCst) {
+                        r#"{"values":[{"id":111,"state":"PENDING"}],"isLastPage":true}"#
+                    } else {
+                        r#"{"values":[],"isLastPage":true}"#
+                    }
+                } else if path == "/rest/api/1.0/repos?limit=32&start=0" {
+                    if listed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        r#"{"values":[],"isLastPage":true}"#
+                    } else {
+                        let values: Vec<_> = (0..32).map(|n| {
+                            let slug = if n == 0 { "service".into() } else { format!("hidden-{n}") };
+                            serde_json::json!({"project":{"key":"PROJ"},"slug":slug})
+                        }).collect();
+                        discovery = serde_json::json!({"values": values, "isLastPage":false, "nextPageStart":32}).to_string();
+                        &discovery
+                    }
+                } else if path.contains("/repos/service/commits?until=") {
+                    r#"{"values":[{"id":"111aaa111aaa111aaa111aaa111aaa111aaa111a"}]}"#
+                } else if path.starts_with("/rest/api/1.0/projects/PROJ/repos/service/browse/existing?") {
+                    r#"{"type":"FILE"}"#
+                } else if method == "PUT" && (path.ends_with("/browse/existing") || path.ends_with("/browse/new")) {
+                    if req.contains("sourceCommitId") == path.ends_with("/existing") {
+                        r#"{"id":"222aaa222aaa222aaa222aaa222aaa222aaa222a"}"#
+                    } else { "{}" }
+                } else if method == "POST" && path.ends_with("/pull-requests/9/merge") && req.contains(r#""version":1"#) {
+                    r#"{"id":9,"state":"MERGED","properties":{"mergeCommit":{"id":"222aaa222aaa222aaa222aaa222aaa222aaa222a"}}}"#
+                } else if path.contains("/raw/session.html?") || path.contains("/raw/template?") {
+                    "<!doctype html><title>Demo</title>"
+                } else if path.contains("/repos/service/pull-requests?state=OPEN&filterText=many&order=OLDEST") {
+                    let params: std::collections::HashMap<_,_> = url::form_urlencoded::parse(path.split_once('?').unwrap().1.as_bytes()).collect();
+                    let start: usize = params["start"].parse().unwrap();
+                    let limit: usize = params["limit"].parse().unwrap();
+                    let values: Vec<_> = (start..start+limit).map(|n| serde_json::json!({"id":n+1})).collect();
+                    discovery = serde_json::json!({"isLastPage":false, "nextPageStart":start+limit, "values":values}).to_string();
+                    &discovery
+                } else if path.ends_with("/pull-requests/9/comments/121") {
+                    let was = resolved.load(std::sync::atomic::Ordering::SeqCst);
+                    if method == "GET" {
+                        if was { r#"{"id":121,"version":7,"text":"current text","threadResolved":true}"# }
+                        else { r#"{"id":121,"version":7,"text":"current text","threadResolved":false}"# }
+                    } else if method == "PUT" && !req.contains(r#""text":"#)
+                        && req.contains(r#""version":7"#)
+                        && req.contains(if was {r#""threadResolved":false"#} else {r#""threadResolved":true"#}) {
+                        resolved.store(!was,std::sync::atomic::Ordering::SeqCst);
+                        if was {r#"{"id":121,"version":7,"threadResolved":false}"#} else {r#"{"id":121,"version":7,"threadResolved":true}"#}
+                    } else { "{}" }
+                } else if method == "POST" && path.ends_with("/pull-requests/91/comments") {
+                    staged.store(true, std::sync::atomic::Ordering::SeqCst);
+                    r#"{"id":111,"version":0,"text":"review summary","createdDate":1800000000000,"state":"PENDING"}"#
+                } else if method == "GET" && path.ends_with("/pull-requests/91/comments/111") {
+                    r#"{"id":111,"version":1,"text":"review summary","createdDate":1800000000000,"state":"OPEN"}"#
                 } else if path == "/rest/api/1.0/application-properties" {
                     r#"{"version":"9.4.24"}"#
+                } else if path.starts_with("/rest/api/1.0/users?") {
+                    r#"{"values":[],"isLastPage":true}"#
                 } else if path == "/plugins/servlet/applinks/whoami" {
                     ""
                 } else if path=="/rest/build-status/1.0/commits/111aaa111aaa111aaa111aaa111aaa111aaa111a?limit=100&start=0" {
                     r#"{"values":[],"isLastPage":true}"#
                 } else if method=="POST" && path=="/rest/api/1.0/projects/PROJ/repos/service/pull-requests/9/comments" {
-                    r#"{"id":17,"createdDate":1800000000000,"author":{"slug":"bob"},"text":"posted"}"#
+                    r#"{"id":17,"version":3,"createdDate":1800000000000,"author":{"slug":"bob"},"text":"posted"}"#
+                } else if method=="PUT" && path.ends_with("/comments/17") && req.contains(r#""version":3"#) {
+                    r#"{"id":17,"version":4,"createdDate":1800000000000,"text":"contract edit"}"#
+                } else if method=="DELETE" && path.ends_with("/comments/17?version=4") {
+                    ""
+                } else if method=="PUT" && path.ends_with("/pull-requests/9") && req.contains(r#""version":1"#) {
+                    r#"{"id":9,"version":2,"description":"edited"}"#
+                } else if path.ends_with("/pull-requests/9/merge") {
+                    r#"{"canMerge":true,"outcome":"CLEAN","conflicted":false}"#
+                } else if path.ends_with("/settings/pull-requests") {
+                    r#"{"mergeConfig":{"strategies":[{"id":"no-ff","enabled":true}]}}"#
+                } else if path.ends_with("/activities?limit=100&start=0") {
+                    r#"{"values":[],"isLastPage":true}"#
                 } else if path.ends_with("/pull-requests/9") {
-                    r#"{"id":9,"title":"Bitbucket DC PR","description":"DC body","state":"OPEN","draft":false,"author":{"user":{"slug":"bob"}},"fromRef":{"displayId":"feat","latestCommit":"111aaa111aaa111aaa111aaa111aaa111aaa111a","repository":{"slug":"Worker","project":{"key":"Fork"}}},"toRef":{"displayId":"main","latestCommit":"222bbb"}}"#
-                } else if path == "/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=ALL&limit=100&start=0" {
+                    r#"{"id":9,"version":1,"title":"Bitbucket DC PR","description":"DC body","state":"OPEN","draft":false,"author":{"user":{"slug":"bob"}},"fromRef":{"displayId":"feat","latestCommit":"111aaa111aaa111aaa111aaa111aaa111aaa111a","repository":{"slug":"Worker","project":{"key":"Fork"}}},"toRef":{"displayId":"main","latestCommit":"222bbb"}}"#
+                } else if path == "/rest/api/1.0/projects/PROJ/repos/service/pull-requests?state=ALL&order=NEWEST&limit=10&start=0" {
                     r#"{"isLastPage":true,"values":[{"id":9,"title":"Bitbucket DC PR","state":"OPEN","draft":false,"author":{"user":{"slug":"bob"}}}]}"#
                 } else {
                     "{}"
@@ -103,6 +214,8 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                     .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v.trim() == auth);
                 let status = if !authorized {
                     "401 Unauthorized"
+                } else if method == "PUT" && path.ends_with("/pull-requests/91/review?version=1") {
+                    "502 Bad Gateway"
                 } else if !is_dc && path.ends_with("/pullrequests/8") {
                     "403 Forbidden"
                 } else if body == "{}" {
@@ -115,8 +228,15 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
                 } else {
                     ""
                 };
+                let content_type = if path.contains("/raw/session.html?") {
+                    "text/html"
+                } else if path.contains("/raw/template?") {
+                    "text/html\r\nContent-Disposition: attachment; filename=template"
+                } else {
+                    "application/json"
+                };
                 let resp = format!(
-                    "HTTP/1.1 {status}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\n{header}Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -130,17 +250,18 @@ async fn start_mock_bitbucket(is_dc: bool) -> (String, tokio::task::JoinHandle<(
     } else {
         format!("http://{addr}/2.0")
     };
-    (base, task)
+    (base, task, requests)
 }
 
 #[tokio::test]
-async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
-    let (api_url, server) = start_mock_bitbucket(false).await;
+async fn bitbucket_cloud_passes_conformance() {
+    let (api_url, server, requests) = start_mock_bitbucket(false).await;
     let cfg = ForgeConfig {
         id: ForgeId::new("bb-cloud").expect("valid forge ID"),
         connection: ForgeConnectionConfig {
             kind: ForgeKind::BitbucketCloud,
             host: "bitbucket.org".into(),
+            plain_http: None,
             api_url: Some(api_url),
             graphql_url: None,
             connect_timeout_secs: None,
@@ -189,6 +310,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 5);
     let pr = forge.fetch_change_request(&subject).await.unwrap();
     let spec = forge.change_ref_for_pull(&subject.repo, &pr).unwrap();
+    assert_eq!((pr.changed_files, pr.additions, pr.deletions), (2, 3, 1));
     assert_eq!(spec.source_repo().unwrap().path(), "Other/Service");
     assert_eq!(spec.source_branch(), Some("feat"));
     assert_eq!(pr.head_sha, "0123456789abcdef0123456789abcdef01234567");
@@ -220,8 +342,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         forge.update_comment(&review, "Edited body").await,
         Err(perch_forge::ForgeError::InvalidRequest(_))
     ));
-    // Bitbucket has no repository metadata reads to hand out.
-    assert!(forge.repositories().is_none());
+    assert!(forge.repositories().is_some());
     let mut malformed = desc.clone();
     malformed.kind = perch_core::CommentKind::Conversation;
     malformed.id = perch_core::RemoteId::new("bb:comment:1/../2");
@@ -234,6 +355,46 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
     assert!(matches!(
         forge.fetch_change_request(&mismatch).await,
         Err(perch_forge::ForgeError::Decode(_))
+    ));
+    let deleted = SubjectKey::new(subject.repo.clone(), ItemKind::PullRequest, 7);
+    let (archived, discussion) = forge
+        .history()
+        .unwrap()
+        .fetch_history_subject(
+            &deleted.repo,
+            &deleted.repo,
+            perch_core::HistorySubject {
+                kind: deleted.kind,
+                number: deleted.number,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let perch_core::ItemSubject::PullRequest(archived) = archived else {
+        panic!("expected archived pull request")
+    };
+    assert!(archived.head_repo.is_none() && archived.head_sha.is_empty());
+    assert!(forge.change_ref_for_pull(&deleted.repo, &archived).is_err());
+    assert_eq!(discussion.body, "Archived conversation");
+    let overview = forge.fetch_change_overview(&deleted).await.unwrap();
+    assert!(!overview.may_merge());
+    assert_eq!(overview.checks.state, perch_core::CheckState::Unknown);
+    let opts = perch_forge::MergeOptions {
+        head_sha: "a".repeat(40),
+        method: perch_core::MergeMethod::Merge,
+        commit_message: None,
+        auto_merge: false,
+        delete_source_branch: false,
+        admin_bypass: false,
+    };
+    assert!(matches!(
+        forge
+            .merges()
+            .unwrap()
+            .merge_change_request(&deleted, opts)
+            .await,
+        Err(perch_forge::ForgeError::Conflict(_))
     ));
     let state = forge.change_state().expect("Cloud closes pull requests");
     assert_eq!(
@@ -251,7 +412,7 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         Err(perch_forge::ForgeError::Unsupported(_))
     ));
     assert!(forge.thread_resolution().is_some());
-    assert!(forge.merges().is_none());
+    assert!(forge.merges().is_some());
     let forbidden = SubjectKey::new(subject.repo.clone(), ItemKind::PullRequest, 8);
     let states = forge
         .fetch_subject_states(&[mismatch, forbidden, subject.clone(), subject.clone()])
@@ -274,13 +435,73 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
         forge.git_credential_username().as_deref(),
         Some("x-bitbucket-api-token-auth")
     );
-    assert!(forge.change_ref_spec(5, &"a".repeat(64)).is_err());
+    assert!(forge.change_ref_spec(5, &"a".repeat(64)).is_ok());
     let query = perch_forge::BrowseQuery {
         repos: vec![subject.repo.clone()],
         state: Some(perch_forge::FilterState::Open),
         limit: Some(1),
         ..Default::default()
     };
+    assert!(!forge.browse(&query, None).await.unwrap().discovery_limited);
+    let all = perch_forge::BrowseQuery {
+        repos: Vec::new(),
+        ..query.clone()
+    };
+    let count = || requests.load(std::sync::atomic::Ordering::SeqCst);
+    let before_members = count();
+    assert_eq!(
+        forge
+            .mentionable_users(&subject.repo, "member")
+            .await
+            .unwrap()
+            .len(),
+        100
+    );
+    assert_eq!(count(), before_members + 1);
+    assert_eq!(
+        forge
+            .mentionable_users(&subject.repo, "Later mem")
+            .await
+            .unwrap()[0]
+            .reviewer_id(),
+        "id-100"
+    );
+    assert_eq!(count(), before_members + 2);
+    assert_eq!(
+        forge
+            .mentionable_users(&subject.repo, "Later member")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        count(),
+        before_members + 2,
+        "typing should reuse membership pages"
+    );
+    let before = count();
+    let first = forge.browse(&all, None).await.unwrap();
+    let after = count();
+    assert!(
+        after - before >= 32,
+        "the first poll must look beyond eight repositories"
+    );
+    assert_eq!(forge.browse_for_poll(&all, None).await.unwrap(), first);
+    assert_eq!(count(), after, "a repeated poll must reuse the PR results");
+    assert_eq!(forge.browse(&all, None).await.unwrap(), first);
+    assert!(
+        count() >= after + 32,
+        "an explicit refresh must fetch fresh PR results"
+    );
+    assert!(first.discovery_limited);
+    assert_eq!(first.hits[0].number, 5);
+    let second = forge
+        .browse(&all, first.next_cursor.as_deref())
+        .await
+        .unwrap();
+    assert!(second.discovery_limited);
+    assert_eq!(second.hits[0].number, 3);
     let next = SubjectKey::new(subject.repo.clone(), ItemKind::PullRequest, 3);
     perch_forge_conformance::assert_browse_pagination(&forge, &query, &[subject.clone(), next])
         .await;
@@ -315,12 +536,13 @@ async fn bitbucket_cloud_passes_conformance_with_degraded_capabilities() {
 
 #[tokio::test]
 async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
-    let (api_url, server) = start_mock_bitbucket(true).await;
+    let (api_url, server, _) = start_mock_bitbucket(true).await;
     let cfg = ForgeConfig {
         id: ForgeId::new("bb-dc").expect("valid forge ID"),
         connection: ForgeConnectionConfig {
             kind: ForgeKind::BitbucketDataCenter,
             host: "bitbucket.internal.example".into(),
+            plain_http: None,
             api_url: Some(api_url),
             graphql_url: None,
             connect_timeout_secs: None,
@@ -344,7 +566,47 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     let forge = BitbucketForge::from_config(&cfg).unwrap();
     let repo = RepoKey::new("bitbucket.internal.example", "PROJ/service").unwrap();
 
+    let files = forge.remote_files().unwrap();
+    assert!(matches!(
+        files.read_file(&repo, "main", "session.html").await,
+        Err(perch_forge::ForgeError::AccessExpired { .. })
+    ));
+    assert_eq!(
+        files
+            .read_file(&repo, "main", "template")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("<!doctype html><title>Demo</title>")
+    );
+    let large_search = perch_forge::BrowseQuery {
+        repos: vec![repo.clone()],
+        state: Some(perch_forge::FilterState::Open),
+        text: Some("many".into()),
+        sort: perch_forge::BrowseSort::CreatedAsc,
+        ..Default::default()
+    };
+    assert!(
+        matches!(forge.browse(&large_search, None).await, Err(perch_forge::ForgeError::InvalidRequest(message)) if message.contains("sort by last activity"))
+    );
     assert_url_and_identity_contract(&forge, &repo, 9);
+    let receipt = forge
+        .submit_review(
+            &SubjectKey::new(repo.clone(), ItemKind::PullRequest, 91),
+            perch_forge::ReviewSubmission {
+                verdict: perch_forge::ReviewVerdict::Comment,
+                body: Some("review summary".into()),
+                commit_sha: String::new(),
+                comments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(receipt.warning.is_some());
+    assert_eq!(
+        receipt.summary.unwrap().target.handle.as_str(),
+        "bb:comment:111@1"
+    );
     let target = perch_forge::preview::Target::ChangeRequest {
         repo: repo.clone(),
         number: 9,
@@ -364,6 +626,79 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     );
 
     let subject = SubjectKey::new(repo, ItemKind::PullRequest, 9);
+    let files = forge.remote_files().unwrap();
+    let head = "111aaa111aaa111aaa111aaa111aaa111aaa111a";
+    for path in ["new", "existing"] {
+        let sha = files
+            .commit_file(
+                &subject.repo,
+                "feature",
+                head,
+                path,
+                "content",
+                "test commit",
+            )
+            .await
+            .unwrap();
+        assert_ne!(sha, head);
+    }
+    let thread = perch_core::ThreadRef {
+        subject: subject.clone(),
+        id: perch_core::RemoteId::new("bb:comment:121"),
+        handle: perch_core::RemoteHandle::new("bb:comment:121@0"),
+    };
+    for resolved in [true, false] {
+        assert_eq!(
+            forge
+                .thread_resolution()
+                .unwrap()
+                .set_discussion_resolved(&thread, resolved)
+                .await
+                .unwrap(),
+            resolved
+        );
+    }
+    let options = perch_forge::MergeOptions {
+        head_sha: head.into(),
+        method: perch_core::MergeMethod::Merge,
+        commit_message: None,
+        auto_merge: false,
+        delete_source_branch: false,
+        admin_bypass: false,
+    };
+    let merge = forge.merges().unwrap();
+    assert!(matches!(
+        merge
+            .merge_change_request(
+                &subject,
+                perch_forge::MergeOptions {
+                    head_sha: "0".repeat(40),
+                    ..options.clone()
+                }
+            )
+            .await,
+        Err(perch_forge::ForgeError::Conflict(_))
+    ));
+    assert!(
+        merge
+            .merge_change_request(&subject, options)
+            .await
+            .unwrap()
+            .merged
+    );
+    // The repository list changes after discovery. A missing sibling must not interrupt either page.
+    let all = perch_forge::BrowseQuery {
+        state: Some(perch_forge::FilterState::Open),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let first = forge.browse(&all, None).await.unwrap();
+    assert_eq!(first.hits[0].number, 9);
+    assert!(first.discovery_limited);
+    let cursor = first.next_cursor.expect("second page");
+    let second = forge.browse(&all, Some(&cursor)).await.unwrap();
+    assert!(second.discovery_limited);
+    assert_eq!(second.hits[0].number, 8);
     let query = perch_forge::BrowseQuery {
         repos: vec![subject.repo.clone()],
         state: Some(perch_forge::FilterState::Open),
@@ -416,21 +751,19 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
     let Some(perch_forge::PostedCommentData::Conversation(row)) = comment.data else {
         panic!("expected comment receipt")
     };
-    assert!(!row.viewer_can_update && !row.viewer_can_delete);
-    // Data Center lists no comments to build a ref from, so the receipt
-    // stands in: Perch neither edits, deletes nor resolves there, and the
-    // adapter says so.
+    assert!(row.viewer_can_update && row.viewer_can_delete);
+    assert_eq!(row.handle.as_ref().unwrap().as_str(), "bb:comment:17@3");
     perch_forge_conformance::assert_comment_mutations(&forge, &comment.target).await;
     let features = forge.core_features();
-    assert!(!features.edit_description && !features.edit_comments && !features.delete_comments);
-    // Editing the description is a feature Data Center lacks, but naming the
-    // description as a comment, an issue description, or a comment on an
-    // issue, none of which Bitbucket has, is a caller bug, refused as one
-    // before the missing feature is, as Cloud refuses it.
-    assert!(matches!(
-        forge.update_change_request(&subject, "edited").await,
-        Err(perch_forge::ForgeError::Unsupported(_))
-    ));
+    assert!(features.edit_description && features.edit_comments && features.delete_comments);
+    assert_eq!(
+        forge
+            .update_change_request(&subject, "edited")
+            .await
+            .unwrap()
+            .body,
+        "edited"
+    );
     let description = perch_core::CommentRef {
         subject: subject.clone(),
         kind: perch_core::CommentKind::PullRequestBody,
@@ -463,30 +796,9 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
         forge.delete_comment(&on_issue).await,
         Err(perch_forge::ForgeError::InvalidRequest(_))
     ));
-    assert!(forge.repositories().is_none());
-    // Data Center has no thread resolution or state changes to hand out. The
-    // implementation Cloud shares still refuses it on the concrete type
-    // before any request: state changes as the all-false features report,
-    // and resolution, which has no features to report, as a caller bug.
-    assert!(forge.thread_resolution().is_none());
-    assert!(forge.change_state().is_none());
-    let thread = comment.target.thread.as_ref().unwrap();
-    for resolved in [true, false] {
-        assert!(matches!(
-            ThreadResolutionForge::set_discussion_resolved(&forge, thread, resolved).await,
-            Err(perch_forge::ForgeError::InvalidRequest(_))
-        ));
-    }
-    for action in [ChangeStateAction::Close, ChangeStateAction::Reopen] {
-        assert!(matches!(
-            ChangeStateForge::set_change_state(&forge, &subject, action).await,
-            Err(perch_forge::ForgeError::Unsupported(_))
-        ));
-    }
-    assert!(matches!(
-        ChangeStateForge::set_change_draft(&forge, &subject, true).await,
-        Err(perch_forge::ForgeError::Unsupported(_))
-    ));
+    assert!(forge.repositories().is_some());
+    assert!(forge.thread_resolution().is_some());
+    assert!(forge.change_state().is_some());
     let mut corporate = cfg;
     corporate.connection.host = "bb.example:8443".into();
     corporate.connection.ssh_user = Some("vcs".into());
@@ -498,8 +810,8 @@ async fn bitbucket_datacenter_passes_conformance_with_pull_request_refs() {
         forge.web_url(&perch_forge::WebUrlTarget::User("bob".into())),
         "https://bb.example:8443/stash/users/bob"
     );
-    assert!(!perch_forge::capabilities(&forge)
-        .intersects(ForgeCapabilities::THREAD_RESOLUTION | ForgeCapabilities::DRAFT_TOGGLE));
+    assert!(perch_forge::capabilities(&forge)
+        .contains(ForgeCapabilities::THREAD_RESOLUTION | ForgeCapabilities::DRAFT_TOGGLE));
     for (protocol, expected) in [
         (
             GitProtocol::Https,
@@ -628,11 +940,9 @@ async fn a_failed_verdict_keeps_confirmed_inline_and_summary_receipts() {
 }
 
 #[tokio::test]
-async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_batches() {
+async fn cloud_viewer_permissions_compare_by_account_id_and_submit_multiline_comments() {
     use perch_core::{Config, Side};
-    use perch_forge::{
-        DiffAnchor, ForgeError, InlineCommentDraft, ReviewSubmission, ReviewVerdict,
-    };
+    use perch_forge::{DiffAnchor, InlineCommentDraft, ReviewSubmission, ReviewVerdict};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -653,9 +963,14 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
                 let first_line = req.lines().next().unwrap_or("");
                 let method = first_line.split_whitespace().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                let body = if method == "POST" && path.contains("/comments") {
-                    comment_posts.fetch_add(1, Ordering::SeqCst);
-                    "{}"
+                let body = if path.ends_with("/activity?pagelen=50") {
+                    r#"{"values":[]}"#
+                } else if method == "POST" && path.contains("/comments") {
+                    let i = comment_posts.fetch_add(1, Ordering::SeqCst);
+                    if i == 1 {
+                        assert!(req.contains(r#""start_to":1"#));
+                    }
+                    r#"{"id":15,"created_on":"2026-01-01T00:00:00Z"}"#
                 } else if path == "/2.0/user" {
                     r#"{"account_id":"557058:alice-id","uuid":"{11111111-1111-1111-1111-111111111111}","username":"alice","nickname":"alice","display_name":"Alice"}"#
                 } else if path == "/2.0/repositories/our/project/pullrequests/7" {
@@ -741,8 +1056,7 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
         "merged PR description must not be marked editable"
     );
 
-    // Pre-batch validation must reject a multi-line comment before posting any earlier comment.
-    let err = forge
+    let review = forge
         .submit_review(
             &key,
             ReviewSubmission {
@@ -766,7 +1080,7 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
                         },
                     },
                     InlineCommentDraft {
-                        body: "invalid multi-line second".into(),
+                        body: "multi-line second".into(),
                         anchor: DiffAnchor {
                             path: "a.rs".into(),
                             old_path: None,
@@ -784,14 +1098,14 @@ async fn cloud_viewer_permissions_compare_by_account_id_and_reject_multiline_bat
             },
         )
         .await
-        .unwrap_err();
-    assert!(matches!(err, ForgeError::Unsupported(_)), "{err:?}");
-    assert_eq!(comment_posts.load(Ordering::SeqCst), 0);
+        .unwrap();
+    assert!(review.warning.is_none());
+    assert_eq!(comment_posts.load(Ordering::SeqCst), 2);
     server.abort();
 }
 
 #[tokio::test]
-async fn cloud_viewer_failure_is_cached_per_credential_version() {
+async fn cloud_viewer_retries_transient_failures_and_caches_missing_accounts() {
     use perch_core::Config;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -812,9 +1126,14 @@ async fn cloud_viewer_failure_is_cached_per_credential_version() {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                let (status, body) = if path == "/2.0/user" {
-                    user_gets.fetch_add(1, Ordering::SeqCst);
-                    ("404 Not Found", "{}")
+                let (status, body) = if path.ends_with("/activity?pagelen=50") {
+                    ("200 OK", r#"{"values":[]}"#)
+                } else if path == "/2.0/user" {
+                    if user_gets.fetch_add(1, Ordering::SeqCst) == 0 {
+                        ("401 Unauthorized", "{}")
+                    } else {
+                        ("404 Not Found", "{}")
+                    }
                 } else if path == "/2.0/repositories/our/project/pullrequests/7" {
                     (
                         "200 OK",
@@ -853,12 +1172,9 @@ async fn cloud_viewer_failure_is_cached_per_credential_version() {
 
     let first = forge.fetch_discussion(&key).await.unwrap();
     let second = forge.fetch_discussion(&key).await.unwrap();
-    assert!(!first.viewer_can_update && !second.viewer_can_update);
-    assert_eq!(
-        user_gets.load(Ordering::SeqCst),
-        1,
-        "failed /user lookup should be cached per credential version"
-    );
+    let third = forge.fetch_discussion(&key).await.unwrap();
+    assert!(!first.viewer_can_update && !second.viewer_can_update && !third.viewer_can_update);
+    assert_eq!(user_gets.load(Ordering::SeqCst), 2);
     server.abort();
 }
 
@@ -1009,7 +1325,9 @@ async fn cloud_satisfies_discussion_write_contract() {
                 let body_raw = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 let json_body: serde_json::Value =
                     serde_json::from_str(body_raw).unwrap_or(serde_json::Value::Null);
-                let resp = if path == "/2.0/user" {
+                let resp = if path.ends_with("/activity?pagelen=50") {
+                    r#"{"values":[]}"#.to_string()
+                } else if path == "/2.0/user" {
                     r#"{"username":"alice","display_name":"Alice"}"#.to_string()
                 } else if path == "/2.0/repositories/our/project/pullrequests/5" {
                     r#"{"id":5,"title":"PR","description":"desc","state":"OPEN","author":{"username":"alice"}}"#.to_string()
@@ -1132,6 +1450,13 @@ async fn dc_viewer_resolves_whoami_header_body_and_application_properties_fallba
 
     let cases = [
         Case {
+            whoami_header: "X-AUSERNAME: jane.doe%40corp.example\r\n",
+            whoami_body: "",
+            props_header: "",
+            expected: Some("jane.doe_corp.example"),
+            expect_props_hit: false,
+        },
+        Case {
             whoami_header: "X-AUSERNAME: alice\r\n",
             whoami_body: "",
             props_header: "",
@@ -1195,15 +1520,25 @@ async fn dc_viewer_resolves_whoami_header_body_and_application_properties_fallba
                         .unwrap_or("/")
                         .to_owned();
                     hits.lock().unwrap().push(path.clone());
-                    let (header, body) = if path == "/plugins/servlet/applinks/whoami" {
-                        (whoami_header, whoami_body)
+                    let (status_line, header, body) = if path == "/plugins/servlet/applinks/whoami"
+                    {
+                        ("200 OK", whoami_header, whoami_body)
                     } else if path == "/rest/api/1.0/application-properties" {
-                        (props_header, r#"{"version":"9.4.24"}"#)
+                        ("200 OK", props_header, r#"{"version":"9.4.24"}"#)
+                    } else if path.starts_with("/rest/api/1.0/users?filter=jane.doe%40corp.example")
+                    {
+                        (
+                            "200 OK",
+                            "",
+                            r#"{"values":[{"name":"jane.doe@corp.example","slug":"jane.doe_corp.example","avatarUrl":"/users/jane/avatar.png"}],"isLastPage":true}"#,
+                        )
+                    } else if path.starts_with("/rest/api/1.0/users?") {
+                        ("200 OK", "", r#"{"values":[],"isLastPage":true}"#)
                     } else {
-                        ("", "{}")
+                        ("404 Not Found", "", "{}")
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status_line}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = socket.write_all(resp.as_bytes()).await;

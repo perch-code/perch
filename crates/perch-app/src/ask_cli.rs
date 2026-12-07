@@ -22,7 +22,7 @@ pub fn run(args: &[String]) {
         [target, question] => (*target, None, *question),
         _ => {
             eprintln!(
-                "usage: perch --ask [--print-prompt] owner/repo#number [path:start-end] \"question\""
+                "usage: perch --ask [--print-prompt] <repo#N|project!N|URL> [path:start-end] \"question\""
             );
             std::process::exit(2);
         }
@@ -47,13 +47,10 @@ async fn ask(
     use perch_core::Side;
     use perch_git::{Preparer, Store};
 
-    let (full_name, number) = target.split_once('#').ok_or("expected owner/repo#number")?;
-    let number: u64 = number.parse().map_err(|_| "bad number")?;
-
     let drivers = perch_forges::default_drivers();
     let mut config = perch_engine::repos::load_resolved_async(&drivers).await;
-    let id = perch_core::parse_user_repo_input(full_name, &config.host_specs())
-        .map_err(|e| e.to_string())?;
+    let parsed = crate::cli_checkout::target(target, &config, &drivers).await?;
+    let (id, number) = (parsed.repo, parsed.number);
     let hard_scrub = config.forge_token_env();
     for problem in discover_with_scrub(&mut config.agent, &hard_scrub).await {
         eprintln!("note: {problem}");
@@ -70,22 +67,25 @@ async fn ask(
     // A number is a pull request or an issue; the forge says which. An issue
     // is asked about from the repository's home checkout, with no anchor.
     let pr_key = perch_core::SubjectKey::new(id.clone(), perch_core::ItemKind::PullRequest, number);
-    let (pr, issue, checkout) = match forge.fetch_change_request(&pr_key).await {
-        Ok(pr) => {
-            let checkout = preparer
-                .prepare(
-                    &id,
-                    number,
-                    &pr.head_sha,
-                    &pr.base_ref,
-                    &format!("perch/pr-{number}"),
-                    |_| {},
-                )
+    let kind = crate::cli_checkout::subject_kind(forge.as_ref(), &id, number, parsed.kind).await?;
+    let (pr, issue, checkout) = match kind {
+        perch_core::ItemKind::PullRequest => {
+            let pr = forge
+                .fetch_change_request(&pr_key)
                 .await
                 .map_err(|e| e.to_string())?;
+            let checkout = crate::cli_checkout::checkout(
+                &config,
+                &drivers,
+                forge.as_ref(),
+                &preparer,
+                &id,
+                &pr,
+            )
+            .await?;
             (Some(pr), None, checkout)
         }
-        Err(_) => {
+        perch_core::ItemKind::Issue => {
             let issue_key =
                 perch_core::SubjectKey::new(id.clone(), perch_core::ItemKind::Issue, number);
             let issues = forge
@@ -188,7 +188,7 @@ async fn ask(
             .await?;
             (Some(anchor), Some(file))
         }
-        Some(_) => return Err("an anchor needs a pull request".into()),
+        Some(_) => return Err("an anchor needs a change request".into()),
         None => (None, None),
     };
 
@@ -249,6 +249,7 @@ async fn ask(
         .unwrap_or_default()
     };
     let prompt = first_prompt(&PromptInput {
+        forge_kind: Some(forge.kind()),
         pull_request: pr.as_ref(),
         issue: issue.as_ref().map(|v| {
             (

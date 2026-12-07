@@ -80,7 +80,7 @@ bitflags! {
         const ISSUE_CLOSE_REASONS        = 1 << 25;
         /// Unsubscribing from a notification thread's underlying subject.
         const NOTIFICATION_UNSUBSCRIBE   = 1 << 26;
-        /// Filtering browse queries by viewer involvement.
+        /// Filtering browse queries by authorship and review requests.
         const BROWSE_INVOLVEMENT         = 1 << 27;
         /// Filtering browse queries by free-text search query.
         const BROWSE_TEXT                = 1 << 28;
@@ -88,6 +88,10 @@ bitflags! {
         const BROWSE_ALL_REPOS           = 1 << 29;
         /// Repositories organized with multi-segment nested group/namespace paths.
         const NESTED_REPO_PATHS          = 1 << 30;
+        /// Filtering browse queries by mentions of the viewer.
+        const BROWSE_MENTIONS            = 1 << 31;
+        /// Filtering browse queries by assignment to the viewer.
+        const BROWSE_ASSIGNED            = 1 << 32;
     }
 }
 
@@ -126,6 +130,8 @@ impl ForgeCapabilities {
             | Self::ISSUE_CLOSE_REASONS
             | Self::NOTIFICATION_UNSUBSCRIBE
             | Self::BROWSE_INVOLVEMENT
+            | Self::BROWSE_MENTIONS
+            | Self::BROWSE_ASSIGNED
             | Self::BROWSE_TEXT
             | Self::BROWSE_ALL_REPOS
     }
@@ -136,9 +142,12 @@ impl ForgeCapabilities {
 /// request-changes mutation) changes what it reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoreFeatures {
-    /// `browse` filters by the viewer's involvement (authored, assigned,
-    /// review requested, mentioned).
+    /// `browse` filters by authorship and review requests.
     pub browse_involvement: bool,
+    /// Filter by mentions of the viewer.
+    pub browse_mentions: bool,
+    /// Filter by assignment to the viewer.
+    pub browse_assigned: bool,
     /// `browse` filters by a free-text query, which `issue_references` also needs.
     pub browse_text: bool,
     /// `browse` searches every visible repository when none is named.
@@ -358,6 +367,8 @@ fn derive_capabilities(sources: CapabilitySources<'_>) -> ForgeCapabilities {
             ForgeCapabilities::BROWSE_INVOLVEMENT,
             core.browse_involvement,
         ),
+        (ForgeCapabilities::BROWSE_MENTIONS, core.browse_mentions),
+        (ForgeCapabilities::BROWSE_ASSIGNED, core.browse_assigned),
         (ForgeCapabilities::BROWSE_TEXT, core.browse_text),
         (ForgeCapabilities::BROWSE_ALL_REPOS, core.browse_all_repos),
         (
@@ -406,7 +417,13 @@ fn browse_refusal(core: CoreFeatures, issues: bool, query: &BrowseQuery) -> Opti
     if query.repos.is_empty() && !core.browse_all_repos {
         return Some("browse without a repository");
     }
-    if query.involvement != Involvement::Any && !core.browse_involvement {
+    let supported = match query.involvement {
+        Involvement::Any => true,
+        Involvement::AuthoredByMe | Involvement::ReviewRequestedFromMe => core.browse_involvement,
+        Involvement::AssignedToMe => core.browse_assigned,
+        Involvement::MentioningMe => core.browse_mentions,
+    };
+    if !supported {
         return Some("browse involvement filters");
     }
     if query.text.as_deref().is_some_and(|s| !s.trim().is_empty()) && !core.browse_text {
@@ -643,6 +660,16 @@ mod tests {
                 C::BROWSE_INVOLVEMENT,
             ),
             (
+                "core.browse_mentions",
+                |s| s.core.browse_mentions = true,
+                C::BROWSE_MENTIONS,
+            ),
+            (
+                "core.browse_assigned",
+                |s| s.core.browse_assigned = true,
+                C::BROWSE_ASSIGNED,
+            ),
+            (
                 "core.browse_text",
                 |s| s.core.browse_text = true,
                 C::BROWSE_TEXT,
@@ -738,6 +765,22 @@ mod tests {
                 },
             ),
             (
+                ForgeCapabilities::BROWSE_MENTIONS,
+                BrowseQuery {
+                    repos: vec![repo.clone()],
+                    involvement: Involvement::MentioningMe,
+                    ..Default::default()
+                },
+            ),
+            (
+                ForgeCapabilities::BROWSE_ASSIGNED,
+                BrowseQuery {
+                    repos: vec![repo.clone()],
+                    involvement: Involvement::AssignedToMe,
+                    ..Default::default()
+                },
+            ),
+            (
                 ForgeCapabilities::BROWSE_TEXT,
                 BrowseQuery {
                     repos: vec![repo.clone()],
@@ -755,13 +798,15 @@ mod tests {
                 },
             ),
         ];
-        for bits in 0..16u8 {
+        for bits in 0..64u8 {
             let sources = CapabilitySources {
                 issues: (bits & 1 != 0).then_some(IssueFeatures::default()),
                 core: CoreFeatures {
                     browse_all_repos: bits & 2 != 0,
                     browse_involvement: bits & 4 != 0,
                     browse_text: bits & 8 != 0,
+                    browse_mentions: bits & 16 != 0,
+                    browse_assigned: bits & 32 != 0,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -790,12 +835,14 @@ mod tests {
             Involvement::AssignedToMe,
             Involvement::MentioningMe,
         ];
-        for bits in 0..16u8 {
+        for bits in 0..64u8 {
             let issues = bits & 1 != 0;
             let core = CoreFeatures {
                 browse_all_repos: bits & 2 != 0,
                 browse_involvement: bits & 4 != 0,
                 browse_text: bits & 8 != 0,
+                browse_mentions: bits & 16 != 0,
+                browse_assigned: bits & 32 != 0,
                 ..Default::default()
             };
             for kind in [None, Some(ItemKind::PullRequest), Some(ItemKind::Issue)] {
@@ -811,7 +858,12 @@ mod tests {
                             };
                             let runnable = (kind != Some(ItemKind::Issue) || issues)
                                 && (!repos.is_empty() || core.browse_all_repos)
-                                && (involvement == Involvement::Any || core.browse_involvement)
+                                && match involvement {
+                                    Involvement::Any => true,
+                                    Involvement::MentioningMe => core.browse_mentions,
+                                    Involvement::AssignedToMe => core.browse_assigned,
+                                    _ => core.browse_involvement,
+                                }
                                 && (text.is_none_or(|t| t.trim().is_empty()) || core.browse_text);
                             assert_eq!(
                                 browse_refusal(core, issues, &query).is_none(),
@@ -925,8 +977,8 @@ mod tests {
         assert!(!gh.contains(ForgeCapabilities::NESTED_REPO_PATHS));
         assert_eq!(
             gh.bits().count_ones(),
-            30,
-            "GitHub defaults should contain 30 of the 31 capability bits"
+            32,
+            "GitHub defaults should contain 32 of the 33 capability bits"
         );
     }
 }

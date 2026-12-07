@@ -190,7 +190,10 @@ struct Unread {
 
 impl Unread {
     fn of(state: AppState, item: &Item) -> Self {
-        let activity = item.subject.is_none()
+        let activity = item
+            .subject
+            .as_ref()
+            .is_none_or(|s| !state.has_remote_inbox(s.repo()))
             && state.item_activity.with_untracked(|all| {
                 all.get(&item.id)
                     .is_some_and(|a| a.is_visible() && !a.is_unread())
@@ -285,7 +288,10 @@ fn faces(state: AppState, item: &Item) -> impl Fn() -> Vec<nav_row::Face> + 'sta
                 nav_row::Face::new(issue.author_avatar_url.clone(), issue.author_login.clone())
             }
         };
-        ((subject.repo().clone(), subject.number()), author)
+        (
+            (subject.repo().clone(), subject.kind(), subject.number()),
+            author,
+        )
     });
     move || match &subject {
         Some((key, author)) => state
@@ -310,7 +316,12 @@ fn faces(state: AppState, item: &Item) -> impl Fn() -> Vec<nav_row::Face> + 'sta
 /// Codex's byline says of a branch. A branch with no pull request or
 /// issue has no number, and its name is already the title.
 fn byline(state: AppState, item: &Item) -> impl IntoView {
-    let reference = nav_row::reference(item.subject.as_ref().map(|subject| subject.number()));
+    let reference = nav_row::reference(
+        item.subject
+            .as_ref()
+            .map(|subject| (subject.kind(), subject.number())),
+        state.forge_kind_for_repo(item.subject_repo()),
+    );
     byline_with(state, item, reference, None)
 }
 
@@ -321,7 +332,13 @@ pub(crate) fn inbox_byline(
     item: &Item,
     activity: &perch_core::ActivityEvent,
 ) -> impl IntoView {
-    let reference = item.branch().unwrap_or_default().to_string();
+    let reference = item.subject.as_ref().map_or_else(
+        || item.branch().unwrap_or_default().to_owned(),
+        |s| {
+            s.kind()
+                .reference(state.forge_kind_for_repo(s.repo()), s.number())
+        },
+    );
     byline_with(state, item, reference, Some(activity))
 }
 
@@ -353,6 +370,7 @@ fn byline_with(
         None => (None, None),
     };
     let subject_repo = item.subject_repo().clone();
+    let forge = state.forge_kind_for_repo(&subject_repo);
     nav_row::byline(
         state,
         faces,
@@ -367,7 +385,7 @@ fn byline_with(
                             .repo_supports(&subject_repo, perch_forge::ForgeCapabilities::CI_CHECKS)
                     })
                 },
-                move |checks| nav_row::chips(checks, review),
+                move |checks| nav_row::chips(checks, review, forge),
             ),
             activity_note(activity),
             nav_row::note(item.divergence().map(|d| d.label()), theme::draft_yellow),

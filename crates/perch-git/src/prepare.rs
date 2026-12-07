@@ -319,7 +319,7 @@ pub struct MissingBlobs(Vec<u8>);
 #[derive(Clone)]
 pub struct Preparer {
     target: Option<(RepoKey, Git)>,
-    sources: std::collections::BTreeMap<RepoKey, Git>,
+    sources: std::collections::BTreeMap<RepoKey, Result<Git, String>>,
     git: Git,
     store: Store,
     /// A repository's, held while its bare clone is made, so two callers
@@ -342,8 +342,10 @@ const DEFAULT_BRANCH_KEY: &str = "perch.defaultBranch";
 /// Only a rejected source object permits a second fetch. SSH, TLS and
 /// credential failures must be returned without contacting another repository.
 fn remote_rejected_object(stderr: &str, oid: &str) -> bool {
+    let oid_lower = oid.to_ascii_lowercase();
     stderr.lines().any(|line| {
-        (line.contains(oid) || line.contains("upload-pack"))
+        let lower = line.to_ascii_lowercase();
+        (lower.contains(&oid_lower) || line.contains("upload-pack"))
             && [
                 "not our ref",
                 "couldn't find remote ref",
@@ -411,6 +413,16 @@ impl Preparer {
         repo: &RepoKey,
         transport: crate::RemoteTransport,
     ) -> Result<Self, Error> {
+        self.with_source_transport_result(repo, Ok(transport))
+    }
+
+    /// The target may already serve a private fork's commit. Save a failed
+    /// credential lookup so the checkout can report it if it needs the fork.
+    pub fn with_source_transport_result(
+        &self,
+        repo: &RepoKey,
+        transport: Result<crate::RemoteTransport, String>,
+    ) -> Result<Self, Error> {
         let Some((target, _)) = &self.target else {
             return Err(Error::Parse(
                 "a fork transport requires a target repository".into(),
@@ -419,8 +431,14 @@ impl Preparer {
         if target.host() != repo.host() || target == repo {
             return Err(Error::Parse("invalid change source repository".into()));
         }
-        let mut network = Git::new(None);
-        network.endpoint = Some(Arc::new(crate::transport::Endpoint::new(repo, transport)?));
+        let network = match transport {
+            Ok(transport) => {
+                let mut git = Git::new(None);
+                git.endpoint = Some(Arc::new(crate::transport::Endpoint::new(repo, transport)?));
+                Ok(git)
+            }
+            Err(cause) => Err(cause),
+        };
         let mut bound = self.clone();
         bound.sources.insert(repo.clone(), network);
         Ok(bound)
@@ -432,7 +450,9 @@ impl Preparer {
             Some(_) => self
                 .sources
                 .get(repo)
-                .ok_or_else(|| Error::Parse(format!("no Git transport selected for {repo}"))),
+                .ok_or_else(|| Error::Parse(format!("no Git transport selected for {repo}")))?
+                .as_ref()
+                .map_err(|cause| Error::Parse(format!("Could not access fork {repo}: {cause}"))),
             None => Ok(&self.git),
         }
     }
@@ -1834,6 +1854,13 @@ impl Preparer {
                             .await?;
                         return Ok(());
                     }
+                    let (source_git, url) = if self.target.is_some() {
+                        let git = self.network(source)?;
+                        let url = self.destination(git, Some(bare), "origin", false).await?;
+                        (git, url)
+                    } else {
+                        (&self.git, default_clone_url(source)?)
+                    };
                     network
                         .run(
                             Some(bare),
@@ -1852,13 +1879,6 @@ impl Preparer {
                             FETCH_TIMEOUT,
                         )
                         .await?;
-                    let (source_git, url) = if self.target.is_some() {
-                        let git = self.network(source)?;
-                        let url = self.destination(git, Some(bare), "origin", false).await?;
-                        (git, url)
-                    } else {
-                        (&self.git, default_clone_url(source)?)
-                    };
                     source_git
                         .run(
                             Some(bare),

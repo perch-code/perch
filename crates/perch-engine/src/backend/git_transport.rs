@@ -81,11 +81,8 @@ impl Ctx {
             .source_repo()
             .filter(|s| **s != upstream && *s != clone)
         {
-            let transport = self
-                .transport_for_repo(source)
-                .await
-                .map_err(Error::Parse)?;
-            prep = prep.with_source_transport(source, transport)?;
+            prep =
+                prep.with_source_transport_result(source, self.transport_for_repo(source).await)?;
         }
         self.with_current_forges(&state, || prep).ok_or_else(|| {
             Error::Parse(format!("The forge for {clone} changed while preparing Git"))

@@ -11,6 +11,8 @@ import secrets
 import ssl
 import subprocess
 import tempfile
+from email.parser import BytesParser
+from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -84,6 +86,10 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        if not self.server.quiet:
+            super().log_request(code, size)
+
     def send_bytes(self, status, payload=b"", headers=()):
         self.send_response(status)
         for key, value in headers:
@@ -126,10 +132,40 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self.read_body()
             if url.path.startswith("/2.0/"):
-                data = json.loads(body) if body else {}
+                if self.headers.get_content_type() == "multipart/form-data":
+                    content_type = self.headers["Content-Type"]
+                    parts = BytesParser(policy=default).parsebytes(
+                        f"Content-Type: {content_type}\r\n\r\n".encode() + body
+                    )
+                    data = {}
+                    for part in parts.iter_parts():
+                        name = part.get_param("name", header="content-disposition")
+                        if name:
+                            data[name] = part.get_payload(decode=True).decode("utf-8")
+                            if name.startswith("/"):
+                                data["_file_attributes"] = (
+                                    part.get_param("x-attributes", header="content-disposition") or ""
+                                )
+                else:
+                    data = json.loads(body) if body else {}
                 if not isinstance(data, dict):
                     raise ValueError("expected a JSON object")
-                status, payload = self.server.api.request(self.command, self.path, data, self.server.origin)
+                api = self.server.api
+                for name, repo in api.repos.items():
+                    if url.path == "/2.0/repositories/" + name or url.path.startswith(
+                        "/2.0/repositories/" + name + "/"
+                    ):
+                        api = repo
+                        break
+                status, payload = api.request(self.command, self.path, data, self.server.origin)
+                if status == 201 and url.path.endswith("/src") and isinstance(payload, dict) and payload.get("hash"):
+                    location = self.server.origin + url.path[:-3] + "commit/" + payload["hash"]
+                    self.send_bytes(201, headers=[("Location", location)])
+                    return
+                if isinstance(payload, bytes):
+                    media_type = "text/html" if url.path.endswith(".html") else "application/octet-stream"
+                    self.send_bytes(status, payload, [("Content-Type", media_type)])
+                    return
                 self.send_bytes(status, json.dumps(payload).encode() if payload is not None else b"",
                                 [("Content-Type", "application/json")])
                 return
@@ -137,9 +173,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, str(error))
             return
 
-        prefix = f"/{REPO}.git/"
+        prefix = next(
+            (f"/{name}.git/" for name in self.server.api.repos if url.path.startswith(f"/{name}.git/")), ""
+        )
         endpoints = {"info/refs": "GET", "git-upload-pack": "POST", "git-receive-pack": "POST"}
-        if not url.path.startswith(prefix) or endpoints.get(url.path[len(prefix):]) != self.command:
+        if not prefix or endpoints.get(url.path[len(prefix) :]) != self.command:
             self.send_error(404)
             return
         env = {
@@ -157,7 +195,9 @@ class Handler(BaseHTTPRequestHandler):
         }
         result = subprocess.run(["git", "http-backend"], input=body, stdout=subprocess.PIPE, env=env)
         header, sep, pack = result.stdout.partition(b"\r\n\r\n")
-        if result.returncode or not sep:
+        # Upload-pack can return a Git protocol error packet after its HTTP
+        # headers. Forward it so clients can distinguish an absent fork object.
+        if not sep:
             self.send_error(500, "git http-backend failed")
             return
         status = 200
@@ -179,6 +219,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quiet", action="store_true", help="suppress the HTTP access log")
     parser.add_argument("--port", type=int, default=18443)
     parser.add_argument("--state", type=Path, default=Path(__file__).resolve().parent / ".state")
     args = parser.parse_args()
@@ -186,10 +227,23 @@ def main():
     state = args.state.resolve()
     state.mkdir(parents=True, exist_ok=True)
     with Server(("127.0.0.1", args.port), Handler) as server:
+        server.quiet = args.quiet
         server.state = state
         server.origin = f"https://127.0.0.1:{server.server_port}"
         bare = seed_git(state)
         server.api = CloudAPI(state / "api.sqlite", bare, *REPO.split("/"))
+        fork_path = state / "perch/demo-fork.git"
+        if not fork_path.exists():
+            subprocess.run(
+                ["git", "clone", "--quiet", "--bare", "--no-local", str(bare), str(fork_path)], check=True
+            )
+        fork = CloudAPI(state / "fork.sqlite", fork_path, "perch", "demo-fork")
+        fork.repository["parent"] = server.api.repository
+        server.api.repos["perch/demo-fork"] = fork
+        fork.repos = server.api.repos
+        for api in server.api.repos.values():
+            for user in api.members:
+                user["links"] = {"avatar": {"href": server.origin + "/avatar/" + user["account_id"]}}
         server.api.seed()
         token_file = state / "token"
         if not token_file.exists():

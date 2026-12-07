@@ -147,6 +147,7 @@ struct Request<'a> {
     body: Option<&'a [u8]>,
     headers: &'a HeaderMap,
     media: bool,
+    prefix_only: bool,
     limit: usize,
     timeout: Duration,
 }
@@ -166,6 +167,7 @@ pub struct HttpClient {
     trusted: Vec<Url>,
     restrict_paths: bool,
     require_auth: bool,
+    dc_permissions: bool,
     connect_timeout: Duration,
     request_timeout: Duration,
     scheme: AuthScheme,
@@ -246,6 +248,7 @@ impl HttpClient {
             trusted,
             restrict_paths: false,
             require_auth: false,
+            dc_permissions: false,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme,
@@ -255,6 +258,13 @@ impl HttpClient {
             trusted_client: OnceCell::new(),
             public_client: OnceCell::new(),
         })
+    }
+
+    /// Data Center identifies an authenticated caller denied repository access
+    /// with a 401 and its canonical username in X-AUSERNAME.
+    pub fn with_bitbucket_dc_permissions(mut self) -> Self {
+        self.dc_permissions = true;
+        self
     }
 
     /// Resolve the same cached credentials used for API requests so an explicitly
@@ -368,6 +378,7 @@ impl HttpClient {
                 body,
                 headers,
                 media: false,
+                prefix_only: false,
                 limit: MAX_API_BYTES,
                 timeout: self.request_timeout,
             },
@@ -410,14 +421,119 @@ impl HttpClient {
         if body.is_some() {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
-        self.api_request(method, url, body, &headers, false, Some(expected))
+        self.send_with_headers_for_credentials(method, url, body, &headers, expected)
+            .await
+    }
+
+    /// Send a version-pinned mutation with an explicit content type, such as a multipart file edit.
+    pub async fn send_with_headers_for_credentials(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &HeaderMap,
+        expected: CredentialVersion,
+    ) -> Result<HttpResponse, HttpError> {
+        self.send_raw_for_credentials(method, url, body, headers, expected)
             .await?
             .check(&self.provider)
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, HttpError> {
-        decode(self.send(Method::GET, url, None, &[]).await?)
+        self.get_json_limited(url, MAX_API_BYTES).await
     }
+
+    /// Authenticated API read with a tighter maximum response size.
+    pub async fn get_json_limited<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        limit: usize,
+    ) -> Result<T, HttpError> {
+        let response = self
+            .exchange(
+                url,
+                Request {
+                    method: Method::GET,
+                    body: None,
+                    headers: &HeaderMap::new(),
+                    expected_credentials: None,
+                    media: false,
+                    prefix_only: false,
+                    limit: limit.min(MAX_API_BYTES),
+                    timeout: self.request_timeout,
+                },
+                true,
+            )
+            .await?
+            .check(&self.provider)?;
+        decode(response)
+    }
+
+    /// Read a bounded prefix from an authenticated raw-file API. Stop consuming
+    /// the response at the limit even if the server ignores the Range header.
+    pub async fn get_file_prefix(
+        &self,
+        url: &str,
+        limit: usize,
+    ) -> Result<(Bytes, bool), HttpError> {
+        let limit = limit.min(MAX_API_BYTES);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::RANGE,
+            HeaderValue::from_str(&format!("bytes=0-{limit}"))
+                .map_err(|e| HttpError::InvalidRequest(e.to_string()))?,
+        );
+        let response = self
+            .exchange(
+                url,
+                Request {
+                    method: Method::GET,
+                    body: None,
+                    headers: &headers,
+                    expected_credentials: None,
+                    media: false,
+                    prefix_only: true,
+                    limit: limit + 1,
+                    timeout: self.request_timeout,
+                },
+                true,
+            )
+            .await?;
+        if response.status == StatusCode::RANGE_NOT_SATISFIABLE
+            && response
+                .headers
+                .get(http::header::CONTENT_RANGE)
+                .is_some_and(|v| v == "bytes */0")
+        {
+            return Ok((Bytes::new(), false));
+        }
+        let response = response.check(&self.provider)?;
+        let from_range = if response.status == StatusCode::PARTIAL_CONTENT {
+            let range = response
+                .headers
+                .get(http::header::CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|r| r.strip_prefix("bytes 0-"))
+                .and_then(|r| r.split_once('/'))
+                .ok_or_else(|| HttpError::Decode("unexpected file range".into()))?;
+            let end = range
+                .0
+                .parse::<u64>()
+                .map_err(|e| HttpError::Decode(e.to_string()))?;
+            range
+                .1
+                .parse::<u64>()
+                .map_or(true, |size| end.saturating_add(1) < size)
+        } else {
+            false
+        };
+        let len = response.body.len();
+        Ok((
+            response.body.slice(..len.min(limit)),
+            from_range || len > limit,
+        ))
+    }
+
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,
         url: &str,
@@ -521,6 +637,7 @@ impl HttpClient {
             trusted: Vec::new(),
             restrict_paths: false,
             require_auth: false,
+            dc_permissions: false,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             scheme: AuthScheme::Bearer,
@@ -566,6 +683,7 @@ impl HttpClient {
                     headers: &headers,
                     body: None,
                     media: true,
+                    prefix_only: false,
                     limit: max_bytes,
                     timeout,
                 },
@@ -717,7 +835,13 @@ impl HttpClient {
             };
             let status = response.status();
             let headers = response.headers();
-            let mut intercepted = expects_json
+            let is_attachment = headers
+                .get(http::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("attachment"));
+            let mut intercepted = !req.media
+                && (expects_json || (self.dc_permissions && !is_attachment))
                 && matches!(
                     status,
                     StatusCode::OK | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -761,6 +885,9 @@ impl HttpClient {
                 }
             }
             if intercepted {
+                if req.media {
+                    return Err(self.expired());
+                }
                 if let (Some(access), Some((generation, _))) = (&self.access, &sent_access) {
                     access.invalidate(*generation).await;
                     if !refreshed_access {
@@ -770,7 +897,20 @@ impl HttpClient {
                 }
                 return Err(self.expired());
             }
-            if status == StatusCode::UNAUTHORIZED {
+            let status = if self.dc_permissions
+                && trusted
+                && status == StatusCode::UNAUTHORIZED
+                && headers
+                    .get("X-AUSERNAME")
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::trim)
+                    .is_some_and(|user| !user.is_empty() && !user.eq_ignore_ascii_case("anonymous"))
+            {
+                StatusCode::FORBIDDEN
+            } else {
+                status
+            };
+            if status == StatusCode::UNAUTHORIZED && !req.media {
                 let mut changed = false;
                 let used_token = sent_token.is_some();
                 if let Some((generation, old_token)) = sent_token {
@@ -860,12 +1000,9 @@ fn network(error: reqwest::Error) -> HttpError {
 }
 
 async fn read_body(mut response: reqwest::Response, req: &Request<'_>) -> Result<Bytes, HttpError> {
-    let truncate = !response.status().is_success();
-    let limit = if truncate {
-        ERROR_BODY_LIMIT
-    } else {
-        req.limit
-    };
+    let failure = !response.status().is_success();
+    let truncate = req.prefix_only || failure;
+    let limit = if failure { ERROR_BODY_LIMIT } else { req.limit };
     let too_large = || HttpError::InvalidRequest(format!("response exceeds {limit} bytes"));
     if !truncate && response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(too_large());

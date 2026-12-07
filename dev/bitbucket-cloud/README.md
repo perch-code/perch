@@ -14,7 +14,7 @@ From a second terminal in the repository root, run Perch's adapter against the f
 cargo test -p perch-forge-bitbucket --test live_local cloud_reads_and_writes -- --ignored
 ```
 
-This checks identity, PR browsing, checks and discussion reads, then posts, edits, resolves and deletes comments. The test adds discussion history to PR #1. For a custom state directory or port, pass the matching `PERCH_CLOUD_STATE` (absolute path) or `PERCH_CLOUD_PORT` environment variable to the test.
+The test adds discussion history to PR #1. It creates fresh branches in the fixture's source repository and fork to exercise multiline reviews, reviewer identity, browsing, stale-head conflicts, suggestion commits, merge tasks and history sync. For a custom state directory or port, pass the matching `PERCH_CLOUD_STATE` (absolute path) or `PERCH_CLOUD_PORT` environment variable to the test.
 
 Run `python3 dev/bitbucket-cloud/test_git.py` for a standalone transport test. It starts an isolated fixture, pushes a change to an open PR, and checks that its SHA and declined state survive a restart.
 
@@ -46,4 +46,4 @@ GIT_SSL_CAINFO="$PWD/dev/bitbucket-cloud/.state/tls/ca.pem" \
     git -c credential.helper= clone https://x-token-auth@127.0.0.1:18443/perch/demo.git
 ```
 
-The API models one viewer and one repository. You can push branches, open and decline PRs, edit descriptions, set drafts, submit review verdicts and work with paginated comments and inline threads. Open PRs resolve their branch tips against the Git repository. The fixture has no web UI, fork or merge simulation.
+The fixture serves two bare Git repositories, `perch/demo` and its fork `perch/demo-fork`. Pushes, suggestion commits and pull request merges update the same refs the REST API reads.

@@ -800,7 +800,7 @@ pub fn submit_review_outcome(
             text.push(' ');
         }
         text.push_str(&format!(
-            "GitHub takes comments only on files the pull request changes, \
+            "The forge accepts inline comments only on changed files, \
              so {which} {} still {}.",
             if n == 1 { "is" } else { "are" },
             if n == 1 { "a draft" } else { "drafts" },
@@ -829,7 +829,7 @@ pub fn submit_review_outcome(
             text.push(' ');
         }
         text.push_str(&format!(
-            "{} could not be matched to what GitHub returned and {} still {}.",
+            "{} could not be matched to the posted review and {} still {}.",
             count_of(n, "comment", "comments"),
             if n == 1 { "is" } else { "are" },
             if n == 1 { "a draft" } else { "drafts" },
@@ -1090,7 +1090,7 @@ type SubjectUsers<K> = HashMap<K, Option<Arc<Vec<perch_core::MentionableUser>>>>
 /// struct is `Copy` and can be handed to any view closure.
 #[derive(Clone, Copy)]
 pub struct ReviewState {
-    forge_routing: Option<crate::state::ForgeRouting>,
+    pub(crate) forge_routing: Option<crate::state::ForgeRouting>,
     /// `None` until a pull request is open: an issue and a bare branch
     /// have none.
     pub pull_request: RwSignal<Option<Arc<PullRequest>>>,
@@ -1789,7 +1789,7 @@ impl ReviewState {
         self
     }
 
-    fn subject_repo(self) -> Option<perch_core::RepoKey> {
+    pub(crate) fn subject_repo(self) -> Option<perch_core::RepoKey> {
         self.pull_request
             .with(|pr| pr.as_ref().map(|p| p.repo.clone()))
             .or_else(|| self.issue.with(|i| i.as_ref().map(|i| i.repo.clone())))
@@ -1805,6 +1805,11 @@ impl ReviewState {
             Some(routes) => routes.kind(&repo),
             None => perch_forge::web::unconfigured_public_kind(repo.host()),
         }
+    }
+
+    pub(crate) fn presentation(self) -> perch_core::ForgeKind {
+        self.forge_kind()
+            .unwrap_or_else(perch_core::ForgeKind::local)
     }
 
     pub(crate) fn supports(self, capability: perch_forge::ForgeCapabilities) -> bool {
@@ -5027,13 +5032,6 @@ impl ReviewState {
         end: usize,
     ) -> Option<Anchor> {
         let (start, end) = (start.min(end), start.max(end));
-        let start = if start != end
-            && !self.supports(perch_forge::ForgeCapabilities::INLINE_MULTILINE_COMMENTS)
-        {
-            end
-        } else {
-            start
-        };
         Some(Anchor {
             path: file.path.clone(),
             start_line: start as u32 + 1,
@@ -8696,13 +8694,13 @@ mod tests {
             .as_deref(),
             Some(
                 "Posted the review and 2 comments. 1 reply did not post: GitHub returned 422: nope. \
-                 1 comment could not be matched to what GitHub returned and is still a draft."
+                 1 comment could not be matched to the posted review and is still a draft."
             )
         );
         assert_eq!(
             submit_review_outcome(true, 0, &["c1".into(), "c2".into()], &[], &[], &kept).as_deref(),
             Some(
-                "Posted the review. 2 comments could not be matched to what GitHub returned and \
+                "Posted the review. 2 comments could not be matched to the posted review and \
                  are still drafts."
             )
         );
@@ -8776,15 +8774,13 @@ mod tests {
         assert_eq!(
             submit_review_outcome(true, 1, &[], &[], &["a".into()], &kept).as_deref(),
             Some(
-                "Posted the review and 1 comment. GitHub takes comments only on files the pull \
-                 request changes, so src/a.rs:9 is still a draft."
+                "Posted the review and 1 comment. The forge accepts inline comments only on changed files, so src/a.rs:9 is still a draft."
             )
         );
         assert_eq!(
             submit_review_outcome(true, 0, &[], &[], &["a".into(), "b".into()], &kept).as_deref(),
             Some(
-                "Posted the review. GitHub takes comments only on files the pull request \
-                 changes, so src/a.rs:9 and src/b.rs:3\u{2013}5 are still drafts."
+                "Posted the review. The forge accepts inline comments only on changed files, so src/a.rs:9 and src/b.rs:3\u{2013}5 are still drafts."
             )
         );
         // No review went, and a reply under one of them could not follow it.
@@ -8796,7 +8792,7 @@ mod tests {
         assert_eq!(
             submit_review_outcome(false, 0, &[], &orphaned, &four, &kept).as_deref(),
             Some(
-                "GitHub takes comments only on files the pull request changes, so \
+                "The forge accepts inline comments only on changed files, so \
                  src/a.rs:9, src/b.rs:3\u{2013}5, src/c.rs:1 and 1 more are still drafts. 1 reply \
                  did not post: the comment that opens its thread did not post."
             )
@@ -8804,7 +8800,7 @@ mod tests {
         assert_eq!(
             submit_review_outcome(false, 0, &[], &[], &["gone".into()], &kept).as_deref(),
             Some(
-                "GitHub takes comments only on files the pull request changes, so \
+                "The forge accepts inline comments only on changed files, so \
                  1 comment is still a draft."
             )
         );

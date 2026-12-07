@@ -441,7 +441,7 @@ fn worktree_summary_editor(
                 phases: floem::context::Phases::CAPTURE,
             },
             move |_, key: &KeyboardEvent| {
-                if key_mentioner.key(key) || key_tabs.key(key) {
+                if key_mentioner.key(key) || key_tabs.key(key, state) {
                     return EventPropagation::Stop;
                 }
                 if key.code == Code::Escape && key.modifiers.is_empty() {
@@ -878,7 +878,14 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                 };
                 chips(closes, move |n| {
                     let (backend, repo) = (backend.clone(), repo.clone());
-                    let preview_url = format!("https://{repo}/issues/{n}");
+                    let preview_url = state.target_web_url(
+                        &repo,
+                        &perch_forge::WebUrlTarget::Subject(perch_core::SubjectKey::new(
+                            repo.clone(),
+                            ItemKind::Issue,
+                            n,
+                        )),
+                    );
                     let open = move || {
                         crate::ui::agents::dropdown::close(state, false);
                         // By number rather than by row: the issue may
@@ -886,15 +893,20 @@ pub(crate) fn details(app: AppState, state: ReviewState, backend: Rc<Backend>) -
                         let navigation_id = backend.open_subject(&repo, ItemKind::Issue, n);
                         app.begin_open("Reading the issue", navigation_id);
                     };
-                    crate::ui::link_preview::with_link_preview(
-                        chip(
-                            format!("#{n}"),
-                            theme::badge_bg,
-                            theme::fg_muted,
-                            Some(Rc::new(open)),
-                        ),
-                        crate::review::linked_text::Target::Url(preview_url),
-                    )
+                    let chip = chip(
+                        format!("#{n}"),
+                        theme::badge_bg,
+                        theme::fg_muted,
+                        Some(Rc::new(open)),
+                    );
+                    match preview_url {
+                        Some(url) => crate::ui::link_preview::with_link_preview(
+                            chip,
+                            crate::review::linked_text::Target::Url(url),
+                        )
+                        .into_any(),
+                        None => chip.into_any(),
+                    }
                 })
                 .into_any()
             },
@@ -1211,7 +1223,21 @@ fn inbox(
                 },
             )
             .into_view()
-            .style(reached_by_tab),
+            .style(reached_by_tab)
+            .style(move |s| {
+                let has_actions = !notification
+                    || state.item.with(|item| {
+                        item.as_ref().is_some_and(|item| {
+                            use perch_forge::ForgeCapabilities as Cap;
+                            app.forge_routing()
+                                .capabilities(item.subject_repo())
+                                .intersects(
+                                    Cap::NOTIFICATION_UNREAD | Cap::NOTIFICATION_UNSUBSCRIBE,
+                                )
+                        })
+                    });
+                s.apply_if(!has_actions, |s| s.hide())
+            }),
         ))
         .style(|s| s.items_center().min_width(0.0).col_gap(6.0))
         .into_any();
@@ -1607,9 +1633,15 @@ fn churn_meter(state: ReviewState) -> impl IntoView {
 /// the reader's own is its repository alone, and one with no GitHub
 /// remote has no slug worth a word: the sidebar's heading already says
 /// which repository it is.
-fn repo_line(item: &Item) -> String {
+fn repo_line(item: &Item, forge: Option<perch_core::ForgeKind>) -> String {
     match &item.subject {
-        Some(ItemSubject::PullRequest(pr)) => format!("{} #{}", pr.repo.display_name(), pr.number),
+        Some(ItemSubject::PullRequest(pr)) => {
+            format!(
+                "{} {}",
+                pr.repo.display_name(),
+                ItemKind::PullRequest.reference(forge, pr.number)
+            )
+        }
         Some(ItemSubject::Issue(issue)) => {
             format!("{} #{}", issue.repo.display_name(), issue.number)
         }
@@ -1619,9 +1651,11 @@ fn repo_line(item: &Item) -> String {
 }
 
 fn repo_of(state: ReviewState) -> String {
-    state
-        .item
-        .with(|i| i.as_deref().map(repo_line).unwrap_or_default())
+    state.item.with(|i| {
+        i.as_deref()
+            .map(|item| repo_line(item, state.forge_kind()))
+            .unwrap_or_default()
+    })
 }
 
 /// The pull request's or the issue's page, which the repository line
@@ -1650,12 +1684,13 @@ pub(crate) fn subject_state(state: ReviewState) -> Option<SubjectState> {
 }
 
 /// The word in the state pill.
-fn state_word(state: SubjectState) -> &'static str {
+fn state_word(state: SubjectState, forge: perch_core::ForgeKind) -> &'static str {
     match state {
         SubjectState::PrOpen | SubjectState::IssueOpen => "Open",
         SubjectState::PrDraft => "Draft",
         SubjectState::PrMerged => "Merged",
-        SubjectState::PrClosed | SubjectState::IssueClosed => "Closed",
+        SubjectState::PrClosed => forge.change_closed_label(),
+        SubjectState::IssueClosed => "Closed",
         SubjectState::IssueNotPlanned => "Not planned",
     }
 }
@@ -1801,6 +1836,9 @@ fn state_menu(
     ) {
         (Some(false), _) => Some("Marking ready for review\u{2026}"),
         (Some(true), _) => Some("Converting to draft\u{2026}"),
+        (_, Some(StateChange::ClosePullRequest)) => {
+            Some(state.presentation().closing_change_label())
+        }
         (_, Some(StateChange::Reopen)) => Some("Reopening\u{2026}"),
         (_, Some(_)) => Some("Closing\u{2026}"),
         (None, None) => None,
@@ -1835,11 +1873,17 @@ fn state_menu(
                 if may_draft {
                     menu = menu.separator();
                 }
-                menu = change("Close pull request", StateChange::ClosePullRequest)(menu);
+                menu = change(
+                    state.presentation().close_change_label(),
+                    StateChange::ClosePullRequest,
+                )(menu);
             }
         }
         SubjectState::PrClosed if may_state => {
-            menu = change("Reopen pull request", StateChange::Reopen)(menu);
+            menu = change(
+                state.presentation().reopen_change_label(),
+                StateChange::Reopen,
+            )(menu);
             if !state.supports(perch_forge::ForgeCapabilities::ISSUES) {
                 return menu;
             }
@@ -1924,7 +1968,17 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
         let (may_draft, may_state) = changeable.with(|(_, may)| *may);
         let may_draft =
             may_draft && matches!(subject, Some(SubjectState::PrOpen | SubjectState::PrDraft));
-        let may_state = may_state && !matches!(subject, Some(SubjectState::PrMerged) | None);
+        let may_state = may_state
+            && match subject {
+                Some(SubjectState::PrClosed) => {
+                    state.supports(perch_forge::ForgeCapabilities::CHANGE_REOPEN)
+                }
+                Some(SubjectState::PrOpen | SubjectState::PrDraft) => {
+                    state.supports(perch_forge::ForgeCapabilities::CHANGE_CLOSE)
+                }
+                Some(SubjectState::PrMerged) | None => false,
+                Some(_) => true,
+            };
         (subject, (may_draft, may_state))
     });
     dyn_container(
@@ -1941,13 +1995,14 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                             .margin_right(theme::PROPERTY_GLYPH_GAP)
                             .pointer_events_none()
                     }),
-                    Label::derived(move || state_word(subject).to_string()).style(move |s| {
-                        s.font_size(theme::TEXT_BADGE)
-                            .font_weight(theme::weight_emphasis())
-                            .color(theme::fg_muted())
-                            .selectable(false)
-                            .pointer_events_none()
-                    }),
+                    Label::derived(move || state_word(subject, state.presentation()).to_string())
+                        .style(move |s| {
+                            s.font_size(theme::TEXT_BADGE)
+                                .font_weight(theme::weight_emphasis())
+                                .color(theme::fg_muted())
+                                .selectable(false)
+                                .pointer_events_none()
+                        }),
                     sidebar_glyph(SidebarIcon::ChevronUpDown, theme::fg_subtle).style(move |s| {
                         s.size(12.0, 12.0)
                             .margin_left(4.0)
@@ -2031,7 +2086,7 @@ impl ChecksLine {
 /// them, as the live overview does; the cached rollup has only its
 /// verdict and the run that failed. None when there is no verdict to
 /// give.
-fn checks_line_of(checks: &Checks) -> Option<ChecksLine> {
+fn checks_line_of(checks: &Checks, label: &str) -> Option<ChecksLine> {
     let mut failed: Vec<&str> = Vec::new();
     for check in checks.runs.iter().filter(|c| c.state.is_failing()) {
         // A workflow run on both push and pull_request fails twice under
@@ -2057,20 +2112,20 @@ fn checks_line_of(checks: &Checks) -> Option<ChecksLine> {
     }
     if let CheckState::Failing { workflow } = &checks.state {
         let text = if workflow.is_empty() {
-            "Checks failed".to_string()
+            format!("{label} failed")
         } else {
             format!("{workflow} failed")
         };
         return line(Verdict::Failing, text, beside);
     }
     if running || checks.state == CheckState::Running {
-        return line(Verdict::Running, "Checks running".to_string(), None);
+        return line(Verdict::Running, format!("{label} running"), None);
     }
     if checks.state == CheckState::Passing || passed > 0 {
         let text = if passed > 0 {
             format!("{passed} passed")
         } else {
-            "Checks passed".to_string()
+            format!("{label} passed")
         };
         return line(Verdict::Passing, text, None);
     }
@@ -2080,7 +2135,8 @@ fn checks_line_of(checks: &Checks) -> Option<ChecksLine> {
 /// The checks' line for the open item, from the live overview's
 /// checks once they have come, else the cached rollup. Tracked.
 fn checks_line_now(state: ReviewState) -> Option<ChecksLine> {
-    crate::review::merge::current_checks(state).and_then(|checks| checks_line_of(&checks))
+    crate::review::merge::current_checks(state)
+        .and_then(|checks| checks_line_of(&checks, state.presentation().checks_label()))
 }
 
 /// The tallest the checks' menu grows before its rows scroll: some
@@ -2559,10 +2615,11 @@ fn checks_menu(state: ReviewState) -> Menu {
         }
         _ => {
             let loading = state.pull_request_overview_loading.get_untracked();
+            let name = state.presentation().checks_label().to_lowercase();
             let says = if loading {
-                "Loading the list of checks…"
+                format!("Loading the list of {name}…")
             } else {
-                "The list of checks hasn't loaded"
+                format!("The list of {name} hasn't loaded")
             };
             menu = menu.item(says, |item| item.enabled(false));
         }
@@ -2570,7 +2627,11 @@ fn checks_menu(state: ReviewState) -> Menu {
     if let Some(page) = page {
         // Under the list, in sight however long it runs.
         menu = menu.footer().item(
-            format!("Open checks on {}", state.forge_name()),
+            format!(
+                "Open {} on {}",
+                state.presentation().checks_label().to_lowercase(),
+                state.forge_name()
+            ),
             move |item| {
                 item.icon(SidebarIcon::External)
                     .action(move || open_in_browser(&page))
@@ -3276,6 +3337,7 @@ enum NoticeAction {
 /// button. The notice is cut from the end, so it leads with what
 /// happened.
 fn notice_lines(state: ReviewState) -> Option<(String, String, NoticeAction)> {
+    let change = state.presentation().change_request_name();
     if let Some(head) = state.stale_head.get() {
         let sha = crate::review::timeline::short_sha(&head);
         let counts = state.item.with(|i| {
@@ -3294,8 +3356,8 @@ fn notice_lines(state: ReviewState) -> Option<(String, String, NoticeAction)> {
             return Some((
                 format!("Not updated to {sha}: branch has diverged"),
                 format!(
-                    "The pull request has {} this worktree lacks, up to {sha}, \
-                     and the worktree has {} the pull request lacks. Neither \
+                    "The {change} has {} this worktree lacks, up to {sha}, \
+                     and the worktree has {} the {change} lacks. Neither \
                      can simply move to the other. Rebase puts the worktree's \
                      {} on top of {sha}, here in the worktree; Push then \
                      sends {}.",
@@ -3310,7 +3372,7 @@ fn notice_lines(state: ReviewState) -> Option<(String, String, NoticeAction)> {
         return Some((
             format!("Not updated to {sha}: worktree has local work"),
             format!(
-                "New commits were pushed to this pull request, up to {sha}. \
+                "New commits were pushed to this {change}, up to {sha}. \
                  Perch left them out because the worktree has uncommitted \
                  changes or commits of its own, and checking them out would \
                  lose that work. The files here are the worktree as it is. \
@@ -3323,10 +3385,11 @@ fn notice_lines(state: ReviewState) -> Option<(String, String, NoticeAction)> {
     if state.offline.get() {
         return Some((
             "Offline; showing the checkout as it was last left".to_string(),
-            "The forge could not be reached, so the pull request was not \
+            format!(
+                "The forge could not be reached, so the {change} was not \
              fetched. The files here are the worktree as it was last left, \
-             and may be behind the pull request. Choose Check again to retry."
-                .to_string(),
+             and may be behind the {change}. Choose Check again to retry."
+            ),
             NoticeAction::CheckAgain,
         ));
     }
@@ -3420,7 +3483,12 @@ fn check_again(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
                 .with_untracked(|item| item.as_ref().map(|item| item.id.clone()))
             {
                 let navigation_id = backend.open_item(&item_id);
-                app.begin_item_review(state, "Reading the pull request", &item_id, navigation_id);
+                app.begin_item_review(
+                    state,
+                    crate::ui::open_box::reading(ItemKind::PullRequest, state.forge_kind()),
+                    &item_id,
+                    navigation_id,
+                );
             }
         },
     )
@@ -3510,7 +3578,9 @@ fn github_data(app: AppState, state: ReviewState) -> GitHubData {
                     )),
                 }
             }
-            data.closes = closes(&d.body);
+            if state.supports(perch_forge::ForgeCapabilities::ISSUES) {
+                data.closes = closes(&d.body);
+            }
         });
         data.milestone = pr.milestone.clone();
         data.labels = pr.labels.clone();
@@ -3632,18 +3702,12 @@ fn reviewers_view(
 }
 
 /// Who has an active review request on the open pull request.
-fn requested_reviewers_of(state: ReviewState) -> Vec<String> {
-    state
-        .pull_request
-        .with_untracked(|p| {
-            p.as_ref().map(|p| {
-                p.requested_reviewers
-                    .iter()
-                    .map(|r| r.login.clone())
-                    .collect()
-            })
-        })
-        .unwrap_or_default()
+fn requested_reviewers_of(state: ReviewState) -> Vec<perch_core::Reviewer> {
+    state.pull_request.with_untracked(|pr| {
+        pr.as_ref()
+            .map(|pr| pr.requested_reviewers.clone())
+            .unwrap_or_default()
+    })
 }
 
 /// Who has already submitted a review on the pull request (so they can be
@@ -3679,20 +3743,114 @@ fn request_reviewer_button(
 ) -> impl IntoView {
     menu_chip(None, "Request", "request reviewer menu", move || {
         let users = requestable.get_untracked().unwrap_or_default();
-        let author = pull_request_author(state);
-        let item_id = state
+        let author = state.pull_request.with_untracked(|p| {
+            p.as_ref().map(|pr| {
+                pr.author_account
+                    .as_deref()
+                    .and_then(perch_core::BitbucketAccount::id)
+                    .unwrap_or(&pr.author_login)
+                    .to_owned()
+            })
+        });
+        let item = state
             .item
-            .with_untracked(|i| i.as_ref().map(|i| i.id.clone()))
-            .unwrap_or_default();
+            .with_untracked(|i| i.as_ref().map(|i| (i.id.clone(), i.subject_repo().clone())));
+        let Some((item_id, repo)) = item else {
+            return Menu::new();
+        };
         let backend = backend.clone();
+        let write_backend = backend.clone();
+        let target = item_id.clone();
+        let set: Rc<dyn Fn(String, bool)> = Rc::new(move |id, request| {
+            if state.is_item(&target) {
+                write_backend.set_requested_reviewer(&target, &id, request);
+            }
+        });
+        let requested = requested_reviewers_of(state);
+        if state
+            .forge_kind()
+            .is_some_and(perch_core::ForgeKind::supports_workspace_reviewer_search)
+        {
+            // Keep optimistic selections while changing the search text, until
+            // this menu closes and the forge's confirmed reviewers take over.
+            let known_reviewers: Rc<
+                std::cell::RefCell<std::collections::HashMap<String, perch_core::Reviewer>>,
+            > = Rc::new(std::cell::RefCell::new(
+                requested
+                    .iter()
+                    .map(|user| (user.reviewer_id().to_owned(), user.clone()))
+                    .collect(),
+            ));
+            let selected = Rc::new(std::cell::RefCell::new(requested));
+            return Menu::search("Search workspace reviewers", move |input| {
+                if !state.is_item(&item_id) {
+                    return Menu::new();
+                }
+                let matches =
+                    state
+                        .mentions
+                        .reviewer_matches(state, backend.clone(), &item_id, &repo, input);
+                let empty_text = if matches.is_none() {
+                    "Searching workspace…"
+                } else {
+                    "No matches"
+                };
+                let mut candidates = (*users).clone();
+                if let Some(matches) = matches {
+                    candidates.extend(matches.iter().cloned());
+                }
+                candidates.retain(|user| {
+                    user.bitbucket_account
+                        .as_ref()
+                        .and_then(perch_core::BitbucketAccount::id)
+                        .is_some()
+                });
+                {
+                    let mut known = known_reviewers.borrow_mut();
+                    for user in &candidates {
+                        known.insert(
+                            user.reviewer_id().to_owned(),
+                            perch_core::Reviewer {
+                                login: user.login.clone(),
+                                avatar_url: user.avatar_url.clone(),
+                                bitbucket_account: user.bitbucket_account.clone(),
+                            },
+                        );
+                    }
+                }
+                let users_for_menu = Rc::new(candidates);
+                let known = known_reviewers.clone();
+                let selection = selected.clone();
+                let set = set.clone();
+                let current = selection.borrow().clone();
+                let choose = Rc::new(move |id: String, request: bool| {
+                    let mut selected = selection.borrow_mut();
+                    selected.retain(|user| user.reviewer_id() != id);
+                    if request {
+                        if let Some(user) = known.borrow().get(&id).cloned() {
+                            selected.push(user);
+                        }
+                    }
+                    set(id, request);
+                });
+                request_reviewer_menu(
+                    author.as_deref(),
+                    &current,
+                    &[],
+                    &users_for_menu,
+                    true,
+                    choose,
+                )
+                .empty_text(empty_text)
+            });
+        }
         request_reviewer_menu(
             author.as_deref(),
-            &requested_reviewers_of(state),
+            &requested,
             &past_reviewers_of(state),
             &users,
-            Rc::new(move |login: String, request: bool| {
-                backend.set_requested_reviewer(&item_id, &login, request);
-            }),
+            false,
+            set,
         )
     })
 }
@@ -3706,42 +3864,74 @@ fn request_reviewer_button(
 /// the rest are greyed.
 fn request_reviewer_menu(
     author: Option<&str>,
-    requested: &[String],
+    requested: &[perch_core::Reviewer],
     past_reviewers: &[String],
     users: &[MentionableUser],
+    cloud: bool,
     set: Rc<dyn Fn(String, bool)>,
 ) -> Menu {
-    let name_of = |login: &str| {
-        users
-            .iter()
-            .find(|u| u.login.eq_ignore_ascii_case(login))
-            .and_then(|u| u.name.clone())
+    let equal = |a: &str, b: &str| {
+        if cloud {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
     };
-    let mut people: Vec<(String, Option<String>)> = Vec::new();
+    let mut people = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let candidates = requested
         .iter()
-        .map(String::as_str)
-        .chain(past_reviewers.iter().map(String::as_str))
-        .chain(users.iter().map(|u| u.login.as_str()));
-    for login in candidates {
-        if login.is_empty()
-            || author.is_some_and(|a| a.eq_ignore_ascii_case(login))
-            || people.iter().any(|(l, _)| l.eq_ignore_ascii_case(login))
+        .filter(|r| {
+            !cloud
+                || r.bitbucket_account
+                    .as_ref()
+                    .and_then(perch_core::BitbucketAccount::id)
+                    .is_some()
+        })
+        .map(|r| (r.reviewer_id(), r.login.as_str()))
+        .chain(past_reviewers.iter().map(|s| (s.as_str(), s.as_str())))
+        .chain(users.iter().map(|u| (u.reviewer_id(), u.login.as_str())));
+    for (id, login) in candidates {
+        if id.is_empty()
+            || author.is_some_and(|a| equal(a, id))
+            || !seen.insert(if cloud {
+                id.to_owned()
+            } else {
+                id.to_ascii_lowercase()
+            })
         {
             continue;
         }
-        people.push((login.to_string(), name_of(login)));
+        let name = users
+            .iter()
+            .find(|u| equal(u.reviewer_id(), id))
+            .and_then(|u| u.name.clone());
+        people.push((id.to_owned(), login.to_owned(), name));
+    }
+    let mut duplicate_logins = std::collections::HashSet::new();
+    if cloud {
+        let mut logins = std::collections::HashSet::new();
+        for (_, login, _) in &people {
+            if !logins.insert(login.to_lowercase()) {
+                duplicate_logins.insert(login.to_lowercase());
+            }
+        }
     }
     let menu = Menu::new()
         .filter("Filter reviewers")
         .most_checked(perch_core::MAX_REVIEWERS);
-    people.into_iter().fold(menu, |menu, (login, name)| {
-        let on = requested.iter().any(|r| r.eq_ignore_ascii_case(&login));
+    people.into_iter().fold(menu, |menu, (id, login, name)| {
+        let on = requested.iter().any(|r| equal(r.reviewer_id(), &id));
+        let name = if duplicate_logins.contains(&login.to_lowercase()) {
+            Some(name.map_or_else(|| id.clone(), |name| format!("{name} · {id}")))
+        } else {
+            name
+        };
         let set = set.clone();
         menu.item(login.clone(), move |item| {
             let item = item
                 .checked(on)
-                .toggle(move |request| set(login.clone(), request));
+                .toggle(move |request| set(id.clone(), request));
             match name {
                 Some(name) => item.detail(name),
                 None => item,
@@ -4241,6 +4431,7 @@ pub(crate) mod tests {
         // Letters, so no name is found inside another's.
         pull.requested_reviewers = ('a'..='l')
             .map(|letter| perch_core::Reviewer {
+                bitbucket_account: None,
                 login: format!("reviewer-with-a-long-name-{letter}"),
                 avatar_url: String::new(),
             })
@@ -4535,6 +4726,8 @@ pub(crate) mod tests {
 
     fn user(login: &str, name: Option<&str>) -> MentionableUser {
         MentionableUser {
+            mention_username: None,
+            bitbucket_account: None,
             login: login.into(),
             name: name.map(Into::into),
             avatar_url: String::new(),
@@ -4754,10 +4947,21 @@ pub(crate) mod tests {
         ];
         // rohan is currently requested; bob already reviewed earlier and can be re-requested;
         // criccomini is the PR author and must be excluded.
-        let requested = ["rohan".to_string()];
+        let reviewer = |login: String| perch_core::Reviewer {
+            login,
+            bitbucket_account: None,
+            avatar_url: String::new(),
+        };
+        let requested = [reviewer("rohan".into())];
         let past = ["bob".to_string(), "rohan".to_string()];
-        let menu =
-            request_reviewer_menu(Some("criccomini"), &requested, &past, &users, set.clone());
+        let menu = request_reviewer_menu(
+            Some("criccomini"),
+            &requested,
+            &past,
+            &users,
+            false,
+            set.clone(),
+        );
         assert_eq!(menu.outline(), ["✓ rohan", "bob", "agavra", "cadonna"]);
         menu.choose("bob");
         menu.choose("rohan");
@@ -4773,13 +4977,100 @@ pub(crate) mod tests {
         assert_eq!(menu.outline(), ["rohan", "✓ bob", "✓ agavra", "cadonna"]);
 
         // Fifteen requested is GitHub's most: the rest are greyed, and unchecking frees them.
-        let fifteen: Vec<String> = (0..15).map(|n| format!("u{n}")).collect();
-        let menu = request_reviewer_menu(Some("criccomini"), &fifteen, &[], &users, set);
+        let fifteen: Vec<_> = (0..15).map(|n| reviewer(format!("u{n}"))).collect();
+        let menu = request_reviewer_menu(Some("criccomini"), &fifteen, &[], &users, false, set);
         let outline = menu.outline();
         assert_eq!(outline[0], "✓ u0");
         assert_eq!(outline.last().unwrap(), "(rohan)");
         menu.choose("u0");
         assert_eq!(menu.outline().last().unwrap(), "rohan");
+    }
+
+    #[test]
+    fn cloud_reviewer_menu_updates_results_without_losing_focus_and_selects_by_account() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let mut pr = pull_request(42);
+        pr.repo = perch_core::RepoKey::new("bitbucket.org", "workspace/repo").unwrap();
+        let mut item = Item::new(&pr.repo, "2026-09-18T09:59:00Z".parse().unwrap());
+        item.subject = Some(ItemSubject::PullRequest(pr.clone()));
+        let item_id = item.id.clone();
+        state.item.set(Some(Arc::new(item)));
+        state.pull_request.set(Some(Arc::new(pr)));
+        let (backend, mut commands) = Backend::recording();
+        let button = request_reviewer_button(
+            state,
+            Rc::new(backend),
+            Memo::new(|_| Some(Arc::new(Vec::new()))),
+        )
+        .style(|s| s.absolute().inset_left(40.).inset_top(20.));
+        let mut harness = HeadlessHarness::new_with_size(root, Stack::new((button,)), 600., 400.);
+        let settle = |h: &mut HeadlessHarness| {
+            for _ in 0..3 {
+                h.rebuild();
+                h.paint();
+            }
+        };
+        let key = |h: &mut HeadlessHarness, code, key| {
+            h.dispatch_event(floem::event::Event::Key(KeyboardEvent {
+                state: KeyState::Down,
+                code,
+                key,
+                location: Default::default(),
+                modifiers: Modifiers::empty(),
+                repeat: false,
+                is_composing: false,
+            }));
+            settle(h);
+        };
+        settle(&mut harness);
+        let point = rect(&harness, "request reviewer menu").center();
+        harness.pointer_down(point.x, point.y);
+        settle(&mut harness);
+        harness.pointer_up(1., 1.);
+        settle(&mut harness);
+        let input = named(harness.root_id(), "menu-filter").unwrap();
+        key(&mut harness, Code::KeyA, Key::Character("a".into()));
+        key(&mut harness, Code::KeyL, Key::Character("l".into()));
+        let member = |login: &str, id: &str| {
+            let mut candidate = user(login, Some("Alice"));
+            candidate.bitbucket_account = Some(perch_core::BitbucketAccount {
+                account_id: Some(id.into()),
+                uuid: None,
+            });
+            candidate
+        };
+        state
+            .mentions
+            .install("a".into(), vec![member("stale", "earlier")]);
+        settle(&mut harness);
+        assert!(named(harness.root_id(), "menu-row:stale").is_none());
+        state.mentions.install(
+            "al".into(),
+            vec![member("alice", "account-1"), member("alice", "account-2")],
+        );
+        settle(&mut harness);
+        assert!(harness.is_focused(input));
+        assert!(named(harness.root_id(), "menu-row:alice").is_some());
+        key(
+            &mut harness,
+            Code::ArrowDown,
+            Key::Named(NamedKey::ArrowDown),
+        );
+        state
+            .mentions
+            .install("a".into(), vec![member("late stale answer", "stale-again")]);
+        settle(&mut harness);
+        key(&mut harness, Code::Enter, Key::Named(NamedKey::Enter));
+        assert!(commands.try_recv().is_ok_and(
+            |cmd| matches!(cmd, crate::backend::Command::SetRequestedReviewer {
+            item_id: target, login, request: true
+        } if target == item_id && login == "account-2")
+        ));
+        assert!(harness.is_focused(input));
+        key(&mut harness, Code::Escape, Key::Named(NamedKey::Escape));
+        assert!(!crate::ui::menu::is_open());
     }
 
     #[test]
@@ -4871,10 +5162,12 @@ pub(crate) mod tests {
         let mut pull = pull_request(812);
         pull.requested_reviewers = vec![
             perch_core::Reviewer {
+                bitbucket_account: None,
                 login: "agavra".into(),
                 avatar_url: String::new(),
             },
             perch_core::Reviewer {
+                bitbucket_account: None,
                 login: "dependabot[bot]".into(),
                 avatar_url: String::new(),
             },
@@ -4942,19 +5235,23 @@ pub(crate) mod tests {
     #[test]
     fn the_repository_line_names_the_slug_and_number_unless_the_repository_is_local() {
         assert_eq!(
-            repo_line(&branch_item("slatedb/slatedb")),
+            repo_line(&branch_item("slatedb/slatedb"), None),
             "slatedb/slatedb"
         );
-        assert_eq!(repo_line(&branch_item("local/notes")), "");
+        assert_eq!(repo_line(&branch_item("local/notes"), None), "");
         assert_eq!(
-            repo_line(&branch_item("Local/notes")),
+            repo_line(&branch_item("Local/notes"), None),
             "",
             "the owner in any case"
         );
 
         let mut pull = branch_item("slatedb/slatedb");
         pull.subject = Some(ItemSubject::PullRequest(pull_request(812)));
-        assert_eq!(repo_line(&pull), "slatedb/slatedb #812");
+        assert_eq!(repo_line(&pull, None), "slatedb/slatedb #812");
+        assert_eq!(
+            repo_line(&pull, Some(perch_core::ForgeKind::GitLab)),
+            "slatedb/slatedb !812"
+        );
     }
 
     /// Click the middle of the view named `name`.
@@ -5632,7 +5929,10 @@ pub(crate) mod tests {
             SubjectState::IssueClosed,
             SubjectState::IssueNotPlanned,
         ] {
-            assert!(!state_word(s).is_empty(), "{s:?}");
+            assert!(
+                !state_word(s, perch_core::ForgeKind::Local).is_empty(),
+                "{s:?}"
+            );
         }
     }
 
@@ -6079,8 +6379,9 @@ pub(crate) mod tests {
 
     #[test]
     fn the_checks_name_what_failed_and_count_what_passed() {
-        let line =
-            |checks: &Checks| checks_line_of(checks).map(|line| (line.verdict, line.words()));
+        let line = |checks: &Checks| {
+            checks_line_of(checks, "Checks").map(|line| (line.verdict, line.words()))
+        };
         assert_eq!(
             line(&checks_of(&["clippy"], 13)),
             Some((Verdict::Failing, "clippy failed · 13 passed".into()))

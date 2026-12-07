@@ -375,13 +375,20 @@ impl SubjectLook {
 
     /// Who acted on each subject the answer holds last, by repository
     /// and number.
-    pub(crate) fn participants(
-        &self,
-        data: SubjectLookData,
-    ) -> Vec<((RepoKey, u64), Vec<Participant>)> {
+    pub(crate) fn participants(&self, data: SubjectLookData) -> perch_forge::SubjectParticipants {
         self.nodes(data)
             .into_iter()
-            .map(|(repo, number, node)| ((self.repos[repo].clone(), number), participants(&node)))
+            .filter_map(|(repo, number, node)| {
+                let kind = match node.typename.as_str() {
+                    "Issue" => perch_core::ItemKind::Issue,
+                    "PullRequest" => perch_core::ItemKind::PullRequest,
+                    _ => return None,
+                };
+                Some((
+                    (self.repos[repo].clone(), kind, number),
+                    participants(&node),
+                ))
+            })
             .collect()
     }
 }
@@ -764,7 +771,11 @@ mod tests {
         assert_eq!(
             look.participants(data),
             vec![(
-                (RepoKey::github("slatedb/slatedb").unwrap(), 2084),
+                (
+                    RepoKey::github("slatedb/slatedb").unwrap(),
+                    perch_core::ItemKind::Issue,
+                    2084
+                ),
                 vec![Participant {
                     login: "someone".into(),
                     avatar_url: "https://avatars/2".into()

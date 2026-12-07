@@ -19,6 +19,8 @@ pub struct GitLabUser {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub web_url: Option<String>,
+    pub organization: Option<String>,
+    pub location: Option<String>,
 }
 
 pub type GitLabDiffRefs = perch_core::DiffRefs;
@@ -61,7 +63,9 @@ pub struct GitLabMergeRequest {
     #[serde(default)]
     pub closed_at: Option<String>,
     #[serde(default)]
-    pub labels: Vec<String>,
+    pub labels: Vec<GitLabLabel>,
+    pub milestone: Option<GitLabMilestone>,
+    pub changes_count: Option<String>,
     #[serde(default)]
     pub assignees: Vec<GitLabUser>,
     #[serde(default)]
@@ -77,6 +81,33 @@ pub struct GitLabMergeRequest {
     pub user_notes_count: u32,
     #[serde(default)]
     pub references: Option<GitLabReferences>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum GitLabLabel {
+    Name(String),
+    Details { name: String, color: String },
+}
+
+impl From<GitLabLabel> for Label {
+    fn from(label: GitLabLabel) -> Self {
+        match label {
+            GitLabLabel::Name(name) => Self {
+                name,
+                color: String::new(),
+            },
+            GitLabLabel::Details { name, color } => Self {
+                name,
+                color: color.trim_start_matches('#').to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLabMilestone {
+    pub title: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,8 +159,12 @@ impl GitLabMergeRequest {
             head_repo,
             additions: 0,
             deletions: 0,
-            changed_files: 0,
-            review_requested: false,
+            changed_files: self
+                .changes_count
+                .as_deref()
+                .and_then(|v| v.trim_end_matches('+').parse().ok())
+                .unwrap_or(0),
+            review_requested: !self.reviewers.is_empty(),
             checks: None,
             review_decision: None,
             updated_at: parse_ts(self.updated_at.as_deref()),
@@ -140,19 +175,13 @@ impl GitLabMergeRequest {
                 .reviewers
                 .into_iter()
                 .map(|u| Reviewer {
+                    bitbucket_account: None,
                     login: u.username,
                     avatar_url: u.avatar_url.unwrap_or_default(),
                 })
                 .collect(),
-            milestone: None,
-            labels: self
-                .labels
-                .into_iter()
-                .map(|name| Label {
-                    name,
-                    color: String::new(),
-                })
-                .collect(),
+            milestone: self.milestone.map(|m| m.title),
+            labels: self.labels.into_iter().map(Into::into).collect(),
             assignees: self.assignees.into_iter().map(|u| u.username).collect(),
         }
     }
@@ -211,6 +240,18 @@ pub struct GitLabReviewer {
     pub state: Option<String>,
 }
 
+impl GitLabReviewer {
+    pub(super) fn state(&self) -> Option<&str> {
+        self.review_state.as_deref().or(self.state.as_deref())
+    }
+    pub(super) fn awaiting_review(&self) -> bool {
+        matches!(
+            self.state(),
+            Some("unreviewed" | "review_requested" | "requested_review")
+        )
+    }
+}
+
 pub fn build_overview(
     mr: &GitLabMergeRequest,
     approvals: Option<&GitLabApprovals>,
@@ -239,27 +280,16 @@ pub fn build_overview(
         _ => MergeState::Unknown,
     };
 
-    fn state_of(reviewer: &GitLabReviewer) -> Option<&str> {
-        reviewer
-            .review_state
-            .as_deref()
-            .or(reviewer.state.as_deref())
-    }
     let review_decision = if status == "requested_changes"
         || reviewers
             .iter()
-            .any(|r| matches!(state_of(r), Some("changes_requested" | "requested_changes")))
+            .any(|r| matches!(r.state(), Some("changes_requested" | "requested_changes")))
     {
         Some(ReviewDecision::ChangesRequested)
     } else if approvals.and_then(|a| a.approved) == Some(true) {
         Some(ReviewDecision::Approved)
     } else if approvals.and_then(|a| a.approvals_left).unwrap_or(0) > 0
-        || reviewers.iter().any(|r| {
-            matches!(
-                state_of(r),
-                Some("unreviewed" | "review_requested" | "requested_review")
-            )
-        })
+        || reviewers.iter().any(GitLabReviewer::awaiting_review)
         || (reviewers.is_empty() && !mr.reviewers.is_empty())
     {
         Some(ReviewDecision::ReviewRequested)
@@ -703,6 +733,7 @@ pub struct GitLabPipeline {
 
 #[derive(Debug, Deserialize)]
 pub struct GitLabJob {
+    pub id: Option<u64>,
     pub name: String,
     #[serde(default)]
     pub allow_failure: bool,
@@ -985,7 +1016,7 @@ fn normalize_state(state: &str) -> String {
     }
 }
 
-fn parse_ts(raw: Option<&str>) -> Option<Timestamp> {
+pub(super) fn parse_ts(raw: Option<&str>) -> Option<Timestamp> {
     raw.and_then(|s| s.parse().ok())
 }
 
@@ -998,6 +1029,7 @@ mod tests {
         let make_jobs = || {
             vec![
                 GitLabJob {
+                    id: None,
                     name: "no-url-fail".into(),
                     allow_failure: false,
                     downstream_pipeline: None,
@@ -1008,6 +1040,7 @@ mod tests {
                     finished_at: None,
                 },
                 GitLabJob {
+                    id: None,
                     name: "test".into(),
                     allow_failure: false,
                     downstream_pipeline: None,
@@ -1067,6 +1100,7 @@ mod tests {
         let passing = build_checks(
             Some(passing_without_url),
             vec![GitLabJob {
+                id: None,
                 name: "ok".into(),
                 allow_failure: false,
                 downstream_pipeline: None,

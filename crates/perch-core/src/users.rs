@@ -65,13 +65,20 @@ pub struct BitbucketAccount {
 }
 
 impl BitbucketAccount {
+    pub fn id(&self) -> Option<&str> {
+        filled(&self.account_id).or_else(|| filled(&self.uuid))
+    }
+
     pub fn matches(&self, other: &Self) -> bool {
         if let (Some(a), Some(b)) = (filled(&self.account_id), filled(&other.account_id)) {
             return a == b;
         }
         filled(&self.uuid)
             .zip(filled(&other.uuid))
-            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            .is_some_and(|(a, b)| {
+                a.trim_matches(['{', '}'])
+                    .eq_ignore_ascii_case(b.trim_matches(['{', '}']))
+            })
     }
 }
 

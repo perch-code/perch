@@ -786,7 +786,7 @@ async fn the_engine_says_what_its_host_lacks() {
             host_checks(window, event).filter(|checks| check(checks, "Repositories").ok)
         })
         .await;
-        assert!(check(&again, "Forge token").blocks());
+        assert!(again.iter().all(|c| c.what != "Forge token"), "{again:?}");
     }
     leave(a).await;
     leave(b).await;

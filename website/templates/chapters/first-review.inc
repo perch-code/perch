@@ -1,6 +1,6 @@
 <h2 id="open">Open a pull request</h2>
 <p>Press <kbd>Cmd-O</kbd> (<kbd>Ctrl-O</kbd> on Linux) and paste the URL of a pull request or GitLab merge request. If you already have a repository selected in <b>Browse</b>, you can enter a reference such as <code>#57</code> for a GitHub PR or <code>!57</code> for a GitLab merge request. See <a href="inbox.html#open-an-item-by-url-or-number">Open an item by URL or number</a> for the other forms.</p>
-<p>You can also open a change from <a href="inbox.html"><b>Inbox</b></a> on GitHub and GitLab. In <b>Conversation</b>, read the description and available discussion. On Bitbucket Data Center the discussion view shows the PR description.</p>
+<p>You can also open a change from <a href="inbox.html"><b>Inbox</b></a> on GitHub and GitLab, or from <b>Browse → Review requested</b> on any forge. In <b>Conversation</b>, read the description, timeline, and review threads.</p>
 
 <h2 id="code">Switch to Code</h2>
 <p>Click <b>Code</b> and pick a changed file. Press <kbd>Cmd-P</kbd> to open any file on the branch.</p>
@@ -33,7 +33,7 @@
 
 <h2 id="post">Post your review</h2>
 <p>To leave a line comment for the author, choose the repository’s forge in the dropdown, such as <b>GitLab</b>. Perch marks the comment <b>Draft</b> and saves it locally, even offline or across restarts.</p>
-<p>Click <b>Review</b>, open <b>Your review</b>, check your drafts, and choose an available verdict. On Bitbucket, submitting posts each draft individually. You can also <a href="worktree-reviews.html">ask agents to review the diff</a> before posting. See <a href="posting.html">Posting and drafts</a> for how your forge publishes the review.</p>
+<p>Click <b>Review</b>, open <b>Your review</b>, check your drafts, and choose an available verdict. You can also <a href="worktree-reviews.html">ask agents to review the diff</a> before posting. See <a href="posting.html#offline-review-drafts">Posting and drafts</a> for how your forge publishes the review.</p>
 <div class="next-steps">
   <a href="first-branch.html">
     <b>Next walkthrough: Start work on an issue →</b>

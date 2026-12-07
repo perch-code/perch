@@ -1,9 +1,8 @@
-//! Markdown, rendered the way GitHub renders it: paragraphs with inline
-//! styles and bare addresses linked, headings by level, lists that nest
-//! and carry task boxes, quotes and alerts, tables, fenced code, rules,
-//! and footnotes. An issue or pull request written as `#12` or
-//! `owner/repo#12` links to it on GitHub, as GitHub links one, and so
-//! does a person written as `@login` or a team as `@org/team`.
+//! Renders review Markdown with inline styles, nested task lists, quotes,
+//! alerts, tables, fenced code and footnotes. Issue, change-request, commit
+//! and user references link through the repository’s configured forge.
+//! GitLab supports merge-request references such as `group/project!12`,
+//! and GitHub supports team references such as `@org/team`.
 //!
 //! pulldown-cmark does the parsing, with the extensions GitHub turns on.
 //! Its events become a tree of blocks, which the column then draws.
@@ -21,12 +20,9 @@
 //! block that names something is drawn as linked text rather than a
 //! label, in the same font, to carry the links.
 //!
-//! A commit written by its SHA links as well, as GitHub links one, when
-//! the review knows it: it is the pull request's or the checkout's.
-//! GitHub links the SHA of any commit in the repository; one only the
-//! base has is left as written here. A click shows the commit's changes
-//! on Files when the checkout has it, and its page on GitHub when not,
-//! as a link to a commit's page does.
+//! A SHA links to a commit known to the review. Clicking it opens the
+//! commit’s changes in Files when the checkout contains the commit, or
+//! opens the commit page on the repository’s forge.
 //!
 //! A `<details>` block folds as GitHub folds one: its summary with a
 //! chevron, shut until clicked.
@@ -51,6 +47,10 @@
 //! heading, or at an address relative to the repository, is shown by its
 //! alt text or file name, other raw HTML by its text, code in a fence is
 //! not coloured, and a cell's wrapped lines all start at the left.
+
+mod links;
+pub(super) use links::Links;
+use perch_forge::WebUrlTarget;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -82,7 +82,7 @@ use crate::review::linked_text::{
 };
 use crate::review::math::{self, Formula};
 use crate::review::model::ReviewState;
-use crate::review::suggestion::Original;
+use crate::review::suggestion::{Original, OriginalAt, SuggestionRange};
 use crate::theme;
 use crate::ui::widgets::{clickable, follow_link, icon_in, sidebar_glyph};
 
@@ -255,11 +255,20 @@ pub fn parse_sourced(
     repo: Option<&str>,
     commits: &[String],
 ) -> Vec<(Block, Vec<Range<usize>>)> {
-    let repo = repo
-        .and_then(|r| r.parse::<perch_core::RepoKey>().ok())
-        .filter(|r| !r.is_local());
+    parse_sourced_with(
+        text,
+        &Links::new(repo.and_then(|r| r.parse().ok()), None),
+        commits,
+    )
+}
+
+pub(super) fn parse_sourced_with(
+    text: &str,
+    links: &Links,
+    commits: &[String],
+) -> Vec<(Block, Vec<Range<usize>>)> {
     let mut builder = Builder {
-        repo: repo.as_ref(),
+        links,
         commits,
         events: Events::new(text),
         numbers: Vec::new(),
@@ -320,7 +329,7 @@ pub fn parse_sourced(
             }
         }
     }
-    let (trailing, trailing_ranges) = lift_trailing_references(&mut sourced);
+    let (trailing, trailing_ranges) = lift_trailing_references(&mut sourced, links);
     for (title, url) in trailing {
         if !cited.iter().any(|r| r.url == url) {
             cited.push(Reference {
@@ -390,7 +399,7 @@ impl<'a> Iterator for Events<'a> {
 struct Builder<'a> {
     events: Events<'a>,
     /// The repository a bare `#12` is an issue of.
-    repo: Option<&'a perch_core::RepoKey>,
+    links: &'a Links,
     /// The commits a bare SHA may name, in full.
     commits: &'a [String],
     /// Footnote labels in the order they were first referenced; a label's
@@ -747,9 +756,7 @@ impl<'a> Builder<'a> {
         if let Some(link) = style.links.last() {
             // `<address>`, or a link written out as its own address,
             // shortens as a bare one does.
-            let short = (text == *link)
-                .then(|| issue_address(&text, self.repo))
-                .flatten();
+            let short = (text == *link).then(|| self.links.address(&text)).flatten();
             let text = match short {
                 Some(short) => short,
                 None => emojify(&text).into_owned(),
@@ -757,11 +764,11 @@ impl<'a> Builder<'a> {
             push_text(spans, &style.span(), &text);
             return;
         }
-        for (run, address) in autolink(&text) {
+        for (run, address) in autolink_for(&text, self.links) {
             if !address {
                 let run = emojify(run);
-                for (piece, link) in issue_refs(&run, self.repo) {
-                    let Some(repo) = self.repo.filter(|_| link.is_none()) else {
+                for (piece, link) in issue_refs_for(&run, self.links) {
+                    let Some(repo) = self.links.repo.as_ref().filter(|_| link.is_none()) else {
                         push_text(
                             spans,
                             &Span {
@@ -772,7 +779,7 @@ impl<'a> Builder<'a> {
                         );
                         continue;
                     };
-                    for (piece, link) in mentions(piece, repo.host()) {
+                    for (piece, link) in mentions_for(piece, self.links) {
                         if link.is_some() {
                             push_text(
                                 spans,
@@ -790,7 +797,10 @@ impl<'a> Builder<'a> {
                             let s = match sha {
                                 Some(sha) => Span {
                                     code: true,
-                                    link: Some(format!("https://{repo}/commit/{sha}")),
+                                    link: self.links.target(WebUrlTarget::Commit {
+                                        repo: repo.clone(),
+                                        sha: sha.to_owned(),
+                                    }),
                                     ..style.span()
                                 },
                                 None => style.span(),
@@ -810,11 +820,7 @@ impl<'a> Builder<'a> {
                 link: Some(link),
                 ..style.span()
             };
-            push_text(
-                spans,
-                &s,
-                issue_address(run, self.repo).as_deref().unwrap_or(run),
-            );
+            push_text(spans, &s, self.links.address(run).as_deref().unwrap_or(run));
         }
     }
 
@@ -982,7 +988,7 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        if lang.as_deref() == Some("suggestion") {
+        if lang.as_deref().and_then(SuggestionRange::parse).is_some() {
             return Block::Code { lang, text };
         }
         let text = text.trim_end().to_string();
@@ -1705,21 +1711,6 @@ fn is_plain_text_span(span: &Span) -> bool {
         && !span.strike
 }
 
-/// Whether a link is an auto-linked `@login` or `@org/team` mention,
-/// which stays prose rather than becoming a reference row.
-fn is_mention_link(title: &str, url: &str) -> bool {
-    if !title.starts_with('@') {
-        return false;
-    }
-    let Some(rest) = url.strip_prefix("https://github.com/") else {
-        return false;
-    };
-    if let Some(after) = rest.strip_prefix("orgs/") {
-        return after.contains("/teams/");
-    }
-    !rest.is_empty() && !rest.contains('/')
-}
-
 fn is_link_separator(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -1874,6 +1865,7 @@ fn is_finding_provenance_block(block: &Block) -> bool {
 ///   followed by two or more separator-delimited links).
 fn lift_trailing_references(
     sourced: &mut Vec<(Block, Vec<Range<usize>>)>,
+    links: &Links,
 ) -> (Vec<(String, String)>, Vec<Range<usize>>) {
     // Older finding messages appended `_Reported by <agent>._` (and findings
     // sometimes end with `Category: ... · Verdict: ...`); peel those footers
@@ -1895,7 +1887,7 @@ fn lift_trailing_references(
             footers.push(footer);
         }
     }
-    let result = lift_trailing_references_at_end(sourced);
+    let result = lift_trailing_references_at_end(sourced, links);
     while let Some(footer) = footers.pop() {
         sourced.push(footer);
     }
@@ -1904,6 +1896,7 @@ fn lift_trailing_references(
 
 fn lift_trailing_references_at_end(
     sourced: &mut Vec<(Block, Vec<Range<usize>>)>,
+    context: &Links,
 ) -> (Vec<(String, String)>, Vec<Range<usize>>) {
     let Some((last_block, _)) = sourced.last() else {
         return (Vec::new(), Vec::new());
@@ -1916,7 +1909,7 @@ fn lift_trailing_references_at_end(
                 .iter()
                 .map(|item| {
                     let (title, url) = single_reference(&item.blocks)?;
-                    (!is_mention_link(&title, &url)).then_some((title, url))
+                    (!context.is_mention(&title, &url)).then_some((title, url))
                 })
                 .collect();
             if let Some(links) = links {
@@ -1932,7 +1925,7 @@ fn lift_trailing_references_at_end(
     let Block::Paragraph(spans) = last_block else {
         return (Vec::new(), Vec::new());
     };
-    let Some((start, links)) = trailing_link_run(spans) else {
+    let Some((start, links)) = trailing_link_run(spans, context) else {
         return (Vec::new(), Vec::new());
     };
 
@@ -1993,7 +1986,7 @@ fn pop_trailing_block(sourced: &mut Vec<(Block, Vec<Range<usize>>)>) -> Option<V
 /// Find a contiguous run of one or more reference links (separated only by
 /// whitespace / `·` / `•` / `|` / `,` / `;`) at the end of `spans`.
 /// Returns `(start_index, links)`.
-fn trailing_link_run(spans: &[Span]) -> Option<(usize, Vec<(String, String)>)> {
+fn trailing_link_run(spans: &[Span], context: &Links) -> Option<(usize, Vec<(String, String)>)> {
     let mut i = spans.len();
     // Skip trailing whitespace-only plain spans.
     while i > 0 && is_plain_text_span(&spans[i - 1]) && spans[i - 1].text.trim().is_empty() {
@@ -2016,7 +2009,7 @@ fn trailing_link_run(spans: &[Span]) -> Option<(usize, Vec<(String, String)>)> {
         }
         let title: String = spans[i..link_end].iter().map(|s| s.text.as_str()).collect();
         let title = title.trim().to_string();
-        if title.is_empty() || is_mention_link(&title, url) {
+        if title.is_empty() || context.is_mention(&title, url) {
             break;
         }
         links_rev.push((title, url.to_string()));
@@ -2219,11 +2212,11 @@ fn strip_sources_suffix(text: &str, after_citation: bool) -> Option<&str> {
 /// `http://`, `https://` or `www.` address, as the GFM autolink
 /// extension reads it. An address runs to whitespace or `<`, sheds
 /// trailing punctuation and a `)` with no `(` to match, and needs a
-/// dotted host.
-fn autolink(text: &str) -> Vec<(&str, bool)> {
+/// dotted host or a configured forge's authority.
+fn autolink_for<'t>(text: &'t str, links: &Links) -> Vec<(&'t str, bool)> {
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some((at, len)) = next_address(rest) {
+    while let Some((at, len)) = next_address(rest, links) {
         if at > 0 {
             out.push((&rest[..at], false));
         }
@@ -2236,8 +2229,13 @@ fn autolink(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+#[cfg(test)]
+fn autolink(text: &str) -> Vec<(&str, bool)> {
+    autolink_for(text, &Links::new(None, None))
+}
+
 /// Where the next address starts in `text`, and how long it runs.
-fn next_address(text: &str) -> Option<(usize, usize)> {
+fn next_address(text: &str, links: &Links) -> Option<(usize, usize)> {
     let mut from = 0;
     while from < text.len() {
         let (i, prefix) = ["https://", "http://", "www."]
@@ -2295,24 +2293,24 @@ fn next_address(text: &str) -> Option<(usize, usize)> {
             .find(['/', '?', '#'])
             .map_or(end, |h| prefix.len() + h);
         let host = &after[prefix.len()..host_end];
-        if host.contains('.') && !host.starts_with('.') && !host.ends_with('.') {
+        let dotted = host.contains('.') && !host.starts_with('.') && !host.ends_with('.');
+        if dotted
+            || url::Url::parse(&after[..end])
+                .ok()
+                .is_some_and(|url| links.hosts.endpoint(&url).is_some())
+        {
             return Some((start, end));
         }
     }
     None
 }
 
-/// Split `text` into runs, with the issue and pull request references
-/// GitHub would link given their address: `#12` in `repo`, and
-/// `owner/repo#12` anywhere. A reference stands alone as a word: `a#12`,
-/// `#12a` and `x/y/z#12` are left as written.
-fn issue_refs<'t>(
-    text: &'t str,
-    repo: Option<&perch_core::RepoKey>,
-) -> Vec<(&'t str, Option<String>)> {
+/// Split standalone issue and change-request references such as `#12`,
+/// `owner/repo#12` and GitLab's `group/subgroup/repo!12` from surrounding text.
+fn issue_refs_for<'t>(text: &'t str, links: &Links) -> Vec<(&'t str, Option<String>)> {
     let mut out = Vec::new();
     let mut from = 0;
-    for (hash, _) in text.match_indices('#') {
+    for (hash, sigil) in text.match_indices(['#', '!']) {
         let digits = text[hash + 1..]
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(text.len() - hash - 1);
@@ -2327,45 +2325,35 @@ fn issue_refs<'t>(
         {
             continue;
         }
-        let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/');
-        let start = text[..hash]
+        let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':');
+        let mut start = text[..hash]
             .char_indices()
             .rfind(|&(_, c)| !named(c))
             .map_or(0, |(i, c)| i + c.len_utf8());
+        if let Some(colon) = text[start..hash].rmatch_indices(':').find_map(|(i, _)| {
+            let after = &text[start + i + 1..hash];
+            let is_port = after.split_once('/').is_some_and(|(port, _)| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            });
+            (!is_port).then_some(i)
+        }) {
+            start += colon + 1;
+        }
         if start < from {
             continue;
         }
-        // Not glued to a word, an entity or another `#`.
+        let sigil_char = sigil.chars().next().unwrap();
+        // Not glued to a word, an entity or the same sigil.
         if text[..start]
             .chars()
             .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '&' | '#' | '@'))
+            .is_some_and(|c| c.is_alphanumeric() || c == sigil_char || matches!(c, '&' | '@'))
         {
             continue;
         }
         let number = &text[hash + 1..end];
-        let host = match repo {
-            Some(repo) => repo.host(),
-            None => perch_forge::web::default_public_host(),
-        };
-        let url = match &text[start..hash] {
-            "" => match repo {
-                Some(repo) => format!("https://{repo}/issues/{number}"),
-                None => continue,
-            },
-            name => match name.split_once('/') {
-                Some((owner, repo))
-                    if !owner.is_empty()
-                        && !repo.is_empty()
-                        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                        && repo
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) =>
-                {
-                    format!("https://{host}/{name}/issues/{number}")
-                }
-                _ => continue,
-            },
+        let Some(url) = links.subject(&text[start..hash], sigil_char, number) else {
+            continue;
         };
         if start > from {
             out.push((&text[from..start], None));
@@ -2379,12 +2367,9 @@ fn issue_refs<'t>(
     out
 }
 
-/// Split `text` into runs, with the people and teams GitHub would link
-/// given their profile: `@login` and `@org/team`. As GitHub reads one, a
-/// mention follows no word character, so an email address is left alone,
-/// and it ends at a character a login can't hold, or at dots with no word
-/// after them: `@a_b` and `@a.b` are left as written, `@a.` is linked.
-fn mentions<'a>(text: &'a str, host: &str) -> Vec<(&'a str, Option<String>)> {
+/// Split standalone `@login` mentions and GitHub's `@org/team` from prose.
+/// A trailing full stop belongs to the sentence.
+fn mentions_for<'a>(text: &'a str, links: &Links) -> Vec<(&'a str, Option<String>)> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let name = |s: &str, extra: &[char]| {
         let mut chars = s.char_indices();
@@ -2400,39 +2385,91 @@ fn mentions<'a>(text: &'a str, host: &str) -> Vec<(&'a str, Option<String>)> {
     // or dots with no word character after them.
     let ends = |rest: &str| {
         let after_dots = rest.trim_start_matches('.');
-        match (rest.len() == after_dots.len(), after_dots.chars().next()) {
-            (_, None) => true,
-            (true, Some(c)) => !word(c) && c != '/',
-            (false, Some(c)) => !word(c),
+        match after_dots.chars().next() {
+            None => true,
+            Some(c) => !word(c) && !matches!(c, '/' | '@'),
         }
     };
     let mut out = Vec::new();
     let mut from = 0;
     for (at, _) in text.match_indices('@') {
-        if at < from || text[..at].chars().next_back().is_some_and(word) {
+        if at < from
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| word(c) || matches!(c, '+' | '%' | '-' | '.'))
+        {
             continue;
         }
-        let login = at + 1 + name(&text[at + 1..], &[]);
-        if login == at + 1 {
-            continue;
-        }
-        let (end, url) = match text[login..].strip_prefix('/') {
-            Some(rest) => {
-                let team = login + 1 + name(rest, &['_']);
-                if team == login + 1 || !ends(&text[team..]) {
-                    continue;
+        let syntax = links.kind.mention_syntax();
+        let extra: &[char] = syntax.prose_extra_chars;
+        let rest = &text[at + 1..];
+        let account = syntax
+            .uses_account_id_braces
+            .then(|| rest.strip_prefix('{')?.split_once('}'))
+            .flatten()
+            .filter(|(id, tail)| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
+                    && ends(tail)
+            });
+        let (end, url) = if let Some((id, _)) = account {
+            let Some(url) = links.target(WebUrlTarget::User(id.to_owned())) else {
+                continue;
+            };
+            (at + id.len() + 3, url)
+        } else {
+            let login = at + 1 + rest[..name(rest, extra)].trim_end_matches('.').len();
+            if login == at + 1 {
+                continue;
+            }
+            match text[login..].strip_prefix('/') {
+                Some(rest) if syntax.supports_org_team => {
+                    let team = login + 1 + name(rest, &['_']);
+                    if team == login + 1 || !ends(&text[team..]) {
+                        continue;
+                    }
+                    let Some(url) = links.team(&text[at + 1..login], &text[login + 1..team]) else {
+                        continue;
+                    };
+                    (team, url)
                 }
-                let url = format!(
-                    "https://{host}/orgs/{}/teams/{}",
-                    &text[at + 1..login],
-                    &text[login + 1..team]
-                );
-                (team, url)
+                Some(_) if syntax.supports_group_paths => {
+                    let mut end = login;
+                    while let Some(part) = text[end..].strip_prefix('/') {
+                        let len = part[..name(part, extra)].trim_end_matches('.').len();
+                        if len == 0 {
+                            break;
+                        }
+                        end += len + 1;
+                    }
+                    // A dotted subgroup is valid; a source filename at the end
+                    // of the path belongs to a worktree reference.
+                    let filename = text[at + 1..end].rsplit('/').next().unwrap_or_default();
+                    let file_like = filename
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| code_refs::is_extension(ext));
+                    if end == login || !ends(&text[end..]) || file_like {
+                        continue;
+                    }
+                    let Some(user) = links.target(WebUrlTarget::User(text[at + 1..login].into()))
+                    else {
+                        continue;
+                    };
+                    (end, format!("{user}{}", &text[login..end]))
+                }
+                None if ends(&text[login..]) => {
+                    let Some(url) =
+                        links.target(WebUrlTarget::User(text[at + 1..login].to_owned()))
+                    else {
+                        continue;
+                    };
+                    (login, url)
+                }
+                _ => continue,
             }
-            None if ends(&text[login..]) => {
-                (login, format!("https://{host}/{}", &text[at + 1..login]))
-            }
-            None => continue,
         };
         if at > from {
             out.push((&text[from..at], None));
@@ -2508,51 +2545,43 @@ fn named_commit<'c>(written: &str, commits: &'c [String]) -> Option<&'c str> {
 /// An issue or pull request's address, written as GitHub writes it:
 /// `#12` in `repo`, `owner/repo#12` elsewhere, and `(comment)` after it
 /// when the address is to one of its comments.
+#[cfg(test)]
 fn issue_address(url: &str, repo: Option<&perch_core::RepoKey>) -> Option<String> {
-    let (host, rest) = url.strip_prefix("https://")?.split_once('/')?;
-    if !perch_forge::web::default_public_host().eq_ignore_ascii_case(host)
-        && !repo.is_some_and(|r| r.host().eq_ignore_ascii_case(host))
-    {
-        return None;
-    }
-    let (path, fragment) = match rest.split_once('#') {
-        Some((path, fragment)) => (path, Some(fragment)),
-        None => (rest, None),
-    };
-    let [owner, name, "issues" | "pull", number] = path.split('/').collect::<Vec<_>>()[..] else {
-        return None;
-    };
-    if owner.is_empty()
-        || name.is_empty()
-        || number.is_empty()
-        || number.starts_with('0')
-        || !number.chars().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    let comment = match fragment {
-        None => "",
-        Some(f)
-            if f.starts_with("issuecomment-")
-                || f.starts_with("discussion_r")
-                || f.starts_with("pullrequestreview-") =>
-        {
-            " (comment)"
-        }
-        Some(_) => return None,
-    };
-    let key = perch_core::RepoKey::new(host, &format!("{owner}/{name}")).ok()?;
-    let here = repo == Some(&key);
-    Some(match here {
-        true => format!("#{number}{comment}"),
-        false => format!("{}#{number}{comment}", key.display_name()),
-    })
+    Links::new(repo.cloned(), None).address(url)
+}
+
+#[cfg(test)]
+fn issue_refs<'t>(
+    text: &'t str,
+    repo: Option<&perch_core::RepoKey>,
+) -> Vec<(&'t str, Option<String>)> {
+    issue_refs_for(text, &Links::new(repo.cloned(), None))
+}
+
+#[cfg(test)]
+fn mentions<'t>(text: &'t str, host: &str) -> Vec<(&'t str, Option<String>)> {
+    mentions_for(
+        text,
+        &Links::new(perch_core::RepoKey::new(host, "org/repo").ok(), None),
+    )
 }
 
 /// The blocks, stacked, at the body size, with `#12` linked to `repo`'s
 /// issue or pull request.
-pub fn render_in(text: &str, repo: &str) -> impl IntoView {
-    render_blocks(parse_in(text, Some(repo)), theme::TEXT_BODY)
+pub fn render_in(text: &str, repo: &str, routing: crate::state::ForgeRouting) -> impl IntoView {
+    let repo = repo.parse().ok();
+    let text = text.to_owned();
+    let blocks = Memo::new(move |_| {
+        parse_sourced_with(&text, &Links::new(repo.clone(), Some(routing)), &[])
+            .into_iter()
+            .map(|(block, _)| block)
+            .collect::<Vec<_>>()
+    });
+    floem::views::dyn_container(
+        move || blocks.get(),
+        move |blocks| render_blocks_for(blocks, theme::TEXT_BODY, Some(routing)),
+    )
+    .style(|s| s.width_full())
 }
 
 /// The blocks, stacked, at the body size, with the files, lines and
@@ -2595,6 +2624,7 @@ fn linked_body(text: &str, state: ReviewState, quiet: bool) -> AnyView {
         color: theme::fg,
         depth: 0,
         refs: Refs::of(state),
+        routing: state.forge_routing,
         foot: None,
         quiet,
         hovered_citation: Some(RwSignal::new(None)),
@@ -2612,33 +2642,39 @@ fn review_body(
     state: ReviewState,
     draw: impl Fn(Vec<Block>) -> AnyView + 'static,
 ) -> AnyView {
-    let repo = state
-        .item
-        .with_untracked(|i| i.as_ref().map(|i| i.subject_repo().as_str().to_owned()));
+    let named = linked_commits(text, state);
+    let text = text.to_owned();
+    let repo = Memo::new(move |_| state.subject_repo());
+    let blocks = Memo::new(move |_| {
+        let links = Links::new(repo.get(), state.forge_routing);
+        parse_sourced_with(&text, &links, &named.get())
+            .into_iter()
+            .map(|(block, _)| block)
+            .collect::<Vec<_>>()
+    });
+    floem::views::dyn_container(move || blocks.get(), draw)
+        .style(|s| s.width_full())
+        .into_any()
+}
+
+fn linked_commits(text: &str, state: ReviewState) -> Memo<Vec<String>> {
     let written: Vec<String> = sha_words(text)
         .into_iter()
-        .map(|w| text[w].to_string())
+        .map(|w| text[w].to_owned())
         .collect();
-    if written.is_empty() {
-        return draw(parse_in(text, repo.as_deref()));
-    }
-    let named = Memo::new(move |_| {
+    Memo::new(move |_| {
+        if written.is_empty() {
+            return Vec::new();
+        }
         let known = state.known_commits();
-        let mut named: Vec<String> = written
+        let mut named: Vec<_> = written
             .iter()
-            .filter_map(|w| named_commit(w, &known).map(str::to_string))
+            .filter_map(|w| named_commit(w, &known).map(str::to_owned))
             .collect();
         named.sort_unstable();
         named.dedup();
         named
-    });
-    let text = text.to_string();
-    floem::views::dyn_container(
-        move || named.get(),
-        move |named| draw(parse_naming(&text, repo.as_deref(), &named)),
-    )
-    .style(|s| s.width_full())
-    .into_any()
+    })
 }
 
 /// How a block of a markdown file's preview stands against the base.
@@ -2660,44 +2696,30 @@ pub enum Mark {
 pub fn render_marked(
     text: &str,
     state: ReviewState,
-    build: impl Fn(Option<&str>, &[String]) -> Vec<(Block, Mark)> + 'static,
+    build: impl Fn(&Links, &[String]) -> Vec<(Block, Mark)> + 'static,
 ) -> AnyView {
     let ctx = Ctx {
         size: theme::TEXT_BODY,
         color: theme::fg,
         depth: 0,
         refs: Refs::of(state),
+        routing: state.forge_routing,
         foot: None,
         quiet: false,
         hovered_citation: Some(RwSignal::new(None)),
     };
-    let repo = state
-        .item
-        .with_untracked(|i| i.as_ref().map(|i| i.subject_repo().as_str().to_owned()));
-    let written: Vec<String> = sha_words(text)
-        .into_iter()
-        .map(|w| text[w].to_string())
-        .collect();
-    let body = if written.is_empty() {
-        marked_stack(build(repo.as_deref(), &[]), ctx)
-    } else {
-        let named = Memo::new(move |_| {
-            let known = state.known_commits();
-            let mut named: Vec<String> = written
-                .iter()
-                .filter_map(|w| named_commit(w, &known).map(str::to_string))
-                .collect();
-            named.sort_unstable();
-            named.dedup();
-            named
-        });
-        floem::views::dyn_container(
-            move || named.get(),
-            move |named| marked_stack(build(repo.as_deref(), &named), ctx),
-        )
-        .style(|s| s.width_full())
-        .into_any()
-    };
+    let named = linked_commits(text, state);
+    let repo = Memo::new(move |_| state.subject_repo());
+    let marked = Memo::new(move |_| {
+        let links = Links::new(repo.get(), state.forge_routing);
+        build(&links, &named.get())
+    });
+    let body = floem::views::dyn_container(
+        move || marked.get(),
+        move |marked| marked_stack(marked, ctx),
+    )
+    .style(|s| s.width_full())
+    .into_any();
     passage(body).into_any()
 }
 
@@ -2765,19 +2787,19 @@ fn marked_stack(blocks: Vec<(Block, Mark)>, ctx: Ctx) -> AnyView {
         .into_any()
 }
 
-/// What a suggested change has under it, such as Apply suggestion: a
-/// view built from the lines it puts in, the fence's, none when it takes
-/// the lines out.
+type SuggestionFooter = Rc<dyn Fn(Original, Vec<String>) -> AnyView>;
+
+/// Builds the controls below a suggested change from the original and replacement lines.
 #[derive(Clone, Copy)]
-pub struct Foot(RwSignal<Rc<dyn Fn(Vec<String>) -> AnyView>>);
+pub struct Foot(RwSignal<SuggestionFooter>);
 
 impl Foot {
-    pub fn new(build: impl Fn(Vec<String>) -> AnyView + 'static) -> Self {
+    pub fn new(build: impl Fn(Original, Vec<String>) -> AnyView + 'static) -> Self {
         Self(RwSignal::new(Rc::new(build)))
     }
 
-    fn build(&self, lines: Vec<String>) -> AnyView {
-        self.0.get_untracked()(lines)
+    fn build(&self, original: Original, lines: Vec<String>) -> AnyView {
+        self.0.get_untracked()(original, lines)
     }
 }
 
@@ -2787,7 +2809,7 @@ impl Foot {
 pub fn render_suggesting(
     text: &str,
     state: ReviewState,
-    original: Option<Original>,
+    original: OriginalAt,
     foot: Option<Foot>,
 ) -> impl IntoView {
     let ctx = Ctx {
@@ -2795,17 +2817,23 @@ pub fn render_suggesting(
         color: theme::fg,
         depth: 0,
         refs: Refs::of(state),
+        routing: state.forge_routing,
         foot,
         quiet: false,
         hovered_citation: Some(RwSignal::new(None)),
     };
     passage(review_body(text, state, move |blocks| {
-        stack(suggesting(blocks, &original), ctx)
+        let original = original.clone();
+        let suggestions =
+            Memo::new(move |_| suggesting(blocks.clone(), state.forge_kind(), &*original));
+        floem::views::dyn_container(move || suggestions.get(), move |blocks| stack(blocks, ctx))
+            .style(|s| s.width_full())
+            .into_any()
     }))
 }
 
 /// The lines a `suggestion` fence's text puts in, as
-/// [`suggestion::only_suggestion`](crate::review::suggestion::only_suggestion)
+/// [`suggestion::single_suggestion`](crate::review::suggestion::single_suggestion)
 /// reads them: an empty fence suggests none, taking the lines out; a
 /// fence holding one blank line suggests that.
 fn suggested_lines(text: &str) -> Vec<String> {
@@ -2818,24 +2846,30 @@ fn suggested_lines(text: &str) -> Vec<String> {
 
 /// The blocks with each `suggestion` fence made a suggested change to
 /// `original`, in quotes and lists too, as github.com finds one there.
-fn suggesting(blocks: Vec<Block>, original: &Option<Original>) -> Vec<Block> {
+fn suggesting(
+    blocks: Vec<Block>,
+    kind: Option<perch_core::ForgeKind>,
+    original: &dyn Fn(SuggestionRange) -> Option<Original>,
+) -> Vec<Block> {
     blocks
         .into_iter()
         .map(|block| match block {
             Block::Code {
                 lang: Some(lang),
                 text,
-            } if lang == "suggestion" => Block::Suggestion {
-                lines: suggested_lines(&text),
-                original: original.clone(),
-            },
+            } if SuggestionRange::parse(&lang).is_some_and(|range| range.supported_on(kind)) => {
+                Block::Suggestion {
+                    lines: suggested_lines(&text),
+                    original: SuggestionRange::parse(&lang).and_then(original),
+                }
+            }
             Block::Quote { alert, blocks } => Block::Quote {
                 alert,
-                blocks: suggesting(blocks, original),
+                blocks: suggesting(blocks, kind, original),
             },
             Block::Details { summary, blocks } => Block::Details {
                 summary,
-                blocks: suggesting(blocks, original),
+                blocks: suggesting(blocks, kind, original),
             },
             Block::List {
                 start,
@@ -2848,7 +2882,7 @@ fn suggesting(blocks: Vec<Block>, original: &Option<Original>) -> Vec<Block> {
                     .into_iter()
                     .map(|item| Item {
                         checked: item.checked,
-                        blocks: suggesting(item.blocks, original),
+                        blocks: suggesting(item.blocks, kind, original),
                     })
                     .collect(),
             },
@@ -2862,6 +2896,14 @@ fn suggesting(blocks: Vec<Block>, original: &Option<Original>) -> Vec<Block> {
 /// conversation card draws one; a tooltip hands its blocks here at the
 /// meta size, so a doc comment reads a step below the signature.
 pub fn render_blocks(blocks: Vec<Block>, size: f32) -> impl IntoView {
+    render_blocks_for(blocks, size, None)
+}
+
+fn render_blocks_for(
+    blocks: Vec<Block>,
+    size: f32,
+    routing: Option<crate::state::ForgeRouting>,
+) -> impl IntoView {
     passage(stack(
         blocks,
         Ctx {
@@ -2869,6 +2911,7 @@ pub fn render_blocks(blocks: Vec<Block>, size: f32) -> impl IntoView {
             color: theme::fg,
             depth: 0,
             refs: None,
+            routing,
             foot: None,
             quiet: false,
             hovered_citation: Some(RwSignal::new(None)),
@@ -2884,6 +2927,7 @@ struct Ctx {
     color: fn() -> Color,
     depth: usize,
     refs: Option<Refs>,
+    routing: Option<crate::state::ForgeRouting>,
     /// What a suggested change has under it.
     foot: Option<Foot>,
     /// A document's text, a description's under its title: its headings
@@ -3017,7 +3061,9 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             text,
         } if is_mermaid(&lang) => diagram_view(text, lang, ctx),
         // A `suggestion` fence drawn as code ends where any fence does.
-        Block::Code { lang, text } if lang.as_deref() == Some("suggestion") => {
+        Block::Code { lang, text }
+            if lang.as_deref().and_then(SuggestionRange::parse).is_some() =>
+        {
             code_view(text.trim_end().to_string(), lang, ctx)
         }
         Block::Code { lang, text } => code_view(text, lang, ctx),
@@ -3515,8 +3561,8 @@ fn suggestion_view(lines: Vec<String>, original: Option<Original>, foot: Option<
             .border_color(theme::border_muted())
             .selectable(false)
     });
-    let foot = match foot {
-        Some(foot) => foot.build(lines),
+    let foot = match foot.zip(original) {
+        Some((foot, original)) => foot.build(original, lines),
         None => Empty::new().into_any(),
     };
     Stack::vertical((
@@ -3718,7 +3764,8 @@ fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
         .map(|reference| {
             let target = resolve_url(&reference.url, ctx.refs);
             let preview_target = target.clone();
-            let (icon, dest) = reference_meta(&reference.url, &reference.title, ctx.refs);
+            let (icon, dest) =
+                reference_meta_for(&reference.url, &reference.title, ctx.refs, ctx.routing);
             let row_hovered = RwSignal::new(false);
             let number = reference.number;
             let is_on = move || {
@@ -3874,7 +3921,17 @@ fn track_reference_hover<V: IntoView + 'static>(
 /// Kind icon and muted destination label for a reference row, derived
 /// from what Perch recognises (GitHub pull request, issue, discussion,
 /// commit, repository, worktree file, chat host, or generic host).
+#[cfg(test)]
 fn reference_meta(url: &str, title: &str, refs: Option<Refs>) -> (SidebarIcon, Option<String>) {
+    reference_meta_for(url, title, refs, None)
+}
+
+fn reference_meta_for(
+    url: &str,
+    title: &str,
+    refs: Option<Refs>,
+    routing: Option<crate::state::ForgeRouting>,
+) -> (SidebarIcon, Option<String>) {
     let dedup = |dest: String| -> Option<String> {
         (!dest.is_empty() && !title.trim().eq_ignore_ascii_case(&dest)).then_some(dest)
     };
@@ -3892,53 +3949,46 @@ fn reference_meta(url: &str, title: &str, refs: Option<Refs>) -> (SidebarIcon, O
     let Some(rest) = rest else {
         return (SidebarIcon::File, dedup(url.to_string()));
     };
-    let (raw_host, path) = match rest.split_once('/') {
+    let (raw_host, _path) = match rest.split_once('/') {
         Some((h, p)) => (h, p),
         None => (rest.split(['?', '#']).next().unwrap_or(rest), ""),
     };
     let host_lower = raw_host.to_ascii_lowercase();
     let host = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
 
-    if host == "github.com" {
-        let clean = path.split(['?', '#']).next().unwrap_or_default();
-        let parts: Vec<&str> = clean.split('/').filter(|p| !p.is_empty()).collect();
-        match parts.as_slice() {
-            [owner, repo, "pull" | "pulls", num, ..]
-                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                return (
-                    SidebarIcon::PullRequest,
-                    dedup(format!("{owner}/{repo}#{num}")),
-                );
+    let sites = routing.map_or_else(
+        || crate::reference::ForgeHosts::configured(&[], &[]),
+        crate::state::ForgeRouting::hosts,
+    );
+    if let Some((kind, subject)) = sites.subject(url) {
+        let (icon, sigil) = match subject.kind {
+            perch_core::ItemKind::Issue => (SidebarIcon::Issue, "#"),
+            perch_core::ItemKind::PullRequest => (
+                SidebarIcon::PullRequest,
+                kind.descriptor().change_request_sigil,
+            ),
+        };
+        return (
+            icon,
+            dedup(format!("{}{sigil}{}", subject.repo.path(), subject.number)),
+        );
+    }
+    if let Some(target) = sites.preview(url) {
+        use perch_forge::preview::Target as Resource;
+        let repo = target.repo().path();
+        let (icon, dest) = match &target {
+            Resource::Commit { sha, .. } => (
+                SidebarIcon::Branch,
+                format!("{repo}@{}", &sha[..sha.len().min(7)]),
+            ),
+            Resource::Blob { .. } => (SidebarIcon::File, repo.to_owned()),
+            Resource::Repository { .. } => (SidebarIcon::Repository, repo.to_owned()),
+            Resource::Discussion { number, .. } => {
+                (SidebarIcon::Comment, format!("{repo}#{number}"))
             }
-            [owner, repo, "issues", num, ..]
-                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                return (SidebarIcon::Issue, dedup(format!("{owner}/{repo}#{num}")));
-            }
-            [owner, repo, "discussions", num, ..]
-                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                return (SidebarIcon::Comment, dedup(format!("{owner}/{repo}#{num}")));
-            }
-            [owner, repo, "commit", sha, ..]
-                if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                return (
-                    SidebarIcon::Branch,
-                    dedup(format!("{owner}/{repo}@{}", &sha[..7])),
-                );
-            }
-            [owner, repo, "blob" | "tree", _, ..] => {
-                return (SidebarIcon::File, dedup(format!("{owner}/{repo}")));
-            }
-            [owner, repo] => {
-                return (SidebarIcon::Repository, dedup(format!("{owner}/{repo}")));
-            }
-            _ => {
-                return (SidebarIcon::Link, dedup("github.com".to_string()));
-            }
-        }
+            _ => (SidebarIcon::Link, host.to_string()),
+        };
+        return (icon, dedup(dest));
     }
 
     let is_chat = matches!(
@@ -4049,12 +4099,51 @@ fn plan(spans: &[Span], refs: Option<Refs>) -> Plan {
             continue;
         }
         match (&span.link, refs) {
+            (Some(url), Some(refs))
+                if !span.code && span.text.starts_with('@') && span.text.contains('/') =>
+            {
+                let mentions = code_refs::scan(&span.text, false)
+                    .into_iter()
+                    .filter_map(|mut mention| {
+                        let start = mention.range.start.checked_sub(1)?;
+                        (span.text.as_bytes()[start] == b'@').then(|| {
+                            mention.range.start = start;
+                            mention
+                        })
+                    })
+                    .collect();
+                let before = plan.links.len();
+                plan.add_mentions(refs, range.start, mentions);
+                if plan.links.len() == before {
+                    match urls.last_mut() {
+                        Some((last, u)) if last.end == range.start && u == url => {
+                            last.end = range.end;
+                        }
+                        _ => urls.push((range, url.clone())),
+                    }
+                }
+            }
             (Some(url), _) => match urls.last_mut() {
                 Some((last, u)) if last.end == range.start && u == url => last.end = range.end,
                 _ => urls.push((range, url.clone())),
             },
             (None, Some(refs)) if span.code => {
                 plan.add_mentions(refs, range.start, code_refs::in_code_span(&span.text));
+            }
+            (None, Some(refs)) if span.text.contains('@') => {
+                // Agent file mentions keep their leading @ and only open when
+                // the referenced path exists in this checkout.
+                let mentions = code_refs::scan(&span.text, false)
+                    .into_iter()
+                    .filter_map(|mut mention| {
+                        let start = mention.range.start.checked_sub(1)?;
+                        (span.text.as_bytes()[start] == b'@').then(|| {
+                            mention.range.start = start;
+                            mention
+                        })
+                    })
+                    .collect();
+                plan.add_mentions(refs, range.start, mentions);
             }
             (None, _) => {}
         }
@@ -4250,6 +4339,16 @@ mod tests {
     #[test]
     fn enterprise_references_use_the_subject_host_for_local_and_cross_repository_links() {
         let repo = perch_core::RepoKey::new("ghe.example", "Owner/Upstream").unwrap();
+        assert_eq!(
+            issue_refs("Fixes:#12", Some(&repo)),
+            [
+                ("Fixes:", None),
+                (
+                    "#12",
+                    Some("https://ghe.example/Owner/Upstream/issues/12".into())
+                )
+            ]
+        );
         let linked: Vec<_> = issue_refs("#6 and Fork/Project#7", Some(&repo))
             .into_iter()
             .filter_map(|(_, link)| link)
@@ -4268,6 +4367,116 @@ mod tests {
         assert_eq!(
             issue_address("https://github.com/owner/upstream/issues/6", Some(&repo)).as_deref(),
             Some("owner/upstream#6")
+        );
+    }
+
+    #[test]
+    fn markdown_references_follow_the_configured_gitlab_mount_and_number_spaces() {
+        use perch_core::{ForgeId, ForgeKind, RepoKey};
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities, ForgeSummary};
+        let app = crate::state::AppState::new();
+        let repo = RepoKey::new("gitlab:8080", "org/nested/app").unwrap();
+        app.forges.set(vec![ForgeSummary {
+            id: ForgeId::new("lab").unwrap(),
+            host: repo.host().into(),
+            kind: ForgeKind::GitLab,
+            web_base_path: Some("/tools/lab".into()),
+            plain_http: true,
+            capabilities: ForgeCapabilities::empty(),
+            experimental: false,
+            auth_status: ForgeAuthStatus::Unconfigured,
+            viewer_identity: None,
+        }]);
+        let links = Links::new(Some(repo), Some(app.forge_routing()));
+        let base = "http://gitlab:8080/tools/lab";
+        let raw = format!("{base}/org/nested/app/-/issues/1");
+        assert_eq!(autolink_for(&raw, &links), [(raw.as_str(), true)]);
+        let sha = "f00ba12cafef00d".to_owned();
+        let blocks = parse_sourced_with(
+            "See #7, !7, a/b/c!8 and @jane.doe in f00ba12.",
+            &links,
+            std::slice::from_ref(&sha),
+        );
+        let Block::Paragraph(spans) = &blocks[0].0 else {
+            panic!("expected prose");
+        };
+        let actual: Vec<_> = spans.iter().filter_map(|s| s.link.clone()).collect();
+        assert_eq!(
+            actual,
+            [
+                format!("{base}/org/nested/app/-/issues/7"),
+                format!("{base}/org/nested/app/-/merge_requests/7"),
+                format!("{base}/a/b/c/-/merge_requests/8"),
+                format!("{base}/jane.doe"),
+                format!("{base}/org/nested/app/-/commit/{sha}"),
+            ]
+        );
+        assert_eq!(
+            links
+                .address(&format!("{base}/org/nested/app/-/merge_requests/7#note_42"))
+                .as_deref(),
+            Some("!7 (comment)")
+        );
+        assert!(links.is_mention("@jane.doe", &actual[3]));
+        assert_eq!(
+            links.subject("gitlab:8080/org/nested/app", '!', "8"),
+            Some(format!("{base}/org/nested/app/-/merge_requests/8"))
+        );
+        assert_eq!(
+            links.subject("my.group/project", '!', "8"),
+            Some(format!("{base}/my.group/project/-/merge_requests/8"))
+        );
+        assert!(links
+            .subject("unconfigured.example/team/project", '!', "8")
+            .is_none());
+        let subgroup = format!("{base}/org/sub.group");
+        let linked_mentions: Vec<_> = mentions_for(
+            "foo+tag@example.com @ada.lee@example.org @org./sub @org/sub.group. @src/review/mod.rs @src/main.cpp @docs/README.MD",
+            &links,
+        )
+        .into_iter()
+        .filter_map(|(title, url)| Some((title, url?)))
+        .collect();
+        assert_eq!(linked_mentions, [("@org/sub.group", subgroup.clone())]);
+        assert!(links.is_mention("@org/sub.group", &subgroup));
+        let prose = "@org/sub.group @src/review/mod.rs @crates/app/Makefile @src/missing.rs";
+        let parsed = parse_sourced_with(prose, &links, &[]);
+        let Block::Paragraph(spans) = &parsed[0].0 else {
+            panic!("expected prose")
+        };
+        let checkout = code_refs::review_of(&["src/review/mod.rs", "crates/app/Makefile"]);
+        let planned = plan(spans, Refs::of(checkout));
+        let file_at = prose.find("@src/review/mod.rs").unwrap();
+        let make_at = prose.find("@crates/app/Makefile").unwrap();
+        assert_eq!(
+            planned.links,
+            [
+                (0.."@org/sub.group".len(), Target::Url(subgroup)),
+                (
+                    file_at..file_at + "@src/review/mod.rs".len(),
+                    local("src/review/mod.rs")
+                ),
+                (
+                    make_at..make_at + "@crates/app/Makefile".len(),
+                    local("crates/app/Makefile")
+                ),
+            ]
+        );
+
+        let cloud = Links::new(Some("bitbucket.org/team/repo".parse().unwrap()), None);
+        assert!(cloud.subject("docs.rs/tokio", '#', "12").is_none());
+        let accounts = mentions_for("@{abc:123-456}", &cloud);
+        assert!(cloud.is_mention(accounts[0].0, accounts[0].1.as_deref().unwrap()));
+        assert_eq!(
+            mentions("@Copilot/team", "github.com"),
+            [(
+                "@Copilot/team",
+                Some("https://github.com/orgs/Copilot/teams/team".into())
+            )]
+        );
+        assert_eq!(
+            reference_meta_for(&actual[2], "See follow-up", None, Some(app.forge_routing())),
+            (SidebarIcon::PullRequest, Some("a/b/c!8".into()))
         );
     }
 
@@ -4664,17 +4873,20 @@ mod tests {
                 plain(")."),
             ])]
         );
-        // With no repository to read it in, or a local one, a bare
-        // number is left alone and a named one still links.
-        for repo in [None, Some("local/perch")] {
-            assert_eq!(
-                parse_in("#1 and o/r#2", repo),
-                vec![Block::Paragraph(vec![
-                    plain("#1 and "),
-                    issue("o/r#2", "https://github.com/o/r/issues/2")
-                ])]
-            );
-        }
+        assert_eq!(
+            parse_in("#1 and o/r#2", None),
+            vec![Block::Paragraph(vec![
+                plain("#1 and "),
+                issue("o/r#2", "https://github.com/o/r/issues/2")
+            ])]
+        );
+        assert_eq!(
+            parse_in("#1 and o/r#2", Some("local/perch")),
+            vec![Block::Paragraph(vec![
+                plain("#1 and "),
+                issue("o/r#2", "https://github.com/o/r/issues/2")
+            ])]
+        );
         let linked = |text: &str| -> Vec<String> {
             issue_refs(text, Some(&"o/r".parse().unwrap()))
                 .into_iter()
@@ -4683,6 +4895,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(linked("#1, #22: #3."), vec!["#1", "#22", "#3"]);
+        assert_eq!(
+            linked("x!#12 Fixes:owner/repo#34"),
+            ["#12", "owner/repo#34"]
+        );
         assert!(linked("a#1 #1a #0 # #x x/y/z#1 &#1 #1_ o/r/#1 é#1 /#1 -#1").is_empty());
         assert_eq!(
             linked("(#4) [#5] \"#6\" *#7*"),
@@ -5818,7 +6034,10 @@ mod tests {
     #[test]
     fn a_suggestion_keeps_its_blank_lines_and_trailing_spaces() {
         let lines = |text: &str| -> Option<Vec<String>> {
-            match suggesting(parse(text), &None).into_iter().next()? {
+            match suggesting(parse(text), Some(perch_core::ForgeKind::GitLab), &|_| None)
+                .into_iter()
+                .next()?
+            {
                 Block::Suggestion { lines, .. } => Some(lines),
                 _ => None,
             }
@@ -6152,6 +6371,23 @@ mod tests {
             find_all(code[0], "copy-code", &mut copy);
             assert_eq!(copy.len(), 1, "the broken fence is a code block");
             assert!(rect(&h, "After").y0 > broken.y1);
+        }
+
+        #[test]
+        fn an_item_refresh_preserves_expanded_markdown_details() {
+            let (mut h, state) = linked_harness(
+                "<details>\n<summary>More</summary>\n\ninside\n\n</details>",
+                &["README.md"],
+            );
+            let summary = rect(&h, "details:summary");
+            h.click(summary.center().x, summary.center().y);
+            h.rebuild();
+            h.paint();
+            assert!(rects(&h, "details")[0].height() > summary.height());
+            state.item.set(state.item.get_untracked());
+            h.rebuild();
+            h.paint();
+            assert!(rects(&h, "details")[0].height() > summary.height());
         }
 
         #[test]
@@ -6851,6 +7087,7 @@ mod tests {
                 color: theme::fg,
                 depth: 0,
                 refs: None,
+                routing: None,
                 foot: None,
                 quiet: true,
                 hovered_citation: Some(RwSignal::new(None)),

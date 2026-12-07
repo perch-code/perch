@@ -146,7 +146,7 @@ pub fn review_view(app: AppState, state: ReviewState, backend: Rc<Backend>) -> i
                     .into_any(),
                     Phase::Failed => centered_message(
                         SidebarIcon::Warning,
-                        || "Could not open this pull request".to_string(),
+                        || "Could not open this item".to_string(),
                         move || match state.preparing.get() {
                             Preparing::Failed { message } => message,
                             _ => String::new(),
@@ -215,7 +215,12 @@ pub(crate) fn refresh(app: AppState, state: ReviewState, backend: &Backend) -> b
     state.head_moved.set(None);
     if moved {
         let navigation_id = backend.open_item(&item_id);
-        app.begin_item_review(state, "Reading the pull request", &item_id, navigation_id);
+        app.begin_item_review(
+            state,
+            crate::ui::open_box::reading(perch_core::ItemKind::PullRequest, state.forge_kind()),
+            &item_id,
+            navigation_id,
+        );
     } else {
         state.item_refreshing.set(true);
         backend.refresh_open_item(&item_id);
@@ -298,7 +303,11 @@ fn item_view(
         // the new head out; other news is only fetched.
         crate::ui::widgets::news_pill(
             move || match moved_head(state) {
-                Some(head) => format!("Pull request moved to {}", timeline::short_sha(&head)),
+                Some(head) => format!(
+                    "{} moved to {}",
+                    state.presentation().change_request_title(),
+                    timeline::short_sha(&head)
+                ),
                 None => format!("New activity on {}", state.forge_name()),
             },
             move || moved_head(state).is_some() || state.upstream_changed.get(),

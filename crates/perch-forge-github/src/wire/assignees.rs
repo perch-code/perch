@@ -100,6 +100,8 @@ impl AssignableData {
                 continue;
             }
             users.push(MentionableUser {
+                mention_username: None,
+                bitbucket_account: None,
                 login: n.login,
                 name: n.name.filter(|name| !name.trim().is_empty()),
                 avatar_url: n.avatar_url,
@@ -133,11 +135,15 @@ mod tests {
                 users,
                 vec![
                     MentionableUser {
+                        mention_username: None,
+                        bitbucket_account: None,
                         login: "criccomini".into(),
                         name: Some("Chris Riccomini".into()),
                         avatar_url: "https://avatars/1".into(),
                     },
                     MentionableUser {
+                        mention_username: None,
+                        bitbucket_account: None,
                         login: "rohan".into(),
                         name: None,
                         avatar_url: String::new(),

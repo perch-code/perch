@@ -270,11 +270,20 @@ const SWITCH_PADDING: f64 = 4.0;
 /// environment. While an update waits, only the face is left of it.
 fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) -> impl IntoView {
     let login = move || state.current_viewer().map(|v| v.0).unwrap_or_default();
-    let url = move || state.current_viewer().map(|v| v.1).unwrap_or_default();
+    let viewer_face = floem::reactive::Memo::new(move |_| {
+        let entry = state
+            .current_viewer()
+            .and_then(|(_, url)| state.current_viewer_avatar(&url));
+        let radius = crate::ui::widgets::avatar_radius(
+            22.0,
+            entry.as_ref().is_some_and(|avatar| avatar.is_app_avatar),
+        );
+        (radius, entry.map(|avatar| avatar.bytes))
+    });
     // The face is built once, and the viewer can arrive after it: the
     // initial follows the login.
     let face = dyn_container(login, move |login| {
-        crate::ui::widgets::avatar(state, url, 22.0, login).into_any()
+        crate::ui::widgets::avatar_from_memo(viewer_face, 22.0, login).into_any()
     })
     .style(|s| s.flex_shrink(0.0_f32));
     let environment = move || {
@@ -727,21 +736,22 @@ fn search_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     // menu picks. The input's own is fixed once it is built, so this one
     // is laid over the box as the glyph is, at the text's inset: the
     // border and the padding.
-    let placeholder =
-        Label::derived(move || format!("Search {}", state.item_filters.with(|f| f.view_label())))
-            .debug_name("sidebar search placeholder")
-            .style(move |s| {
-                s.position(Position::Absolute)
-                    .inset_left(35.0)
-                    .inset_right(32.0)
-                    .font_size(theme::TEXT_BODY)
-                    .color(theme::nav_subtle())
-                    .text_ellipsis()
-                    .min_width(0.0)
-                    .selectable(false)
-                    .pointer_events_none()
-                    .apply_if(state.item_query.with(|q| !q.is_empty()), |s| s.hide())
-            });
+    let placeholder = Label::derived(move || {
+        format!("Search {}", state.effective_sidebar_filters().view_label())
+    })
+    .debug_name("sidebar search placeholder")
+    .style(move |s| {
+        s.position(Position::Absolute)
+            .inset_left(35.0)
+            .inset_right(32.0)
+            .font_size(theme::TEXT_BODY)
+            .color(theme::nav_subtle())
+            .text_ellipsis()
+            .min_width(0.0)
+            .selectable(false)
+            .pointer_events_none()
+            .apply_if(state.item_query.with(|q| !q.is_empty()), |s| s.hide())
+    });
     let search_box = Stack::horizontal((input, placeholder, glyph, clear))
         .style(|s| s.items_center().flex_grow(1.0_f32).min_width(0.0));
 
@@ -760,7 +770,7 @@ fn search_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 fn filter_button(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     // Anything the current list is narrowed or ordered by lights the
     // button.
-    let narrowed = move || state.item_filters.with(ItemFilters::narrowed);
+    let narrowed = move || state.effective_sidebar_filters().narrowed();
     // The menu is on the button, and a click lands on the deepest view
     // under the pointer, so the glyph and the container that rebuilds it
     // both let the click through.
@@ -990,12 +1000,38 @@ fn inbox_menu(state: AppState, backend: Rc<Backend>) -> Menu {
 
     let kinds = set.clone();
     let current = f.inbox.kind;
+    let change_plural = match &f.repository {
+        Some(repo) => state
+            .forge_kind_for_repo(repo)
+            .map(perch_core::ForgeKind::change_request_plural_title)
+            .unwrap_or("Pull Requests"),
+        None => state.forges.with_untracked(|forges| {
+            let mut connected = forges
+                .iter()
+                .filter(|forge| {
+                    !forge.kind.is_local()
+                        && matches!(
+                            forge.auth_status,
+                            perch_forge::ForgeAuthStatus::Connected { .. }
+                        )
+                })
+                .map(|forge| forge.kind.change_request_plural_title());
+            let Some(first) = connected.next() else {
+                return "Pull Requests";
+            };
+            if connected.all(|label| label == first) {
+                first
+            } else {
+                "Pull Requests"
+            }
+        }),
+    };
     menu = menu.submenu("Type", move |mut sub| {
         use perch_core::ItemKind;
         sub = sub.icon(SidebarIcon::Filter);
         for (label, kind) in [
             ("Any", None),
-            ("Pull Requests", Some(ItemKind::PullRequest)),
+            (change_plural, Some(ItemKind::PullRequest)),
             ("Issues", Some(ItemKind::Issue)),
         ] {
             let set = kinds.clone();
@@ -1017,15 +1053,16 @@ fn inbox_menu(state: AppState, backend: Rc<Backend>) -> Menu {
     menu = sort_submenu(menu, &[], order, set.clone(), |f, order| {
         f.inbox.direction = order.direction
     });
-    menu = menu.separator();
-    menu = toggle(
-        menu,
-        "Unread Only",
-        SidebarIcon::Unread,
-        f.inbox.unread_only,
-        set,
-        |f| f.inbox.unread_only = !f.inbox.unread_only,
-    );
+    if state.inbox_has_read_state(f.repository.as_ref()) {
+        menu = toggle(
+            menu.separator(),
+            "Unread Only",
+            SidebarIcon::Unread,
+            f.inbox.unread_only,
+            set,
+            |f| f.inbox.unread_only = !f.inbox.unread_only,
+        );
+    }
     menu = menu.separator();
     bulk_item(menu, state, backend, f.inbox.view)
 }
@@ -1117,17 +1154,17 @@ fn browse_menu(state: AppState) -> Menu {
     let f = state.item_filters.get_untracked();
     let set = setter(state);
     let routing = state.forge_routing();
-    let supports_involvement = state.browse_supports_involvement(&f);
-    let view_choices: &[BrowseView] = if supports_involvement {
-        &BrowseView::ALL
-    } else {
-        &[BrowseView::All]
-    };
     let shown_view = state.effective_browse_view(&f);
+    let view_choices: Vec<_> = BrowseView::ALL
+        .into_iter()
+        .filter(|&view| {
+            view == shown_view || state.supports_browse_view(f.repository.as_ref(), view)
+        })
+        .collect();
     let mut menu = view_submenu(
         Menu::new(),
         SidebarIcon::Search,
-        view_choices,
+        &view_choices,
         shown_view,
         set.clone(),
         |f, view| f.browse.view = view,
@@ -1148,10 +1185,8 @@ fn browse_menu(state: AppState) -> Menu {
             .with_untracked(|items| crate::items::browse_repository_options(repos, items, &inbox));
         (options, declared)
     });
-    // Without involvement filtering (`All` only), browsing across all declared repos stays available
-    // even when a forge lacks `BROWSE_ALL_REPOS` over unconfigured repositories.
-    let allow_all_repos = routing.any_forge_supports(Cap::BROWSE_ALL_REPOS)
-        || (!supports_involvement && declared_remote);
+    // An explicit list of declared repositories is also a valid search scope.
+    let allow_all_repos = routing.any_forge_supports(Cap::BROWSE_ALL_REPOS) || declared_remote;
     menu = browse_repository_submenu(
         state,
         menu,
@@ -1188,37 +1223,40 @@ fn browse_repository_submenu(
         sub = sub.icon(SidebarIcon::Repository);
         let all = set.clone();
         let all_selected = current.is_none();
-        let reset_view_for_all = !state
-            .forge_routing()
-            .any_forge_supports(perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT);
         sub = sub.item("All repositories", move |item| {
             item.enabled(allow_all_repos)
                 .checked(all_selected)
                 .action(move || {
                     all(Box::new(move |f| {
                         f.repository = None;
-                        if reset_view_for_all {
-                            f.browse.view = BrowseView::All;
-                        }
                     }))
                 })
         });
+        if state
+            .repos
+            .with_untracked(|repos| repos.iter().all(|r| r.identity.is_local()))
+        {
+            sub = sub
+                .separator()
+                .item("Add a repository in Settings", move |item| {
+                    item.icon(SidebarIcon::Plus)
+                        .action(move || super::browse::open_repository_settings(state))
+                });
+        }
+        if choices.is_empty() {
+            return sub;
+        }
         sub = sub.separator();
         for repo in &choices {
             let set = set.clone();
             let selected = current.as_ref() == Some(repo);
             let label = repo.display_name().to_owned();
-            let reset_view =
-                !state.repo_supports(repo, perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT);
             let repo = repo.clone();
             sub = sub.item(label, move |item| {
                 item.checked(selected).action(move || {
                     let repo = repo.clone();
                     set(Box::new(move |f| {
                         f.repository = Some(repo);
-                        if reset_view {
-                            f.browse.view = BrowseView::All;
-                        }
                     }))
                 })
             });
@@ -1355,9 +1393,12 @@ fn has_rows_unnarrowed(state: AppState) -> bool {
     filters.worktrees.state = StateFilter::Any;
     filters.worktrees.unread_only = false;
     filters.query.clear();
-    state
-        .items
-        .with(|items| !crate::items::local_items(items, &filters, &|_| false).is_empty())
+    state.items.with(|items| {
+        !crate::items::local_items(items, &filters, &|_| false, &|repo| {
+            state.forge_kind_for_repo(repo)
+        })
+        .is_empty()
+    })
 }
 
 /// The strip along the panel's right edge that drags it wider or narrower.
@@ -1890,6 +1931,188 @@ mod tests {
         harness.paint();
         assert!(find(harness.root_id(), "Read discussion").is_none());
         assert!(find(harness.root_id(), "Unread pull request").is_some());
+    }
+
+    #[test]
+    fn saved_filters_survive_startup_and_a_temporarily_unreachable_forge() {
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities, ForgeSnapshot, ForgeSummary};
+        let (_ui, state) = harness();
+        let repo = RepoKey::new("ghe.example", "org/service").unwrap();
+        set_filters(state, |f| {
+            f.repository = Some(repo.clone());
+            f.browse.view = BrowseView::Mentioned;
+            f.inbox.unread_only = true;
+            f.tab = SidebarTab::Browse;
+        });
+        let check_filters = || {
+            let filters = state.effective_sidebar_filters();
+            assert_eq!(filters.browse.view, BrowseView::Mentioned);
+            assert!(filters.inbox.unread_only);
+            assert!(state.browse_query().unwrap().contains("mentions:@me"));
+            assert!(browse_menu(state)
+                .submenu_named("View")
+                .unwrap()
+                .outline()
+                .iter()
+                .any(|entry| entry == "✓ Mentioned"));
+        };
+        check_filters();
+        let forge = ForgeSummary {
+            id: perch_core::ForgeId::new("work").unwrap(),
+            host: repo.host().into(),
+            kind: perch_core::ForgeKind::GitHub,
+            capabilities: ForgeCapabilities::github_defaults(),
+            experimental: false,
+            plain_http: false,
+            web_base_path: None,
+            viewer_identity: None,
+            auth_status: ForgeAuthStatus::Error {
+                message: "offline".into(),
+            },
+        };
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![forge.clone()]),
+        ));
+        check_filters();
+        set_filters(state, |f| f.repository = None);
+        check_filters();
+        let mut pending = forge.clone();
+        pending.auth_status = ForgeAuthStatus::Unconfigured;
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![pending.clone()]),
+        ));
+        check_filters();
+        pending.capabilities = ForgeCapabilities::empty();
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![pending]),
+        ));
+        assert_eq!(
+            state.effective_sidebar_filters().browse.view,
+            BrowseView::All
+        );
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![ForgeSummary {
+                auth_status: ForgeAuthStatus::Connected { viewer: None },
+                ..forge
+            }]),
+        ));
+        check_filters();
+    }
+
+    #[test]
+    fn gitlab_todos_ignore_a_hidden_unread_filter_and_bitbucket_shows_local_activity() {
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities as Cap, ForgeSnapshot, ForgeSummary};
+        let (mut ui, state) = harness();
+        let backend = Rc::new(Backend::detached());
+        let gitlab = ForgeSummary {
+            id: perch_core::ForgeId::new("lab").unwrap(),
+            host: "gitlab.example".into(),
+            kind: perch_core::ForgeKind::GitLab,
+            capabilities: Cap::NOTIFICATIONS,
+            experimental: false,
+            plain_http: false,
+            web_base_path: None,
+            viewer_identity: None,
+            auth_status: ForgeAuthStatus::Connected { viewer: None },
+        };
+        let github = ForgeSummary {
+            id: perch_core::ForgeId::new("github").unwrap(),
+            host: "github.com".into(),
+            kind: perch_core::ForgeKind::GitHub,
+            capabilities: Cap::empty(),
+            auth_status: ForgeAuthStatus::Unconfigured,
+            ..gitlab.clone()
+        };
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![github.clone(), gitlab.clone()]),
+        ));
+        let mut todo = notification(
+            "12",
+            "org/one",
+            "Review on GitLab",
+            SubjectKind::PullRequest,
+            false,
+        );
+        todo.repository.key = RepoKey::new("gitlab.example", "org/one").unwrap();
+        state.notifications.set(vec![todo.clone()]);
+        set_filters(state, |f| {
+            f.tab = SidebarTab::Inbox;
+            f.repository = None;
+            f.inbox.unread_only = true;
+        });
+        let menu = || inbox_menu(state, backend.clone()).outline();
+        let types = || {
+            inbox_menu(state, backend.clone())
+                .submenu_named("Type")
+                .unwrap()
+                .outline()
+        };
+        assert!(types().contains(&"Merge Requests".into()));
+        assert!(menu().iter().all(|s| !s.contains("Unread Only")));
+        assert_eq!(state.visible_inbox().len(), 1);
+
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![
+                ForgeSummary {
+                    auth_status: ForgeAuthStatus::Connected { viewer: None },
+                    capabilities: Cap::github_defaults(),
+                    ..github.clone()
+                },
+                gitlab.clone(),
+            ]),
+        ));
+        assert!(menu().iter().any(|s| s.contains("Unread Only")));
+        set_filters(state, |f| f.repository = Some(todo.repository.key.clone()));
+        assert!(menu().iter().all(|s| !s.contains("Unread Only")));
+        assert_eq!(state.visible_inbox().len(), 1);
+
+        let bb = ForgeSummary {
+            id: perch_core::ForgeId::new("bb").unwrap(),
+            host: "bitbucket.org".into(),
+            kind: perch_core::ForgeKind::BitbucketCloud,
+            capabilities: Cap::empty(),
+            ..gitlab.clone()
+        };
+        set_filters(state, |f| f.repository = None);
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![gitlab, bb.clone()]),
+        ));
+        assert!(types().contains(&"Pull Requests".into()));
+        state.apply(crate::backend::Event::Forges(
+            ForgeSnapshot::from_summaries(vec![github, bb]),
+        ));
+        state.notifications.set(vec![]);
+        set_filters(state, |f| f.repository = None);
+        state.items.set(vec![
+            pull_request("unread-bb", "bitbucket.org/workspace/project", "me"),
+            pull_request("read-bb", "bitbucket.org/workspace/project", "me"),
+        ]);
+        state.item_activity.update(|rows| {
+            rows.insert("unread-bb".into(), ran("unread-bb", "2026-09-20T11:00:00Z"));
+            let mut read = ran("read-bb", "2026-09-20T10:00:00Z");
+            read.read_at = Some(read.at);
+            rows.insert("read-bb".into(), read);
+        });
+        assert!(menu().iter().any(|s| s.contains("Unread Only")));
+        repaint(&mut ui);
+        assert!(find(ui.root_id(), "notification row:item:unread-bb").is_some());
+        assert!(find(ui.root_id(), "notification row:item:read-bb").is_none());
+        set_filters(state, |f| f.inbox.unread_only = false);
+        repaint(&mut ui);
+        assert!(find(ui.root_id(), "notification row:item:read-bb").is_some());
+        assert!(find(ui.root_id(), "Bitbucket has no remote notifications").is_some());
+
+        set_filters(state, |f| f.tab = SidebarTab::Browse);
+        let repos = browse_menu(state);
+        repos
+            .submenu_named("Repository")
+            .unwrap()
+            .choose("Add a repository in Settings");
+        assert!(state.settings.open.get());
+        assert_eq!(
+            state.settings.section.get(),
+            crate::ui::settings::Section::Repositories
+        );
     }
 
     /// A long inbox builds only the rows in view, a pixel apart as ever,
@@ -3032,7 +3255,11 @@ mod tests {
             avatar_url: String::new(),
         };
         state.apply(crate::backend::Event::Participants(vec![(
-            ("org/one".parse().unwrap(), 57),
+            (
+                "org/one".parse().unwrap(),
+                perch_core::ItemKind::PullRequest,
+                57,
+            ),
             vec![who("recent"), who("middle"), who("earliest")],
         )]));
         harness.rebuild();
@@ -3316,5 +3543,43 @@ mod tests {
         );
         let menu = browse_menu(state);
         assert_eq!(menu.submenu_named("View").unwrap().outline(), ["✓ All"]);
+
+        // Both Bitbucket dialects can filter by authors and reviewers only.
+        state.forges.update(|forges| {
+            forges[0].capabilities |= perch_forge::ForgeCapabilities::BROWSE_INVOLVEMENT
+        });
+        set_filters(state, |f| f.browse.view = BrowseView::Mentioned);
+        let menu = browse_menu(state);
+        assert_eq!(
+            menu.submenu_named("View").unwrap().outline(),
+            ["Review requested", "Yours", "✓ All"]
+        );
+
+        // An unconfigured ambient GitHub account must not lend its filters
+        // to Bitbucket's cross-repository search.
+        state.forges.update(|forges| {
+            let mut github = forges[0].clone();
+            github.kind = perch_core::ForgeKind::GitHub;
+            github.id = perch_core::ForgeId::new("github").unwrap();
+            github.host = "github.com".into();
+            github.auth_status = perch_forge::ForgeAuthStatus::Unconfigured;
+            github.capabilities = perch_forge::ForgeCapabilities::empty();
+            forges.push(github);
+        });
+        state.repos.set(vec![perch_core::DeclaredRepo {
+            identity: "bitbucket.org/ws/repo".parse().unwrap(),
+            name: "repo".into(),
+        }]);
+        set_filters(state, |f| f.repository = None);
+        let menu = browse_menu(state);
+        assert_eq!(
+            menu.submenu_named("View").unwrap().outline(),
+            ["Review requested", "Yours", "✓ All"]
+        );
+        assert!(menu
+            .submenu_named("Repository")
+            .unwrap()
+            .outline()
+            .contains(&"✓ All repositories".into()));
     }
 }

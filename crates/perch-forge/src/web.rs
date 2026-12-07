@@ -23,15 +23,6 @@ fn encode_segment(segment: &str) -> String {
     utf8_percent_encode(segment, SEGMENT).to_string()
 }
 
-fn plain_or_https(endpoint: &GitRemoteUrls, plain_http: bool) -> String {
-    let base = endpoint.web_base();
-    if plain_http {
-        base.replacen("https://", "http://", 1)
-    } else {
-        base
-    }
-}
-
 fn two_segment_parts(repo: &RepoKey) -> Option<(String, String)> {
     repo.path()
         .split_once('/')
@@ -102,11 +93,22 @@ pub trait WebDialect: Send + Sync {
     }
 
     fn web_base(&self, endpoint: &GitRemoteUrls, plain_http: bool) -> String {
-        plain_or_https(endpoint, plain_http)
+        let base = endpoint.web_base();
+        if plain_http && perch_core::config::permits_http_web_links(endpoint.host()) {
+            base.replacen("https://", "http://", 1)
+        } else {
+            base
+        }
     }
 
-    fn clone_url(&self, endpoint: &GitRemoteUrls, repo: &RepoKey, protocol: GitProtocol) -> String {
-        endpoint.clone_url(repo, protocol, self.https_clone_prefix())
+    fn clone_url(
+        &self,
+        endpoint: &GitRemoteUrls,
+        repo: &RepoKey,
+        protocol: GitProtocol,
+        plain_http: bool,
+    ) -> String {
+        endpoint.clone_url(repo, protocol, self.https_clone_prefix(), plain_http)
     }
 
     fn parse_remote_url(&self, endpoint: &GitRemoteUrls, raw: &str) -> Option<RepoKey>;
@@ -158,11 +160,49 @@ pub trait WebDialect: Send + Sync {
     fn allows_nested_repo_paths(&self) -> bool {
         false
     }
+
+    /// Whether owner segments in shorthand cross-repository references may contain dots or underscores.
+    fn allows_dotted_owner(&self) -> bool {
+        true
+    }
+
+    /// Subject kind addressed by a Markdown shorthand reference sigil (`#` or `!`).
+    fn subject_kind_for_sigil(&self, sigil: char) -> Option<ItemKind> {
+        match sigil {
+            '#' => Some(ItemKind::Issue),
+            _ => None,
+        }
+    }
+
+    /// Whether a canonical subject URL points to a comment (`Some(true)`), the
+    /// subject itself (`Some(false)`), or an unrelated fragment (`None`).
+    fn is_comment_target(&self, url: &Url) -> Option<bool> {
+        url.fragment().is_none().then_some(false)
+    }
+
+    /// Canonical profile/team/group URL for a Markdown `@mention` label without its leading `@`.
+    fn mention_url(
+        &self,
+        endpoint: &GitRemoteUrls,
+        plain_http: bool,
+        login: &str,
+    ) -> Option<String> {
+        self.try_web_url(endpoint, plain_http, &WebUrlTarget::User(login.to_owned()))
+    }
+}
+
+/// Whether `(kind, host)` identifies the public `github.com` host used for Perch's own releases.
+pub fn is_public_github(kind: ForgeKind, host: &str) -> bool {
+    kind == ForgeKind::GitHub && host == perch_core::GITHUB_COM
 }
 
 /// Hosts recognized as unconfigured public fallback remotes when no configured
 /// forge account owns the host.
-pub const UNCONFIGURED_PUBLIC_HOSTS: &[&str] = &[perch_core::GITHUB_COM, perch_core::GITLAB_COM];
+pub const UNCONFIGURED_PUBLIC_HOSTS: &[&str] = &[
+    perch_core::GITHUB_COM,
+    perch_core::GITLAB_COM,
+    "bitbucket.org",
+];
 
 /// Default public host (`github.com`) when no explicit host is supplied.
 pub fn default_public_host() -> &'static str {
@@ -180,6 +220,8 @@ pub fn is_unconfigured_public_host(host: &str) -> bool {
 pub fn unconfigured_public_kind(host: &str) -> Option<ForgeKind> {
     if host.eq_ignore_ascii_case(perch_core::GITLAB_COM) {
         Some(ForgeKind::GitLab)
+    } else if host.eq_ignore_ascii_case("bitbucket.org") {
+        Some(ForgeKind::BitbucketCloud)
     } else {
         host.eq_ignore_ascii_case(perch_core::GITHUB_COM)
             .then_some(ForgeKind::GitHub)
@@ -237,6 +279,39 @@ impl WebDialect for GitHubDialect {
     fn parse_remote_url(&self, endpoint: &GitRemoteUrls, raw: &str) -> Option<RepoKey> {
         let key = endpoint.parse_remote_url(raw, "")?;
         is_valid_two_segments(&key).then_some(key)
+    }
+
+    fn allows_dotted_owner(&self) -> bool {
+        false
+    }
+
+    fn is_comment_target(&self, url: &Url) -> Option<bool> {
+        match url.fragment() {
+            None => Some(false),
+            Some(f)
+                if ["issuecomment-", "discussion_r", "pullrequestreview-"]
+                    .iter()
+                    .any(|prefix| f.starts_with(prefix)) =>
+            {
+                Some(true)
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn mention_url(
+        &self,
+        endpoint: &GitRemoteUrls,
+        plain_http: bool,
+        login: &str,
+    ) -> Option<String> {
+        match login.split_once('/') {
+            Some((org, team)) => Some(format!(
+                "{}/orgs/{org}/teams/{team}",
+                self.web_base(endpoint, plain_http)
+            )),
+            None => self.try_web_url(endpoint, plain_http, &WebUrlTarget::User(login.to_owned())),
+        }
     }
 
     fn try_web_url(
@@ -447,6 +522,39 @@ impl WebDialect for GitLabDialect {
         true
     }
 
+    fn subject_kind_for_sigil(&self, sigil: char) -> Option<ItemKind> {
+        match sigil {
+            '!' => Some(ItemKind::PullRequest),
+            '#' => Some(ItemKind::Issue),
+            _ => None,
+        }
+    }
+
+    fn is_comment_target(&self, url: &Url) -> Option<bool> {
+        match url.fragment() {
+            None => Some(false),
+            Some(f) if f.starts_with("note_") => Some(true),
+            Some(_) => None,
+        }
+    }
+
+    fn mention_url(
+        &self,
+        endpoint: &GitRemoteUrls,
+        plain_http: bool,
+        login: &str,
+    ) -> Option<String> {
+        if login.contains('/') {
+            Some(format!(
+                "{}/{}",
+                self.web_base(endpoint, plain_http),
+                encode_url_path(login)
+            ))
+        } else {
+            self.try_web_url(endpoint, plain_http, &WebUrlTarget::User(login.to_owned()))
+        }
+    }
+
     fn try_web_url(
         &self,
         endpoint: &GitRemoteUrls,
@@ -527,12 +635,19 @@ impl WebDialect for GitLabDialect {
                 encode_url_path(repo.path()),
                 encode_segment(id)
             ),
-            WebUrlTarget::Discussion { repo, .. }
-            | WebUrlTarget::Releases(repo)
-            | WebUrlTarget::Actions(repo)
-            | WebUrlTarget::SecurityAlerts(repo) => {
+            WebUrlTarget::Discussion { repo, .. } => {
                 format!("{base}/{}", encode_url_path(repo.path()))
             }
+            WebUrlTarget::Releases(repo) => {
+                format!("{base}/{}/-/releases", encode_url_path(repo.path()))
+            }
+            WebUrlTarget::Actions(repo) => {
+                format!("{base}/{}/-/pipelines", encode_url_path(repo.path()))
+            }
+            WebUrlTarget::SecurityAlerts(repo) => format!(
+                "{base}/{}/-/security/vulnerability_report",
+                encode_url_path(repo.path())
+            ),
         })
     }
 
@@ -662,6 +777,34 @@ impl WebDialect for BitbucketCloudDialect {
     fn parse_remote_url(&self, endpoint: &GitRemoteUrls, raw: &str) -> Option<RepoKey> {
         let key = endpoint.parse_remote_url(raw, "")?;
         is_valid_two_segments(&key).then_some(key)
+    }
+
+    fn subject_kind_for_sigil(&self, sigil: char) -> Option<ItemKind> {
+        match sigil {
+            '#' => Some(ItemKind::PullRequest),
+            _ => None,
+        }
+    }
+
+    fn is_comment_target(&self, url: &Url) -> Option<bool> {
+        match url.fragment() {
+            None => Some(false),
+            Some(f) if f.starts_with("comment-") => Some(true),
+            Some(_) => None,
+        }
+    }
+
+    fn mention_url(
+        &self,
+        endpoint: &GitRemoteUrls,
+        plain_http: bool,
+        login: &str,
+    ) -> Option<String> {
+        self.try_web_url(
+            endpoint,
+            plain_http,
+            &WebUrlTarget::User(login.trim_matches(['{', '}']).to_owned()),
+        )
     }
 
     fn try_web_url(
@@ -867,6 +1010,24 @@ impl WebDialect for BitbucketDataCenterDialect {
         is_valid_two_segments(&key).then_some(key)
     }
 
+    fn subject_kind_for_sigil(&self, sigil: char) -> Option<ItemKind> {
+        match sigil {
+            '#' => Some(ItemKind::PullRequest),
+            _ => None,
+        }
+    }
+
+    fn is_comment_target(&self, url: &Url) -> Option<bool> {
+        match url.fragment() {
+            Some(f) if f.starts_with("comment-") => Some(true),
+            None => Some(
+                url.query_pairs()
+                    .any(|(key, value)| key == "commentId" && value.parse::<u64>().is_ok()),
+            ),
+            Some(_) => None,
+        }
+    }
+
     fn try_web_url(
         &self,
         endpoint: &GitRemoteUrls,
@@ -916,7 +1077,11 @@ impl WebDialect for BitbucketDataCenterDialect {
                 Some(*line),
             ),
             WebUrlTarget::User(login) => {
-                if login.is_empty() || login.contains('/') {
+                if login.is_empty()
+                    || login.contains('/')
+                    || matches!(login.as_str(), "." | "..")
+                    || login.chars().any(char::is_control)
+                {
                     return None;
                 }
                 Some(format!("{base}/users/{}", encode_url_path(login)))
@@ -1067,6 +1232,14 @@ impl WebDialect for LocalDialect {
     }
 
     fn parse_remote_url(&self, _endpoint: &GitRemoteUrls, _raw: &str) -> Option<RepoKey> {
+        None
+    }
+
+    fn subject_kind_for_sigil(&self, _sigil: char) -> Option<ItemKind> {
+        None
+    }
+
+    fn is_comment_target(&self, _url: &Url) -> Option<bool> {
         None
     }
 

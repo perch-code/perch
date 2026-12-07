@@ -34,6 +34,8 @@ fn without_request_changes() -> C {
         | C::CROSS_REPO_CHANGE_REQUEST
         | C::MERGE
         | C::BROWSE_INVOLVEMENT
+        | C::BROWSE_MENTIONS
+        | C::BROWSE_ASSIGNED
         | C::BROWSE_TEXT
         | C::BROWSE_ALL_REPOS
         | C::NESTED_REPO_PATHS
@@ -53,17 +55,17 @@ fn capabilities_in_each_request_changes_probe_state_are_pinned() {
         (
             REQUEST_CHANGES_UNPROBED,
             without_request_changes() | C::REVIEW_REQUEST_CHANGES,
-            0x78ff_f2fd,
+            0x1_f8ff_f2fd,
         ),
         (
             REQUEST_CHANGES_SUPPORTED,
             without_request_changes() | C::REVIEW_REQUEST_CHANGES,
-            0x78ff_f2fd,
+            0x1_f8ff_f2fd,
         ),
         (
             REQUEST_CHANGES_UNSUPPORTED,
             without_request_changes(),
-            0x78fd_f2fd,
+            0x1_f8fd_f2fd,
         ),
     ] {
         forge.probed_request_changes.store(state, Ordering::Release);

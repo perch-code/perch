@@ -13,7 +13,7 @@ fn subject_requests(paths: &Mutex<Vec<String>>) -> Vec<String> {
 
 fn gitlab_config(server: &str) -> Config {
     Config::parse(&format!(
-        "[forge.providers.lab]\nkind = 'gitlab'\nhost = 'lab.test'\napi_url = '{server}'\n[forge.providers.lab.auth]\ntoken = 'fixture'\n"
+        "[forge.providers.lab]\nkind = 'gitlab'\nhost = 'lab.test'\napi_url = '{server}'\ngraphql_url = '{server}/graphql'\n[forge.providers.lab.auth]\ntoken = 'fixture'\n"
     ))
     .unwrap()
 }
@@ -42,7 +42,7 @@ async fn sweep_groups_accounts_and_uses_each_returned_subject_once() {
         )
     });
     let (lab, lab_requests) = serve_by_path(|path| {
-        if path == "/projects/team%2Fservice/merge_requests/7" {
+        if path == "/projects/team%2Fservice/merge_requests/7?with_labels_details=true" {
             let result = serde_json::json!({
                 "iid":7, "state":"merged", "merged_at":"2026-09-19T00:00:00Z",
                 "merged_by":{"username":"merger"}
@@ -86,8 +86,8 @@ async fn sweep_groups_accounts_and_uses_each_returned_subject_once() {
     assert_eq!(
         paths,
         [
-            "/projects/team%2Fservice/merge_requests/7",
-            "/projects/team%2Fservice/merge_requests/8"
+            "/projects/team%2Fservice/merge_requests/7?with_labels_details=true",
+            "/projects/team%2Fservice/merge_requests/8?with_labels_details=true"
         ]
     );
     assert_eq!(subject_requests(&github_requests), ["/graphql"]);
@@ -120,7 +120,7 @@ async fn recheck_throttles_only_the_account_that_reported_a_rate_limit() {
 
     assert_eq!(
         subject_requests(&lab_requests),
-        ["/projects/team%2Fservice/merge_requests/7"]
+        ["/projects/team%2Fservice/merge_requests/7?with_labels_details=true"]
     );
     assert_eq!(subject_requests(&github_requests), ["/repos/a/b/pulls/9"]);
 }

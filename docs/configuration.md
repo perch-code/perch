@@ -99,7 +99,7 @@ Edit `[remote] command` in the desktop machine’s file.
 | `[[repo]] name` | the repo's name | Name shown in the sidebar |
 | `[[repo]] root` | none | Path to your local clone, where Perch finds branches and creates worktrees |
 | `[[repo]] base` | the remote's default | Base branch, when the remote doesn't say |
-| `[[repo]] sync_history` | `false` | Keep GitHub or GitLab issues, pull or merge requests, and their discussions available to agents. |
+| `[[repo]] sync_history` | `false` | Keep pull or merge requests and their discussions available to agents. GitHub and GitLab also include issues. |
 | `[repo.work] write` | `[]` | Extra directories Work runs may write, such as a package cache |
 | `[repo.work] network` | `[]` | Hosts Work runs may reach, such as `index.crates.io` |
 | `[repo.work] approvals` | `[work] approvals` | Overrides it for this repository; also takes `"never"`, which allows every request |
@@ -126,8 +126,7 @@ alone.
 
 ## Repository history
 
-GitHub and GitLab repositories support history sync. Turn on **Sync repository
-history** in the repository’s card under
+Turn on **Sync repository history** in the repository’s card under
 **Settings → Repositories**, or set `sync_history = true` in its `[[repo]]`
 entry on the engine's machine.
 
@@ -138,8 +137,10 @@ root = "~/Code/slatedb"
 sync_history = true
 ```
 
-The engine downloads open and closed issues, PRs, and their discussions into
-the [repository archive](reference.md#repository-history-for-agents). It
+The engine downloads open and finished PRs or merge requests and their
+discussions into the [repository archive](reference.md#repository-history-for-agents).
+GitHub and GitLab also include issues. On Bitbucket Cloud and Data Center,
+the archive includes merged and declined PRs. The engine
 refreshes at startup and about once an hour while the engine runs. You can
 close the desktop app while a remote engine continues syncing.
 
@@ -234,8 +235,9 @@ host. You can also choose **Add…** under **Add a forge account**, pick a prese
 hostname when needed. Perch suggests a provider ID from the hostname, which you
 can change under **Advanced settings…** before saving.
 
-Under **Authentication**, choose **CLI (`gh`)** or **CLI (`glab`)**, **Access
-token**, or **Env var or command**. With **Access token**, click **Create
+Under **Authentication**, choose **Access token** or **Env var or command**.
+GitHub also offers **CLI (`gh`)** and GitLab offers **CLI (`glab`)**.
+With **Access token**, click **Create
 token ↗** to open the forge’s token page and paste the token into the masked
 field. The engine saves pasted tokens in `$PERCH_HOME/credentials.toml`
 (default `~/.perch/credentials.toml`), where you can **Replace** or **Clear**
@@ -276,12 +278,11 @@ tokens as `Authorization: Bearer`.
 
 ### Bitbucket Cloud and Data Center
 
-Both Bitbucket integrations are **experimental**. Add the repository, then
-select it in Browse to find a pull request. Both show build statuses. Cloud
-also displays comment threads and lets you reply, resolve a thread, approve,
-or request changes. On Data Center, Perch loads only the PR description
-into the discussion view. You can post comments from Perch and read the
-comment history on Bitbucket. Open the PR on Bitbucket to merge it.
+Use **Browse** to find a
+pull request, read its discussion and build statuses, and submit a review.
+Both editions support immediate merge. Data Center 9.x and later can also
+queue an eligible PR for auto-merge. See the
+[forge capability matrix](reference.md#forge-capability-matrix).
 
 Choose **Bitbucket Cloud** and enter your **Atlassian account email** and
 API token. Leave the email blank for a workspace or repository bearer token.
@@ -321,6 +322,10 @@ token_env = ["BITBUCKET_DC_TOKEN"]
 forge = "company-dc"
 path = "PROJECT/repo"
 ```
+
+Perch reads the optional `origin` field to identify a Data Center fork’s
+parent. Stock Data Center 9.4 has no supported REST endpoint for repository
+disk size, so Perch cannot show a size estimate from that server.
 
 ### Multiple accounts on one host
 
@@ -386,11 +391,17 @@ for the repository web link, `/engineering/owner/repo.git` for an HTTPS clone,
 and `/engineering/api/v3` and `/engineering/api/graphql` for the default API
 endpoints. For Data Center mounted at `/stash`, the corresponding paths are
 `/stash/projects/PROJECT/repos/repo`, `/stash/scm/PROJECT/repo.git`, and
-`/stash/rest/api/1.0`. Leave the mount out of `[[repo]] path` on all three
-forges.
+`/stash/rest/api/1.0`. If a proxy exposes the Data Center REST API at another
+address, set `api_url` to its full REST base, including `/rest/api/1.0`.
+Leave the mount out of `[[repo]] path` on all three forges.
 
-A GitLab installation behind an access proxy might also need a header command
-and a private CA bundle.
+For a self-hosted installation reached over HTTP, select **Use HTTP for web and default API URLs**
+(`plain_http = true`) under **Advanced settings…**. Perch uses that scheme for
+web links, HTTP Git clones, the token creation page, and derived API endpoints.
+
+A self-hosted forge behind an access proxy might also need a header command
+and a private CA bundle. Put `.access` and `.tls` under the account ID for
+that host, including for Bitbucket Data Center.
 
 ```toml
 [forge.providers.work-gitlab.access]

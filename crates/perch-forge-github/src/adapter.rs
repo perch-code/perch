@@ -39,6 +39,7 @@ pub struct GitHubForge {
     id: ForgeId,
     host: String,
     urls: Option<perch_forge::GitRemoteUrls>,
+    plain_http: bool,
     client: Arc<GitHub>,
 }
 
@@ -56,6 +57,7 @@ impl GitHubForge {
             client: Arc::new(client.for_provider(&host)),
             urls: perch_forge::GitRemoteUrls::new(&host, None, None, None),
             host,
+            plain_http: false,
         }
     }
 
@@ -80,6 +82,7 @@ impl GitHubForge {
         })?;
         let mut forge = Self::new(config.id.clone(), urls.host(), client);
         forge.urls = Some(urls);
+        forge.plain_http = config.connection.uses_plain_http();
         Ok(forge)
     }
 
@@ -611,6 +614,8 @@ impl Forge for GitHubForge {
     fn core_features(&self) -> CoreFeatures {
         CoreFeatures {
             browse_involvement: true,
+            browse_mentions: true,
+            browse_assigned: true,
             browse_text: true,
             browse_all_repos: true,
             cross_repo_change_request: true,
@@ -635,14 +640,23 @@ impl Forge for GitHubForge {
     fn clone_url(&self, repo: &RepoKey, protocol: GitProtocol) -> String {
         self.urls
             .as_ref()
-            .map(|urls| perch_forge::web::dialect(self.kind()).clone_url(urls, repo, protocol))
+            .map(|urls| {
+                perch_forge::web::dialect(self.kind()).clone_url(
+                    urls,
+                    repo,
+                    protocol,
+                    self.plain_http,
+                )
+            })
             .unwrap_or_default()
     }
 
     fn web_url(&self, target: &WebUrlTarget) -> String {
         self.urls
             .as_ref()
-            .map(|urls| perch_forge::web::dialect(self.kind()).web_url(urls, false, target))
+            .map(|urls| {
+                perch_forge::web::dialect(self.kind()).web_url(urls, self.plain_http, target)
+            })
             .unwrap_or_default()
     }
 
@@ -1280,6 +1294,7 @@ impl Forge for GitHubForge {
                             .await
                             .map_err(|e| self.map_err(e))?;
                         Ok(BrowsePage {
+                            discovery_limited: false,
                             hits: result.hits,
                             next_cursor,
                         })
@@ -1433,12 +1448,12 @@ impl ChangeStateForge for GitHubForge {
 impl ParticipantForge for GitHubForge {
     fn fetch_participants<'a>(
         &'a self,
-        subjects: &'a [(RepoKey, u64)],
+        subjects: &'a [(RepoKey, ItemKind, u64)],
     ) -> BoxFuture<'a, Result<perch_forge::SubjectParticipants, ForgeError>> {
         Box::pin(async move {
             if subjects
                 .iter()
-                .any(|(r, n)| r.host() != self.host || *n == 0)
+                .any(|(r, _, n)| r.host() != self.host || *n == 0)
             {
                 return Err(ForgeError::InvalidRequest(
                     "invalid repository for participant lookup".into(),

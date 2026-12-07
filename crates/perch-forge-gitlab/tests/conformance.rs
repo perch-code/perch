@@ -103,6 +103,11 @@ async fn start_mock_gitlab(
                         "200 OK",
                         r#"{"id":1,"username":"tyson","name":"Tyson","avatar_url":""}"#,
                     )
+                } else if path == "/api/graphql" && req.contains("PerchMergeStats") {
+                    (
+                        "200 OK",
+                        r#"{"data":{"currentUser":{"username":"tyson"},"project":{"mergeRequest":{"diffHeadSha":"1111111111111111111111111111111111111111","diffStatsSummary":{"additions":17,"deletions":3,"fileCount":2}}}}}"#,
+                    )
                 } else if method == "POST"
                     && path == "/api/graphql"
                     && req.contains("PerchMergeSource")
@@ -116,7 +121,11 @@ async fn start_mock_gitlab(
                         "200 OK",
                         r#"{"data":{"project":{"mergeRequest":{"sourceProject":{"id":"gid://gitlab/Project/111","fullPath":"Team/Fork/Worker"}}}}}"#,
                     )
-                } else if method == "GET" && path.ends_with("/merge_requests/42") {
+                } else if method == "GET"
+                    && path
+                        .trim_end_matches("?with_labels_details=true")
+                        .ends_with("/merge_requests/42")
+                {
                     (
                         "200 OK",
                         r#"{
@@ -264,6 +273,7 @@ async fn start_mock_gitlab(
                     )
                 } else if method == "GET"
                     && (path.contains("/pipelines/9001/bridges")
+                        || path.contains("/statuses?")
                         || path.contains("/merge_requests/42/reviewers"))
                 {
                     ("200 OK", "[]")
@@ -302,6 +312,7 @@ fn gitlab_config(api_url: String) -> ForgeConfig {
         connection: ForgeConnectionConfig {
             kind: ForgeKind::GitLab,
             host: "gitlab.internal.example".into(),
+            plain_http: None,
             api_url: Some(api_url),
             graphql_url: None,
             connect_timeout_secs: None,
@@ -524,7 +535,7 @@ mod reads {
 
     struct Reply {
         status: u16,
-        headers: &'static str,
+        headers: String,
         body: String,
     }
 
@@ -532,13 +543,13 @@ mod reads {
         fn json(body: impl Into<String>) -> Self {
             Self {
                 status: 200,
-                headers: "",
+                headers: String::new(),
                 body: body.into(),
             }
         }
 
-        fn with_headers(mut self, headers: &'static str) -> Self {
-            self.headers = headers;
+        fn with_headers(mut self, headers: impl Into<String>) -> Self {
+            self.headers = headers.into();
             self
         }
 
@@ -665,6 +676,24 @@ mod reads {
     }
 
     #[tokio::test]
+    async fn bang_reference_search_stays_in_the_gitlab_merge_request_namespace() {
+        let (forge, _server) = mock(|path, _| {
+            assert!(
+                path.contains("/merge_requests?"),
+                "unexpected MR lookup: {path}"
+            );
+            Reply::json("[]")
+        })
+        .await;
+        let repo = key(ItemKind::PullRequest, 7).repo;
+        assert!(forge
+            .browse_references(&repo, ItemKind::PullRequest, "title", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn assignment_changes_only_the_requested_subject_and_user() {
         for (kind, operation, add) in [
             (ItemKind::Issue, "issuesetassignees", true),
@@ -740,6 +769,155 @@ mod reads {
             after_first,
             "continuations must not rescan To-Dos"
         );
+    }
+
+    #[tokio::test]
+    async fn pull_metadata_uses_the_reviewed_head_and_native_labels_and_milestone() {
+        let (forge, _server) = mock(|path, _| {
+            if path.ends_with("/merge_requests/1?with_labels_details=true") {
+                Reply::json(r##"{"iid":1,"sha":"abc","changes_count":"1000+","milestone":{"title":"1.0"},"reviewers":[{"username":"reader"}],"labels":[{"name":"docs","color":"#1abcde"}]}"##)
+            } else if path.contains("/reviewers?") {
+                Reply::json(r#"[{"state":"unreviewed"}]"#)
+            } else if path == "/api/graphql" {
+                Reply::json(r#"{"data":{"project":{"mergeRequest":{"diffHeadSha":"abc","diffStatsSummary":{"additions":17,"deletions":3,"fileCount":1041}}}}}"#)
+            } else { Reply::status(404) }
+        }).await;
+        let pr = forge
+            .fetch_change_request(&key(ItemKind::PullRequest, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            (pr.additions, pr.deletions, pr.changed_files),
+            (17, 3, 1041)
+        );
+        assert!(pr.review_requested);
+        assert_eq!(pr.milestone.as_deref(), Some("1.0"));
+        assert_eq!(pr.labels[0].color, "1abcde");
+    }
+
+    #[tokio::test]
+    async fn blob_previews_read_a_bounded_authenticated_prefix_of_large_files() {
+        use perch_forge::preview::{Preview, Target};
+        let (forge, _server) = mock(|path, request| {
+            assert!(
+                request.contains("private-token: glpat-test")
+                    || request.contains("authorization: bearer glpat-test")
+            );
+            assert!(path.contains("/repository/files/"), "{path}");
+            if path.ends_with("/empty/raw?ref=main") {
+                return Reply::status(416).with_headers("Content-Range: bytes */0\r\n");
+            }
+            if path.contains("oversized") {
+                assert!(request.contains("range: bytes=0-262144"));
+                return Reply::json("a complete line\n".repeat(32 * 1024));
+            }
+            if path.contains("login") {
+                return Reply::json("<html>Sign in</html>")
+                    .with_headers("Content-Type: text/html\r\n");
+            }
+            assert!(
+                path.to_ascii_lowercase()
+                    .ends_with("/repository/files/docs%2freadme%2emd/raw?ref=main"),
+                "{path}"
+            );
+            Reply::json("hello\n")
+        })
+        .await;
+        let blob = |path: &str| Target::Blob {
+            repo: key(ItemKind::PullRequest, 1).repo,
+            rev: "main".into(),
+            path: path.into(),
+            line: None,
+            end_line: None,
+        };
+        assert!(
+            matches!(forge.link_preview(&blob("docs/readme.md")).await.unwrap(),Some(Preview::Blob {lines,binary:false,..}) if lines == ["hello"])
+        );
+        assert!(matches!(forge.link_preview(&blob("empty")).await.unwrap(),
+            Some(Preview::Blob { lines, binary: false, truncated: false, .. }) if lines.is_empty()));
+        for path in ["../secret", "docs/%252e%252e/private", "docs\\private"] {
+            assert!(matches!(
+                forge.link_preview(&blob(path)).await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+        }
+        assert!(
+            matches!(forge.link_preview(&blob("oversized")).await.unwrap(),
+            Some(Preview::Blob { truncated: true, total_lines, lines, binary: false, .. })
+                if total_lines < 32 * 1024 && lines.first().is_some_and(|line|line == "a complete line"))
+        );
+        assert!(matches!(
+            forge.link_preview(&blob("login")).await,
+            Err(ForgeError::AccessExpired { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn participants_limit_each_subject_and_skip_inaccessible_issues() {
+        let (forge, _server) = mock(|path, _| {
+            assert!(path.ends_with("/participants?per_page=3&page=1"));
+            if path.contains("/issues/1/") { return Reply::status(403); }
+            assert!(path.contains("/merge_requests/1/"));
+            Reply::json(r#"[{"username":"first"},{"username":"second"},{"username":"third"},{"username":"fourth"}]"#)
+        }).await;
+        let repo = key(ItemKind::PullRequest, 1).repo;
+        let subjects = [
+            (repo.clone(), ItemKind::Issue, 1),
+            (repo, ItemKind::PullRequest, 1),
+        ];
+        let users = forge
+            .participants()
+            .unwrap()
+            .fetch_participants(&subjects)
+            .await
+            .unwrap();
+        assert_eq!(users[0].0, subjects[0]);
+        assert!(users[0].1.is_empty());
+        assert_eq!(users[1].0, subjects[1]);
+        assert_eq!(
+            users[1]
+                .1
+                .iter()
+                .map(|u| u.login.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+    }
+
+    #[tokio::test]
+    async fn older_diff_schemas_keep_rest_metadata_and_issue_keys_never_request_mrs() {
+        for field in ["fileCount", "diffHeadSha"] {
+            let (forge, _server)=mock(move |path,_| {
+                if path == "/api/graphql" {
+                    return Reply::json(serde_json::json!({"errors":[{"message":"field unavailable","extensions":{"code":"undefinedField","fieldName":field}}]}).to_string());
+                }
+                assert!(path.ends_with("/merge_requests/3?with_labels_details=true"), "{path}");
+                Reply::json(r#"{"iid":3,"sha":"abc","changes_count":"42"}"#)
+            }).await;
+            assert_eq!(
+                forge
+                    .fetch_change_request(&key(ItemKind::PullRequest, 3))
+                    .await
+                    .unwrap()
+                    .changed_files,
+                42
+            );
+            let issue = key(ItemKind::Issue, 1);
+            assert!(matches!(
+                forge.fetch_change_request(&issue).await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                forge.fetch_change_overview(&issue).await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                forge
+                    .fetch_change_request_conditional(&issue, Some("cached"))
+                    .await,
+                Err(ForgeError::InvalidRequest(_))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -908,8 +1086,8 @@ mod reads {
             if path=="/api/graphql" {return Reply::status(404);}
             let resource = path.strip_prefix("/api/v4/projects/Team%2FSub%2FProj/").unwrap();
             match resource {
-                "merge_requests/42" if headers.contains("if-none-match: \"mr1\"") => Reply::status(304),
-                "merge_requests/42" => Reply::json(r#"{"iid":42,"title":"PR","description":"MR body"}"#).with_headers("ETag: \"mr1\"\r\n"),
+                "merge_requests/42?with_labels_details=true" if headers.contains("if-none-match: \"mr1\"") => Reply::status(304),
+                "merge_requests/42?with_labels_details=true" => Reply::json(r#"{"iid":42,"title":"PR","description":"MR body","sha":"abc"}"#).with_headers("ETag: \"mr1\"\r\n"),
                 "issues/42" if headers.contains("if-none-match: \"issue1\"") => Reply::status(304),
                 "issues/42" => Reply::json(r#"{"iid":42,"description":"Issue body","web_url":"https://gitlab.internal.example/Team/Sub/Proj/-/issues/42"}"#).with_headers("ETag: \"issue1\"\r\n"),
                 "issues/42/discussions?per_page=100&page=1" => Reply::json(r#"[{"id":"one","notes":[{"id":1,"body":"first"}]}]"#).with_headers("X-Next-Page: 2\r\nETag: \"constant-first-page\"\r\n"),
@@ -960,6 +1138,17 @@ mod reads {
                 .unwrap(),
             Conditional::Unchanged
         ));
+        // A persistent REST ETag must not indefinitely hide changes to
+        // independently fetched statistics or reviewers.
+        let mut expired: serde_json::Value = serde_json::from_str(&etag).unwrap();
+        expired["value"] = "gl:mr-v3:0:\"mr1\"".into();
+        let (refreshed, _) = changed(
+            forge
+                .fetch_change_request_conditional(&mr, Some(&expired.to_string()))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(refreshed.title, "PR");
     }
 
     #[tokio::test]
@@ -970,6 +1159,7 @@ mod reads {
                 if payload["variables"]["iid"]=="9" {return Reply::json(r#"{"errors":[{"extensions":{"code":"undefinedField","typeName":"MergeRequestPermissions","fieldName":"updateMergeRequest"}}]}"#);}
                 return Reply::status(403);
             }
+            if path.ends_with("/projects/Team%2FSub%2FProj") { return Reply::json("{}"); }
             let resource = path.split_once("/merge_requests/").unwrap().1;
             let (number, field) = resource.split_once('/').unwrap_or((resource, ""));
             match (number, field.split('?').next().unwrap()) {
@@ -1036,7 +1226,10 @@ mod reads {
     async fn mergeability_rechecks_transient_heads_and_uses_target_branch_permission_only() {
         let (forge, _server) = mock(|path, _| {
             if path=="/api/graphql"{ return Reply::json(r#"{"data":{"project":{"mergeRequest":{"userPermissions":{"updateMergeRequest":true}}}}}"#);}
-            if path.contains("/reviewers?") || path.contains("/pipelines?") {
+            if path.ends_with("/projects/Team%2FSub%2FProj") {
+                return Reply::json(r#"{"permissions":{"group_access":{"access_level":30}},"merge_method":"ff","squash_option":"never"}"#);
+            }
+            if path.contains("/reviewers?") || path.contains("/pipelines?") || path.contains("/statuses?") {
                 return Reply::json("[]");
             }
             if path.ends_with("/approvals") {
@@ -1069,7 +1262,7 @@ mod reads {
         assert!(allowed.may_merge());
         assert_eq!(allowed.viewer_can_update_change, Some(true));
         assert_eq!(allowed.mergeable, perch_core::MergeableState::Mergeable);
-        assert!(!allowed.viewer_can_push_head());
+        assert!(allowed.viewer_can_push_head());
         assert!(!allowed.viewer_can_merge_as_admin);
         // The app only offers the methods the overview allows, and merge_mr
         // treats Rebase as a caller bug on that basis.
@@ -1077,7 +1270,7 @@ mod reads {
             allowed.allowed_merge_methods,
             perch_core::MergeMethods {
                 merge: true,
-                squash: true,
+                squash: false,
                 rebase: false,
             }
         );
@@ -1095,15 +1288,123 @@ mod reads {
     }
 
     #[tokio::test]
+    async fn merged_results_and_trains_select_the_verified_merge_head_on_older_servers() {
+        for (kind, current) in [("merge", true), ("train", true), ("train", false)] {
+            let (forge, _server) = mock(move |path, _| {
+                if path.ends_with("/version") { return Reply::json(r#"{"version":"17.8.1-ee"}"#); }
+                let resource = path.split_once("/projects/").unwrap().1;
+                match resource {
+                    "Team%2FSub%2FProj/merge_requests/42" => Reply::json(format!(r#"{{"sha":"source","head_pipeline":{{"id":9,"sha":"synthetic","project_id":18,"ref":"refs/merge-requests/42/{kind}","status":"success"}}}}"#)),
+                    "Team%2FSub%2FProj/merge_requests/42/pipelines?per_page=100&page=1" => Reply::json(r#"[{"id":9,"sha":"synthetic"},{"id":5,"sha":"source","project_id":18,"status":"failed"}]"#),
+                    "18/repository/commits/synthetic" if current => Reply::json(r#"{"parent_ids":["target","source"]}"#),
+                    "18/repository/commits/synthetic" => Reply::json(r#"{"parent_ids":["other-target","old-head"]}"#),
+                    "18/pipelines/5/jobs?per_page=100&page=1" => Reply::json(r#"[{"id":55,"name":"exact source","status":"failed"}]"#),
+                    "18/pipelines/5/bridges?per_page=100&page=1" |
+                    "18/repository/commits/source/statuses?pipeline_id=5&per_page=100&page=1" => Reply::json("[]"),
+                    "18/pipelines/9/jobs?per_page=100&page=1" => Reply::json(r#"[{"id":44,"name":"current","status":"success"}]"#),
+                    "18/pipelines/9/bridges?per_page=100&page=1" => Reply::json("[]"),
+                    "18/repository/commits/synthetic/statuses?pipeline_id=9&per_page=100&page=1" => Reply::json(r#"[{"id":33,"name":"other pipeline","status":"failed"},{"id":45,"pipeline_id":9,"name":"external","status":"success"}]"#),
+                    "18/pipelines?sha=synthetic&per_page=100&page=1" => Reply::json(r#"[{"id":9,"sha":"synthetic"},{"id":8,"sha":"synthetic"}]"#),
+                    _ => Reply::status(404)
+                }
+            }).await;
+            let checks = forge
+                .ci()
+                .unwrap()
+                .fetch_checks(&key(ItemKind::PullRequest, 42), "source")
+                .await
+                .unwrap();
+            if current {
+                assert_eq!(checks.state, perch_core::CheckState::Passing);
+                assert_eq!(
+                    checks
+                        .runs
+                        .iter()
+                        .map(|run| run.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["current", "external"]
+                );
+            } else {
+                assert!(matches!(
+                    checks.state,
+                    perch_core::CheckState::Failing { .. }
+                ));
+                assert_eq!(checks.runs[0].name, "exact source");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn green_external_status_cannot_clear_a_manual_or_cancelled_pipeline() {
+        for state in ["canceled", "manual"] {
+            let (forge, _server) = mock(move |path, _| {
+                if path.contains("/merge_requests/42/pipelines?") {
+                    return Reply::json(
+                        serde_json::json!([{"id": 9, "sha": "source", "status": state}])
+                            .to_string(),
+                    );
+                }
+                if path.contains("/statuses?") {
+                    return Reply::json(
+                        r#"[{"id":1,"pipeline_id":9,"name":"lint","status":"success"}]"#,
+                    );
+                }
+                Reply::json("[]")
+            })
+            .await;
+            let checks = forge
+                .ci()
+                .unwrap()
+                .fetch_checks(&key(ItemKind::PullRequest, 42), "source")
+                .await
+                .unwrap();
+            assert_ne!(checks.state, perch_core::CheckState::Passing);
+            assert_eq!(checks.runs[0].name, "lint");
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_graphql_failure_keeps_the_rest_merge_request_and_write_receipt() {
+        let (forge, _server) = mock(|path, req| {
+            if path == "/api/graphql" {
+                return Reply::json(r#"{"errors":[{"message":"statistics unavailable"}]}"#);
+            }
+            if path.contains("/merge_requests/42") {
+                return Reply::json(if req.starts_with("put ") {
+                    r#"{"iid":42,"sha":"abc","source_project_id":22,"target_project_id":11,"title":"confirmed","state":"closed"}"#
+                } else {
+                    r#"{"iid":42,"sha":"abc","source_project_id":22,"target_project_id":11,"title":"confirmed","state":"opened"}"#
+                });
+            }
+            Reply::status(404)
+        })
+        .await;
+        let key = key(ItemKind::PullRequest, 42);
+        let pr = forge.fetch_change_request(&key).await.unwrap();
+        assert_eq!(pr.title, "confirmed");
+        assert!(pr.head_repo.is_none());
+        assert!(!forge
+            .change_state()
+            .unwrap()
+            .set_change_state(&key, perch_forge::ChangeStateAction::Close)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_open());
+    }
+
+    #[tokio::test]
     async fn checks_select_the_requested_head_and_page_jobs_and_downstream_bridges_in_its_project()
     {
         let version = Arc::new(AtomicUsize::new(0));
         let epoch = version.clone();
         let (forge,_server) = mock(move |path,_| {
+            if path == "/api/v4/version" { return Reply::json(r#"{"version":"17.9.0-ee"}"#); }
             let resource = path.strip_prefix("/api/v4/projects/").unwrap();
             match resource {
                 "Team%2FSub%2FProj/merge_requests/42/pipelines?per_page=100&page=1" => Reply::json(r#"[{"id":2,"sha":"newer","project_id":18,"status":"failed"}]"#).with_headers("X-Next-Page: 2\r\n"),
                 "Team%2FSub%2FProj/merge_requests/42/pipelines?per_page=100&page=2" => Reply::json(r#"[{"id":1,"sha":"wanted","project_id":18,"status":"success"}]"#),
+                "18/repository/commits/wanted/statuses?pipeline_id=1&per_page=100&page=1" => Reply::json(r#"[{"id":21,"pipeline_id":2,"name":"old failure","status":"failed"},{"id":5,"name":"lint","status":"failed"},{"id":6,"name":"external scanner","status":"failed"},{"id":8,"name":"external scanner","status":"success","target_url":"https://scanner.example/run"}]"#),
                 "18/pipelines/1/jobs?per_page=100&page=1" => Reply::json(r#"[{"name":"lint","status":"failed","allow_failure":true}]"#).with_headers("X-Next-Page: 2\r\n"),
                 "18/pipelines/1/jobs?per_page=100&page=2" => Reply::json(r#"[{"name":"test","status":"success"}]"#),
                 "18/pipelines/1/bridges?per_page=100&page=1" => Reply::json(r#"[{"name":"deploy","status":"manual","allow_failure":true}]"#).with_headers("X-Next-Page: 2\r\n"),
@@ -1119,7 +1420,8 @@ mod reads {
         let key = key(ItemKind::PullRequest, 42);
         let ci = forge.ci().unwrap();
         let checks = ci.fetch_checks(&key, "wanted").await.unwrap();
-        assert_eq!(checks.runs.len(), 4);
+        assert_eq!(checks.runs.len(), 5);
+        assert_eq!(checks.runs[4].kind, perch_core::CheckKind::StatusContext);
         assert_eq!(checks.runs[0].state, CheckRunState::Neutral);
         assert_eq!(checks.runs[2].state, CheckRunState::Neutral);
         assert_eq!(checks.runs[3].state, CheckRunState::Pending);
@@ -1176,7 +1478,7 @@ mod reads {
                 if headers.contains("if-none-match: *") {
                     malformed.store(true, Ordering::SeqCst);
                 }
-                if url.ends_with("/merge_requests/42") {
+                if url.ends_with("/merge_requests/42?with_labels_details=true") {
                     if headers.contains("if-none-match: \"same\"") {
                         return Reply::status(304);
                     }
@@ -1240,7 +1542,7 @@ mod reads {
                 .unwrap(),
         );
         let mut corrupt: serde_json::Value = serde_json::from_str(&current).unwrap();
-        corrupt["value"] = "gl:mr-etag:*".into();
+        corrupt["value"] = "gl:mr-v2-etag:*".into();
         let corrupt = corrupt.to_string();
         changed(
             forge
@@ -1779,11 +2081,71 @@ mod reads {
     }
 
     #[tokio::test]
+    async fn branch_lookup_reports_an_inconclusive_search_at_its_page_limit() {
+        let (forge, _server) = mock(|path, _| {
+            if path.ends_with("/projects/Fork%2FProj") {
+                return Reply::json(r#"{"id":2}"#);
+            }
+            assert!(path.contains("state=opened"));
+            let page: usize = path.rsplit('=').next().unwrap().parse().unwrap();
+            assert!(page <= 5);
+            Reply::json(r#"[{"iid":10,"state":"opened","source_project_id":1}]"#)
+                .with_headers(format!("X-Next-Page: {}\r\n", page + 1))
+        })
+        .await;
+        let repo = key(ItemKind::PullRequest, 1).repo;
+        let fork = RepoKey::new(repo.host(), "Fork/Proj").unwrap();
+        assert!(
+            matches!(forge.find_change_for_branch(&repo, &fork, "topic", None).await,
+            Err(ForgeError::Conflict(message)) if message.contains("by number or URL"))
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_merge_uses_the_supported_field_when_an_old_server_or_proxy_hides_the_version() {
+        for known in [true, false] {
+            let (forge, _server) = mock(move |path, req| {
+                if path == "/api/v4/version" {
+                    return if known {
+                        Reply::json(r#"{"version":"17.10.5-ee"}"#)
+                    } else {
+                        Reply::status(403)
+                    };
+                }
+                assert!(path.ends_with("/merge_requests/12/merge") && req.starts_with("put "));
+                let body: serde_json::Value =
+                    serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["sha"], "a".repeat(40));
+                assert_eq!(body["merge_when_pipeline_succeeds"], true);
+                assert!(body.get("auto_merge").is_none());
+                Reply::json(r#"{"state":"opened","merge_when_pipeline_succeeds":true}"#)
+            })
+            .await;
+            let result = forge
+                .merge_change_request(
+                    &key(ItemKind::PullRequest, 12),
+                    perch_forge::MergeOptions {
+                        head_sha: "a".repeat(40),
+                        method: perch_core::MergeMethod::Merge,
+                        commit_message: None,
+                        auto_merge: true,
+                        admin_bypass: false,
+                        delete_source_branch: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!result.merged);
+        }
+    }
+
+    #[tokio::test]
     async fn merge_options_serialize_actual_squash_receipts_and_queued_merges() {
         use perch_core::{CommitMessage, MergeMethod};
         use perch_forge::MergeOptions;
         let head = "a".repeat(40);
         let (forge,_server)=mock(|path,req|{
+            if path == "/api/v4/version" { return Reply::json(r#"{"version":"17.11.0-ee"}"#); }
             assert!(path.ends_with("/merge_requests/12/merge") && req.starts_with("put "));
             let body:serde_json::Value=serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(body["sha"],"a".repeat(40));assert_eq!(body["squash"],true);

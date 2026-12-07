@@ -170,9 +170,15 @@ impl Piece {
             Piece::Text(text) | Piece::Subject(text) => text.clone(),
             Piece::Label(label) => label.name.clone(),
             Piece::Sha(sha) | Piece::Commit(sha) => short_sha(sha),
-            Piece::Reference(reference) => format!("{} {}", reference.slug(), reference.title)
-                .trim_end()
-                .into(),
+            Piece::Reference(reference) => format!(
+                "{} {}",
+                reference.slug(perch_forge::web::unconfigured_public_kind(
+                    reference.repo.host()
+                )),
+                reference.title
+            )
+            .trim_end()
+            .into(),
         }
     }
 }

@@ -215,6 +215,15 @@ pub enum SubjectKind {
 }
 
 impl SubjectKind {
+    /// The native number shown in links, prompts and the review UI.
+    pub fn reference(self, forge: Option<crate::ForgeKind>, number: u64) -> String {
+        let sigil = match self {
+            Self::PullRequest => forge.map_or("#", |kind| kind.descriptor().change_request_sigil),
+            Self::Issue => "#",
+        };
+        format!("{sigil}{number}")
+    }
+
     pub fn column(self) -> &'static str {
         match self {
             SubjectKind::PullRequest => "pr",

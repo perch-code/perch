@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 
 use jiff::Timestamp;
-use perch_core::RemoteId;
+use perch_core::{ForgeKind, RemoteId};
 use serde::{Deserialize, Serialize};
 
 use crate::sanitize::{clean, fence_around, one_line, strip_format_chars};
@@ -21,6 +21,7 @@ use crate::sanitize::{clean, fence_around, one_line, strip_format_chars};
 /// Everything said, in the shape the files are written from.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiscussionArchive {
+    pub forge_kind: Option<ForgeKind>,
     /// The description, by whoever opened the item. `None` when there is
     /// none to say.
     pub description: Option<Post>,
@@ -409,7 +410,12 @@ fn fingerprint(text: &str) -> String {
 
 /// The files, by path relative to the directory.
 pub fn render(archive: &DiscussionArchive) -> BTreeMap<String, String> {
-    render_from(archive, "GitHub")
+    render_from(
+        archive,
+        archive
+            .forge_kind
+            .map_or("the forge", ForgeKind::display_name),
+    )
 }
 
 /// Render a discussion with its originating forge or hostname.
@@ -425,7 +431,10 @@ pub fn render_from(archive: &DiscussionArchive, source: &str) -> BTreeMap<String
         files.insert(thread_file(&thread.root_id), render_thread(thread, &source));
     }
     if !archive.checks.is_empty() {
-        files.insert("checks.md".to_string(), render_checks(&archive.checks));
+        files.insert(
+            "checks.md".to_string(),
+            render_checks_for(&archive.checks, archive.forge_kind),
+        );
     }
     files
 }
@@ -796,8 +805,18 @@ fn render_thread(thread: &ThreadEntry, source: &str) -> String {
 
 /// Render the stored check runs, independently of the discussion.
 pub fn render_checks(checks: &[CheckEntry]) -> String {
+    render_checks_for(checks, None)
+}
+
+/// Render stored check runs using the originating forge's terminology.
+pub fn render_checks_for(checks: &[CheckEntry], forge: Option<ForgeKind>) -> String {
     let mut out = String::new();
-    writeln!(out, "# Checks\n").unwrap();
+    writeln!(
+        out,
+        "# {}\n",
+        forge.unwrap_or(ForgeKind::Local).checks_label()
+    )
+    .unwrap();
     writeln!(out, "{}\n", checks_summary(checks)).unwrap();
     let mut sorted: Vec<&CheckEntry> = checks.iter().collect();
     sorted.sort_by(|a, b| a.outcome.cmp(&b.outcome).then_with(|| a.name.cmp(&b.name)));
@@ -882,6 +901,7 @@ mod tests {
 
     fn archive() -> DiscussionArchive {
         DiscussionArchive {
+            forge_kind: Some(ForgeKind::GitHub),
             description: Some(post(
                 0,
                 "rohan",

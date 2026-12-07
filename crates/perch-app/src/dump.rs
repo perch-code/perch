@@ -60,20 +60,18 @@ pub fn run(args: &[String]) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: perch --dump-file owner/repo#number path [--whole] [--split]");
+    eprintln!("usage: perch --dump-file <repo#N|project!N|URL> path [--whole] [--split]");
     std::process::exit(2);
 }
 
 async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), String> {
-    let (full_name, number) = target
-        .split_once('#')
-        .ok_or_else(|| "expected owner/repo#number".to_string())?;
-    let number: u64 = number.parse().map_err(|_| "bad number".to_string())?;
-
     let drivers = perch_forges::default_drivers();
     let config = crate::repos::load_resolved_async(&drivers).await;
-    let id = perch_core::parse_user_repo_input(full_name, &config.host_specs())
-        .map_err(|e| e.to_string())?;
+    let target = crate::cli_checkout::target(target, &config, &drivers).await?;
+    let (id, number) = (target.repo, target.number);
+    if target.kind == Some(ItemKind::Issue) {
+        return Err("Dumping a file requires a change request".into());
+    }
     let (forge, transport) =
         perch_engine::forges::cli_forge_for_repo(&config, &drivers, &id).await?;
     let key = perch_core::SubjectKey::new(id.clone(), ItemKind::PullRequest, number);
@@ -88,17 +86,9 @@ async fn dump(target: &str, path: &str, whole: bool, split: bool) -> Result<(), 
     let preparer = Preparer::new(store, None)
         .with_transport(&id, transport)
         .map_err(|e| e.to_string())?;
-    let checkout = preparer
-        .prepare(
-            &id,
-            number,
-            &pr.head_sha,
-            &pr.base_ref,
-            &format!("perch/pr-{number}"),
-            |_| {},
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let checkout =
+        crate::cli_checkout::checkout(&config, &drivers, forge.as_ref(), &preparer, &id, &pr)
+            .await?;
 
     // The changed list the window reads, which carries each file's head
     // blob, and the two sides read the way the window reads them.

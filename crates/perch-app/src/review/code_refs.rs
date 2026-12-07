@@ -143,19 +143,37 @@ fn github_lines(anchor: &str) -> Option<(usize, Option<usize>, Option<usize>)> {
     }
 }
 
-/// The SHA in a commit's address on GitHub,
-/// `https://github.com/<repo>/commit/<sha>`, when the commit is `repo`'s.
-/// The SHA may be cut short, to no fewer than seven digits.
-fn commit_in<'u>(url: &'u str, repo: &perch_core::RepoKey) -> Option<&'u str> {
-    let path = url.strip_prefix("https://")?;
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    let (named, sha) = path.split_once("/commit/")?;
-    let sha = sha.strip_suffix('/').unwrap_or(sha);
-    let hex = sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
-    (perch_core::RepoKey::parse_canonical(named).as_ref().ok() == Some(repo)
-        && hex
-        && (7..=40).contains(&sha.len()))
-    .then_some(sha)
+/// Resolve a browser commit link using the reviewed repository's configured
+/// dialect and mount. The dialect normalizes the SHA for checkout lookup.
+fn commit_in(
+    raw: &str,
+    repo: &perch_core::RepoKey,
+    routes: Option<crate::state::ForgeRouting>,
+) -> Option<String> {
+    if !raw.contains("://") {
+        return None;
+    }
+    let url = perch_forge::web::browser_url(raw)?;
+    let site = routes.and_then(|r| r.summary(repo));
+    if url.scheme() == "http" && !site.as_ref().is_some_and(|s| s.plain_http) {
+        return None;
+    }
+    let kind = site
+        .as_ref()
+        .map(|s| s.kind)
+        .or_else(|| perch_forge::web::unconfigured_public_kind(repo.host()))
+        .or_else(|| routes?.hosts().kind_on(repo.host()))?;
+    let dialect = perch_forge::web::dialect(kind);
+    let endpoint = dialect.endpoint(
+        repo.host(),
+        site.as_ref().and_then(|s| s.web_base_path.as_deref()),
+        None,
+        None,
+    )?;
+    match dialect.parse_preview_target(&endpoint, &url)? {
+        perch_forge::preview::Target::Commit { repo: linked, sha } if &linked == repo => Some(sha),
+        _ => None,
+    }
 }
 
 /// A symbol someone named, as they wrote it: `Db`, `Db::open`,
@@ -330,9 +348,10 @@ fn is_reserved(name: &str) -> bool {
 }
 
 /// A file's extension, which after a dot makes the text a file's name.
-fn is_extension(name: &str) -> bool {
+pub(super) fn is_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         "rs" | "md"
             | "toml"
             | "json"
@@ -352,13 +371,65 @@ fn is_extension(name: &str) -> bool {
             | "cts"
             | "java"
             | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "bat"
             | "html"
+            | "htm"
             | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "xml"
+            | "svg"
+            | "csv"
             | "proto"
             | "sql"
             | "fbs"
             | "sst"
             | "log"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "rb"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "cs"
+            | "php"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "nix"
+            | "lua"
+            | "zig"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hs"
+            | "ml"
+            | "scala"
+            | "groovy"
+            | "gradle"
+            | "cmake"
+            | "mk"
+            | "vue"
+            | "svelte"
+            | "graphql"
+            | "gql"
+            | "rst"
+            | "adoc"
     )
 }
 
@@ -726,16 +797,11 @@ impl Refs {
         }
     }
 
-    /// A link to a commit of the item's repository on GitHub, as a SHA
-    /// in a comment links one: a click shows its changes on Files when the
-    /// checkout has it, and goes to GitHub when it does not. Its subject is
-    /// its tip, when the review knows it. `None` for any other address.
+    /// Open a commit of the reviewed repository in Files when the checkout
+    /// has it, with the original browser link as a fallback.
     pub fn commit_target(&self, url: &str) -> Option<Target> {
-        let repo = self
-            .state
-            .item
-            .with_untracked(|i| i.as_ref().map(|i| i.subject_repo().clone()))?;
-        let sha = commit_in(url, &repo)?.to_string();
+        let repo = Effect::untrack(|| self.state.subject_repo())?;
+        let sha = commit_in(url, &repo, self.state.forge_routing)?;
         let state = self.state;
         let tip = state
             .commit_subject(&sha)
@@ -971,37 +1037,29 @@ mod tests {
     #[test]
     fn a_commit_address_is_read_for_its_sha_in_its_repository() {
         let full = "89af92ef".repeat(5);
-        let url = |path: &str| format!("https://github.com/{path}");
+        let repo = "o/r".parse().unwrap();
+        let parse = |path: &str| commit_in(&format!("https://github.com/{path}"), &repo, None);
         assert_eq!(
-            commit_in(&url(&format!("o/r/commit/{full}")), &"o/r".parse().unwrap()),
+            parse(&format!("o/r/commit/{full}")).as_deref(),
             Some(full.as_str())
         );
-        assert_eq!(
-            commit_in(&url("O/R/commit/89af92e/"), &"o/r".parse().unwrap()),
-            Some("89af92e")
-        );
-        assert_eq!(
-            commit_in(&url("o/r/commit/89af92e#diff-1"), &"o/r".parse().unwrap()),
-            Some("89af92e")
-        );
+        for path in [
+            "O/R/commit/89af92e/",
+            "o/r/commit/89AF92E#diff-1",
+            "o/r/pull/9/commits/89AF92E",
+        ] {
+            assert_eq!(parse(path).as_deref(), Some("89af92e"), "{path}");
+        }
         for path in [
             "x/r/commit/89af92e",
             "o/r/commit/89af92",
-            "o/r/commit/89AF92E",
             "o/r/commits/89af92e",
             "o/r/pull/1",
         ] {
-            assert_eq!(
-                commit_in(&url(path), &"o/r".parse().unwrap()),
-                None,
-                "{path}"
-            );
+            assert_eq!(parse(path), None, "{path}");
         }
         assert_eq!(
-            commit_in(
-                "http://github.com/o/r/commit/89af92e",
-                &"o/r".parse().unwrap()
-            ),
+            commit_in("http://github.com/o/r/commit/89af92e", &repo, None),
             None
         );
     }
@@ -1336,5 +1394,93 @@ mod tests {
         state.forget_missing_names();
         assert_eq!(state.names.get().get("Manifest"), None);
         assert!(state.names.get().contains_key("Db"));
+    }
+
+    #[test]
+    fn commit_in_recognises_the_configured_forge_and_mount() {
+        use perch_core::{ForgeId, ForgeKind, RepoKey};
+        use perch_forge::{ForgeAuthStatus, ForgeCapabilities, ForgeSummary};
+
+        let app = crate::state::AppState::new();
+        app.github_hosts.set(vec!["legacy.example".into()]);
+        let legacy = RepoKey::new("legacy.example", "Eng/Lib").unwrap();
+        assert_eq!(
+            commit_in(
+                "https://legacy.example/Eng/Lib/commit/1234ABC",
+                &legacy,
+                Some(app.forge_routing())
+            )
+            .as_deref(),
+            Some("1234abc")
+        );
+        for (kind, host, mount, path, route) in [
+            (
+                ForgeKind::GitHub,
+                "ghe.example:4443",
+                "/dev",
+                "Eng/Lib",
+                "Eng/Lib/commit",
+            ),
+            (
+                ForgeKind::GitLab,
+                "lab.example:8080",
+                "/lab",
+                "group/sub/lib",
+                "group/sub/lib/-/commit",
+            ),
+            (
+                ForgeKind::BitbucketDataCenter,
+                "dc.example:7990",
+                "/bitbucket",
+                "ENG/lib",
+                "projects/ENG/repos/lib/commits",
+            ),
+        ] {
+            let repo = RepoKey::new(host, path).unwrap();
+            app.forges.set(vec![ForgeSummary {
+                id: ForgeId::new("forge").unwrap(),
+                host: host.into(),
+                kind,
+                web_base_path: Some(mount.into()),
+                plain_http: true,
+                capabilities: ForgeCapabilities::empty(),
+                experimental: false,
+                auth_status: ForgeAuthStatus::Unconfigured,
+                viewer_identity: None,
+            }]);
+            let parse = |raw: &str| commit_in(raw, &repo, Some(app.forge_routing()));
+            for scheme in ["http", "https"] {
+                assert_eq!(
+                    parse(&format!(
+                        "{scheme}://{host}{mount}/{route}/AbCdEf1?view=parallel#diff"
+                    ))
+                    .as_deref(),
+                    Some("abcdef1")
+                );
+            }
+            assert!(parse(&format!("https://{host}/elsewhere/{route}/abcdef1")).is_none());
+            assert!(parse(&format!(
+                "https://{}{mount}/{route}/abcdef1",
+                host.split(':').next().unwrap()
+            ))
+            .is_none());
+            assert!(parse(&format!("https://{host}{mount}/other/repo/commit/abcdef1")).is_none());
+        }
+        let cloud = RepoKey::new("bitbucket.org", "acme/lib").unwrap();
+        assert_eq!(
+            commit_in(
+                "https://bitbucket.org/acme/lib/commits/CaFeBad/",
+                &cloud,
+                None
+            )
+            .as_deref(),
+            Some("cafebad")
+        );
+        assert!(commit_in(
+            "https://bitbucket.org/acme/lib/commit/cafebad",
+            &cloud,
+            None
+        )
+        .is_none());
     }
 }

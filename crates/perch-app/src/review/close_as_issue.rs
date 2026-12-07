@@ -35,7 +35,7 @@ pub const DEFAULT_COMMENT: &str =
 /// Why a form that closes can't, once its pull request has closed without
 /// merging, and where to go instead.
 const CLOSED_REFUSAL: &str =
-    "This pull request is closed. Convert to issue… in its state menu opens the issue without closing.";
+    "This change is closed. Convert to issue… in its state menu opens the issue without closing.";
 
 /// What the comment says on a pull request already closed, until the
 /// reader changes it.
@@ -44,9 +44,11 @@ pub const DEFAULT_CLOSED_COMMENT: &str =
 
 /// The comment the form starts with, for a form that closes the pull
 /// request or one that leaves it closed.
-fn default_comment(closes: bool) -> &'static str {
+fn default_comment(closes: bool, forge: Option<perch_core::ForgeKind>) -> &'static str {
     if closes {
-        DEFAULT_COMMENT
+        forge
+            .map(perch_core::ForgeKind::close_as_issue_default_comment)
+            .unwrap_or(DEFAULT_COMMENT)
     } else {
         DEFAULT_CLOSED_COMMENT
     }
@@ -134,14 +136,14 @@ pub fn unfold(app: AppState, state: ReviewState, item_id: &str) {
     update_draft(app, item_id, |draft| {
         if !draft.filled {
             draft.title = title;
-            draft.body = crate::backend::with_found_in("", number);
-            draft.comment = default_comment(closes).to_string();
+            draft.body = crate::backend::with_found_in("", number, state.forge_kind());
+            draft.comment = default_comment(closes, state.forge_kind()).to_string();
             draft.closes = closes;
             draft.filled = true;
             draft.generation += 1;
         } else if draft.closes != closes {
-            if draft.comment == default_comment(draft.closes) {
-                draft.comment = default_comment(closes).to_string();
+            if draft.comment == default_comment(draft.closes, state.forge_kind()) {
+                draft.comment = default_comment(closes, state.forge_kind()).to_string();
             }
             draft.closes = closes;
             draft.generation += 1;
@@ -174,7 +176,10 @@ pub(crate) fn refusal(state: ReviewState, closes: bool, title: &str) -> Option<S
     });
     if closes && !open {
         return Some(if merged {
-            "This pull request is no longer open.".into()
+            format!(
+                "This {} is no longer open.",
+                state.presentation().change_request_name()
+            )
         } else {
             CLOSED_REFUSAL.into()
         });
@@ -332,7 +337,7 @@ fn form(
             ),
             action_button(
                 move || match (state.issue_closing.get(), closes) {
-                    (true, true) => "Closing…".to_string(),
+                    (true, true) => state.presentation().closing_change_label().to_owned(),
                     (true, false) => "Opening…".to_string(),
                     (false, true) => "Open issue and close".to_string(),
                     (false, false) => "Open issue".to_string(),
@@ -352,19 +357,20 @@ fn form(
     };
 
     let escape_id = item_id.clone();
+    let reference = perch_core::ItemKind::PullRequest.reference(state.forge_kind(), number);
     Stack::vertical((
         heading(if closes {
-            format!("Close #{number} as an issue")
+            format!("Close {reference} as an issue")
         } else {
-            format!("Open an issue from #{number}")
+            format!("Open an issue from {reference}")
         }),
         title_input,
         body,
-        heading(format!("Comment on #{number}")),
+        heading(format!("Comment on {reference}")),
         comment,
         note(move || {
             if closes {
-                "{issue} becomes the new issue's number. With no comment, the pull request just closes."
+                "{issue} becomes the new issue's number. With no comment, the change just closes."
             } else {
                 "{issue} becomes the new issue's number. With no comment, only the issue opens."
             }
@@ -475,7 +481,7 @@ fn markdown_box<B: IntoView + 'static>(
                 phases: floem::context::Phases::CAPTURE,
             },
             move |_, key: &KeyboardEvent| {
-                if key_mentioner.key(key) || key_tabs.key(key) {
+                if key_mentioner.key(key) || key_tabs.key(key, state) {
                     EventPropagation::Stop
                 } else {
                     EventPropagation::Continue

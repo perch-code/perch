@@ -841,16 +841,21 @@ impl SearchTerms {
         }
     }
 
-    /// Search both names of a renamed item, its number (`#57` finds 57),
-    /// its branch and repository, and the Inbox activity chip if supplied.
-    pub(crate) fn matches_item(&self, item: &Item, extra: Option<&str>) -> bool {
+    /// Search both names of a renamed item, its forge-specific reference (`#57`
+    /// or `!57`), its branch and repository, and the Inbox activity chip if supplied.
+    pub(crate) fn matches_item(
+        &self,
+        item: &Item,
+        forge: Option<perch_core::ForgeKind>,
+        extra: Option<&str>,
+    ) -> bool {
         if self.is_empty() {
             return true;
         }
         let number = item
             .subject
             .as_ref()
-            .map(|s| format!("#{}", s.number()))
+            .map(|s| s.kind().reference(forge, s.number()))
             .unwrap_or_default();
         self.matches(&[
             item.title(),
@@ -912,12 +917,13 @@ fn narrowed_to(
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
     terms: &SearchTerms,
+    forge_for: &dyn Fn(&RepoKey) -> Option<perch_core::ForgeKind>,
 ) -> bool {
     let w = &filters.worktrees;
     repo.is_none_or(|repo| *repo == item.repo)
         && w.state.admits(item.is_closed())
         && (!w.unread_only || unread(item))
-        && terms.matches_item(item, None)
+        && terms.matches_item(item, forge_for(item.subject_repo()), None)
 }
 
 /// Worktrees › Worktrees: every worktree on disk under the menu and the
@@ -926,12 +932,15 @@ pub fn worktree_items(
     items: &[Item],
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
+    forge_for: &dyn Fn(&RepoKey) -> Option<perch_core::ForgeKind>,
 ) -> Vec<Item> {
     let repo = filters.repository.as_ref();
     let terms = SearchTerms::new(&filters.query);
     let rows: Vec<&Item> = items
         .iter()
-        .filter(|item| in_worktrees(item) && narrowed_to(item, repo, filters, unread, &terms))
+        .filter(|item| {
+            in_worktrees(item) && narrowed_to(item, repo, filters, unread, &terms, forge_for)
+        })
         .collect();
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) =
         rows.into_iter().partition(|item| item.is_pinned());
@@ -960,6 +969,7 @@ pub fn recent_items(
     items: &[Item],
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
+    forge_for: &dyn Fn(&RepoKey) -> Option<perch_core::ForgeKind>,
 ) -> Vec<Item> {
     let repo = filters.repository.as_ref();
     let terms = SearchTerms::new(&filters.query);
@@ -978,7 +988,7 @@ pub fn recent_items(
     pinned
         .into_iter()
         .chain(rest)
-        .filter(|item| narrowed_to(item, repo, filters, unread, &terms))
+        .filter(|item| narrowed_to(item, repo, filters, unread, &terms, forge_for))
         .cloned()
         .collect()
 }
@@ -989,23 +999,35 @@ pub fn local_items(
     items: &[Item],
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
+    forge_for: &dyn Fn(&RepoKey) -> Option<perch_core::ForgeKind>,
 ) -> Vec<Item> {
     match (filters.tab, filters.worktrees.view) {
-        (SidebarTab::Worktrees, WorktreeView::Worktrees) => worktree_items(items, filters, unread),
-        (SidebarTab::Worktrees, WorktreeView::Recent) => recent_items(items, filters, unread),
+        (SidebarTab::Worktrees, WorktreeView::Worktrees) => {
+            worktree_items(items, filters, unread, forge_for)
+        }
+        (SidebarTab::Worktrees, WorktreeView::Recent) => {
+            recent_items(items, filters, unread, forge_for)
+        }
         _ => Vec::new(),
     }
 }
 
 /// A GitHub view's results under the search box, over the title, the
 /// number and the repository, in GitHub's order.
-pub fn search_hits(hits: &[SearchHit], query: &str) -> Vec<SearchHit> {
+pub fn search_hits(
+    hits: &[SearchHit],
+    query: &str,
+    forge_for: impl Fn(&RepoKey) -> Option<perch_core::ForgeKind>,
+) -> Vec<SearchHit> {
     let terms = SearchTerms::new(query);
     if terms.is_empty() {
         return hits.to_vec();
     }
     hits.iter()
-        .filter(|hit| terms.matches(&[&hit.title, &format!("#{}", hit.number), hit.repo.as_str()]))
+        .filter(|hit| {
+            let reference = hit.kind.reference(forge_for(&hit.repo), hit.number);
+            terms.matches(&[&hit.title, &reference, hit.repo.as_str()])
+        })
         .cloned()
         .collect()
 }
@@ -1040,7 +1062,7 @@ pub fn may_push_pull(
     viewer: Option<&AccountIdentity>,
     overview: Option<&perch_core::PullRequestOverview>,
 ) -> bool {
-    if item.pull_request().is_none() {
+    if item.pull_request().is_none_or(|pr| pr.head_sha.is_empty()) {
         return false;
     }
     work_allowed(item, viewer)
@@ -1193,15 +1215,16 @@ fn sort_items(items: &mut [&Item], order: Order) {
 /// The row's second line always includes the repository: `owner/repo #57 · branch`,
 /// `owner/repo #42`, or `owner/repo · branch`. A checkout
 /// of a fork uses the fork's identity, as repository filtering does.
-pub fn full_reference(item: &Item) -> String {
+pub fn full_reference(item: &Item, forge: Option<perch_core::ForgeKind>) -> String {
     let place = item.repo.display_name();
     match &item.subject {
         Some(ItemSubject::PullRequest(pr)) => {
             let branch = item.branch().unwrap_or(pr.head_ref.as_str());
+            let reference = ItemKind::PullRequest.reference(forge, pr.number);
             if branch.is_empty() {
-                format!("{place} #{}", pr.number)
+                format!("{place} {reference}")
             } else {
-                format!("{place} #{} · {branch}", pr.number)
+                format!("{place} {reference} · {branch}")
             }
         }
         Some(ItemSubject::Issue(issue)) => format!("{place} #{}", issue.number),
@@ -1388,7 +1411,7 @@ mod tests {
     }
 
     fn worktrees_of(items: &[Item], filters: &ItemFilters) -> Vec<Item> {
-        worktree_items(items, filters, &|_| false)
+        worktree_items(items, filters, &|_| false, &|_| None)
     }
 
     fn recent_of(items: &[Item], query: &str) -> Vec<Item> {
@@ -1399,6 +1422,7 @@ mod tests {
                 ..Default::default()
             },
             &|_| false,
+            &|_| None,
         )
     }
 
@@ -1536,7 +1560,7 @@ mod tests {
         filters.worktrees.unread_only = true;
         let unread = |item: &Item| item.id == "pr-merged";
         assert_eq!(
-            ids(&worktree_items(&items, &filters, &unread)),
+            ids(&worktree_items(&items, &filters, &unread, &|_| None)),
             ["pr-merged"]
         );
     }
@@ -1556,7 +1580,7 @@ mod tests {
             direction: Direction::Newest,
         };
         assert_eq!(
-            ids(&local_items(&items, &filters, &|_| false)),
+            ids(&local_items(&items, &filters, &|_| false, &|_| None)),
             [
                 "pr-wanted",
                 "pr-closed",
@@ -1569,24 +1593,24 @@ mod tests {
         );
         filters.worktrees.state = StateFilter::Closed;
         assert_eq!(
-            ids(&local_items(&items, &filters, &|_| false)),
+            ids(&local_items(&items, &filters, &|_| false, &|_| None)),
             ["pr-closed", "pr-merged"]
         );
         filters.worktrees.state = StateFilter::Any;
         filters.repository = Some("slatedb/slatedb".parse().unwrap());
         assert_eq!(
-            ids(&local_items(&items, &filters, &|_| false)),
+            ids(&local_items(&items, &filters, &|_| false, &|_| None)),
             ["slatedb-pr"]
         );
 
         filters.worktrees.view = WorktreeView::Worktrees;
         filters.repository = None;
         assert_eq!(
-            ids(&local_items(&items, &filters, &|_| false)),
+            ids(&local_items(&items, &filters, &|_| false, &|_| None)),
             ["pr-wanted", "branch"]
         );
         filters.tab = SidebarTab::Inbox;
-        assert!(local_items(&items, &filters, &|_| false).is_empty());
+        assert!(local_items(&items, &filters, &|_| false, &|_| None).is_empty());
     }
 
     #[test]
@@ -1618,6 +1642,23 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_number_search_separates_issues_from_merge_requests() {
+        let (_, items) = fixture();
+        let forge = Some(perch_core::ForgeKind::GitLab);
+        let pr = items
+            .iter()
+            .find(|item| item.pull_request().is_some())
+            .unwrap();
+        let n = pr.pull_request().unwrap().number;
+        assert!(SearchTerms::new(&format!("!{n}")).matches_item(pr, forge, None));
+        assert!(!SearchTerms::new(&format!("#{n}")).matches_item(pr, forge, None));
+        let issue = items.iter().find(|item| item.issue().is_some()).unwrap();
+        let n = issue.issue().unwrap().number;
+        assert!(SearchTerms::new(&format!("#{n}")).matches_item(issue, forge, None));
+        assert!(!SearchTerms::new(&format!("!{n}")).matches_item(issue, forge, None));
+    }
+
+    #[test]
     fn item_search_matches_number_titles_branch_and_repository() {
         let (_, mut items) = fixture();
         items[0].name = Some("the fence one".into());
@@ -1641,11 +1682,11 @@ mod tests {
             filters.worktrees.view = view;
             filters.query = "  MANIFEST\t#57 ONE criccomini/  ".into();
             assert_eq!(
-                ids(&local_items(&items, &filters, &|_| false)),
+                ids(&local_items(&items, &filters, &|_| false, &|_| None)),
                 ["pr-wanted"]
             );
             filters.query = "manifest issue-42".into();
-            assert!(local_items(&items, &filters, &|_| false).is_empty());
+            assert!(local_items(&items, &filters, &|_| false, &|_| None).is_empty());
         }
     }
 
@@ -1673,7 +1714,7 @@ mod tests {
             hit(42, "Ingestion RFC"),
         ];
         let numbers = |query| {
-            search_hits(&hits, query)
+            search_hits(&hits, query, |_| None)
                 .into_iter()
                 .map(|hit| hit.number)
                 .collect::<Vec<_>>()
@@ -1682,7 +1723,7 @@ mod tests {
         assert_eq!(numbers("  geST\tRFC  "), [57, 42]);
         assert_eq!(numbers("slatedb #57 rfc"), [57]);
         assert!(numbers("rfc missing").is_empty());
-        assert_eq!(search_hits(&hits, " \t"), hits);
+        assert_eq!(search_hits(&hits, " \t", |_| None), hits);
     }
 
     #[test]
@@ -1777,6 +1818,12 @@ mod tests {
         assert!(work_allowed(&mine, Some(&reader)));
         assert!(may_push_pull(&mine, Some(&reader), None));
         assert!(readers_own_code(&mine, Some(&reader)));
+        let mut deleted = mine.clone();
+        if let Some(ItemSubject::PullRequest(pr)) = &mut deleted.subject {
+            pr.head_sha.clear();
+            pr.head_repo = None;
+        }
+        assert!(!may_push_pull(&deleted, Some(&reader), None));
         assert!(!readers_own_code(
             &pull(Some(own), "a", "a/project"),
             Some(&reader)
@@ -2122,14 +2169,14 @@ mod tests {
             browse_repository_options(&declared, &items, &[]),
             [opts[1].clone(), opts[0].clone()]
         );
-        assert!(full_reference(&items[1]).starts_with("ghe.example/owner/repo"));
+        assert!(full_reference(&items[1], None).starts_with("ghe.example/owner/repo"));
         for (selection, id) in [
             ("github.com/OWNER/Repo", "one"),
             ("owner/repo", "one"),
             ("ghe.example/owner/repo", "two"),
         ] {
             let filters = ItemFilters::parse(&format!("repository={selection}")).unwrap();
-            let ids: Vec<String> = worktree_items(&items, &filters, &|_| false)
+            let ids: Vec<String> = worktree_items(&items, &filters, &|_| false, &|_| None)
                 .into_iter()
                 .map(|r| r.id)
                 .collect();
@@ -2146,11 +2193,17 @@ mod tests {
     #[test]
     fn the_second_line_always_names_the_repository_and_pr_head_branch() {
         let (_, items) = fixture();
-        assert_eq!(full_reference(&items[0]), "criccomini/perch #57 · fence");
-        assert_eq!(full_reference(&items[1]), "criccomini/perch #58 · spans");
-        assert_eq!(full_reference(&items[3]), "criccomini/perch #42");
         assert_eq!(
-            full_reference(&items[5]),
+            full_reference(&items[0], None),
+            "criccomini/perch #57 · fence"
+        );
+        assert_eq!(
+            full_reference(&items[1], None),
+            "criccomini/perch #58 · spans"
+        );
+        assert_eq!(full_reference(&items[3], None), "criccomini/perch #42");
+        assert_eq!(
+            full_reference(&items[5], None),
             "criccomini/perch · perch/issue-42"
         );
     }

@@ -179,6 +179,7 @@ impl PullPayload {
                 .requested_reviewers
                 .into_iter()
                 .map(|u| Reviewer {
+                    bitbucket_account: None,
                     login: u.login,
                     avatar_url: u.avatar_url,
                 })
@@ -1187,6 +1188,7 @@ mod tests {
         assert_eq!(
             pr.requested_reviewers,
             vec![Reviewer {
+                bitbucket_account: None,
                 login: "chris".into(),
                 avatar_url: "https://avatars/3".into()
             }]

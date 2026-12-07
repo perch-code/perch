@@ -390,9 +390,12 @@ pub fn unread_dot(unread: impl Fn() -> bool + 'static) -> impl IntoView {
 
 /// "#2085", or nothing: the reference a byline carries is the number
 /// when the row has one.
-pub fn reference(number: Option<u64>) -> String {
-    number
-        .map(|number| format!("#{number}"))
+pub fn reference(
+    subject: Option<(perch_core::ItemKind, u64)>,
+    forge: Option<perch_core::ForgeKind>,
+) -> String {
+    subject
+        .map(|(kind, number)| kind.reference(forge, number))
         .unwrap_or_default()
 }
 
@@ -403,10 +406,18 @@ const CHIP_GLYPH: f64 = 12.0;
 /// status line draws: the checks, then an eye for the review. Green is
 /// well, yellow is waiting, red blocks; the words are under the pointer.
 /// Nothing on a row with neither.
-pub fn chips(checks: Option<CheckStatus>, review: Option<ReviewDecision>) -> impl IntoView {
+pub fn chips(
+    checks: Option<CheckStatus>,
+    review: Option<ReviewDecision>,
+    forge: Option<perch_core::ForgeKind>,
+) -> impl IntoView {
     if checks.is_none() && review.is_none() {
         return Empty::new().into_any();
     }
+    let checks_name = forge
+        .unwrap_or_else(perch_core::ForgeKind::local)
+        .checks_label()
+        .to_lowercase();
     let glyph = |icon: SidebarIcon, ink: fn() -> Color, says: &str| {
         tip(
             sidebar_glyph(icon, ink)
@@ -424,11 +435,21 @@ pub fn chips(checks: Option<CheckStatus>, review: Option<ReviewDecision>) -> imp
     };
     Stack::horizontal((
         match checks {
-            Some(CheckStatus::Success) => glyph(SidebarIcon::Check, theme::open, "checks passed"),
-            Some(CheckStatus::Failure) => glyph(SidebarIcon::Close, theme::closed, "checks failed"),
-            Some(CheckStatus::Pending) => {
-                glyph(SidebarIcon::Refresh, theme::draft_yellow, "checks running")
-            }
+            Some(CheckStatus::Success) => glyph(
+                SidebarIcon::Check,
+                theme::open,
+                &format!("{checks_name} passed"),
+            ),
+            Some(CheckStatus::Failure) => glyph(
+                SidebarIcon::Close,
+                theme::closed,
+                &format!("{checks_name} failed"),
+            ),
+            Some(CheckStatus::Pending) => glyph(
+                SidebarIcon::Refresh,
+                theme::draft_yellow,
+                &format!("{checks_name} running"),
+            ),
             None => Empty::new().into_any(),
         },
         match review {
@@ -529,8 +550,11 @@ mod tests {
 
     #[test]
     fn the_reference_is_the_number_or_nothing() {
-        assert_eq!(reference(Some(2085)), "#2085");
-        assert_eq!(reference(None), "");
+        assert_eq!(
+            reference(Some((perch_core::ItemKind::PullRequest, 2085)), None),
+            "#2085"
+        );
+        assert_eq!(reference(None, None), "");
     }
 
     #[test]
@@ -564,6 +588,7 @@ mod tests {
             Stack::horizontal((chips(
                 Some(CheckStatus::Success),
                 Some(ReviewDecision::Approved),
+                None,
             ),))
             .style(|s| s.pointer_events_none()),
         )

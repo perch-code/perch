@@ -100,10 +100,13 @@ impl Target {
     }
 
     /// Short header label shown while loading (e.g. `slatedb/slatedb #2245`).
-    pub fn header_label(&self) -> String {
+    pub fn header_label(&self, forge: Option<perch_core::ForgeKind>) -> String {
         let repo = self.repo().display_name();
         match self {
-            Target::ChangeRequest { number, .. } => format!("{repo} !{number}"),
+            Target::ChangeRequest { number, .. } => format!(
+                "{repo} {}",
+                perch_core::ItemKind::PullRequest.reference(forge, *number)
+            ),
             Target::Subject { number, .. } | Target::Discussion { number, .. } => {
                 format!("{repo} #{number}")
             }
@@ -427,6 +430,8 @@ pub enum Preview {
         focus_end: Option<usize>,
         lines: Vec<String>,
         total_lines: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
         binary: bool,
     },
 }
@@ -609,20 +614,33 @@ mod tests {
             number: 2245,
         };
         assert_eq!(gh.cache_key(), "subject:github.com/slatedb/slatedb#2245");
-        assert_eq!(gh.header_label(), "SlateDB/SlateDB #2245");
+        assert_eq!(
+            gh.header_label(Some(perch_core::ForgeKind::GitHub)),
+            "SlateDB/SlateDB #2245"
+        );
 
         let gl = Target::ChangeRequest {
             repo: RepoKey::new("GitLab.Example.Com", "Org/Sub/App").unwrap(),
             number: 42,
         };
         assert_eq!(gl.cache_key(), "change:gitlab.example.com/org/sub/app!42");
-        assert_eq!(gl.header_label(), "gitlab.example.com/Org/Sub/App !42");
+        assert_eq!(
+            gl.header_label(Some(perch_core::ForgeKind::GitLab)),
+            "gitlab.example.com/Org/Sub/App !42"
+        );
+
+        for kind in [
+            perch_core::ForgeKind::BitbucketCloud,
+            perch_core::ForgeKind::BitbucketDataCenter,
+        ] {
+            assert!(gl.header_label(Some(kind)).ends_with(" #42"));
+        }
 
         let repo_root = Target::Repository {
             repo: RepoKey::github("Octo/Perch").unwrap(),
         };
         assert_eq!(repo_root.cache_key(), "repo:github.com/octo/perch");
-        assert_eq!(repo_root.header_label(), "Octo/Perch");
+        assert_eq!(repo_root.header_label(None), "Octo/Perch");
 
         let encoded = serde_json::to_string(&gh).unwrap();
         assert_eq!(serde_json::from_str::<Target>(&encoded).unwrap(), gh);

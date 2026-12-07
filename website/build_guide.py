@@ -22,9 +22,9 @@ GUIDE = WEBSITE / "guide"
 TEMPLATES = WEBSITE / "templates"
 PUBLIC_ORIGIN = "https://perch.chat"
 HOME_TITLE = "Perch — Review pull requests and merge requests with coding agents"
-HOME_DESCRIPTION = "Review changes on GitHub and GitLab, explore the code, and work with coding agents in one native app for macOS and Linux. Bitbucket support is experimental."
+HOME_DESCRIPTION = "Review changes on GitHub, GitLab, and Bitbucket, explore the code, and work with coding agents in one native app for macOS and Linux."
 HOME_CARD_TITLE = "Agent PRs suck."
-HOME_CARD_DESCRIPTION = "Review GitHub pull requests and GitLab merge requests with your team and coding agents. Try experimental Bitbucket support."
+HOME_CARD_DESCRIPTION = "Review GitHub and Bitbucket pull requests or GitLab merge requests with your team and coding agents."
 GUIDE_TITLE = "The Perch Field Guide"
 DOC_ANCHOR = re.compile(r'^<a id="([a-z0-9_-]+)"></a>$', re.MULTILINE)
 

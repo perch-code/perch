@@ -74,9 +74,9 @@ fn face(state: ReviewState) -> (SubjectState, String) {
     let commented = !state.composer_draft.with(|d| d.trim().is_empty());
     if state.issue.with(Option::is_none) {
         let label = if commented {
-            "Close with comment"
+            state.presentation().close_with_comment_label()
         } else {
-            "Close pull request"
+            state.presentation().close_change_label()
         };
         return (SubjectState::PrClosed, label.to_string());
     }
@@ -447,8 +447,8 @@ fn reasons(app: AppState, state: ReviewState) -> impl IntoView {
             row(
                 || true,
                 SubjectState::PrClosed,
-                "Close pull request",
-                "Close without merging",
+                state.presentation().close_change_label(),
+                state.presentation().close_without_merging_label(),
                 false,
                 move || close(state),
             )
@@ -679,18 +679,20 @@ fn duplicate_row(
     pick: Rc<dyn Fn(usize)>,
 ) -> impl IntoView {
     let number = hit.reference.number;
-    Container::new(Container::new(mention::reference_row(hit)).style(move |s| {
-        let s = s
-            .size_full()
-            .items_center()
-            .padding_horiz(8.0)
-            .border_radius(crate::ui::menu::ROW_RADIUS);
-        if selected.get() == index {
-            s.background(theme::menu_hover())
-        } else {
-            s.hover(|s| s.background(theme::menu_pointed()))
-        }
-    }))
+    Container::new(
+        Container::new(mention::reference_row(hit, None)).style(move |s| {
+            let s = s
+                .size_full()
+                .items_center()
+                .padding_horiz(8.0)
+                .border_radius(crate::ui::menu::ROW_RADIUS);
+            if selected.get() == index {
+                s.background(theme::menu_hover())
+            } else {
+                s.hover(|s| s.background(theme::menu_pointed()))
+            }
+        }),
+    )
     .on_event_stop(el::Click, move |_, _| pick(index))
     .debug_name(format!("close-duplicate-row:{number}"))
     .style(|s| {

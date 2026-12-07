@@ -134,8 +134,17 @@ pub struct Reference {
 
 impl Reference {
     /// `owner/name#7`, as a reference is written.
-    pub fn slug(&self) -> String {
-        format!("{}#{}", self.repo.display_name(), self.number)
+    pub fn slug(&self, forge: Option<crate::ForgeKind>) -> String {
+        let kind = if self.pull {
+            crate::ItemKind::PullRequest
+        } else {
+            crate::ItemKind::Issue
+        };
+        format!(
+            "{}{}",
+            self.repo.display_name(),
+            kind.reference(forge, self.number)
+        )
     }
 }
 /// Whether two stamps are one thing as GitHub records it. A merge's

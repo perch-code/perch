@@ -433,7 +433,7 @@ fn sync_history(page: &Page, identity: &RepoKey) -> Row {
         row_name(identity, "sync-history"),
         "Sync repository history",
         || {
-            "Keep issues, pull requests and their discussions available for agents to search."
+            "Keep issues, pull or merge requests and their discussions available for agents to search."
                 .into()
         },
         switch(
@@ -459,7 +459,7 @@ fn lsp_trust(page: &Page, identity: &RepoKey) -> Row {
         row_name(identity, "lsp-trust"),
         "Start language servers without asking",
         || {
-            "rust-analyzer and jdtls start on every item here, anyone's pull request \
+            "rust-analyzer and jdtls start on every item here, anyone's pull or merge request \
              included. They run the checkout's build scripts as you."
                 .to_string()
         },
@@ -774,7 +774,7 @@ fn add_on_host(page: &Page, host: String) -> Row {
         title,
         move || {
             format!(
-                "Enter a repository URL or GitHub owner/name to clone into {} on {said}. Use account:path to choose a configured forge account, or enter an existing checkout’s folder.",
+                "Enter a repository URL or owner/name to clone into {} on {said}. Use account:path to choose a configured forge account, or enter an existing checkout’s folder.",
                 clone_root_of(&where_to)
             )
         },

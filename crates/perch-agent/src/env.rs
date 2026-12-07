@@ -62,12 +62,13 @@ fn hard_scrubbed(name: &str, custom: &[String]) -> bool {
 }
 
 fn cache_slot(config: &AgentEnvConfig) -> CacheSlot {
-    let mut entries = CACHE.lock().unwrap();
+    let mut entries = CACHE.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(index) = entries.iter().position(|(key, _)| key == config) {
-        let entry = entries.remove(index).unwrap();
-        let slot = entry.1.clone();
-        entries.push_back(entry);
-        return slot;
+        if let Some(entry) = entries.remove(index) {
+            let slot = entry.1.clone();
+            entries.push_back(entry);
+            return slot;
+        }
     }
     let slot = CacheSlot::default();
     if entries.len() == 64 {
@@ -312,7 +313,9 @@ pub fn credential_matches<'a>(
 }
 
 fn remember_secret(name: &str, value: &str) {
-    let mut history = SECRET_HISTORY.lock().unwrap();
+    let mut history = SECRET_HISTORY
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     for secret in credential_values(value, is_sensitive_env(name)) {
         if let Some(index) = history.iter().position(|previous| previous == secret) {
             history.remove(index);
@@ -326,7 +329,12 @@ fn remember_secret(name: &str, value: &str) {
 /// Values actually produced by gateway helpers, including previous rotations.
 /// Reading this bounded history never executes a command.
 pub fn recent_env_command_secrets() -> Vec<String> {
-    SECRET_HISTORY.lock().unwrap().iter().cloned().collect()
+    SECRET_HISTORY
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .cloned()
+        .collect()
 }
 
 struct HelperGroup(Option<u32>);

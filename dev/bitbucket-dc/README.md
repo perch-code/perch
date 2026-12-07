@@ -36,10 +36,10 @@ forge = "local-dc"
 path = "PERCH/demo"
 ```
 
-Run the adapter smoke test from the repository root.
+Run the adapter conformance test from the repository root. Each run creates scratch branches, a fork with a minimum-approval merge check, and pull requests for testing writes. The seed provisions a second account to review those pull requests.
 
 ```sh
-cargo test -p perch-forge-bitbucket --test live_local dc_reads -- --ignored
+cargo test -p perch-forge-bitbucket --test live_local dc_reads_and_writes -- --ignored
 ```
 
 ## Lifetime and storage
