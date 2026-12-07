@@ -1088,18 +1088,20 @@ pub fn accept(state: ReviewState, open_file: &OpenFile, index: usize) {
         .active
         .with_untracked(|a| a.as_deref() == Some(path.as_str()));
     close(state, on_files && on_screen);
-    state.one_move(|| {
-        if !on_files {
-            state.show_tab(ItemTab::Code);
-        }
-        match line {
-            Some(line) => {
-                state.navigate_to(&path, line.max(1) - 1, column.map_or(0, |c| c.max(1) - 1))
+    if !on_files || line.is_some() || !on_screen {
+        state.one_move(|| {
+            if !on_files {
+                state.show_tab(ItemTab::Code);
             }
-            None if on_screen => {}
-            None => open_file(&path),
-        }
-    });
+            match line {
+                Some(line) => {
+                    state.navigate_to(&path, line.max(1) - 1, column.map_or(0, |c| c.max(1) - 1))
+                }
+                None if on_screen => {}
+                None => open_file(&path),
+            }
+        });
+    }
 }
 
 /// The palette's keys, from the window while it is up: Escape, Enter,
@@ -2284,6 +2286,75 @@ mod window {
             "shown in the tree"
         );
         assert_eq!(state.recent(), ["src/lib/config.rs", "src/x.rs"]);
+    }
+
+    #[test]
+    fn opening_a_file_from_an_inline_draft_stays_on_code() {
+        let (mut harness, state) = harness();
+        let config = "src/lib/config.rs";
+        state.open_tab(config);
+        state.finish_load(
+            config,
+            Arc::new(crate::backend::build_loaded_file(
+                config.into(),
+                "struct Config;\n".into(),
+                "struct Config;\n".into(),
+                None,
+                false,
+                perch_git::Scope::Branch,
+                String::new(),
+            )),
+        );
+        state.open_tab("src/x.rs");
+        let file = state.active_file().unwrap();
+        let anchor = state.anchor_on(&file, perch_core::Side::Right, 1, 1);
+        state.composer_autofocus.set(true);
+        state.open_composer_with(
+            None,
+            anchor,
+            String::new(),
+            crate::review::model::Destination::GitHub,
+            None,
+        );
+        settle(&mut harness);
+        assert!(state.composer_in_code());
+        typed(&mut harness, "why?");
+        assert_eq!(state.composer_draft.get(), "why?");
+
+        cmd_p(&mut harness);
+        typed(&mut harness, "config.rs");
+        assert_eq!(listed(state), [(config.to_string(), Some(Section::Recent))]);
+        press(&mut harness, Code::Enter, NamedKey::Enter);
+        assert!(!state.go_to.open.get());
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        assert_eq!(state.active_file().unwrap().path, config);
+        assert!(!state.composer_focused.get());
+        let left = state.history.with(|h| h.clone()).back(None).map(|p| p.spot);
+        assert_eq!(
+            left,
+            Some(crate::review::model::Spot::Line {
+                path: "src/x.rs".into(),
+                line: 0,
+            })
+        );
+
+        // Returning via Cmd-P restores the inline draft.
+        cmd_p(&mut harness);
+        typed(&mut harness, "x.rs");
+        press(&mut harness, Code::Enter, NamedKey::Enter);
+        assert!(state.composer_in_code());
+        assert_eq!(state.composer_draft.get(), "why?");
+
+        // Opening another file via Cmd-P from Conversation while the draft
+        // belongs to src/x.rs also lands on Code, not back on Conversation.
+        state.show_tab(ItemTab::Conversation);
+        settle(&mut harness);
+        cmd_p(&mut harness);
+        typed(&mut harness, "config.rs");
+        press(&mut harness, Code::Enter, NamedKey::Enter);
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        assert_eq!(state.active_file().unwrap().path, config);
+        assert_eq!(state.composer_draft.get(), "why?");
     }
 
     /// With Go to File on another key, that key puts the palette up and

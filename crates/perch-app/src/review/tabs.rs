@@ -196,8 +196,6 @@ fn on_disk(state: ReviewState, path: &str) -> String {
 /// rather than one for each write. Its content is asked for when it is
 /// not here. Nothing for the file already showing: opening it again
 /// would rebuild the editor, which flickered and lost the scroll a beat.
-/// A tab names the file the reader wants, as a link does, so Code stays
-/// over a composer drawn in the file it leaves.
 fn show_file(state: ReviewState, backend: &Backend, path: &str) {
     let showing = state.tab.get_untracked() == ItemTab::Code
         && state.active.with_untracked(|a| a.as_deref() == Some(path));
@@ -207,7 +205,7 @@ fn show_file(state: ReviewState, backend: &Backend, path: &str) {
     let load = floem::reactive::Effect::batch(|| {
         state.one_move(|| {
             state.show_tab(ItemTab::Code);
-            state.open_for_jump(|| state.open_tab(path))
+            state.open_tab(path)
         })
     });
     if load {

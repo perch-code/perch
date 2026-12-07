@@ -1166,4 +1166,53 @@ mod tests {
         click(&mut harness, filter_center());
         assert!(!state.changed_only.get());
     }
+
+    /// Clicking another file in the tree while an inline comment draft is
+    /// open keeps Code active and leaves the draft waiting in its own file.
+    #[test]
+    fn clicking_a_file_in_the_tree_beside_an_inline_draft_stays_on_code() {
+        let (mut harness, state) = app_harness();
+        state.open_tab("src/a.rs");
+        state.finish_load(
+            "src/a.rs",
+            Arc::new(crate::backend::build_loaded_file(
+                "src/a.rs".into(),
+                "fn a() {}\n".into(),
+                "fn a() {}\n".into(),
+                Some(ChangeStatus::Modified),
+                false,
+                perch_git::Scope::Branch,
+                String::new(),
+            )),
+        );
+        let anchor = perch_core::Anchor {
+            path: "src/a.rs".into(),
+            start_line: 1,
+            line: 1,
+            side: perch_core::Side::Right,
+            commit_sha: "h".into(),
+        };
+        let choice = (
+            perch_agent::Backend::ClaudeCode,
+            "sonnet".to_string(),
+            perch_agent::Effort::Medium,
+        );
+        state.open_composer(None, Some(anchor), "why?".into(), choice);
+        harness.rebuild();
+        harness.paint();
+        assert!(state.composer_in_code());
+
+        // Row 0 is `src`, row 1 is `src/a.rs`, row 2 is `src/b.rs`.
+        click(&mut harness, name_center(2));
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        assert_eq!(state.active.get().as_deref(), Some("src/b.rs"));
+        assert!(!state.composer_in_code());
+        assert_eq!(state.composer_draft.get(), "why?");
+
+        click(&mut harness, name_center(1));
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        assert_eq!(state.active.get().as_deref(), Some("src/a.rs"));
+        assert!(state.composer_in_code());
+        assert_eq!(state.composer_draft.get(), "why?");
+    }
 }

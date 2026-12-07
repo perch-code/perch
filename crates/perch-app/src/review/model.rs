@@ -1714,8 +1714,8 @@ pub struct ReviewState {
     /// A file to open with no line to go to, as a link that names only the
     /// file opens it. Taken by the same view as `pending_jump`.
     pub pending_open: RwSignal<Option<String>>,
-    /// Whether the file being opened is a jump's or a link's, which name
-    /// a place in the code: see `open_for_jump`.
+    /// Whether the file being opened is a jump's, a link's, or Back/Forward's,
+    /// which already managed navigation history: see `open_for_jump`.
     opening_for_jump: RwSignal<bool>,
     /// What rust-analyzer's workspace search made of each name written in
     /// a comment or an answer, by the name as written, for the item's life.
@@ -3926,6 +3926,10 @@ impl ReviewState {
 
     /// Focus a tab, opening one if the file is not already open.
     ///
+    /// Code stays up over a composer drawn in the file it leaves; the
+    /// composer waits in its file and is drawn there again when the reader
+    /// comes back to it.
+    ///
     /// Returns true when the caller should ask the backend to load the file.
     pub fn open_tab(&self, path: &str) -> bool {
         // A jump or a link remembered where it left before it opened the
@@ -3935,7 +3939,6 @@ impl ReviewState {
         {
             self.remember_here();
         }
-        let composer_was_in_code = self.composer_in_code_untracked();
         let already_open = self.tabs.with(|t| t.iter().any(|x| x.path == path));
         if !already_open {
             let mut dropped = None;
@@ -3960,33 +3963,26 @@ impl ReviewState {
         // The tint was another file's, or another caret's.
         self.clear_highlights();
         self.editor_epoch.update(|e| *e += 1);
-        self.keep_composer_in_view(composer_was_in_code);
 
         self.begin_load(path)
     }
 
-    /// The open file changed under an open composer. One that was drawn in
-    /// the code of the file that was open, `was_in_code`, would now be
-    /// hidden, so show Conversation, where new questions and follow-ups
-    /// always have a home. One that was not, a question about the item as
-    /// a whole say, or a card in a file other than the open one, is not
-    /// hidden by the change: the reader chose Files over it, and keeps it.
-    ///
-    /// A jump or a link opening the file is the exception: the reader
-    /// asked for a place in the code, so Code stays, and the composer
-    /// waits in its file, a card again when they come back to it.
+    /// The open file closed under an open composer. One that was drawn in
+    /// the code of the file that closed, `was_in_code`, would now have no
+    /// tab to go back to, so show Conversation, where new questions and
+    /// follow-ups always have a home. One that was not, a question about
+    /// the item as a whole say, or a card in a file other than the closed
+    /// one, is not hidden by the change: the reader chose Code over it,
+    /// and keeps it.
     fn keep_composer_in_view(&self, was_in_code: bool) {
-        if self.opening_for_jump.get_untracked() {
-            return;
-        }
         let hidden = was_in_code && !self.composer_in_code_untracked();
         if hidden && self.tab.get_untracked() != ItemTab::Conversation {
             self.show_tab(ItemTab::Conversation);
         }
     }
 
-    /// Open a file, through `open`, for a jump or a link: Code stays up
-    /// over a composer drawn in the file it leaves.
+    /// Open a file, through `open`, for a jump, link, or Back/Forward,
+    /// without pushing another history step.
     pub fn open_for_jump<R>(&self, open: impl FnOnce() -> R) -> R {
         self.opening_for_jump.set(true);
         let opened = open();
@@ -7328,7 +7324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_composer_moves_to_conversation_when_the_open_file_changes_under_it() {
+    fn an_inline_composer_stays_on_code_when_another_file_opens_and_moves_when_its_tab_closes() {
         use perch_core::Side;
         let state = ReviewState::new();
         state.files.update(|m| {
@@ -7349,28 +7345,30 @@ mod tests {
         );
 
         // Opened on lines of the open file, the composer is a card there
-        // and Files stays visible. Another file opened over it has no card
-        // for it, so Conversation takes over without losing the draft.
+        // and Code stays visible. Opening another file keeps Code up and
+        // leaves the draft waiting in its own file.
         state.show_tab(ItemTab::Code);
         state.open_composer(None, Some(anchor.clone()), "why?".into(), choice.clone());
         assert!(state.composer_in_code());
         assert_eq!(state.tab.get(), ItemTab::Code);
         state.open_tab("src/y.rs");
         assert!(!state.composer_in_code());
-        assert_eq!(state.tab.get(), ItemTab::Conversation);
+        assert_eq!(state.tab.get(), ItemTab::Code);
         assert_eq!(state.composer_draft.get(), "why?");
         state.open_tab("src/x.rs");
         assert!(state.composer_in_code());
-        state.show_tab(ItemTab::Code);
         assert_eq!(state.tab.get(), ItemTab::Code);
 
-        // Closing the composer's file for its neighbour does the same.
+        // Closing the composer's file leaves no tab to return to, so
+        // Conversation takes over without losing the draft.
         state.close_tab("src/x.rs");
         assert_eq!(state.active.get().as_deref(), Some("src/y.rs"));
         assert_eq!(state.tab.get(), ItemTab::Conversation);
         assert_eq!(state.composer_draft.get(), "why?");
 
-        // A follow-up inside a card of the open file likewise.
+        // A follow-up inside a card of the open file behaves the same way:
+        // opening another file stays on Code, closing its tab moves to
+        // Conversation.
         state.close_composer();
         state.open_tab("src/x.rs");
         state.show_tab(ItemTab::Code);
@@ -7384,19 +7382,27 @@ mod tests {
         state.open_composer(
             Some("t".into()),
             Some(anchor),
-            String::new(),
+            "follow up".into(),
             choice.clone(),
         );
         assert!(state.composer_in_code());
         assert_eq!(state.tab.get(), ItemTab::Code);
         state.open_tab("src/y.rs");
+        assert!(!state.composer_in_code());
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        state.open_tab("src/x.rs");
+        assert!(state.composer_in_code());
+        state.close_tab("src/x.rs");
         assert_eq!(state.tab.get(), ItemTab::Conversation);
+        assert_eq!(state.composer_draft.get(), "follow up");
 
-        // Without a composer, changing files leaves Files selected.
+        // Without a composer, changing or closing files leaves Code selected.
         state.close_composer();
         state.open_tab("src/x.rs");
         state.show_tab(ItemTab::Code);
         state.open_tab("src/y.rs");
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        state.close_tab("src/y.rs");
         assert_eq!(state.tab.get(), ItemTab::Code);
     }
 
@@ -7415,8 +7421,8 @@ mod tests {
         );
 
         // A question about the item as a whole opens on Conversation. The
-        // reader who then picks Files and opens a file there was not shown
-        // the composer in the code, so nothing is hidden: Files stays, and
+        // reader who then picks Code and opens a file there was not shown
+        // the composer in the code, so nothing is hidden: Code stays, and
         // the draft with it.
         state.open_composer(None, None, "what does this do?".into(), choice.clone());
         assert_eq!(state.tab.get(), ItemTab::Conversation);
@@ -7433,8 +7439,8 @@ mod tests {
         assert_eq!(state.tab.get(), ItemTab::Code);
 
         // A composer on lines of a file other than the open one is not in
-        // the code either, so opening a third file over it leaves Files
-        // too; opening its own file draws it in the code again.
+        // the code either, so opening or closing other tabs leaves Code up;
+        // opening its own file draws it in the code again.
         state.close_composer();
         state.open_tab("src/x.rs");
         state.show_tab(ItemTab::Code);
@@ -7448,9 +7454,10 @@ mod tests {
         state.open_composer(None, Some(anchor), "why?".into(), choice);
         assert!(state.composer_in_code());
         state.open_tab("src/y.rs");
-        assert_eq!(state.tab.get(), ItemTab::Conversation);
-        state.show_tab(ItemTab::Code);
+        assert_eq!(state.tab.get(), ItemTab::Code);
         state.open_tab("src/z.rs");
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        state.close_tab("src/z.rs");
         assert_eq!(state.tab.get(), ItemTab::Code);
         state.open_tab("src/x.rs");
         assert!(state.composer_in_code());
