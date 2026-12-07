@@ -1123,12 +1123,31 @@ pub fn find_match_bg() -> Color {
 pub fn find_current_bg() -> Color {
     pick(rgb(0xa8ac94), rgb(0x515c6a))
 }
+/// The ticks along the right edge marking every match of the find bar's
+/// query, and the bolder one marking the match the bar is on: warm orange
+/// from the same family as `find_match_bg`, strong enough to read at two
+/// pixels on either canvas and over the scrollbar handle alike.
+pub fn find_tick() -> Color {
+    pick(rgba(0xea5c00, 0x99), rgba(0xf08c3a, 0xb3))
+}
+pub fn find_current_tick() -> Color {
+    pick(rgb(0xb84a00), rgb(0xffb366))
+}
 /// The find bar: how tall it is, how wide its box is, and how far in
 /// from the code's right edge it hangs, as VS Code's, which hangs it
 /// two of its 14px scrollbars in.
 pub const FIND_BAR_HEIGHT: f64 = 33.0;
 pub const FIND_BOX_WIDTH: f64 = 221.0;
 pub const FIND_BAR_INSET: f64 = 28.0;
+/// The strip along the right edge that carries the find ticks: floem's
+/// scrollbar width, so ticks sit centered inside the scrollbar lane
+/// without changing the scrollbar itself.
+pub const FIND_TICKS_WIDTH: f64 = 8.0;
+pub const FIND_TICK_WIDTH: f64 = 6.0;
+pub const FIND_TICK_HEIGHT: f64 = 2.0;
+pub const FIND_CURRENT_TICK_WIDTH: f64 = 8.0;
+pub const FIND_CURRENT_TICK_HEIGHT: f64 = 3.0;
+pub const FIND_TICK_INSET_Y: f64 = 2.0;
 /// Cmd-P's palette: as wide as VS Code's at most, and hung just under the
 /// bar over the item, across the file tabs, as VS Code's is under its
 /// title bar; the room inside its edge, where its list's bar runs; its

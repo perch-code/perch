@@ -484,6 +484,7 @@ fn stacked_view(
         ),
     );
     let live = LiveDoc::of(&editor, doc);
+    let content = live.content;
     let clear_handle = live.handle.clone();
     state.docs.set(Some(LiveDocs {
         epoch,
@@ -594,6 +595,9 @@ fn stacked_view(
         }),
         // Over the gutter and the code both, and over the cards.
         sticky,
+        // Match ticks along the right edge, over sticky too and transparent
+        // to the pointer so the scrollbar underneath stays untouched.
+        find::stacked_ticks(state, doc, content),
     ))
     .on_cleanup(move || clear_docs(state, &clear_handle))
     .style(|s| s.size_full().min_height(0.0).position(Position::Relative))
@@ -1611,6 +1615,7 @@ fn split_view(
     );
     let left_live = LiveDoc::of(&left, left_doc);
     let right_live = LiveDoc::of(&right, right_doc);
+    let right_content = right_live.content;
     let clear_handle = right_live.handle.clone();
     state.docs.set(Some(LiveDocs {
         epoch,
@@ -1914,6 +1919,7 @@ fn split_view(
         ),
         cards,
         sticky,
+        find::split_ticks(state, live_file, left_doc, right_doc, right_content),
     ))
     .on_cleanup(move || clear_docs(state, &clear_handle))
     .style(|s| s.size_full().min_height(0.0).position(Position::Relative))

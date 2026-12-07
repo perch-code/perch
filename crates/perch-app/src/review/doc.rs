@@ -221,6 +221,8 @@ pub struct Doc {
     /// spacer is on, in the order they appear. Built once, so the layer
     /// that draws the cards is not scanning the rows every frame.
     cards: Vec<(CardId, usize)>,
+    /// The first divider row for each fold in `folds`, by fold index.
+    fold_rows: Vec<Option<usize>>,
 }
 
 impl Doc {
@@ -403,13 +405,12 @@ impl Doc {
         )
     }
 
-    /// The byte offset in the text of a byte column of the line on `row`,
-    /// on whichever of the line's rows shows it. A column past the line is
-    /// its end, and one inside a character is the character's start.
-    pub fn offset_at(&self, row: usize, column: usize) -> usize {
+    /// Which row of the line on `row` shows byte `column`: `row` itself on
+    /// an unwrapped line, or the continuation row holding `column` when the
+    /// line wraps. A column past the line lands on its last non-blank row.
+    pub fn row_at(&self, row: usize, column: usize) -> usize {
         let rows = self.line_rows(row);
-        let at = rows
-            .clone()
+        rows.clone()
             .find(|&r| {
                 let piece = self.piece(r);
                 column < piece.from + piece.len
@@ -421,7 +422,14 @@ impl Doc {
                     .rev()
                     .find(|&r| self.piece(r).len > 0)
                     .unwrap_or(rows.start)
-            });
+            })
+    }
+
+    /// The byte offset in the text of a byte column of the line on `row`,
+    /// on whichever of the line's rows shows it. A column past the line is
+    /// its end, and one inside a character is the character's start.
+    pub fn offset_at(&self, row: usize, column: usize) -> usize {
+        let at = self.row_at(row, column);
         let piece = self.piece(at);
         let text = self.line(at);
         let mut into =
@@ -496,6 +504,18 @@ impl Doc {
     /// The row a display line is on. `None` when the line is folded away.
     pub fn row_of_display(&self, display: usize) -> Option<usize> {
         self.display_rows.get(display).copied().flatten()
+    }
+
+    /// The divider rows standing for the fold that hides `display`, when
+    /// `display` is folded away.
+    pub fn divider_span_of_display(&self, display: usize) -> Option<std::ops::Range<usize>> {
+        let i = self.folds.partition_point(|r| r.last < display);
+        let run = self.folds.get(i)?;
+        if display < run.first || display > run.last {
+            return None;
+        }
+        let first = self.fold_rows.get(i).copied().flatten()?;
+        self.divider_span(first)
     }
 
     /// The row of a display line, or of the first line after it that has
@@ -737,6 +757,14 @@ impl Builder {
                 _ => None,
             })
             .collect();
+        let mut fold_rows = vec![None; self.folds.len()];
+        for (row, entry) in self.rows.iter().enumerate() {
+            if let DocRow::Divider { run, .. } = entry {
+                if let Some(slot) = fold_rows.get_mut(*run) {
+                    slot.get_or_insert(row);
+                }
+            }
+        }
         Doc {
             text: self.text,
             rows: self.rows,
@@ -748,6 +776,7 @@ impl Builder {
             display_rows,
             head_rows,
             cards,
+            fold_rows,
         }
     }
 }
@@ -3204,5 +3233,40 @@ mod tests {
             second >= region.new_rows.end,
             "the second divider is in the common suffix"
         );
+    }
+
+    #[test]
+    fn divider_span_of_display_maps_folded_lines_to_their_divider_and_visible_lines_to_none() {
+        let b = two_changes(40);
+        let doc = folded(&b, &Reveals::default());
+        assert_eq!(doc.folds.len(), 1);
+        let run = doc.folds[0];
+        let first_divider = (0..doc.len()).find(|r| doc.run_of(*r).is_some()).unwrap();
+        let expected = doc.divider_span(first_divider).unwrap();
+        assert_eq!(expected.len(), 2, "a 40-line middle run opens both ways");
+
+        // Lines inside the fold map to the divider span; lines outside map to None.
+        assert_eq!(
+            doc.divider_span_of_display(run.first),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            doc.divider_span_of_display((run.first + run.last) / 2),
+            Some(expected.clone())
+        );
+        assert_eq!(doc.divider_span_of_display(run.last), Some(expected));
+        assert_eq!(doc.divider_span_of_display(run.first - 1), None);
+        assert_eq!(doc.divider_span_of_display(run.last + 1), None);
+    }
+
+    #[test]
+    fn row_at_finds_the_wrapped_row_holding_a_column() {
+        let text = "    call(first_argument, second_argument);\n";
+        let doc = build(&DisplayBuffer::plain(text), &[], &[], Some(30));
+        assert_eq!(doc.len(), 2);
+        assert_eq!(doc.row_at(0, 0), 0);
+        assert_eq!(doc.row_at(0, 9), 0);
+        assert_eq!(doc.row_at(0, 25), 1, "second_argument wraps onto row 1");
+        assert_eq!(doc.row_at(0, 100), 1, "past the line lands on its last row");
     }
 }

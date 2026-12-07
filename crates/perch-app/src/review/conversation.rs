@@ -688,7 +688,8 @@ pub fn view(
         }
         open
     });
-    Stack::new((page, find::bar(state, find::Pane::Conversation)))
+    let (ticks, ticks_invalidator) = conversation_find::ticks(state, page_id);
+    Stack::new((page, ticks, find::bar(state, find::Pane::Conversation)))
         .on_event_cont(el::UpdatePhaseLayout, move |cx, _| {
             // First, so the page is back in place before what the find
             // bar or a view laid out here scrolls to.
@@ -716,7 +717,10 @@ pub fn view(
             {
                 page_id.request_focus();
             }
-            conversation_find::laid_out(state)
+            conversation_find::laid_out(state);
+            if state.conversation_find_open.get_untracked() {
+                ticks_invalidator.invalidate();
+            }
         })
         .on_cleanup(move || {
             if state.conversation_page.get_untracked() == Some(page_id) {

@@ -24,11 +24,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use floem::kurbo::Rect;
-use floem::reactive::{Effect, SignalGet, SignalUpdate, SignalWith};
-use floem::ViewId;
+use floem::kurbo::{Point, Rect};
+use floem::reactive::{Effect, SignalGet, SignalTrack, SignalUpdate, SignalWith};
+use floem::{IntoView, ViewId};
 
-use crate::review::find::{self, Match};
+use crate::review::find::{self, Match, TickPositions, TicksInvalidator};
 use crate::review::linked_text;
 use crate::review::model::ReviewState;
 
@@ -291,6 +291,65 @@ pub fn close(state: ReviewState) {
             }
         }
     }
+}
+
+/// Find ticks along Conversation's right edge: each hit placed at its
+/// vertical center inside the scrollable page content.
+pub(crate) fn ticks(state: ReviewState, page_id: ViewId) -> (impl IntoView, TicksInvalidator) {
+    let scroll_content = move || {
+        page_id
+            .is_valid()
+            .then(|| page_id.children().into_iter().next())
+            .flatten()
+            .filter(|id| id.is_valid())
+    };
+    find::ticks_view(
+        move || {
+            state.conversation_find_open.track();
+            state.conversation_find_hits.track();
+            state.conversation_find_current.track();
+        },
+        move || scroll_content().map_or(0.0, |content| content.get_layout_rect_local().height()),
+        move |track_height, content_height| {
+            if !state.conversation_find_open.get_untracked() {
+                return TickPositions::default();
+            }
+            let Some(content) = scroll_content() else {
+                return TickPositions::default();
+            };
+            let total = content_height.max(track_height);
+            if total <= 0.0 {
+                return TickPositions::default();
+            }
+            let origin_y = (content.get_visual_transform() * Point::ZERO).y;
+            let current = state.conversation_find_current.get_untracked();
+            state.conversation_find_hits.with_untracked(|hits| {
+                if hits.is_empty() {
+                    return TickPositions::default();
+                }
+                let mut others = Vec::with_capacity(hits.len());
+                let mut current_pos = None;
+                for (i, hit) in hits.iter().enumerate() {
+                    if !hit.view.is_valid() {
+                        continue;
+                    }
+                    let Some(world) = window_rect(hit) else {
+                        continue;
+                    };
+                    let fraction = ((world.center().y - origin_y) / total).clamp(0.0, 1.0);
+                    if Some(i) == current {
+                        current_pos = Some(fraction);
+                    } else {
+                        others.push(fraction);
+                    }
+                }
+                TickPositions {
+                    others,
+                    current: current_pos,
+                }
+            })
+        },
+    )
 }
 
 /// The bar over the page in a headless window.
@@ -764,5 +823,63 @@ mod tests {
         assert!(named(harness.root_id(), "find-bar").is_some(), "still up");
         assert_eq!(state.conversation_find_hits.with(|h| h.len()), 4);
         assert_eq!(count(&harness), "? of 4");
+    }
+
+    #[test]
+    fn conversation_find_paints_ticks_along_the_right_edge_and_clears_on_escape() {
+        let (mut harness, _, state) = harness();
+        let ticks_id = named(harness.root_id(), "find-ticks").expect("ticks view mounted");
+        assert!(crate::review::find::painted_ticks(ticks_id).is_empty());
+
+        cmd_f(&mut harness);
+        typed(&mut harness, "epoch");
+        // 4 hits: description (top), newest comment (near top), and two lines
+        // in the bottom fenced code block.
+        assert_eq!(state.conversation_find_hits.with(|h| h.len()), 4);
+        let drawn = crate::review::find::painted_ticks(ticks_id);
+        assert!(
+            drawn.len() >= 2,
+            "ticks drawn for hits across the page: {drawn:?}"
+        );
+        let cur = drawn.iter().find(|t| t.current).expect("current tick");
+        let max_other_y = drawn
+            .iter()
+            .filter(|t| !t.current)
+            .map(|t| t.rect.y0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            cur.rect.y0 < max_other_y,
+            "first hit near top, fenced block hit near bottom: {drawn:?}"
+        );
+
+        // Walk to hit 2 (in the bottom fenced block, which scrolls the page).
+        press(
+            &mut harness,
+            Code::Enter,
+            NamedKey::Enter,
+            Modifiers::empty(),
+        );
+        press(
+            &mut harness,
+            Code::Enter,
+            NamedKey::Enter,
+            Modifiers::empty(),
+        );
+        assert_eq!(state.conversation_find_current.get(), Some(2));
+        let walked = crate::review::find::painted_ticks(ticks_id);
+        let walked_cur = walked.iter().find(|t| t.current).unwrap();
+        assert!(
+            walked_cur.rect.y0 > cur.rect.y0,
+            "current tick moved down to the bottom fenced block: {walked:?}"
+        );
+
+        // Escape clears all ticks.
+        press(
+            &mut harness,
+            Code::Escape,
+            NamedKey::Escape,
+            Modifiers::empty(),
+        );
+        assert!(crate::review::find::painted_ticks(ticks_id).is_empty());
     }
 }

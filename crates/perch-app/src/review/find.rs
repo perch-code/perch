@@ -25,12 +25,17 @@
 //! [`conversation_find`]'s. Each [`Pane`] has its bar up or down on its
 //! own.
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use floem::context::PaintCx;
 use floem::event::{Event, EventPropagation, RouteKind};
+use floem::kurbo::Rect;
 use floem::peniko::Brush;
 use floem::prelude::*;
-use floem::reactive::{Effect, Memo, SignalGet, SignalUpdate, SignalWith};
+use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalTrack, SignalUpdate, SignalWith};
 use floem::style::{CursorStyle, Position};
 use floem::views::editor::core::cursor::CursorAffinity;
 use floem::views::editor::core::selection::Selection;
@@ -38,13 +43,14 @@ use floem::views::editor::SelectionColor;
 use floem::views::{
     dyn_container, Container, Decorators, Empty, Label, PlaceholderTextClass, Stack, TextInput,
 };
+use floem::{Renderer, ViewId};
 
 use crate::icons::SidebarIcon;
 use crate::review::cards::{tip, tip_with};
 use crate::review::conversation_find;
 use crate::review::doc::Doc;
 use crate::review::editor::Side;
-use crate::review::model::{Layout, LiveDoc, LiveLayout, ReviewState};
+use crate::review::model::{Layout, LiveDoc, LiveFile, LiveLayout, LoadedFile, ReviewState};
 use crate::review::references;
 use crate::theme;
 use crate::ui::widgets::{clickable, sidebar_glyph};
@@ -989,6 +995,417 @@ fn close_button(state: ReviewState, pane: Pane) -> impl IntoView {
     tip(tile, "Close (Escape)".to_string())
 }
 
+// ---------------------------------------------------------------------
+// Match ticks along the right edge
+// ---------------------------------------------------------------------
+
+/// The vertical positions of find matches along a scrollable pane, as
+/// fractions of its scrollable height in `0.0..=1.0`, with the current
+/// match kept apart so it can be painted bolder on top.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TickPositions {
+    pub others: Vec<f64>,
+    pub current: Option<f64>,
+}
+
+/// Merged vertical pixel spans `(y0, y1)` for the non-current ticks and
+/// the span for the current match if any.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TickLayout {
+    pub others: Vec<(f64, f64)>,
+    pub current: Option<(f64, f64)>,
+}
+
+/// Maps normalized match positions into pixel spans along a strip `height`
+/// tall, coalescing touching or overlapping non-current ticks so dense
+/// clusters paint cleanly without alpha stacking.
+pub(crate) fn layout_ticks(positions: &TickPositions, height: f64) -> TickLayout {
+    if height <= 0.0 || (positions.others.is_empty() && positions.current.is_none()) {
+        return TickLayout::default();
+    }
+    let span = |fraction: f64, tick_h: f64| -> (f64, f64) {
+        let tick_h = tick_h.min(height);
+        let pad = ((height - tick_h) / 2.0).clamp(0.0, theme::FIND_TICK_INSET_Y);
+        let min_y = pad;
+        let max_y = (height - pad - tick_h).max(min_y);
+        let raw = (fraction.clamp(0.0, 1.0) * height - tick_h / 2.0).clamp(min_y, max_y);
+        let y0 = raw.round().clamp(0.0, (height - tick_h).max(0.0));
+        (y0, y0 + tick_h)
+    };
+
+    let mut raw: Vec<(f64, f64)> = positions
+        .others
+        .iter()
+        .copied()
+        .filter(|f| f.is_finite())
+        .map(|f| span(f, theme::FIND_TICK_HEIGHT))
+        .collect();
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut others: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    for (y0, y1) in raw {
+        if let Some(last) = others.last_mut() {
+            if y0 <= last.1 {
+                last.1 = last.1.max(y1);
+                continue;
+            }
+        }
+        others.push((y0, y1));
+    }
+
+    let current = positions
+        .current
+        .filter(|f| f.is_finite())
+        .map(|f| span(f, theme::FIND_CURRENT_TICK_HEIGHT));
+
+    TickLayout { others, current }
+}
+
+/// Match positions in a code document as fractions of `total_height`,
+/// placing each match at the vertical center returned by `row_center` (in
+/// row units).
+pub(crate) fn row_tick_positions(
+    matches: &[Match],
+    current: Option<usize>,
+    line_height: f64,
+    total_height: f64,
+    row_center: impl Fn(Match) -> Option<f64>,
+) -> TickPositions {
+    if matches.is_empty() || line_height <= 0.0 || total_height <= 0.0 {
+        return TickPositions::default();
+    }
+    let mut others = Vec::with_capacity(matches.len());
+    let mut current_pos = None;
+    for (i, &m) in matches.iter().enumerate() {
+        let Some(center) = row_center(m) else {
+            continue;
+        };
+        let fraction = (center * line_height / total_height).clamp(0.0, 1.0);
+        if Some(i) == current {
+            current_pos = Some(fraction);
+        } else {
+            others.push(fraction);
+        }
+    }
+    TickPositions {
+        others,
+        current: current_pos,
+    }
+}
+
+/// Where a match sits in a stacked document, in row units: its wrapped row
+/// when visible, or the center of the divider hiding it when folded.
+fn stacked_row_center(doc: &Doc, m: Match) -> Option<f64> {
+    doc.row_of_display(m.display)
+        .map(|lead| doc.row_at(lead, m.start) as f64 + 0.5)
+        .or_else(|| {
+            doc.divider_span_of_display(m.display)
+                .map(|span| (span.start + span.end) as f64 * 0.5)
+        })
+}
+
+/// Where a match sits in a split view, in row units: a deleted line on the
+/// base document, a head line on the head document (or its fold divider).
+/// Both documents are row-aligned, so both share the right scrollbar's
+/// coordinate space.
+fn split_row_center(file: &LoadedFile, left: &Doc, right: &Doc, m: Match) -> Option<f64> {
+    match file.buffer.row(m.display)? {
+        perch_git::Row::Deleted { base_line } => left
+            .row_of_display(base_line)
+            .map(|lead| left.row_at(lead, m.start) as f64 + 0.5),
+        perch_git::Row::Head { .. } => right
+            .row_of_display(m.display)
+            .map(|lead| right.row_at(lead, m.start) as f64 + 0.5)
+            .or_else(|| {
+                right
+                    .divider_span_of_display(m.display)
+                    .map(|span| (span.start + span.end) as f64 * 0.5)
+            }),
+    }
+}
+
+/// Handle allowing a parent layout listener (such as Conversation's) to
+/// mark the tick strip dirty when cards resize without changing the hit list.
+#[derive(Clone)]
+pub(crate) struct TicksInvalidator {
+    id: ViewId,
+    dirty: Rc<Cell<bool>>,
+}
+
+impl TicksInvalidator {
+    pub(crate) fn invalidate(&self) {
+        self.dirty.set(true);
+        if self.id.is_valid() {
+            self.id.request_paint();
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PaintedTick {
+    pub rect: Rect,
+    pub color: floem::peniko::Color,
+    pub current: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The ticks last painted by each `Ticks` view, keyed by its `ViewId`.
+    static PAINTED_TICKS: std::cell::RefCell<std::collections::HashMap<ViewId, Vec<PaintedTick>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(test)]
+pub(crate) fn painted_ticks(id: ViewId) -> Vec<PaintedTick> {
+    PAINTED_TICKS.with(|t| t.borrow().get(&id).cloned().unwrap_or_default())
+}
+
+/// Overlay view that paints find match ticks along the right edge without
+/// touching the scrollbar's own styling or pointer hit-testing.
+struct Ticks {
+    id: ViewId,
+    content_height: Box<dyn Fn() -> f64>,
+    positions: Box<dyn Fn(f64, f64) -> TickPositions>,
+    dirty: Rc<Cell<bool>>,
+    cached_height: f64,
+    cached_content: f64,
+    cached: TickLayout,
+}
+
+impl View for Ticks {
+    fn id(&self) -> ViewId {
+        self.id
+    }
+
+    fn debug_name(&self) -> Cow<'static, str> {
+        "find-ticks".into()
+    }
+
+    fn paint(&mut self, cx: &mut PaintCx) {
+        let Some(layout) = self.id.get_layout() else {
+            return;
+        };
+        let width = f64::from(layout.size.width);
+        let height = f64::from(layout.size.height);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let content = (self.content_height)();
+        if self.dirty.replace(false)
+            || self.cached_height != height
+            || self.cached_content != content
+        {
+            self.cached_height = height;
+            self.cached_content = content;
+            let positions = (self.positions)(height, content);
+            self.cached = layout_ticks(&positions, height);
+        }
+        if self.cached.others.is_empty() && self.cached.current.is_none() {
+            #[cfg(test)]
+            PAINTED_TICKS.with(|t| {
+                t.borrow_mut().insert(self.id, Vec::new());
+            });
+            return;
+        }
+
+        let other_color = theme::find_tick();
+        let other_w = theme::FIND_TICK_WIDTH.min(width);
+        let other_x0 = ((width - other_w) / 2.0).floor();
+        let other_x1 = other_x0 + other_w;
+
+        #[cfg(test)]
+        let mut drawn = Vec::with_capacity(self.cached.others.len() + 1);
+
+        for &(y0, y1) in &self.cached.others {
+            let rect = Rect::new(other_x0, y0, other_x1, y1);
+            cx.fill(&rect, other_color, 0.0);
+            #[cfg(test)]
+            drawn.push(PaintedTick {
+                rect,
+                color: other_color,
+                current: false,
+            });
+        }
+        if let Some((y0, y1)) = self.cached.current {
+            let current_color = theme::find_current_tick();
+            let cur_w = theme::FIND_CURRENT_TICK_WIDTH.min(width);
+            let cur_x0 = ((width - cur_w) / 2.0).floor();
+            let cur_x1 = cur_x0 + cur_w;
+            let rect = Rect::new(cur_x0, y0, cur_x1, y1);
+            cx.fill(&rect, current_color, 0.0);
+            #[cfg(test)]
+            drawn.push(PaintedTick {
+                rect,
+                color: current_color,
+                current: true,
+            });
+        }
+
+        #[cfg(test)]
+        PAINTED_TICKS.with(|t| {
+            t.borrow_mut().insert(self.id, drawn);
+        });
+    }
+}
+
+/// Builds a right-edge tick strip view that stays clear of pointer events
+/// and repaints whenever `track` or the theme palette changes.
+pub(crate) fn ticks_view(
+    track: impl Fn() + 'static,
+    content_height: impl Fn() -> f64 + 'static,
+    positions: impl Fn(f64, f64) -> TickPositions + 'static,
+) -> (impl IntoView, TicksInvalidator) {
+    let id = ViewId::new();
+    let dirty = Rc::new(Cell::new(true));
+    let invalidator = TicksInvalidator {
+        id,
+        dirty: dirty.clone(),
+    };
+    let dirty_for_effect = dirty.clone();
+    Effect::new(move |before: Option<()>| {
+        track();
+        theme::current_palette();
+        dirty_for_effect.set(true);
+        if before.is_some() && id.is_valid() {
+            id.request_paint();
+        }
+    });
+    let view = Ticks {
+        id,
+        content_height: Box::new(content_height),
+        positions: Box::new(positions),
+        dirty,
+        cached_height: -1.0,
+        cached_content: -1.0,
+        cached: TickLayout::default(),
+    }
+    .on_cleanup(move || {
+        #[cfg(test)]
+        PAINTED_TICKS.with(|t| {
+            t.borrow_mut().remove(&id);
+        });
+    })
+    .style(|s| {
+        s.absolute()
+            .inset_top(0.0)
+            .inset_bottom(0.0)
+            .inset_right(0.0)
+            .width(theme::FIND_TICKS_WIDTH)
+            .pointer_events_none()
+    });
+    (view, invalidator)
+}
+
+/// The editor's scrollable content height: the laid-out height of its
+/// content view, or the document's line count times `line_height` before
+/// the first layout pass finishes.
+fn editor_content_height(
+    content: Option<ViewId>,
+    doc: RwSignal<Arc<Doc>>,
+    line_height: f64,
+) -> f64 {
+    let measured = content
+        .filter(|id| id.is_valid())
+        .map_or(0.0, |id| id.get_layout_rect_local().height());
+    if measured > 0.0 {
+        measured
+    } else {
+        doc.try_with_untracked(|d| {
+            d.map_or(0.0, |d| {
+                let lines = d.len() + usize::from(!d.text.is_empty());
+                lines as f64 * line_height
+            })
+        })
+    }
+}
+
+/// Find ticks over a stacked code editor's right edge.
+pub(crate) fn stacked_ticks(
+    state: ReviewState,
+    doc: RwSignal<Arc<Doc>>,
+    content: Option<ViewId>,
+) -> impl IntoView {
+    let line_height = theme::code_line_height() as f64;
+    let (view, _) = ticks_view(
+        move || {
+            state.find_open.track();
+            state.find_matches.track();
+            state.find_current.track();
+            doc.track();
+        },
+        move || editor_content_height(content, doc, line_height),
+        move |track_height, content_height| {
+            if !state.find_open.get_untracked() {
+                return TickPositions::default();
+            }
+            let total = content_height.max(track_height);
+            let current = state.find_current.get_untracked();
+            state.find_matches.with_untracked(|matches| {
+                doc.try_with_untracked(|d| {
+                    let Some(d) = d else {
+                        return TickPositions::default();
+                    };
+                    row_tick_positions(matches, current, line_height, total, |m| {
+                        stacked_row_center(d, m)
+                    })
+                })
+            })
+        },
+    );
+    view
+}
+
+/// Find ticks over a split diff's shared right edge, combining matches on
+/// both the base and head documents along their aligned rows.
+pub(crate) fn split_ticks(
+    state: ReviewState,
+    live_file: LiveFile,
+    left_doc: RwSignal<Arc<Doc>>,
+    right_doc: RwSignal<Arc<Doc>>,
+    content: Option<ViewId>,
+) -> impl IntoView {
+    let line_height = theme::code_line_height() as f64;
+    let (view, _) = ticks_view(
+        move || {
+            state.find_open.track();
+            state.find_matches.track();
+            state.find_current.track();
+            live_file.track();
+            left_doc.track();
+            right_doc.track();
+        },
+        move || editor_content_height(content, right_doc, line_height),
+        move |track_height, content_height| {
+            if !state.find_open.get_untracked() {
+                return TickPositions::default();
+            }
+            let total = content_height.max(track_height);
+            let current = state.find_current.get_untracked();
+            state.find_matches.with_untracked(|matches| {
+                live_file.try_with_untracked(|file| {
+                    let Some(file) = file else {
+                        return TickPositions::default();
+                    };
+                    left_doc.try_with_untracked(|left| {
+                        let Some(left) = left else {
+                            return TickPositions::default();
+                        };
+                        right_doc.try_with_untracked(|right| {
+                            let Some(right) = right else {
+                                return TickPositions::default();
+                            };
+                            row_tick_positions(matches, current, line_height, total, |m| {
+                                split_row_center(file, left, right, m)
+                            })
+                        })
+                    })
+                })
+            })
+        },
+    );
+    view
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1175,6 +1592,80 @@ mod tests {
             "before the first wraps to the last"
         );
         assert_eq!(nearest(&[], (0, 0), false), None);
+    }
+
+    #[test]
+    fn layout_ticks_maps_positions_and_coalesces_dense_or_unsorted_matches() {
+        assert_eq!(
+            layout_ticks(&TickPositions::default(), 500.0),
+            TickLayout::default()
+        );
+        assert_eq!(
+            layout_ticks(
+                &TickPositions {
+                    others: vec![0.5],
+                    current: Some(0.25),
+                },
+                0.0
+            ),
+            TickLayout::default()
+        );
+
+        // Well-separated matches stay distinct, clamped inside vertical inset.
+        let laid = layout_ticks(
+            &TickPositions {
+                others: vec![0.99, 0.0, 0.5],
+                current: Some(0.25),
+            },
+            400.0,
+        );
+        assert_eq!(laid.others.len(), 3, "sorted and separated");
+        assert!(laid.others[0].0 >= theme::FIND_TICK_INSET_Y);
+        assert!(laid.others[2].1 <= 400.0 - theme::FIND_TICK_INSET_Y);
+        assert!(laid.others[0].1 < laid.others[1].0);
+        assert!(laid.others[1].1 < laid.others[2].0);
+        let cur = laid.current.expect("current tick");
+        assert_eq!(cur.1 - cur.0, theme::FIND_CURRENT_TICK_HEIGHT);
+        assert!((cur.0 - 98.5).abs() <= 1.0);
+
+        // Dense overlapping matches coalesce into one clean contiguous band.
+        let dense = TickPositions {
+            others: (0..200).map(|i| 0.2 + i as f64 * 0.0005).collect(),
+            current: Some(0.25),
+        };
+        let laid = layout_ticks(&dense, 400.0);
+        assert_eq!(
+            laid.others.len(),
+            1,
+            "overlapping cluster merges into one band: {:?}",
+            laid.others
+        );
+        assert!(laid.others[0].1 - laid.others[0].0 > theme::FIND_TICK_HEIGHT);
+        assert!(laid.current.is_some());
+
+        // Tiny strip height never panics or exceeds bounds.
+        let tiny = layout_ticks(
+            &TickPositions {
+                others: vec![0.0, 0.5, 1.0],
+                current: Some(1.0),
+            },
+            1.5,
+        );
+        for (y0, y1) in tiny.others.into_iter().chain(tiny.current) {
+            assert!(y0 >= 0.0 && y1 <= 1.5 && y0 <= y1, "{y0}..{y1}");
+        }
+    }
+
+    #[test]
+    fn row_tick_positions_separates_current_and_scales_to_total_height() {
+        let found = vec![m(0, 0, 3), m(5, 0, 3), m(9, 0, 3)];
+        let pos = row_tick_positions(&found, Some(1), 20.0, 200.0, |m| {
+            Some(m.display as f64 + 0.5)
+        });
+        assert_eq!(pos.others.len(), 2);
+        assert!((pos.others[0] - 0.05).abs() < 1e-6);
+        assert!((pos.others[1] - 0.95).abs() < 1e-6);
+        assert!((pos.current.unwrap() - 0.55).abs() < 1e-6);
     }
 }
 
@@ -2115,5 +2606,213 @@ mod window {
         assert!(super::active_live(state).is_none());
         super::go_to(state, m(0, 4, 8));
         super::go_to(state, m(1, 8, 12));
+    }
+
+    fn ticks(harness: &HeadlessHarness) -> (floem::ViewId, Vec<super::PaintedTick>) {
+        let id = named(harness.root_id(), "find-ticks").expect("find-ticks view exists");
+        (id, super::painted_ticks(id))
+    }
+
+    #[test]
+    fn ticks_mark_matches_along_the_right_edge_without_changing_the_scrollbar() {
+        use floem::style::{ScrollbarWidth, StyleProp};
+        use floem::views::scroll::{Handle, Rounded, ShowBarsWhenIdle};
+
+        let mut lines = Vec::new();
+        for i in 0..120 {
+            if matches!(i, 2 | 60 | 115) {
+                lines.push(format!("let target_{i} = needle;\n"));
+            } else {
+                lines.push(format!("let line_{i} = {i};\n"));
+            }
+        }
+        let text: String = lines.concat();
+        let (mut harness, state) = harness_with(&text, &text);
+        let (ticks_id, initial) = ticks(&harness);
+        assert!(initial.is_empty(), "no ticks while find is closed");
+
+        // Open Cmd-F and search for `needle`: 3 matches spread top, middle, bottom.
+        harness.dispatch_event(cmd(Code::KeyF, "f"));
+        harness.rebuild();
+        harness.paint();
+        typed(&mut harness, "needle");
+        harness.paint();
+
+        let (_, drawn) = ticks(&harness);
+        assert_eq!(drawn.len(), 3, "one tick per separated match: {drawn:?}");
+        let cur: Vec<_> = drawn.iter().filter(|t| t.current).collect();
+        let others: Vec<_> = drawn.iter().filter(|t| !t.current).collect();
+        assert_eq!(cur.len(), 1, "one current tick");
+        assert_eq!(others.len(), 2, "two other ticks");
+        assert_eq!(cur[0].color, crate::theme::find_current_tick());
+        assert_eq!(cur[0].rect.width(), crate::theme::FIND_CURRENT_TICK_WIDTH);
+        assert_eq!(cur[0].rect.height(), crate::theme::FIND_CURRENT_TICK_HEIGHT);
+        assert_eq!(others[0].color, crate::theme::find_tick());
+        assert_eq!(others[0].rect.width(), crate::theme::FIND_TICK_WIDTH);
+        assert_eq!(others[0].rect.height(), crate::theme::FIND_TICK_HEIGHT);
+        assert!(
+            cur[0].rect.y0 < others[0].rect.y0 && others[0].rect.y0 < others[1].rect.y0,
+            "top < middle < bottom: {drawn:?}"
+        );
+
+        // The ticks sit along the right edge and leave the scrollbar styling
+        // and pointer hit-testing completely untouched.
+        let editor = named(harness.root_id(), "tinted").unwrap();
+        let editor_box = editor.get_visual_rect_no_clip();
+        let ticks_box = ticks_id.get_visual_rect_no_clip();
+        assert_eq!(ticks_box.x1, editor_box.x1, "flush against right edge");
+        assert_eq!(ticks_box.width(), crate::theme::FIND_TICKS_WIDTH);
+
+        let scroll = named(editor, "Scroll").unwrap();
+        let bar = ScrollbarWidth::default_value().0;
+        let style = harness.get_computed_style(scroll);
+        assert_eq!(style.get(ScrollbarWidth).0, bar);
+        assert_eq!(style.get(ShowBarsWhenIdle), !crate::scrollers::overlaid());
+        assert!(style.apply_class(Handle).get(Rounded));
+        let hit = harness
+            .element_id_at(editor_box.x1 - 1.0, ticks_box.y0 + cur[0].rect.y0 + 1.0)
+            .expect("scrollbar receives pointer events through the tick overlay");
+        assert_eq!(hit.owning_id(), scroll);
+        assert!(!hit.is_view());
+
+        // Enter walks to the middle match and moves the current tick there.
+        let mid_y = others[0].rect.center().y;
+        harness.dispatch_event(enter(Modifiers::empty()));
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(state.find_current.get(), Some(1));
+        let (_, walked) = ticks(&harness);
+        let walked_cur = walked.iter().find(|t| t.current).unwrap();
+        assert!(
+            (walked_cur.rect.center().y - mid_y).abs() <= 1.0,
+            "current tick moved to middle match"
+        );
+
+        // Dark mode updates the tick colors on repaint.
+        crate::theme::set_appearance(crate::theme::Appearance::Dark);
+        harness.rebuild();
+        harness.paint();
+        let (_, dark) = ticks(&harness);
+        let dark_cur = dark.iter().find(|t| t.current).unwrap();
+        let dark_other = dark.iter().find(|t| !t.current).unwrap();
+        assert_eq!(dark_cur.color, crate::theme::find_current_tick());
+        assert_eq!(dark_other.color, crate::theme::find_tick());
+        crate::theme::set_appearance(crate::theme::Appearance::Light);
+
+        // Escape clears all ticks.
+        harness.dispatch_event(escape());
+        harness.rebuild();
+        harness.paint();
+        let (_, after) = ticks(&harness);
+        assert!(after.is_empty(), "ticks cleared on close");
+    }
+
+    #[test]
+    fn dense_matches_coalesce_and_folded_matches_show_at_their_divider() {
+        let context = |from: usize, n: usize| {
+            (from..from + n)
+                .map(|i| format!("line {i} match_token\n"))
+                .collect::<String>()
+        };
+        let head = format!("new top\n{}new bottom\n", context(0, 80));
+        let base = format!("old top\n{}old bottom\n", context(0, 80));
+        let (mut harness, state) = harness_with(&head, &base);
+        assert!(state.folded("src/x.rs"));
+
+        harness.dispatch_event(cmd(Code::KeyF, "f"));
+        harness.rebuild();
+        typed(&mut harness, "line 40");
+        harness.paint();
+        // `line 40` was inside the fold; typing jumped to it and revealed it.
+        let (_, revealed) = ticks(&harness);
+        assert_eq!(revealed.len(), 1);
+        assert!(revealed[0].current);
+
+        // Now test a folded match without jumping to it (switch files back so
+        // `find_current` is None and the fold stays shut).
+        let head2 = format!("new top\n{}new bottom\n", context(0, 80));
+        let base2 = format!("old top\n{}old bottom\n", context(0, 80));
+        state.open_tab("src/folded.rs");
+        state.finish_load(
+            "src/folded.rs",
+            Arc::new(file("src/folded.rs", &head2, &base2)),
+        );
+        harness.rebuild();
+        harness.paint();
+        assert!(state.folded("src/folded.rs"));
+        assert_eq!(state.find_matches.with(|m| m.len()), 1);
+        assert_eq!(state.find_current.get(), None);
+        let (_, folded_ticks) = ticks(&harness);
+        assert_eq!(
+            folded_ticks.len(),
+            1,
+            "match hidden behind a divider still gets a tick at the divider"
+        );
+        assert!(!folded_ticks[0].current);
+
+        // Dense matches across a long unfolded file coalesce cleanly.
+        let dense: String = (0..600)
+            .map(|i| format!("let match_token_{i} = match_token;\n"))
+            .collect();
+        state.open_tab("src/dense.rs");
+        state.finish_load(
+            "src/dense.rs",
+            Arc::new(file("src/dense.rs", &dense, &dense)),
+        );
+        harness.rebuild();
+        state.find_query.set("match_token".into());
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(state.find_matches.with(|m| m.len()), 1200);
+        let (_, dense_ticks) = ticks(&harness);
+        assert!(!dense_ticks.is_empty());
+        assert!(
+            dense_ticks.len() < 100,
+            "1200 dense matches coalesce into far fewer painted bands, got {}",
+            dense_ticks.len()
+        );
+    }
+
+    #[test]
+    fn split_view_ticks_include_deleted_base_and_added_head_matches() {
+        let mut base_lines = Vec::new();
+        let mut head_lines = Vec::new();
+        for i in 0..80 {
+            if i == 5 {
+                base_lines.push("let deleted_only_needle = 1;\n".to_string());
+                // Removed from head.
+            } else if i == 70 {
+                base_lines.push(format!("let keep_{i} = {i};\n"));
+                head_lines.push(format!("let keep_{i} = {i};\n"));
+                head_lines.push("let added_only_needle = 2;\n".to_string());
+            } else {
+                let line = format!("let keep_{i} = {i};\n");
+                base_lines.push(line.clone());
+                head_lines.push(line);
+            }
+        }
+        let (mut harness, state) = harness_with(&head_lines.concat(), &base_lines.concat());
+        state.layout.set(Layout::Split);
+        harness.rebuild();
+        harness.paint();
+
+        harness.dispatch_event(cmd(Code::KeyF, "f"));
+        harness.rebuild();
+        typed(&mut harness, "needle");
+        harness.paint();
+
+        assert_eq!(state.find_matches.with(|m| m.len()), 2);
+        let (_, drawn) = ticks(&harness);
+        assert_eq!(
+            drawn.len(),
+            2,
+            "both base-only deleted and head-only added matches get ticks: {drawn:?}"
+        );
+        let cur = drawn.iter().find(|t| t.current).unwrap();
+        let other = drawn.iter().find(|t| !t.current).unwrap();
+        assert!(
+            cur.rect.y0 < other.rect.y0,
+            "deleted match near top is current, added match near bottom is below it"
+        );
     }
 }
