@@ -799,29 +799,68 @@ impl ItemFilters {
     }
 }
 
-/// Whether the search matches the item. Case-insensitive substring over
-/// the title as shown, the title before any Rename, the number, the
-/// branch, and the repository's `owner/repo`, so a renamed pull request
-/// is found by either name and `#57` finds number 57.
-pub(crate) fn matches_query(item: &Item, query: &str) -> bool {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return true;
+/// Each whitespace-separated term must be a case-insensitive substring
+/// of at least one searchable field, in any order.
+pub(crate) struct SearchTerms(Vec<String>);
+
+impl SearchTerms {
+    pub(crate) fn new(query: &str) -> Self {
+        Self::from_words(query.split_whitespace())
     }
-    let number = item
-        .subject
-        .as_ref()
-        .map(|s| format!("#{}", s.number()))
-        .unwrap_or_default();
-    [
-        item.title(),
-        item.given_title(),
-        number.as_str(),
-        item.branch().unwrap_or(""),
-        item.repo.as_str(),
-    ]
-    .iter()
-    .any(|hay| !hay.is_empty() && hay.to_lowercase().contains(&needle))
+
+    pub(crate) fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(
+            words
+                .into_iter()
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn matches(&self, fields: &[&str]) -> bool {
+        match self.0.as_slice() {
+            [] => true,
+            [term] => fields
+                .iter()
+                .any(|field| !field.is_empty() && field.to_lowercase().contains(term)),
+            terms => {
+                let fields: Vec<_> = fields
+                    .iter()
+                    .filter(|field| !field.is_empty())
+                    .map(|field| field.to_lowercase())
+                    .collect();
+                terms
+                    .iter()
+                    .all(|term| fields.iter().any(|field| field.contains(term)))
+            }
+        }
+    }
+
+    /// Search both names of a renamed item, its number (`#57` finds 57),
+    /// its branch and repository, and the Inbox activity chip if supplied.
+    pub(crate) fn matches_item(&self, item: &Item, extra: Option<&str>) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let number = item
+            .subject
+            .as_ref()
+            .map(|s| format!("#{}", s.number()))
+            .unwrap_or_default();
+        self.matches(&[
+            item.title(),
+            item.given_title(),
+            &number,
+            item.branch().unwrap_or(""),
+            item.repo.as_str(),
+            extra.unwrap_or(""),
+        ])
+    }
 }
 
 fn encode_meta_value(value: &str) -> String {
@@ -872,12 +911,13 @@ fn narrowed_to(
     repo: Option<&RepoKey>,
     filters: &ItemFilters,
     unread: &dyn Fn(&Item) -> bool,
+    terms: &SearchTerms,
 ) -> bool {
     let w = &filters.worktrees;
     repo.is_none_or(|repo| *repo == item.repo)
         && w.state.admits(item.is_closed())
         && (!w.unread_only || unread(item))
-        && matches_query(item, &filters.query)
+        && terms.matches_item(item, None)
 }
 
 /// Worktrees › Worktrees: every worktree on disk under the menu and the
@@ -888,9 +928,10 @@ pub fn worktree_items(
     unread: &dyn Fn(&Item) -> bool,
 ) -> Vec<Item> {
     let repo = filters.repository.as_ref();
+    let terms = SearchTerms::new(&filters.query);
     let rows: Vec<&Item> = items
         .iter()
-        .filter(|item| in_worktrees(item) && narrowed_to(item, repo, filters, unread))
+        .filter(|item| in_worktrees(item) && narrowed_to(item, repo, filters, unread, &terms))
         .collect();
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) =
         rows.into_iter().partition(|item| item.is_pinned());
@@ -921,6 +962,7 @@ pub fn recent_items(
     unread: &dyn Fn(&Item) -> bool,
 ) -> Vec<Item> {
     let repo = filters.repository.as_ref();
+    let terms = SearchTerms::new(&filters.query);
     let (mut pinned, mut rest): (Vec<&Item>, Vec<&Item>) = items
         .iter()
         .filter(|item| item.is_pinned() || opened(item))
@@ -936,7 +978,7 @@ pub fn recent_items(
     pinned
         .into_iter()
         .chain(rest)
-        .filter(|item| narrowed_to(item, repo, filters, unread))
+        .filter(|item| narrowed_to(item, repo, filters, unread, &terms))
         .cloned()
         .collect()
 }
@@ -958,14 +1000,12 @@ pub fn local_items(
 /// A GitHub view's results under the search box, over the title, the
 /// number and the repository, in GitHub's order.
 pub fn search_hits(hits: &[SearchHit], query: &str) -> Vec<SearchHit> {
-    let needle = query.trim().to_lowercase();
+    let terms = SearchTerms::new(query);
+    if terms.is_empty() {
+        return hits.to_vec();
+    }
     hits.iter()
-        .filter(|hit| {
-            needle.is_empty()
-                || hit.title.to_lowercase().contains(&needle)
-                || format!("#{}", hit.number).contains(&needle)
-                || hit.repo.as_str().to_lowercase().contains(&needle)
-        })
+        .filter(|hit| terms.matches(&[&hit.title, &format!("#{}", hit.number), hit.repo.as_str()]))
         .cloned()
         .collect()
 }
@@ -1578,7 +1618,7 @@ mod tests {
     }
 
     #[test]
-    fn search_hits_the_number_titles_branch_and_repository() {
+    fn item_search_matches_number_titles_branch_and_repository() {
         let (_, mut items) = fixture();
         items[0].name = Some("the fence one".into());
         // Recent has every row of the fixture; the worktrees are opened
@@ -1592,6 +1632,57 @@ mod tests {
         assert_eq!(ids(&everything("slatedb")), ["slatedb-pr"]);
         assert_eq!(everything("criccomini/").len(), 6);
         assert!(everything("nothing like this").is_empty());
+
+        for view in [WorktreeView::Worktrees, WorktreeView::Recent] {
+            let mut filters = ItemFilters {
+                tab: SidebarTab::Worktrees,
+                ..Default::default()
+            };
+            filters.worktrees.view = view;
+            filters.query = "  MANIFEST\t#57 ONE criccomini/  ".into();
+            assert_eq!(
+                ids(&local_items(&items, &filters, &|_| false)),
+                ["pr-wanted"]
+            );
+            filters.query = "manifest issue-42".into();
+            assert!(local_items(&items, &filters, &|_| false).is_empty());
+        }
+    }
+
+    #[test]
+    fn browse_search_matches_all_terms_and_keeps_result_order() {
+        let hit = |number, title: &str| SearchHit {
+            kind: ItemKind::Issue,
+            repo: "slatedb/slatedb".parse().unwrap(),
+            number,
+            title: title.into(),
+            state: "open".into(),
+            state_reason: None,
+            draft: false,
+            merged: false,
+            author_login: String::new(),
+            author_avatar_url: String::new(),
+            created_at: None,
+            updated_at: at("2026-09-19T12:00:00Z"),
+            html_url: String::new(),
+        };
+        let hits = [
+            hit(57, "RFC: Standalone SST writing and ingestion"),
+            hit(59, "RFC: Checksums"),
+            hit(60, "Ingestion performance"),
+            hit(42, "Ingestion RFC"),
+        ];
+        let numbers = |query| {
+            search_hits(&hits, query)
+                .into_iter()
+                .map(|hit| hit.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers("rfc in"), [57, 42]);
+        assert_eq!(numbers("  geST\tRFC  "), [57, 42]);
+        assert_eq!(numbers("slatedb #57 rfc"), [57]);
+        assert!(numbers("rfc missing").is_empty());
+        assert_eq!(search_hits(&hits, " \t"), hits);
     }
 
     #[test]

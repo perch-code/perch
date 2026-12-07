@@ -74,6 +74,9 @@ repository page when it has no link to the specific activity.
 ### The sidebar's filter menus
 
 Use the filter beside the search box to choose a view, repository, state, or sort order.
+Each space-separated search term can match part of a field on the same row.
+All terms must match, but order and capitalization don’t matter. In Browse,
+the search box filters only the results loaded so far.
 
 - **Inbox** shows active, snoozed, or done notifications. Filter by unread
   status or reason (review requested, yours, assigned, or mentioned). **Yours**

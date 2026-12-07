@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use perch_core::{AccountIdentity, RepoKey};
 use perch_core::{ActivityEvent, ActivityOutcome, Item, ItemActivity, Reason, RunMode, Thread};
 
-use crate::items::{BrowseView, Direction, InboxFilters};
+use crate::items::{BrowseView, Direction, InboxFilters, SearchTerms};
 
 /// A row of the inbox: a GitHub thread, or what last happened on one of
 /// the reader's worktrees.
@@ -160,8 +160,8 @@ pub fn filter_rows_for(
                             viewer.map_or("", AccountIdentity::login),
                             viewer.is_some(),
                         )
-                        && (crate::items::matches_query(item, &search.text)
-                            || chip(&activity.event).to_lowercase().contains(&search.text))
+                        && (search.text.is_empty()
+                            || search.text.matches_item(item, Some(&chip(&activity.event))))
                 }
             }
         })
@@ -183,7 +183,7 @@ struct Search {
     /// Logins from `author:rohan` and `author:@rohan`, and the reader's
     /// for `author:@me`. A row passes on any one of them.
     authors: Vec<String>,
-    text: String,
+    text: SearchTerms,
 }
 
 impl Search {
@@ -200,7 +200,7 @@ impl Search {
         }
         Self {
             authors,
-            text: text.join(" "),
+            text: SearchTerms::from_words(text),
         }
     }
 
@@ -216,6 +216,24 @@ impl Search {
                     login.starts_with(author)
                 }
             })
+    }
+
+    fn matches_thread_text(&self, thread: &Thread, author: &str) -> bool {
+        if self.text.is_empty() {
+            return true;
+        }
+        let number = thread
+            .number_hint()
+            .map(|number| format!("#{number}"))
+            .unwrap_or_default();
+        self.text.matches(&[
+            &thread.subject.title,
+            thread.repository.key.as_str(),
+            thread.reason.label(),
+            thread.subject.kind.wire(),
+            author,
+            &number,
+        ])
     }
 }
 
@@ -234,7 +252,6 @@ fn admits_thread(
         .as_ref()
         .map(|snapshot| snapshot.author_login.as_str())
         .unwrap_or("");
-    let query = search.text.as_str();
     (!filters.unread_only || thread.unread)
         && involves(filters.whose, thread, viewer)
         && repository.is_none_or(|key| *key == thread.repository.key)
@@ -249,20 +266,7 @@ fn admits_thread(
         })
         && filters.state.admits(closed(thread))
         && search.admits_author(author, viewer_authored(thread, viewer))
-        && (query.is_empty()
-            || thread.subject.title.to_lowercase().contains(query)
-            || thread
-                .repository
-                .key
-                .as_str()
-                .to_lowercase()
-                .contains(query)
-            || thread.reason.label().to_lowercase().contains(query)
-            || thread.subject.kind.wire().to_lowercase().contains(query)
-            || author.to_lowercase().contains(query)
-            || thread
-                .number_hint()
-                .is_some_and(|number| number.to_string().contains(query)))
+        && search.matches_thread_text(thread, author)
 }
 
 /// What a local row's chip says happened: `Claude · Work · 3 files`,
@@ -546,7 +550,7 @@ mod tests {
             thread(
                 "7",
                 "org/one",
-                "Compaction",
+                "RFC: Standalone SST writing and ingestion",
                 SubjectKind::PullRequest,
                 Reason::ReviewRequested,
                 true,
@@ -575,6 +579,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["8"]
         );
+        let ids = |query| {
+            filter(&threads, &InboxFilters::default(), None, None, query)
+                .into_iter()
+                .map(|thread| thread.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("rfc in"), ["7"]);
+        assert_eq!(ids("rfc #7"), ["7"]);
+        assert_eq!(ids("  INGEST\trfc  org/one  requested pullreq 7  "), ["7"]);
+        assert!(ids("rfc manifest").is_empty());
         assert_eq!(
             repository_options(&threads),
             ["org/one", "org/two"].map(|s| s.parse::<RepoKey>().unwrap())
@@ -636,11 +650,16 @@ mod tests {
             .collect::<Vec<_>>()
         };
         assert_eq!(ids("rohan"), ["5", "4"], "a login or a title");
+        assert_eq!(ids("rohan compaction"), ["5"], "a login and a title");
         assert_eq!(ids("author:rohan"), ["5"]);
         assert_eq!(ids("Author:@ROH"), ["5"], "any case, as it is typed");
         assert_eq!(ids("author:rohan author:ada"), ["5", "4"], "either one");
         assert_eq!(ids("author:@me"), ["3"]);
-        assert_eq!(ids("author:reader manifest"), ["3"], "with text");
+        assert_eq!(
+            ids("race author:ada author:reader manifest"),
+            ["3"],
+            "author alternatives are ORed, while both text terms must match"
+        );
         assert_eq!(ids("author:ada compaction"), Vec::<String>::new());
         assert_eq!(ids("author:"), ["5", "4", "3", "2"], "nothing typed yet");
 
@@ -1019,28 +1038,19 @@ mod tests {
             keys(&filter_rows(&rows, &oldest, None, None, ""))[0],
             "item:b"
         );
-        assert_eq!(
+        let search = |query| {
             keys(&filter_rows(
                 &rows,
                 &InboxFilters::default(),
                 None,
                 None,
-                "fix-a"
-            )),
-            ["item:a"],
-            "the search reads the branch"
-        );
-        assert_eq!(
-            keys(&filter_rows(
-                &rows,
-                &InboxFilters::default(),
-                None,
-                None,
-                "failed"
-            )),
-            ["item:b"],
-            "and the chip"
-        );
+                query,
+            ))
+        };
+        assert_eq!(search("fix-a"), ["item:a"], "the search reads the branch");
+        assert_eq!(search("failed"), ["item:b"], "and the chip");
+        assert_eq!(search("  FAIled  FIX-b\tCoDex "), ["item:b"]);
+        assert!(search("failed fix-a").is_empty());
     }
 
     #[test]
