@@ -212,7 +212,7 @@ pub(crate) fn cancel(state: ReviewState, restore_focus: bool) {
 pub(crate) fn close(state: ReviewState, restore_focus: bool) {
     state.review_open.set(false);
     state.review_tab.set(ReviewPopoverTab::YourReview);
-    state.review_agents_expanded.set(false);
+    state.review_agents_expanded.set(None);
     state.review_expanded.set(None);
     state.review_older_shown.set(false);
     state.submit_review_focused.set(false);
@@ -229,16 +229,19 @@ pub(crate) fn close(state: ReviewState, restore_focus: bool) {
 
 fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let submitting = Memo::new(move |_| submit_review::is_shown(state));
+    let reviews_count = Memo::new(move |_| crate::ui::agents::reviews::entries(app, state).len());
     // Revealing a specific agent review (from the Agents dropdown, a toast,
-    // or programmatically) switches to the Agents tab, while still letting
-    // the reader click back to Your review right afterward.
+    // or programmatically) switches to the Agents tab and folds settings,
+    // while still letting the reader click back to Your review right afterward.
     Effect::new(move |was: Option<Option<String>>| {
         let expanded = state.review_expanded.get();
-        if expanded.is_some()
-            && was.as_ref() != Some(&expanded)
-            && state.review_tab.get_untracked() != ReviewPopoverTab::Agents
-        {
-            state.review_tab.set(ReviewPopoverTab::Agents);
+        if expanded.is_some() && was.as_ref() != Some(&expanded) {
+            if state.review_tab.get_untracked() != ReviewPopoverTab::Agents {
+                state.review_tab.set(ReviewPopoverTab::Agents);
+            }
+            if state.review_agents_expanded.get_untracked() != Some(false) {
+                state.review_agents_expanded.set(Some(false));
+            }
         }
         expanded
     });
@@ -288,7 +291,7 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
             close_button,
         ))
         .style(|s| s.items_start().width_full().gap(8.0)),
-        tabs(app, state, submitting),
+        tabs(app, state, submitting, reviews_count),
         // Rebuild the editor when a partial submission confirms its summary.
         dyn_container(
             move || {
@@ -302,10 +305,14 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
                 (true, ReviewPopoverTab::YourReview) => {
                     submit_review::section(app, state, submit_backend.clone()).into_any()
                 }
-                (false, _) | (true, ReviewPopoverTab::Agents) => {
-                    review_launch::agents_section(app, state, agents_backend.clone(), submitting)
-                        .into_any()
-                }
+                (false, _) | (true, ReviewPopoverTab::Agents) => review_launch::agents_section(
+                    app,
+                    state,
+                    agents_backend.clone(),
+                    submitting,
+                    reviews_count,
+                )
+                .into_any(),
             },
         )
         .style(|s| {
@@ -341,12 +348,16 @@ fn popover(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
 /// Top switch between `Your review` and `Agents` on an open pull request.
 /// Each tab carries a quiet live cue—draft count on `Your review`, spinner
 /// or review count on `Agents`—so neither tab hides what the other holds.
-fn tabs(app: AppState, state: ReviewState, submitting: Memo<bool>) -> impl IntoView {
+fn tabs(
+    app: AppState,
+    state: ReviewState,
+    submitting: Memo<bool>,
+    reviews_count: Memo<usize>,
+) -> impl IntoView {
     let drafts_count = Memo::new(move |_| state.drafts().len());
     let agents_active = Memo::new(move |_| {
         review_launch::active_group(app, state).is_some() || review_launch::launching(app, state)
     });
-    let reviews_count = Memo::new(move |_| crate::ui::agents::reviews::entries(app, state).len());
 
     let segment = move |which: ReviewPopoverTab,
                         debug: &'static str,

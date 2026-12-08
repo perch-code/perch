@@ -1189,10 +1189,9 @@ pub struct ReviewState {
     /// Which tab the popover shows on an open pull request (`Your review`
     /// by default; `Agents` when opened from a review run or picked).
     pub review_tab: RwSignal<ReviewPopoverTab>,
-    /// Whether the `Agents` tab shows its launcher settings. On a pull
-    /// request they fold to one line above the reviews; a branch has
-    /// nothing else to show, and always shows them.
-    pub review_agents_expanded: RwSignal<bool>,
+    /// An explicit settings choice for this popover. By default a pull
+    /// request shows settings when its agent review history is empty.
+    pub review_agents_expanded: RwSignal<Option<bool>>,
     /// The agents' review the popover has open to its reviewers and
     /// findings, by its key in the run list (`AgentReviewRunGroup::key`).
     /// Forgotten as the popover shuts.
@@ -1933,7 +1932,7 @@ impl ReviewState {
             review_anchor: RwSignal::new(None),
             review_opener: RwSignal::new(None),
             review_tab: RwSignal::new(ReviewPopoverTab::YourReview),
-            review_agents_expanded: RwSignal::new(false),
+            review_agents_expanded: RwSignal::new(None),
             review_expanded: RwSignal::new(None),
             review_older_shown: RwSignal::new(false),
             agent_output: RwSignal::new(None),
@@ -2212,7 +2211,7 @@ impl ReviewState {
         self.review_open.set(false);
         self.review_opener.set(None);
         self.review_tab.set(ReviewPopoverTab::YourReview);
-        self.review_agents_expanded.set(false);
+        self.review_agents_expanded.set(None);
         self.review_expanded.set(None);
         self.review_older_shown.set(false);
         self.agent_output.set(None);
@@ -2780,7 +2779,7 @@ impl ReviewState {
                     self.submit_review_outcome.set(None);
                     self.review_open.set(false);
                     self.review_tab.set(ReviewPopoverTab::YourReview);
-                    self.review_agents_expanded.set(false);
+                    self.review_agents_expanded.set(None);
                     self.review_expanded.set(None);
                     self.review_older_shown.set(false);
                     self.submit_review_focused.set(false);

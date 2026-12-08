@@ -696,15 +696,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// On a pull request, Review opens on `Your review` with top tabs to
-    /// switch to `Agents` (and its `Settings`) and right back to `Your review`.
+    /// Review opens on `Your review`. With no agent reviews yet, the
+    /// Agents tab opens on settings and Done folds them.
     #[test]
     fn review_opens_from_the_bar_over_the_item() {
+        use crate::ui::agents::test_support::click;
+
         let (mut harness, _, state) = pull_request_harness();
-        let control = rect(&harness, "review-control").center();
-        harness.click(control.x, control.y);
-        harness.rebuild();
-        harness.paint();
+        click(&mut harness, "review-control");
         assert!(state.review_open.get(), "the click did not open it");
         let popover = named(harness.root_id(), "review-popover").unwrap();
         popover_covers_the_item(&harness, popover);
@@ -713,29 +712,27 @@ pub(crate) mod tests {
         assert!(tabs.y1 <= submit.y0, "the tabs are not over the review");
         assert!(named(harness.root_id(), "submit-review-editor").is_some());
 
-        let agents_tab = rect(&harness, "review-popover-tab:agents").center();
-        harness.click(agents_tab.x, agents_tab.y);
-        harness.rebuild();
-        harness.paint();
-        assert!(rect(&harness, "review-agents-summary").width() > 0.0);
-        assert_eq!(rect(&harness, "review-instructions").height(), 0.0);
+        click(&mut harness, "review-popover-tab:agents");
+        assert!(rect(&harness, "review-instructions").height() > 0.0);
+        assert_eq!(rect(&harness, "review-agents-summary").height(), 0.0);
+        assert!(named(harness.root_id(), "\"Done\"").is_some());
         assert!(named(harness.root_id(), "submit-review-editor").is_none());
 
-        let settings = rect(&harness, "review-agents-toggle").center();
-        harness.click(settings.x, settings.y);
-        harness.rebuild();
-        harness.paint();
-        assert!(rect(&harness, "review-instructions").height() > 0.0);
+        click(&mut harness, "review-agents-toggle");
+        assert_eq!(rect(&harness, "review-instructions").height(), 0.0);
+        assert!(rect(&harness, "review-agents-summary").width() > 0.0);
+        assert!(named(harness.root_id(), "\"Settings\"").is_some());
 
-        let your_review_tab = rect(&harness, "review-popover-tab:your-review").center();
-        harness.click(your_review_tab.x, your_review_tab.y);
-        harness.rebuild();
-        harness.paint();
+        click(&mut harness, "review-popover-tab:your-review");
         assert!(named(harness.root_id(), "submit-review-editor").is_some());
-
-        let close = rect(&harness, "review-close").center();
-        harness.click(close.x, close.y);
+        click(&mut harness, "review-popover-tab:agents");
+        assert_eq!(rect(&harness, "review-instructions").height(), 0.0);
+        click(&mut harness, "review-close");
         assert!(!state.review_open.get());
+
+        click(&mut harness, "review-control");
+        click(&mut harness, "review-popover-tab:agents");
+        assert!(rect(&harness, "review-instructions").height() > 0.0);
     }
 
     /// Conversation starts under the bar, with no tabs between; Code's

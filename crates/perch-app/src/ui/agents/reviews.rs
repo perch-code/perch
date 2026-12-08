@@ -394,8 +394,8 @@ fn toggle(review: ReviewState, key: &str) {
     let open = review
         .review_expanded
         .with_untracked(|open| open.as_deref() == Some(key));
-    if !open && review.review_agents_expanded.get_untracked() {
-        review.review_agents_expanded.set(false);
+    if !open && review.review_agents_expanded.get_untracked() != Some(false) {
+        review.review_agents_expanded.set(Some(false));
     }
     review.review_expanded.set((!open).then(|| key.to_string()));
 }
@@ -1255,6 +1255,8 @@ mod tests {
     fn the_popover_lists_the_latest_review_and_the_older_behind_a_count() {
         let (mut harness, _app, state) = popover();
         let agents = rect(&harness, "review-agents-summary");
+        assert!(agents.width() > 0.0);
+        assert!(!shown(&harness, "review-instructions"));
         assert!(shown(&harness, "agent-review:group-3"));
         assert!(
             line_y(&harness, "group-3") > agents.y1,
@@ -1567,12 +1569,57 @@ mod tests {
             state.review_expanded.get().as_deref(),
             Some("attempt:attempt-claude")
         );
+        assert!(!shown(&harness, "review-instructions"));
 
         set_reviews(app, vec![review(2, &[]), review(3, &["attempt-claude"])]);
         settle(&mut harness);
         assert_eq!(state.review_expanded.get().as_deref(), Some("group-3"));
+        assert!(!shown(&harness, "review-instructions"));
         assert!(shown(&harness, "agent-review-reviewer:claude-run"));
         assert!(shown(&harness, "review-popover-tab:your-review"));
+    }
+
+    /// Non-review agent runs do not count as review history in this pane:
+    /// Agents opens on settings until a review arrives, and revealing a review
+    /// while settings are open folds them so one thing at a time is open.
+    #[test]
+    fn agents_defaults_to_settings_until_a_review_arrives_and_folds_for_a_review() {
+        use crate::ui::agents::test_support::record;
+
+        let (mut harness, app, state, _) = window();
+        add(app, &[record("q-1", "pr", RunStatus::Completed, 2)]);
+        settle(&mut harness);
+
+        click(&mut harness, "review-control");
+        click(&mut harness, "review-popover-tab:agents");
+        assert!(shown(&harness, "review-instructions"));
+        assert!(!shown(&harness, "review-agents-summary"));
+
+        // Once a review arrives while no explicit choice was made, the pane
+        // settles onto the compact summary and review history.
+        set_reviews(app, vec![review(1, &[])]);
+        settle(&mut harness);
+        assert!(!shown(&harness, "review-instructions"));
+        assert!(shown(&harness, "review-agents-summary"));
+        assert!(shown(&harness, "agent-review:group-1"));
+
+        // Opening settings unfolds them; opening a review row folds them again.
+        click(&mut harness, "review-agents-toggle");
+        assert!(shown(&harness, "review-instructions"));
+        click(&mut harness, "agent-review-head");
+        assert!(!shown(&harness, "review-instructions"));
+        assert_eq!(state.review_expanded.get().as_deref(), Some("group-1"));
+
+        // Unfolding settings shuts the expanded review; programmatic reveal
+        // switches back and folds settings too.
+        click(&mut harness, "review-agents-toggle");
+        assert!(shown(&harness, "review-instructions"));
+        assert_eq!(state.review_expanded.get(), None);
+
+        state.review_expanded.set(Some("group-1".into()));
+        settle(&mut harness);
+        assert!(!shown(&harness, "review-instructions"));
+        assert_eq!(state.review_expanded.get().as_deref(), Some("group-1"));
     }
 
     /// Fourteen reviews, an older one open, still fit the popover under the

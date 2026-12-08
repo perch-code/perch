@@ -115,19 +115,23 @@ impl Built {
     }
 }
 
-/// The agents' part of the Review popover. Over the reader's own review
-/// on a pull request it is one line, the reviewers chosen and Run, with
-/// Settings to unfold the rest, which folds the reader's review in turn;
-/// on a branch it is all there is, unfolded.
-/// Under the line, why Run cannot go, and under it all the item's
-/// reviews, newest first, each opening in place to what it found.
+/// The Agents tab opens on settings for the first review. Once the item
+/// has reviews, the reviewer summary and Run sit above its history.
+/// A branch without a pull request always shows the full settings.
 pub(crate) fn agents_section(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
     submitting: Memo<bool>,
+    reviews_count: Memo<usize>,
 ) -> impl IntoView {
-    let expanded = Memo::new(move |_| !submitting.get() || state.review_agents_expanded.get());
+    let expanded = Memo::new(move |_| {
+        !submitting.get()
+            || state
+                .review_agents_expanded
+                .get()
+                .unwrap_or_else(|| reviews_count.get() == 0)
+    });
     let rows_backend = backend.clone();
     let run_backend = backend.clone();
     let run: Rc<dyn Fn()> = Rc::new(move || {
@@ -176,7 +180,7 @@ pub(crate) fn agents_section(
                 }
                 Container::new(
                     Label::derived(move || {
-                        if state.review_agents_expanded.get() {
+                        if expanded.get() {
                             "Done".to_string()
                         } else {
                             "Settings".to_string()
@@ -189,10 +193,10 @@ pub(crate) fn agents_section(
                             .pointer_events_none()
                     }),
                 )
-                .on_event_stop(el::Click, move |_, _| toggle_settings(state))
+                .on_event_stop(el::Click, move |_, _| toggle_settings(state, expanded))
                 .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
                     if matches!(key.code, Code::Enter | Code::Space) {
-                        toggle_settings(state);
+                        toggle_settings(state, expanded);
                         EventPropagation::Stop
                     } else {
                         EventPropagation::Continue
@@ -316,12 +320,12 @@ pub(crate) fn agents_section(
 
 /// Unfold the agents' settings, or fold them. Unfolded, they shut an
 /// agent review open under them, so one thing at a time is open.
-fn toggle_settings(state: ReviewState) {
-    let open = !state.review_agents_expanded.get_untracked();
+fn toggle_settings(state: ReviewState, expanded: Memo<bool>) {
+    let open = !expanded.get_untracked();
     if open && state.review_expanded.with_untracked(Option::is_some) {
         state.review_expanded.set(None);
     }
-    state.review_agents_expanded.set(open);
+    state.review_agents_expanded.set(Some(open));
 }
 
 /// The reviewers the next run would start, `Claude Opus (high)`, one

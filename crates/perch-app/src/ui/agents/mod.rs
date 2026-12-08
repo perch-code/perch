@@ -129,6 +129,7 @@ pub(crate) fn open_review(review: ReviewState, key: String) {
         review
             .review_tab
             .set(crate::review::model::ReviewPopoverTab::Agents);
+        review.review_agents_expanded.set(Some(false));
         review.review_expanded.set(Some(key));
         crate::review::review_menu::open(review, None);
     });
