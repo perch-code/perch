@@ -27,8 +27,11 @@ use floem::prelude::*;
 use floem::reactive::{RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
 use floem::style::{
     BorderBottomLeftRadius, BorderBottomRightRadius, BorderTopLeftRadius, BorderTopRightRadius,
+    TextOverflow,
 };
-use floem::text::{Attrs, AttrsList, FamilyOwned, LineHeightValue};
+use floem::text::{
+    Attrs, AttrsList, FamilyOwned, LineHeightValue, OverflowWrap, WordBreakStrength,
+};
 use floem::views::{dyn_container, rich_text, ClipExt, Container, Decorators, Empty, Label, Stack};
 use floem::{AnyView, ViewId};
 use perch_core::{ItemSubject, Label as GhLabel, SubjectState};
@@ -73,6 +76,12 @@ const CODE_GUTTER_WIDTH: f64 = 42.0;
 const MAX_LABELS: usize = 4;
 /// Maximum number of definitions shown inline in a multi-definition card.
 const MAX_INLINE_DEFS: usize = 6;
+/// Wrap normal prose at word boundaries and break overlong URLs or tokens at
+/// the card edge so they never paint outside the hover card.
+const WRAP_ANYWHERE: TextOverflow = TextOverflow::Wrap {
+    overflow_wrap: OverflowWrap::Anywhere,
+    word_break: WordBreakStrength::Normal,
+};
 
 /// Rich preview metadata carried on a `Target::Local` link.
 #[derive(Clone)]
@@ -1097,7 +1106,8 @@ fn fallback_view(text: String) -> AnyView {
     Container::new(Label::derived(move || text.clone()).style(|s| {
         s.font_size(theme::TEXT_BADGE)
             .color(theme::fg())
-            .text_wrap()
+            .text_overflow(WRAP_ANYWHERE)
+            .min_width(0.0)
             .selectable(false)
     }))
     .debug_name("link-preview-fallback")
@@ -1422,7 +1432,7 @@ fn subject_card_view(
                     .font_weight(theme::weight_emphasis())
                     .color(theme::fg())
                     .line_height(1.35)
-                    .text_wrap()
+                    .text_overflow(WRAP_ANYWHERE)
                     .min_width(0.0)
                     .flex_grow(1.0_f32)
                     .flex_basis(0.0)
@@ -1451,7 +1461,7 @@ fn subject_card_view(
                 s.font_size(theme::TEXT_BADGE)
                     .color(theme::fg_muted())
                     .line_height(1.4)
-                    .text_wrap()
+                    .text_overflow(WRAP_ANYWHERE)
                     .width_full()
                     .selectable(false)
             })
@@ -1683,7 +1693,7 @@ fn commit_card_view(
                 .font_weight(theme::weight_emphasis())
                 .color(theme::fg())
                 .line_height(1.35)
-                .text_wrap()
+                .text_overflow(WRAP_ANYWHERE)
                 .width_full()
                 .selectable(false)
         });
@@ -1696,7 +1706,7 @@ fn commit_card_view(
                 s.font_size(theme::TEXT_BADGE)
                     .color(theme::fg_muted())
                     .line_height(1.4)
-                    .text_wrap()
+                    .text_overflow(WRAP_ANYWHERE)
                     .width_full()
                     .selectable(false)
             })
@@ -1880,7 +1890,7 @@ fn discussion_card_view(
                 .font_weight(theme::weight_emphasis())
                 .color(theme::fg())
                 .line_height(1.35)
-                .text_wrap()
+                .text_overflow(WRAP_ANYWHERE)
                 .width_full()
                 .selectable(false)
         });
@@ -1893,7 +1903,7 @@ fn discussion_card_view(
                 s.font_size(theme::TEXT_BADGE)
                     .color(theme::fg_muted())
                     .line_height(1.4)
-                    .text_wrap()
+                    .text_overflow(WRAP_ANYWHERE)
                     .width_full()
                     .selectable(false)
             })
@@ -2019,7 +2029,7 @@ fn release_card_view(
                 .font_weight(theme::weight_emphasis())
                 .color(theme::fg())
                 .line_height(1.35)
-                .text_wrap()
+                .text_overflow(WRAP_ANYWHERE)
                 .width_full()
                 .selectable(false)
         });
@@ -2032,7 +2042,7 @@ fn release_card_view(
                 s.font_size(theme::TEXT_BADGE)
                     .color(theme::fg_muted())
                     .line_height(1.4)
-                    .text_wrap()
+                    .text_overflow(WRAP_ANYWHERE)
                     .width_full()
                     .selectable(false)
             })
@@ -2128,7 +2138,7 @@ fn repository_card_view(
                 s.font_size(theme::TEXT_BADGE)
                     .color(theme::fg_muted())
                     .line_height(1.4)
-                    .text_wrap()
+                    .text_overflow(WRAP_ANYWHERE)
                     .width_full()
                     .selectable(false)
             })
@@ -3124,6 +3134,135 @@ mod tests {
             "known locally so GitHub is not asked"
         );
         assert!(named(harness.root_id(), "link-preview-commit").is_some());
+        close_active();
+    }
+
+    #[test]
+    fn long_url_hover_tip_and_fallback_card_wrap_within_bounds() {
+        use floem::style::LineHeight;
+        use floem::text::{TextLayout, TextWrapMode};
+
+        fn find_label(id: ViewId, needle: &str) -> Option<ViewId> {
+            if id.debug_name().contains(needle) {
+                return Some(id);
+            }
+            id.children()
+                .into_iter()
+                .find_map(|child| find_label(child, needle))
+        }
+
+        let measure = |text: &str, wrap: OverflowWrap, leading: LineHeightValue, width: f64| {
+            let mut layout = TextLayout::new();
+            layout.set_text_wrap_mode(TextWrapMode::Wrap);
+            layout.set_overflow_wrap(wrap);
+            layout.set_text(
+                text,
+                AttrsList::new(
+                    Attrs::new()
+                        .font_size(theme::TEXT_BADGE)
+                        .line_height(leading),
+                ),
+                None,
+            );
+            layout.set_size(width as f32, f32::MAX);
+            layout.size()
+        };
+
+        // 1. Plain URL hover tip (e.g. a Discord message reference row).
+        clear_test_state();
+        let discord = "https://discord.com/channels/1232385660460204122/1463597603357986837/1463599957406777526";
+        let root = TestRoot::new();
+        let trigger = with_link_preview(
+            Empty::new()
+                .debug_name("discord-link")
+                .style(|s| s.size(60.0, 16.0)),
+            Target::Url(discord.into()),
+        );
+        let page =
+            Container::new(trigger).style(|s| s.size_full().padding_left(40.0).padding_top(30.0));
+        let mut harness = HeadlessHarness::new_with_size(root, page, 800.0, 500.0);
+        settle(&mut harness);
+
+        harness.pointer_move(50.0, 38.0);
+        drain_waits(&mut harness);
+        let tip = find_label(harness.root_id(), "1463599957406777526").expect("plain tip opened");
+        let tip_outer = tip.get_visual_rect_no_clip();
+        let tip_content = harness.get_content_rect(tip);
+        let tip_leading = harness.get_computed_style(tip).get(LineHeight);
+        assert!(tip_outer.width() <= 320.5, "tip outer={tip_outer:?}");
+        let normal = measure(
+            discord,
+            OverflowWrap::Normal,
+            tip_leading,
+            tip_content.width(),
+        );
+        let wrapped = measure(
+            discord,
+            OverflowWrap::Anywhere,
+            tip_leading,
+            tip_content.width(),
+        );
+        assert!(normal.width > tip_content.width() + 1.0);
+        assert!(
+            (tip_content.height() - wrapped.height).abs() < 0.5,
+            "plain URL tip wraps to {}px, not {}px",
+            wrapped.height,
+            tip_content.height()
+        );
+
+        // 2. Fallback link-preview card for a long unresolvable forge URL.
+        clear_test_state();
+        let long_gh = "https://github.com/slatedb/slatedb/blob/1234567890abcdef1234567890abcdef12345678/channels/1232385660460204122/1463597603357986837/1463599957406777526/9876543210987654321";
+        let root = TestRoot::new();
+        let trigger = with_link_preview(
+            Empty::new()
+                .debug_name("gh-long-fail")
+                .style(|s| s.size(60.0, 16.0)),
+            Target::Url(long_gh.into()),
+        );
+        let page =
+            Container::new(trigger).style(|s| s.size_full().padding_left(40.0).padding_top(30.0));
+        let mut harness = HeadlessHarness::new_with_size(root, page, 800.0, 500.0);
+        settle(&mut harness);
+
+        harness.pointer_move(50.0, 38.0);
+        drain_waits(&mut harness);
+        let asked = WANTED_GITHUB.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        assert_eq!(asked.len(), 1);
+        github_arrived(asked[0].clone(), LinkPreviewAnswer::Failed);
+        settle(&mut harness);
+
+        let card = named(harness.root_id(), "link-preview-card").expect("fallback card opened");
+        let card_outer = card.get_visual_rect_no_clip();
+        assert!(
+            card_outer.width() <= CODE_CARD_MAX_WIDTH + 0.5,
+            "fallback card stays within max width: {card_outer:?}"
+        );
+        let label = find_label(card, "9876543210987654321").expect("fallback URL label");
+        let label_content = harness.get_content_rect(label);
+        let label_leading = harness.get_computed_style(label).get(LineHeight);
+        let normal = measure(
+            long_gh,
+            OverflowWrap::Normal,
+            label_leading,
+            label_content.width(),
+        );
+        let wrapped = measure(
+            long_gh,
+            OverflowWrap::Anywhere,
+            label_leading,
+            label_content.width(),
+        );
+        assert!(
+            normal.width > label_content.width() + 1.0,
+            "precondition: normal wrap would overflow ({normal:?} vs {label_content:?})"
+        );
+        assert!(
+            (label_content.height() - wrapped.height).abs() < 0.5,
+            "fallback URL wraps to {}px, not {}px (label_content={label_content:?}, card={card_outer:?})",
+            wrapped.height,
+            label_content.height()
+        );
         close_active();
     }
 }

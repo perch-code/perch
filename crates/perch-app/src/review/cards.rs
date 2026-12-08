@@ -28,7 +28,8 @@ use floem::kurbo::{Rect, Size};
 use floem::peniko::Color;
 use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalTrack, SignalUpdate, SignalWith};
-use floem::style::CursorStyle;
+use floem::style::{CursorStyle, TextOverflow};
+use floem::text::{OverflowWrap, WordBreakStrength};
 use floem::ui_events::pointer::PointerButtonEvent;
 use floem::views::{
     dyn_container, dyn_stack, Container, Decorators, Empty, Label, Overlay, Stack, Tooltip,
@@ -1428,7 +1429,13 @@ pub fn tip_body(text: impl Fn() -> String + 'static) -> Label {
             .padding_vert(5.0)
             .padding_horiz(8.0)
             .max_width(320.0)
-            .text_wrap()
+            // Long URLs and paths can have segments with no normal UAX #14
+            // break point (such as `/12345` before digits); break at the
+            // tip's edge rather than painting past its border.
+            .text_overflow(TextOverflow::Wrap {
+                overflow_wrap: OverflowWrap::Anywhere,
+                word_break: WordBreakStrength::Normal,
+            })
             .background(theme::canvas())
             .border(1.0)
             .border_color(theme::border())
@@ -4074,6 +4081,84 @@ mod tests {
             (20.0, 300.0),
             "moved up to the bottom edge"
         );
+    }
+
+    #[test]
+    fn a_tip_wraps_a_long_url_inside_its_box() {
+        use floem::style::LineHeight;
+        use floem::text::{Attrs, AttrsList, LineHeightValue, TextLayout, TextWrapMode};
+
+        let url = "https://discord.com/channels/1232385660460204122/1463597603357986837/1463599957406777526";
+        let measure = |wrap: OverflowWrap, leading: LineHeightValue, width: f64| {
+            let mut layout = TextLayout::new();
+            layout.set_text_wrap_mode(TextWrapMode::Wrap);
+            layout.set_overflow_wrap(wrap);
+            layout.set_text(
+                url,
+                AttrsList::new(
+                    Attrs::new()
+                        .font_size(theme::TEXT_BADGE)
+                        .line_height(leading),
+                ),
+                None,
+            );
+            layout.set_size(width as f32, f32::MAX);
+            layout.size()
+        };
+
+        for at in [(20.0, 20.0), (390.0, 20.0)] {
+            let root = TestRoot::new();
+            let page = Empty::new().debug_name("page").style(|s| s.size_full());
+            let mut harness = HeadlessHarness::new_with_size(root, page, 400.0, 300.0);
+            add_overlay(
+                within_window(tip_body(move || url.to_string()).debug_name("tip"))
+                    .class(TooltipClass)
+                    .style(move |s| s.inset_left(at.0).inset_top(at.1)),
+            );
+            for _ in 0..2 {
+                harness.rebuild();
+                harness.paint();
+            }
+            let tip_id = named(harness.root_id(), "tip").expect("tip is drawn");
+            let outer = tip_id.get_visual_rect_no_clip();
+            let content = harness.get_content_rect(tip_id);
+            let leading = harness.get_computed_style(tip_id).get(LineHeight);
+            let taffy = tip_id.taffy();
+            let text = taffy
+                .borrow()
+                .layout(taffy.borrow().children(tip_id.taffy_node()).unwrap()[0])
+                .unwrap()
+                .size;
+            assert!(
+                outer.width() <= 320.5,
+                "tip at {at:?} stays within max width: outer={outer:?}"
+            );
+            assert!(
+                outer.x0 >= -0.5 && outer.x1 <= 400.5,
+                "tip at {at:?} stays inside the window: outer={outer:?}"
+            );
+            assert!(
+                f64::from(text.width) <= content.width() + 0.5,
+                "text stays inside tip at {at:?}: text={text:?} content={content:?}"
+            );
+
+            let normal = measure(OverflowWrap::Normal, leading, content.width());
+            let wrapped = measure(OverflowWrap::Anywhere, leading, content.width());
+            assert!(
+                normal.width > content.width() + 1.0,
+                "precondition: normal wrap would overflow ({normal:?} vs {content:?})"
+            );
+            assert!(
+                wrapped.width <= content.width() + 0.5,
+                "emergency-wrapped URL fits in content width: wrapped={wrapped:?} content={content:?}"
+            );
+            assert!(
+                (content.height() - wrapped.height).abs() < 0.5,
+                "tip height matches wrapped lines ({}) at {at:?}, not {}",
+                wrapped.height,
+                content.height()
+            );
+        }
     }
 
     #[test]
