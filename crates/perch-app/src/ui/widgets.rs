@@ -1697,6 +1697,101 @@ mod tests {
         harness.dispatch_event(button(80.0, y(0.0), false));
     }
 
+    /// Dragging upward to a visible line in a scrolled composer box (as when
+    /// editing a multi-line agent review item, which opens scrolled to its
+    /// end) must not scroll the text down out from under the pointer so that
+    /// the next move or macOS's mouse-up move jumps onto the line above.
+    #[test]
+    fn dragging_up_in_a_scrolled_box_keeps_the_line_under_the_pointer() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        use floem::reactive::{SignalUpdate, SignalWith};
+        use floem::ui_events::pointer::{
+            PointerButton, PointerButtonEvent, PointerEvent, PointerId, PointerInfo, PointerState,
+            PointerType,
+        };
+        use floem::views::editor::core::cursor::{Cursor, CursorAffinity, CursorMode};
+        use floem::views::editor::core::selection::Selection;
+        use floem::views::Decorators;
+
+        fn button(x: f64, y: f64, down: bool) -> floem::event::Event {
+            let mut state = PointerState::default();
+            state.position.x = x;
+            state.position.y = y;
+            state.count = 1;
+            let event = PointerButtonEvent {
+                state,
+                button: Some(PointerButton::Primary),
+                pointer: PointerInfo {
+                    pointer_id: Some(PointerId::PRIMARY),
+                    persistent_device_id: None,
+                    pointer_type: PointerType::Mouse,
+                },
+            };
+            floem::event::Event::Pointer(if down {
+                PointerEvent::Down(event)
+            } else {
+                PointerEvent::Up(event)
+            })
+        }
+
+        let root = TestRoot::new();
+        let text = (0..10)
+            .map(|i| format!("line {i} some text here to select"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let editor = super::prose_editor(text, "", Some(1))
+            .style(|s| s.size_full().font_size(crate::theme::TEXT_BODY));
+        let ed = editor.editor().clone();
+        // Match composer_view: caret starts at the end so the box opens scrolled down.
+        let end = ed.doc().text().len();
+        ed.cursor.set(Cursor::new(
+            CursorMode::Insert(Selection::caret(end, CursorAffinity::Backward)),
+            None,
+            None,
+        ));
+        let h = crate::theme::COMPOSER_HEIGHT;
+        let view = super::editor_box(
+            editor,
+            move || (h, crate::theme::COMPOSER_GROWN_HEIGHT),
+            true,
+        );
+        let mut harness = HeadlessHarness::new_with_size(root, view, 500.0, 400.0);
+        for _ in 0..3 {
+            harness.rebuild();
+            harness.paint();
+        }
+
+        let initial_y0 = ed.viewport.with_untracked(|v| v.y0);
+        assert!(initial_y0 > 0.0, "the box opens scrolled down");
+        let lh = f64::from(ed.line_height(0));
+        let pad = crate::theme::EDITOR_BOX_PADDING + 1.0;
+        let head_line = || ed.line_of_offset(ed.cursor.with_untracked(|c| c.offset()));
+
+        // Drag from the bottom upward onto line 1 (the first fully visible line).
+        let target_y = pad + 0.5 * lh;
+        harness.dispatch_event(button(pad + 120.0, pad + 4.5 * lh, true));
+        harness.rebuild();
+        harness.paint();
+
+        harness.pointer_move(pad + 80.0, target_y);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(head_line(), 1);
+        assert_eq!(
+            ed.viewport.with_untracked(|v| v.y0),
+            initial_y0,
+            "dragging onto a visible line must not scroll the box"
+        );
+
+        // A subsequent move at the same screen coordinate (as winit-appkit
+        // emits on mouseUp:) must stay on line 1 instead of jumping to line 0.
+        harness.pointer_move(pad + 80.0, target_y);
+        harness.dispatch_event(button(pad + 80.0, target_y, false));
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(head_line(), 1, "release must not jump to the line above");
+    }
+
     #[test]
     fn avatar_radius_uses_explicit_flag_not_url_sniffing() {
         let _root = floem::headless::TestRoot::new();

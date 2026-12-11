@@ -402,6 +402,9 @@ fn edit(editor: &Editor, change: impl FnOnce(&str, (usize, usize)) -> (String, (
     if editor.read_only.get_untracked() {
         return;
     }
+    // Formatting shortcuts are intercepted in the capture phase before the
+    // editor's own key handler runs, so end any lingering trackpad drag here.
+    editor.end_drag();
     let text = editor.doc().text().to_string();
     let selection = editor.cursor.with_untracked(|c| {
         c.regions_iter()
@@ -522,6 +525,7 @@ impl Tabs {
             }
         }
         if keymap::pressed(Action::TogglePreview, key, true) {
+            self.editor.end_drag();
             previewing.update(|p| *p = !*p);
             focus(&self.editor);
             return true;
@@ -970,5 +974,78 @@ mod tests {
     #[test]
     fn a_selection_inside_a_line_keeps_to_its_words() {
         assert_eq!(run(Format::Quote, "a [b] c"), "> a [b] c");
+    }
+
+    /// A toolbar formatting shortcut runs in the capture phase before the
+    /// editor's own key handler, so it must still end an active trackpad drag.
+    #[test]
+    fn a_format_shortcut_ends_an_active_drag() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        use floem::ui_events::keyboard::{Code, Key, KeyState, KeyboardEvent, Modifiers};
+        use floem::ui_events::pointer::{
+            PointerButton, PointerButtonEvent, PointerEvent, PointerId, PointerInfo, PointerState,
+            PointerType,
+        };
+
+        let root = TestRoot::new();
+        let state = crate::review::model::ReviewState::new();
+        let editor = crate::ui::widgets::prose_editor("one two\nthree four", "", None)
+            .style(|s| s.size_full().font_size(crate::theme::TEXT_BODY));
+        let ed = editor.editor().clone();
+        let tabs = Tabs::new(&ed, || false);
+        let view = crate::ui::widgets::editor_box(editor, || (120.0, 120.0), true);
+        let mut harness = HeadlessHarness::new_with_size(root, view, 300.0, 200.0);
+        for _ in 0..3 {
+            harness.rebuild();
+            harness.paint();
+        }
+
+        let lh = f64::from(ed.line_height(0));
+        let pad = crate::theme::EDITOR_BOX_PADDING + 1.0;
+        let down = |x: f64, y: f64| {
+            let mut ps = PointerState::default();
+            ps.position.x = x;
+            ps.position.y = y;
+            ps.count = 1;
+            floem::event::Event::Pointer(PointerEvent::Down(PointerButtonEvent {
+                state: ps,
+                button: Some(PointerButton::Primary),
+                pointer: PointerInfo {
+                    pointer_id: Some(PointerId::PRIMARY),
+                    persistent_device_id: None,
+                    pointer_type: PointerType::Mouse,
+                },
+            }))
+        };
+
+        // Drag on line 1 without releasing yet (three-finger drag lock).
+        harness.dispatch_event(down(pad + 5.0, pad + 1.5 * lh));
+        harness.pointer_move(pad + 60.0, pad + 1.5 * lh);
+        assert!(ed.active.get_untracked());
+
+        // Apply Bold via Tabs::key.
+        let bold = KeyboardEvent {
+            state: KeyState::Down,
+            key: Key::Character("b".into()),
+            code: Code::KeyB,
+            location: Default::default(),
+            modifiers: if cfg!(target_os = "macos") {
+                Modifiers::META
+            } else {
+                Modifiers::CONTROL
+            },
+            repeat: false,
+            is_composing: false,
+        };
+        assert!(tabs.key(&bold, state));
+        assert!(!ed.active.get_untracked(), "format shortcut ended the drag");
+
+        let formatted_selection = ed.cursor.with_untracked(|c| (c.start_offset(), c.offset()));
+        harness.pointer_move(pad + 5.0, pad + 0.5 * lh);
+        assert_eq!(
+            ed.cursor.with_untracked(|c| (c.start_offset(), c.offset())),
+            formatted_selection,
+            "pointer movement after formatting does not extend the selection"
+        );
     }
 }
