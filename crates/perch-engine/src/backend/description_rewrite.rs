@@ -137,11 +137,18 @@ fn cli_usable_for_explicit_model(agent: &AgentConfig, backend: perch_agent::Back
     true
 }
 
-fn summary_choice(
+/// Shared model resolution for background LLM helpers (description summaries
+/// and review consolidation). Supports Auto (`Neon → Opus → Astra`), `"off"`,
+/// explicit provider, explicit model, and effort clamping to supported levels.
+pub(super) fn aux_model_choice(
     agent: &AgentConfig,
+    provider: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    label: &str,
 ) -> Result<Option<(perch_agent::Backend, String, perch_agent::Effort)>, String> {
     use perch_agent::Backend;
-    let configured = agent.summary_model.as_deref().map(str::trim);
+    let configured = model.map(str::trim);
     if configured.is_some_and(summary_off) {
         return Ok(None);
     }
@@ -154,23 +161,20 @@ fn summary_choice(
             Backend::OpenCode => false,
         })
     };
-    let chosen = if let Some(provider) = &agent.summary_provider {
+    let chosen = if let Some(provider) = provider {
         let backend = Backend::parse(provider)
-            .ok_or_else(|| format!("Unknown summary CLI provider {provider}"))?;
+            .ok_or_else(|| format!("Unknown {} CLI provider {provider}", label.to_lowercase()))?;
         let models = agent.models_for(backend.name());
         let model = if let Some(model) = configured {
             if models.is_empty() && !cli_usable_for_explicit_model(agent, backend) {
-                return Err(format!(
-                    "Summary provider {} is unavailable",
-                    backend.name()
-                ));
+                return Err(format!("{label} provider {} is unavailable", backend.name()));
             }
             model.to_owned()
         } else {
             preferred(backend)
                 .or_else(|| models.iter().find(|m| *m == &agent.model))
                 .or_else(|| models.first())
-                .ok_or_else(|| format!("Summary provider {} is unavailable", backend.name()))?
+                .ok_or_else(|| format!("{label} provider {} is unavailable", backend.name()))?
                 .clone()
         };
         Some((backend, model))
@@ -178,7 +182,7 @@ fn summary_choice(
         let backend = Backend::parse(agent.backend_of(model)).expect("built-in agent backend");
         if agent.models_for(backend.name()).is_empty() {
             return Err(format!(
-                "Summary provider {} for model {model} is unavailable",
+                "{label} provider {} for model {model} is unavailable",
                 backend.name()
             ));
         }
@@ -188,38 +192,60 @@ fn summary_choice(
             .into_iter()
             .find_map(|backend| preferred(backend).map(|model| (backend, model.clone())))
     };
-    let requested = summary_effort(agent);
+    let requested = effort
+        .and_then(perch_agent::Effort::parse)
+        .unwrap_or(perch_agent::Effort::Medium);
     Ok(chosen.map(|(backend, model)| {
         let effort = requested.nearest_for(agent, backend, &model);
         (backend, model, effort)
     }))
 }
 
-fn runnable_summary(
+pub(super) fn runnable_aux_model(
     agent: &AgentConfig,
+    provider: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    label: &str,
 ) -> Result<Option<(perch_agent::Backend, String, perch_agent::Effort)>, String> {
-    let Some(choice) = summary_choice(agent)? else {
+    let Some(choice) = aux_model_choice(agent, provider, model, effort, label)? else {
         return Ok(None);
     };
     let cli = std::path::Path::new(agent.binary_for(choice.0.name()));
     if cli.is_absolute() && cli.is_file() {
         return Ok(Some(choice));
     }
-    if agent.summary_provider.is_some() || agent.summary_model.is_some() {
+    if provider.is_some() || model.is_some() {
         return Err(format!(
-            "Summary provider {} has no available CLI executable",
+            "{label} provider {} has no available CLI executable",
             choice.0.name()
         ));
     }
     Ok(None)
 }
 
-fn summary_effort(agent: &AgentConfig) -> perch_agent::Effort {
-    agent
-        .summary_effort
-        .as_deref()
-        .and_then(perch_agent::Effort::parse)
-        .unwrap_or(perch_agent::Effort::Medium)
+fn summary_choice(
+    agent: &AgentConfig,
+) -> Result<Option<(perch_agent::Backend, String, perch_agent::Effort)>, String> {
+    aux_model_choice(
+        agent,
+        agent.summary_provider.as_deref(),
+        agent.summary_model.as_deref(),
+        agent.summary_effort.as_deref(),
+        "Summary",
+    )
+}
+
+fn runnable_summary(
+    agent: &AgentConfig,
+) -> Result<Option<(perch_agent::Backend, String, perch_agent::Effort)>, String> {
+    runnable_aux_model(
+        agent,
+        agent.summary_provider.as_deref(),
+        agent.summary_model.as_deref(),
+        agent.summary_effort.as_deref(),
+        "Summary",
+    )
 }
 
 enum Target {
@@ -591,7 +617,7 @@ async fn run_rewrite(
     }
 }
 
-async fn run_cli(
+pub(super) async fn run_cli(
     spec: perch_agent::RunSpec,
     env: &perch_agent::ResolvedAgentEnv,
     cancelled: tokio::sync::oneshot::Receiver<()>,

@@ -52,6 +52,9 @@ Edit `[remote] command` in the desktop machine’s file.
 | `[agent.env]`, `[agent.env_commands]` | `{}` | Static env vars and bounded-timeout command outputs injected into agent runs (also supported on `codex`, `gemini`, `opencode`) |
 | `[agent] summary_model` | automatic | Model for description rewrites. Set to `"off"` to disable them. |
 | `[agent] summary_effort` | `"medium"` | Effort for description rewrites |
+| `[agent] review_consolidation_provider` | none | CLI for post-review finding deduplication and ranking. Use `claude-code`, `codex`, `gemini`, or `opencode`. |
+| `[agent] review_consolidation_model` | automatic | Model for deduplicating and ranking findings across reviewers. Set to `"off"` to keep heuristic matching only. |
+| `[agent] review_consolidation_effort` | `"medium"` | Effort for review consolidation |
 | `[agent] model` | `"opus"` | Model the composer's picker starts on |
 | `[agent] effort` | `"high"` | Claude Code's default effort: `low`, `medium`, `high`, `xhigh`, `max` or `ultra` |
 | `[agent] models` | `["fable", "opus", "sonnet", "haiku"]` | Claude models the picker offers |
@@ -495,6 +498,16 @@ respect_user_config = true
 If you previously set `summary_provider` to a custom HTTP provider, select
 the CLI that can reach your gateway and configure the gateway in that CLI.
 Use `summary_model = "off"` to turn off automatic rewrites.
+
+Review consolidation uses the same CLI selection pattern under
+`review_consolidation_provider`, `review_consolidation_model`, and
+`review_consolidation_effort`. After a review finishes, Perch runs one
+read-only consolidation pass to group duplicate findings across reviewers and
+earlier reviews, pick the clearest version as the visible comment (and PR
+draft), keep the remaining reviewers' comments collapsed underneath it, and
+suppress repeats of dismissed findings without reopening them. Set
+`review_consolidation_model = "off"` to skip LLM consolidation and use
+heuristic matching only.
 
 For a Claude Code gateway connection, configure the backend environment
 variables and header commands in its own settings.

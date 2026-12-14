@@ -21,7 +21,13 @@ use crate::ui::menu::{Item, Menu};
 const MOST_RUNS: usize = 8;
 
 pub(super) fn groups(page: &Page) -> Vec<Group> {
-    let defaults = vec![model(page), summary_model(page), summary_effort(page)];
+    let defaults = vec![
+        model(page),
+        summary_model(page),
+        summary_effort(page),
+        review_consolidation_model(page),
+        review_consolidation_effort(page),
+    ];
     let mut groups = vec![Group::new("Defaults", defaults)];
     groups.extend(AgentBackend::ALL.into_iter().map(|backend| {
         let mut rows = vec![
@@ -233,9 +239,80 @@ fn summary_empty_catalog_reason(
     }
 }
 
-/// The single choice shown for the two summary keys in the file.
+/// Which background helper model setting a control edits.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SummaryChoice<'a> {
+enum AuxKind {
+    Summary,
+    ReviewConsolidation,
+}
+
+impl AuxKind {
+    fn fields(self, agent: &AgentConfig) -> (Option<&str>, Option<&str>, Option<&str>) {
+        match self {
+            Self::Summary => (
+                agent.summary_provider.as_deref(),
+                agent.summary_model.as_deref(),
+                agent.summary_effort.as_deref(),
+            ),
+            Self::ReviewConsolidation => (
+                agent.review_consolidation_provider.as_deref(),
+                agent.review_consolidation_model.as_deref(),
+                agent.review_consolidation_effort.as_deref(),
+            ),
+        }
+    }
+
+    fn resolve_auto(
+        self,
+        discovered: &AgentConfig,
+        provider: Option<&str>,
+    ) -> Option<(perch_agent::Backend, String, perch_agent::Effort)> {
+        let mut auto = discovered.clone();
+        match self {
+            Self::Summary => {
+                auto.summary_provider = provider.map(str::to_owned);
+                auto.summary_model = None;
+                perch_engine::backend::resolve_summary_model(&auto)
+            }
+            Self::ReviewConsolidation => {
+                auto.review_consolidation_provider = provider.map(str::to_owned);
+                auto.review_consolidation_model = None;
+                perch_engine::backend::resolve_review_consolidation_model(&auto)
+            }
+        }
+    }
+
+    fn model_settings(self, provider: Option<&str>, model: Option<&str>) -> Vec<Setting> {
+        match self {
+            Self::Summary => vec![
+                Setting::AgentSummaryProvider(provider.map(str::to_owned)),
+                Setting::AgentSummaryModel(model.map(str::to_owned)),
+            ],
+            Self::ReviewConsolidation => vec![
+                Setting::AgentReviewConsolidationProvider(provider.map(str::to_owned)),
+                Setting::AgentReviewConsolidationModel(model.map(str::to_owned)),
+            ],
+        }
+    }
+
+    fn effort_setting(self, effort: Option<String>) -> Setting {
+        match self {
+            Self::Summary => Setting::AgentSummaryEffort(effort),
+            Self::ReviewConsolidation => Setting::AgentReviewConsolidationEffort(effort),
+        }
+    }
+
+    fn off_detail(self) -> &'static str {
+        match self {
+            Self::Summary => "Keep original",
+            Self::ReviewConsolidation => "Heuristic only",
+        }
+    }
+}
+
+/// The single choice shown for a background helper's provider/model keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuxChoice<'a> {
     Auto,
     Off,
     Cli {
@@ -244,13 +321,14 @@ enum SummaryChoice<'a> {
     },
 }
 
-impl<'a> SummaryChoice<'a> {
-    fn configured(file: &'a AgentConfig, discovered: &AgentConfig) -> Self {
-        let model = file.summary_model.as_deref().map(str::trim);
+impl<'a> AuxChoice<'a> {
+    fn configured(kind: AuxKind, file: &'a AgentConfig, discovered: &AgentConfig) -> Self {
+        let (raw_provider, raw_model, _) = kind.fields(file);
+        let model = raw_model.map(str::trim);
         if model.is_some_and(is_summary_off) {
             return Self::Off;
         }
-        let provider = match file.summary_provider.as_deref().map(str::trim) {
+        let provider = match raw_provider.map(str::trim) {
             Some(id) => AgentBackend::parse(id).map_or(id, |backend| backend.name()),
             // Older files can name just the model. Follow the engine's routing.
             None => match model {
@@ -271,6 +349,7 @@ impl<'a> SummaryChoice<'a> {
 
     fn label(
         self,
+        kind: AuxKind,
         place: &crate::remote::Place,
         file: &AgentConfig,
         discovered: &AgentConfig,
@@ -281,14 +360,10 @@ impl<'a> SummaryChoice<'a> {
         let (provider, model) = self.keys();
         let label = match model {
             Some(model) => model_label(model),
-            None => {
-                let mut auto = discovered.clone();
-                auto.summary_provider = provider.map(str::to_owned);
-                auto.summary_model = None;
-                perch_engine::backend::resolve_summary_model(&auto)
-                    .map(|(_, model, _)| format!("Auto ({})", model_label(&model)))
-                    .unwrap_or_else(|| "Auto".into())
-            }
+            None => kind
+                .resolve_auto(discovered, provider)
+                .map(|(_, model, _)| format!("Auto ({})", model_label(&model)))
+                .unwrap_or_else(|| "Auto".into()),
         };
         let Some(id) = provider else { return label };
         let Some(backend) = AgentBackend::parse(id) else {
@@ -300,9 +375,10 @@ impl<'a> SummaryChoice<'a> {
         };
         let cli = title(backend);
         let empty_catalog = discovered.models_for(id).is_empty();
+        let file_provider = kind.fields(file).0;
         let unavailable = empty_catalog
             && (model.is_none()
-                || file.summary_provider.is_none()
+                || file_provider.is_none()
                 || !summary_empty_catalog_reason(place, file, discovered, backend).1);
         if unavailable {
             format!("{label} · {cli} (unavailable)")
@@ -311,12 +387,9 @@ impl<'a> SummaryChoice<'a> {
         }
     }
 
-    fn settings(self) -> Vec<Setting> {
+    fn settings(self, kind: AuxKind) -> Vec<Setting> {
         let (provider, model) = self.keys();
-        vec![
-            Setting::AgentSummaryProvider(provider.map(str::to_owned)),
-            Setting::AgentSummaryModel(model.map(str::to_owned)),
-        ]
+        kind.model_settings(provider, model)
     }
 }
 
@@ -362,53 +435,71 @@ fn summary_model(page: &Page) -> Row {
     ])
     .reset_with(
         |page| page.present("agent.summary_provider") || page.present("agent.summary_model"),
-        |page| page.write_settings(SummaryChoice::Auto.settings()),
+        |page| page.write_settings(AuxChoice::Auto.settings(AuxKind::Summary)),
     )
 }
 
-fn summary_model_label(page: &Page) -> String {
+fn aux_model_label(page: &Page, kind: AuxKind) -> String {
     let place = page.state.place.get();
     page.with_config(|file| {
         page.state.agent.with(|agent| {
-            SummaryChoice::configured(&file.agent, agent).label(&place, &file.agent, agent)
+            AuxChoice::configured(kind, &file.agent, agent).label(kind, &place, &file.agent, agent)
         })
     })
 }
 
-fn summary_model_menu(page: &Page) -> Menu {
+fn aux_model_menu(page: &Page, kind: AuxKind) -> Menu {
     let place = page.state.place.get();
     page.with_config(|file| {
         page.state.agent.with(|agent| {
-            summary_choices(
+            aux_choices(
                 page,
+                kind,
                 &place,
                 &file.agent,
                 agent,
-                SummaryChoice::configured(&file.agent, agent),
+                AuxChoice::configured(kind, &file.agent, agent),
             )
         })
     })
 }
 
-fn summary_choices(
+fn summary_model_label(page: &Page) -> String {
+    aux_model_label(page, AuxKind::Summary)
+}
+
+fn summary_model_menu(page: &Page) -> Menu {
+    aux_model_menu(page, AuxKind::Summary)
+}
+
+fn review_consolidation_model_label(page: &Page) -> String {
+    aux_model_label(page, AuxKind::ReviewConsolidation)
+}
+
+fn review_consolidation_model_menu(page: &Page) -> Menu {
+    aux_model_menu(page, AuxKind::ReviewConsolidation)
+}
+
+fn aux_choices(
     page: &Page,
+    kind: AuxKind,
     place: &crate::remote::Place,
     file: &AgentConfig,
     agent: &AgentConfig,
-    current: SummaryChoice<'_>,
+    current: AuxChoice<'_>,
 ) -> Menu {
-    let option = |item: Item, choice: SummaryChoice<'_>| {
+    let option = |item: Item, choice: AuxChoice<'_>| {
         let write = page.clone();
-        let settings = choice.settings();
+        let settings = choice.settings(kind);
         item.checked(current == choice)
             .action(move || write.write_settings(settings.clone()))
     };
     let mut menu = Menu::new()
         .item("Auto", |item| {
-            option(item, SummaryChoice::Auto).detail("Neon → Opus → Astra")
+            option(item, AuxChoice::Auto).detail("Neon → Opus → Astra")
         })
         .item("Off", |item| {
-            option(item, SummaryChoice::Off).detail("Keep original")
+            option(item, AuxChoice::Off).detail(kind.off_detail())
         })
         .separator();
 
@@ -425,7 +516,7 @@ fn summary_choices(
                 }
                 return sub.enabled(false).detail(reason);
             }
-            let choice = |model| SummaryChoice::Cli { provider, model };
+            let choice = |model| AuxChoice::Cli { provider, model };
             let selectable: Vec<&str> = models
                 .iter()
                 .map(String::as_str)
@@ -463,45 +554,67 @@ fn summary_choices(
     if let Some(reason) = unlisted_reason {
         menu = menu
             .separator()
-            .item(current.label(place, file, agent), |item| {
+            .item(current.label(kind, place, file, agent), |item| {
                 item.checked(true).enabled(false).note(reason)
             });
     }
     menu
 }
 
+fn aux_effort_available(page: &Page, kind: AuxKind) -> bool {
+    page.with_config(|c| !kind.fields(&c.agent).1.is_some_and(is_summary_off))
+}
+
 fn summary_effort_available(page: &Page) -> bool {
-    page.with_config(|c| !c.agent.summary_model.as_deref().is_some_and(is_summary_off))
+    aux_effort_available(page, AuxKind::Summary)
+}
+
+fn review_consolidation_effort_available(page: &Page) -> bool {
+    aux_effort_available(page, AuxKind::ReviewConsolidation)
+}
+
+fn aux_effort_control(
+    page: &Page,
+    kind: AuxKind,
+    available: fn(&Page) -> bool,
+    debug_name: &'static str,
+) -> floem::AnyView {
+    super::controls::dropdown_when(
+        page,
+        move |page| {
+            let current = page.with_config(|c| {
+                kind.fields(&c.agent)
+                    .2
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "medium".to_string())
+            });
+            let mut offered: Vec<(String, String)> = perch_agent::Effort::ALL
+                .into_iter()
+                .map(|e| (e.label().to_string(), e.name().to_string()))
+                .collect();
+            match perch_agent::Effort::parse(&current) {
+                Some(e) => (offered, e.name().to_string()),
+                None => {
+                    offered.push((current.clone(), current.clone()));
+                    (offered, current)
+                }
+            }
+        },
+        move |name| kind.effort_setting(Some(name)),
+        available,
+        debug_name.to_string(),
+    )
 }
 
 fn summary_effort(page: &Page) -> Row {
     let control = {
         let page = page.clone();
         move || {
-            super::controls::dropdown_when(
+            aux_effort_control(
                 &page,
-                move |page| {
-                    let current = page.with_config(|c| {
-                        c.agent
-                            .summary_effort
-                            .clone()
-                            .unwrap_or_else(|| "medium".to_string())
-                    });
-                    let mut offered: Vec<(String, String)> = perch_agent::Effort::ALL
-                        .into_iter()
-                        .map(|e| (e.label().to_string(), e.name().to_string()))
-                        .collect();
-                    match perch_agent::Effort::parse(&current) {
-                        Some(e) => (offered, e.name().to_string()),
-                        None => {
-                            offered.push((current.clone(), current.clone()));
-                            (offered, current)
-                        }
-                    }
-                },
-                move |name| Setting::AgentSummaryEffort(Some(name)),
+                AuxKind::Summary,
                 summary_effort_available,
-                "settings-agent-summary-effort".to_string(),
+                "settings-agent-summary-effort",
             )
         }
     };
@@ -521,6 +634,95 @@ fn summary_effort(page: &Page) -> Row {
     .reset_with(
         |page| page.present("agent.summary_effort") && summary_effort_available(page),
         |page| page.write(Setting::AgentSummaryEffort(None)),
+    )
+}
+
+fn review_consolidation_model(page: &Page) -> Row {
+    let control = {
+        let page = page.clone();
+        move || {
+            let (label_page, menu_page, enabled) = (page.clone(), page.clone(), page.clone());
+            select(
+                move || review_consolidation_model_label(&label_page),
+                move || review_consolidation_model_menu(&menu_page),
+                move || enabled.writable(),
+                "settings-agent-review-consolidation-model",
+            )
+            .into_any()
+        }
+    };
+    Row::new(
+        "agent-review-consolidation-model",
+        "Review consolidation model",
+        || {
+            "Choose the model that deduplicates and ranks findings across reviewers.".into()
+        },
+        control,
+    )
+    .keywords(&[
+        "review",
+        "consolidation",
+        "dedup",
+        "dedupe",
+        "duplicate",
+        "rank",
+        "merge",
+        "model",
+        "provider",
+        "cli",
+        "claude",
+        "codex",
+        "gemini",
+        "opencode",
+        "neon",
+        "opus",
+        "astra",
+        "agent.review_consolidation_provider",
+        "agent.review_consolidation_model",
+    ])
+    .reset_with(
+        |page| {
+            page.present("agent.review_consolidation_provider")
+                || page.present("agent.review_consolidation_model")
+        },
+        |page| page.write_settings(AuxChoice::Auto.settings(AuxKind::ReviewConsolidation)),
+    )
+}
+
+fn review_consolidation_effort(page: &Page) -> Row {
+    let control = {
+        let page = page.clone();
+        move || {
+            aux_effort_control(
+                &page,
+                AuxKind::ReviewConsolidation,
+                review_consolidation_effort_available,
+                "settings-agent-review-consolidation-effort",
+            )
+        }
+    };
+    Row::new(
+        "agent-review-consolidation-effort",
+        "Review consolidation effort",
+        || {
+            "How hard the consolidation model thinks when deduplicating and ranking findings."
+                .to_string()
+        },
+        control,
+    )
+    .keywords(&[
+        "review",
+        "consolidation",
+        "dedup",
+        "effort",
+        "agent.review_consolidation_effort",
+    ])
+    .reset_with(
+        |page| {
+            page.present("agent.review_consolidation_effort")
+                && review_consolidation_effort_available(page)
+        },
+        |page| page.write(Setting::AgentReviewConsolidationEffort(None)),
     )
 }
 
@@ -1362,6 +1564,44 @@ mod tests {
         assert_eq!(
             written(&mut commands),
             [Setting::AgentSummaryEffort(Some("low".into()))]
+        );
+    }
+
+    #[test]
+    fn review_consolidation_settings_write_and_follow_off_state() {
+        use super::super::tests::{file, named};
+
+        const EFFORT: &str = "settings-agent-review-consolidation-effort";
+        const RESET_EFFORT: &str = "settings-reset:agent-review-consolidation-effort";
+        const RESET_MODEL: &str = "settings-reset:agent-review-consolidation-model";
+        let on = "[agent]\nreview_consolidation_provider = 'gemini'\nreview_consolidation_model = 'gemini-4-neon'\nreview_consolidation_effort = 'high'\n";
+        let (mut ui, state, mut commands) = window(1300., 1200., on);
+        state.agent.set(discovered());
+        open_on(&mut ui, state, Section::Agents);
+        assert!(shown(&ui, RESET_MODEL));
+        assert!(shown(&ui, RESET_EFFORT));
+
+        let page = Page::new(state, std::rc::Rc::new(crate::backend::Backend::detached()));
+        assert!(review_consolidation_model_label(&page).contains("Gemini"));
+        assert!(review_consolidation_model_menu(&page)
+            .outline()
+            .contains(&"Off".into()));
+
+        state
+            .settings_file
+            .set(Some(file("[agent]\nreview_consolidation_model = 'off'\nreview_consolidation_effort = 'high'\n")));
+        settle(&mut ui);
+        assert_eq!(review_consolidation_model_label(&page), "Off");
+        assert!(named(ui.root_id(), EFFORT).unwrap().is_disabled());
+        assert!(!shown(&ui, RESET_EFFORT));
+
+        state.settings_file.set(Some(file(on)));
+        settle(&mut ui);
+        assert!(!named(ui.root_id(), EFFORT).unwrap().is_disabled());
+        pick(&mut ui, EFFORT, "Low");
+        assert_eq!(
+            written(&mut commands),
+            [Setting::AgentReviewConsolidationEffort(Some("low".into()))]
         );
     }
 

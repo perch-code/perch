@@ -228,17 +228,21 @@ pub(crate) fn how_label(
     now: impl FnOnce() -> jiff::Timestamp,
 ) -> String {
     use perch_core::ReviewGroupStatus as G;
-    let running = || match group.ran_at() {
-        Some(at) => format!("running {}", duration_label(seconds_between(at, now()))),
-        None => "starting".to_string(),
+    let elapsed = |verb: &str, empty: &str, now: Box<dyn FnOnce() -> jiff::Timestamp>| match group
+        .ran_at()
+    {
+        Some(at) => format!("{verb} {}", duration_label(seconds_between(at, now()))),
+        None => empty.to_string(),
     };
+    let now: Box<dyn FnOnce() -> jiff::Timestamp> = Box::new(now);
     match &group.summary {
         None => match group.runs.first().map(|run| run.status) {
             Some(status) if !status.is_active() => status.label().to_lowercase(),
-            _ => running(),
+            _ => elapsed("running", "starting", now),
         },
         Some(summary) => match summary.group.status {
-            status if status.is_active() => running(),
+            G::Reconciling => elapsed("consolidating", "consolidating", now),
+            status if status.is_active() => elapsed("running", "starting", now),
             G::Failed => "failed".to_string(),
             G::Stopped => "stopped".to_string(),
             G::Interrupted => "interrupted".to_string(),
@@ -1199,6 +1203,7 @@ mod tests {
             model: None,
             original_review_number: Some(3),
             title: format!("{id} as reported"),
+            other_reviews: Vec::new(),
         }
     }
 

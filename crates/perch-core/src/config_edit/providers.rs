@@ -370,6 +370,14 @@ pub(super) fn validate_changes(
             Setting::AgentSummaryProvider(Some(id)) if crate::AgentBackend::parse(id).is_none() => {
                 return Err("Choose claude-code, codex, gemini, or opencode for summaries".into());
             }
+            Setting::AgentReviewConsolidationProvider(Some(id))
+                if crate::AgentBackend::parse(id).is_none() =>
+            {
+                return Err(
+                    "Choose claude-code, codex, gemini, or opencode for review consolidation"
+                        .into(),
+                );
+            }
             _ => {}
         }
     }
@@ -623,5 +631,54 @@ token_command = ["old-helper", "token"]
         ] {
             assert!(edit_text(original, &[refused], &[]).is_err());
         }
+    }
+
+    #[test]
+    fn review_consolidation_settings_write_validate_and_clear() {
+        let (updated, cfg) = edit_text(
+            "",
+            &[
+                Setting::AgentReviewConsolidationProvider(Some("gemini".into())),
+                Setting::AgentReviewConsolidationModel(Some("gemini-4-neon".into())),
+                Setting::AgentReviewConsolidationEffort(Some("high".into())),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agent.review_consolidation_provider.as_deref(),
+            Some("gemini")
+        );
+        assert_eq!(
+            cfg.agent.review_consolidation_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            cfg.agent.review_consolidation_effort.as_deref(),
+            Some("high")
+        );
+
+        let (_, cleared) = edit_text(
+            &updated,
+            &[
+                Setting::AgentReviewConsolidationProvider(None),
+                Setting::AgentReviewConsolidationModel(None),
+                Setting::AgentReviewConsolidationEffort(None),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cleared.agent.review_consolidation_provider, None);
+        assert_eq!(cleared.agent.review_consolidation_model, None);
+        assert_eq!(cleared.agent.review_consolidation_effort, None);
+
+        assert!(edit_text(
+            "",
+            &[Setting::AgentReviewConsolidationProvider(Some(
+                "unknown-cli".into()
+            ))],
+            &[],
+        )
+        .is_err());
     }
 }

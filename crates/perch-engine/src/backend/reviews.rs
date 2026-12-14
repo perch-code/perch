@@ -26,8 +26,8 @@ use perch_git::{CaptureOutcome, DiffSide, SnapshotAnchor, SnapshotCapture};
 use serde::Deserialize;
 
 use crate::review::model::{
-    ReviewFindingSummary, ReviewGroupSummary, ReviewLaunchChoice, ReviewLaunchRequest,
-    ReviewPreferenceChoice,
+    AlternateReview, ReviewFindingSummary, ReviewGroupSummary, ReviewLaunchChoice,
+    ReviewLaunchRequest, ReviewPreferenceChoice,
 };
 
 use super::{append_stored_event, run_labels, send_agent_runs, Ctx, Event};
@@ -125,28 +125,90 @@ pub(super) fn link_duplicate(ctx: &Ctx, finding_id: &str, canonical_finding_id: 
         )
     }) {
         Ok(finding) => {
+            let group_id = finding.created_group_id.clone();
             // Its draft went with it.
             ctx.send_threads(&finding.item_id);
             publish_finding(ctx, finding);
+            if let Ok(Some(canonical)) = cache(ctx, |cache| cache.load_finding(canonical_finding_id))
+            {
+                let canonical_group = canonical.created_group_id.clone();
+                publish_finding(ctx, canonical);
+                if let Some(gid) = canonical_group {
+                    send_group(ctx, &gid);
+                }
+            }
+            if let Some(gid) = group_id {
+                send_group(ctx, &gid);
+            }
         }
         Err(error) => ctx.notice(format!("Could not link duplicate finding: {error}")),
     }
 }
 
-pub(super) fn unlink_duplicate(ctx: &Ctx, finding_id: &str) {
+pub(super) async fn unlink_duplicate(ctx: &Ctx, finding_id: &str) {
     let evidence =
         user_action_evidence("Corrected the duplicate association from the finding card");
+    // Prepare the restored opening message (and check whether it is still
+    // draftable on the open PR) before mutating the database, in case linking
+    // previously removed this finding's draft and left its thread empty.
+    let (restore_body, restore_as_draft) = prepare_unlink_restore(ctx, finding_id)
+        .await
+        .unwrap_or_default();
     match cache(ctx, |cache| {
-        cache.unlink_duplicate(
+        cache.unlink_duplicate_with_restore(
             finding_id,
             Some("Unlinked by the user in Perch"),
             &evidence,
+            restore_body.as_deref(),
+            restore_as_draft,
             Timestamp::now(),
         )
     }) {
-        Ok(finding) => publish_finding(ctx, finding),
+        Ok((finding, previous_canonical)) => {
+            let item_id = finding.item_id.clone();
+            let group_id = finding.created_group_id.clone();
+            ctx.send_threads(&item_id);
+            publish_finding(ctx, finding);
+            if let Some(canonical_id) = previous_canonical {
+                if let Ok(Some(canonical)) = cache(ctx, |cache| cache.load_finding(&canonical_id)) {
+                    let canonical_group = canonical.created_group_id.clone();
+                    publish_finding(ctx, canonical);
+                    if let Some(gid) = canonical_group {
+                        send_group(ctx, &gid);
+                    }
+                }
+            }
+            if let Some(gid) = group_id {
+                send_group(ctx, &gid);
+            }
+        }
         Err(error) => ctx.notice(format!("Could not unlink duplicate finding: {error}")),
     }
+}
+
+async fn prepare_unlink_restore(
+    ctx: &Ctx,
+    finding_id: &str,
+) -> Result<(Option<String>, bool), String> {
+    let Some(finding) = cache(ctx, |cache| cache.load_finding(finding_id))? else {
+        return Ok((None, false));
+    };
+    let observations = cache(ctx, |cache| cache.list_finding_observations(finding_id))?;
+    let Some(primary) = super::review_consolidation::primary_observation(&observations) else {
+        return Ok((None, false));
+    };
+    let body = super::review_consolidation::format_observation_message(primary);
+    let as_draft = match primary.anchor.as_ref() {
+        Some(anchor) => match ctx.review_snapshots.open(&anchor.snapshot_id) {
+            Ok(Some(snapshot)) => match DraftLines::of(ctx, &finding.item_id, &snapshot).await {
+                Some(mut lines) => lines.takes(anchor).await,
+                None => false,
+            },
+            _ => false,
+        },
+        None => false,
+    };
+    Ok((Some(body), as_draft))
 }
 
 fn user_action_evidence(note: &str) -> ReviewEvidence {
@@ -197,35 +259,147 @@ fn publish_finding(ctx: &Ctx, finding: Finding) {
 
 fn finding_summary(ctx: &Ctx, finding: Finding) -> Result<ReviewFindingSummary, String> {
     let observations = cache(ctx, |cache| cache.list_finding_observations(&finding.id))?;
-    summary_of(ctx, finding, &observations)
+    let duplicates = if finding.duplicate_of.is_none() {
+        let dup_findings = cache(ctx, |cache| cache.list_duplicate_findings(&finding.id))?;
+        let mut entries = Vec::with_capacity(dup_findings.len());
+        for dup in dup_findings {
+            let dup_obs = cache(ctx, |cache| cache.list_finding_observations(&dup.id))?;
+            entries.push((dup, dup_obs));
+        }
+        entries
+    } else {
+        Vec::new()
+    };
+    summary_of(ctx, finding, &observations, &duplicates)
 }
 
-/// A finding as `observations` show it: who reported it, the reviews it was
-/// seen in, and the latest one's severity, backend, and model.
+/// A finding as `observations` (and any findings linked as `duplicate_of` it)
+/// show it: who reported it, the reviews it was seen in, the winning report's
+/// severity and title, and the other reviewers' full reports collapsed beneath.
 fn summary_of(
     ctx: &Ctx,
     finding: Finding,
     observations: &[Observation],
+    duplicates: &[(Finding, Vec<Observation>)],
 ) -> Result<ReviewFindingSummary, String> {
-    let latest = observations.last();
-    let mut attempts = HashMap::new();
-    let mut attributions = BTreeSet::new();
-    let mut seen_in_reviews = BTreeSet::new();
-    for attempt_id in observations
+    let primary = super::review_consolidation::primary_observation(observations)
+        .or_else(|| observations.last());
+    let primary_id = primary.map(|o| o.id.as_str());
+
+    let mut attempts: HashMap<String, ReviewerAttempt> = HashMap::new();
+    let mut group_numbers: HashMap<String, Option<u64>> = HashMap::new();
+    let mut attribution_by_attempt: HashMap<String, (String, String, String)> = HashMap::new();
+
+    let all_attempt_ids: BTreeSet<&str> = observations
         .iter()
+        .chain(duplicates.iter().flat_map(|(_, obs)| obs.iter()))
         .map(|observation| observation.attempt_id.as_str())
-        .collect::<BTreeSet<_>>()
-    {
+        .collect();
+    for attempt_id in all_attempt_ids {
         let Some(attempt) = cache(ctx, |cache| cache.load_reviewer_attempt(attempt_id))? else {
             continue;
         };
-        attributions.insert(attribution(ctx, &attempt)?);
-        if let Some(group) = cache(ctx, |cache| cache.load_review_group(&attempt.group_id))? {
-            seen_in_reviews.insert(group.number);
+        let attr = attribution(ctx, &attempt)?;
+        if !group_numbers.contains_key(&attempt.group_id) {
+            let number = cache(ctx, |cache| cache.load_review_group(&attempt.group_id))?
+                .map(|group| group.number);
+            group_numbers.insert(attempt.group_id.clone(), number);
         }
+        attribution_by_attempt.insert(attempt.id.clone(), attr);
         attempts.insert(attempt.id.clone(), attempt);
     }
-    let attempt = latest.and_then(|observation| attempts.get(&observation.attempt_id));
+
+    // Order attributions with the primary/winning reviewer first, followed by
+    // the remaining reviewers in deterministic sorted order, deduplicated.
+    let mut attributions = Vec::new();
+    let mut seen_attributions = HashSet::new();
+    if let Some(attr) = primary.and_then(|o| attribution_by_attempt.get(&o.attempt_id)) {
+        if seen_attributions.insert(attr.clone()) {
+            attributions.push(attr.clone());
+        }
+    }
+    let remaining_attrs: BTreeSet<(String, String, String)> =
+        attribution_by_attempt.values().cloned().collect();
+    for attr in remaining_attrs {
+        if seen_attributions.insert(attr.clone()) {
+            attributions.push(attr);
+        }
+    }
+
+    let seen_in_reviews: BTreeSet<u64> = attempts
+        .values()
+        .filter_map(|attempt| group_numbers.get(&attempt.group_id).copied().flatten())
+        .collect();
+
+    let primary_model = primary.and_then(|o| {
+        attribution_by_attempt
+            .get(&o.attempt_id)
+            .map(|(backend, model, _)| (backend.as_str(), model.as_str()))
+    });
+    let build_alternate = |owner_finding_id: &str, obs: &Observation, can_unlink: bool| {
+        let (backend, model, effort) = attribution_by_attempt
+            .get(&obs.attempt_id)
+            .cloned()
+            .unwrap_or_else(|| ("unknown".to_string(), "reviewer".to_string(), String::new()));
+        let review_number = attempts
+            .get(&obs.attempt_id)
+            .and_then(|a| group_numbers.get(&a.group_id).copied().flatten());
+        AlternateReview {
+            finding_id: owner_finding_id.to_string(),
+            observation_id: obs.id.clone(),
+            backend,
+            model,
+            effort,
+            review_number,
+            severity: obs.severity,
+            title: obs.title.clone(),
+            body: obs.body.clone(),
+            anchor: obs.anchor.clone(),
+            can_unlink,
+            created_at: obs.created_at,
+        }
+    };
+    let mut other_reviews = Vec::new();
+    // On the canonical finding itself, keep at most the newest report per
+    // other `(backend, model)` so repeated reviews by the same model do not
+    // pile duplicate entries into the drawer (they are already captured in
+    // `seen_in_reviews`).
+    let mut own_by_model: HashMap<(String, String), AlternateReview> = HashMap::new();
+    for obs in observations {
+        if Some(obs.id.as_str()) == primary_id
+            || !super::review_consolidation::is_report_observation(obs)
+        {
+            continue;
+        }
+        let alt = build_alternate(&finding.id, obs, false);
+        if primary_model == Some((alt.backend.as_str(), alt.model.as_str())) {
+            continue;
+        }
+        own_by_model.insert((alt.backend.clone(), alt.model.clone()), alt);
+    }
+    other_reviews.extend(own_by_model.into_values());
+
+    // On each linked duplicate finding, keep the newest report per distinct
+    // `(backend, model)` so every linked finding stays visible and unlinkable
+    // without repeating the same reviewer across re-reviews.
+    for (dup, dup_obs) in duplicates {
+        let mut dup_by_model: HashMap<(String, String), AlternateReview> = HashMap::new();
+        for obs in dup_obs {
+            if !super::review_consolidation::is_report_observation(obs) {
+                continue;
+            }
+            let alt = build_alternate(&dup.id, obs, true);
+            dup_by_model.insert((alt.backend.clone(), alt.model.clone()), alt);
+        }
+        other_reviews.extend(dup_by_model.into_values());
+    }
+    other_reviews.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.observation_id.cmp(&b.observation_id))
+    });
+
+    let attempt = primary.and_then(|observation| attempts.get(&observation.attempt_id));
     let original_review_number = match finding.created_group_id.as_deref() {
         Some(group_id) => {
             cache(ctx, |cache| cache.load_review_group(group_id))?.map(|group| group.number)
@@ -234,15 +408,18 @@ fn summary_of(
     };
     Ok(ReviewFindingSummary {
         finding,
-        severity: latest
+        severity: primary
             .map(|observation| observation.severity)
             .unwrap_or(perch_core::FindingSeverity::Unknown),
-        attributions: attributions.into_iter().collect(),
+        attributions,
         seen_in_reviews: seen_in_reviews.into_iter().collect(),
         backend: attempt.map(|attempt| attempt.backend.clone()),
         model: attempt.map(|attempt| attempt.model.clone()),
         original_review_number,
-        title: reported_title(observations),
+        title: primary
+            .map(|observation| observation.title.clone())
+            .unwrap_or_else(|| reported_title(observations)),
+        other_reviews,
     })
 }
 
@@ -287,16 +464,16 @@ fn historical_finding_summaries(
         .map(|attempt| attempt.id)
         .collect::<HashSet<_>>();
     let findings = cache(ctx, |cache| cache.list_findings(&group.item_id, None))?;
-    let mut summaries = Vec::new();
+    let mut projected: Vec<(Finding, Vec<Observation>, bool)> = Vec::new();
     for mut finding in findings {
         let observations = cache(ctx, |cache| cache.list_finding_observations(&finding.id))?
             .into_iter()
             .filter(|observation| observation.created_at <= cutoff)
             .collect::<Vec<_>>();
-        if !observations
+        let in_group = observations
             .iter()
-            .any(|observation| group_attempts.contains(&observation.attempt_id))
-        {
+            .any(|observation| group_attempts.contains(&observation.attempt_id));
+        if observations.is_empty() {
             continue;
         }
         let audits = cache(ctx, |cache| cache.list_finding_audit(&finding.id))?
@@ -377,7 +554,28 @@ fn historical_finding_summaries(
             }
         }
 
-        summaries.push(summary_of(ctx, finding, &observations)?);
+        projected.push((finding, observations, in_group));
+    }
+    let mut duplicates_by_canonical: HashMap<String, Vec<(Finding, Vec<Observation>)>> =
+        HashMap::new();
+    for (finding, observations, _) in &projected {
+        if let Some(canonical_id) = finding.duplicate_of.as_ref() {
+            duplicates_by_canonical
+                .entry(canonical_id.clone())
+                .or_default()
+                .push((finding.clone(), observations.clone()));
+        }
+    }
+    let mut summaries = Vec::new();
+    for (finding, observations, in_group) in projected {
+        if !in_group {
+            continue;
+        }
+        let duplicates = duplicates_by_canonical
+            .get(&finding.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        summaries.push(summary_of(ctx, finding, &observations, duplicates)?);
     }
     Ok(summaries)
 }
@@ -555,6 +753,10 @@ pub(super) fn stop_group(ctx: &Ctx, group_id: &str) {
     let _ = cache(ctx, |cache| {
         cache.transition_review_group(group_id, ReviewGroupStatus::Stopping, Timestamp::now())
     });
+    ctx.review_consolidations
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .cancel(group_id);
     let attempts = cache(ctx, |cache| cache.list_reviewer_attempts(group_id)).unwrap_or_default();
     for attempt in attempts
         .into_iter()
@@ -1633,7 +1835,7 @@ async fn execute_attempt(
                 }
             }
             ctx.runs.finish(lease);
-            settle_group(ctx, &group_id);
+            settle_or_consolidate_group(ctx, &group_id);
             if let Some(item_id) = snapshot_item_id(ctx, &snapshot_id) {
                 ctx.send_threads(&item_id);
                 send_findings(ctx, &item_id);
@@ -2202,12 +2404,16 @@ async fn run_verification(
         };
         let observations =
             cache(ctx, |cache| cache.list_finding_observations(&finding.id)).unwrap_or_default();
-        let latest = observations.last();
+        let latest = super::review_consolidation::latest_report_observation(&observations);
+        let latest_anchor = observations
+            .iter()
+            .rev()
+            .find_map(|observation| observation.anchor.as_ref());
         claims.push(serde_json::json!({
             "finding_id": finding.id,
             "title": latest.map(|observation| observation.title.as_str()).unwrap_or("Review finding"),
             "body": latest.map(|observation| observation.body.as_str()).unwrap_or(""),
-            "original_anchor": latest.and_then(|observation| observation.anchor.as_ref()),
+            "original_anchor": latest_anchor,
             "disposition": finding.disposition.name(),
             "last_verification": finding.verification.name(),
         }));
@@ -2673,27 +2879,16 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
         let (target, kind, additional_message) = match association {
             Association::Existing { candidate, .. } => {
                 claimed.insert(candidate.finding.id.clone());
-                let latest = candidate.observations.last();
-                let materially_different = latest.is_some_and(|latest| {
-                    semantic_similarity(
-                        &format!("{} {}", latest.title, latest.body),
-                        &format!("{} {}", reported.title, reported.body),
-                    ) < 0.72
-                });
+                // The full observation is preserved in `review_observations`
+                // and surfaced inside the collapsed "other reviews" drawer
+                // under the winning comment rather than appended as an
+                // uncollapsed message.
                 (
                     FindingTarget::Existing {
                         finding_id: candidate.finding.id.clone(),
                     },
                     ObservationKind::VerifiedPresent,
-                    materially_different.then(|| ReviewThreadMessage {
-                        id: perch_core::comments::new_id(),
-                        body: format!(
-                            "Seen again by {} in review #{}:\n\n{}",
-                            reviewer_name(attempt),
-                            group.number,
-                            reported.body
-                        ),
-                    }),
+                    None,
                 )
             }
             Association::New { possible_duplicate } => {
@@ -2759,7 +2954,9 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
         if !verification_scope.contains(&candidate.finding.id) {
             continue;
         }
-        let Some(latest) = candidate.observations.last() else {
+        let Some(latest) =
+            super::review_consolidation::latest_report_observation(&candidate.observations)
+        else {
             continue;
         };
         let (kind, body, anchor, evidence) = match verifications.get(&candidate.finding.id) {
@@ -3030,10 +3227,12 @@ async fn choose_association<'a>(
 ) -> Result<Association<'a>, String> {
     let mut scores = Vec::new();
     for candidate in candidates {
-        if claimed.contains(&candidate.finding.id) {
+        if claimed.contains(&candidate.finding.id) || candidate.finding.duplicate_of.is_some() {
             continue;
         }
-        let Some(latest) = candidate.observations.last() else {
+        let Some(latest) =
+            super::review_consolidation::latest_report_observation(&candidate.observations)
+        else {
             continue;
         };
         let semantic = semantic_match(
@@ -3472,10 +3671,6 @@ fn ranges_overlap(left_start: u32, left_end: u32, right_start: u32, right_end: u
     left_start <= right_end && right_start <= left_end
 }
 
-fn semantic_similarity(left: &str, right: &str) -> f64 {
-    semantic_match(left, right).similarity
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SemanticMatch {
     similarity: f64,
@@ -3654,27 +3849,11 @@ fn finding_evidence(finding: &ReviewFinding, note: Option<String>) -> ReviewEvid
 /// pull request draft: severity and title in bold, then the body. The
 /// comment header already names who reported it and in which review.
 fn finding_message(finding: &ReviewFinding) -> String {
-    format!(
-        "**{} · {}**\n\n{}",
-        severity_label(finding.severity),
-        finding.title,
-        finding.body
+    super::review_consolidation::format_finding_message(
+        stored_severity(finding.severity),
+        &finding.title,
+        &finding.body,
     )
-}
-
-/// The reviewer as a byline names an agent: "Claude Opus 5.5 (xhigh)".
-fn reviewer_name(attempt: &ReviewerAttempt) -> String {
-    crate::review::threads::agent_name(&attempt.backend, &attempt.model, &attempt.effort)
-}
-
-fn severity_label(severity: ReviewSeverity) -> &'static str {
-    match severity {
-        ReviewSeverity::Critical => "Critical",
-        ReviewSeverity::High => "High",
-        ReviewSeverity::Medium => "Medium",
-        ReviewSeverity::Low => "Low",
-        ReviewSeverity::Info => "Note",
-    }
 }
 
 fn stored_severity(severity: ReviewSeverity) -> perch_core::FindingSeverity {
@@ -3824,7 +4003,7 @@ fn finish_failed_attempt(
     fail_attempt(ctx, &attempt.id, message);
     terminate_run(ctx, &run.id, RunStatus::Failed, reason, message);
     ctx.runs.finish(lease);
-    settle_group(ctx, &attempt.group_id);
+    settle_or_consolidate_group(ctx, &attempt.group_id);
     send_group(ctx, &attempt.group_id);
     send_agent_runs(ctx, 50);
 }
@@ -3853,8 +4032,137 @@ fn terminate_run(
     }
 }
 
+/// Settle `group_id` once all its reviewer attempts are terminal, running the
+/// configured LLM consolidation and ranking pass first when multiple reviewer
+/// attempts have open findings to deduplicate or rank.
+fn settle_or_consolidate_group(ctx: &Ctx, group_id: &str) {
+    if group_id.is_empty() {
+        return;
+    }
+    let Ok(Some(group)) = cache(ctx, |cache| cache.load_review_group(group_id)) else {
+        return;
+    };
+    if group.status.is_terminal() || group.status == ReviewGroupStatus::Reconciling {
+        return;
+    }
+    if group.status == ReviewGroupStatus::Stopping {
+        settle_group(ctx, group_id);
+        return;
+    }
+    let Ok(attempts) = cache(ctx, |cache| cache.list_reviewer_attempts(group_id)) else {
+        return;
+    };
+    if attempts.is_empty() || attempts.iter().any(|attempt| attempt.phase.is_active()) {
+        return;
+    }
+    if !attempts
+        .iter()
+        .any(|attempt| attempt.phase == ReviewerPhase::Completed)
+    {
+        settle_group(ctx, group_id);
+        return;
+    }
+
+    let cancel_rx = {
+        let mut state = ctx
+            .review_consolidations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.try_claim(group_id.to_string())
+    };
+    let Some(cancel_rx) = cancel_rx else {
+        // Another finishing attempt already claimed consolidation for this group.
+        return;
+    };
+
+    let choice = match super::review_consolidation::runnable_review_consolidation_model(
+        &ctx.config().agent,
+    ) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => {
+            ctx.review_consolidations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish(group_id);
+            settle_group(ctx, group_id);
+            return;
+        }
+        Err(message) => {
+            tracing::warn!(group = group_id, %message, "review consolidation unavailable");
+            ctx.notice(format!("Review consolidation skipped: {message}"));
+            ctx.review_consolidations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish(group_id);
+            settle_group(ctx, group_id);
+            return;
+        }
+    };
+
+    let input = match super::review_consolidation::gather_input(ctx, &group.item_id, group_id) {
+        Ok(Some(input)) => input,
+        Ok(None) => {
+            ctx.review_consolidations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish(group_id);
+            settle_group(ctx, group_id);
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(group = group_id, %error, "could not gather review consolidation input");
+            ctx.review_consolidations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish(group_id);
+            settle_group(ctx, group_id);
+            return;
+        }
+    };
+
+    if let Err(error) = cache(ctx, |cache| {
+        cache.transition_review_group(group_id, ReviewGroupStatus::Reconciling, Timestamp::now())
+    }) {
+        tracing::warn!(group = group_id, %error, "could not enter reconciling phase");
+        ctx.review_consolidations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finish(group_id);
+        settle_group(ctx, group_id);
+        return;
+    }
+
+    send_group(ctx, group_id);
+    let ctx = ctx.clone();
+    let group_id = group_id.to_string();
+    let item_id = group.item_id;
+    tokio::spawn(async move {
+        super::review_consolidation::run_group_consolidation(
+            ctx, group_id, item_id, choice, input, cancel_rx,
+        )
+        .await;
+    });
+}
+
+/// Complete a review group after consolidation finishes and push refreshed
+/// threads, findings, and group counts to every connected window.
+pub(super) fn finalize_group(ctx: &Ctx, group_id: &str, item_id: &str) {
+    settle_group(ctx, group_id);
+    ctx.send_threads(item_id);
+    send_findings(ctx, item_id);
+    send_group(ctx, group_id);
+}
+
 pub(super) fn settle_group(ctx: &Ctx, group_id: &str) {
     if group_id.is_empty() {
+        return;
+    }
+    if ctx
+        .review_consolidations
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_active(group_id)
+    {
         return;
     }
     let Ok(Some(group)) = cache(ctx, |cache| cache.load_review_group(group_id)) else {
@@ -3984,7 +4292,11 @@ fn snapshot_item_id(ctx: &Ctx, snapshot_id: &str) -> Option<String> {
 /// finished reviewer in the extracting phase.
 pub(super) fn verification_prior_findings(ctx: &Ctx, snapshot_id: &str) -> Vec<Finding> {
     let item_id = snapshot_item_id(ctx, snapshot_id).unwrap_or_default();
-    cache(ctx, |cache| cache.list_findings(&item_id, None)).unwrap_or_default()
+    cache(ctx, |cache| cache.list_findings(&item_id, None))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|finding| finding.duplicate_of.is_none())
+        .collect()
 }
 
 fn launch_failed(ctx: &Ctx, item_id: &str, message: String) {

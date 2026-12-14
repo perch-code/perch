@@ -959,6 +959,10 @@ pub struct RawAgentConfig {
     pub summary_model: Option<String>,
     #[serde(default)]
     pub summary_effort: Option<String>,
+    #[serde(default)]
+    pub review_consolidation_model: Option<String>,
+    #[serde(default)]
+    pub review_consolidation_effort: Option<String>,
     #[serde(default = "default_effort")]
     pub effort: String,
     #[serde(default = "default_models")]
@@ -971,6 +975,8 @@ pub struct RawAgentConfig {
     pub default_provider: Option<String>,
     #[serde(default)]
     pub summary_provider: Option<String>,
+    #[serde(default)]
+    pub review_consolidation_provider: Option<String>,
     #[serde(default)]
     pub env_passthrough: Vec<String>,
     #[serde(default)]
@@ -994,12 +1000,15 @@ impl Default for RawAgentConfig {
             model: default_model(),
             summary_model: None,
             summary_effort: None,
+            review_consolidation_model: None,
+            review_consolidation_effort: None,
             effort: default_effort(),
             models: default_models(),
             max_concurrent_runs: default_max_concurrent_runs(),
             sandbox: default_sandbox(),
             default_provider: None,
             summary_provider: None,
+            review_consolidation_provider: None,
             env_passthrough: Vec::new(),
             env: BTreeMap::new(),
             env_commands: BTreeMap::new(),
@@ -1018,12 +1027,24 @@ impl std::fmt::Debug for RawAgentConfig {
             .field("model", &self.model)
             .field("summary_model", &self.summary_model)
             .field("summary_effort", &self.summary_effort)
+            .field(
+                "review_consolidation_model",
+                &self.review_consolidation_model,
+            )
+            .field(
+                "review_consolidation_effort",
+                &self.review_consolidation_effort,
+            )
             .field("effort", &self.effort)
             .field("models", &self.models)
             .field("max_concurrent_runs", &self.max_concurrent_runs)
             .field("sandbox", &self.sandbox)
             .field("default_provider", &self.default_provider)
             .field("summary_provider", &self.summary_provider)
+            .field(
+                "review_consolidation_provider",
+                &self.review_consolidation_provider,
+            )
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
             .field("env_commands", &RedactedEnvCommands(&self.env_commands))
@@ -1043,11 +1064,14 @@ impl RawAgentConfig {
             model: self.model,
             summary_model: self.summary_model,
             summary_effort: self.summary_effort,
+            review_consolidation_model: self.review_consolidation_model,
+            review_consolidation_effort: self.review_consolidation_effort,
             effort: self.effort,
             models: self.models,
             max_concurrent_runs: self.max_concurrent_runs,
             sandbox: self.sandbox,
             summary_provider: self.summary_provider,
+            review_consolidation_provider: self.review_consolidation_provider,
             env_passthrough: self.env_passthrough,
             env: self.env,
             env_commands: self.env_commands,
@@ -1290,6 +1314,14 @@ pub struct AgentConfig {
     /// Effort for automatic description rewrites (`None` defaults to `medium`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_effort: Option<String>,
+    /// Model for consolidating and ranking duplicate findings across reviewers.
+    /// `None` uses the built-in preference order (Neon Medium, Opus 5.5
+    /// Medium, Astra 6.2 Medium). `Some("off")` disables LLM consolidation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_consolidation_model: Option<String>,
+    /// Effort for review consolidation (`None` defaults to `medium`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_consolidation_effort: Option<String>,
     /// Claude Code's default effort: `low`, `medium`, `high`, `xhigh`, `max` or `ultra`.
     #[serde(default = "default_effort")]
     pub effort: String,
@@ -1310,6 +1342,9 @@ pub struct AgentConfig {
     /// CLI for automatic PR and issue description rewrites. When unset, discover the backend by model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_provider: Option<String>,
+    /// CLI for post-review finding consolidation and ranking. When unset, discover the backend by model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_consolidation_provider: Option<String>,
     /// Environment variable names explicitly allowed through `scrub_env` for
     /// Claude Code (for example corporate AI gateway tokens). Forge tokens
     /// (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `PERCH_GIT_TOKEN`) remain
@@ -1344,11 +1379,23 @@ impl std::fmt::Debug for AgentConfig {
             .field("model", &self.model)
             .field("summary_model", &self.summary_model)
             .field("summary_effort", &self.summary_effort)
+            .field(
+                "review_consolidation_model",
+                &self.review_consolidation_model,
+            )
+            .field(
+                "review_consolidation_effort",
+                &self.review_consolidation_effort,
+            )
             .field("effort", &self.effort)
             .field("models", &self.models)
             .field("max_concurrent_runs", &self.max_concurrent_runs)
             .field("sandbox", &self.sandbox)
             .field("summary_provider", &self.summary_provider)
+            .field(
+                "review_consolidation_provider",
+                &self.review_consolidation_provider,
+            )
             .field("env_passthrough", &self.env_passthrough)
             .field("env", &RedactedEnv(&self.env))
             .field("env_commands", &RedactedEnvCommands(&self.env_commands))
@@ -1620,11 +1667,14 @@ impl Default for AgentConfig {
             model: default_model(),
             summary_model: None,
             summary_effort: None,
+            review_consolidation_model: None,
+            review_consolidation_effort: None,
             effort: default_effort(),
             models: default_models(),
             max_concurrent_runs: default_max_concurrent_runs(),
             sandbox: default_sandbox(),
             summary_provider: None,
+            review_consolidation_provider: None,
             env_passthrough: Vec::new(),
             env: BTreeMap::new(),
             env_commands: BTreeMap::new(),
@@ -3343,6 +3393,15 @@ impl RawConfig {
             } else {
                 warnings.push(format!(
                     "config.toml: [agent] summary_provider {id:?} is unavailable; choose claude-code, codex, gemini, or opencode"
+                ));
+            }
+        }
+        if let Some(id) = &mut config.agent.review_consolidation_provider {
+            if let Some(backend) = crate::AgentBackend::parse(id) {
+                *id = backend.name().to_owned();
+            } else {
+                warnings.push(format!(
+                    "config.toml: [agent] review_consolidation_provider {id:?} is unavailable; choose claude-code, codex, gemini, or opencode"
                 ));
             }
         }

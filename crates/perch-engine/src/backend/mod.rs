@@ -31,6 +31,7 @@ pub use avatar::APP_AVATAR_CORNER;
 pub use cli_hosts::DetectedCliHost;
 pub use connections::{Connection, Engine, Lifetime};
 pub use description_rewrite::{resolve_summary_model, DescriptionRewrite};
+pub use review_consolidation::resolve_review_consolidation_model;
 pub use issue_draft::with_found_in;
 pub use knowledge::{cached_knowledge_dir, external_knowledge_dirs};
 pub use open_pull::{DescriptionOutcome, OpenStep, PullRequestReadiness};
@@ -55,6 +56,7 @@ use notification_poll::refresh;
 mod kept_servers;
 mod knowledge;
 pub(crate) mod open_pull;
+mod review_consolidation;
 pub mod reviews;
 pub(crate) mod runs;
 mod search;
@@ -5176,6 +5178,9 @@ async fn run(
         review_navigation: Arc::new(tokio::sync::Mutex::new(())),
         review_admissions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         review_reconcile: Arc::new(tokio::sync::Mutex::new(())),
+        review_consolidations: Arc::new(std::sync::Mutex::new(
+            review_consolidation::ConsolidationState::default(),
+        )),
         item_lifecycle: Arc::new(perch_git::KeyedMutex::new()),
         knowledge,
         root_cuts: Arc::new(tokio::sync::Mutex::new(())),
@@ -6270,7 +6275,10 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                 reviews::link_duplicate(&ctx, &finding_id, &canonical_finding_id);
             }
             Command::UnlinkReviewDuplicate { finding_id } => {
-                reviews::unlink_duplicate(&ctx, &finding_id);
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    reviews::unlink_duplicate(&ctx, &finding_id).await;
+                });
             }
             Command::LoadAgentRuns { history_limit } => {
                 send_agent_runs(&ctx, history_limit);
@@ -7837,6 +7845,8 @@ struct Ctx {
     /// Reconciliation reloads durable findings under this short lock. The
     /// database transaction remains the ultimate replay fence.
     review_reconcile: Arc<tokio::sync::Mutex<()>>,
+    /// In-flight post-review LLM consolidation passes, keyed by `group_id`.
+    review_consolidations: Arc<std::sync::Mutex<review_consolidation::ConsolidationState>>,
     /// Serializes an item's open, archive, restore, and delete so deferred
     /// agent cleanup cannot remove a worktree while it is being restored or
     /// deleted. One lock per item, and one per subject for the opens that
@@ -27715,6 +27725,9 @@ mod tests {
             review_navigation: Arc::new(tokio::sync::Mutex::new(())),
             review_admissions: Default::default(),
             review_reconcile: Arc::new(tokio::sync::Mutex::new(())),
+            review_consolidations: Arc::new(std::sync::Mutex::new(
+                review_consolidation::ConsolidationState::default(),
+            )),
             item_lifecycle: Arc::new(perch_git::KeyedMutex::new()),
             knowledge,
             root_cuts: Arc::new(tokio::sync::Mutex::new(())),

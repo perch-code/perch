@@ -36,6 +36,7 @@ mod review_store;
 pub use history_store::{
     history_subject_id, history_subject_id_for_kind, HistoryEntry, HISTORY_SUBJECT_ID_PREFIX,
 };
+pub use review_store::{ConsolidationApplied, FindingConsolidation, PromotedObservation};
 
 /// Key prefix for per-forge notification polling cursors / ETags in `meta`.
 pub const NOTIFICATIONS_CURSOR_PREFIX: &str = "notifications_cursor:";

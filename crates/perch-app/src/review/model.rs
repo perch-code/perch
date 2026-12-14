@@ -17,8 +17,8 @@ use perch_git::{
 };
 
 pub use perch_engine::review::model::{
-    is_outside_path, AgentChoice, Call, Direction, Highlights, LoadedFile, Located, Origin,
-    Outline, Picked, ReviewFindingSummary, ReviewGroupSummary, ReviewLaunchChoice,
+    is_outside_path, AgentChoice, AlternateReview, Call, Direction, Highlights, LoadedFile,
+    Located, Origin, Outline, Picked, ReviewFindingSummary, ReviewGroupSummary, ReviewLaunchChoice,
     ReviewLaunchRequest, ReviewPreferenceChoice, Symbol,
 };
 
@@ -1524,6 +1524,11 @@ pub struct ReviewState {
     /// as it does a resolved thread. Empty on a past review, which shows
     /// every finding it had.
     pub settled_findings: RwSignal<HashSet<String>>,
+    /// Finding threads linked as duplicates of a canonical finding; hidden
+    /// from Conversation when they carry only their initial local report,
+    /// because that report lives inside the canonical finding's collapsed
+    /// "other reviews" drawer.
+    pub duplicate_findings: RwSignal<HashSet<String>>,
     /// An open composer, and where it is anchored.
     pub composer: RwSignal<Option<Composer>>,
     /// How many composers have been opened, for `Composer::opening`.
@@ -1581,6 +1586,10 @@ pub struct ReviewState {
     /// is open until it is folded. By thread id, for the app's life.
     pub folded_threads: RwSignal<HashSet<String>>,
     pub shown_resolved: RwSignal<HashSet<String>>,
+    /// Findings whose collapsed "other reviews" drawer the reader expanded,
+    /// keyed by thread id. Default is collapsed so only the winning review
+    /// comment shows first.
+    pub expanded_other_reviews: RwSignal<HashSet<String>>,
     /// Every card that has arrived since launch. A thread's card starts
     /// collapsed when the thread is outdated, and that default is applied
     /// once, when the thread first arrives; after that the reader's own
@@ -2055,6 +2064,7 @@ impl ReviewState {
             docs: RwSignal::new(None),
             comment_threads: RwSignal::new(Arc::new(Vec::new())),
             settled_findings: RwSignal::new(HashSet::new()),
+            duplicate_findings: RwSignal::new(HashSet::new()),
             composer: RwSignal::new(None),
             composer_opened: RwSignal::new(0),
             sent_composer: RwSignal::new(None),
@@ -2071,6 +2081,7 @@ impl ReviewState {
             opened_cards: RwSignal::new(HashSet::new()),
             folded_threads: RwSignal::new(HashSet::new()),
             shown_resolved: RwSignal::new(HashSet::new()),
+            expanded_other_reviews: RwSignal::new(HashSet::new()),
             known_cards: RwSignal::new(HashSet::new()),
             agent_last: RwSignal::new(None),
             work_modes: RwSignal::new(HashMap::new()),
@@ -2301,6 +2312,7 @@ impl ReviewState {
         self.lsp_status.set(ServerStatuses::default());
         self.comment_threads.set(Arc::new(Vec::new()));
         self.settled_findings.set(HashSet::new());
+        self.duplicate_findings.set(HashSet::new());
         self.composer.set(None);
         self.sent_composer.set(None);
         self.selection.set(None);
@@ -4906,6 +4918,23 @@ impl ReviewState {
         });
     }
 
+    /// Whether the collapsed "other reviews" drawer on a consolidated finding
+    /// thread is currently expanded. Tracked.
+    pub fn other_reviews_expanded(&self, thread_id: &str) -> bool {
+        self.expanded_other_reviews
+            .with(|set| set.contains(thread_id))
+    }
+
+    /// Toggle whether the other reviewers' comments beneath a consolidated
+    /// finding are expanded.
+    pub fn toggle_other_reviews(&self, thread_id: &str) {
+        self.expanded_other_reviews.update(|set| {
+            if !set.remove(thread_id) {
+                set.insert(thread_id.to_string());
+            }
+        });
+    }
+
     /// The chevron was clicked: a collapsed card opens, an open one
     /// collapses.
     pub fn toggle_card(&self, card: &CardId) {
@@ -5834,7 +5863,8 @@ impl ReviewState {
                 .with(|settled| settled.contains(&thread.id))
     }
 
-    /// Takes note of which of the item's findings are fixed or dismissed.
+    /// Takes note of which of the item's findings are fixed, dismissed, or
+    /// linked as duplicates.
     pub fn settle_findings(&self, findings: &[ReviewFindingSummary]) {
         let settled: HashSet<String> = findings
             .iter()
@@ -5843,6 +5873,17 @@ impl ReviewState {
             .collect();
         if self.settled_findings.with_untracked(|was| *was != settled) {
             self.settled_findings.set(settled);
+        }
+        let duplicates: HashSet<String> = findings
+            .iter()
+            .filter(|summary| summary.finding.duplicate_of.is_some())
+            .map(|summary| summary.finding.thread_id.clone())
+            .collect();
+        if self
+            .duplicate_findings
+            .with_untracked(|was| *was != duplicates)
+        {
+            self.duplicate_findings.set(duplicates);
         }
     }
 

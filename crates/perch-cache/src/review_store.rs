@@ -1573,6 +1573,30 @@ impl Cache {
         rows.into_iter().map(observation_from_row).collect()
     }
 
+    /// Findings linked directly or transitively as `duplicate_of`
+    /// `canonical_finding_id`, oldest first.
+    pub fn list_duplicate_findings(
+        &self,
+        canonical_finding_id: &str,
+    ) -> Result<Vec<Finding>, CacheError> {
+        let sql = format!(
+            "WITH RECURSIVE dupes(id) AS (
+                SELECT id FROM review_findings WHERE duplicate_of_id = ?1
+                UNION ALL
+                SELECT f.id FROM review_findings f JOIN dupes d ON f.duplicate_of_id = d.id
+             )
+             SELECT {FINDING_COLUMNS} FROM review_findings
+             WHERE id IN (SELECT id FROM dupes)
+             ORDER BY created_at, id"
+        );
+        let rows = {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mapped = stmt.query_map(params![canonical_finding_id], read_finding_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        rows.into_iter().map(finding_from_row).collect()
+    }
+
     /// Append an immutable mapping decision. Replaying the exact same mapping
     /// id is harmless; reusing its id for different evidence is rejected.
     pub fn insert_anchor_mapping(
@@ -1735,7 +1759,8 @@ pub(super) fn open_finding_of_draft_on(
         .query_row(
             "SELECT f.id FROM review_findings f
              JOIN review_observations o ON o.finding_id = f.id
-             WHERE o.message_id = ?1 AND o.kind = 'reported' AND f.disposition = 'open'
+             WHERE o.message_id = ?1 AND o.kind IN ('reported', 'verified_present')
+               AND f.disposition = 'open'
              LIMIT 1",
             params![message_id],
             |row| row.get(0),
@@ -1763,7 +1788,7 @@ fn remove_own_draft_on(conn: &rusqlite::Connection, finding_id: &str) -> Result<
         .query_row(
             "SELECT m.id FROM review_observations o
              JOIN comment_messages m ON m.id = o.message_id
-             WHERE o.finding_id = ?1 AND o.kind = 'reported'
+             WHERE o.finding_id = ?1 AND o.kind IN ('reported', 'verified_present')
                AND m.origin = 'github' AND m.remote_id IS NULL AND m.author_kind = 'user'
              LIMIT 1",
             params![finding_id],
@@ -2098,49 +2123,14 @@ impl Cache {
         at: Timestamp,
     ) -> Result<Finding, CacheError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let finding = load_finding_on(&tx, finding_id)?
-            .ok_or_else(|| CacheError::ReviewConflict(format!("no finding {finding_id}")))?;
-        ensure_related_finding_on(&tx, &finding, canonical_finding_id)?;
-        if finding.duplicate_of.as_deref() == Some(canonical_finding_id) {
-            return Ok(finding);
-        }
-        let cycle: bool = tx.query_row(
-            "WITH RECURSIVE chain(id) AS (
-                SELECT ?1 UNION ALL
-                SELECT f.duplicate_of_id FROM review_findings f JOIN chain c ON f.id=c.id
-                WHERE f.duplicate_of_id IS NOT NULL
-             ) SELECT EXISTS(SELECT 1 FROM chain WHERE id=?2)",
-            params![canonical_finding_id, finding_id],
-            |row| row.get(0),
-        )?;
-        if cycle {
-            return Err(CacheError::ReviewConflict(
-                "duplicate links cannot form a cycle".into(),
-            ));
-        }
-        // The finding it duplicates says it; two drafts would say it twice.
-        remove_own_draft_on(&tx, finding_id)?;
-        tx.execute(
-            "UPDATE review_findings SET duplicate_of_id=?2, possible_duplicate_of_id=NULL,
-             updated_at=?3 WHERE id=?1",
-            params![finding_id, canonical_finding_id, at.to_string()],
-        )?;
-        insert_audit_on(
+        let stored = link_duplicate_on(
             &tx,
-            FindingAuditInsert {
-                finding_id,
-                action: FindingAuditAction::DuplicateLinked,
-                from: finding.disposition,
-                to: finding.disposition,
-                related_finding_id: Some(canonical_finding_id),
-                snapshot_id: finding.last_checked_snapshot_id.as_deref(),
-                reason,
-                evidence,
-                at,
-            },
+            finding_id,
+            canonical_finding_id,
+            reason,
+            evidence,
+            at,
         )?;
-        let stored = load_finding_on(&tx, finding_id)?
-            .ok_or_else(|| CacheError::Corrupt("linked duplicate finding".into()))?;
         tx.commit()?;
         Ok(stored)
     }
@@ -2152,16 +2142,35 @@ impl Cache {
         evidence: &ReviewEvidence,
         at: Timestamp,
     ) -> Result<Finding, CacheError> {
+        self.unlink_duplicate_with_restore(finding_id, reason, evidence, None, false, at)
+            .map(|(finding, _)| finding)
+    }
+
+    /// Unlink a duplicate finding and, when its thread became empty after
+    /// linking removed its draft, restore its opening message if `restore_body`
+    /// is provided. Returns `(unlinked_finding, previous_canonical_finding_id)`.
+    pub fn unlink_duplicate_with_restore(
+        &self,
+        finding_id: &str,
+        reason: Option<&str>,
+        evidence: &ReviewEvidence,
+        restore_body: Option<&str>,
+        restore_as_draft: bool,
+        at: Timestamp,
+    ) -> Result<(Finding, Option<String>), CacheError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let finding = load_finding_on(&tx, finding_id)?
             .ok_or_else(|| CacheError::ReviewConflict(format!("no finding {finding_id}")))?;
-        let Some(previous) = finding.duplicate_of.as_deref() else {
-            return Ok(finding);
+        let Some(previous) = finding.duplicate_of.clone() else {
+            return Ok((finding, None));
         };
         tx.execute(
             "UPDATE review_findings SET duplicate_of_id=NULL, updated_at=?2 WHERE id=?1",
             params![finding_id, at.to_string()],
         )?;
+        if let Some(body) = restore_body.filter(|b| !b.trim().is_empty()) {
+            restore_finding_message_if_empty_on(&tx, &finding, body, restore_as_draft, at)?;
+        }
         insert_audit_on(
             &tx,
             FindingAuditInsert {
@@ -2169,18 +2178,354 @@ impl Cache {
                 action: FindingAuditAction::DuplicateUnlinked,
                 from: finding.disposition,
                 to: finding.disposition,
-                related_finding_id: Some(previous),
+                related_finding_id: Some(&previous),
                 snapshot_id: finding.last_checked_snapshot_id.as_deref(),
                 reason,
                 evidence,
                 at,
             },
         )?;
+        recompute_groups_for_finding_on(&tx, finding_id)?;
+        recompute_groups_for_finding_on(&tx, &previous)?;
         let stored = load_finding_on(&tx, finding_id)?
             .ok_or_else(|| CacheError::Corrupt("unlinked duplicate finding".into()))?;
         tx.commit()?;
-        Ok(stored)
+        Ok((stored, Some(previous)))
     }
+
+    /// Apply one consolidated cluster atomically: link every duplicate finding
+    /// to `winner_finding_id` (removing their drafts and recording audit
+    /// entries), and optionally promote a winning observation on the winner
+    /// finding to be its opening message when that message is still unposted.
+    pub fn consolidate_finding_cluster(
+        &self,
+        cluster: &FindingConsolidation,
+        at: Timestamp,
+    ) -> Result<ConsolidationApplied, CacheError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let winner = load_finding_on(&tx, &cluster.winner_finding_id)?.ok_or_else(|| {
+            CacheError::ReviewConflict(format!("no finding {}", cluster.winner_finding_id))
+        })?;
+        if winner.duplicate_of.is_some() {
+            return Err(CacheError::ReviewConflict(format!(
+                "winning finding {} is already a duplicate",
+                winner.id
+            )));
+        }
+        let mut linked = Vec::new();
+        for dup_id in &cluster.duplicate_finding_ids {
+            if dup_id == &cluster.winner_finding_id {
+                continue;
+            }
+            let Some(dup) = load_finding_on(&tx, dup_id)? else {
+                continue;
+            };
+            if dup.item_id != winner.item_id || dup.duplicate_of.is_some() {
+                continue;
+            }
+            link_duplicate_on(
+                &tx,
+                dup_id,
+                &cluster.winner_finding_id,
+                Some(&cluster.reason),
+                &cluster.evidence,
+                at,
+            )?;
+            linked.push(dup_id.clone());
+        }
+
+        let mut promoted = false;
+        if let Some(promo) = cluster.promote_observation.as_ref() {
+            promoted = promote_observation_on(
+                &tx,
+                &winner,
+                &promo.observation_id,
+                &promo.message_body,
+                at,
+            )?;
+        }
+
+        recompute_groups_for_finding_on(&tx, &winner.id)?;
+        tx.commit()?;
+        Ok(ConsolidationApplied {
+            winner_finding_id: winner.id,
+            linked_duplicate_ids: linked,
+            promoted_observation: promoted,
+        })
+    }
+}
+
+/// One cluster produced by LLM review consolidation.
+#[derive(Debug, Clone)]
+pub struct FindingConsolidation {
+    pub winner_finding_id: String,
+    pub promote_observation: Option<PromotedObservation>,
+    pub duplicate_finding_ids: Vec<String>,
+    pub reason: String,
+    pub evidence: ReviewEvidence,
+}
+
+/// An observation on the winning finding promoted to own its opening message.
+#[derive(Debug, Clone)]
+pub struct PromotedObservation {
+    pub observation_id: String,
+    pub message_body: String,
+}
+
+/// Outcome of applying one [`FindingConsolidation`] cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidationApplied {
+    pub winner_finding_id: String,
+    pub linked_duplicate_ids: Vec<String>,
+    pub promoted_observation: bool,
+}
+
+fn link_duplicate_on(
+    tx: &rusqlite::Connection,
+    finding_id: &str,
+    canonical_finding_id: &str,
+    reason: Option<&str>,
+    evidence: &ReviewEvidence,
+    at: Timestamp,
+) -> Result<Finding, CacheError> {
+    let finding = load_finding_on(tx, finding_id)?
+        .ok_or_else(|| CacheError::ReviewConflict(format!("no finding {finding_id}")))?;
+    ensure_related_finding_on(tx, &finding, canonical_finding_id)?;
+    if finding.duplicate_of.as_deref() == Some(canonical_finding_id) {
+        return Ok(finding);
+    }
+    let cycle: bool = tx.query_row(
+        "WITH RECURSIVE chain(id) AS (
+            SELECT ?1 UNION ALL
+            SELECT f.duplicate_of_id FROM review_findings f JOIN chain c ON f.id=c.id
+            WHERE f.duplicate_of_id IS NOT NULL
+         ) SELECT EXISTS(SELECT 1 FROM chain WHERE id=?2)",
+        params![canonical_finding_id, finding_id],
+        |row| row.get(0),
+    )?;
+    if cycle {
+        return Err(CacheError::ReviewConflict(
+            "duplicate links cannot form a cycle".into(),
+        ));
+    }
+    // The finding it duplicates says it; two drafts would say it twice.
+    remove_own_draft_on(tx, finding_id)?;
+    tx.execute(
+        "UPDATE review_findings SET duplicate_of_id=?2, possible_duplicate_of_id=NULL,
+         updated_at=?3 WHERE id=?1",
+        params![finding_id, canonical_finding_id, at.to_string()],
+    )?;
+    // If the canonical finding previously carried a reverse possible-duplicate
+    // hint pointing at `finding_id`, clear it now that `finding_id` is linked
+    // underneath it.
+    tx.execute(
+        "UPDATE review_findings SET possible_duplicate_of_id=NULL, updated_at=?3
+         WHERE id=?1 AND possible_duplicate_of_id=?2",
+        params![canonical_finding_id, finding_id, at.to_string()],
+    )?;
+    insert_audit_on(
+        tx,
+        FindingAuditInsert {
+            finding_id,
+            action: FindingAuditAction::DuplicateLinked,
+            from: finding.disposition,
+            to: finding.disposition,
+            related_finding_id: Some(canonical_finding_id),
+            snapshot_id: finding.last_checked_snapshot_id.as_deref(),
+            reason,
+            evidence,
+            at,
+        },
+    )?;
+    recompute_groups_for_finding_on(tx, finding_id)?;
+    recompute_groups_for_finding_on(tx, canonical_finding_id)?;
+    load_finding_on(tx, finding_id)?
+        .ok_or_else(|| CacheError::Corrupt("linked duplicate finding".into()))
+}
+
+fn promote_observation_on(
+    tx: &rusqlite::Connection,
+    winner: &Finding,
+    observation_id: &str,
+    message_body: &str,
+    at: Timestamp,
+) -> Result<bool, CacheError> {
+    if message_body.trim().is_empty() {
+        return Ok(false);
+    }
+    let target: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT attempt_id, kind, message_id FROM review_observations
+             WHERE id=?1 AND finding_id=?2",
+            params![observation_id, winner.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((target_attempt_id, target_kind, target_message_id)) = target else {
+        return Ok(false);
+    };
+    if target_kind != "reported" && target_kind != "verified_present" {
+        return Ok(false);
+    }
+    if target_message_id.is_some() {
+        // Already owns the opening message.
+        return Ok(false);
+    }
+    let current_owner: Option<(String, String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT o.id, o.message_id, m.author_kind, m.remote_id
+             FROM review_observations o
+             JOIN comment_messages m ON m.id = o.message_id
+             WHERE o.finding_id = ?1 AND o.message_id IS NOT NULL
+             ORDER BY o.created_at, o.id
+             LIMIT 1",
+            params![winner.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((old_obs_id, msg_id, author_kind, remote_id)) = current_owner else {
+        return Ok(false);
+    };
+    if remote_id.is_some() {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE review_observations SET message_id = NULL WHERE id = ?1",
+        params![old_obs_id],
+    )?;
+    tx.execute(
+        "UPDATE review_observations SET message_id = ?2 WHERE id = ?1",
+        params![observation_id, msg_id],
+    )?;
+    if author_kind == "agent" {
+        let attempt: Option<(String, String)> = tx
+            .query_row(
+                "SELECT backend, model FROM reviewer_attempts WHERE id = ?1",
+                params![target_attempt_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((backend, model)) = attempt {
+            tx.execute(
+                "UPDATE comment_messages SET body = ?2, author = ?3, author_model = ?4
+                 WHERE id = ?1",
+                params![msg_id, message_body, backend, model],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE comment_messages SET body = ?2 WHERE id = ?1",
+                params![msg_id, message_body],
+            )?;
+        }
+    } else {
+        tx.execute(
+            "UPDATE comment_messages SET body = ?2 WHERE id = ?1",
+            params![msg_id, message_body],
+        )?;
+    }
+    tx.execute(
+        "UPDATE review_findings SET updated_at = ?2 WHERE id = ?1",
+        params![winner.id, at.to_string()],
+    )?;
+    Ok(true)
+}
+
+fn restore_finding_message_if_empty_on(
+    tx: &rusqlite::Connection,
+    finding: &Finding,
+    body: &str,
+    as_draft: bool,
+    at: Timestamp,
+) -> Result<(), CacheError> {
+    let existing_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM comment_messages WHERE thread_id = ?1",
+        params![finding.thread_id],
+        |row| row.get(0),
+    )?;
+    if existing_count > 0 {
+        return Ok(());
+    }
+    let has_anchor: bool = tx
+        .query_row(
+            "SELECT path IS NOT NULL AND line IS NOT NULL FROM comment_threads WHERE id = ?1",
+            params![finding.thread_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let primary: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT o.id, a.backend, a.model, o.created_at
+             FROM review_observations o
+             JOIN reviewer_attempts a ON a.id = o.attempt_id
+             WHERE o.finding_id = ?1 AND o.kind IN ('reported', 'verified_present')
+             ORDER BY CASE WHEN o.kind = 'reported' THEN 0 ELSE 1 END, o.created_at, o.id
+             LIMIT 1",
+            params![finding.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((obs_id, backend, model, created_at_raw)) = primary else {
+        return Ok(());
+    };
+    let created_at = created_at_raw.parse::<Timestamp>().unwrap_or(at);
+    let make_draft = as_draft && has_anchor;
+    let (origin, author) = if make_draft {
+        tx.execute(
+            "UPDATE comment_threads SET origin = 'github' WHERE id = ?1",
+            params![finding.thread_id],
+        )?;
+        (ThreadOrigin::Remote, Author::User)
+    } else {
+        (ThreadOrigin::Local, Author::Agent { backend, model })
+    };
+    let message_id = comments::new_id();
+    insert_comment_message_row(
+        tx,
+        &CommentMessage {
+            id: message_id.clone(),
+            thread_id: finding.thread_id.clone(),
+            origin,
+            author,
+            body: body.to_string(),
+            created_at,
+            run: None,
+            remote_id: None,
+            handle: None,
+            html_url: None,
+            diff_hunk: None,
+            reactions: Reactions::default(),
+        },
+    )?;
+    tx.execute(
+        "UPDATE review_observations SET message_id = ?2 WHERE id = ?1",
+        params![obs_id, message_id],
+    )?;
+    Ok(())
+}
+
+fn recompute_groups_for_finding_on(
+    conn: &rusqlite::Connection,
+    finding_id: &str,
+) -> Result<(), CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT group_id FROM (
+            SELECT created_group_id AS group_id FROM review_findings
+            WHERE id = ?1 AND created_group_id IS NOT NULL
+            UNION
+            SELECT a.group_id FROM review_observations o
+            JOIN reviewer_attempts a ON a.id = o.attempt_id
+            WHERE o.finding_id = ?1
+         )",
+    )?;
+    let groups: Vec<String> = stmt
+        .query_map(params![finding_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for group_id in groups {
+        recompute_group_counts_on(conn, &group_id)?;
+    }
+    Ok(())
 }
 
 pub(super) fn delete_review_history_on(
@@ -2629,12 +2974,15 @@ fn recompute_group_counts_on(
 ) -> Result<(), CacheError> {
     conn.execute(
         "UPDATE review_groups SET
-           new_findings=(SELECT COUNT(*) FROM review_findings WHERE created_group_id=?1),
-           still_present=(SELECT COUNT(DISTINCT o.finding_id)
+           new_findings=(SELECT COUNT(*) FROM review_findings
+             WHERE created_group_id=?1 AND duplicate_of_id IS NULL),
+           still_present=(SELECT COUNT(DISTINCT COALESCE(f.duplicate_of_id, f.id))
              FROM review_observations o JOIN reviewer_attempts a ON a.id=o.attempt_id
              JOIN review_findings f ON f.id=o.finding_id
+             LEFT JOIN review_findings c ON c.id=f.duplicate_of_id
              WHERE a.group_id=?1 AND o.kind IN ('reported','verified_present')
-               AND (f.created_group_id IS NULL OR f.created_group_id<>?1)),
+               AND (COALESCE(c.created_group_id, f.created_group_id) IS NULL
+                    OR COALESCE(c.created_group_id, f.created_group_id)<>?1)),
            verified_fixed=(SELECT COUNT(DISTINCT o.finding_id)
              FROM review_observations o JOIN reviewer_attempts a ON a.id=o.attempt_id
              WHERE a.group_id=?1 AND o.kind='verified_fixed'),
@@ -4532,5 +4880,161 @@ mod tests {
         assert_eq!(successes, 1);
         let cache = Cache::open(&path, None).unwrap();
         assert_eq!(cache.list_review_groups("item", None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn consolidation_links_duplicates_promotes_winner_and_unlink_restores_message() {
+        let cache = Cache::open_in_memory().unwrap();
+        insert_item(&cache, "item");
+        cache
+            .admit_review_group(&admission(
+                "g1",
+                "s1",
+                "item",
+                vec![attempt("a1", "codex", 1), attempt("a2", "gemini", 1)],
+                1,
+            ))
+            .unwrap();
+        save_output(&cache, "a1", "output", 2);
+        cache
+            .ingest_review_output(&ingestion(vec![
+                drafted_report("f1", "t1", "o1"),
+                drafted_report("f2", "t2", "o2"),
+            ]))
+            .unwrap();
+        // Second reviewer in the same group attaches an observation to f2,
+        // simulating a heuristic merge where o3 has better prose.
+        cache
+            .transition_reviewer_attempt("a2", ReviewerPhase::Reviewing, stamp(4))
+            .unwrap();
+        cache
+            .save_reviewer_output(&StoredReviewerOutput {
+                attempt_id: "a2".into(),
+                output_id: "out-2".into(),
+                raw_result: "better neon wording".into(),
+                diagnostics: None,
+                verification_input: ReviewVerificationInput::default(),
+                saved_at: stamp(4),
+            })
+            .unwrap();
+        cache
+            .ingest_review_output(&ReviewIngestion {
+                attempt_id: "a2".into(),
+                output_id: "out-2".into(),
+                result_kind: ReviewResultKind::Findings,
+                observations: vec![ReconciledObservation {
+                    finding: FindingTarget::Existing {
+                        finding_id: "f2".into(),
+                    },
+                    observation: NewObservation {
+                        id: "o3".into(),
+                        source_output_id: "s:3".into(),
+                        kind: ObservationKind::VerifiedPresent,
+                        title: "Better Neon title".into(),
+                        body: "Better Neon body".into(),
+                        severity: FindingSeverity::High,
+                        anchor: Some(anchor("s1")),
+                        evidence: ReviewEvidence::default(),
+                        additional_message: None,
+                        created_at: stamp(4),
+                    },
+                }],
+                anchor_mappings: Vec::new(),
+                completed_at: stamp(4),
+            })
+            .unwrap();
+
+        assert_eq!(
+            cache.load_review_group("g1").unwrap().unwrap().new_findings,
+            2
+        );
+        assert_eq!(draft_ids(&cache), ["message-o1", "message-o2"]);
+
+        let applied = cache
+            .consolidate_finding_cluster(
+                &FindingConsolidation {
+                    winner_finding_id: "f2".into(),
+                    promote_observation: Some(PromotedObservation {
+                        observation_id: "o3".into(),
+                        message_body: "**High · Better Neon title**\n\nBetter Neon body".into(),
+                    }),
+                    duplicate_finding_ids: vec!["f1".into()],
+                    reason: "Same root cause".into(),
+                    evidence: ReviewEvidence {
+                        note: Some("Consolidated by test".into()),
+                        ..ReviewEvidence::default()
+                    },
+                },
+                stamp(5),
+            )
+            .unwrap();
+        assert_eq!(applied.winner_finding_id, "f2");
+        assert_eq!(applied.linked_duplicate_ids, ["f1"]);
+        assert!(applied.promoted_observation);
+
+        // f1 is linked under f2 and its draft is removed; group count drops to 1.
+        assert_eq!(
+            cache.load_finding("f1").unwrap().unwrap().duplicate_of.as_deref(),
+            Some("f2")
+        );
+        assert_eq!(
+            cache
+                .list_duplicate_findings("f2")
+                .unwrap()
+                .into_iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            ["f1"]
+        );
+        assert_eq!(
+            cache.load_review_group("g1").unwrap().unwrap().new_findings,
+            1
+        );
+        assert_eq!(draft_ids(&cache), ["message-o2"]);
+        let t2 = thread_of(&cache, "t2");
+        assert_eq!(t2.messages.len(), 1);
+        assert_eq!(
+            t2.messages[0].body,
+            "**High · Better Neon title**\n\nBetter Neon body"
+        );
+        // Observation ownership moved from o2 to o3 cleanly.
+        let f2_obs = cache.list_finding_observations("f2").unwrap();
+        assert_eq!(f2_obs.len(), 2);
+        assert_eq!(f2_obs[0].id, "o2");
+        assert_eq!(f2_obs[0].message_id, None);
+        assert_eq!(f2_obs[1].id, "o3");
+        assert_eq!(f2_obs[1].message_id.as_deref(), Some("message-o2"));
+
+        // Deleting the promoted draft still dismisses f2.
+        assert_eq!(
+            cache.delete_draft("message-o2").unwrap().as_deref(),
+            Some("f2")
+        );
+        assert_eq!(
+            cache.load_finding("f2").unwrap().unwrap().disposition,
+            FindingDisposition::Dismissed
+        );
+
+        // Unlinking f1 with restore brings its draft back and updates counts.
+        let (unlinked, previous) = cache
+            .unlink_duplicate_with_restore(
+                "f1",
+                Some("Unlinked"),
+                &ReviewEvidence::default(),
+                Some("**High · Problem f1**\n\nFinding f1"),
+                true,
+                stamp(6),
+            )
+            .unwrap();
+        assert_eq!(unlinked.duplicate_of, None);
+        assert_eq!(previous.as_deref(), Some("f2"));
+        assert_eq!(
+            cache.load_review_group("g1").unwrap().unwrap().new_findings,
+            2
+        );
+        let t1 = thread_of(&cache, "t1");
+        assert_eq!(t1.origin, ThreadOrigin::Remote);
+        assert_eq!(t1.messages.len(), 1);
+        assert_eq!(t1.messages[0].body, "**High · Problem f1**\n\nFinding f1");
     }
 }

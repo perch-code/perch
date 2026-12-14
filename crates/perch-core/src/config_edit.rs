@@ -167,6 +167,9 @@ pub enum Setting {
     AgentModel(Option<String>),
     AgentSummaryModel(Option<String>),
     AgentSummaryProvider(Option<String>),
+    AgentReviewConsolidationModel(Option<String>),
+    AgentReviewConsolidationProvider(Option<String>),
+    AgentReviewConsolidationEffort(Option<String>),
     Provider {
         scope: ProviderScope,
         id: String,
@@ -762,6 +765,18 @@ fn place_of(change: &Setting) -> Result<(Place, Option<Value>), String> {
         Setting::AgentSummaryEffort(effort) => {
             (top(&["agent"], "summary_effort".into()), string(effort))
         }
+        Setting::AgentReviewConsolidationProvider(id) => (
+            top(&["agent"], "review_consolidation_provider".into()),
+            string(id),
+        ),
+        Setting::AgentReviewConsolidationModel(model) => (
+            top(&["agent"], "review_consolidation_model".into()),
+            string(model),
+        ),
+        Setting::AgentReviewConsolidationEffort(effort) => (
+            top(&["agent"], "review_consolidation_effort".into()),
+            string(effort),
+        ),
         Setting::AgentEffort { backend, effort } => {
             (top(backend.table(), "effort".into()), string(effort))
         }

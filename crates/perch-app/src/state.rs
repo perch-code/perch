@@ -9812,6 +9812,7 @@ mod tests {
             model: None,
             original_review_number: None,
             title: "The lock is held across an await.".into(),
+            other_reviews: Vec::new(),
         };
         let update = || Event::ReviewFindingUpdated {
             item_id: "wt".into(),

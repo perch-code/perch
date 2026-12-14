@@ -749,6 +749,7 @@ pub(crate) fn cards(state: ReviewState) -> Vec<Card> {
     } else {
         Default::default()
     };
+    let duplicates = state.duplicate_findings.get();
     state.comment_threads.with(|threads| {
         timeline(
             pull.as_deref(),
@@ -758,8 +759,16 @@ pub(crate) fn cards(state: ReviewState) -> Vec<Card> {
                 .map(|i| (i, comments.as_slice(), issue_events.as_slice())),
             &commits,
             // Every thread with something in it, a fixed or dismissed
-            // finding's too, which its card folds to its header.
-            threads.iter().filter(|thread| !thread.messages.is_empty()),
+            // finding's too, which its card folds to its header. Findings
+            // consolidated as duplicates stay tucked under their canonical
+            // finding's "other reviews" drawer unless they hold follow-up or
+            // remote conversation.
+            threads.iter().filter(|thread| {
+                !thread.messages.is_empty()
+                    && (!duplicates.contains(&thread.id)
+                        || thread.messages.len() > 1
+                        || thread.has_github_message())
+            }),
         )
     })
 }
@@ -1995,6 +2004,7 @@ mod tests {
                 model: None,
                 original_review_number: None,
                 title: "The lock is held across an await.".into(),
+                other_reviews: Vec::new(),
             },
         );
         crate::review::close_as_issue::unfold(app, state, "wt");
@@ -2069,6 +2079,7 @@ mod tests {
             model: None,
             original_review_number: None,
             title: "The fence is not needed.".into(),
+            other_reviews: Vec::new(),
         };
         app.apply_with_review(
             crate::backend::Event::ReviewFindingUpdated {

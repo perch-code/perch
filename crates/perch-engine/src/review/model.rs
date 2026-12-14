@@ -653,6 +653,29 @@ impl ReviewGroupSummary {
     }
 }
 
+/// Another reviewer's report of the same finding (from either a sibling
+/// reviewer in the same review group or a repeat review), shown collapsed
+/// beneath the winning comment.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AlternateReview {
+    /// The finding record this observation belongs to (either the canonical
+    /// finding itself or a finding linked to it via `duplicate_of`).
+    pub finding_id: String,
+    pub observation_id: String,
+    pub backend: String,
+    pub model: String,
+    pub effort: String,
+    pub review_number: Option<u64>,
+    pub severity: perch_core::FindingSeverity,
+    pub title: String,
+    pub body: String,
+    pub anchor: Option<perch_core::ReviewAnchor>,
+    /// True when this report lives on a separate finding linked as
+    /// `duplicate_of` the canonical finding, so the reader can unlink it.
+    pub can_unlink: bool,
+    pub created_at: jiff::Timestamp,
+}
+
 /// Durable finding state plus the compact provenance needed to identify it
 /// in the ordinary conversation and Files thread surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -672,6 +695,10 @@ pub struct ReviewFindingSummary {
     /// from the thread, which a dismissal can empty of the draft that
     /// said it.
     pub title: String,
+    /// Other reviewers' reports consolidated under this finding, kept
+    /// collapsed beneath the winning comment by default.
+    #[serde(default)]
+    pub other_reviews: Vec<AlternateReview>,
 }
 
 impl ReviewFindingSummary {

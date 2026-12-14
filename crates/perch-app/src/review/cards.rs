@@ -43,7 +43,7 @@ use perch_git::{LineStatus, Row};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
-use crate::review::model::{Destination, ItemTab, LoadedFile, ReviewState};
+use crate::review::model::{AlternateReview, Destination, ItemTab, LoadedFile, ReviewState};
 use crate::review::threads::{self, ThreadFace};
 use crate::review::timeline::{
     count_of, event_name, event_pieces, short_sha, verdict, Card, Piece,
@@ -3174,6 +3174,13 @@ pub fn thread_card(
                     thread.id.clone(),
                     ThreadFace::Card,
                 ),
+                other_reviews(
+                    app,
+                    state,
+                    backend.clone(),
+                    thread.id.clone(),
+                    ThreadFace::Card,
+                ),
                 threads::follow_up(
                     app,
                     state,
@@ -3573,6 +3580,281 @@ pub(crate) fn finding_controls(
         },
     )
     .style(|s| s.width_full())
+}
+
+/// Other reviewers' reports consolidated beneath a winning finding, collapsed
+/// by default so the reader sees only the winning review comment first and can
+/// expand to compare, swap into the draft, copy, or unlink.
+pub(crate) fn other_reviews(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    thread_id: String,
+    face: ThreadFace,
+) -> impl IntoView {
+    let inset = face.inset();
+    let summary_thread = thread_id.clone();
+    let data = Memo::new(move |_| {
+        let summary = finding_of(app, state, &summary_thread)?;
+        if summary.other_reviews.is_empty() {
+            return None;
+        }
+        let historical = state.historical_review.with(Option::is_some);
+        let item_id = state
+            .item
+            .with(|item| item.as_ref().map(|item| item.id.clone()));
+        let draft_target = (!historical)
+            .then(|| {
+                let item_id = item_id?;
+                state.comment_threads.with(|threads| {
+                    let thread = threads.iter().find(|t| t.id == summary_thread)?;
+                    let draft = thread.messages.iter().find(|m| m.is_draft())?;
+                    Some((item_id, thread.anchor.clone(), draft.id.clone()))
+                })
+            })
+            .flatten();
+        Some((
+            summary.other_reviews,
+            summary.original_review_number,
+            historical,
+            draft_target,
+        ))
+    });
+    let has_any = Memo::new(move |_| data.with(Option::is_some));
+    dyn_container(
+        move || data.get(),
+        move |entry| {
+            let Some((reviews, original_review, historical, draft_target)) = entry else {
+                return Empty::new().into_any();
+            };
+            let count = reviews.len();
+            let mut reviewer_names = Vec::new();
+            for review in &reviews {
+                let name = threads::model_name(&review.backend, &review.model);
+                if !reviewer_names.contains(&name) {
+                    reviewer_names.push(name);
+                }
+            }
+            let summary_label = format!(
+                "{count} other {} \u{b7} {}",
+                if count == 1 { "review" } else { "reviews" },
+                reviewer_names.join(", ")
+            );
+            let expand_thread = thread_id.clone();
+            let expanded = Memo::new(move |_| state.other_reviews_expanded(&expand_thread));
+            let toggle_thread = thread_id.clone();
+            let toggle_key_thread = thread_id.clone();
+            let header = Stack::horizontal((
+                crate::ui::widgets::icon_in(
+                    move || {
+                        let icon = if expanded.get() {
+                            SidebarIcon::ChevronDown
+                        } else {
+                            SidebarIcon::ChevronRight
+                        };
+                        crate::icons::sidebar_icon(icon, theme::fg_subtle())
+                    },
+                    theme::fg_subtle,
+                )
+                .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32)),
+                Label::derived(move || summary_label.clone()).style(|s| {
+                    s.font_size(theme::TEXT_BADGE)
+                        .font_weight(theme::weight_emphasis())
+                        .color(theme::fg_muted())
+                        .text_ellipsis()
+                        .min_width(0.0)
+                        .selectable(false)
+                }),
+            ))
+            .on_event_stop(el::Click, move |_, _| {
+                state.toggle_other_reviews(&toggle_thread);
+            })
+            .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
+                if matches!(key.code, Code::Enter | Code::Space) {
+                    state.toggle_other_reviews(&toggle_key_thread);
+                    EventPropagation::Stop
+                } else {
+                    EventPropagation::Continue
+                }
+            })
+            .debug_name("other-reviews-toggle")
+            .style(move |s| {
+                clickable(s)
+                    .items_center()
+                    .gap(6.0)
+                    .width_full()
+                    .padding_vert(8.0)
+                    .padding_horiz(inset)
+                    .keyboard_navigable()
+                    .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
+                    .hover(|s| s.background(theme::canvas_hover()))
+            });
+
+            let list_backend = backend.clone();
+            let list_thread = thread_id.clone();
+            let list = dyn_container(
+                move || expanded.get(),
+                move |is_open| {
+                    if !is_open {
+                        return Empty::new().into_any();
+                    }
+                    let items = reviews.iter().cloned().map(|alt| {
+                        alternate_review_row(
+                            state,
+                            list_backend.clone(),
+                            list_thread.clone(),
+                            alt,
+                            original_review,
+                            historical,
+                            draft_target.clone(),
+                            inset,
+                        )
+                    });
+                    Stack::vertical_from_iter(items)
+                        .debug_name("other-reviews-list")
+                        .style(|s| s.flex_col().width_full())
+                        .into_any()
+                },
+            )
+            .style(move |s| s.width_full().apply_if(!expanded.get(), |s| s.hide()));
+
+            Stack::vertical((header, list))
+                .debug_name("other-reviews")
+                .style(|s| {
+                    s.flex_col()
+                        .width_full()
+                        .background(theme::perch_bg())
+                        .border_top(1.0)
+                        .border_color(theme::border_muted())
+                })
+                .into_any()
+        },
+    )
+    .style(move |s| s.width_full().apply_if(!has_any.get(), |s| s.hide()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alternate_review_row(
+    state: ReviewState,
+    backend: Rc<Backend>,
+    thread_id: String,
+    alt: AlternateReview,
+    original_review: Option<u64>,
+    historical: bool,
+    draft_target: Option<(String, Option<Anchor>, String)>,
+    inset: f64,
+) -> floem::AnyView {
+    let reviewer = threads::agent_name(&alt.backend, &alt.model, &alt.effort);
+    let (severity_ink, severity_fill) = severity_inks(alt.severity);
+    let severity = finding_severity_label(alt.severity);
+    let formatted = format!("**{severity} \u{b7} {}**\n\n{}", alt.title, alt.body);
+    let review_tag = alt
+        .review_number
+        .filter(|num| Some(*num) != original_review)
+        .map(|num| format!("\u{b7} #{num}"));
+    let location_tag = alt.anchor.as_ref().map(|a| {
+        if a.start_line == a.end_line {
+            format!("\u{b7} {}:{}", a.path, a.start_line)
+        } else {
+            format!("\u{b7} {}:{}-{}", a.path, a.start_line, a.end_line)
+        }
+    });
+
+    let use_as_draft = match draft_target {
+        Some((item_id, anchor, message_id)) => {
+            let save_backend = backend.clone();
+            let draft_body = formatted.clone();
+            quiet_action("Use as draft", "other-review-use-draft", move || {
+                save_backend.save_draft(
+                    &item_id,
+                    Some(thread_id.clone()),
+                    anchor.clone(),
+                    &draft_body,
+                    Some(message_id.clone()),
+                );
+            })
+            .into_any()
+        }
+        None => absent(),
+    };
+    let copy_text = formatted.clone();
+    let copy = quiet_action("Copy", "other-review-copy", move || {
+        copy_to_clipboard(copy_text.clone());
+    });
+    let unlink = if alt.can_unlink && !historical {
+        let finding_id = alt.finding_id.clone();
+        let unlink_backend = backend.clone();
+        thread_action("Unlink", move || {
+            unlink_backend.unlink_review_duplicate(&finding_id);
+        })
+        .debug_name("other-review-unlink")
+        .into_any()
+    } else {
+        absent()
+    };
+
+    let meta_row = Stack::horizontal((
+        threads::agent_avatar(perch_agent::Backend::parse(&alt.backend), 18.0),
+        Label::derived(move || reviewer.clone()).style(|s| {
+            s.font_size(theme::TEXT_META)
+                .font_weight(theme::weight_emphasis())
+                .color(theme::fg())
+                .flex_shrink(0.0_f32)
+                .selectable(false)
+        }),
+        crate::ui::widgets::badge(
+            move || severity.to_string(),
+            severity_ink,
+            severity_fill,
+            None,
+        ),
+        match review_tag {
+            Some(tag) => Label::derived(move || tag.clone())
+                .style(finding_meta)
+                .into_any(),
+            None => absent(),
+        },
+        match location_tag {
+            Some(loc) => Label::derived(move || loc.clone())
+                .style(|s| {
+                    finding_meta(s)
+                        .font_family(theme::CODE_FONT_STACK.to_string())
+                        .text_ellipsis()
+                        .min_width(0.0)
+                        .flex_shrink(1.0_f32)
+                })
+                .into_any(),
+            None => absent(),
+        },
+        Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(8.0)),
+        use_as_draft,
+        copy,
+        unlink,
+    ))
+    .style(|s| {
+        s.items_center()
+            .gap(6.0)
+            .width_full()
+            .min_height(24.0)
+            .min_width(0.0)
+    });
+
+    let body_md = format!("**{}**\n\n{}", alt.title, alt.body);
+    let body = Container::new(markdown::render_linked(&body_md, state))
+        .style(|s| s.width_full().padding_left(24.0).min_width(0.0));
+
+    Stack::vertical((meta_row, body))
+        .debug_name("other-review-row")
+        .style(move |s| {
+            s.flex_col()
+                .width_full()
+                .gap(6.0)
+                .padding_vert(10.0)
+                .padding_horiz(inset)
+                .border_top(1.0)
+                .border_color(theme::border_muted())
+        })
+        .into_any()
 }
 
 /// A chip's ink or fill, read as it is drawn so it follows the appearance.

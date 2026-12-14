@@ -544,6 +544,7 @@ mod tests {
             model: Some("sonnet".into()),
             original_review_number: Some(1),
             title: "Null dereference".into(),
+            other_reviews: Vec::new(),
         };
         test_support::set_reviews(app, vec![active_group.clone(), done_group]);
         app.update_review_finding("pr".into(), finding);
