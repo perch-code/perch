@@ -101,14 +101,18 @@ async fn print(id: &str, scope: &Scope) -> Result<(), String> {
 }
 
 /// The base the app diffs against, found the way the app finds it: the
-/// pull request's fetched base, else the home ref, else the branch as the
-/// remote that names the repository has it, the scan's `upstream` before
-/// `origin`, else origin's, else the branch name as the checkout knows it.
+/// pull request's fetched base, else its base sha as GitHub reported it,
+/// else the home ref, else the branch as the remote that names the
+/// repository has it, the scan's `upstream` before `origin`, else
+/// origin's, else the branch name as the checkout knows it.
 async fn merge_base(git: &Git, worktree: &Path, item: &Item, head: &str) -> Result<String, String> {
     let checkout = item.checkout.as_ref().ok_or("no checkout")?;
     let mut candidates = Vec::new();
     if let Some(pr) = item.pull_request() {
         candidates.push(format!("refs/perch/base/{}", pr.number));
+        if !pr.base_sha.is_empty() {
+            candidates.push(pr.base_sha.clone());
+        }
     }
     candidates.push(perch_git::home_ref(&checkout.base_ref));
     let drivers = perch_forges::default_drivers();

@@ -79,6 +79,8 @@ pub enum Language {
     Tsx,
     Java,
     Python,
+    /// Clojure and ClojureScript, and EDN.
+    Clojure,
 }
 
 impl Language {
@@ -103,6 +105,7 @@ impl Language {
             Some("tsx") => Some(Language::Tsx),
             Some("java") => Some(Language::Java),
             Some("py" | "pyi" | "pyw") => Some(Language::Python),
+            Some("clj" | "cljs" | "cljc" | "cljd" | "edn" | "bb") => Some(Language::Clojure),
             // Files whose name carries the type rather than an extension.
             _ => match name {
                 "Cargo.lock" => Some(Language::Toml),
@@ -124,6 +127,7 @@ impl Language {
             Language::Tsx => "TSX",
             Language::Java => "Java",
             Language::Python => "Python",
+            Language::Clojure => "Clojure",
         }
     }
 
@@ -141,6 +145,7 @@ impl Language {
             "tsx" => Some(Language::Tsx),
             "java" => Some(Language::Java),
             "python" | "py" => Some(Language::Python),
+            "clojure" | "clj" | "cljs" | "cljc" | "edn" => Some(Language::Clojure),
             _ => None,
         }
     }
@@ -250,6 +255,14 @@ impl Language {
                 tree_sitter_python::LANGUAGE,
                 "python",
                 tree_sitter_python::HIGHLIGHTS_QUERY,
+                "",
+                ""
+            ),
+            Language::Clojure => grammar!(
+                CLOJURE,
+                tree_sitter_clojure_orchard::LANGUAGE,
+                "clojure",
+                include_str!("../queries/clojure.scm"),
                 "",
                 ""
             ),
@@ -577,6 +590,20 @@ mod tests {
         assert_eq!(Language::from_path("app/main.py"), Some(Language::Python));
         assert_eq!(Language::from_path("app/stubs.pyi"), Some(Language::Python));
         assert_eq!(Language::from_path("app/gui.pyw"), Some(Language::Python));
+        assert_eq!(
+            Language::from_path("src/app/core.clj"),
+            Some(Language::Clojure)
+        );
+        assert_eq!(
+            Language::from_path("src/app/ui.cljs"),
+            Some(Language::Clojure)
+        );
+        assert_eq!(
+            Language::from_path("src/app/db.cljc"),
+            Some(Language::Clojure)
+        );
+        assert_eq!(Language::from_path("deps.edn"), Some(Language::Clojure));
+        assert_eq!(Language::from_path("bb/tasks.bb"), Some(Language::Clojure));
     }
 
     #[test]
@@ -591,6 +618,8 @@ mod tests {
         assert_eq!(Language::from_fence("java"), Some(Language::Java));
         assert_eq!(Language::from_fence("python"), Some(Language::Python));
         assert_eq!(Language::from_fence("py"), Some(Language::Python));
+        assert_eq!(Language::from_fence("Clojure"), Some(Language::Clojure));
+        assert_eq!(Language::from_fence("edn"), Some(Language::Clojure));
         assert_eq!(Language::from_fence("diff"), None);
     }
 
@@ -631,6 +660,98 @@ mod tests {
     }
 
     #[test]
+    fn clojure_forms_calls_and_literals_are_captured() {
+        let src = r#"(ns app.core
+  (:require [clojure.string :as str]))
+
+;; a note
+(defn- greet
+  "Says hi."
+  [^String name & more]
+  (when (str/blank? name)
+    (throw (IllegalArgumentException. "no name")))
+  (.toUpperCase (str "hi " name \! nil true 1.5 #"\d+" *out*)))
+
+(defrecord Point [x y])
+#_(ignored "form")
+#{1 2} #(inc %) @state 'sym #inst "2026-10-27"
+"#;
+        let spans = highlight(Language::Clojure, src);
+        let names: Vec<(&str, &str)> = spans
+            .iter()
+            .map(|s| (capture_name(s), &src[s.start..s.end]))
+            .collect();
+        let expected = [
+            ("keyword", "ns"),
+            ("type", "app.core"),
+            ("constant", ":require"),
+            ("comment", ";; a note\n"),
+            ("keyword", "defn-"),
+            ("function", "greet"),
+            ("string", "\"Says hi.\""),
+            ("type", "String"),
+            ("operator", "^"),
+            ("operator", "&"),
+            ("keyword", "when"),
+            ("function", "str"),
+            ("function", "/"),
+            ("function", "blank?"),
+            ("keyword", "throw"),
+            ("constructor", "IllegalArgumentException."),
+            ("function.method", ".toUpperCase"),
+            ("string", "\\!"),
+            ("constant.builtin", "nil"),
+            ("constant.builtin", "true"),
+            ("number", "1.5"),
+            ("string.special", "#\"\\d+\""),
+            ("variable.builtin", "*out*"),
+            ("keyword", "defrecord"),
+            ("type", "Point"),
+            ("comment", "#_"),
+            ("punctuation.bracket", "#"),
+            ("punctuation.bracket", "("),
+            ("operator", "@"),
+            ("operator", "'"),
+            ("type", "inst"),
+            ("function", "inc"),
+        ];
+        for pair in expected {
+            assert!(names.contains(&pair), "{pair:?} missing from {names:?}");
+        }
+        // Not a call, so not a function: an argument, and a symbol in a
+        // vector.
+        assert!(!names.iter().any(|(_, t)| *t == "name"), "{names:?}");
+        assert!(!names.contains(&("function", "x")), "{names:?}");
+    }
+
+    #[test]
+    fn a_clojure_package_is_a_type_and_only_def_and_a_word_is_a_def() {
+        let src = r#"(ns app (:import (java.net URI)))
+(java.util.Date. 0)
+(default-config opts)
+(def-locals* "-")
+(deftest parses)
+"#;
+        let spans = highlight(Language::Clojure, src);
+        let names: Vec<(&str, &str)> = spans
+            .iter()
+            .map(|s| (capture_name(s), &src[s.start..s.end]))
+            .collect();
+        for pair in [
+            ("type", "java.net"),
+            ("type", "URI"),
+            ("constructor", "java.util.Date."),
+            ("function", "default-config"),
+            ("function", "def-locals*"),
+            ("keyword", "deftest"),
+            ("function", "parses"),
+        ] {
+            assert!(names.contains(&pair), "{pair:?} missing from {names:?}");
+        }
+        assert!(!names.iter().any(|(_, t)| *t == "opts"), "{names:?}");
+    }
+
+    #[test]
     fn rust_comments_are_captured() {
         let spans = highlight(Language::Rust, "// a note\nfn f() {}\n");
         assert!(spans.iter().any(|s| capture_name(s) == "comment"));
@@ -668,6 +789,7 @@ mod tests {
             ),
             (Language::Java, "class A { int f() { return 1; } }\n"),
             (Language::Python, "def f():\n    return 1\n"),
+            (Language::Clojure, "(defn f [] 1)\n"),
         ];
         for (lang, src) in cases {
             assert!(

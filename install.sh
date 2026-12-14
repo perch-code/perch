@@ -3,8 +3,9 @@
 #   curl -fsSL https://perch.chat/install.sh | sh
 #
 # On a Mac this puts Perch.app in /Applications. On Linux it unpacks Perch
-# into ~/.local/share/perch. Either way it links ~/.local/bin/perch to the
-# app, so `perch context` runs from a terminal or an agent's shell.
+# into ~/.local/share/perch and adds its icon and launcher entry. Either way
+# it links ~/.local/bin/perch to the app, so `perch context` runs from a
+# terminal or an agent's shell.
 # It adds ~/.local/bin to PATH in your shell's startup file unless it is on
 # PATH already or PERCH_NO_MODIFY_PATH is set to something other than 0.
 # PERCH_INSTALL_DIR overrides where Perch.app or the perch folder goes.
@@ -83,6 +84,16 @@ else
 	ln -sf "$dest/perch/perch" "$bin/perch"
 fi
 echo "Linked $bin/perch"
+
+if [ "$os" = linux ]; then
+	# The icon and launcher entry. A release from before --install-desktop
+	# would take the flag for a plain start and open its window, so look for
+	# the flag in the binary first.
+	if grep -qa -- --install-desktop "$dest/perch/perch"; then
+		"$dest/perch/perch" --install-desktop ||
+			echo "Couldn't add Perch's launcher entry; run it from $bin/perch"
+	fi
+fi
 
 # Put ~/.local/bin on PATH in the shell's startup file, as rustup and uv do:
 # a Mac has no ~/.local/bin on PATH, and some Linux shells don't either.

@@ -8,6 +8,7 @@ mod ask_cli;
 mod cli_checkout;
 mod client_settings;
 mod connect_cli;
+mod desktop_entry;
 mod icons;
 mod items_cli;
 mod keymap;
@@ -112,6 +113,11 @@ fn main() {
     // need be, and print its welcome: the link without a window.
     if args.get(1).map(String::as_str) == Some("--connect") {
         std::process::exit(connect_cli::run(&args[2..]));
+    }
+    // The icon and launcher entry a Linux desktop finds Perch by.
+    if args.get(1).map(String::as_str) == Some("--install-desktop") {
+        desktop_entry::run(&args[2..]);
+        return;
     }
     let seeded_theme = client_settings::seed_theme(&perch_core::config::perch_home());
     init_logging();
