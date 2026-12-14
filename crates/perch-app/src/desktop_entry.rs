@@ -10,6 +10,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Desktop entry / window application ID on Linux (Wayland `app_id`, X11
+/// `WM_CLASS`, and `StartupWMClass` in `perch.desktop`).
+pub const APP_ID: &str = "perch";
+
 const ICON: &[u8] = include_bytes!("../../../assets/perch.svg");
 
 pub fn run(args: &[String]) {
@@ -17,18 +21,21 @@ pub fn run(args: &[String]) {
         eprintln!("perch --install-desktop is for Linux; a Mac gets Perch.app");
         std::process::exit(2);
     }
-    let data_dir = match args {
-        [] => default_data_dir(),
-        [dir] => Some(PathBuf::from(dir)),
-        _ => None,
-    };
-    let Some(data_dir) = data_dir else {
+    let Some(data_dir) = resolve_data_dir(args) else {
         eprintln!("usage: perch --install-desktop [data-dir]");
         std::process::exit(2);
     };
     if let Err(error) = install(&data_dir) {
         eprintln!("error: {error}");
         std::process::exit(1);
+    }
+}
+
+fn resolve_data_dir(args: &[String]) -> Option<PathBuf> {
+    match args {
+        [] => default_data_dir(),
+        [dir] if !dir.is_empty() && !dir.starts_with('-') => Some(PathBuf::from(dir)),
+        _ => None,
     }
 }
 
@@ -99,8 +106,9 @@ fn quietly(program: &str, args: &[&std::ffi::OsStr]) {
 }
 
 fn desktop_entry(exec: &str) -> String {
-    // StartupWMClass matches the app_id winit gives the window, which is
-    // how a Wayland compositor ties the window to this entry and its icon.
+    // StartupWMClass matches the Wayland app_id and X11 WM_CLASS set on the
+    // window via WindowConfig::app_id, which is how Linux compositors and
+    // window managers tie the window to this entry and its icon.
     format!(
         "[Desktop Entry]
 Type=Application
@@ -110,7 +118,7 @@ Exec={exec}
 Icon=perch
 Terminal=false
 Categories=Development;
-StartupWMClass=perch
+StartupWMClass={APP_ID}
 "
     )
 }
@@ -188,6 +196,18 @@ mod tests {
     #[test]
     fn the_bundled_icon_is_an_svg() {
         assert!(std::str::from_utf8(ICON).unwrap().contains("<svg"));
+    }
+
+    #[test]
+    fn resolve_data_dir_rejects_empty_and_flag_like_arguments() {
+        assert_eq!(
+            resolve_data_dir(&["/opt/share".into()]),
+            Some(PathBuf::from("/opt/share"))
+        );
+        assert_eq!(resolve_data_dir(&["".into()]), None);
+        assert_eq!(resolve_data_dir(&["--help".into()]), None);
+        assert_eq!(resolve_data_dir(&["-h".into()]), None);
+        assert_eq!(resolve_data_dir(&["/a".into(), "/b".into()]), None);
     }
 
     #[test]

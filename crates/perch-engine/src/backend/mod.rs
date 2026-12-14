@@ -23,7 +23,7 @@ use perch_core::{
     Thread, ThreadOrigin,
 };
 use perch_git::search::MAX_FILE_BYTES;
-use perch_git::{Preparer, ReviewSnapshotStore, Store};
+use perch_git::{Preparer, PullBase, ReviewSnapshotStore, Store};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
 
@@ -12009,7 +12009,7 @@ async fn open_branch_item(ctx: &Ctx, item: Item, navigation_id: u64) -> bool {
             );
             return false;
         }
-        match open_owned_branch(ctx, &repo, &checkout, pull_base_sha(&item)).await {
+        match open_owned_branch(ctx, &repo, &checkout).await {
             Ok(c) => c,
             Err(e) => {
                 ctx.send_navigation_event(
@@ -12023,15 +12023,7 @@ async fn open_branch_item(ctx: &Ctx, item: Item, navigation_id: u64) -> bool {
             }
         }
     } else {
-        match open_own_checkout(
-            ctx,
-            &repo,
-            &checkout,
-            &checkout.base_ref,
-            pull_base_sha(&item),
-        )
-        .await
-        {
+        match open_own_checkout(ctx, &repo, &checkout, &checkout.base_ref, None).await {
             Ok(c) => c,
             Err(e) => {
                 ctx.send_navigation_event(
@@ -12060,7 +12052,9 @@ async fn open_branch_item(ctx: &Ctx, item: Item, navigation_id: u64) -> bool {
         c.last_seen_head = Some(git_checkout.head_sha.clone()).filter(|h| !h.is_empty());
         c.head_sha = git_checkout.head_sha.clone();
         c.on_disk = true;
-        if c.churn.is_some() && churn.is_some() {
+        // No pull request here to count it instead, so a branch cut to
+        // work on someone's pull request, which starts with none, counts too.
+        if churn.is_some() {
             c.churn = churn;
         }
     }
@@ -12084,15 +12078,14 @@ async fn open_branch_item(ctx: &Ctx, item: Item, navigation_id: u64) -> bool {
 
 /// A checkout under the store on a branch Perch cut: back on disk if it
 /// was archived, then read as it is. One cut from a root goes back into
-/// that root and is read as a root's checkout is, against `pull_base`
-/// when the root has it, else the base as the root's remote has it.
+/// that root and is read as a root's checkout is, against the base as
+/// the root's remote has it.
 async fn open_owned_branch(
     ctx: &Ctx,
     repo: &RepoKey,
     checkout: &ItemCheckout,
-    pull_base: Option<&str>,
 ) -> Result<perch_git::Checkout, perch_git::Error> {
-    open_owned_branch_against(ctx, repo, checkout, &checkout.base_ref, pull_base).await
+    open_owned_branch_against(ctx, repo, checkout, &checkout.base_ref, None).await
 }
 
 async fn open_owned_branch_against(
@@ -12100,7 +12093,7 @@ async fn open_owned_branch_against(
     repo: &RepoKey,
     checkout: &ItemCheckout,
     base_ref: &str,
-    pull_base: Option<&str>,
+    pull_base: Option<PullBase<'_>>,
 ) -> Result<perch_git::Checkout, perch_git::Error> {
     let source = match &checkout.source {
         Some(root) => root.clone(),
@@ -12974,9 +12967,10 @@ async fn refresh_scope(ctx: &Ctx, item_id: &str, navigation_id: u64, scope_revis
         if moved {
             let churn = churn_from(git, &checkout).await;
             if let Some(mut item) = ctx.item(item_id) {
+                let has_pr = item.pull_request().is_some();
                 if let Some(c) = item.checkout.as_mut() {
                     c.head_sha = head.clone();
-                    if c.churn.is_some() && churn.is_some() {
+                    if (!has_pr || c.churn.is_some()) && churn.is_some() {
                         c.churn = churn;
                     }
                 }
@@ -13012,23 +13006,38 @@ fn next_scope_gen() -> u64 {
 }
 
 /// The revisions an item's diff may be taken against, as the opens find
-/// them, best first: for a root checkout, a pull request's base as GitHub
-/// last reported it, then the base as its remote has it, since it is the
-/// reader's own clone and has none of Perch's refs; for a checkout in the
-/// store, a pull request's fetched base, then the home ref or the commit
-/// the branch was forked from. The first that resolves is the one.
+/// them, best first: for a root checkout, the resolved root base (choosing
+/// between a pull request's base sha and the remote's base), then the
+/// remaining remote/local candidates; for a checkout in the store, a pull
+/// request's fetched base, then the home ref or the commit the branch was
+/// forked from. The first that resolves is the one.
 async fn base_revs_for(ctx: &Ctx, item: &Item) -> Vec<String> {
     let Some(checkout) = item.checkout.as_ref() else {
         return Vec::new();
     };
-    let base = &checkout.base_ref;
+    let base = item
+        .pull_request()
+        .map(|pr| pr.base_ref.as_str())
+        .filter(|b| !b.is_empty())
+        .unwrap_or(&checkout.base_ref);
     let is_sha = base.len() == 40 && base.chars().all(|c| c.is_ascii_hexdigit());
     if !checkout.owned || checkout.source.is_some() {
-        let mut revs: Vec<String> = pull_base_sha(item)
-            .map(str::to_string)
-            .into_iter()
-            .collect();
-        revs.extend(root_base_revs(ctx, &checkout.path, base).await);
+        let mut revs = Vec::new();
+        if let Some(resolved) = resolve_root_base(
+            ctx,
+            &checkout.path,
+            base,
+            item.pull_request().and_then(PullBase::of),
+        )
+        .await
+        {
+            revs.push(resolved);
+        }
+        for rev in root_base_revs(ctx, &checkout.path, base).await {
+            if !revs.contains(&rev) {
+                revs.push(rev);
+            }
+        }
         return revs;
     }
     let mut out = Vec::new();
@@ -13036,7 +13045,7 @@ async fn base_revs_for(ctx: &Ctx, item: &Item) -> Vec<String> {
         out.push(format!("refs/perch/base/{}", pr.number));
     }
     out.push(if is_sha {
-        base.clone()
+        base.to_string()
     } else {
         perch_git::home_ref(base)
     });
@@ -13070,18 +13079,19 @@ async fn root_base_revs(ctx: &Ctx, path: &Path, base: &str) -> Vec<String> {
     revs
 }
 
-/// The commit GitHub diffs a pull request against, its base branch's tip
-/// as GitHub last reported it, when the item is a pull request.
-///
-/// A root checkout tries it before its remote's base: the reader's clone
-/// fetches when they say so, and a branch that merged the base since it
-/// was last fetched would otherwise show the base's own new commits as
-/// its changes. Where the clone lacks the commit, it does not resolve
-/// and the remote's base is next.
-fn pull_base_sha(item: &Item) -> Option<&str> {
-    item.pull_request()
-        .map(|pr| pr.base_sha.as_str())
-        .filter(|sha| !sha.is_empty())
+/// The commit a root checkout at `path` is diffed against: what
+/// `perch_git::root_base` picks between the pull request's base as its
+/// forge reported it and `base_ref` as the checkout's own remote has it.
+/// The opens, the scan's churn and the scope's refresh all ask here, so
+/// the row's figures and the review agree.
+async fn resolve_root_base(
+    ctx: &Ctx,
+    path: &Path,
+    base_ref: &str,
+    pull_base: Option<PullBase<'_>>,
+) -> Option<String> {
+    let revs = root_base_revs(ctx, path, base_ref).await;
+    perch_git::root_base(ctx.preparer.git(), path, pull_base, &revs).await
 }
 
 /// One coherent GraphQL snapshot for detailed checks and merge readiness.
@@ -19026,75 +19036,99 @@ async fn scan_roots(ctx: &Ctx) -> bool {
                     .canonicalize()
                     .unwrap_or_else(|_| entry.path.clone());
                 seen.insert((path.clone(), branch.clone()));
-                let churn = perch_git::branch_churn(git, &entry.path, base_ref)
-                    .await
-                    .ok();
                 let existing = ctx
                     .with_cache(|c| c.find_item_by_branch(&key, &branch).ok().flatten())
                     .flatten();
+                if let Some(existing_item) = existing {
+                    if existing_item.checkout.as_ref().is_none_or(|c| c.owned) {
+                        continue;
+                    }
+                    let desired_base = existing_item
+                        .pull_request()
+                        .map(|pr| pr.base_ref.as_str())
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or(scan.base.as_str())
+                        .to_string();
+                    let churn_base = match existing_item.pull_request() {
+                        Some(pr) => {
+                            resolve_root_base(ctx, &entry.path, &desired_base, PullBase::of(pr))
+                                .await
+                        }
+                        None => None,
+                    };
+                    let churn = perch_git::branch_churn(
+                        git,
+                        &entry.path,
+                        churn_base.as_deref().unwrap_or(base_ref),
+                    )
+                    .await
+                    .ok();
+                    let Some(mut item) = ctx.item(&existing_item.id) else {
+                        continue;
+                    };
+                    if item.pull_request().is_some() && existing_item.pull_request().is_none() {
+                        continue;
+                    }
+                    let Some(c) = item.checkout.as_mut() else {
+                        continue;
+                    };
+                    if c.owned {
+                        continue;
+                    }
+                    let moved = c.head_sha != entry.head_sha
+                        || !c.on_disk
+                        || c.churn != churn
+                        || c.base_ref != desired_base
+                        || c.path != path;
+                    // A row the scan put away, because the branch was
+                    // not checked out anywhere, comes back when it is.
+                    // One the reader archived keeps its directory in
+                    // the row and stays put.
+                    let returned = item.archived_at.is_some() && !c.on_disk;
+                    if moved {
+                        c.head_sha = entry.head_sha.clone();
+                        c.on_disk = true;
+                        c.churn = churn;
+                        c.base_ref = desired_base;
+                        c.path = path;
+                        if returned {
+                            item.archived_at = None;
+                        }
+                        ctx.with_cache(|cache| cache.update_item(&item));
+                        changed = true;
+                    }
+                    if count_divergence(git, &mut item).await {
+                        ctx.with_cache(|cache| cache.update_item(&item));
+                        changed = true;
+                    }
+                    continue;
+                }
+                let churn = perch_git::branch_churn(git, &entry.path, base_ref)
+                    .await
+                    .ok();
                 // A branch with no row may be one renamed under its row; the
                 // row follows it, and what hangs off it stays.
-                if existing.is_none()
-                    && follow_rename(ctx, &key, &path, &branch, &entry.head_sha, churn).await
-                {
+                if follow_rename(ctx, &key, &path, &branch, &entry.head_sha, churn).await {
                     changed = true;
                     continue;
                 }
-                match existing {
-                    Some(mut item) => {
-                        let Some(c) = item.checkout.as_mut() else {
-                            continue;
-                        };
-                        if c.owned {
-                            continue;
-                        }
-                        let moved = c.head_sha != entry.head_sha
-                            || !c.on_disk
-                            || c.churn != churn
-                            || c.base_ref != scan.base
-                            || c.path != path;
-                        // A row the scan put away, because the branch was
-                        // not checked out anywhere, comes back when it is.
-                        // One the reader archived keeps its directory in
-                        // the row and stays put.
-                        let returned = item.archived_at.is_some() && !c.on_disk;
-                        if moved {
-                            c.head_sha = entry.head_sha.clone();
-                            c.on_disk = true;
-                            c.churn = churn;
-                            c.base_ref.clone_from(&scan.base);
-                            c.path = path;
-                            if returned {
-                                item.archived_at = None;
-                            }
-                            ctx.with_cache(|cache| cache.update_item(&item));
-                            changed = true;
-                        }
-                        if count_divergence(git, &mut item).await {
-                            ctx.with_cache(|cache| cache.update_item(&item));
-                            changed = true;
-                        }
-                    }
-                    None => {
-                        let mut item = Item::new(&key, Timestamp::now());
-                        item.checkout = Some(ItemCheckout {
-                            branch,
-                            base_ref: scan.base.clone(),
-                            head_sha: entry.head_sha.clone(),
-                            path,
-                            owned: false,
-                            on_disk: true,
-                            churn,
-                            last_seen_head: None,
-                            divergence: None,
-                            source: None,
-                        });
-                        if let Some(Err(e)) = ctx.with_cache(|c| c.insert_item(&item)) {
-                            tracing::warn!(error = %e, "could not record a root worktree");
-                        } else {
-                            changed = true;
-                        }
-                    }
+                let mut item = Item::new(&key, Timestamp::now());
+                item.checkout = Some(ItemCheckout {
+                    branch,
+                    base_ref: scan.base.clone(),
+                    head_sha: entry.head_sha.clone(),
+                    path,
+                    owned: false,
+                    on_disk: true,
+                    churn,
+                    last_seen_head: None,
+                    divergence: None,
+                    source: None,
+                });
+                if let Some(Err(e)) = ctx.with_cache(|c| c.insert_item(&item)) {
+                    tracing::warn!(error = %e, "could not record a root worktree");
+                } else {
+                    changed = true;
                 }
             }
         }
@@ -21143,16 +21177,28 @@ async fn open_pull_request_at(
 
     let checkout = match &kept {
         Some(own) if !own.owned => {
-            let pull_base = Some(pull_request.base_sha.as_str()).filter(|sha| !sha.is_empty());
-            open_own_checkout(ctx, &clone, own, &pull_request.base_ref, pull_base).await
+            open_own_checkout(
+                ctx,
+                &clone,
+                own,
+                &pull_request.base_ref,
+                PullBase::of(&pull_request),
+            )
+            .await
         }
         _ if source == PullSource::Offline || missing_head => {
             if !matches!(owned_checkout_present(&ctx.preparer, &item).await, Ok(true)) {
                 fail!("The saved worktree is unavailable");
             }
             if let Some(owned) = kept.as_ref().filter(|c| c.source.is_some()) {
-                let pull_base = Some(pull_request.base_sha.as_str()).filter(|sha| !sha.is_empty());
-                open_own_checkout(ctx, &clone, owned, &pull_request.base_ref, pull_base).await
+                open_own_checkout(
+                    ctx,
+                    &clone,
+                    owned,
+                    &pull_request.base_ref,
+                    PullBase::of(&pull_request),
+                )
+                .await
             } else {
                 let path = kept.as_ref().map(|c| c.path.clone());
                 reopen_from_disk(ctx, &clone, number, &branch, path).await
@@ -21171,8 +21217,14 @@ async fn open_pull_request_at(
                     percent: None,
                 },
             );
-            let pull_base = Some(pull_request.base_sha.as_str()).filter(|sha| !sha.is_empty());
-            open_owned_branch_against(ctx, &clone, owned, &pull_request.base_ref, pull_base).await
+            open_owned_branch_against(
+                ctx,
+                &clone,
+                owned,
+                &pull_request.base_ref,
+                PullBase::of(&pull_request),
+            )
+            .await
         }
         // Cut for something else, an issue most likely, and since pushed
         // as this pull request. Read as it is, or fast-forwarded when that
@@ -21217,6 +21269,16 @@ async fn open_pull_request_at(
         Err(e) => fail!("{e}"),
     };
 
+    // A row that counts its own churn counts it again from what was just
+    // opened: the head may have moved while the row was closed, or been
+    // fast-forwarded above. One with none is a review checkout, and shows
+    // what the forge counts.
+    let churn = if kept.as_ref().is_some_and(|c| c.churn.is_some()) {
+        churn_from(ctx.preparer.git(), &checkout).await
+    } else {
+        None
+    };
+
     // The row. Every column that can move is rewritten from what just
     // happened, and an archived row is back in service. The row is read
     // again first: the network and git took a while, and a poll may have
@@ -21236,6 +21298,11 @@ async fn open_pull_request_at(
     if !stored_is_newer(stored, pull_request.updated_at) {
         item.subject = Some(ItemSubject::PullRequest(pull_request.clone()));
     }
+    let kept_churn = item
+        .checkout
+        .as_ref()
+        .and_then(|c| c.churn)
+        .or_else(|| kept.as_ref().and_then(|c| c.churn));
     item.checkout = Some(ItemCheckout {
         branch: branch.clone(),
         base_ref: pull_request.base_ref.clone(),
@@ -21243,7 +21310,7 @@ async fn open_pull_request_at(
         path: checkout.worktree.clone(),
         owned: kept.as_ref().is_none_or(|c| c.owned),
         on_disk: true,
-        churn: kept.as_ref().and_then(|c| c.churn),
+        churn: churn.or(kept_churn),
         // The head being opened now, which the next open will look back
         // to.
         last_seen_head: Some(checkout.head_sha.clone()).filter(|h| !h.is_empty()),
@@ -21291,48 +21358,55 @@ fn refetch_opened_pull_request<'a>(
             return;
         };
         let pr = match reader.pull().await {
-            Ok(fresh) if fresh.head_sha != shown.head_sha => {
-                let opened = {
-                    let _lifecycle = ctx.lock_item(item_id).await;
-                    if !ctx.is_open(item_id)
-                        || !ctx
-                            .navigation_requests
-                            .is_current_item(item_id, navigation_id)
-                    {
-                        return;
-                    }
-                    let Some(item) = ctx.item(item_id) else {
-                        return;
+            Ok(fresh) => {
+                if refetch_needs_reopen(ctx, item_id, &shown, &fresh).await {
+                    let opened = {
+                        let _lifecycle = ctx.lock_item(item_id).await;
+                        if !ctx.is_open(item_id)
+                            || !ctx
+                                .navigation_requests
+                                .is_current_item(item_id, navigation_id)
+                        {
+                            return;
+                        }
+                        let Some(item) = ctx.item(item_id) else {
+                            return;
+                        };
+                        tracing::info!(
+                            item = item_id,
+                            kept_head = %shown.head_sha,
+                            head = %fresh.head_sha,
+                            kept_base = %shown.base_sha,
+                            base = %fresh.base_sha,
+                            "the pull request moved since it was kept; opening it again"
+                        );
+                        open_pull_request_at(
+                            ctx,
+                            Some(item),
+                            fresh,
+                            PullSource::Fetched,
+                            since,
+                            None,
+                            navigation_id,
+                        )
+                        .await
                     };
-                    tracing::info!(
-                        item = item_id,
-                        kept = %shown.head_sha,
-                        head = %fresh.head_sha,
-                        "the pull request moved since it was kept; opening it again"
-                    );
-                    open_pull_request_at(
-                        ctx,
-                        Some(item),
-                        fresh,
-                        PullSource::Fetched,
-                        since,
-                        None,
-                        navigation_id,
-                    )
-                    .await
-                };
-                // The window forgot the server's status with the ready
-                // above; this tells it again, as every other open does.
-                if opened {
-                    start_language_server(ctx, navigation_id).await;
+                    // The window forgot the server's status with the ready
+                    // above; this tells it again, as every other open does.
+                    if opened {
+                        start_language_server(ctx, navigation_id).await;
+                    }
+                    return;
                 }
-                return;
+                if fresh == *shown {
+                    shown
+                } else {
+                    match install_pull_request_snapshot(ctx, item_id, fresh, None) {
+                        Some((_, pull_request)) => pull_request,
+                        None => return,
+                    }
+                }
             }
-            Ok(fresh) if fresh == *shown => shown,
-            Ok(fresh) => match install_pull_request_snapshot(ctx, item_id, fresh, None) {
-                Some((_, pull_request)) => pull_request,
-                None => return,
-            },
             Err(e) => {
                 tracing::info!(item = item_id, error = %e, "could not fetch the pull request again");
                 shown
@@ -21410,7 +21484,7 @@ async fn open_owned_branch_for_pull(
             percent: None,
         },
     );
-    let mut checkout = open_owned_branch(ctx, clone, owned, None).await?;
+    let mut checkout = open_owned_branch(ctx, clone, owned).await?;
     let fetched_head = preparer
         .git()
         .run(
@@ -21508,9 +21582,11 @@ async fn catch_up_owned_branch(
 
 /// The churn of a checkout's branch from the merge base the review shows
 /// it from, so the row's figures and the review's Branch scope agree.
-/// Callers write it only over a row that already counts its own: a pull
-/// request's checkout with none shows what GitHub counts. The scan skips
-/// Perch's own checkouts, so this is what moves theirs.
+/// Callers write it on subject-less branches (including `work_on_pull_request`
+/// checkouts that start with `churn: None`) and on pull request rows that
+/// already track their own churn; a PR review checkout (`perch/pr-N`) with
+/// `churn: None` stays `None` so it shows what the forge counts. The scan
+/// skips Perch's own checkouts, so this is what moves theirs.
 async fn churn_from(
     git: &perch_git::cmd::Git,
     checkout: &perch_git::Checkout,
@@ -21585,12 +21661,75 @@ async fn count_divergence(git: &perch_git::cmd::Git, item: &mut Item) -> bool {
     true
 }
 
+/// Whether a fresh pull request snapshot changes the diff currently shown
+/// for `item_id` and therefore needs a reopen. A moved head or retargeted
+/// base always does. For a root checkout, a moved `base_sha` (or an open /
+/// closed transition that changes how `base_sha` competes with the clone's
+/// remote) reopens only when it actually moves the checkout's merge base.
+async fn refetch_needs_reopen(
+    ctx: &Ctx,
+    item_id: &str,
+    shown: &PullRequest,
+    fresh: &PullRequest,
+) -> bool {
+    if fresh.head_sha != shown.head_sha || fresh.base_ref != shown.base_ref {
+        return true;
+    }
+    let open_changed = (!fresh.merged && fresh.is_open()) != (!shown.merged && shown.is_open());
+    if fresh.base_sha == shown.base_sha && !open_changed {
+        return false;
+    }
+    let Some(item) = ctx.item(item_id) else {
+        return false;
+    };
+    let Some(item_checkout) = item.checkout.as_ref() else {
+        return false;
+    };
+    if item_checkout.owned && item_checkout.source.is_none() {
+        return false;
+    }
+    let open = ctx.slot.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|open| open.item_id == item_id && open.checkout_state == CheckoutState::Ready)
+            .map(|open| {
+                (
+                    open.checkout.worktree.clone(),
+                    open.checkout.head_sha.clone(),
+                    open.checkout.merge_base.clone(),
+                )
+            })
+    });
+    let Some((worktree, head_sha, current_merge_base)) = open else {
+        return false;
+    };
+    if head_sha.is_empty() {
+        return false;
+    }
+    let Some(base) = resolve_root_base(ctx, &worktree, &fresh.base_ref, PullBase::of(fresh)).await
+    else {
+        return false;
+    };
+    let new_merge_base = ctx
+        .preparer
+        .git()
+        .run(
+            Some(&worktree),
+            ["merge-base", &base, &head_sha],
+            Duration::from_secs(30),
+        )
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    new_merge_base.is_some_and(|mb| mb != current_merge_base)
+}
+
 /// A checkout under one of the reader's roots, opened where it is.
 ///
 /// Nothing is fetched into it and nothing is reset. The diff is against
-/// `pull_base`, the base sha GitHub gave a pull request, when the clone
-/// has that commit; else against the base as the checkout's own remote
-/// last saw it, the remote the scan counted the row's churn against.
+/// `resolve_root_base`: `pull_base` when the clone has that commit (except
+/// when the pull request is open and the clone's remote base is ahead of
+/// `pull_base`), else the base as the checkout's own remote last saw it.
 /// Every git command runs in the directory itself, which works in a
 /// worktree as it does in a bare clone.
 async fn open_own_checkout(
@@ -21598,7 +21737,7 @@ async fn open_own_checkout(
     _repo: &RepoKey,
     own: &ItemCheckout,
     base_ref: &str,
-    pull_base: Option<&str>,
+    pull_base: Option<PullBase<'_>>,
 ) -> Result<perch_git::Checkout, perch_git::Error> {
     let git = ctx.preparer.git();
     let timeout = Duration::from_secs(30);
@@ -21632,30 +21771,7 @@ async fn open_own_checkout(
         .await?
         .trim()
         .to_string();
-    // A full sha verifies whether or not the object is here; `^{commit}`
-    // makes rev-parse look for it.
-    let mut candidates: Vec<String> = pull_base
-        .map(|sha| format!("{sha}^{{commit}}"))
-        .into_iter()
-        .collect();
-    candidates.extend(root_base_revs(ctx, &own.path, base_ref).await);
-    let mut base = None;
-    for candidate in candidates {
-        if let Ok(sha) = git
-            .run(
-                Some(&own.path),
-                ["rev-parse", "--verify", "--quiet", &candidate],
-                timeout,
-            )
-            .await
-        {
-            if !sha.trim().is_empty() {
-                base = Some(sha.trim().to_string());
-                break;
-            }
-        }
-    }
-    let Some(base) = base else {
+    let Some(base) = resolve_root_base(ctx, &own.path, base_ref, pull_base).await else {
         return Err(perch_git::Error::Io(format!(
             "{} has no {base_ref} to diff against",
             own.path.display()
@@ -42421,15 +42537,33 @@ esac
             .unwrap();
         assert_eq!(stale.merge_base, one, "no base sha: the remote's, stale");
 
-        let fresh = open_own_checkout(&ctx, &repo, &own, "main", Some(&newer))
-            .await
-            .unwrap();
+        let fresh = open_own_checkout(
+            &ctx,
+            &repo,
+            &own,
+            "main",
+            Some(PullBase {
+                sha: &newer,
+                open: true,
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(fresh.merge_base, newer, "GitHub's base");
 
         let missing = "0".repeat(40);
-        let fallback = open_own_checkout(&ctx, &repo, &own, "main", Some(&missing))
-            .await
-            .unwrap();
+        let fallback = open_own_checkout(
+            &ctx,
+            &repo,
+            &own,
+            "main",
+            Some(PullBase {
+                sha: &missing,
+                open: true,
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             fallback.merge_base, one,
             "a base sha the clone lacks falls back to the remote's"
@@ -42445,6 +42579,417 @@ esac
             revs.first(),
             Some(&newer),
             "a moved head finds the same base: {revs:?}"
+        );
+    }
+
+    /// For an open pull request, if `pr.base_sha` is older than the clone's
+    /// remote base (for instance a GitLab MR's `diff_refs.base_sha` or a
+    /// cached GitHub snapshot after `git fetch && git merge origin/main`),
+    /// the newer remote base wins. Merged, closed, and diverged pull requests
+    /// keep `pr.base_sha`.
+    #[tokio::test]
+    async fn an_open_root_pull_request_prefers_a_newer_remote_over_a_stale_base_sha_while_closed_and_diverged_keep_base_sha(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
+        let root = dir.path().join("b");
+        let worktree = root_with_branch(&root, "fence");
+        let one = git(&root, &["rev-parse", "main"]);
+        std::fs::write(root.join("newer.txt"), "newer\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "newer"]);
+        let newer = git(&root, &["rev-parse", "main"]);
+        git(&root, &["update-ref", "refs/remotes/origin/main", &newer]);
+        git(&worktree, &["merge", "-q", "--no-edit", "origin/main"]);
+
+        // Also build a diverged base commit off `one` (neither ancestor of
+        // `newer` nor descendant of it).
+        git(&root, &["checkout", "-q", "-b", "diverged", &one]);
+        std::fs::write(root.join("diverged.txt"), "diverged\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "diverged"]);
+        let diverged = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "main"]);
+
+        let own = ItemCheckout {
+            path: worktree.clone(),
+            base_ref: "main".into(),
+            ..root_checkout("fence")
+        };
+        let repo: RepoKey = "a/b".parse().unwrap();
+
+        // Open PR whose base_sha lags behind origin/main -> picks origin/main.
+        let open_newer_remote = open_own_checkout(
+            &ctx,
+            &repo,
+            &own,
+            "main",
+            Some(PullBase {
+                sha: &one,
+                open: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            open_newer_remote.merge_base, newer,
+            "open PR with stale base_sha picks newer origin/main"
+        );
+
+        let mut item = Item::new(&repo, "2026-09-10T00:00:00Z".parse().unwrap());
+        item.checkout = Some(own.clone());
+        let mut pr = pull_request(7);
+        pr.base_sha = one.clone();
+        item.subject = Some(ItemSubject::PullRequest(pr.clone()));
+        assert_eq!(base_revs_for(&ctx, &item).await.first(), Some(&newer));
+
+        // Merged PR keeps historical base_sha even though origin/main moved on.
+        let merged = open_own_checkout(
+            &ctx,
+            &repo,
+            &own,
+            "main",
+            Some(PullBase {
+                sha: &one,
+                open: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged.merge_base, one, "merged/closed PR keeps pr.base_sha");
+
+        let mut merged_pr = pr.clone();
+        merged_pr.merged = true;
+        merged_pr.state = "closed".into();
+        item.subject = Some(ItemSubject::PullRequest(merged_pr));
+        assert_eq!(base_revs_for(&ctx, &item).await.first(), Some(&one));
+
+        // Closed (unmerged) PR keeps historical base_sha.
+        let mut closed_pr = pr.clone();
+        closed_pr.state = "closed".into();
+        item.subject = Some(ItemSubject::PullRequest(closed_pr));
+        assert_eq!(base_revs_for(&ctx, &item).await.first(), Some(&one));
+
+        // Open PR with diverged base_sha keeps pr.base_sha.
+        let mut diverged_pr = pr;
+        diverged_pr.base_sha = diverged.clone();
+        item.subject = Some(ItemSubject::PullRequest(diverged_pr));
+        assert_eq!(base_revs_for(&ctx, &item).await.first(), Some(&diverged));
+    }
+
+    /// `scan_roots` counts churn for a root checkout with an attached pull
+    /// request against the same resolved base as `open_own_checkout`, so
+    /// subsequent polls agree with `open_pull_request_at` and never ping-pong
+    /// churn back to a stale remote ref.
+    #[tokio::test]
+    async fn scan_roots_uses_the_pull_request_base_sha_and_does_not_ping_pong_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("b");
+        let worktree = root_with_branch(&root, "fence").canonicalize().unwrap();
+        git(
+            &root,
+            &["remote", "add", "origin", "https://github.com/a/b.git"],
+        );
+        let one = git(&root, &["rev-parse", "main"]);
+        git(&root, &["update-ref", "refs/remotes/origin/main", &one]);
+        std::fs::write(root.join("newer.txt"), "newer\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "newer"]);
+        let newer = git(&root, &["rev-parse", "main"]);
+        git(&worktree, &["merge", "-q", "--no-edit", "main"]);
+
+        let (ctx, _received) =
+            ctx_declaring(dir.path(), &nowhere(), vec![rooted(Some("a/b"), &root)]);
+        assert!(scan_roots(&ctx).await);
+        let mut item = ctx
+            .with_cache(|c| c.load_items().unwrap())
+            .unwrap()
+            .remove(0);
+        // Without a PR attached, origin/main is stale at `one`, so churn
+        // includes both `newer.txt` and `two.txt`.
+        assert_eq!(item.checkout.as_ref().unwrap().churn, Some((2, 0)));
+
+        // Attach PR #7 whose base_sha is `newer`.
+        let mut pr = pull_request(7);
+        pr.base_sha = newer.clone();
+        pr.head_sha = git(&worktree, &["rev-parse", "HEAD"]);
+        item.subject = Some(ItemSubject::PullRequest(pr.clone()));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+
+        // Next scan uses pr.base_sha (`newer`), counting only `two.txt`.
+        assert!(scan_roots(&ctx).await);
+        let item = ctx.item(&item.id).unwrap();
+        assert_eq!(item.checkout.as_ref().unwrap().churn, Some((1, 0)));
+
+        // Subsequent scan sees no change (no ping-pong back to `(2, 0)`).
+        assert!(!scan_roots(&ctx).await);
+        assert_eq!(
+            ctx.item(&item.id).unwrap().checkout.unwrap().churn,
+            Some((1, 0))
+        );
+
+        // Commit while closed, then open through `open_pull_request_at`:
+        // churn recounts on open and matches the next `scan_roots`.
+        std::fs::write(worktree.join("three.txt"), "three\nfour\n").unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", "three"]);
+        pr.head_sha = git(&worktree, &["rev-parse", "HEAD"]);
+        let nav = ctx.navigation_requests.begin_item(&item.id);
+        assert!(
+            open_pull_request_at(
+                &ctx,
+                Some(item.clone()),
+                pr,
+                PullSource::Offline,
+                None,
+                None,
+                nav,
+            )
+            .await
+        );
+        assert_eq!(
+            ctx.item(&item.id).unwrap().checkout.unwrap().churn,
+            Some((3, 0)),
+            "open_pull_request_at recounts churn when head moved while closed"
+        );
+        assert!(
+            !scan_roots(&ctx).await,
+            "scan_roots agrees with open_pull_request_at and does not overwrite churn"
+        );
+    }
+
+    /// `open_pull_request_at` recounts churn for a Perch-owned branch cut from
+    /// an issue/worktree (updating stale `+0 -0` after commits or fast-forward),
+    /// while leaving a PR review checkout (`perch/pr-N`) at `churn: None` so
+    /// the sidebar shows the forge's counts.
+    #[tokio::test]
+    async fn open_pull_request_at_recounts_churn_for_owned_branches_and_leaves_review_checkouts_to_the_forge(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx1, _received) = ctx(dir.path(), &nowhere(), &[]);
+        let repo = RepoKey::github("a/b").unwrap();
+        let snapshot = pull_seven_on_github(&ctx1, dir.path());
+        let bare = ctx1.preparer.store().bare_path(&repo);
+        let main_sha = git(&bare, &["rev-parse", "main"]);
+        let owned_path = ctx1.preparer.store().worktree_path(&repo, "fix-7");
+        std::fs::create_dir_all(owned_path.parent().unwrap()).unwrap();
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "fix-7",
+                owned_path.to_str().unwrap(),
+                &main_sha,
+            ],
+        );
+
+        // Owned branch cut at main (starts with churn: Some((0, 0))), then
+        // opened via open_pull_request_at which fast-forwards it to PR #7.
+        let mut owned_item = Item::new(&repo, Timestamp::now());
+        owned_item.subject = Some(ItemSubject::PullRequest(snapshot.clone()));
+        owned_item.checkout = Some(ItemCheckout {
+            branch: "fix-7".into(),
+            base_ref: "main".into(),
+            head_sha: main_sha,
+            path: owned_path,
+            owned: true,
+            on_disk: true,
+            churn: Some((0, 0)),
+            last_seen_head: None,
+            divergence: None,
+            source: None,
+        });
+        ctx1.with_cache(|c| c.insert_item(&owned_item))
+            .unwrap()
+            .unwrap();
+
+        let nav = ctx1.navigation_requests.begin_item(&owned_item.id);
+        assert!(
+            open_pull_request_at(
+                &ctx1,
+                Some(owned_item.clone()),
+                snapshot.clone(),
+                PullSource::Fetched,
+                None,
+                None,
+                nav,
+            )
+            .await
+        );
+        let updated = ctx1.item(&owned_item.id).unwrap();
+        let checkout = updated.checkout.unwrap();
+        assert_eq!(checkout.head_sha, snapshot.head_sha);
+        assert_eq!(
+            checkout.churn,
+            Some((1, 0)),
+            "stale +0 -0 is recounted after fast-forward"
+        );
+
+        // Fresh PR review checkout (`perch/pr-7`) keeps churn: None so it
+        // defers to GitHub's additions/deletions.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (ctx2, _received2) = ctx(dir2.path(), &nowhere(), &[]);
+        let snapshot2 = pull_seven_on_github(&ctx2, dir2.path());
+        let nav2 = ctx2.navigation_requests.begin_current();
+        assert!(
+            open_pull_request_at(
+                &ctx2,
+                None,
+                snapshot2,
+                PullSource::Fetched,
+                None,
+                None,
+                nav2
+            )
+            .await
+        );
+        let review_item = ctx2
+            .with_cache(|c| c.load_items().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            review_item.checkout.unwrap().churn,
+            None,
+            "PR review checkout defers churn to the forge"
+        );
+    }
+
+    /// A `start_work_on_pull` checkout starts with `subject: None` and
+    /// `churn: None`, and gets its churn counted on open and on subsequent
+    /// commits.
+    #[tokio::test]
+    async fn work_on_pull_request_branch_counts_churn_on_open_and_on_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
+        let snapshot = pull_seven_on_github(&ctx, dir.path());
+        let source = store_pull_snapshot(&ctx, snapshot);
+        let id = start_work_on_pull(&ctx, &source.id, 0).await.unwrap();
+        let item = ctx.item(&id).unwrap();
+        assert_eq!(item.checkout.as_ref().unwrap().churn, None);
+
+        let nav = ctx.navigation_requests.begin_item(&id);
+        assert!(open_branch_item(&ctx, item, nav).await);
+        let opened = ctx.item(&id).unwrap();
+        assert_eq!(
+            opened.checkout.as_ref().unwrap().churn,
+            Some((1, 0)),
+            "churn counted on open even though work_on_pull_request started with None"
+        );
+
+        let worktree = opened.checkout.as_ref().unwrap().path.clone();
+        std::fs::write(worktree.join("more.txt"), "a\nb\n").unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", "more"]);
+        let revision = ctx.scope_requests.stable_revision().unwrap();
+        refresh_scope(&ctx, &id, nav, revision).await;
+        assert_eq!(
+            ctx.item(&id).unwrap().checkout.unwrap().churn,
+            Some((3, 0)),
+            "churn updates on subsequent commits"
+        );
+    }
+
+    /// When a cached root pull request opens against an older `base_sha` and
+    /// `refetch_opened_pull_request` learns GitHub's `base_sha` moved (with
+    /// the same `head_sha`) in a way that changes the merge base, it reopens
+    /// so the diff and churn reflect the fresh base.
+    #[tokio::test]
+    async fn refetch_opened_pull_request_reopens_when_base_sha_moves_a_root_checkout_merge_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("b");
+        let worktree = root_with_branch(&root, "fence").canonicalize().unwrap();
+        git(
+            &root,
+            &["remote", "add", "origin", "https://github.com/a/b.git"],
+        );
+        let one = git(&root, &["rev-parse", "main"]);
+        git(&root, &["update-ref", "refs/remotes/origin/main", &one]);
+        std::fs::write(root.join("newer.txt"), "newer\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "newer"]);
+        let newer = git(&root, &["rev-parse", "main"]);
+        git(&worktree, &["merge", "-q", "--no-edit", "main"]);
+        let branch_head = git(&worktree, &["rev-parse", "HEAD"]);
+
+        let body = format!(
+            r#"{{"number":7,"title":"fence","state":"open","draft":false,
+            "user":{{"login":"me","avatar_url":""}},
+            "head":{{"sha":"{branch_head}","ref":"fence","repo":{{"full_name":"a/b"}}}},
+            "base":{{"sha":"{newer}","ref":"main","repo":{{"full_name":"a/b"}}}},
+            "updated_at":"2026-09-16T12:00:00Z"}}"#
+        );
+        let (base_url, _paths) = serve_by_path(move |path| {
+            if path == "/repos/a/b/pulls/7" {
+                ("200 OK", body.clone())
+            } else {
+                ("200 OK", "[]".to_string())
+            }
+        });
+        let (ctx, _received) =
+            ctx_declaring(dir.path(), &base_url, vec![rooted(Some("a/b"), &root)]);
+        assert!(scan_roots(&ctx).await);
+        let mut item = ctx
+            .with_cache(|c| c.load_items().unwrap())
+            .unwrap()
+            .remove(0);
+
+        let mut cached_pr = pull_request(7);
+        cached_pr.head_sha = branch_head.clone();
+        cached_pr.base_sha = one.clone();
+        cached_pr.updated_at = Some("2026-09-16T11:00:00Z".parse().unwrap());
+        item.subject = Some(ItemSubject::PullRequest(cached_pr.clone()));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+
+        let nav = ctx.navigation_requests.begin_item(&item.id);
+        assert!(
+            open_pull_request_at(
+                &ctx,
+                Some(item.clone()),
+                cached_pr.clone(),
+                PullSource::Offline,
+                None,
+                None,
+                nav,
+            )
+            .await
+        );
+        {
+            let slot = ctx.slot.lock().unwrap();
+            let open = slot.as_ref().unwrap();
+            assert_eq!(open.checkout.merge_base, one);
+            assert_eq!(open.files.len(), 2, "stale base_sha includes newer.txt");
+        }
+        assert_eq!(
+            ctx.item(&item.id).unwrap().checkout.unwrap().churn,
+            Some((2, 0))
+        );
+
+        // An unrelated base_sha not in the clone does not move the merge base.
+        let mut unrelated_pr = cached_pr.clone();
+        unrelated_pr.base_sha = "0".repeat(40);
+        assert!(
+            !refetch_needs_reopen(&ctx, &item.id, &cached_pr, &unrelated_pr).await,
+            "unchanged merge_base does not reopen"
+        );
+
+        // Refetch returns the fresh base_sha (`newer`) with the same head_sha.
+        refetch_opened_pull_request(&ctx, &item.id, Arc::new(cached_pr), None, nav).await;
+        {
+            let slot = ctx.slot.lock().unwrap();
+            let open = slot.as_ref().unwrap();
+            assert_eq!(
+                open.checkout.merge_base, newer,
+                "refetch reopened against fresh base_sha"
+            );
+            assert_eq!(open.files.len(), 1);
+            assert_eq!(open.files[0].path, "two.txt");
+        }
+        assert_eq!(
+            ctx.item(&item.id).unwrap().checkout.unwrap().churn,
+            Some((1, 0))
         );
     }
 
@@ -45072,7 +45617,7 @@ esac
             std::fs::read_to_string(fork_path.join("readme")).unwrap(),
             "fork"
         );
-        let checkout = open_owned_branch(&ctx, &repo, to_restore.checkout.as_ref().unwrap(), None)
+        let checkout = open_owned_branch(&ctx, &repo, to_restore.checkout.as_ref().unwrap())
             .await
             .unwrap();
         assert_eq!(
@@ -47987,7 +48532,7 @@ esac
         let mut archived = ctx.item(&item.id).unwrap();
         assert!(!archived.checkout.as_ref().unwrap().on_disk);
         let repo = item.repo.clone();
-        let error = open_owned_branch(&ctx, &repo, archived.checkout.as_ref().unwrap(), None)
+        let error = open_owned_branch(&ctx, &repo, archived.checkout.as_ref().unwrap())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("already occupied"));

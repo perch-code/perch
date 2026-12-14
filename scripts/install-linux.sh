@@ -6,6 +6,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+CUSTOM_PREFIX="${PREFIX:+1}"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 
@@ -20,4 +21,8 @@ install -m 755 "$TARGET/release/perch" "$BIN_DIR/.perch.new"
 mv -f "$BIN_DIR/.perch.new" "$BIN_DIR/perch"
 echo "Installed $BIN_DIR/perch"
 
-"$BIN_DIR/perch" --install-desktop "$PREFIX/share"
+if [ -n "$CUSTOM_PREFIX" ]; then
+  "$BIN_DIR/perch" --install-desktop "$PREFIX/share"
+else
+  "$BIN_DIR/perch" --install-desktop
+fi

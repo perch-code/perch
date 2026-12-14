@@ -39,7 +39,7 @@ pub use sandbox::{
 pub use scan::{
     branch_churn, branch_exists, branch_readiness, forge_remote, forge_remote_with, github_remote,
     head_commit_time, parse_remotes, parse_worktree_list, remotes, renamed_from, repo_from_remote,
-    repo_key_from_remote, scan_root, BranchReadiness, RootScan, WorktreeEntry,
+    repo_key_from_remote, root_base, scan_root, BranchReadiness, PullBase, RootScan, WorktreeEntry,
 };
 pub use scope::{alignment, changed_files, dirt, log, read_side, Commit, Dirt, Rev, Scope};
 pub use store::{default_clone_url, Store};

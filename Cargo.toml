@@ -236,14 +236,17 @@ incremental = true
 # selected by the pointer's next move. Then one that keeps ellipsized
 # multiline text to one line in both layout and paint: when every line
 # fit horizontally, floem measured line 0 as one line tall and then
-# painted all lines down over the views beneath it. Last, one that keeps
+# painted all lines down over the views beneath it. Then one that keeps
 # the editor from scrolling past the pointer during a drag: `ensure_visible`
 # inflated the caret rect and added `cursor_surrounding_lines` while the
 # button was down, so dragging upward to the top visible line in a scrolled
 # box shifted the text down by a line and the next move (or macOS's
 # release move after a three-finger drag) jumped onto the line above;
 # line hit-testing also now uses half-open vertical bounds so an exact
-# line boundary belongs to the line starting there.
+# line boundary belongs to the line starting there. Last, one that adds
+# `WindowConfig::app_id` and forwards it to `WindowAttributesWayland::with_name`
+# on Wayland and `WindowAttributesX11::with_name` on X11, so native Wayland
+# windows receive an `app_id` matching `perch.desktop`'s `StartupWMClass=perch`.
 # Drop a patch from the branch once upstream merges it; `cargo update -p floem`
 # takes the branch's new head. `floem_renderer` is patched too so that
 # perch-app's own dependency on it resolves to the checkout floem's does,

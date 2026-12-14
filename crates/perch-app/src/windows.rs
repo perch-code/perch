@@ -1363,6 +1363,7 @@ fn config(saved: Option<&SavedWindow>) -> (WindowConfig, Rect) {
         .size(frame.size())
         .min_size(MIN_SIZE)
         .title("Perch")
+        .app_id(crate::desktop_entry::APP_ID)
         .with_mac_os_config(|mac| {
             // No title bar: the content runs to the top of the window and
             // the app draws its own strip, with the traffic lights sitting

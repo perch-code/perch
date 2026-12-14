@@ -100,35 +100,51 @@ async fn print(id: &str, scope: &Scope) -> Result<(), String> {
     Ok(())
 }
 
-/// The base the app diffs against, found the way the app finds it: the
-/// pull request's fetched base, else its base sha as GitHub reported it,
-/// else the home ref, else the branch as the remote that names the
-/// repository has it, the scan's `upstream` before `origin`, else
-/// origin's, else the branch name as the checkout knows it.
+/// The base the app diffs against, found the way the app finds it. For a
+/// checkout in the store: the pull request's fetched base, else the home
+/// ref or the commit the branch was forked from. For a root checkout: what
+/// `perch_git::root_base` picks between the pull request's base sha and
+/// the branch as the remote that names the repository has it, the scan's
+/// `upstream` before `origin`, else those remotes' in turn, else the
+/// branch name as the checkout knows it.
 async fn merge_base(git: &Git, worktree: &Path, item: &Item, head: &str) -> Result<String, String> {
     let checkout = item.checkout.as_ref().ok_or("no checkout")?;
+    let pr = item.pull_request();
+    let base_ref = pr
+        .map(|pr| pr.base_ref.as_str())
+        .filter(|b| !b.is_empty())
+        .unwrap_or(&checkout.base_ref);
     let mut candidates = Vec::new();
-    if let Some(pr) = item.pull_request() {
-        candidates.push(format!("refs/perch/base/{}", pr.number));
-        if !pr.base_sha.is_empty() {
-            candidates.push(pr.base_sha.clone());
+    if !checkout.owned || checkout.source.is_some() {
+        let drivers = perch_forges::default_drivers();
+        let config = perch_core::Config::load_with(drivers.as_ref());
+        let (registry, _) = perch_engine::forges::build_registry(&config, &drivers);
+        let remotes = perch_git::remotes(git, worktree).await.unwrap_or_default();
+        let mut revs = Vec::new();
+        if let Some((remote, _)) = perch_git::forge_remote_with(&remotes, |url| {
+            perch_engine::repos::remote_key(&registry, url)
+        }) {
+            revs.push(format!("{remote}/{base_ref}"));
         }
+        let origin = format!("origin/{base_ref}");
+        if !revs.contains(&origin) {
+            revs.push(origin);
+        }
+        revs.push(base_ref.to_string());
+        let pull = pr.and_then(perch_git::PullBase::of);
+        candidates.extend(perch_git::root_base(git, worktree, pull, &revs).await);
+        candidates.extend(revs);
+    } else {
+        if let Some(pr) = pr {
+            candidates.push(format!("refs/perch/base/{}", pr.number));
+        }
+        let is_sha = base_ref.len() == 40 && base_ref.chars().all(|c| c.is_ascii_hexdigit());
+        candidates.push(if is_sha {
+            base_ref.to_string()
+        } else {
+            perch_git::home_ref(base_ref)
+        });
     }
-    candidates.push(perch_git::home_ref(&checkout.base_ref));
-    let drivers = perch_forges::default_drivers();
-    let config = perch_core::Config::load_with(drivers.as_ref());
-    let (registry, _) = perch_engine::forges::build_registry(&config, &drivers);
-    let remotes = perch_git::remotes(git, worktree).await.unwrap_or_default();
-    if let Some((remote, _)) = perch_git::forge_remote_with(&remotes, |url| {
-        perch_engine::repos::remote_key(&registry, url)
-    }) {
-        candidates.push(format!("{remote}/{}", checkout.base_ref));
-    }
-    let origin = format!("origin/{}", checkout.base_ref);
-    if !candidates.contains(&origin) {
-        candidates.push(origin);
-    }
-    candidates.push(checkout.base_ref.clone());
     for base in candidates {
         if let Ok(out) = git
             .run(
@@ -144,5 +160,5 @@ async fn merge_base(git: &Git, worktree: &Path, item: &Item, head: &str) -> Resu
             }
         }
     }
-    Err(format!("no base for {} reaches {head}", checkout.base_ref))
+    Err(format!("no base for {base_ref} reaches {head}"))
 }

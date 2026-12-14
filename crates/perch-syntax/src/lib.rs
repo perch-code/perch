@@ -728,6 +728,8 @@ mod tests {
     fn a_clojure_package_is_a_type_and_only_def_and_a_word_is_a_def() {
         let src = r#"(ns app (:import (java.net URI)))
 (java.util.Date. 0)
+(Math/abs -1)
+Math/PI
 (default-config opts)
 (def-locals* "-")
 (deftest parses)
@@ -741,6 +743,9 @@ mod tests {
             ("type", "java.net"),
             ("type", "URI"),
             ("constructor", "java.util.Date."),
+            ("type", "Math"),
+            ("function", "abs"),
+            ("type", "PI"),
             ("function", "default-config"),
             ("function", "def-locals*"),
             ("keyword", "deftest"),
@@ -748,6 +753,10 @@ mod tests {
         ] {
             assert!(names.contains(&pair), "{pair:?} missing from {names:?}");
         }
+        assert!(
+            !names.contains(&("function", "Math")),
+            "Java class namespace stays a type in call position: {names:?}"
+        );
         assert!(!names.iter().any(|(_, t)| *t == "opts"), "{names:?}");
     }
 

@@ -432,6 +432,100 @@ fn parse_renames(reflog: &str) -> Vec<String> {
         .collect()
 }
 
+/// A pull request's base commit as its forge last reported it, and whether
+/// the pull request is still open.
+#[derive(Clone, Copy, Debug)]
+pub struct PullBase<'a> {
+    pub sha: &'a str,
+    pub open: bool,
+}
+
+impl<'a> PullBase<'a> {
+    /// `None` when the forge gave no base commit.
+    pub fn of(pr: &'a perch_core::PullRequest) -> Option<Self> {
+        (!pr.base_sha.is_empty()).then(|| Self {
+            sha: &pr.base_sha,
+            open: !pr.merged && pr.is_open(),
+        })
+    }
+}
+
+/// The commit a root checkout's branch is diffed against, where `revs`
+/// name its base branch as the checkout has it, best first and the local
+/// branch last.
+///
+/// The reader's clone fetches when they say so, so neither `pull`'s commit
+/// nor the remote's base is always the newer. A branch that merged a base
+/// the clone has not fetched since needs `pull`'s, or the base's own new
+/// commits show as its changes. A base merged locally that the forge has
+/// not seen pushed needs the remote's, for the same reason: GitLab reports
+/// the merge base of the last push, and a cached snapshot is as old as its
+/// fetch. So `pull`'s commit is the one unless the pull request is open
+/// and the remote's base is ahead of it. A merged or closed pull request
+/// keeps `pull`'s, since the base has moved on without it, and so does one
+/// whose base has diverged from the remote's. Where the clone lacks
+/// `pull`'s commit, the first of `revs` that resolves is next.
+pub async fn root_base(
+    git: &Git,
+    worktree: &Path,
+    pull: Option<PullBase<'_>>,
+    revs: &[String],
+) -> Option<String> {
+    let pull_sha = match pull {
+        Some(pull) => commit(git, worktree, pull.sha).await,
+        None => None,
+    };
+    if pull.is_some_and(|pull| !pull.open) && pull_sha.is_some() {
+        return pull_sha;
+    }
+    let (local, remotes) = match revs.split_last() {
+        Some((local, remotes)) => (Some(local), remotes),
+        None => (None, &[][..]),
+    };
+    let mut remote_sha = None;
+    for rev in remotes {
+        remote_sha = commit(git, worktree, rev).await;
+        if remote_sha.is_some() {
+            break;
+        }
+    }
+    match (pull_sha, remote_sha) {
+        (Some(pull_sha), Some(remote_sha)) => {
+            let behind = git
+                .run(
+                    Some(worktree),
+                    ["merge-base", "--is-ancestor", &pull_sha, &remote_sha],
+                    QUERY_TIMEOUT,
+                )
+                .await
+                .is_ok();
+            Some(if behind { remote_sha } else { pull_sha })
+        }
+        (Some(sha), None) | (None, Some(sha)) => Some(sha),
+        (None, None) => commit(git, worktree, local?).await,
+    }
+}
+
+/// The commit `rev` names, when the worktree has it. A full sha verifies
+/// whether or not the object is here; `^{commit}` makes rev-parse look.
+async fn commit(git: &Git, worktree: &Path, rev: &str) -> Option<String> {
+    git.run(
+        Some(worktree),
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+        QUERY_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|sha| sha.trim().to_string())
+    .filter(|sha| !sha.is_empty())
+}
+
 /// Lines added and removed on a worktree's branch since it left `base_ref`:
 /// `git diff base...HEAD`, summed over files. Binary files count for
 /// nothing. The `+12 −3` a branch row shows.

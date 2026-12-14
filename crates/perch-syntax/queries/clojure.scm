@@ -30,10 +30,8 @@
 
 ;; Symbols
 
-;; Java classes, `String` and `Math/abs`.
+;; Java classes, as `String`.
 ((sym_name) @type
-  (#match? @type "^[A-Z]"))
-((sym_ns) @type
   (#match? @type "^[A-Z]"))
 
 ;; Earmuffs, as `*out*`.
@@ -50,6 +48,12 @@
   (list_lit . (sym_lit namespace: (sym_ns) @function delimiter: "/" @function))
   (anon_fn_lit . (sym_lit namespace: (sym_ns) @function delimiter: "/" @function))
 ])
+
+;; Java classes as namespaces, as `Math/abs` and `Math/PI`. Placed after the
+;; call-head rule above so `(Math/abs -1)` keeps `Math` as a type while `abs`
+;; stays a function.
+((sym_ns) @type
+  (#match? @type "^[A-Z]"))
 
 ;; A dotted head is a package or a class, as in `(:import (java.net URI))`.
 ([
