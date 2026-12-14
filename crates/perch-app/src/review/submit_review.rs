@@ -261,7 +261,7 @@ fn drafts_list(state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
         |draft| (draft.message_id.clone(), draft.body.clone()),
         move |draft| draft_row(state, rows_backend.clone(), draft, head),
     )
-    .style(|s| s.flex_col().width_full())
+    .style(|s| s.flex_col().min_width_full().max_width_full())
     .scroll()
     .debug_name("submit-review-draft-list")
     .style(move |s| {
@@ -379,10 +379,13 @@ fn draft_row(
     head: Memo<String>,
 ) -> impl IntoView {
     let hovered = RwSignal::new(false);
-    let location = draft_location(&draft);
+    let (location_dir, location_name, location_lines) = draft_location(&draft);
+    let has_location_dir = !location_dir.is_empty();
+    let has_location_lines = !location_lines.is_empty();
     let reply = draft.reply;
     let commit = draft.commit_sha.clone();
     let excerpt = excerpt(&draft.body);
+    let has_excerpt = !excerpt.is_empty();
     let lines = draft
         .anchor
         .as_ref()
@@ -401,11 +404,11 @@ fn draft_row(
             backend.delete_draft(&item_id, &message_id);
         }
     };
-    let written_against = move || {
+    let written_against = Memo::new(move |_| {
         let head = head.get();
         (!reply && !commit.is_empty() && commit != head)
             .then(|| format!("written against {}", short_sha(&commit)))
-    };
+    });
     crate::review::cards::track_hover(
         Stack::horizontal((
             sidebar_glyph(SidebarIcon::Reply, theme::fg_muted)
@@ -416,48 +419,108 @@ fn draft_row(
                         .apply_if(!reply, |s| s.hide())
                 })
                 .debug_name("draft-reply-glyph"),
-            Label::derived(move || location.clone())
-                .on_event_stop(el::Click, move |_, _| {
-                    let Some((path, line)) = &lines else { return };
-                    review_menu::close(state, false);
-                    // An outdated thread has no card in the code, and its
-                    // line numbers are an older commit's: its card on
-                    // Conversation is where the draft is. Read at the
-                    // click, since a thread turns outdated under a row.
-                    let outdated = state.comment_threads.with_untracked(|threads| {
-                        threads.iter().any(|t| t.id == thread_id && t.outdated)
-                    });
-                    if outdated {
-                        crate::review::notified::go_to(
-                            state,
-                            crate::review::doc::CardId::Thread(thread_id.clone()),
-                        );
-                    } else {
-                        state.go_to_file(path, Some((line.saturating_sub(1), 0)));
-                    }
-                })
-                .debug_name("draft-location")
-                .style(move |s| {
-                    s.font_size(theme::TEXT_BADGE)
-                        .font_family(theme::CODE_FONT_STACK.to_string())
-                        .color(theme::fg())
-                        .flex_shrink(0.0_f32)
-                        .selectable(false)
-                        .apply_if(linked, |s| clickable(s).hover(|s| s.color(theme::github())))
+            Stack::horizontal((
+                Stack::horizontal((
+                    Stack::horizontal((
+                        Label::derived(move || location_dir.clone())
+                            .debug_name("draft-dir")
+                            .style(|s| {
+                                s.min_width(0.0)
+                                    .flex_shrink(1.0_f32)
+                                    .text_ellipsis()
+                                    .selectable(false)
+                                    .pointer_events_none()
+                            }),
+                        Label::new("/").style(|s| {
+                            s.flex_shrink(0.0_f32)
+                                .selectable(false)
+                                .pointer_events_none()
+                        }),
+                    ))
+                    .style(move |s| {
+                        s.items_center()
+                            .min_width(0.0)
+                            .flex_shrink(1.0_f32)
+                            .overflow_x(floem::taffy::Overflow::Clip)
+                            .pointer_events_none()
+                            .apply_if(!has_location_dir, |s| s.hide())
+                    }),
+                    Label::derived(move || location_name.clone())
+                        .debug_name("draft-name")
+                        .style(|s| {
+                            s.min_width(0.0)
+                                .flex_shrink(0.0_f32)
+                                .max_width_full()
+                                .text_ellipsis()
+                                .selectable(false)
+                                .pointer_events_none()
+                        }),
+                ))
+                .debug_name("draft-path")
+                .style(|s| {
+                    s.items_center()
+                        .min_width(0.0)
+                        .flex_shrink(1.0_f32)
+                        .pointer_events_none()
                 }),
-            dyn_container(written_against, |note| match note {
-                Some(note) => Label::derived(move || note.clone())
-                    .debug_name("draft-written-against")
-                    .style(|s| {
-                        s.font_size(theme::TEXT_BADGE)
-                            .color(theme::fg_muted())
-                            .margin_left(6.0)
-                            .flex_shrink(0.0_f32)
+                Label::derived(move || location_lines.clone())
+                    .debug_name("draft-lines")
+                    .style(move |s| {
+                        s.flex_shrink(0.0_f32)
                             .selectable(false)
+                            .pointer_events_none()
+                            .apply_if(!has_location_lines, |s| s.hide())
+                    }),
+            ))
+            .on_event_stop(el::Click, move |_, _| {
+                let Some((path, line)) = &lines else { return };
+                review_menu::close(state, false);
+                // An outdated thread has no card in the code, and its
+                // line numbers are an older commit's: its card on
+                // Conversation is where the draft is. Read at the
+                // click, since a thread turns outdated under a row.
+                let outdated = state.comment_threads.with_untracked(|threads| {
+                    threads.iter().any(|t| t.id == thread_id && t.outdated)
+                });
+                if outdated {
+                    crate::review::notified::go_to(
+                        state,
+                        crate::review::doc::CardId::Thread(thread_id.clone()),
+                    );
+                } else {
+                    state.go_to_file(path, Some((line.saturating_sub(1), 0)));
+                }
+            })
+            .debug_name("draft-location")
+            .style(move |s| {
+                s.items_center()
+                    .min_width(0.0)
+                    .flex_shrink(1.0_f32)
+                    .font_size(theme::TEXT_BADGE)
+                    .font_family(theme::CODE_FONT_STACK.to_string())
+                    .color(theme::fg())
+                    .apply_if(has_excerpt && written_against.with(Option::is_none), |s| {
+                        s.max_width_pct(60.0)
                     })
-                    .into_any(),
-                None => Empty::new().into_any(),
+                    .apply_if(linked, |s| clickable(s).hover(|s| s.color(theme::github())))
             }),
+            dyn_container(
+                move || written_against.get(),
+                |note| match note {
+                    Some(note) => Label::derived(move || note.clone())
+                        .debug_name("draft-written-against")
+                        .style(|s| {
+                            s.font_size(theme::TEXT_BADGE)
+                                .color(theme::fg_muted())
+                                .margin_left(6.0)
+                                .flex_shrink(0.0_f32)
+                                .selectable(false)
+                        })
+                        .into_any(),
+                    None => Empty::new().into_any(),
+                },
+            )
+            .style(|s| s.flex_shrink(0.0_f32)),
             Label::derived(move || excerpt.clone())
                 .debug_name("draft-excerpt")
                 .style(|s| {
@@ -465,24 +528,28 @@ fn draft_row(
                         .color(theme::fg_muted())
                         .margin_left(8.0)
                         .min_width(0.0)
+                        .flex_basis(0.0)
                         .flex_grow(1.0_f32)
+                        .flex_shrink(1.0_f32)
                         .text_ellipsis()
                         .selectable(false)
                 }),
             crate::review::cards::tip_with(
                 icon_button(|| SidebarIcon::Trash, theme::fg_subtle, delete)
                     .debug_name("delete-draft")
-                    .style(move |s| {
-                        s.size(22.0, 22.0)
-                            .flex_shrink(0.0_f32)
-                            .apply_if(!hovered.get(), |s| s.hide())
-                    }),
+                    .style(|s| s.size(22.0, 22.0).flex_shrink(0.0_f32)),
                 || "Delete".to_string(),
-            ),
+            )
+            .style(move |s| {
+                s.flex_shrink(0.0_f32)
+                    .margin_left(4.0)
+                    .apply_if(!hovered.get(), |s| s.hide())
+            }),
         ))
         .style(|s| {
             s.items_center()
                 .width_full()
+                .min_width(0.0)
                 .min_height(DRAFT_ROW_HEIGHT)
                 .padding_horiz(6.0)
                 .border_radius(theme::RADIUS)
@@ -493,12 +560,27 @@ fn draft_row(
     )
 }
 
-/// `src/x.rs:41`, or `Reply` for a draft with no lines, which can only
-/// be a reply under a thread that has none of its own.
-fn draft_location(draft: &Draft) -> String {
+/// `("src", "x.rs", ":41")`, `("", "README.md", ":10")`, or
+/// `("", "Reply", "")` for a draft with no lines, which can only be a
+/// reply under a thread that has none of its own. Splitting directory,
+/// filename, and line suffix lets a long path elide its directory before
+/// its filename, without hiding the line numbers or pushing Delete off
+/// the row.
+fn draft_location(draft: &Draft) -> (String, String, String) {
     match &draft.anchor {
-        Some(anchor) => anchor.label(),
-        None => "Reply".to_string(),
+        Some(anchor) => {
+            let label = anchor.label();
+            let (path, suffix) = match label.strip_prefix(&anchor.path) {
+                Some(suffix) => (anchor.path.as_str(), suffix.to_string()),
+                None => (label.as_str(), String::new()),
+            };
+            let (dir, name) = match path.rsplit_once('/') {
+                Some((dir, name)) => (dir.to_string(), name.to_string()),
+                None => (String::new(), path.to_string()),
+            };
+            (dir, name, suffix)
+        }
+        None => (String::new(), "Reply".to_string(), String::new()),
     }
 }
 
@@ -1434,6 +1516,251 @@ mod tests {
                 assert_eq!(message_id, "t2-d1");
             }
             other => panic!("delete did not reach the backend: {other:?}"),
+        }
+    }
+
+    /// A long path, even alongside `written against <sha>`, a line range,
+    /// `(base)`, or a reply glyph, elides its directory before its filename
+    /// rather than running off the row: line numbers stay visible, long
+    /// paths without a commit note still leave room for the excerpt, and
+    /// Delete stays inside the row and scroll viewport where the pointer
+    /// can reach it. A short path next to a long excerpt keeps its full
+    /// width.
+    #[test]
+    fn long_draft_rows_keep_delete_and_line_numbers_in_view() {
+        let root = TestRoot::new();
+        let state = review_state();
+        let make = |id: &str,
+                    path: &str,
+                    start_line: u32,
+                    line: u32,
+                    side: Side,
+                    commit: &str,
+                    reply: Option<u64>,
+                    body: &str| {
+            let mut thread = draft_thread(id, commit, reply, body);
+            thread.anchor = Some(Anchor {
+                path: path.into(),
+                start_line,
+                line,
+                side,
+                commit_sha: commit.into(),
+            });
+            thread
+        };
+        state.comment_threads.set(Arc::new(vec![
+            make(
+                "t-old",
+                "rfcs/0035-sst-writer-and-ingestion.md",
+                404,
+                410,
+                Side::Right,
+                "0ld5ha1234",
+                None,
+                "Check this invariant",
+            ),
+            make(
+                "t-base",
+                "rfcs/0035-sst-writer-and-ingestion.md",
+                404,
+                410,
+                Side::Left,
+                "0ld5ha1234",
+                None,
+                "Old side comment",
+            ),
+            make(
+                "t-long-reply",
+                "crates/slatedb/src/db_state/manifest/0035-sst-writer-and-ingestion-very-long.md",
+                159,
+                166,
+                Side::Right,
+                "head-42",
+                Some(31),
+                "Yes, agreed",
+            ),
+            make(
+                "t-deep-dir",
+                "crates/slatedb/src/db_state/manifest/nested/writer.rs",
+                159,
+                166,
+                Side::Right,
+                "head-42",
+                None,
+                "Keep the filename visible when the directory is long",
+            ),
+            make(
+                "t-short-same-name",
+                "src/writer.rs",
+                159,
+                166,
+                Side::Right,
+                "head-42",
+                None,
+                "x",
+            ),
+            make(
+                "t-short-long-body",
+                "src/x.rs",
+                41,
+                41,
+                Side::Right,
+                "head-42",
+                None,
+                "Rename this, it reads as the count of the other thing entirely",
+            ),
+            make(
+                "t-short-tiny-body",
+                "src/x.rs",
+                41,
+                41,
+                Side::Right,
+                "head-42",
+                None,
+                "x",
+            ),
+        ]));
+        open(state, None);
+        let (backend, mut commands) = Backend::recording();
+        let view = control(AppState::new(), state, Rc::new(backend));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 800.0);
+        harness.rebuild();
+        harness.paint();
+
+        let list = named(harness.root_id(), "submit-review-draft-list").expect("no list");
+        let list_rect = list.get_visual_rect_no_clip();
+        let mut rows = Vec::new();
+        find_all(harness.root_id(), "draft-row", &mut rows);
+        assert_eq!(rows.len(), 7);
+
+        // A long directory elides first, keeping the filename at its full
+        // width, and capping the location leaves room for the excerpt.
+        let deep_name = find(rows[3], "draft-name").unwrap();
+        let short_name = find(rows[4], "draft-name").unwrap();
+        assert_eq!(
+            harness.get_layout_rect(deep_name).width(),
+            harness.get_layout_rect(short_name).width(),
+            "long directory should elide before shrinking the filename"
+        );
+        for index in [2, 3] {
+            let excerpt = find(rows[index], "draft-excerpt").unwrap();
+            assert!(
+                harness.get_layout_rect(excerpt).width() > 50.0,
+                "row {index}: long path without commit note should leave room for the excerpt"
+            );
+        }
+
+        // Short path next to a long excerpt is not shrunk by the excerpt.
+        let short_long = find(rows[5], "draft-path").unwrap();
+        let short_tiny = find(rows[6], "draft-path").unwrap();
+        assert_eq!(
+            harness.get_layout_rect(short_long).width(),
+            harness.get_layout_rect(short_tiny).width(),
+            "long excerpt should not shrink a short draft path"
+        );
+        let short_excerpt = find(rows[5], "draft-excerpt").unwrap();
+        assert!(
+            harness.get_layout_rect(short_excerpt).width() > 50.0,
+            "short row should still show its excerpt"
+        );
+
+        for (index, expected_id, has_note) in [
+            (0, "t-old-d1", true),
+            (1, "t-base-d1", true),
+            (2, "t-long-reply-d1", false),
+            (3, "t-deep-dir-d1", false),
+        ] {
+            let row = rows[index];
+            let row_rect = row.get_visual_rect_no_clip();
+            assert!(
+                row_rect.x1 <= list_rect.x1 + 0.5,
+                "row {index} {row_rect:?} overflows list {list_rect:?}"
+            );
+
+            let delete = find(row, "delete-draft").unwrap();
+            assert!(
+                !shown(&harness, delete),
+                "row {index}: delete should be hidden before hover"
+            );
+
+            let location = find(row, "draft-location").unwrap();
+            let center = location.get_visual_rect_no_clip().center();
+            harness.pointer_move(center.x, center.y);
+            harness.rebuild();
+            harness.paint();
+
+            assert!(
+                shown(&harness, delete),
+                "row {index}: delete should show on hover"
+            );
+            let delete_rect = delete.get_visual_rect_no_clip();
+            assert!(
+                delete_rect.x0 >= row_rect.x0 && delete_rect.x1 <= row_rect.x1 + 0.5,
+                "row {index}: delete {delete_rect:?} ran outside row {row_rect:?}"
+            );
+            assert!(
+                delete_rect.x1 <= list_rect.x1 + 0.5,
+                "row {index}: delete {delete_rect:?} ran past scroll viewport {list_rect:?}"
+            );
+
+            let loc_rect = location.get_visual_rect_no_clip();
+            let lines = find(row, "draft-lines").unwrap();
+            assert!(
+                shown(&harness, lines),
+                "row {index}: line numbers should stay visible"
+            );
+            let lines_rect = lines.get_visual_rect_no_clip();
+            assert!(
+                lines_rect.x1 <= loc_rect.x1 + 0.5,
+                "row {index}: lines {lines_rect:?} escaped location {loc_rect:?}"
+            );
+
+            if has_note {
+                let note = find(row, "draft-written-against").unwrap();
+                let note_rect = note.get_visual_rect_no_clip();
+                assert!(
+                    loc_rect.x1 <= note_rect.x0 + 0.5,
+                    "row {index}: location {loc_rect:?} overlapped note {note_rect:?}"
+                );
+                assert!(
+                    note_rect.x1 <= delete_rect.x0 + 0.5,
+                    "row {index}: note {note_rect:?} overlapped delete {delete_rect:?}"
+                );
+            } else {
+                assert!(
+                    loc_rect.x1 <= delete_rect.x0 + 0.5,
+                    "row {index}: location {loc_rect:?} overlapped delete {delete_rect:?}"
+                );
+            }
+
+            let at = delete_rect.center();
+            harness.pointer_move(at.x, at.y);
+            harness.rebuild();
+            harness.paint();
+            assert!(
+                shown(&harness, delete),
+                "row {index}: pointer on delete should keep it shown"
+            );
+            harness.click(at.x, at.y);
+            match next_command(&mut commands) {
+                Ok(Command::DeleteDraft {
+                    item_id,
+                    message_id,
+                }) => {
+                    assert_eq!(item_id, "item-42");
+                    assert_eq!(message_id, expected_id);
+                }
+                other => panic!("row {index}: delete did not reach backend: {other:?}"),
+            }
+
+            // Moving off the row hides Delete again via the tooltip wrapper.
+            harness.pointer_move(0.0, 0.0);
+            harness.rebuild();
+            harness.paint();
+            assert!(
+                !shown(&harness, delete),
+                "row {index}: delete should hide after pointer leaves"
+            );
         }
     }
 
