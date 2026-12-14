@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use perch_agent::{
-    Backend, Effort, ReviewEffort, ReviewSpec, Run, RunEvent, RunFailureKind, RunOutcome, RunSpec,
-    Transcript,
+    extract_review, Backend, Effort, ReviewEffort, ReviewManifest, ReviewSpec,
+    ReviewVerificationSpec, Run, RunEvent, RunFailureKind, RunOutcome, RunSpec, Transcript,
 };
 
 /// Writes a script for a run to spawn, and returns once it can be.
@@ -892,4 +892,161 @@ read eof || true
         "the steer missed its turn: {wrote}"
     );
     assert_eq!(lines[1]["params"]["input"][0]["text"], "Skip the tests");
+}
+
+#[tokio::test]
+async fn a_gemini_review_and_verifier_recover_from_denied_reads_over_stream_json() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".git"), "gitdir: nowhere").unwrap();
+
+    let review_args_file = dir.path().join("review-args");
+    let review_stdin_file = dir.path().join("review-stdin");
+    let review_bin = fake_agent(
+        dir.path(),
+        &format!(
+            r#"printf '%s\n' "$@" > '{args}'
+read turn1
+printf '%s\n' "$turn1" > '{stdin}'
+echo '{{"event":"init","conversation_id":"g-rev-1","init":{{"model":"gemini-4-neon"}}}}'
+echo '{{"event":"step_update","step_update":{{"step_index":0,"state":"DONE","step_type":"user_input"}}}}'
+echo '{{"event":"step_update","step_update":{{"step_index":1,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"/home/u/.cargo/registry/src/flatbuffers/verifier.rs"}},"error":{{"type":"TOOL_ERROR","message":"permission check failed for read_file \"/home/u/.cargo/registry/src/flatbuffers/verifier.rs\""}}}}}}}}'
+echo '{{"event":"result","result":{{"conversation_id":"g-rev-1","status":"SUCCESS","response":"","duration_seconds":5.0,"num_turns":1,"denied_actions":[{{"action":"read_file","display_name":"ReadFile"}}],"usage":{{"input_tokens":1000,"output_tokens":20,"cache_read_tokens":500}}}}}}'
+read turn2
+printf '%s\n' "$turn2" >> '{stdin}'
+echo '{{"event":"step_update","step_update":{{"step_index":2,"state":"DONE","step_type":"user_input"}}}}'
+echo '{{"event":"result","result":{{"conversation_id":"g-rev-1","status":"SUCCESS","response":"{{\"status\":\"clean\",\"findings\":[]}}","structured_output":{{"status":"clean","findings":[]}},"duration_seconds":8.5,"num_turns":2,"denied_actions":[{{"action":"read_file","display_name":"ReadFile"}}],"usage":{{"input_tokens":1250,"output_tokens":45,"cache_read_tokens":1500}}}}}}'
+read eof || true"#,
+            args = review_args_file.display(),
+            stdin = review_stdin_file.display(),
+        ),
+    );
+
+    let spec = ReviewSpec {
+        backend: Backend::Gemini,
+        binary: review_bin,
+        model: "gemini-4-neon".into(),
+        effort: Some(ReviewEffort::XHigh),
+        cwd: dir.path().to_path_buf(),
+        diff_path: Default::default(),
+        merge_base_ref: "refs/perch/merge-base".into(),
+        merge_base_sha: "1".repeat(40),
+        head_sha: "2".repeat(40),
+        output_schema: None,
+        instructions: None,
+        discussion_dir: None,
+        knowledge_dir: None,
+        external_knowledge_dirs: Vec::new(),
+        transcript: None,
+        sandbox: false,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = Run::spawn_review(spec, tx).unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    assert_eq!(
+        run.wait().await,
+        RunOutcome::Finished {
+            session_id: "g-rev-1".into(),
+            cost_usd: None,
+            duration_ms: 8500,
+        }
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, RunEvent::PermissionDenied { tool: Some(t), .. } if t == "ReadFile")
+            )
+            .count(),
+        1,
+        "denied action must be surfaced once, not duplicated after recovery: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, RunEvent::Steered(_))),
+        "internal denial recovery must not appear as a reader steer: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RunEvent::Usage {
+                input_tokens: Some(1250),
+                output_tokens: Some(45),
+                cached_input_tokens: Some(1500),
+            }
+        )),
+        "final usage should match agy's cumulative session totals: {events:?}"
+    );
+    let raw = events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let extracted = extract_review(Backend::Gemini, &raw, &ReviewManifest::default());
+    assert!(extracted.explicit_clean, "{extracted:?}");
+    assert!(!extracted.incomplete, "{extracted:?}");
+
+    let args = std::fs::read_to_string(&review_args_file).unwrap();
+    assert!(args.contains("--input-format\nstream-json\n"), "{args}");
+    assert!(!args.contains("--print="), "{args}");
+    let stdin_lines: Vec<serde_json::Value> = std::fs::read_to_string(&review_stdin_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(stdin_lines.len(), 2, "{stdin_lines:?}");
+    assert!(stdin_lines[1]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("ReadFile"));
+
+    // Prior-finding verification uses the same stream-json recovery host.
+    let verify_dir = tempfile::tempdir().unwrap();
+    std::fs::write(verify_dir.path().join(".git"), "gitdir: nowhere").unwrap();
+    let verify_bin = fake_agent(
+        verify_dir.path(),
+        r#"read turn1
+echo '{"event":"init","conversation_id":"g-ver-1","init":{"model":"gemini-4-neon"}}'
+echo '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}'
+echo '{"event":"result","result":{"conversation_id":"g-ver-1","status":"SUCCESS","response":"","duration_seconds":2.0,"num_turns":1,"denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}'
+read turn2
+echo '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"user_input"}}'
+echo '{"event":"result","result":{"conversation_id":"g-ver-1","status":"SUCCESS","response":"{\"verifications\":[]}","structured_output":{"verifications":[]},"duration_seconds":3.5,"num_turns":2,"denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}'
+read eof || true"#,
+    );
+    let verify_spec = ReviewVerificationSpec {
+        backend: Backend::Gemini,
+        binary: verify_bin,
+        model: "gemini-4-neon".into(),
+        effort: Some(ReviewEffort::High),
+        cwd: verify_dir.path().to_path_buf(),
+        diff_path: None,
+        prompt: "Verify prior findings.".into(),
+        transcript: None,
+        sandbox: true,
+    };
+    let (vtx, mut vrx) = tokio::sync::mpsc::unbounded_channel();
+    let vrun = Run::spawn_review_verification(verify_spec, vtx).unwrap();
+    let mut vevents = Vec::new();
+    while let Some(event) = vrx.recv().await {
+        vevents.push(event);
+    }
+    assert_eq!(
+        vrun.wait().await,
+        RunOutcome::Finished {
+            session_id: "g-ver-1".into(),
+            cost_usd: None,
+            duration_ms: 3500,
+        }
+    );
+    assert!(
+        vevents
+            .iter()
+            .any(|e| matches!(e, RunEvent::Text(t) if t.contains("\"verifications\""))),
+        "{vevents:?}"
+    );
 }

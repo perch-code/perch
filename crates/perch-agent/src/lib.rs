@@ -1936,7 +1936,7 @@ enum ParserKind {
         terminal_permission_denial: Option<bool>,
     },
     Codex(CodexParser),
-    Gemini(GeminiParser),
+    Gemini(Box<GeminiParser>),
     OpenCode,
 }
 
@@ -2003,7 +2003,7 @@ impl Parser {
                 terminal_permission_denial: None,
             },
             Backend::Codex => ParserKind::Codex(CodexParser::new()),
-            Backend::Gemini => ParserKind::Gemini(GeminiParser::new()),
+            Backend::Gemini => ParserKind::Gemini(Box::default()),
             Backend::OpenCode => ParserKind::OpenCode,
         };
         Self {
@@ -2593,8 +2593,11 @@ impl Run {
         } else {
             Vec::new()
         };
-        let conversation = (spec.backend == Backend::OpenCode).then(|| {
-            opencode::conversation(
+        let conversation = match spec.backend {
+            Backend::Gemini => Some(Conversation::Gemini(gemini::GeminiHost::new(
+                spec.gemini_prompt(),
+            ))),
+            Backend::OpenCode => Some(opencode::conversation(
                 &spec.cwd,
                 &spec.model,
                 spec.effort.map(ReviewEffort::name),
@@ -2602,8 +2605,9 @@ impl Run {
                 None,
                 Vec::new(),
                 Vec::new(),
-            )
-        });
+            )),
+            Backend::ClaudeCode | Backend::Codex => None,
+        };
         let mut run = Self::spawn_process(
             spec.backend,
             spec.binary,
@@ -2615,7 +2619,8 @@ impl Run {
             env_cfg,
             events,
         )?;
-        // The ACP transport needs stdin, but a review has no interactive inputs.
+        // The transport needs stdin (ACP for OpenCode, stream-json for Gemini),
+        // but a review has no interactive inputs.
         run.inputs = None;
         Ok(run)
     }
@@ -2644,8 +2649,11 @@ impl Run {
         } else {
             Vec::new()
         };
-        let conversation = (spec.backend == Backend::OpenCode).then(|| {
-            opencode::conversation(
+        let conversation = match spec.backend {
+            Backend::Gemini => Some(Conversation::Gemini(gemini::GeminiHost::new(
+                spec.gemini_prompt(),
+            ))),
+            Backend::OpenCode => Some(opencode::conversation(
                 &spec.cwd,
                 &spec.model,
                 spec.effort.map(ReviewEffort::name),
@@ -2653,8 +2661,9 @@ impl Run {
                 None,
                 Vec::new(),
                 Vec::new(),
-            )
-        });
+            )),
+            Backend::ClaudeCode | Backend::Codex => None,
+        };
         let mut run = Self::spawn_process(
             spec.backend,
             spec.binary,
@@ -2666,7 +2675,8 @@ impl Run {
             env_cfg,
             events,
         )?;
-        // The ACP transport needs stdin, but a review has no interactive inputs.
+        // The transport needs stdin (ACP for OpenCode, stream-json for Gemini),
+        // but a review has no interactive inputs.
         run.inputs = None;
         Ok(run)
     }

@@ -603,7 +603,12 @@ const UNSANDBOXED_SHELL_COMMANDS: &[&str] =
 /// Added to a print-mode prompt when `[agent] sandbox = false` so Gemini
 /// stays inside the allowed command list instead of triggering an
 /// auto-denied shell command that aborts the turn.
-pub(crate) const UNSANDBOXED_SHELL_NOTE: &str = "Shell commands are restricted to read-only git (git diff, git log, git show, git blame, git status, git rev-parse, git merge-base, git ls-files, git grep, git ls-tree, git cat-file) and ls, cat, head, tail, wc, echo, pwd, grep, with no redirections or command substitutions. Use your built-in file tools (read_file, list_dir, find_by_name, grep_search) rather than other shell commands such as find, rg, or sed — an unlisted shell command aborts the run.";
+pub(crate) const UNSANDBOXED_SHELL_NOTE: &str = "Shell commands are restricted to read-only git (git diff, git log, git show, git blame, git status, git rev-parse, git merge-base, git ls-files, git grep, git ls-tree, git cat-file) and ls, cat, head, tail, wc, echo, pwd, grep, with no redirections or command substitutions. Use your built-in file tools (read_file, list_dir, find_by_name, grep_search) for workspace files rather than other shell commands such as find, rg, or sed — built-in file tools are restricted to the workspace and explicitly shared directories, and an unlisted shell command or a file tool call outside the workspace aborts the turn.";
+
+/// Workspace boundary reminder for Gemini print-mode reviews and verifiers,
+/// where `allowNonWorkspaceAccess` is false and a file-tool read outside the
+/// checkout (such as `~/.cargo`) aborts the turn.
+pub(crate) const WORKSPACE_FILE_TOOLS_NOTE: &str = "Stay inside the repository checkout and any directories explicitly mentioned in the prompt — built-in file tools (read_file, list_dir, find_by_name, grep_search) are restricted to workspace directories, and calling them on external paths is denied and aborts the turn.";
 
 /// The `--settings` a print-mode run starts with when `[agent] sandbox =
 /// false`: agy's terminal sandbox is off, `toolPermission` is
@@ -924,6 +929,12 @@ pub struct GeminiParser {
     ended: HashSet<(Option<u64>, u64)>,
     /// First sandbox startup failure seen on a command in the current turn.
     sandbox_error: Option<String>,
+    /// Cumulative `denied_actions` seen in prior turns of this session, so
+    /// recovered turns do not re-emit earlier denials.
+    seen_denied_actions: Vec<Value>,
+    /// Last `num_turns` reported in a `result` event; when it advances, agy
+    /// reports cumulative session usage and duration rather than per-turn deltas.
+    last_num_turns: Option<u64>,
     /// Cumulative token usage and duration across turns in the same run.
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -946,6 +957,8 @@ impl GeminiParser {
             started: HashSet::new(),
             ended: HashSet::new(),
             sandbox_error: None,
+            seen_denied_actions: Vec::new(),
+            last_num_turns: None,
             input_tokens: None,
             output_tokens: None,
             cached_input_tokens: None,
@@ -1051,32 +1064,49 @@ impl GeminiParser {
         }
         // What agy refused without a step to show for it, like a read
         // outside the workspace. Without these a turn can end in silence.
-        let denied_tools = denied_tools_of(r);
-        for denied in r
-            .get("denied_actions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        // agy carries `denied_actions` across turns in `--input-format
+        // stream-json`, so emit only actions newly added on this turn.
+        let added_denied = new_denied_actions(&mut self.seen_denied_actions, r);
+        let denied_tools = {
+            let new = denied_tools_from(&added_denied);
+            if new.is_empty() {
+                denied_tools_of(r)
+            } else {
+                new
+            }
+        };
+        for denied in &added_denied {
             let tool = denied_action_name(denied);
             events.push(RunEvent::PermissionDenied {
                 tool: (!tool.is_empty()).then_some(tool),
                 message: "agy did not allow it".into(),
             });
         }
+        let num_turns = r.get("num_turns").and_then(Value::as_u64);
+        let cumulative =
+            matches!((self.last_num_turns, num_turns), (Some(prev), Some(curr)) if curr > prev);
+        if let Some(n) = num_turns {
+            self.last_num_turns = Some(n);
+        }
         if let Some(usage) = r.get("usage") {
-            add_opt_u64(
-                &mut self.input_tokens,
-                usage.get("input_tokens").and_then(Value::as_u64),
-            );
-            add_opt_u64(
-                &mut self.output_tokens,
-                usage.get("output_tokens").and_then(Value::as_u64),
-            );
-            add_opt_u64(
-                &mut self.cached_input_tokens,
-                usage.get("cache_read_tokens").and_then(Value::as_u64),
-            );
+            let input = usage.get("input_tokens").and_then(Value::as_u64);
+            let output = usage.get("output_tokens").and_then(Value::as_u64);
+            let cached = usage.get("cache_read_tokens").and_then(Value::as_u64);
+            if cumulative {
+                if input.is_some() {
+                    self.input_tokens = input;
+                }
+                if output.is_some() {
+                    self.output_tokens = output;
+                }
+                if cached.is_some() {
+                    self.cached_input_tokens = cached;
+                }
+            } else {
+                add_opt_u64(&mut self.input_tokens, input);
+                add_opt_u64(&mut self.output_tokens, output);
+                add_opt_u64(&mut self.cached_input_tokens, cached);
+            }
             events.push(RunEvent::Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
@@ -1087,11 +1117,17 @@ impl GeminiParser {
             id if id.is_empty() => self.session_id.clone(),
             id => id,
         };
-        self.duration_ms += r
+        if let Some(turn_duration_ms) = r
             .get("duration_seconds")
             .and_then(Value::as_f64)
             .map(|s| (s * 1000.0) as u64)
-            .unwrap_or(0);
+        {
+            if cumulative {
+                self.duration_ms = turn_duration_ms;
+            } else {
+                self.duration_ms += turn_duration_ms;
+            }
+        }
         let duration_ms = self.duration_ms;
         match str_of(r, "status").as_str() {
             // Headless `agy` still exits 0 with status "SUCCESS" and an empty
@@ -1146,20 +1182,41 @@ fn denied_action_name(denied: &Value) -> String {
     }
 }
 
-fn denied_tools_of(r: &Value) -> Vec<String> {
-    let mut denied_tools = Vec::new();
-    for denied in r
-        .get("denied_actions")
+fn denied_actions_of(r: &Value) -> Vec<Value> {
+    r.get("denied_actions")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// `agy` carries `denied_actions` cumulatively across turns of a
+/// `--input-format stream-json` session. When the new list extends the
+/// previous one as a prefix, return only the newly appended entries;
+/// otherwise treat the whole list as new.
+fn new_denied_actions(seen: &mut Vec<Value>, r: &Value) -> Vec<Value> {
+    let current = denied_actions_of(r);
+    let added = if current.len() >= seen.len() && current[..seen.len()] == seen[..] {
+        current[seen.len()..].to_vec()
+    } else {
+        current.clone()
+    };
+    *seen = current;
+    added
+}
+
+fn denied_tools_from(actions: &[Value]) -> Vec<String> {
+    let mut denied_tools = Vec::new();
+    for denied in actions {
         let tool = denied_action_name(denied);
         if !tool.is_empty() && !denied_tools.contains(&tool) {
             denied_tools.push(tool);
         }
     }
     denied_tools
+}
+
+fn denied_tools_of(r: &Value) -> Vec<String> {
+    denied_tools_from(&denied_actions_of(r))
 }
 
 /// Maximum consecutive denied-action recovery prompts sent in one print-mode
@@ -1202,6 +1259,9 @@ pub(crate) struct GeminiHost {
     /// Whether a command in the current turn failed because agy's
     /// sandbox could not start, which the parser fails the turn on.
     sandbox_error: bool,
+    /// Cumulative `denied_actions` seen in prior turns, so recovery nudges
+    /// name the action that stopped the latest turn.
+    seen_denied_actions: Vec<Value>,
     /// Consecutive turns ended empty by a permission denial.
     denial_recoveries: usize,
 }
@@ -1214,6 +1274,7 @@ impl GeminiHost {
             sent: VecDeque::new(),
             inputs: 0,
             sandbox_error: false,
+            seen_denied_actions: Vec::new(),
             denial_recoveries: 0,
         }
     }
@@ -1261,6 +1322,7 @@ impl GeminiHost {
             Some("result") => {
                 let result = v.get("result").unwrap_or(&Value::Null);
                 let sandbox_error = std::mem::take(&mut self.sandbox_error);
+                let added_denied = new_denied_actions(&mut self.seen_denied_actions, result);
                 let status_ok = str_of(result, "status") == "SUCCESS";
                 let denied_only =
                     status_ok && !sandbox_error && result_failed_without_output(result, false);
@@ -1283,7 +1345,15 @@ impl GeminiHost {
                     }
                     if denied_only {
                         self.denial_recoveries += 1;
-                        let write = user_message(&denial_recovery_prompt(&denied_tools_of(result)));
+                        let denied_tools = {
+                            let new = denied_tools_from(&added_denied);
+                            if new.is_empty() {
+                                denied_tools_of(result)
+                            } else {
+                                new
+                            }
+                        };
+                        let write = user_message(&denial_recovery_prompt(&denied_tools));
                         self.sent.push_back(SentTurn::Recovery);
                         return Reply {
                             writes: vec![write],
@@ -3588,6 +3658,95 @@ mod tests {
         assert!(
             exhausted.close && !exhausted.more && exhausted.writes.is_empty(),
             "{exhausted:?}"
+        );
+    }
+
+    #[test]
+    fn cumulative_stream_json_denials_and_usage_are_not_duplicated_across_turns() {
+        // Real `agy --input-format stream-json` carries `denied_actions`,
+        // `usage`, and `duration_seconds` cumulatively as `num_turns` advances.
+        let turn1 = r#"{"event":"result","result":{"conversation_id":"c-2","status":"SUCCESS","response":"","duration_seconds":4.0,"num_turns":1,"denied_actions":[{"action":"read_file","display_name":"ReadFile"}],"usage":{"input_tokens":10000,"output_tokens":20,"cache_read_tokens":0}}}"#;
+        let turn2 = r#"{"event":"result","result":{"conversation_id":"c-2","status":"SUCCESS","response":"","duration_seconds":11.2,"num_turns":2,"denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"command","display_name":"Bash"}],"usage":{"input_tokens":12100,"output_tokens":60,"cache_read_tokens":7900}}}"#;
+        let turn3 = r#"{"event":"result","result":{"conversation_id":"c-2","status":"SUCCESS","response":"{\"status\":\"clean\",\"findings\":[]}","structured_output":{"status":"clean","findings":[]},"duration_seconds":14.5,"num_turns":3,"denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"command","display_name":"Bash"}],"usage":{"input_tokens":14300,"output_tokens":70,"cache_read_tokens":16000}}}"#;
+        let user_echo = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"user_input"}}"#;
+
+        let mut host = GeminiHost::new("Review this.".into());
+        let mut parser = GeminiParser::new();
+        host.opening();
+        let _ = host.after_line(&line(
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+        ));
+
+        let r1 = host.after_line(&line(turn1));
+        assert!(r1.more && !r1.close && r1.writes.len() == 1);
+        let msg1: Value = serde_json::from_str(&r1.writes[0]).unwrap();
+        assert!(msg1["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ReadFile"));
+        let mut e1 = parser.parse_line(turn1);
+        e1.retain(|e| !matches!(e, RunEvent::Finished { .. } | RunEvent::Failed { .. }));
+        assert_eq!(
+            e1.iter()
+                .filter(|e| matches!(e, RunEvent::PermissionDenied { .. }))
+                .collect::<Vec<_>>(),
+            vec![&RunEvent::PermissionDenied {
+                tool: Some("ReadFile".into()),
+                message: "agy did not allow it".into(),
+            }]
+        );
+        let _ = host.after_line(&line(user_echo));
+
+        // Turn 2 appends Bash to the cumulative denied_actions list: only Bash
+        // should be emitted and named in the recovery nudge.
+        let r2 = host.after_line(&line(turn2));
+        assert!(r2.more && !r2.close && r2.writes.len() == 1);
+        let msg2: Value = serde_json::from_str(&r2.writes[0]).unwrap();
+        let content2 = msg2["message"]["content"].as_str().unwrap();
+        assert!(content2.contains("Bash"), "{content2}");
+        assert!(!content2.contains("ReadFile"), "{content2}");
+        let mut e2 = parser.parse_line(turn2);
+        e2.retain(|e| !matches!(e, RunEvent::Finished { .. } | RunEvent::Failed { .. }));
+        assert_eq!(
+            e2.iter()
+                .filter(|e| matches!(e, RunEvent::PermissionDenied { .. }))
+                .collect::<Vec<_>>(),
+            vec![&RunEvent::PermissionDenied {
+                tool: Some("Bash".into()),
+                message: "agy did not allow it".into(),
+            }]
+        );
+        let _ = host.after_line(&line(user_echo));
+
+        // Turn 3 answers with structured_output while still echoing the earlier
+        // denied_actions: emit no duplicate PermissionDenied, and use agy's
+        // cumulative usage/duration directly instead of summing prior turns.
+        let r3 = host.after_line(&line(turn3));
+        assert!(r3.close && !r3.more && r3.writes.is_empty());
+        let e3 = parser.parse_line(turn3);
+        assert!(
+            !e3.iter()
+                .any(|e| matches!(e, RunEvent::PermissionDenied { .. })),
+            "{e3:?}"
+        );
+        assert!(
+            matches!(&e3[0], RunEvent::Text(text) if text.contains("\"clean\"")),
+            "{e3:?}"
+        );
+        assert_eq!(
+            &e3[1..],
+            &[
+                RunEvent::Usage {
+                    input_tokens: Some(14300),
+                    output_tokens: Some(70),
+                    cached_input_tokens: Some(16000),
+                },
+                RunEvent::Finished {
+                    session_id: "c-2".into(),
+                    cost_usd: None,
+                    duration_ms: 14500,
+                },
+            ]
         );
     }
 
