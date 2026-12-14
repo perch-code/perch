@@ -262,8 +262,7 @@ async fn search(root: &Path, query: &str) -> Result<(), Box<dyn std::error::Erro
     .map_err(|missing| missing.describe())?;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let client = Client::start(spec, root, tx).await?;
-    let query = format!("{query}#");
-    let found = poll(|| nonempty(client.workspace_symbols(&query))).await;
+    let found = poll(|| nonempty(client.workspace_symbols(query))).await;
     let found = found.unwrap_or_default();
     eprintln!("\n{} symbols", found.len());
     for symbol in &found {

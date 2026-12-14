@@ -391,6 +391,26 @@ async fn two_bridged_clients_share_a_served_engine_that_stops_cleanly() {
     })
     .await;
 
+    // Even a checkout with no language servers answers the requesting window.
+    a_window.workspace_symbols(43, "quick".into());
+    wait(&a.events, |window, event| {
+        let Event::LspWorkspaceSymbols {
+            navigation_id,
+            token,
+            symbols,
+        } = event
+        else {
+            return None;
+        };
+        assert_eq!(
+            (window, *navigation_id, *token),
+            (a_window.window(), navigation, 43)
+        );
+        assert!(symbols.is_empty());
+        Some(())
+    })
+    .await;
+
     // And goes, as an ssh session would, with the item open.
     let Client {
         mut bridge,

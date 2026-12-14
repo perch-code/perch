@@ -40,6 +40,12 @@ pub const QUICK_TIMEOUT: Duration = Duration::from_secs(5);
 /// to answer them, and the panel says it is pending while it does.
 pub const PANEL_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How many workspace symbol matches Quick Open keeps per server.
+const WORKSPACE_SYMBOL_LIMIT: usize = 1024;
+
+/// Largest file read from disk to translate UTF-16/UTF-32 workspace columns.
+const MAX_COLUMN_CONVERT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// How long the handshake and the shutdown wait.
 const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -101,6 +107,29 @@ pub struct Defined {
     pub location: Location,
 }
 
+/// A name in a file, at the start of its selection range. As elsewhere in
+/// the client, the column is a byte offset, even for UTF-16 servers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SymbolInfo {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub container: Option<String>,
+    pub start: Position,
+}
+
+/// A workspace match that can be opened relative to this server's root.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceSymbol {
+    pub path: String,
+    pub symbol: SymbolInfo,
+}
+
+#[derive(Default)]
+pub struct DocumentOutline {
+    pub blocks: Vec<(usize, usize)>,
+    pub symbols: Vec<SymbolInfo>,
+}
+
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
 
 pub struct Client {
@@ -109,6 +138,8 @@ pub struct Client {
     next_id: AtomicI64,
     spec: ServerSpec,
     root: PathBuf,
+    /// Canonicalized `root` when it differs from `root` (e.g. a symlinked checkout).
+    canonical_root: Option<PathBuf>,
     /// Where events go, and the status last sent there. One lock holds
     /// both, so a status told again lands in its place among the rest.
     told: std::sync::Mutex<(mpsc::UnboundedSender<ServerEvent>, Status)>,
@@ -205,12 +236,16 @@ impl Client {
         let (ended_tx, ended) = tokio::sync::watch::channel(false);
         let (read_ended_tx, read_ended) = tokio::sync::watch::channel(false);
 
+        let canonical_root = std::fs::canonicalize(root)
+            .ok()
+            .filter(|canon| canon != root);
         let client = Arc::new(Self {
             stdin: Arc::new(Mutex::new(stdin)),
             pending: pending.clone(),
             next_id: AtomicI64::new(1),
             spec,
             root: root.to_path_buf(),
+            canonical_root,
             told: std::sync::Mutex::new((events, Status::Starting)),
             overlay_gate: Default::default(),
             documents: Default::default(),
@@ -838,12 +873,10 @@ impl Client {
         highlights
     }
 
-    /// The blocks of a file, from the server's outline of it: each symbol
-    /// that runs over more than one line, as the line its name is on and
-    /// its last line, zero based. See `blocks`.
-    pub async fn document_blocks(&self, path: &Path) -> Vec<(usize, usize)> {
+    /// One request serves both sticky scroll and Go to Symbol in File.
+    pub async fn document_outline(&self, path: &Path, text: &str) -> DocumentOutline {
         let Some(uri) = self.uri_for(path) else {
-            return Vec::new();
+            return DocumentOutline::default();
         };
         let params = DocumentSymbolParams {
             text_document: TextDocumentIdentifier { uri },
@@ -851,16 +884,16 @@ impl Client {
             partial_result_params: Default::default(),
         };
         let Ok(params) = serde_json::to_value(params) else {
-            return Vec::new();
+            return DocumentOutline::default();
         };
         let Ok(value) = self
             .request("textDocument/documentSymbol", params, QUICK_TIMEOUT)
             .await
         else {
-            return Vec::new();
+            return DocumentOutline::default();
         };
         decode_result::<DocumentSymbolResponse>(value)
-            .map(blocks)
+            .map(|response| document_outline(response, text, &self.encoding()))
             .unwrap_or_default()
     }
 
@@ -960,15 +993,16 @@ impl Client {
         Ok(calls)
     }
 
-    /// The symbols in the workspace whose names match `query` as the server
-    /// matches them: rust-analyzer fuzzily, and types alone unless the query
-    /// carries a `#`. Its dependencies are left out. A symbol with no range
-    /// to go to is left out too.
-    pub async fn workspace_symbols(&self, query: &str) -> Vec<Defined> {
+    /// All symbol kinds, with positions still in the server's encoding.
+    async fn search_symbols(&self, query: &str) -> Vec<Defined> {
         let params = WorkspaceSymbolParams {
             partial_result_params: Default::default(),
             work_done_progress_params: WorkDoneProgressParams::default(),
-            query: query.to_string(),
+            // Rust-analyzer only returns types unless asked for more.
+            query: match self.kind() {
+                ServerKind::RustAnalyzer if !query.contains('#') => format!("{query}#"),
+                _ => query.to_string(),
+            },
         };
         let Ok(params) = serde_json::to_value(params) else {
             return Vec::new();
@@ -979,7 +1013,13 @@ impl Client {
         else {
             return Vec::new();
         };
-        let mut symbols = workspace_symbols(value);
+        workspace_symbols(value)
+    }
+
+    /// The full definitions a name in prose may link to, including ones
+    /// outside the checkout.
+    pub async fn workspace_symbols(&self, query: &str) -> Vec<Defined> {
+        let mut symbols = self.search_symbols(query).await;
         if !self.is_utf8() && !symbols.is_empty() {
             let mut cache = HashMap::new();
             for defined in &mut symbols {
@@ -988,6 +1028,146 @@ impl Client {
             }
         }
         symbols
+    }
+
+    /// Quick Open only needs the start of each location in this checkout.
+    /// Deduplicates and prioritizes exact/prefix matches before capping broad
+    /// queries, and converts non-UTF-8 columns off the async executor.
+    pub async fn workspace_symbol_picks(&self, query: &str) -> Vec<WorkspaceSymbol> {
+        self.workspace_symbol_picks_until(query, || false).await
+    }
+
+    /// Like `workspace_symbol_picks`, stopping early when `cancelled()` turns true.
+    pub async fn workspace_symbol_picks_until(
+        &self,
+        query: &str,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Vec<WorkspaceSymbol> {
+        let cancelled = Arc::new(cancelled);
+        if cancelled() {
+            return Vec::new();
+        }
+        let raw = self.search_symbols(query).await;
+        if cancelled() || raw.is_empty() {
+            return Vec::new();
+        }
+        let mut picks: Vec<(WorkspaceSymbol, PathBuf, String)> = raw
+            .into_iter()
+            .filter_map(|defined| {
+                let uri = defined.location.uri.as_str().to_string();
+                let target = uri_to_path(&uri)?;
+                let relative = self
+                    .relative_checkout_path(&target)?
+                    .to_string_lossy()
+                    .into_owned();
+                Some((
+                    WorkspaceSymbol {
+                        path: relative,
+                        symbol: SymbolInfo {
+                            name: defined.name,
+                            kind: defined.kind,
+                            container: defined.container,
+                            start: defined.location.range.start,
+                        },
+                    },
+                    target,
+                    uri,
+                ))
+            })
+            .collect();
+        picks.sort_unstable_by(|(a, _, _), (b, _, _)| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.symbol.start.cmp(&b.symbol.start))
+                .then_with(|| a.symbol.name.cmp(&b.symbol.name))
+        });
+        picks.dedup_by(|(a, _, _), (b, _, _)| {
+            a.path == b.path && a.symbol.start == b.symbol.start && a.symbol.name == b.symbol.name
+        });
+        if picks.len() > WORKSPACE_SYMBOL_LIMIT {
+            let needle = query.trim().to_lowercase();
+            if !needle.is_empty() {
+                let mut scored: Vec<(u8, usize, (WorkspaceSymbol, PathBuf, String))> = picks
+                    .into_iter()
+                    .map(|item| {
+                        let name_lower = item.0.symbol.name.to_lowercase();
+                        let tier = if name_lower == needle {
+                            0
+                        } else if name_lower.starts_with(&needle) {
+                            1
+                        } else if name_lower.contains(&needle) {
+                            2
+                        } else {
+                            3
+                        };
+                        let len = item.0.symbol.name.len();
+                        (tier, len, item)
+                    })
+                    .collect();
+                scored.select_nth_unstable_by_key(WORKSPACE_SYMBOL_LIMIT - 1, |&(tier, len, _)| {
+                    (tier, len)
+                });
+                scored.truncate(WORKSPACE_SYMBOL_LIMIT);
+                picks = scored.into_iter().map(|(_, _, item)| item).collect();
+            } else {
+                picks.truncate(WORKSPACE_SYMBOL_LIMIT);
+            }
+        }
+        if !self.is_utf8() && !picks.is_empty() && !cancelled() {
+            let encoding = self.encoding();
+            let mut by_file: HashMap<PathBuf, Vec<(usize, u32, u32)>> = HashMap::new();
+            {
+                let docs = self.documents.lock().ok();
+                for (index, (pick, target, uri)) in picks.iter_mut().enumerate() {
+                    let pos = &mut pick.symbol.start;
+                    if pos.character == 0 {
+                        continue;
+                    }
+                    if let Some(text) = docs
+                        .as_ref()
+                        .and_then(|docs| docs.get(uri).map(|(_, text)| text))
+                    {
+                        if let Some(line) = nth_line(text, pos.line) {
+                            pos.character = encoding_col_to_utf8(line, pos.character, &encoding);
+                        }
+                    } else {
+                        by_file.entry(target.clone()).or_default().push((
+                            index,
+                            pos.line,
+                            pos.character,
+                        ));
+                    }
+                }
+            }
+            if !by_file.is_empty() && !cancelled() {
+                let is_cancelled = cancelled.clone();
+                let updates = tokio::task::spawn_blocking(move || {
+                    convert_columns_from_disk(by_file, &encoding, &*is_cancelled)
+                })
+                .await
+                .unwrap_or_default();
+                if cancelled() {
+                    return Vec::new();
+                }
+                for (index, column) in updates {
+                    picks[index].0.symbol.start.character = column;
+                }
+            }
+        }
+        picks.into_iter().map(|(pick, _, _)| pick).collect()
+    }
+
+    fn relative_checkout_path<'a>(&self, target: &'a Path) -> Option<&'a Path> {
+        let path = target.strip_prefix(&self.root).ok().or_else(|| {
+            self.canonical_root
+                .as_deref()
+                .and_then(|canon| target.strip_prefix(canon).ok())
+        })?;
+        (!path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))))
+        .then_some(path)
     }
 
     fn encoding(&self) -> PositionEncodingKind {
@@ -1238,6 +1418,58 @@ fn spec_name(spec: &ServerSpec) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+fn convert_columns_from_disk(
+    by_file: HashMap<PathBuf, Vec<(usize, u32, u32)>>,
+    encoding: &PositionEncodingKind,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<(usize, u32)> {
+    use std::io::BufRead;
+
+    let mut updates = Vec::new();
+    let mut buf = String::new();
+    for (path, mut targets) in by_file {
+        if cancelled() {
+            break;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() > MAX_COLUMN_CONVERT_FILE_BYTES)
+        {
+            continue;
+        }
+        targets.sort_unstable_by_key(|&(_, line, _)| line);
+        let mut reader = std::io::BufReader::new(file);
+        let mut target_idx = 0;
+        let mut current_line = 0u32;
+        while target_idx < targets.len() {
+            buf.clear();
+            let Ok(read) = reader.read_line(&mut buf) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            if targets[target_idx].1 == current_line {
+                let line = buf.trim_end_matches('\n');
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                while target_idx < targets.len() && targets[target_idx].1 == current_line {
+                    let (pick_idx, _, col) = targets[target_idx];
+                    updates.push((pick_idx, encoding_col_to_utf8(line, col, encoding)));
+                    target_idx += 1;
+                }
+            }
+            let Some(next) = current_line.checked_add(1) else {
+                break;
+            };
+            current_line = next;
+        }
+    }
+    updates
 }
 
 fn nth_line(text: &str, line: u32) -> Option<&str> {
@@ -1773,39 +2005,82 @@ pub fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     ))
 }
 
-/// A document's symbols as blocks, `(first, last)` lines, in order of
-/// their first line with an outer block before an inner one that starts
-/// on the same line. A block starts on the line of its name, as VS Code's
-/// sticky scroll has it, and not at its range's start, which takes in the
-/// doc comment and the attributes above the name. A symbol on one line
-/// is no block. A server that answers flat, with no nesting, gives each
-/// symbol's range whole.
-pub fn blocks(response: DocumentSymbolResponse) -> Vec<(usize, usize)> {
-    fn block(first: u32, end: Position) -> Option<(usize, usize)> {
-        // LSP's end is exclusive: column zero belongs to the following line.
-        let last = end.line.saturating_sub(u32::from(end.character == 0));
-        (last > first).then_some((first as usize, last as usize))
-    }
-    fn walk(symbols: &[DocumentSymbol], out: &mut Vec<(usize, usize)>) {
+/// Include one-line symbols in the picker. Sticky scroll needs only
+/// multi-line blocks, starting at the name (after any documentation) and
+/// ending before the exclusive end of the range.
+fn document_outline(
+    response: DocumentSymbolResponse,
+    text: &str,
+    encoding: &PositionEncodingKind,
+) -> DocumentOutline {
+    fn walk(symbols: Vec<DocumentSymbol>, parent: Option<&str>, out: &mut DocumentOutline) {
         for symbol in symbols {
-            if let Some(lines) = block(symbol.selection_range.start.line, symbol.range.end) {
-                out.push(lines);
+            let name = symbol.name;
+            out.push(
+                name.clone(),
+                symbol.kind,
+                parent.map(str::to_owned),
+                symbol.selection_range.start,
+                symbol.range.end,
+            );
+            if let Some(children) = symbol.children {
+                walk(children, Some(&name), out);
             }
-            walk(symbol.children.as_deref().unwrap_or_default(), out);
         }
     }
-    let mut out = Vec::new();
+
+    let mut out = DocumentOutline::default();
     match response {
-        DocumentSymbolResponse::Nested(symbols) => walk(&symbols, &mut out),
-        DocumentSymbolResponse::Flat(symbols) => out.extend(
-            symbols
-                .iter()
-                .filter_map(|s| block(s.location.range.start.line, s.location.range.end)),
-        ),
+        DocumentSymbolResponse::Nested(symbols) => walk(symbols, None, &mut out),
+        DocumentSymbolResponse::Flat(symbols) => {
+            for symbol in symbols {
+                let range = symbol.location.range;
+                out.push(
+                    symbol.name,
+                    symbol.kind,
+                    symbol.container_name,
+                    range.start,
+                    range.end,
+                );
+            }
+        }
     }
-    out.sort_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
-    out.dedup();
+    out.blocks
+        .sort_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+    out.blocks.dedup();
+    out.symbols.sort_by_key(|s| s.start);
+    if *encoding != PositionEncodingKind::UTF8 && !out.symbols.is_empty() {
+        let lines: Vec<_> = text.lines().collect();
+        for symbol in &mut out.symbols {
+            if let Some(line) = lines.get(symbol.start.line as usize) {
+                symbol.start.character =
+                    encoding_col_to_utf8(line, symbol.start.character, encoding);
+            }
+        }
+    }
     out
+}
+
+impl DocumentOutline {
+    fn push(
+        &mut self,
+        name: String,
+        kind: SymbolKind,
+        container: Option<String>,
+        start: Position,
+        end: Position,
+    ) {
+        let last = end.line.saturating_sub(u32::from(end.character == 0));
+        if last > start.line {
+            self.blocks.push((start.line as usize, last as usize));
+        }
+        self.symbols.push(SymbolInfo {
+            name,
+            kind,
+            container,
+            start,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2366,7 +2641,16 @@ while True:
             {"name": "Y", "kind": 23, "range": range(22, 25), "selectionRange": range(22, 22)},
         ]))
         .unwrap();
-        assert_eq!(blocks(response), vec![(0, 20), (4, 10), (22, 25)]);
+        let outline = document_outline(response, "", &PositionEncodingKind::UTF8);
+        assert_eq!(outline.blocks, vec![(0, 20), (4, 10), (22, 25)]);
+        assert_eq!(outline.symbols.len(), 4);
+        assert_eq!(
+            outline.symbols[1].container.as_deref(),
+            Some("impl Default for X")
+        );
+        assert_eq!(outline.symbols[1].start.line, 4);
+        assert_eq!(outline.symbols[2].name, "N");
+        assert_eq!(outline.symbols[2].kind, SymbolKind::CONSTANT);
     }
 
     #[test]
@@ -2381,8 +2665,29 @@ while True:
             {"name": "N", "kind": 14, "location": {"uri": "file:///src", "range": range(5, 6)}},
         ]);
         for response in [nested, flat] {
-            assert_eq!(blocks(serde_json::from_value(response).unwrap()), [(2, 4)]);
+            let outline = document_outline(
+                serde_json::from_value(response).unwrap(),
+                "",
+                &PositionEncodingKind::UTF8,
+            );
+            assert_eq!(outline.blocks, [(2, 4)]);
+            assert_eq!(outline.symbols[1].name, "N");
         }
+    }
+
+    #[test]
+    fn a_flat_outline_keeps_the_container_and_converts_the_name_to_bytes() {
+        let response = serde_json::from_value(json!([{
+            "name": "run", "kind": 6, "containerName": "Worker",
+            "location": {"uri": "file:///src", "range": {
+                "start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 6}
+            }}
+        }]))
+        .unwrap();
+        let outline = document_outline(response, "class\n🦀 run\n", &PositionEncodingKind::UTF16);
+        assert!(outline.blocks.is_empty());
+        assert_eq!(outline.symbols[0].container.as_deref(), Some("Worker"));
+        assert_eq!(outline.symbols[0].start, Position::new(1, 5));
     }
 
     #[test]
@@ -3076,5 +3381,122 @@ open(log_path, "w").write(json.dumps(recorded))
             serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
         assert_eq!(recorded["config_reply"], json!([{}, {}, {}]));
         assert_eq!(recorded["def_pos"]["character"], json!(target_utf16));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_symbol_picks_handles_symlinks_utf16_disk_reads_and_prioritization() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let real_canon = std::fs::canonicalize(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_canon, &link).unwrap();
+
+        let src_dir = real_canon.join("src");
+        std::fs::create_dir(&src_dir).unwrap();
+        let line = "// café 🚀 target()";
+        let target_utf8 = line.find("target").unwrap() as u32;
+        let target_utf16 = line[..target_utf8 as usize].encode_utf16().count() as u32;
+        assert_ne!(target_utf8, target_utf16);
+        let file = src_dir.join("main.ts");
+        std::fs::write(&file, format!("// first\n{line}\n")).unwrap();
+
+        let script = dir.path().join("utf16_ws.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+file_uri = sys.argv[1]
+target_col = int(sys.argv[2])
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+def recv():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode().partition(":")
+        if k.lower() == "content-length":
+            length = int(v)
+    return json.loads(sys.stdin.buffer.read(length))
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "workspace/symbol":
+        out = [
+            {
+                "name": f"zz_filler_{i}",
+                "kind": 12,
+                "location": {
+                    "uri": file_uri,
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 1},
+                    },
+                },
+            }
+            for i in range(1100)
+        ]
+        out.append({
+            "name": "target",
+            "kind": 12,
+            "containerName": "App",
+            "location": {
+                "uri": file_uri,
+                "range": {
+                    "start": {"line": 1, "character": target_col},
+                    "end": {"line": 1, "character": target_col + 6},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": out})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+"#,
+        )
+        .unwrap();
+
+        let file_uri = path_to_uri(&file).unwrap().to_string();
+        let spec = ServerSpec {
+            binary: PathBuf::from("python3"),
+            args: vec![
+                script.display().to_string(),
+                file_uri,
+                target_utf16.to_string(),
+            ],
+            kind: ServerKind::TypescriptLanguageServer,
+            options: Value::Null,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // Start rooted at the symlink while the server replies with canonical URIs.
+        let client = Client::start(spec, &link, tx).await.unwrap();
+
+        let picks = client.workspace_symbol_picks("target").await;
+        assert_eq!(picks.len(), WORKSPACE_SYMBOL_LIMIT);
+        let found = picks
+            .iter()
+            .find(|p| p.symbol.name == "target")
+            .expect("exact match kept despite appearing after >1024 filler entries");
+        assert_eq!(found.path, "src/main.ts");
+        assert_eq!(found.symbol.container.as_deref(), Some("App"));
+        assert_eq!(found.symbol.start, Position::new(1, target_utf8));
+
+        let cancelled = client.workspace_symbol_picks_until("target", || true).await;
+        assert!(cancelled.is_empty());
+
+        client.shutdown().await;
     }
 }

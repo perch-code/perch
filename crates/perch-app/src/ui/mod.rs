@@ -644,15 +644,12 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                     new_work::close(state);
                     return EventPropagation::Stop;
                 }
-                // Cmd-P puts it up, app-wide, as the tree's key is; Escape
-                // gives the keyboard back to whatever had it. Not under new
-                // work, which hides the item.
-                if !new_work_open
-                    && keymap::pressed(Action::GoToFile, key, in_box)
-                    && crate::review::go_to::available(review)
-                {
-                    crate::review::go_to::open(review, focused_descendant(cx, root_id));
-                    return EventPropagation::Stop;
+                // Quick Open works from both Code and Conversation.
+                if let Some(prefix) = crate::review::go_to::shortcut(key, in_box) {
+                    if !new_work_open && crate::review::go_to::available(review) {
+                        crate::review::go_to::open(review, focused_descendant(cx, root_id), prefix);
+                        return EventPropagation::Stop;
+                    }
                 }
                 // Cmd-Shift-A opens the Agents dropdown from the bar, and
                 // shuts it, from anywhere; whatever had the keyboard gets it
@@ -3769,7 +3766,7 @@ mod tests {
     }
 
     /// Cmd-R fetches the open item again; Cmd-Shift-C copies its link and
-    /// Cmd-Shift-O opens it, or the inbox row under the pointer; Cmd-Shift-R
+    /// Cmd-Option-O opens it, or the inbox row under the pointer; Cmd-Shift-R
     /// opens and shuts Review.
     #[test]
     fn the_item_keys_refresh_copy_open_and_review() {
@@ -3792,7 +3789,7 @@ mod tests {
         assert!(crate::ui::widgets::copied().is_empty());
         state.notifications.set(vec![issue_thread("1", 1, true)]);
         state.hovered_row.set(Some("thread:1".into()));
-        press(&mut harness, Code::KeyO, "o", OS_MOD | Modifiers::SHIFT);
+        press(&mut harness, Code::KeyO, "o", OS_MOD | Modifiers::ALT);
         assert_eq!(
             crate::ui::widgets::opened(),
             vec!["https://github.com/org/repo/issues/1".to_string()]
@@ -3806,7 +3803,7 @@ mod tests {
             crate::ui::widgets::copied(),
             vec!["https://github.com/org/repo/issues/5".to_string()]
         );
-        press(&mut harness, Code::KeyO, "o", OS_MOD | Modifiers::SHIFT);
+        press(&mut harness, Code::KeyO, "o", OS_MOD | Modifiers::ALT);
         assert_eq!(
             crate::ui::widgets::opened(),
             vec!["https://github.com/org/repo/issues/5".to_string()]

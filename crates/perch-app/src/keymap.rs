@@ -196,7 +196,7 @@ actions! {
     NextTab { id: "next_tab", title: "Next Tab", group: Item, context: Window, keys: ["super+shift+]"] },
     PreviousTab { id: "previous_tab", title: "Previous Tab", group: Item, context: Window, keys: ["super+shift+["] },
     Refresh { id: "refresh", title: "Refresh", group: Item, context: Window, keys: ["super+r"] },
-    OpenInBrowser { id: "open_on_github", title: "Open in Browser", group: Item, context: Window, keys: ["super+shift+o"] },
+    OpenInBrowser { id: "open_on_github", title: "Open in Browser", group: Item, context: Window, keys: ["super+alt+o"] },
     CopyLink { id: "copy_link", title: "Copy Link", group: Item, context: Window, keys: ["super+shift+c"] },
     CopyBranchName { id: "copy_branch_name", title: "Copy Branch Name", group: Item, context: Window, keys: [] },
     StartWork { id: "start_work", title: "Start Work", group: Item, context: Window, keys: [] },
@@ -210,6 +210,8 @@ actions! {
     ScrollToEnd { id: "scroll_to_end", title: "Scroll to End", group: ConversationAndCode, context: Window, keys: ["super+down"] },
 
     GoToFile { id: "go_to_file", title: "Go to File", group: Code, context: Window, keys: ["super+p"] },
+    GoToWorkspaceSymbol { id: "go_to_workspace_symbol", title: "Go to Symbol in Workspace", group: Code, context: Window, keys: ["super+t"] },
+    GoToSymbol { id: "go_to_symbol", title: "Go to Symbol in File", group: Code, context: Window, keys: ["super+shift+o"] },
     ToggleFiles { id: "toggle_files", title: "Toggle Files", group: Code, context: Window, keys: ["super+shift+b", "super+shift+e"] },
     NextChange { id: "next_change", title: "Next Change", group: Code, context: Window, keys: ["]"] },
     PreviousChange { id: "previous_change", title: "Previous Change", group: Code, context: Window, keys: ["["] },
@@ -293,6 +295,8 @@ impl Action {
                 | Action::PageUp
                 | Action::PageDown
                 | Action::GoToFile
+                | Action::GoToWorkspaceSymbol
+                | Action::GoToSymbol
                 | Action::FindInFiles
                 | Action::ToggleFiles
                 | Action::ToggleWrap
@@ -359,6 +363,10 @@ impl Action {
             Action::ScrollToTop => "Scroll to the top.",
             Action::ScrollToEnd => "Scroll to the end.",
             Action::GoToFile => "Find a file by name and open it.",
+            Action::GoToWorkspaceSymbol => {
+                "Find a symbol across the checkout and jump to its definition."
+            }
+            Action::GoToSymbol => "Find a symbol in the current file and jump to it.",
             Action::ToggleFiles => "Show or hide the list of files.",
             Action::NextChange => "Go to the next change in the file.",
             Action::PreviousChange => "Go to the change before in the file.",
@@ -485,6 +493,9 @@ impl Keymap {
             Action::Worktrees,
             Action::Browse,
             Action::FindInFiles,
+            Action::GoToWorkspaceSymbol,
+            Action::GoToSymbol,
+            Action::OpenInBrowser,
         ] {
             keymap.bindings[action.index()]
                 .retain(|key| !overrides.iter().any(|(_, keys)| keys.contains(key)));
@@ -796,6 +807,7 @@ mod tests {
             &[Shortcut::parse("super+t").unwrap()]
         );
         assert!(keymap.matches(Action::GoToFile, &press("super+t"), false));
+        assert!(keymap.keys(Action::GoToWorkspaceSymbol).is_empty());
         assert!(!keymap.matches(Action::GoToFile, &press("super+p"), false));
         assert_eq!(
             keymap.keys(Action::FocusSearch),
@@ -804,6 +816,18 @@ mod tests {
         assert!(!keymap.matches(Action::FocusSearch, &press("/"), false));
         // The rest keep theirs.
         assert!(keymap.matches(Action::Close, &press("super+w"), false));
+    }
+
+    #[test]
+    fn symbol_and_browser_shortcuts_yield_to_existing_bindings() {
+        let keymap = with_bindings("open_on_github = 'super+shift+o'\nbold = 'super+alt+o'");
+        assert!(keymap.keys(Action::GoToSymbol).is_empty());
+        assert!(keymap.matches(Action::OpenInBrowser, &press("super+shift+o"), true));
+        assert!(keymap.conflicts(Action::Bold).is_empty());
+        assert_eq!(
+            keymap.keys(Action::GoToWorkspaceSymbol),
+            &[Shortcut::parse("super+t").unwrap()]
+        );
     }
 
     #[test]

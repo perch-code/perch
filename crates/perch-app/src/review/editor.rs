@@ -3012,6 +3012,7 @@ mod window {
                 Arc::new(Outline {
                     lines,
                     blocks: vec![(0, 123), (1, 122)],
+                    symbols: vec![],
                 }),
             );
             symbols
@@ -3176,6 +3177,7 @@ mod window {
             Arc::new(Outline {
                 lines: lines_hash(base.lines()),
                 blocks: vec![(0, 123), (1, 122)],
+                symbols: vec![],
             }),
         );
         state.symbols.set(symbols);

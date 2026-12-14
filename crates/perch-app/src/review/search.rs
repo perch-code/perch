@@ -204,7 +204,7 @@ fn submit(search: Search, backend: &Backend, token: u64) {
     }
 }
 
-fn checkout(app: AppState, review: ReviewState) -> Option<u64> {
+pub(super) fn checkout(app: AppState, review: ReviewState) -> Option<u64> {
     let navigation = app.expected_navigation_id.get()?;
     let connected = app
         .link

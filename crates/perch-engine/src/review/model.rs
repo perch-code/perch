@@ -217,14 +217,15 @@ impl std::fmt::Debug for LoadedFile {
     }
 }
 
-/// A file's outline from the language server: its blocks, each the line
-/// of its name and its last line, and a hash of the lines they are
-/// counted in, which is the file on disk when the server was asked, or
-/// a deleted file's removed lines.
+/// The file's symbols and multi-line blocks from the language server.
+/// The hash identifies the lines they refer to, including the removed
+/// lines when the file was deleted.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outline {
     pub lines: u64,
     pub blocks: Vec<(usize, usize)>,
+    #[serde(default)]
+    pub symbols: Vec<perch_lsp::client::SymbolInfo>,
 }
 
 impl LoadedFile {

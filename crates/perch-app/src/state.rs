@@ -2865,6 +2865,15 @@ impl AppState {
             Event::LspNames { token, answers } => {
                 review.finish_names(token, answers);
             }
+            Event::LspWorkspaceSymbols {
+                navigation_id,
+                token,
+                symbols,
+            } => {
+                if self.accepts_navigation(navigation_id) {
+                    review.go_to.finish_symbols(token, symbols);
+                }
+            }
             Event::LspCalls { token, calls } => {
                 review.finish_calls(token, calls);
             }
@@ -4148,6 +4157,7 @@ impl AppState {
             | Event::LspCallHierarchy { .. }
             | Event::LspCalls { .. }
             | Event::LspNames { .. }
+            | Event::LspWorkspaceSymbols { .. }
             | Event::DiscussionReady { .. }
             | Event::IssueComments { .. }
             | Event::MentionableUsers { .. }
@@ -9659,10 +9669,12 @@ mod tests {
         let good_outline = Arc::new(crate::review::model::Outline {
             lines: good_hash,
             blocks: vec![(0, 2)],
+            symbols: vec![],
         });
         let stale_outline = Arc::new(crate::review::model::Outline {
             lines: good_hash.wrapping_add(1),
             blocks: vec![(0, 9)],
+            symbols: vec![],
         });
 
         // Stale outline arriving before good outline is rejected.

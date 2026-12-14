@@ -1695,7 +1695,7 @@ pub struct ReviewState {
     /// is about, until the caret leaves the symbol.
     pub highlight_ask: RwSignal<Option<(u64, Symbol)>>,
     /// The server's outline of each file it has been asked about, by path,
-    /// for the lines pinned over the code.
+    /// for sticky scroll and Go to Symbol in File.
     pub symbols: RwSignal<HashMap<String, Arc<Outline>>>,
     /// Whether the find bar is over the code. It stays up from one file
     /// to the next, searching each for the same thing, until Escape or

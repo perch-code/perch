@@ -113,6 +113,11 @@ fn open_subject_sends_a_host_qualified_repository() {
 #[test]
 fn commands_cross_the_wire_whole() {
     for command in [
+        Command::WorkspaceSymbols {
+            navigation_id: 7,
+            token: 15,
+            query: "qui".into(),
+        },
         Command::SearchFiles {
             token: 14,
             navigation_id: 7,
@@ -232,6 +237,30 @@ fn events_cross_the_wire_whole() {
         }),
     });
     assert!(result.for_one_window());
+
+    let symbol = perch_lsp::client::SymbolInfo {
+        name: "quick".into(),
+        kind: perch_lsp::lsp_types::SymbolKind::METHOD,
+        container: Some("Worker".into()),
+        start: perch_lsp::lsp_types::Position::new(2, 7),
+    };
+    let result = round_trip(&Event::LspWorkspaceSymbols {
+        navigation_id: 7,
+        token: 15,
+        symbols: vec![perch_lsp::client::WorkspaceSymbol {
+            path: path.clone(),
+            symbol: symbol.clone(),
+        }],
+    });
+    assert!(result.for_one_window());
+    round_trip(&Event::LspDocumentSymbols {
+        path,
+        outline: Arc::new(crate::review::model::Outline {
+            lines: 42,
+            blocks: vec![(2, 4)],
+            symbols: vec![symbol],
+        }),
+    });
 
     let run = perch_core::RunRecord {
         id: "run".into(),

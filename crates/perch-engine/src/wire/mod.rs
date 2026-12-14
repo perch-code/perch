@@ -84,7 +84,8 @@ use crate::backend::{Backend, CheckConfig, Command, Engine, Event, Lifetime, Win
 /// 29: participant lookups distinguish issues and change requests with the same number.
 /// Reference searches and open-item results carry the forge-specific reference namespace.
 /// 30: Find in Files requests and results for a window's current checkout.
-pub const PROTOCOL: u32 = 30;
+/// 31: Quick Open can request workspace symbols and file outlines carry named symbols.
+pub const PROTOCOL: u32 = 31;
 
 /// The version of Perch this is, as each side names itself.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -204,6 +204,17 @@ pub(crate) fn file_lines_hash(file: &LoadedFile) -> u64 {
     lines_hash(outline_lines(file))
 }
 
+/// Request an outline for the same text we hashed, even for a deletion.
+pub(super) fn request_outline(backend: &Backend, file: &LoadedFile) {
+    let mut text = outline_lines(file).collect::<Vec<_>>().join("\n");
+    text.push('\n');
+    if pins_base(file) {
+        backend.removed_symbols(&file.path, text);
+    } else {
+        backend.document_symbols(&file.path, text);
+    }
+}
+
 /// How many lines may be pinned in a view this tall: no more than a third
 /// of it, so the code is never all header.
 fn max_for(height: f64, line_height: f64) -> usize {
@@ -254,16 +265,9 @@ pub(crate) fn layer(
             if !usable {
                 return false;
             }
-            let text = || {
-                live_file.with_untracked(|f| {
-                    let mut text = outline_lines(f).collect::<Vec<_>>().join("\n");
-                    text.push('\n');
-                    text
-                })
-            };
             if !base {
                 if was == Some(false) {
-                    backend.document_symbols(&path, text());
+                    live_file.with_untracked(|file| request_outline(&backend, file));
                 }
                 return true;
             }
@@ -272,7 +276,7 @@ pub(crate) fn layer(
                 .symbols
                 .with_untracked(|s| s.get(&path).is_some_and(|o| o.lines == hash));
             if was != Some(true) && !known {
-                backend.removed_symbols(&path, text());
+                live_file.with_untracked(|file| request_outline(&backend, file));
             }
             true
         });

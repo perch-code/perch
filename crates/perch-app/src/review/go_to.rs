@@ -1,4 +1,4 @@
-//! Cmd-P: going to a file by its name, as VS Code's Quick Open does.
+//! Cmd-P: going to files and symbols, as VS Code's Quick Open does.
 //!
 //! A box over the top of the main pane, and under it the files it
 //! matches. Before anything is typed the list is the files the item has
@@ -20,6 +20,8 @@
 //!
 //! `config.rs:42` opens the file at line 42, and `:42`, with no name,
 //! goes to line 42 of the open file.
+//! `#` (Cmd-T) searches the workspace's language servers. `@` (Cmd-Shift-O)
+//! filters the active file's outline, grouped by kind with `@:`.
 //!
 //! The palette is modal while it is up: the window's keys stand down for
 //! it, and a press outside it puts it away.
@@ -30,7 +32,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use floem::event::EventPropagation;
+use floem::event::{Event, EventPropagation, RouteKind};
 use floem::kurbo::Rect;
 use floem::peniko::Brush;
 use floem::prelude::*;
@@ -44,13 +46,16 @@ use floem::views::{
 use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
 
 use crate::backend::Backend;
+use crate::keymap::{self, Action};
 use crate::review::model::{ItemTab, Origin, Phase, ReviewState};
 use crate::review::OpenFile;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::widgets::clickable;
 
-/// The most rows a section lists. The rows are built again for every
+mod symbols;
+
+/// The most file or workspace matches to list. The rows are built for every
 /// letter typed, and a query that matches thousands is one to type on.
 const MAX_PICKS: usize = 100;
 
@@ -108,9 +113,8 @@ pub fn parse(query: &str) -> (&str, Option<At>) {
     (query, None)
 }
 
-/// The place in a query that is only a place, `:42`: a line of the open
-/// file, as VS Code's `:` goes to one. A bare `#42` or `(42)` is not one,
-/// and is looked for as a name.
+/// A leading `:` goes to a line of the open file. Other line suffixes
+/// need a filename, so `#42` can still be a workspace symbol query.
 fn line_only(query: &str) -> Option<At> {
     match parse(query) {
         (filter, Some(at)) if filter.trim().is_empty() && query.trim_start().starts_with(':') => {
@@ -690,6 +694,9 @@ pub enum Section {
     Recent,
     Changed,
     Files,
+    Workspace,
+    Document,
+    Kind(&'static str),
 }
 
 impl Section {
@@ -698,19 +705,21 @@ impl Section {
             Section::Recent => "recently opened",
             Section::Changed => "changed files",
             Section::Files => "file results",
+            Section::Workspace => "workspace symbols",
+            Section::Document => "symbols in file",
+            Section::Kind(kind) => kind,
         }
     }
 }
 
-/// A file in the list.
+/// The label and description of a file or symbol match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Hit {
     /// What opening it opens: relative to the worktree, or absolute for a
     /// file outside it.
     pub path: String,
     pub name: String,
-    /// Its directory in the worktree, empty at the top; for a file
-    /// outside it, where it is from, as its tab's chip says.
+    /// A file's directory or origin, or a symbol's container and location.
     pub directory: String,
     /// The characters the query matched, as ranges of characters.
     pub name_matches: Vec<Range<usize>>,
@@ -724,6 +733,13 @@ pub struct Hit {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Pick {
     File(Hit),
+    Symbol {
+        hit: Hit,
+        kind: &'static str,
+        line: usize,
+        column: usize,
+        base: bool,
+    },
     /// A line of the open file, from `:42`.
     Line {
         path: String,
@@ -736,7 +752,7 @@ pub enum Pick {
 impl Pick {
     fn section(&self) -> Option<Section> {
         match self {
-            Pick::File(hit) => Some(hit.section),
+            Pick::File(hit) | Pick::Symbol { hit, .. } => Some(hit.section),
             Pick::Line { .. } => None,
         }
     }
@@ -751,6 +767,15 @@ pub struct Results {
     pub note: Option<String>,
     /// Where in a picked file to land.
     pub at: Option<At>,
+}
+
+impl Results {
+    fn note(text: impl Into<String>) -> Self {
+        Self {
+            note: Some(text.into()),
+            ..Self::default()
+        }
+    }
 }
 
 /// Every file the palette can go to, in a list to score and a set to
@@ -959,9 +984,14 @@ fn line(at: At, active: Option<(&str, usize)>) -> Results {
 pub struct GoTo {
     /// Whether the palette is up.
     pub open: RwSignal<bool>,
-    /// What is typed in its box, empty each time it opens, as VS Code's
-    /// is.
+    /// What is typed in its box, including a shortcut's initial prefix.
     pub query: RwSignal<String>,
+    /// Changes on each edit, including leaving and re-entering a search.
+    symbol_token: RwSignal<u64>,
+    /// The in-flight workspace symbol query, so typing a context filter keeps it.
+    workspace_pending: RwSignal<Option<(u64, symbols::WorkspaceKey)>>,
+    /// The last workspace symbol reply for this open palette session.
+    workspace_cache: RwSignal<Option<symbols::WorkspaceCache>>,
     /// The row Enter opens: the first, whenever the list changes.
     pub selected: RwSignal<usize>,
     /// What the query lists, made by the palette while it is up.
@@ -985,6 +1015,9 @@ impl GoTo {
         GoTo {
             open: RwSignal::new(false),
             query: RwSignal::new(String::new()),
+            symbol_token: RwSignal::new(0),
+            workspace_pending: RwSignal::new(None),
+            workspace_cache: RwSignal::new(None),
             selected: RwSignal::new(0),
             results: RwSignal::new(Arc::new(Results::default())),
             opener: RwSignal::new(None),
@@ -997,6 +1030,7 @@ impl GoTo {
         if self.open.get_untracked() {
             self.open.set(false);
         }
+        self.clear_workspace();
         self.opener.set(None);
     }
 }
@@ -1009,11 +1043,20 @@ pub fn available(state: ReviewState) -> bool {
         && floem::reactive::Effect::untrack(|| state.files_root().is_some())
 }
 
-/// Cmd-P: the palette up, empty, with the keyboard, which goes back to
-/// `opener` when Escape puts it away.
-pub fn open(state: ReviewState, opener: Option<floem::ViewId>) {
+/// The shortcut and the typed prefix lead to the same editable query.
+pub fn shortcut(key: &KeyboardEvent, in_box: bool) -> Option<&'static str> {
+    [
+        (Action::GoToFile, ""),
+        (Action::GoToWorkspaceSymbol, "#"),
+        (Action::GoToSymbol, "@"),
+    ]
+    .into_iter()
+    .find_map(|(action, prefix)| keymap::pressed(action, key, in_box).then_some(prefix))
+}
+
+pub fn open(state: ReviewState, opener: Option<floem::ViewId>, prefix: &str) {
     state.go_to.opener.set(opener);
-    state.go_to.query.set(String::new());
+    state.go_to.query.set(prefix.into());
     state.go_to.selected.set(0);
     state.go_to.open.set(true);
 }
@@ -1024,6 +1067,7 @@ pub fn open(state: ReviewState, opener: Option<floem::ViewId>) {
 pub fn close(state: ReviewState, restore_focus: bool) {
     let text_box = state.go_to.text_box.get_untracked();
     let opener = state.go_to.opener.get_untracked();
+    state.go_to.clear_workspace();
     state.go_to.opener.set(None);
     state.go_to.open.set(false);
     match opener.filter(|_| restore_focus) {
@@ -1077,31 +1121,66 @@ pub fn accept(state: ReviewState, open_file: &OpenFile, index: usize) {
     else {
         return;
     };
-    let (path, line, column) = match pick {
-        Pick::File(hit) => (hit.path, at.and_then(|a| a.line), at.and_then(|a| a.column)),
+    // Typed positions count from one, while server positions already use
+    // the editor's zero-based line and byte column.
+    let position = |line: usize, column: Option<usize>| {
+        (
+            line.saturating_sub(1),
+            column.unwrap_or(1).saturating_sub(1),
+        )
+    };
+    let (path, jump, base) = match pick {
+        Pick::File(hit) => (
+            hit.path,
+            at.and_then(|a| a.line.map(|l| position(l, a.column))),
+            false,
+        ),
         Pick::Line {
             path, line, column, ..
-        } => (path, Some(line), column),
+        } => (path, Some(position(line, column)), false),
+        Pick::Symbol {
+            hit,
+            line,
+            column,
+            base,
+            ..
+        } => (hit.path, Some((line, column)), base),
     };
     let on_files = state.tab.get_untracked() == ItemTab::Code;
     let on_screen = state
         .active
         .with_untracked(|a| a.as_deref() == Some(path.as_str()));
     close(state, on_files && on_screen);
-    if !on_files || line.is_some() || !on_screen {
+    if !on_files || jump.is_some() || !on_screen {
         state.one_move(|| {
             if !on_files {
                 state.show_tab(ItemTab::Code);
             }
-            match line {
-                Some(line) => {
-                    state.navigate_to(&path, line.max(1) - 1, column.map_or(0, |c| c.max(1) - 1))
-                }
+            match jump {
+                Some((line, column)) if base => state.navigate_to_base(&path, line, column),
+                Some((line, column)) => state.navigate_to(&path, line, column),
                 None if on_screen => {}
                 None => open_file(&path),
             }
         });
     }
+}
+
+/// TextInput starts with its caret at zero, even when it already has a
+/// prefix. Put it after the text just as the End key would.
+fn end_of_query(id: floem::ViewId) {
+    id.route_event(
+        Event::Key(KeyboardEvent {
+            state: KeyState::Down,
+            key: Key::Named(NamedKey::End),
+            code: Code::End,
+            location: Default::default(),
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            is_composing: false,
+        }),
+        RouteKind::target(id.get_element_id()),
+    );
 }
 
 /// The palette's keys, from the window while it is up: Escape, Enter,
@@ -1118,20 +1197,41 @@ pub fn key(state: ReviewState, open_file: &OpenFile, key: &KeyboardEvent) -> Eve
     }
     let plain = key.modifiers.is_empty();
     let ctrl = key.modifiers == Modifiers::CONTROL;
-    match key.code {
-        Code::Escape if plain => close(state, true),
-        Code::Enter if plain => accept(state, open_file, state.go_to.selected.get_untracked()),
-        Code::ArrowDown if plain => step(state, 1),
-        Code::ArrowUp if plain => step(state, -1),
+    match (key.code, shortcut(key, true)) {
+        (Code::Escape, _) if plain => close(state, true),
+        (Code::Enter, _) if plain => accept(state, open_file, state.go_to.selected.get_untracked()),
+        (Code::ArrowDown, _) if plain => step(state, 1),
+        (Code::ArrowUp, _) if plain => step(state, -1),
         // The palette's box has the keyboard, so a key that types is its.
-        _ if crate::keymap::pressed(crate::keymap::Action::GoToFile, key, true) => step(state, 1),
-        Code::KeyN if ctrl => step(state, 1),
-        Code::KeyP if ctrl && cfg!(target_os = "macos") => step(state, -1),
-        Code::PageDown if plain => page(state, true),
-        Code::PageUp if plain => page(state, false),
+        (_, Some(prefix)) => {
+            let query = state.go_to.query.get_untracked();
+            let current = if query.starts_with('#') {
+                "#"
+            } else if query.starts_with('@') {
+                "@"
+            } else {
+                ""
+            };
+            if current == prefix {
+                step(state, 1);
+            } else {
+                let filter = query
+                    .strip_prefix("@:")
+                    .or_else(|| query.strip_prefix(['@', '#', ':']))
+                    .unwrap_or(&query);
+                state.go_to.query.set(format!("{prefix}{filter}"));
+                if let Some(id) = state.go_to.text_box.get_untracked() {
+                    end_of_query(id);
+                }
+            }
+        }
+        (Code::KeyN, _) if ctrl => step(state, 1),
+        (Code::KeyP, _) if ctrl && cfg!(target_os = "macos") => step(state, -1),
+        (Code::PageDown, _) if plain => page(state, true),
+        (Code::PageUp, _) if plain => page(state, false),
         // Tab would walk the keyboard out of the box, and there is
         // nowhere else in the palette for it to go.
-        Code::Tab => {}
+        (Code::Tab, _) => {}
         _ => return EventPropagation::Continue,
     }
     EventPropagation::Stop
@@ -1149,10 +1249,13 @@ fn active_lines(state: ReviewState) -> Option<(String, usize)> {
 }
 
 /// Keeps the list to the query while the palette is up, the first row
-/// picked whenever it changes. The open file is read only for `:`, so a
-/// file landing meanwhile does not move the pick back to the top.
-fn wire(state: ReviewState) {
+/// picked whenever it changes. Only `:` and `@` depend on the open file.
+fn wire(app: AppState, state: ReviewState, backend: Rc<Backend>) {
+    let by_name = Memo::new(move |_| state.go_to.query.with(|q| !q.starts_with(['#', '@'])));
     let files = Memo::new(move |_| {
+        if !by_name.get() {
+            return Arc::default();
+        }
         let tree = state.tree.get();
         Arc::new(Files::new(
             state
@@ -1160,21 +1263,25 @@ fn wire(state: ReviewState) {
                 .with(|changed| candidates(&tree, changed)),
         ))
     });
-    Effect::new(move |_| {
-        let query = state.go_to.query.get();
+    let file_results = move |query: &str| {
         let files = files.get();
         let recent = state.recent();
         let changed = state.changed_files.get();
-        let active = line_only(&query).and_then(|_| active_lines(state));
-        let results = results(
-            &query,
+        let active = line_only(query).and_then(|_| active_lines(state));
+        results(
+            query,
             &Sources {
                 files: &files,
                 recent: &recent,
                 changed: &changed,
                 active: active.as_ref().map(|(p, n)| (p.as_str(), *n)),
             },
-        );
+        )
+    };
+    let symbols = symbols::search(app, state, backend);
+    Effect::new(move |_| {
+        let query = state.go_to.query.get();
+        let results = symbols(&query).unwrap_or_else(|| file_results(&query));
         state.go_to.results.set(Arc::new(results));
         state.go_to.selected.set(0);
     });
@@ -1198,7 +1305,7 @@ pub(crate) fn placement(pane: (f64, f64), window: f64) -> (f64, f64) {
 /// it puts it away and gives the keyboard back, as a click away from VS
 /// Code's does, and goes no further.
 pub fn palette(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl IntoView {
-    let open_file = crate::review::open_file(state, backend);
+    let open_file = crate::review::open_file(state, backend.clone());
     // A memo: a write that leaves it up must not build it again, with an
     // empty box and no keyboard.
     let shown = Memo::new(move |_| state.go_to.open.get());
@@ -1208,7 +1315,7 @@ pub fn palette(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
             if !open {
                 return Empty::new().into_any();
             }
-            wire(state);
+            wire(app, state, backend.clone());
             Container::new(panel(app, state, open_file.clone()))
                 .on_event_stop(el::PointerDown, move |_, _| close(state, true))
                 .style(|s| s.size_full())
@@ -1248,7 +1355,7 @@ fn panel(app: AppState, state: ReviewState, open_file: OpenFile) -> impl IntoVie
 
 fn query_box(state: ReviewState) -> impl IntoView {
     let input = TextInput::new(state.go_to.query)
-        .placeholder("Search files by name (append : to go to line)")
+        .placeholder("Search files by name, # workspace symbols, @ file symbols, : line")
         .debug_name("go-to-box")
         .style(|s| {
             s.width_full()
@@ -1274,6 +1381,9 @@ fn query_box(state: ReviewState) -> impl IntoView {
             if !taken.get_untracked() {
                 taken.set(true);
                 id.request_focus();
+                if !state.go_to.query.with_untracked(String::is_empty) {
+                    end_of_query(id);
+                }
             }
         })
         .on_cleanup(move || {
@@ -1385,6 +1495,23 @@ fn row_view(state: ReviewState, open_file: OpenFile, row: Row) -> impl IntoView 
     let selected = move || state.go_to.selected.get() == index;
     let (name, content) = match &row.pick {
         Pick::File(hit) => (hit.path.clone(), file_row(hit, row.heading).into_any()),
+        Pick::Symbol {
+            hit,
+            kind,
+            line,
+            column,
+            ..
+        } => {
+            let leading = if matches!(hit.section, Section::Kind(_)) {
+                Leading::None
+            } else {
+                Leading::Badge(kind)
+            };
+            (
+                format!("{}:{line}:{column}", hit.path),
+                hit_row(hit, row.heading, leading).into_any(),
+            )
+        }
         Pick::Line {
             name, line, column, ..
         } => (
@@ -1418,19 +1545,42 @@ fn row_view(state: ReviewState, open_file: OpenFile, row: Row) -> impl IntoView 
     })
 }
 
+enum Leading {
+    Dot,
+    Badge(&'static str),
+    None,
+}
+
 /// A file's row: the tabs' dot for its language, its name, its directory
 /// in the subtle colour, and at the right end the name of the section it
 /// starts and its status letter when it is a change.
 pub(crate) fn file_row(hit: &Hit, heading: Option<Section>) -> impl IntoView {
-    let color = theme::language_color(perch_syntax::Language::from_path(&hit.name));
+    hit_row(hit, heading, Leading::Dot)
+}
+
+fn hit_row(hit: &Hit, heading: Option<Section>, leading: Leading) -> impl IntoView {
+    let color = theme::language_color(perch_syntax::Language::from_path(&hit.path));
     Stack::horizontal((
-        Empty::new().style(move |s| {
-            s.size(7.0, 7.0)
-                .border_radius(4.0)
-                .flex_shrink(0.0_f32)
-                .margin_right(8.0)
-                .background(color)
-        }),
+        match leading {
+            Leading::Badge(kind) => Label::new(kind)
+                .style(|s| {
+                    s.font_size(theme::TEXT_BADGE)
+                        .color(theme::fg_subtle())
+                        .margin_right(8.0)
+                        .flex_shrink(0.0_f32)
+                })
+                .into_any(),
+            Leading::Dot => Empty::new()
+                .style(move |s| {
+                    s.size(7.0, 7.0)
+                        .border_radius(4.0)
+                        .flex_shrink(0.0_f32)
+                        .margin_right(8.0)
+                        .background(color)
+                })
+                .into_any(),
+            Leading::None => Empty::new().into_any(),
+        },
         // A name as long as the row gives way before it runs out of the
         // palette, the directory first.
         highlighted(&hit.name, &hit.name_matches, theme::TEXT_META, theme::fg)
@@ -1553,7 +1703,7 @@ mod tests {
             .iter()
             .map(|pick| match pick {
                 Pick::File(hit) => (hit.path.as_str(), hit.section),
-                Pick::Line { .. } => panic!("a line among the files"),
+                _ => panic!("expected only files"),
             })
             .collect()
     }
@@ -1900,7 +2050,7 @@ mod tests {
             open(":", Some(("src/config.rs", 120))).note.as_deref(),
             Some("Type a line number between 1 and 120")
         );
-        // Only a colon goes to a line: `#42` is looked for as a name.
+        // The file matcher doesn't take a bare `#42` for a line.
         let named = open("#42", Some(("src/config.rs", 120)));
         assert!(named.picks.is_empty());
         assert_eq!(named.note.as_deref(), Some("No matching files"));
@@ -2004,9 +2154,12 @@ mod window {
     use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
     use perch_core::{Item, ItemCheckout};
     use perch_git::{ChangeStatus, ChangedFile, TreeEntry};
+    use perch_lsp::client::{SymbolInfo, WorkspaceSymbol};
+    use perch_lsp::lsp_types::{Position, SymbolKind};
 
     use super::{Pick, Section};
-    use crate::review::model::{ItemTab, Phase, ReviewState};
+    use crate::backend::Event;
+    use crate::review::model::{ItemTab, Outline, Phase, ReviewState};
     use crate::state::AppState;
     use crate::theme;
 
@@ -2027,6 +2180,15 @@ mod window {
     /// The window on Code with `src/x.rs` open, a branch that changed it
     /// and deleted `src/gone.rs`, and a few other files in the tree.
     fn harness() -> (HeadlessHarness, ReviewState) {
+        let (harness, _, state) = window();
+        (harness, state)
+    }
+
+    fn window() -> (HeadlessHarness, AppState, ReviewState) {
+        window_on(crate::backend::Backend::detached())
+    }
+
+    fn window_on(backend: crate::backend::Backend) -> (HeadlessHarness, AppState, ReviewState) {
         let root = TestRoot::new();
         let app = AppState::new();
         let state = ReviewState::new();
@@ -2099,11 +2261,10 @@ mod window {
             )),
         );
 
-        let backend = crate::backend::Backend::detached();
         let view = crate::ui::app_view(app, state, Rc::new(backend));
         let mut harness = HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
         settle(&mut harness);
-        (harness, state)
+        (harness, app, state)
     }
 
     /// Two passes: a box laid out in the first asks for the keyboard,
@@ -2150,6 +2311,15 @@ mod window {
         settle(harness);
     }
 
+    fn symbol(name: &str, kind: SymbolKind, line: u32) -> SymbolInfo {
+        SymbolInfo {
+            name: name.into(),
+            kind,
+            container: None,
+            start: Position::new(line, 3),
+        }
+    }
+
     fn typed(harness: &mut HeadlessHarness, text: &str) {
         for ch in text.chars() {
             harness.dispatch_event(key(
@@ -2167,6 +2337,7 @@ mod window {
                 .iter()
                 .map(|pick| match pick {
                     Pick::File(hit) => (hit.path.clone(), Some(hit.section)),
+                    Pick::Symbol { hit, .. } => (hit.name.clone(), Some(hit.section)),
                     Pick::Line { line, .. } => (format!(":{line}"), None),
                 })
                 .collect()
@@ -2355,6 +2526,468 @@ mod window {
         assert_eq!(state.tab.get(), ItemTab::Code);
         assert_eq!(state.active_file().unwrap().path, config);
         assert_eq!(state.composer_draft.get(), "why?");
+    }
+
+    #[test]
+    fn cmd_shift_o_and_at_filter_the_open_files_outline_and_jump_to_the_name() {
+        let (mut harness, app, state) = window();
+        let editor = focus_the_code(&mut harness);
+        let file = state.active_file().unwrap();
+        let outline = Outline {
+            lines: crate::review::sticky::file_lines_hash(&file),
+            blocks: vec![(1, 3)],
+            symbols: vec![
+                symbol("alpha", SymbolKind::FUNCTION, 0),
+                symbol("beta", SymbolKind::FUNCTION, 1),
+            ],
+        };
+        app.apply_with_review(
+            Event::LspDocumentSymbols {
+                path: file.path.clone(),
+                outline: Arc::new(outline),
+            },
+            state,
+        );
+        harness.dispatch_event(key(
+            Code::KeyO,
+            Key::Character("O".into()),
+            crate::ui::OS_MOD | Modifiers::SHIFT,
+        ));
+        settle(&mut harness);
+        assert_eq!(state.go_to.query.get(), "@");
+        assert_eq!(
+            listed(state),
+            [
+                ("alpha".into(), Some(Section::Document)),
+                ("beta".into(), Some(Section::Document)),
+            ]
+        );
+        typed(&mut harness, "bt");
+        assert_eq!(state.go_to.query.get(), "@bt");
+        assert_eq!(listed(state), [("beta".into(), Some(Section::Document))]);
+        press(&mut harness, Code::Enter, NamedKey::Enter);
+        let (offset, row) = caret(state);
+        assert_eq!(offset, row(2) + 3, "the name, after the removed line");
+        assert!(harness.is_focused(editor));
+
+        cmd_p(&mut harness);
+        typed(&mut harness, "@:a");
+        assert_eq!(
+            listed(state)[0],
+            ("alpha".into(), Some(Section::Kind("function")))
+        );
+        assert!(crate::theme::dark_check::light_left(&mut harness).is_empty());
+    }
+
+    #[test]
+    fn an_outline_missing_in_conversation_is_requested_once_and_filtered_locally() {
+        use crate::backend::{Backend, Command};
+        let (backend, mut commands) = Backend::recording();
+        let (mut harness, app, state) = window_on(backend);
+        state.show_tab(ItemTab::Conversation);
+        settle(&mut harness);
+        state.set_server_status(
+            perch_lsp::ServerKind::RustAnalyzer,
+            perch_lsp::Status::Ready,
+        );
+        settle(&mut harness);
+        while commands.try_recv().is_ok() {}
+
+        cmd_p(&mut harness);
+        typed(&mut harness, "@be");
+        let mut requests = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::DocumentSymbols { path, text } = command {
+                requests.push((path, text));
+            }
+        }
+        assert_eq!(requests.len(), 1);
+        let (path, text) = requests.pop().unwrap();
+        assert_eq!(path, "src/x.rs");
+        assert!(text.contains("fn beta"));
+        assert!(!text.contains("fn old"));
+        app.apply_with_review(
+            Event::LspDocumentSymbols {
+                path,
+                outline: Arc::new(Outline {
+                    lines: crate::review::sticky::lines_hash(text.lines()),
+                    blocks: vec![],
+                    symbols: vec![
+                        symbol("alpha", SymbolKind::FUNCTION, 0),
+                        symbol("beta", SymbolKind::FUNCTION, 1),
+                    ],
+                }),
+            },
+            state,
+        );
+        settle(&mut harness);
+        assert_eq!(listed(state), [("beta".into(), Some(Section::Document))]);
+        press(&mut harness, Code::Enter, NamedKey::Enter);
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        let (offset, row) = caret(state);
+        assert_eq!(offset, row(2) + 3);
+    }
+
+    #[test]
+    fn cmd_t_and_hash_only_accept_current_workspace_results() {
+        let (mut harness, app, state) = window();
+        app.expect_item_navigation("wt", 7);
+        state.checkout_navigation.set(Some(7));
+        state.show_tab(ItemTab::Conversation);
+        harness.dispatch_event(key(
+            Code::KeyT,
+            Key::Character("t".into()),
+            crate::ui::OS_MOD,
+        ));
+        settle(&mut harness);
+        assert_eq!(state.go_to.query.get(), "#");
+        assert!(state
+            .go_to
+            .results
+            .with(|r| r.note.as_ref().unwrap().contains("language server")));
+        state.set_server_status(
+            perch_lsp::ServerKind::RustAnalyzer,
+            perch_lsp::Status::Ready,
+        );
+        typed(&mut harness, "co");
+        let old = state.go_to.symbol_token.get();
+        typed(&mut harness, "nf");
+        assert_eq!(state.go_to.query.get(), "#conf");
+        assert_eq!(
+            state.go_to.results.get().note.as_deref(),
+            Some("Searching workspace symbols…")
+        );
+        let token = state.go_to.symbol_token.get();
+        let answer = |navigation_id, token| {
+            app.apply_with_review(
+                Event::LspWorkspaceSymbols {
+                    navigation_id,
+                    token,
+                    symbols: vec![
+                        WorkspaceSymbol {
+                            path: "src/x.rs".into(),
+                            symbol: symbol("configure", SymbolKind::FUNCTION, 0),
+                        },
+                        WorkspaceSymbol {
+                            path: "src/lib/config.rs".into(),
+                            symbol: symbol("Conf", SymbolKind::INTERFACE, 2),
+                        },
+                    ],
+                },
+                state,
+            )
+        };
+        answer(7, old);
+        answer(8, token);
+        assert!(listed(state).is_empty());
+        answer(7, token);
+        settle(&mut harness);
+        assert_eq!(
+            listed(state),
+            [
+                ("Conf".into(), Some(Section::Workspace)),
+                ("configure".into(), Some(Section::Workspace)),
+            ]
+        );
+        assert!(matches!(
+            &state.go_to.results.get().picks[0],
+            Pick::Symbol { kind: "trait", .. }
+        ));
+        press(&mut harness, Code::Enter, NamedKey::Enter);
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        assert_eq!(state.active.get().as_deref(), Some("src/lib/config.rs"));
+        cmd_p(&mut harness);
+        typed(&mut harness, "#conf");
+        answer(7, token);
+        assert!(
+            listed(state).is_empty(),
+            "an earlier session with identical text"
+        );
+        typed(&mut harness, " lib");
+        answer(7, state.go_to.symbol_token.get());
+        assert_eq!(listed(state), [("Conf".into(), Some(Section::Workspace))]);
+        state.go_to.query.set("config.rs:3".into());
+        settle(&mut harness);
+        assert_eq!(listed(state)[0].0, "src/lib/config.rs");
+    }
+
+    #[test]
+    fn switching_modes_while_open_preserves_filter_and_strips_prefixes() {
+        let (mut harness, app, state) = window();
+        let file = state.active_file().unwrap();
+        app.apply_with_review(
+            Event::LspDocumentSymbols {
+                path: file.path.clone(),
+                outline: Arc::new(Outline {
+                    lines: crate::review::sticky::file_lines_hash(&file),
+                    blocks: vec![],
+                    symbols: vec![
+                        symbol("alpha", SymbolKind::FUNCTION, 0),
+                        symbol("beta", SymbolKind::FUNCTION, 1),
+                    ],
+                }),
+            },
+            state,
+        );
+        let cmd_t = |harness: &mut HeadlessHarness| {
+            harness.dispatch_event(key(
+                Code::KeyT,
+                Key::Character("t".into()),
+                crate::ui::OS_MOD,
+            ));
+            settle(harness);
+        };
+        let cmd_shift_o = |harness: &mut HeadlessHarness| {
+            harness.dispatch_event(key(
+                Code::KeyO,
+                Key::Character("O".into()),
+                crate::ui::OS_MOD | Modifiers::SHIFT,
+            ));
+            settle(harness);
+        };
+
+        // Cmd-T -> Cmd-P strips `#` and switches back to file search; typing lands at end.
+        cmd_t(&mut harness);
+        typed(&mut harness, "conf");
+        assert_eq!(state.go_to.query.get(), "#conf");
+        cmd_p(&mut harness);
+        assert_eq!(state.go_to.query.get(), "conf");
+        assert_eq!(listed(state)[0].0, "src/lib/config.rs");
+        typed(&mut harness, "ig");
+        assert_eq!(state.go_to.query.get(), "config");
+
+        // File search -> Cmd-Shift-O switches to `@`; `@:` -> Cmd-P strips `@:`.
+        cmd_shift_o(&mut harness);
+        assert_eq!(state.go_to.query.get(), "@config");
+        state.go_to.query.set("@:a".into());
+        settle(&mut harness);
+        cmd_shift_o(&mut harness);
+        assert_eq!(
+            state.go_to.query.get(),
+            "@:a",
+            "same mode steps rather than rewrites"
+        );
+        cmd_p(&mut harness);
+        assert_eq!(state.go_to.query.get(), "a");
+
+        // Go to Line `:42` -> Cmd-Shift-O strips `:` instead of forming `@:42`.
+        state.go_to.query.set(":42".into());
+        settle(&mut harness);
+        cmd_shift_o(&mut harness);
+        assert_eq!(state.go_to.query.get(), "@42");
+        state.go_to.query.set(":42".into());
+        settle(&mut harness);
+        cmd_t(&mut harness);
+        assert_eq!(state.go_to.query.get(), "#42");
+    }
+
+    #[test]
+    fn symbol_context_ranking_and_multiword_document_matching() {
+        let (mut harness, app, state) = window();
+        app.expect_item_navigation("wt", 7);
+        state.checkout_navigation.set(Some(7));
+        state.set_server_status(
+            perch_lsp::ServerKind::RustAnalyzer,
+            perch_lsp::Status::Ready,
+        );
+
+        // `#open db`: container prefix `Db` at a long path must beat a late path match.
+        cmd_p(&mut harness);
+        typed(&mut harness, "#open db");
+        let token = state.go_to.symbol_token.get();
+        app.apply_with_review(
+            Event::LspWorkspaceSymbols {
+                navigation_id: 7,
+                token,
+                symbols: vec![
+                    WorkspaceSymbol {
+                        path: "src/legacy/fallback_db.rs".into(),
+                        symbol: SymbolInfo {
+                            name: "open".into(),
+                            kind: SymbolKind::METHOD,
+                            container: Some("Connection".into()),
+                            start: Position::new(100, 4),
+                        },
+                    },
+                    WorkspaceSymbol {
+                        path: "crates/storage/src/db.rs".into(),
+                        symbol: SymbolInfo {
+                            name: "open".into(),
+                            kind: SymbolKind::METHOD,
+                            container: Some("Db".into()),
+                            start: Position::new(10, 4),
+                        },
+                    },
+                ],
+            },
+            state,
+        );
+        settle(&mut harness);
+        let paths: Vec<String> = state.go_to.results.with(|r| {
+            r.picks
+                .iter()
+                .map(|p| match p {
+                    Pick::Symbol { hit, .. } => hit.path.clone(),
+                    _ => panic!("expected symbols"),
+                })
+                .collect()
+        });
+        assert_eq!(
+            paths,
+            vec!["crates/storage/src/db.rs", "src/legacy/fallback_db.rs"]
+        );
+
+        // `@impl Default` matches across spaces inside a document symbol's name,
+        // and document descriptions show `:line` without repeating the file path.
+        let file = state.active_file().unwrap();
+        app.apply_with_review(
+            Event::LspDocumentSymbols {
+                path: file.path.clone(),
+                outline: Arc::new(Outline {
+                    lines: crate::review::sticky::file_lines_hash(&file),
+                    blocks: vec![],
+                    symbols: vec![
+                        SymbolInfo {
+                            name: "impl Default for X".into(),
+                            kind: SymbolKind::OBJECT,
+                            container: None,
+                            start: Position::new(0, 0),
+                        },
+                        SymbolInfo {
+                            name: "default".into(),
+                            kind: SymbolKind::METHOD,
+                            container: Some("impl Default for X".into()),
+                            start: Position::new(1, 4),
+                        },
+                    ],
+                }),
+            },
+            state,
+        );
+        state.go_to.query.set("@impl Default".into());
+        settle(&mut harness);
+        assert_eq!(
+            listed(state),
+            [("impl Default for X".into(), Some(Section::Document))]
+        );
+        let desc = state.go_to.results.with(|r| match &r.picks[0] {
+            Pick::Symbol { hit, .. } => hit.directory.clone(),
+            _ => panic!("expected symbol"),
+        });
+        assert_eq!(desc, ":1");
+    }
+
+    #[test]
+    fn workspace_symbols_short_circuit_empty_query_and_cache_context_narrowing() {
+        let (mut harness, app, state) = window();
+        app.expect_item_navigation("wt", 7);
+        state.checkout_navigation.set(Some(7));
+        state.set_server_status(
+            perch_lsp::ServerKind::RustAnalyzer,
+            perch_lsp::Status::Ready,
+        );
+
+        // Bare Cmd-T immediately prompts for a name instead of searching "".
+        harness.dispatch_event(key(
+            Code::KeyT,
+            Key::Character("t".into()),
+            crate::ui::OS_MOD,
+        ));
+        settle(&mut harness);
+        assert_eq!(state.go_to.query.get(), "#");
+        assert_eq!(
+            state.go_to.results.get().note.as_deref(),
+            Some("Type a symbol name to search the workspace")
+        );
+
+        // Narrowing `#open` to `#open Db` filters the cached reply without re-querying.
+        typed(&mut harness, "open");
+        let token = state.go_to.symbol_token.get();
+        app.apply_with_review(
+            Event::LspWorkspaceSymbols {
+                navigation_id: 7,
+                token,
+                symbols: vec![
+                    WorkspaceSymbol {
+                        path: "src/db.rs".into(),
+                        symbol: SymbolInfo {
+                            name: "open".into(),
+                            kind: SymbolKind::METHOD,
+                            container: Some("Db".into()),
+                            start: Position::new(5, 4),
+                        },
+                    },
+                    WorkspaceSymbol {
+                        path: "src/fs.rs".into(),
+                        symbol: SymbolInfo {
+                            name: "open".into(),
+                            kind: SymbolKind::FUNCTION,
+                            container: None,
+                            start: Position::new(2, 3),
+                        },
+                    },
+                ],
+            },
+            state,
+        );
+        settle(&mut harness);
+        assert_eq!(listed(state).len(), 2);
+
+        typed(&mut harness, " Db");
+        assert_eq!(state.go_to.symbol_token.get(), token);
+        assert_eq!(state.go_to.results.get().note, None);
+        assert_eq!(listed(state).len(), 1);
+        assert_eq!(
+            state.go_to.results.with(|r| match &r.picks[0] {
+                Pick::Symbol { hit, .. } => hit.path.clone(),
+                _ => panic!("expected symbol"),
+            }),
+            "src/db.rs"
+        );
+    }
+
+    #[test]
+    fn at_symbols_in_a_deleted_file_jump_to_base() {
+        let (mut harness, app, state) = window();
+        let gone = Arc::new(crate::backend::build_loaded_file(
+            "src/gone.rs".into(),
+            String::new(),
+            "fn old_one() {}\nfn old_two() {}\n".into(),
+            Some(ChangeStatus::Deleted),
+            false,
+            perch_git::Scope::Branch,
+            "gone-blob".into(),
+        ));
+        let hash = crate::review::sticky::file_lines_hash(&gone);
+        state.open_tab("src/gone.rs");
+        state.finish_load("src/gone.rs", gone);
+        app.apply_with_review(
+            Event::LspDocumentSymbols {
+                path: "src/gone.rs".into(),
+                outline: Arc::new(Outline {
+                    lines: hash,
+                    blocks: vec![],
+                    symbols: vec![
+                        symbol("old_one", SymbolKind::FUNCTION, 0),
+                        symbol("old_two", SymbolKind::FUNCTION, 1),
+                    ],
+                }),
+            },
+            state,
+        );
+        settle(&mut harness);
+
+        harness.dispatch_event(key(
+            Code::KeyO,
+            Key::Character("O".into()),
+            crate::ui::OS_MOD | Modifiers::SHIFT,
+        ));
+        settle(&mut harness);
+        typed(&mut harness, "two");
+        assert_eq!(listed(state), [("old_two".into(), Some(Section::Document))]);
+        press(&mut harness, Code::Enter, NamedKey::Enter);
+        let (offset, row) = caret(state);
+        assert_eq!(offset, row(1) + 3);
     }
 
     /// With Go to File on another key, that key puts the palette up and

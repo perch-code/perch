@@ -741,7 +741,7 @@ action.
 
 ```toml
 [keybindings]
-go_to_file = "super+t"          # Go to File on Cmd-T, and no longer on Cmd-P
+go_to_file = "super+alt+p"      # Move Go to File to Cmd-Option-P
 pin = ""                        # no key; [] does the same
 refresh = ["super+r", "f5"]     # two keys for one action
 toggle_sidebar = 'super+\'     # a backslash in single quotes, or "super+\\"
@@ -846,7 +846,7 @@ The tables use the same groups and action IDs as Settings.
 | `next_tab` | `super+shift+]` | Goes to the next file tab, `Cmd-}` on a US keyboard |
 | `previous_tab` | `super+shift+[` | Goes to the file tab before, `Cmd-{` |
 | `refresh` | `super+r` | Fetches the open item from its forge again |
-| `open_on_github` | `super+shift+o` | Opens the row under the pointer, else the open item, in the browser |
+| `open_on_github` | `super+alt+o` | Opens the row under the pointer, else the open item, in the browser |
 | `copy_link` | `super+shift+c` | Copies the open item's link |
 | `copy_branch_name` | none | Copies the open item's branch name |
 | `start_work` | none | Starts work on the open item |
@@ -868,6 +868,8 @@ The tables use the same groups and action IDs as Settings.
 | Action | Default | What it does |
 |---|---|---|
 | `go_to_file` | `super+p` | Opens Go to File. Press again to select the next result. |
+| `go_to_workspace_symbol` | `super+t` | Searches symbols across the checkout |
+| `go_to_symbol` | `super+shift+o` | Searches symbols in the current file |
 | `toggle_files` | `super+shift+b`, `super+shift+e` | Shows or hides the file tree |
 | `next_change` | `]` | Goes to the next change in the file |
 | `previous_change` | `[` | Goes to the change before |
@@ -1731,16 +1733,24 @@ Press Enter to open a result. Type `config.rs:42` to open that file at line 42,
 or `:42` to go there in the current file. Perch keeps the recent list until you
 quit.
 
+To jump to a class, trait, function, or other symbol, start your search with
+`#` for the whole checkout or `@` for the current file. For example, type
+`#open Db` to narrow matches for `open` to those with `Db` in their containing
+type or file path. Type `@:` to group the current file’s symbols by kind.
+The symbols come from the checkout’s running language servers.
+
 | Action | Key |
 |---|---|
 | Go to File | `Cmd-P` |
+| Go to Symbol in Workspace | `Cmd-T` or `Cmd-P` then `#` |
+| Go to Symbol in File | `Cmd-Shift-O` or `Cmd-P` then `@` |
 | Next, previous | `Down`, `Up`, or `Ctrl-N`, `Ctrl-P`; `Cmd-P` again for next |
 | Open | `Enter` |
 | Close | `Escape`, or a click outside it |
 
-To change `Cmd-P`, rebind `go_to_file` in
-[Keyboard shortcuts](#keyboard-shortcuts). Pressing the assigned shortcut again
-selects the next result.
+To change these shortcuts, rebind `go_to_file`, `go_to_workspace_symbol`, or
+`go_to_symbol` in [Keyboard shortcuts](#keyboard-shortcuts). Pressing the
+assigned shortcut again selects the next result.
 
 ## Code navigation
 

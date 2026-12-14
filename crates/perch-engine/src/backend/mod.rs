@@ -567,6 +567,12 @@ pub enum Command {
         token: u64,
         names: Vec<crate::review::code_refs::NameAsk>,
     },
+    /// Symbols matching a partial name in the open checkout.
+    WorkspaceSymbols {
+        navigation_id: u64,
+        token: u64,
+        query: String,
+    },
     CloseReview {
         navigation_id: u64,
     },
@@ -2045,6 +2051,11 @@ pub enum Event {
         token: u64,
         answers: Vec<(String, Option<crate::review::code_refs::Found>)>,
     },
+    LspWorkspaceSymbols {
+        navigation_id: u64,
+        token: u64,
+        symbols: Vec<perch_lsp::client::WorkspaceSymbol>,
+    },
 }
 
 impl Event {
@@ -2092,6 +2103,7 @@ impl Event {
                 | Event::LspCallHierarchy { .. }
                 | Event::LspCalls { .. }
                 | Event::LspNames { .. }
+                | Event::LspWorkspaceSymbols { .. }
                 | Event::MentionableUsers { .. }
                 | Event::AssignableUsers { .. }
                 | Event::RequestableReviewers { .. }
@@ -3944,6 +3956,15 @@ impl Backend {
         let _ = self.commands.send(Command::Names { token, names });
     }
 
+    pub fn workspace_symbols(&self, token: u64, query: String) {
+        let navigation_id = self.navigations.current(self.window).unwrap_or(0);
+        let _ = self.commands.send(Command::WorkspaceSymbols {
+            navigation_id,
+            token,
+            query,
+        });
+    }
+
     pub fn calls(
         &self,
         token: u64,
@@ -5147,6 +5168,7 @@ async fn run(
         navigation_requests: fencing.navigation.clone(),
         scope_requests: fencing.scopes.clone(),
         search_generation: Default::default(),
+        symbol_search_generation: Default::default(),
         status_requests: Arc::default(),
         discussion_requests: Arc::default(),
         merge_attempts: Arc::default(),
@@ -6806,6 +6828,14 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                     // may have, is the one the server knows, and giving it
                     // this text would take that one away from it.
                     if tokio::fs::try_exists(&full).await.unwrap_or(true) {
+                        let _ = events.send(Event::LspDocumentSymbols {
+                            path,
+                            outline: Arc::new(crate::review::model::Outline {
+                                lines: crate::review::sticky::lines_hash(text.lines()),
+                                blocks: Vec::new(),
+                                symbols: Vec::new(),
+                            }),
+                        });
                         return;
                     }
                     // Given for as long as the outline takes, so the server
@@ -6902,6 +6932,11 @@ async fn command_loop(ctx: Ctx, mut commands: UnboundedReceiver<connections::Inb
                     ctx.events.clone(),
                 );
             }
+            Command::WorkspaceSymbols {
+                navigation_id,
+                token,
+                query,
+            } => start_workspace_symbols(&ctx, navigation_id, token, query),
             // The three gotos: a position in, every location out, each
             // answered by the event of its name.
             Command::Definition {
@@ -7272,6 +7307,120 @@ fn word_column_near(line: &str, ident: &str, near: usize) -> Option<usize> {
     best
 }
 
+/// As in `resolve`, only ask servers attached to this window's checkout.
+async fn workspace_clients(worktree: &Path, servers: &Servers) -> Vec<Arc<perch_lsp::Client>> {
+    servers
+        .lock()
+        .await
+        .values()
+        .filter(|client| client.root() == worktree)
+        .cloned()
+        .collect()
+}
+
+fn start_workspace_symbols(ctx: &Ctx, navigation_id: u64, token: u64, query: String) {
+    if !ctx.navigation_requests.is_current(navigation_id) {
+        return;
+    }
+    let generation = ctx
+        .symbol_search_generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        workspace_symbols_for_generation(&ctx, navigation_id, token, query, generation).await;
+    });
+}
+
+/// Quick Open needs a name and a place to jump to. Avoid reading every
+/// matching file for a line of preview text as a references panel does.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn workspace_symbols(ctx: &Ctx, navigation_id: u64, token: u64, query: String) {
+    let generation = ctx
+        .symbol_search_generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
+    workspace_symbols_for_generation(ctx, navigation_id, token, query, generation).await;
+}
+
+async fn workspace_symbols_for_generation(
+    ctx: &Ctx,
+    navigation_id: u64,
+    token: u64,
+    query: String,
+    generation: u64,
+) {
+    let cancelled = || {
+        ctx.symbol_search_generation
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != generation
+            || !ctx.navigation_requests.is_current(navigation_id)
+    };
+    if cancelled() {
+        return;
+    }
+    let Some(open) = ctx.slot.lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .filter(|open| open.navigation_id == navigation_id)
+            .cloned()
+    }) else {
+        return;
+    };
+    let root = &open.checkout.worktree;
+    let mut searches = tokio::task::JoinSet::new();
+    for client in workspace_clients(root, &ctx.language_servers).await {
+        let query = query.clone();
+        let generations = ctx.symbol_search_generation.clone();
+        let navigation = ctx.navigation_requests.clone();
+        searches.spawn(async move {
+            client
+                .workspace_symbol_picks_until(&query, move || {
+                    generations.load(std::sync::atomic::Ordering::Relaxed) != generation
+                        || !navigation.is_current(navigation_id)
+                })
+                .await
+        });
+    }
+    let mut symbols = Vec::new();
+    while let Some(reply) = searches.join_next().await {
+        if cancelled() {
+            searches.abort_all();
+            return;
+        }
+        if let Ok(found) = reply {
+            symbols.extend(found);
+        }
+    }
+    if cancelled() {
+        return;
+    }
+    symbols.sort_unstable_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.symbol.start.cmp(&b.symbol.start))
+            .then_with(|| a.symbol.name.cmp(&b.symbol.name))
+    });
+    symbols.dedup_by(|a, b| {
+        a.path == b.path && a.symbol.start == b.symbol.start && a.symbol.name == b.symbol.name
+    });
+    if cancelled() {
+        return;
+    }
+    send_file_event_if_current(
+        &ctx.navigation_requests,
+        &ctx.slot,
+        &ctx.events,
+        navigation_id,
+        &open.item_id,
+        open.scope_gen,
+        Event::LspWorkspaceSymbols {
+            navigation_id,
+            token,
+            symbols,
+        },
+    );
+}
+
 /// Look up names written in comments and answers: each identifier in them
 /// searched for once, among symbols of every kind, and each name answered
 /// with the definitions `code_refs::pick` makes of what came back, read
@@ -7290,15 +7439,8 @@ fn spawn_names(
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|c| c.checkout.worktree.clone()));
-        // As `resolve`: never a server for another worktree's code.
-        let clients: Vec<_> = match &worktree {
-            Some(worktree) => language_servers
-                .lock()
-                .await
-                .values()
-                .filter(|client| client.root() == worktree.as_path())
-                .cloned()
-                .collect(),
+        let clients = match &worktree {
+            Some(worktree) => workspace_clients(worktree, &language_servers).await,
             None => Vec::new(),
         };
         let mut answers = Vec::with_capacity(names.len());
@@ -7318,19 +7460,13 @@ fn spawn_names(
             for segment in &name.segments {
                 if !found.contains_key(segment) {
                     // Every server is asked, or the one the name's fence
-                    // names, and what each names is put together. `#` asks
-                    // rust-analyzer for symbols of every kind, not types
-                    // alone; the others take the name alone.
+                    // names, and what each names is put together.
                     let mut exact = Vec::new();
                     let asked = clients
                         .iter()
                         .filter(|c| name.server.is_none_or(|kind| c.kind() == kind));
                     for client in asked {
-                        let query = match client.kind() {
-                            perch_lsp::ServerKind::RustAnalyzer => format!("{segment}#"),
-                            _ => segment.clone(),
-                        };
-                        let symbols = client.workspace_symbols(&query).await;
+                        let symbols = client.workspace_symbols(segment).await;
                         exact.extend(symbols.into_iter().filter(|s| s.name == *segment));
                     }
                     found.insert(segment.clone(), exact);
@@ -7680,6 +7816,8 @@ struct Ctx {
     scope_requests: Arc<ScopeRequests>,
     /// Rises on each Find in Files query, including a clear.
     search_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Rises on each Quick Open workspace symbol query so earlier ones yield.
+    symbol_search_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Latest live checks/mergeability read for each item.
     status_requests: Arc<PullRequestStatusRequests>,
     /// Latest full discussion read for each item. Review mutations invalidate
@@ -10046,6 +10184,7 @@ impl Ctx {
             navigation_requests: view.navigation_requests.clone(),
             scope_requests: view.scope_requests.clone(),
             search_generation: view.search_generation.clone(),
+            symbol_search_generation: view.symbol_search_generation.clone(),
             review_navigation: view.review_navigation.clone(),
             window_key: view.window_key.clone(),
             events: self.events.for_window(view.window),
@@ -26663,14 +26802,7 @@ async fn announce_file(
 /// again under the new scope, and one no longer loaded would keep the
 /// old scope's text.
 async fn close_given_files(slot: &Servers, worktree: &Path) {
-    let clients: Vec<Arc<perch_lsp::Client>> = slot
-        .lock()
-        .await
-        .values()
-        .filter(|client| client.root() == worktree)
-        .cloned()
-        .collect();
-    for client in clients {
+    for client in workspace_clients(worktree, slot).await {
         client.close_documents().await;
     }
 }
@@ -26685,12 +26817,13 @@ async fn send_outline(
     path: String,
     events: &EventSender<Event>,
 ) {
-    let blocks = client.document_blocks(full).await;
+    let outline = client.document_outline(full, text).await;
     let _ = events.send(Event::LspDocumentSymbols {
         path,
         outline: Arc::new(crate::review::model::Outline {
             lines: crate::review::sticky::lines_hash(text.lines()),
-            blocks,
+            blocks: outline.blocks,
+            symbols: outline.symbols,
         }),
     });
 }
@@ -27574,6 +27707,7 @@ mod tests {
             navigation_requests: Arc::default(),
             scope_requests: Arc::default(),
             search_generation: Default::default(),
+            symbol_search_generation: Default::default(),
             status_requests: Arc::default(),
             discussion_requests: Arc::default(),
             merge_attempts: Arc::default(),
@@ -32359,7 +32493,8 @@ while True:
         result = "// " + message["params"]["uri"] + "\npublic interface List<E> {}\n"
 
     elif method == "workspace/symbol":
-        query = message["params"]["query"].rstrip("#")
+        raw = message["params"]["query"]
+        query = raw.rstrip("#")
         if query.startswith(prefix):
             spot = {"line": 0, "character": 0}
             result = [{"name": query, "kind": 5, "location": {
@@ -32367,6 +32502,14 @@ while True:
                 "range": {"start": spot, "end": spot}}}]
         else:
             result = []
+        if raw == ("qui#" if name == "rust-analyzer" else "qui"):
+            pos = {"line": 3, "character": 4}
+            def symbol(path):
+                return {"name": "quick", "kind": 12, "containerName": "Worker",
+                        "location": {"uri": "file://" + path,
+                                     "range": {"start": pos, "end": pos}}}
+            hit = symbol(root + "/a%20b/" + name + ".txt")
+            result = [hit, hit, symbol("/somewhere/else"), symbol(root + "/../out")]
     send({"jsonrpc": "2.0", "id": message["id"], "result": result})
 "##;
 
@@ -32404,6 +32547,169 @@ while True:
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         perch_lsp::Client::start(spec, root, tx).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspace_symbols_search_all_languages_in_this_checkout_and_only_this_checkout() {
+        use perch_lsp::{lsp_types::SymbolKind, ServerKind};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let item = store_pull(&ctx, 8);
+        open_in_slot(&ctx, &item);
+        let navigation_id = ctx.navigation_requests.begin_item(&item.id);
+        {
+            let mut slot = ctx.slot.lock().unwrap();
+            let open = slot.as_mut().unwrap();
+            open.navigation_id = navigation_id;
+            open.checkout.worktree = root.clone();
+        }
+        let rust = named_server(&root, ServerKind::RustAnalyzer, "-").await;
+        let go = named_server(&root, ServerKind::Gopls, "-").await;
+        let other = named_server(dir.path(), ServerKind::Ty, "-").await;
+        for client in [&rust, &go, &other] {
+            ctx.language_servers
+                .lock()
+                .await
+                .insert(client.kind(), client.clone());
+        }
+        workspace_symbols(&ctx, navigation_id, 7, "qui".into()).await;
+        let reply = events.try_recv().unwrap();
+        assert!(reply.for_one_window());
+        let Event::LspWorkspaceSymbols {
+            token: 7,
+            mut symbols,
+            ..
+        } = reply
+        else {
+            panic!("expected a workspace symbol reply");
+        };
+        symbols.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(symbols.len(), 2);
+        assert_eq!(symbols[0].path, "a b/gopls.txt");
+        assert_eq!(symbols[1].path, "a b/rust-analyzer.txt");
+        for hit in symbols {
+            assert_eq!(hit.symbol.name, "quick");
+            assert_eq!(hit.symbol.kind, SymbolKind::FUNCTION);
+            assert_eq!(hit.symbol.container.as_deref(), Some("Worker"));
+            assert_eq!(hit.symbol.start, perch_lsp::lsp_types::Position::new(3, 4));
+        }
+        ctx.navigation_requests.begin_item("other");
+        workspace_symbols(&ctx, navigation_id, 8, "qui".into()).await;
+        assert!(events.try_recv().is_err());
+        for client in [rust, go, other] {
+            client.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_workspace_symbol_search_cancels_the_older_one() {
+        use perch_lsp::ServerKind;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let item = store_pull(&ctx, 9);
+        open_in_slot(&ctx, &item);
+        let navigation_id = ctx.navigation_requests.begin_item(&item.id);
+        {
+            let mut slot = ctx.slot.lock().unwrap();
+            let open = slot.as_mut().unwrap();
+            open.navigation_id = navigation_id;
+            open.checkout.worktree = root.clone();
+        }
+        let rust = named_server(&root, ServerKind::RustAnalyzer, "-").await;
+        ctx.language_servers
+            .lock()
+            .await
+            .insert(rust.kind(), rust.clone());
+
+        // Queue two searches back-to-back before yielding; only the second publishes.
+        start_workspace_symbols(&ctx, navigation_id, 1, "qui".into());
+        start_workspace_symbols(&ctx, navigation_id, 2, "qui".into());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut tokens = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(Event::LspWorkspaceSymbols { token, .. }) => {
+                    tokens.push(token);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = events.try_recv() {
+            if let Event::LspWorkspaceSymbols { token, .. } = event {
+                tokens.push(token);
+            }
+        }
+        assert_eq!(tokens, vec![2]);
+        rust.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn removed_symbols_answers_empty_when_the_path_still_exists_on_disk() {
+        use perch_lsp::ServerKind;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, events) = ctx(dir.path(), &nowhere(), &[]);
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        std::fs::write(root.join("live.rs"), "fn on_disk() {}\n").unwrap();
+        let item = store_pull(&ctx, 10);
+        open_in_slot(&ctx, &item);
+        let navigation_id = ctx.navigation_requests.begin_item(&item.id);
+        {
+            let mut slot = ctx.slot.lock().unwrap();
+            let open = slot.as_mut().unwrap();
+            open.navigation_id = navigation_id;
+            open.checkout.worktree = root.clone();
+        }
+        let rust = named_server(&root, ServerKind::RustAnalyzer, "-").await;
+        ctx.language_servers
+            .lock()
+            .await
+            .insert(rust.kind(), rust.clone());
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let loop_ctx = ctx.clone();
+        let handle = tokio::spawn(async move {
+            command_loop(loop_ctx, cmd_rx).await;
+        });
+        let removed_text = "fn removed() {}\n".to_string();
+        let expected_hash = crate::review::sticky::lines_hash(removed_text.lines());
+        cmd_tx
+            .send(connections::Inbound::Command(
+                ctx.window,
+                Box::new(Command::RemovedSymbols {
+                    path: "live.rs".into(),
+                    text: removed_text,
+                }),
+                Fenced::default(),
+            ))
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut got = None;
+        while tokio::time::Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(Event::LspDocumentSymbols { path, outline }) => {
+                    got = Some((path, outline));
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        let (path, outline) = got.expect("RemovedSymbols should answer with an empty outline");
+        assert_eq!(path, "live.rs");
+        assert_eq!(outline.lines, expected_hash);
+        assert!(outline.blocks.is_empty());
+        assert!(outline.symbols.is_empty());
+        drop(cmd_tx);
+        let _ = handle.await;
+        rust.shutdown().await;
     }
 
     /// Each file's asks go to its own language's server; a name from prose

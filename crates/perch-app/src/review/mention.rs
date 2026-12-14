@@ -1256,7 +1256,7 @@ fn people_and_files(
             .into_iter()
             .filter_map(|p| match p {
                 Pick::File(hit) => Some(Suggestion::File(hit)),
-                Pick::Line { .. } => None,
+                Pick::Line { .. } | Pick::Symbol { .. } => None,
             })
             .take(MAX_FILES),
     );
