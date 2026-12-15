@@ -425,6 +425,10 @@ pub(crate) fn more_button(
     });
     let up = RwSignal::new(false);
     let scope = quote.as_ref().map(|quote| quote.scope);
+    let registered_quote = quote.as_ref().map(|quote| {
+        linked_text::register_quote(quote.scope, quote.may.clone(), quote.quote.clone());
+        quote.scope
+    });
     // The view whose selection is held for the menu.
     let held: Rc<Cell<Option<floem::ViewId>>> = Rc::default();
     let hold = {
@@ -545,6 +549,11 @@ pub(crate) fn more_button(
         .on_event_cont(el::PointerLeave, move |_, _| {
             if !up.get_untracked() {
                 left();
+            }
+        })
+        .on_cleanup(move || {
+            if let Some(scope) = registered_quote {
+                linked_text::unregister_quote(scope);
             }
         })
         .debug_name("comment-more")

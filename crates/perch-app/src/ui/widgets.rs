@@ -425,17 +425,33 @@ pub fn copy_to_clipboard(text: String) {
     }
 }
 
+pub fn paste_from_clipboard() -> Option<String> {
+    #[cfg(test)]
+    if let Some(text) = PASTED.with(|pasted| pasted.borrow().clone()) {
+        return Some(text);
+    }
+    floem::Clipboard::get_contents().ok()
+}
+
 #[cfg(test)]
 thread_local! {
     /// What was copied, in order: the headless window has no clipboard
     /// to read back.
     static COPIED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What [`paste_from_clipboard`] returns in tests when set.
+    static PASTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What was copied since the last call, and none of it again.
 #[cfg(test)]
 pub(crate) fn copied() -> Vec<String> {
     COPIED.with(|copied| std::mem::take(&mut *copied.borrow_mut()))
+}
+
+/// Override what [`paste_from_clipboard`] returns in tests; `None` clears it.
+#[cfg(test)]
+pub(crate) fn set_test_clipboard(text: Option<String>) {
+    PASTED.with(|pasted| *pasted.borrow_mut() = text);
 }
 
 /// A row the worktree menu starts with, about trusting the code: its
@@ -586,12 +602,172 @@ pub(crate) fn prose_editor(
         None => editor,
     };
     lay_out_every_line(editor.editor());
+    let menu_ed = editor.editor().clone();
+    let editor_id = editor.id();
+    let editor = editor.on_event_with_config(
+        floem::event::listener::PointerDown,
+        floem::context::EventCallbackConfig {
+            phases: floem::context::Phases::CAPTURE,
+        },
+        move |cx, press: &floem::ui_events::pointer::PointerButtonEvent| {
+            use floem::ui_events::pointer::PointerButton;
+            if press.button != Some(PointerButton::Secondary) {
+                return EventPropagation::Continue;
+            }
+            menu_ed.end_drag();
+            let at = cx.world_transform.inverse() * press.state.logical_point();
+            let selected = selected_editor_text(&menu_ed);
+            if selected.is_none() {
+                if let Some(content) = menu_ed.editor_view_id.get_untracked() {
+                    let local = at - content.get_visual_rect_no_clip().origin().to_vec2();
+                    let mode = menu_ed.cursor.with_untracked(|c| c.get_mode());
+                    let (offset, _, affinity) = menu_ed.offset_of_point(mode, local);
+                    menu_ed
+                        .cursor
+                        .set(floem::views::editor::core::cursor::Cursor::new(
+                            floem::views::editor::core::cursor::CursorMode::Insert(
+                                floem::views::editor::core::selection::Selection::caret(
+                                    offset, affinity,
+                                ),
+                            ),
+                            None,
+                            None,
+                        ));
+                }
+            }
+            let menu = prose_editor_menu(&menu_ed, selected);
+            crate::ui::menu::open_at(cx, editor_id, at, menu);
+            EventPropagation::Stop
+        },
+    );
     let parent = editor.editor().parent_size;
     let room = floem::reactive::Memo::new(move |_| parent.with(|r| r.width()));
     editor.style(move |s| {
         let width = room.get();
         s.class(floem::views::editor::view::EditorViewClass, move |s| {
             s.width(width)
+        })
+    })
+}
+
+/// The non-empty selected text in `ed`, if any, with multiple regions joined
+/// by line breaks.
+fn selected_editor_text(ed: &floem::views::editor::Editor) -> Option<String> {
+    let text = ed.doc().text().to_string();
+    let out = ed.cursor.with_untracked(|c| {
+        let mut out = String::new();
+        for (a, b, _) in c.mode.regions_iter() {
+            let (lo, hi) = (a.min(b).min(text.len()), a.max(b).min(text.len()));
+            if lo == hi {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            if let Some(slice) = text.get(lo..hi) {
+                out.push_str(slice);
+            }
+        }
+        out
+    });
+    (!out.is_empty()).then_some(out)
+}
+
+/// Right-click menu for a prose composer: Cut, Copy, Paste and Select All
+/// (Copy and Select All alone while read-only).
+fn prose_editor_menu(
+    ed: &floem::views::editor::Editor,
+    selected: Option<String>,
+) -> crate::ui::menu::Menu {
+    use crate::ui::menu::{Menu, Shortcut};
+    use floem::views::editor::command::Command;
+    use floem::views::editor::core::command::{EditCommand, MultiSelectionCommand};
+
+    let read_only = ed.read_only.get_untracked();
+    let has_selection = selected.is_some();
+    let has_text = !ed.doc().text().is_empty();
+    let focus = {
+        let ed = ed.clone();
+        move || {
+            if let Some(id) = ed.editor_view_id.get_untracked() {
+                id.request_focus();
+            }
+        }
+    };
+    let mut menu = Menu::new().return_focus(ed.editor_view_id.get_untracked());
+    if !read_only {
+        let cut_text = selected.clone();
+        let cut_ed = ed.clone();
+        menu = menu.item("Cut", |item| {
+            let item = item.icon(SidebarIcon::Cut).enabled(has_selection);
+            let item = match Shortcut::parse("super+KeyX") {
+                Some(shortcut) => item.accelerator(shortcut),
+                None => item,
+            };
+            item.action(move || {
+                if let Some(text) = &cut_text {
+                    copy_to_clipboard(text.clone());
+                    cut_ed.doc().run_command(
+                        &cut_ed,
+                        &Command::Edit(EditCommand::DeleteSelection),
+                        None,
+                        Modifiers::empty(),
+                    );
+                }
+                focus();
+            })
+        });
+    }
+    {
+        let copy_text = selected;
+        menu = menu.item("Copy", |item| {
+            let item = item.icon(SidebarIcon::Copy).enabled(has_selection);
+            let item = match Shortcut::parse("super+KeyC") {
+                Some(shortcut) => item.accelerator(shortcut),
+                None => item,
+            };
+            item.action(move || {
+                if let Some(text) = &copy_text {
+                    copy_to_clipboard(text.clone());
+                }
+                focus();
+            })
+        });
+    }
+    if !read_only {
+        let paste_ed = ed.clone();
+        menu = menu.item("Paste", |item| {
+            let item = item.icon(SidebarIcon::Paste);
+            let item = match Shortcut::parse("super+KeyV") {
+                Some(shortcut) => item.accelerator(shortcut),
+                None => item,
+            };
+            item.action(move || {
+                if let Some(text) = paste_from_clipboard() {
+                    let normalized = text.replace("\r\n", "\n");
+                    if !normalized.is_empty() {
+                        paste_ed.receive_char(&normalized);
+                    }
+                }
+                focus();
+            })
+        });
+    }
+    let select_ed = ed.clone();
+    menu.separator().item("Select All", |item| {
+        let item = item.icon(SidebarIcon::SelectAll).enabled(has_text);
+        let item = match Shortcut::parse("super+KeyA") {
+            Some(shortcut) => item.accelerator(shortcut),
+            None => item,
+        };
+        item.action(move || {
+            select_ed.doc().run_command(
+                &select_ed,
+                &Command::MultiSelection(MultiSelectionCommand::SelectAll),
+                None,
+                Modifiers::empty(),
+            );
+            focus();
         })
     })
 }
@@ -1829,5 +2005,130 @@ mod tests {
                 .unwrap()
                 .is_app_avatar
         );
+    }
+
+    #[test]
+    fn prose_editor_right_click_menu_cuts_copies_pastes_and_selects_all() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        use floem::reactive::{SignalUpdate, SignalWith};
+        use floem::views::editor::core::cursor::{Cursor, CursorAffinity, CursorMode};
+        use floem::views::editor::core::selection::Selection;
+        use floem::views::Decorators;
+
+        fn menu_rows(h: &HeadlessHarness) -> Vec<String> {
+            fn collect(id: floem::ViewId, out: &mut Vec<String>) {
+                if let Some((_, label)) = id.debug_name().split_once("menu-row:") {
+                    let label = label.rsplit_once(" - ").map_or(label, |(name, _)| name);
+                    out.push(label.to_string());
+                }
+                for child in id.children() {
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(h.root_id(), &mut out);
+            out
+        }
+
+        fn settle(h: &mut HeadlessHarness) {
+            for _ in 0..3 {
+                h.rebuild();
+                h.paint();
+            }
+        }
+
+        fn pick(h: &mut HeadlessHarness, label: &str) {
+            fn find_row(id: floem::ViewId, want: &str) -> Option<floem::ViewId> {
+                if let Some((_, name)) = id.debug_name().split_once("menu-row:") {
+                    let name = name.rsplit_once(" - ").map_or(name, |(n, _)| n);
+                    if name == want {
+                        return Some(id);
+                    }
+                }
+                id.children()
+                    .into_iter()
+                    .find_map(|child| find_row(child, want))
+            }
+            let row = find_row(h.root_id(), label)
+                .unwrap_or_else(|| panic!("no {label:?} in menu: {:?}", menu_rows(h)));
+            let c = row.get_visual_rect_no_clip().center();
+            h.click(c.x, c.y);
+            settle(h);
+        }
+
+        let root = TestRoot::new();
+        let editor = super::prose_editor("hello world", "", None)
+            .style(|s| s.size_full().font_size(crate::theme::TEXT_BODY));
+        let ed = editor.editor().clone();
+        let view = super::editor_box(editor, || (120.0, 120.0), true);
+        let mut h = HeadlessHarness::new_with_size(root, view, 300.0, 200.0);
+        settle(&mut h);
+        super::copied();
+        super::set_test_clipboard(None);
+
+        let pad = crate::theme::EDITOR_BOX_PADDING;
+        let at = floem::kurbo::Point::new(pad + 12.0, pad + 10.0);
+
+        // Right-clicking with no selection offers Cut/Copy/Paste/Select All,
+        // with Cut and Copy disabled.
+        h.secondary_pointer_down(at.x, at.y);
+        settle(&mut h);
+        assert_eq!(menu_rows(&h), vec!["Cut", "Copy", "Paste", "Select All"]);
+        // Clicking disabled Copy leaves the menu up and copies nothing.
+        pick(&mut h, "Copy");
+        assert!(crate::ui::menu::is_open());
+        assert_eq!(super::copied(), Vec::<String>::new());
+
+        // Select All selects the entire buffer.
+        pick(&mut h, "Select All");
+        assert!(!crate::ui::menu::is_open());
+        assert_eq!(
+            super::selected_editor_text(&ed).as_deref(),
+            Some("hello world")
+        );
+
+        // Copy copies the selection without altering the text.
+        h.secondary_pointer_down(at.x, at.y);
+        settle(&mut h);
+        pick(&mut h, "Copy");
+        assert_eq!(super::copied(), vec!["hello world".to_string()]);
+        assert_eq!(ed.doc().text().to_string(), "hello world");
+
+        // Cut copies the selected range and deletes it.
+        ed.cursor.set(Cursor::new(
+            CursorMode::Insert(Selection::region(6, 11, CursorAffinity::Backward)),
+            None,
+            None,
+        ));
+        h.secondary_pointer_down(at.x, at.y);
+        settle(&mut h);
+        pick(&mut h, "Cut");
+        assert_eq!(super::copied(), vec!["world".to_string()]);
+        assert_eq!(ed.doc().text().to_string(), "hello ");
+
+        // Paste inserts clipboard text at the caret (moving caret to the end first).
+        ed.cursor.set(Cursor::new(
+            CursorMode::Insert(Selection::caret(6, CursorAffinity::Backward)),
+            None,
+            None,
+        ));
+        super::set_test_clipboard(Some("perch".into()));
+        // Right-clicking to the right of the text keeps the caret at the end of the line.
+        h.secondary_pointer_down(pad + 150.0, pad + 10.0);
+        settle(&mut h);
+        pick(&mut h, "Paste");
+        assert_eq!(ed.doc().text().to_string(), "hello perch");
+        super::set_test_clipboard(None);
+
+        // While read-only, Cut and Paste are omitted.
+        ed.read_only.set(true);
+        h.secondary_pointer_down(at.x, at.y);
+        settle(&mut h);
+        assert_eq!(menu_rows(&h), vec!["Copy", "Select All"]);
+        crate::ui::menu::close();
+        settle(&mut h);
+        assert!(ed
+            .cursor
+            .with_untracked(|c| c.offset() <= ed.doc().text().len()));
     }
 }

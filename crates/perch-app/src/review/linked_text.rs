@@ -7,11 +7,12 @@
 //! underline and a tooltip with the whole destination, and a click opens
 //! a pull request or an issue on GitHub in Perch, another address in the
 //! browser, HTTP(S) only, or a place in the worktree in Files. A
-//! right-click on a link offers Open Link and Copy Link, which copies the
-//! address the text wrote, even for one a click follows in Perch. floem's
-//! rich text view keeps its layout to itself, so this wraps one and lays
-//! the same text out again for hit-testing, at the width the wrapped view
-//! was given.
+//! right-click offers a text menu: Open Link and Copy Link when over a
+//! link (copying the address the text wrote, even for one a click follows
+//! in Perch), Copy while text in the passage is selected, Quote Reply
+//! inside a quotable card, and Select All. floem's rich text view keeps
+//! its layout to itself, so this wraps one and lays the same text out
+//! again for hit-testing, at the width the wrapped view was given.
 //!
 //! floem's text attributes have no strikethrough either, and the rich
 //! text view draws only glyphs. So the same second layout says where a
@@ -62,7 +63,7 @@ use std::rc::{Rc, Weak};
 
 use floem::action::{add_overlay, exec_after, remove_overlay, TimerToken};
 use floem::context::{EventCx, PaintCx, UpdateCx};
-use floem::event::{Event, EventPropagation, FocusEvent, Phase};
+use floem::event::{listener as el, Event, EventPropagation, FocusEvent, Phase};
 use floem::kurbo::{Point, Rect};
 use floem::peniko::Color;
 use floem::reactive::{Effect, RwSignal, SignalGet, SignalTrack, SignalUpdate};
@@ -82,7 +83,7 @@ use crate::review::math::Formula;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::link_preview::{self, Preview};
-use crate::ui::menu::{open_at, Menu};
+use crate::ui::menu::{open_at, Menu, Shortcut};
 use crate::ui::widgets::{copy_to_clipboard, follow_link};
 use crate::ui::OS_MOD;
 
@@ -218,13 +219,12 @@ impl Target {
         }
     }
 
-    /// What a right-click on the link offers: Open Link, which goes where
-    /// a click goes, while a click goes anywhere, and Copy Link, the
-    /// address the text wrote. None for a link with no address, whose
-    /// only row would do what a click does.
-    fn menu(&self) -> Option<Menu> {
+    /// Add the link's rows (`Open Link`, `Copy Link`) to `menu`. Returns the
+    /// menu and whether any row was added. A link with no written address adds
+    /// nothing, since its only row would do what a click does.
+    fn add_menu_items(&self, mut menu: Menu) -> (Menu, bool) {
         let (address, open): (&str, Option<Rc<dyn Fn()>>) = match self {
-            Target::Url(url) if url.is_empty() => return None,
+            Target::Url(url) if url.is_empty() => return (menu, false),
             Target::Url(url) => {
                 let to = url.clone();
                 let open = opens(url).then(|| Rc::new(move || follow_link(&to)) as Rc<dyn Fn()>);
@@ -235,19 +235,29 @@ impl Target {
                 open,
                 ..
             } => (link, Some(open.clone())),
-            Target::Local { link: None, .. } => return None,
+            Target::Local { link: None, .. } => return (menu, false),
         };
-        let mut menu = Menu::new();
         if let Some(open) = open {
             menu = menu.item("Open Link", |item| {
                 item.icon(SidebarIcon::External).action(move || open())
             });
         }
         let copy = address.to_string();
-        Some(menu.item("Copy Link", |item| {
+        menu = menu.item("Copy Link", |item| {
             item.icon(SidebarIcon::Link)
                 .action(move || copy_to_clipboard(copy.clone()))
-        }))
+        });
+        (menu, true)
+    }
+
+    /// What a right-click on the link offers: Open Link, which goes where
+    /// a click goes, while a click goes anywhere, and Copy Link, the
+    /// address the text wrote. None for a link with no address, whose
+    /// only row would do what a click does.
+    #[cfg(test)]
+    fn menu(&self) -> Option<Menu> {
+        let (menu, added) = self.add_menu_items(Menu::new());
+        added.then_some(menu)
     }
 }
 
@@ -342,15 +352,52 @@ struct Leaf {
     cut: Cell<Option<usize>>,
 }
 
+/// What a card registers for its text scope so right-clicking inside it
+/// can offer Quote Reply without knowing about the card itself.
+#[derive(Clone)]
+struct QuoteHook {
+    scope: ViewId,
+    may: Rc<dyn Fn() -> bool>,
+    quote: Rc<dyn Fn(Option<String>)>,
+}
+
 thread_local! {
     /// Every linked text view there is, by id.
     static LEAVES: RefCell<HashMap<ViewId, Weak<Leaf>>> = RefCell::new(HashMap::new());
     /// The views whose linked text selects together.
     static PASSAGES: RefCell<HashSet<ViewId>> = RefCell::new(HashSet::new());
+    /// Scopes whose text can be quoted in a reply, registered while their card lives.
+    static QUOTES: RefCell<HashMap<ViewId, QuoteHook>> = RefCell::new(HashMap::new());
     /// The selection there is, if any: the view that owns it and its text.
     static SELECTED: RefCell<Option<(ViewId, String)>> = const { RefCell::new(None) };
     /// The view whose selection outlasts its focus: see [`hold_under`].
     static HELD: Cell<Option<ViewId>> = const { Cell::new(None) };
+}
+
+/// Register Quote Reply for linked text views under `scope`.
+pub(crate) fn register_quote(
+    scope: ViewId,
+    may: Rc<dyn Fn() -> bool>,
+    quote: Rc<dyn Fn(Option<String>)>,
+) {
+    QUOTES.with_borrow_mut(|quotes| {
+        quotes.insert(scope, QuoteHook { scope, may, quote });
+    });
+}
+
+/// Remove the Quote Reply registration for `scope` when its card cleans up.
+pub(crate) fn unregister_quote(scope: ViewId) {
+    QUOTES.with_borrow_mut(|quotes| {
+        quotes.remove(&scope);
+    });
+}
+
+/// The nearest quotable scope containing `id` (or `id` itself).
+fn quote_of(id: ViewId) -> Option<QuoteHook> {
+    QUOTES.with_borrow(|quotes| {
+        std::iter::successors(Some(id), |view| view.parent())
+            .find_map(|view| quotes.get(&view).cloned())
+    })
 }
 
 /// The selection, when the view that owns it is under `scope`: that view
@@ -408,15 +455,125 @@ struct Released;
 /// Told to a view whose selection is to go: see [`clear`].
 struct Cleared;
 
+/// Told to a view to select all text in its passage (or itself).
+struct SelectAll;
+
 /// `view`, whose linked text views select as one: a drag runs on from
 /// one into the next, as across a browser's paragraphs.
 pub fn passage<V: IntoView>(view: V) -> impl IntoView {
     let view = view.into_view();
     let id = view.id();
     PASSAGES.with_borrow_mut(|passages| passages.insert(id));
-    view.on_cleanup(move || {
+    view.on_event(el::PointerDown, move |cx, press: &PointerButtonEvent| {
+        if press.button != Some(PointerButton::Secondary) {
+            return EventPropagation::Continue;
+        }
+        let mut leaves = Vec::new();
+        leaves_under(id, &mut leaves);
+        let first = leaves
+            .iter()
+            .find(|leaf| !leaf.text.is_empty())
+            .map(|leaf| leaf.id);
+        let Some(menu) = text_menu(id, None, !leaves.is_empty(), first.is_some(), first) else {
+            return EventPropagation::Continue;
+        };
+        let at = cx.world_transform.inverse() * press.state.logical_point();
+        open_at(cx, id, at, menu);
+        EventPropagation::Stop
+    })
+    .on_cleanup(move || {
         PASSAGES.with_borrow_mut(|passages| passages.remove(&id));
     })
+}
+
+fn is_passage(id: ViewId) -> bool {
+    PASSAGES.with_borrow(|passages| passages.contains(&id))
+}
+
+/// Build the right-click context menu for linked text (or the gap between
+/// paragraphs in a passage): link actions when over a link, `Copy` when text
+/// in this passage/view is selected, `Quote Reply` inside a quotable card, and
+/// `Select All` while selectable text exists.
+fn text_menu(
+    anchor: ViewId,
+    target: Option<&Target>,
+    selectable: bool,
+    has_text: bool,
+    select_target: Option<ViewId>,
+) -> Option<Menu> {
+    let mut menu = Menu::new();
+    if let Some(target) = target {
+        let (built, _) = target.add_menu_items(menu);
+        menu = built;
+    }
+    if selectable {
+        menu = menu.separator();
+        let scope = if is_passage(anchor) {
+            anchor
+        } else {
+            passage_of(anchor).unwrap_or(anchor)
+        };
+        if let Some((_, text)) = selection_under(scope) {
+            menu = menu.item("Copy", |item| {
+                let item = item.icon(SidebarIcon::Copy);
+                let item = match Shortcut::parse("super+KeyC") {
+                    Some(shortcut) => item.accelerator(shortcut),
+                    None => item,
+                };
+                item.action(move || copy_to_clipboard(text.clone()))
+            });
+        }
+        if let Some(hook) = quote_of(anchor) {
+            if Effect::untrack(|| (hook.may)()) {
+                let quoted = selection_under(hook.scope);
+                let quote = hook.quote;
+                menu = menu.item("Quote Reply", |item| {
+                    item.icon(SidebarIcon::Reply).action(move || {
+                        let (owner, text) = match &quoted {
+                            Some((owner, text)) => (Some(*owner), Some(text.clone())),
+                            None => (None, None),
+                        };
+                        quote(text);
+                        if let Some(owner) = owner {
+                            clear(owner);
+                        }
+                    })
+                });
+            }
+        }
+        if has_text {
+            if let Some(target_id) = select_target {
+                let prev_owner = SELECTED.with_borrow(|s| s.as_ref().map(|(owner, _)| *owner));
+                menu = menu.separator().item("Select All", |item| {
+                    let item = item.icon(SidebarIcon::SelectAll);
+                    let item = match Shortcut::parse("super+KeyA") {
+                        Some(shortcut) => item.accelerator(shortcut),
+                        None => item,
+                    };
+                    item.action(move || {
+                        if let Some(prev) = prev_owner.filter(|prev| *prev != target_id) {
+                            clear(prev);
+                        }
+                        target_id.request_focus();
+                        target_id.update_state(SelectAll);
+                    })
+                });
+            }
+        }
+    }
+    if menu.is_empty() {
+        return None;
+    }
+    // The menu takes the keyboard while it is up; what was selected stays
+    // through that, and the text that had it has the focus back once it
+    // goes.
+    let held = hold_under(anchor.root());
+    Some(menu.on_close(move || {
+        if let Some(owner) = held {
+            owner.request_focus();
+            release(owner);
+        }
+    }))
 }
 
 fn leaf(id: ViewId) -> Option<Rc<Leaf>> {
@@ -1104,6 +1261,11 @@ fn is_copy(key: &KeyboardEvent) -> bool {
     key.state == KeyState::Down && key.modifiers == OS_MOD && key.code == Code::KeyC
 }
 
+/// Whether `key` is the select-all shortcut.
+fn is_select_all(key: &KeyboardEvent) -> bool {
+    key.state == KeyState::Down && key.modifiers == OS_MOD && key.code == Code::KeyA
+}
+
 impl LinkedText {
     fn set_hovered(&mut self, hit: Option<Hit>) {
         let prev = self.hovered.get_untracked();
@@ -1294,6 +1456,49 @@ impl LinkedText {
                 })
                 .collect(),
         )
+    }
+
+    /// Select all selectable text in this view's passage, or all of this
+    /// view's own text when it is not in one. Returns whether anything was
+    /// selected.
+    fn select_all(&mut self) -> bool {
+        if !self.props.selectable() {
+            return false;
+        }
+        if let Some(passage) = passage_of(self.id) {
+            let mut leaves = Vec::new();
+            leaves_under(passage, &mut leaves);
+            if leaves.len() > 1 {
+                let reach: Vec<(Rc<Leaf>, Range<usize>)> = leaves
+                    .into_iter()
+                    .map(|leaf| {
+                        let len = leaf.text.len();
+                        (leaf, 0..len)
+                    })
+                    .collect();
+                if !reach.iter().any(|(_, range)| !range.is_empty()) {
+                    return false;
+                }
+                self.selecting = Selecting::None;
+                self.spread_over(reach);
+                self.publish();
+                return true;
+            }
+        }
+        let len = self.leaf.text.len();
+        if len == 0 {
+            return false;
+        }
+        let Some(all) = self.with_shadow(|layout, _| {
+            let shown = self.leaf.shadow_range(0..len);
+            layout.selection_from_byte_range(shown.start, shown.end)
+        }) else {
+            return false;
+        };
+        self.release();
+        self.selecting = Selecting::Done(all);
+        self.publish();
+        true
     }
 
     /// Takes `reach` for a drag from here, handing back what the last
@@ -1494,26 +1699,21 @@ impl LinkedText {
             }) => {
                 self.dismiss_tip();
                 if *button == Some(PointerButton::Secondary) {
-                    // A right-click on a link offers to open it or copy
-                    // its address, at the pointer, and leaves what was
-                    // selected as it was.
                     let point = state.logical_point();
-                    let menu = self
-                        .hit_at(point)
-                        .and_then(|hit| self.target_of(hit)?.menu());
-                    let Some(menu) = menu else {
+                    let target = self.hit_at(point).and_then(|hit| self.target_of(hit));
+                    let selectable = self.props.selectable();
+                    let has_text = selectable
+                        && (!self.leaf.text.is_empty()
+                            || passage_of(self.id).is_some_and(|passage| {
+                                let mut leaves = Vec::new();
+                                leaves_under(passage, &mut leaves);
+                                leaves.iter().any(|leaf| !leaf.text.is_empty())
+                            }));
+                    let Some(menu) =
+                        text_menu(self.id, target, selectable, has_text, Some(self.id))
+                    else {
                         return EventPropagation::Continue;
                     };
-                    // The menu takes the keyboard while it is up; what
-                    // was selected stays through that, and the text
-                    // that had it has the focus back once it goes.
-                    let held = hold_under(self.id.root());
-                    let menu = menu.on_close(move || {
-                        if let Some(owner) = held {
-                            owner.request_focus();
-                            release(owner);
-                        }
-                    });
                     self.set_hovered(None);
                     let at = cx.world_transform.inverse() * point;
                     open_at(cx, self.id, at, menu);
@@ -1754,6 +1954,15 @@ impl View for LinkedText {
             }
             return;
         }
+        if state.is::<SelectAll>() {
+            if self.select_all() {
+                cx.window_state.request_paint(self.id);
+                for &id in &self.spread {
+                    cx.window_state.request_paint(id);
+                }
+            }
+            return;
+        }
         if state.is::<Released>() {
             if !held(self.id) && !cx.window_state.is_focused(self.id) {
                 self.drop_selection();
@@ -1863,6 +2072,18 @@ impl View for LinkedText {
                     copy_to_clipboard(text);
                     return EventPropagation::Stop;
                 }
+            }
+            Event::Key(key)
+                if cx.phase == Phase::Target
+                    && is_select_all(key)
+                    && self.props.selectable()
+                    && self.select_all() =>
+            {
+                cx.window_state.request_paint(self.id);
+                for &id in &self.spread {
+                    cx.window_state.request_paint(id);
+                }
+                return EventPropagation::Stop;
             }
             _ => {}
         }
@@ -2458,8 +2679,19 @@ mod tests {
 
         /// The row of the menu that is up named `label`, clicked.
         fn pick(h: &mut HeadlessHarness, label: &str) {
-            let row = find_named(h.root_id(), &format!("menu-row:{label}"))
-                .unwrap_or_else(|| panic!("the menu offers {label}"));
+            fn find_row(id: ViewId, want: &str) -> Option<ViewId> {
+                if let Some((_, name)) = id.debug_name().split_once("menu-row:") {
+                    let name = name.rsplit_once(" - ").map_or(name, |(n, _)| n);
+                    if name == want {
+                        return Some(id);
+                    }
+                }
+                id.children()
+                    .into_iter()
+                    .find_map(|child| find_row(child, want))
+            }
+            let row = find_row(h.root_id(), label)
+                .unwrap_or_else(|| panic!("the menu offers {label}: {:?}", menu_rows(h)));
             let c = row.get_visual_rect_no_clip().center();
             h.click(c.x, c.y);
             h.rebuild();
@@ -2481,6 +2713,33 @@ mod tests {
             h.paint();
         }
 
+        fn menu_rows(h: &HeadlessHarness) -> Vec<String> {
+            fn collect(id: ViewId, out: &mut Vec<String>) {
+                if let Some((_, label)) = id.debug_name().split_once("menu-row:") {
+                    let label = label.rsplit_once(" - ").map_or(label, |(name, _)| name);
+                    out.push(label.to_string());
+                }
+                for child in id.children() {
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(h.root_id(), &mut out);
+            out
+        }
+
+        fn select_all_key(harness: &mut HeadlessHarness) {
+            harness.dispatch_event(Event::Key(KeyboardEvent {
+                state: KeyState::Down,
+                key: Key::Character("a".into()),
+                code: Code::KeyA,
+                location: Default::default(),
+                modifiers: OS_MOD,
+                repeat: false,
+                is_composing: false,
+            }));
+        }
+
         #[test]
         fn a_right_click_on_a_link_offers_to_copy_its_address() {
             let start = TEXT.find("fox").unwrap();
@@ -2490,11 +2749,16 @@ mod tests {
             );
             let (mut h, _) = harness(vec![link], true);
             let (fox, quick) = (glyphs("fox"), glyphs("quick"));
-            // Off the link there is no menu of the link's.
+            // Off the link with nothing selected, only the text menu shows (no link items).
             right_click(&mut h, quick.center());
-            assert!(!crate::ui::menu::is_open());
+            assert!(crate::ui::menu::is_open());
+            assert_eq!(menu_rows(&h), vec!["Select All"]);
+            crate::ui::menu::close();
+            h.rebuild();
+            h.paint();
             right_click(&mut h, fox.center());
             assert!(crate::ui::menu::is_open(), "the link's menu is up");
+            assert_eq!(menu_rows(&h), vec!["Open Link", "Copy Link", "Select All"]);
             let panel = find_named(h.root_id(), "menu-panel:0")
                 .unwrap()
                 .get_visual_rect_no_clip();
@@ -2510,6 +2774,102 @@ mod tests {
             right_click(&mut h, fox.center());
             pick(&mut h, "Open Link");
             assert_eq!(opened(), vec!["https://example.com/fox".to_string()]);
+        }
+
+        #[test]
+        fn right_click_on_text_copies_selection_and_selects_all() {
+            let start = TEXT.find("fox").unwrap();
+            let link = (
+                start..start + 3,
+                Target::Url("https://example.com/fox".into()),
+            );
+            let (mut h, id) = harness(vec![link], true);
+            let (quick, brown, fox) = (glyphs("quick"), glyphs("brown"), glyphs("fox"));
+            let y = quick.center().y;
+            drag(
+                &mut h,
+                Point::new(quick.x0 + 2.0, y),
+                Point::new(brown.x1 - 2.0, y),
+            );
+            // Right-clicking plain text with a selection offers Copy and Select All.
+            right_click(&mut h, quick.center());
+            assert_eq!(menu_rows(&h), vec!["Copy", "Select All"]);
+            pick(&mut h, "Copy");
+            assert_eq!(copied(), vec!["quick brown".to_string()]);
+            assert!(h.is_focused(id), "selection stays focused after Copy");
+
+            // Right-clicking a link while text is selected offers link items and Copy.
+            right_click(&mut h, fox.center());
+            assert_eq!(
+                menu_rows(&h),
+                vec!["Open Link", "Copy Link", "Copy", "Select All"]
+            );
+            pick(&mut h, "Copy");
+            assert_eq!(copied(), vec!["quick brown".to_string()]);
+
+            // Select All from the menu selects the whole text.
+            right_click(&mut h, quick.center());
+            pick(&mut h, "Select All");
+            assert!(h.is_focused(id));
+            assert_eq!(copy(&mut h), vec![TEXT.to_string()]);
+
+            // Cmd/Ctrl+A also selects the whole text when focused.
+            h.click(quick.center().x, y);
+            assert_eq!(copy(&mut h), Vec::<String>::new());
+            select_all_key(&mut h);
+            assert_eq!(copy(&mut h), vec![TEXT.to_string()]);
+
+            // Non-selectable text has no text context menu off a link.
+            let (mut h, _) = harness(Vec::new(), false);
+            right_click(&mut h, quick.center());
+            assert!(!crate::ui::menu::is_open());
+        }
+
+        #[test]
+        fn select_all_and_right_click_copy_span_a_whole_passage() {
+            let root = TestRoot::new();
+            let view = Container::new(passage(
+                floem::views::Stack::vertical((
+                    linked_text("First paragraph.".into(), Vec::new(), || {
+                        (prose(15.0), Vec::new())
+                    }),
+                    linked_text("Second paragraph.".into(), Vec::new(), || {
+                        (prose(15.0), Vec::new())
+                    }),
+                ))
+                .style(|s| s.flex_col().gap(12.0).width_full()),
+            ))
+            .style(|s| s.width(WIDTH).padding(0.0));
+            let mut h = HeadlessHarness::new_with_size(root, view, WIDTH, 400.0);
+            h.rebuild();
+            h.paint();
+            copied();
+
+            let leaves = shown_under(h.root_id());
+            assert_eq!(leaves.len(), 2);
+            let r1 = leaves[0].get_visual_rect_no_clip();
+            let r2 = leaves[1].get_visual_rect_no_clip();
+            assert!(r2.y0 - r1.y1 > 4.0, "gap between paragraphs: {r1:?} {r2:?}");
+
+            // Select All from the second paragraph selects both paragraphs.
+            right_click(&mut h, r2.center());
+            assert_eq!(menu_rows(&h), vec!["Select All"]);
+            pick(&mut h, "Select All");
+            let both = "First paragraph.\n\nSecond paragraph.".to_string();
+            assert_eq!(copy(&mut h), vec![both.clone()]);
+
+            // Right-clicking the first paragraph (not the selection owner) still offers Copy.
+            right_click(&mut h, r1.center());
+            assert_eq!(menu_rows(&h), vec!["Copy", "Select All"]);
+            pick(&mut h, "Copy");
+            assert_eq!(copied(), vec![both.clone()]);
+
+            // Right-clicking the gap between paragraphs also offers Copy and Select All.
+            let gap = Point::new(r1.center().x, (r1.y1 + r2.y0) / 2.0);
+            right_click(&mut h, gap);
+            assert_eq!(menu_rows(&h), vec!["Copy", "Select All"]);
+            pick(&mut h, "Copy");
+            assert_eq!(copied(), vec![both]);
         }
 
         #[test]

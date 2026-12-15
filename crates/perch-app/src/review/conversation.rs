@@ -3979,6 +3979,170 @@ mod tests {
         assert!(!composer.destination.is_github());
     }
 
+    /// Right-clicking text inside a comment, description, or agent answer
+    /// gives Copy (when selected in that card), Quote Reply, and Select All,
+    /// keeping link actions when right-clicking a link.
+    #[test]
+    fn right_click_on_comment_text_offers_copy_quote_reply_and_select_all() {
+        use crate::review::linked_text::{selected_under, shown_under, with_text};
+        use crate::ui::widgets::copied;
+
+        fn menu_rows(harness: &HeadlessHarness) -> Vec<String> {
+            fn collect(id: floem::ViewId, out: &mut Vec<String>) {
+                if let Some((_, label)) = id.debug_name().split_once("menu-row:") {
+                    let label = label.rsplit_once(" - ").map_or(label, |(name, _)| name);
+                    out.push(label.to_string());
+                }
+                for child in id.children() {
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(harness.root_id(), &mut out);
+            out
+        }
+
+        fn pick_row(harness: &mut HeadlessHarness, label: &str) {
+            fn find_row(id: floem::ViewId, want: &str) -> Option<floem::ViewId> {
+                if let Some((_, name)) = id.debug_name().split_once("menu-row:") {
+                    let name = name.rsplit_once(" - ").map_or(name, |(n, _)| n);
+                    if name == want {
+                        return Some(id);
+                    }
+                }
+                id.children()
+                    .into_iter()
+                    .find_map(|child| find_row(child, want))
+            }
+            let row = find_row(harness.root_id(), label)
+                .unwrap_or_else(|| panic!("no {label:?} in open menu: {:?}", menu_rows(harness)));
+            let c = row.get_visual_rect_no_clip().center();
+            harness.click(c.x, c.y);
+            harness.rebuild();
+            harness.paint();
+        }
+
+        fn leaf_of(
+            harness: &mut HeadlessHarness,
+            card: floem::ViewId,
+            text: &str,
+        ) -> floem::ViewId {
+            card.scroll_to(None);
+            harness.rebuild();
+            harness.paint();
+            shown_under(card)
+                .into_iter()
+                .find(|id| with_text(*id, |t| t == text).unwrap_or(false))
+                .unwrap_or_else(|| panic!("no text reading {text:?}"))
+        }
+
+        let mut discussion = discussion();
+        discussion.comments[0].body = "Thanks @rodesai for the fix".into();
+        let (mut harness, _, state) =
+            app_harness_on(crate::backend::Backend::detached(), discussion);
+        copied();
+
+        let comment = find(harness.root_id(), "card:comment").unwrap();
+        let leaf = leaf_of(&mut harness, comment, "Thanks @rodesai for the fix");
+        let rect = leaf.get_visual_rect_no_clip();
+
+        // With nothing selected, right-clicking offers Quote Reply (whole body) and Select All.
+        harness.secondary_pointer_down(rect.x0 + 6.0, rect.y0 + 8.0);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(menu_rows(&harness), vec!["Quote Reply", "Select All"]);
+        pick_row(&mut harness, "Quote Reply");
+        assert_eq!(
+            state.composer_draft.get(),
+            "> Thanks @rodesai for the fix\n\n"
+        );
+        state.close_composer();
+
+        // With a word selected, right-clicking offers Copy, Quote Reply (selected text), and Select All.
+        let comment = find(harness.root_id(), "card:comment").unwrap();
+        select_first_word(&mut harness, comment, "Thanks @rodesai for the fix");
+        let leaf = leaf_of(&mut harness, comment, "Thanks @rodesai for the fix");
+        let rect = leaf.get_visual_rect_no_clip();
+        harness.secondary_pointer_down(rect.x0 + 6.0, rect.y0 + 8.0);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(
+            menu_rows(&harness),
+            vec!["Copy", "Quote Reply", "Select All"]
+        );
+        pick_row(&mut harness, "Copy");
+        assert_eq!(copied(), vec!["Thanks".to_string()]);
+        assert_eq!(selected_under(comment).as_deref(), Some("Thanks"));
+
+        // Right-clicking a link (@rodesai) in the comment keeps link items alongside Copy and Quote Reply.
+        let links = crate::review::linked_text::links_on_first_line(&mut harness, leaf);
+        assert_eq!(links.len(), 1, "expected @rodesai link");
+        harness.secondary_pointer_down(links[0].x, links[0].y);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(
+            menu_rows(&harness),
+            vec![
+                "Open Link",
+                "Copy Link",
+                "Copy",
+                "Quote Reply",
+                "Select All"
+            ]
+        );
+        pick_row(&mut harness, "Copy Link");
+        assert_eq!(copied(), vec!["https://github.com/rodesai".to_string()]);
+        assert_eq!(selected_under(comment).as_deref(), Some("Thanks"));
+
+        harness.secondary_pointer_down(rect.x0 + 6.0, rect.y0 + 8.0);
+        harness.rebuild();
+        harness.paint();
+        pick_row(&mut harness, "Quote Reply");
+        assert_eq!(state.composer_draft.get(), "> Thanks\n\n");
+        assert_eq!(selected_under(comment), None);
+        state.close_composer();
+
+        // A selection in another card does not offer Copy or leak into this card's Quote Reply.
+        let description = find(harness.root_id(), "card:description").unwrap();
+        select_first_word(&mut harness, description, "The description.");
+        let comment = find(harness.root_id(), "card:comment").unwrap();
+        let leaf = leaf_of(&mut harness, comment, "Thanks @rodesai for the fix");
+        let rect = leaf.get_visual_rect_no_clip();
+        harness.secondary_pointer_down(rect.x0 + 6.0, rect.y0 + 8.0);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(menu_rows(&harness), vec!["Quote Reply", "Select All"]);
+        pick_row(&mut harness, "Quote Reply");
+        assert_eq!(
+            state.composer_draft.get(),
+            "> Thanks @rodesai for the fix\n\n"
+        );
+        state.close_composer();
+
+        // Right-clicking selected text in an agent answer quotes to the agent.
+        let mut thread = thread();
+        thread.messages[1].body = "because the lock".into();
+        state.set_comment_threads(Arc::new(vec![thread]));
+        harness.rebuild();
+        harness.paint();
+        let card = find(harness.root_id(), "card:thread").unwrap();
+        select_first_word(&mut harness, card, "because the lock");
+        let leaf = leaf_of(&mut harness, card, "because the lock");
+        let rect = leaf.get_visual_rect_no_clip();
+        harness.secondary_pointer_down(rect.x0 + 6.0, rect.y0 + 8.0);
+        harness.rebuild();
+        harness.paint();
+        assert_eq!(
+            menu_rows(&harness),
+            vec!["Copy", "Quote Reply", "Select All"]
+        );
+        pick_row(&mut harness, "Quote Reply");
+        let composer = state.composer.get().expect("the Follow up box opened");
+        assert_eq!(composer.thread_id.as_deref(), Some("t1"));
+        assert!(!composer.destination.is_github());
+        assert_eq!(state.composer_draft.get(), "> because\n\n");
+    }
+
     /// Conversation is the home for local threads that have no inline card:
     /// item-level threads, stale anchors, and anchors in another file.
     #[test]

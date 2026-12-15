@@ -288,6 +288,30 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
                <path d="M10.3 4.2 V3.7 a1 1 0 0 0 -1 -1 H3.7 a1 1 0 0 0 -1 1 V9.3 a1 1 0 0 0 1 1 H4.2"
                      fill="none" stroke="{c}" stroke-width="1.15" stroke-linecap="round"/>"#
         ),
+        // Scissors: cut.
+        SidebarIcon::Cut => format!(
+            r#"<circle cx="4.7" cy="4.7" r="1.8" fill="none" stroke="{c}" stroke-width="1.15"/>
+               <circle cx="4.7" cy="11.3" r="1.8" fill="none" stroke="{c}" stroke-width="1.15"/>
+               <path d="M6.1 6 L13.1 12.2 M13.1 3.8 L6.1 10" fill="none" stroke="{c}"
+                     stroke-width="1.15" stroke-linecap="round"/>"#
+        ),
+        // A clipboard: paste.
+        SidebarIcon::Paste => format!(
+            r#"<rect x="5.7" y="2.2" width="4.6" height="2.3" rx="0.8" fill="none" stroke="{c}"
+                     stroke-width="1.15"/>
+               <path d="M5.7 3.4 H4.4 a1.2 1.2 0 0 0 -1.2 1.2 V12.4 a1.2 1.2 0 0 0 1.2 1.2 H11.6
+                       a1.2 1.2 0 0 0 1.2 -1.2 V4.6 a1.2 1.2 0 0 0 -1.2 -1.2 H10.3"
+                     fill="none" stroke="{c}" stroke-width="1.15" stroke-linecap="round"
+                     stroke-linejoin="round"/>"#
+        ),
+        // Four corner marks around lines of text: select all.
+        SidebarIcon::SelectAll => format!(
+            r#"<path d="M2.8 5.4 V3.8 a1 1 0 0 1 1 -1 H5.4 M10.6 2.8 H12.2 a1 1 0 0 1 1 1 V5.4
+                       M13.2 10.6 V12.2 a1 1 0 0 1 -1 1 H10.6 M5.4 13.2 H3.8 a1 1 0 0 1 -1 -1 V10.6
+                       M5.6 6.4 H10.4 M5.6 9.6 H9.2"
+                     fill="none" stroke="{c}" stroke-width="1.15" stroke-linecap="round"
+                     stroke-linejoin="round"/>"#
+        ),
         SidebarIcon::Trash => format!(
             r#"<path d="M2.8 4.3 H13.2" stroke="{c}" stroke-width="1.15" stroke-linecap="round"/>
                <path d="M6.2 4.3 V2.9 a0.7 0.7 0 0 1 0.7 -0.7 H9.1 a0.7 0.7 0 0 1 0.7 0.7 V4.3"
@@ -817,6 +841,12 @@ pub enum SidebarIcon {
     Pencil,
     /// Two pages, one behind the other: copy.
     Copy,
+    /// Scissors: cut.
+    Cut,
+    /// A clipboard: paste.
+    Paste,
+    /// Four corner marks around lines of text: select all.
+    SelectAll,
     /// An arrow curling back: a reply.
     Reply,
     /// A cross in a ring: empty the search box.
@@ -872,7 +902,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 86] = [
+    pub const ALL: [SidebarIcon; 89] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -909,6 +939,9 @@ impl SidebarIcon {
         SidebarIcon::ExpandUp,
         SidebarIcon::ExpandAll,
         SidebarIcon::Copy,
+        SidebarIcon::Cut,
+        SidebarIcon::Paste,
+        SidebarIcon::SelectAll,
         SidebarIcon::Reply,
         SidebarIcon::Pencil,
         SidebarIcon::Source,
