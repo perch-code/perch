@@ -228,12 +228,11 @@ pub(crate) fn how_label(
     now: impl FnOnce() -> jiff::Timestamp,
 ) -> String {
     use perch_core::ReviewGroupStatus as G;
-    let elapsed = |verb: &str, empty: &str, now: Box<dyn FnOnce() -> jiff::Timestamp>| match group
-        .ran_at()
-    {
-        Some(at) => format!("{verb} {}", duration_label(seconds_between(at, now()))),
-        None => empty.to_string(),
-    };
+    let elapsed =
+        |verb: &str, empty: &str, now: Box<dyn FnOnce() -> jiff::Timestamp>| match group.ran_at() {
+            Some(at) => format!("{verb} {}", duration_label(seconds_between(at, now()))),
+            None => empty.to_string(),
+        };
     let now: Box<dyn FnOnce() -> jiff::Timestamp> = Box::new(now);
     match &group.summary {
         None => match group.runs.first().map(|run| run.status) {

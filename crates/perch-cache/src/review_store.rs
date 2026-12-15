@@ -2123,14 +2123,8 @@ impl Cache {
         at: Timestamp,
     ) -> Result<Finding, CacheError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let stored = link_duplicate_on(
-            &tx,
-            finding_id,
-            canonical_finding_id,
-            reason,
-            evidence,
-            at,
-        )?;
+        let stored =
+            link_duplicate_on(&tx, finding_id, canonical_finding_id, reason, evidence, at)?;
         tx.commit()?;
         Ok(stored)
     }
@@ -4974,7 +4968,12 @@ mod tests {
 
         // f1 is linked under f2 and its draft is removed; group count drops to 1.
         assert_eq!(
-            cache.load_finding("f1").unwrap().unwrap().duplicate_of.as_deref(),
+            cache
+                .load_finding("f1")
+                .unwrap()
+                .unwrap()
+                .duplicate_of
+                .as_deref(),
             Some("f2")
         );
         assert_eq!(

@@ -221,7 +221,12 @@ struct RawConsolidationGroup {
 /// creating a finding message during ingestion and when checking or promoting
 /// it during consolidation.
 pub(super) fn format_finding_message(severity: FindingSeverity, title: &str, body: &str) -> String {
-    format!("**{} · {}**\n\n{}", stored_severity_label(severity), title, body)
+    format!(
+        "**{} · {}**\n\n{}",
+        stored_severity_label(severity),
+        title,
+        body
+    )
 }
 
 pub(super) fn format_observation_message(obs: &Observation) -> String {
@@ -661,7 +666,11 @@ pub(super) fn parse_and_validate_plan(
             let draft_ok = |idx: usize| !any_draft || input.candidates[idx].has_pr_draft;
             requested_finding
                 .filter(|&idx| draft_ok(idx))
-                .or_else(|| requested_obs.map(|(f_idx, _)| f_idx).filter(|&idx| draft_ok(idx)))
+                .or_else(|| {
+                    requested_obs
+                        .map(|(f_idx, _)| f_idx)
+                        .filter(|&idx| draft_ok(idx))
+                })
                 .or_else(|| member_indices.iter().copied().find(|&idx| draft_ok(idx)))
                 .unwrap_or(member_indices[0])
         };
@@ -732,10 +741,9 @@ pub(super) async fn run_group_consolidation(
     mut cancelled: tokio::sync::oneshot::Receiver<()>,
 ) {
     let (backend, model, effort) = choice;
-    let model_display =
-        crate::review::threads::agent_name(backend.name(), &model, effort.name());
-    let outcome = execute_consolidation_llm(&ctx, (backend, &model, effort), &input, &mut cancelled)
-        .await;
+    let model_display = crate::review::threads::agent_name(backend.name(), &model, effort.name());
+    let outcome =
+        execute_consolidation_llm(&ctx, (backend, &model, effort), &input, &mut cancelled).await;
 
     {
         let mut state = ctx
@@ -1092,9 +1100,7 @@ mod tests {
         }
     }
 
-    fn sample_input(
-        specs: Vec<(&str, bool, bool, Vec<Observation>)>,
-    ) -> ConsolidationInput {
+    fn sample_input(specs: Vec<(&str, bool, bool, Vec<Observation>)>) -> ConsolidationInput {
         let mut candidates = Vec::new();
         let mut finding_by_alias = HashMap::new();
         let mut obs_by_alias = HashMap::new();
@@ -1137,9 +1143,24 @@ mod tests {
     #[test]
     fn parses_fenced_json_and_picks_ranked_winner() {
         let input = sample_input(vec![
-            ("f-claude", true, false, vec![obs("o1", "f-claude", "a1", "Bug", "Short")]),
-            ("f-neon", true, false, vec![obs("o2", "f-neon", "a2", "Bug", "Detailed")]),
-            ("f-astra", true, false, vec![obs("o3", "f-astra", "a3", "Bug", "Also")]),
+            (
+                "f-claude",
+                true,
+                false,
+                vec![obs("o1", "f-claude", "a1", "Bug", "Short")],
+            ),
+            (
+                "f-neon",
+                true,
+                false,
+                vec![obs("o2", "f-neon", "a2", "Bug", "Detailed")],
+            ),
+            (
+                "f-astra",
+                true,
+                false,
+                vec![obs("o3", "f-astra", "a3", "Bug", "Also")],
+            ),
         ]);
         let raw = "Here is the result:\n```json\n{\n  \"groups\": [{\n    \"finding_ids\": [\"F1\", \"F2\", \"F3\"],\n    \"winner_finding_id\": \"F2\",\n    \"winner_observation_id\": \"O2\",\n    \"reason\": \"Neon gives the exact trigger.\"\n  }]\n}\n```";
         let plan = parse_and_validate_plan(raw, &input).unwrap();
@@ -1154,8 +1175,18 @@ mod tests {
     fn enforces_draft_preservation_and_locked_finding_precedence() {
         // F1 has a PR draft, F2 does not. Even if LLM picks F2, F1 stays winner.
         let input = sample_input(vec![
-            ("f-draft", true, false, vec![obs("o1", "f-draft", "a1", "Bug", "Draft")]),
-            ("f-local", false, false, vec![obs("o2", "f-local", "a2", "Bug", "Local")]),
+            (
+                "f-draft",
+                true,
+                false,
+                vec![obs("o1", "f-draft", "a1", "Bug", "Draft")],
+            ),
+            (
+                "f-local",
+                false,
+                false,
+                vec![obs("o2", "f-local", "a2", "Bug", "Local")],
+            ),
         ]);
         let raw = r#"{"groups":[{"finding_ids":["F1","F2"],"winner_finding_id":"F2","winner_observation_id":"O2","reason":"same"}]}"#;
         let plan = parse_and_validate_plan(raw, &input).unwrap();
@@ -1164,8 +1195,18 @@ mod tests {
 
         // Locked finding always wins over unlocked finding; two locked findings are never merged.
         let input_locked = sample_input(vec![
-            ("f-locked", false, true, vec![obs("o1", "f-locked", "a1", "Bug", "Edited")]),
-            ("f-open", true, false, vec![obs("o2", "f-open", "a2", "Bug", "New")]),
+            (
+                "f-locked",
+                false,
+                true,
+                vec![obs("o1", "f-locked", "a1", "Bug", "Edited")],
+            ),
+            (
+                "f-open",
+                true,
+                false,
+                vec![obs("o2", "f-open", "a2", "Bug", "New")],
+            ),
         ]);
         let raw = r#"{"groups":[{"finding_ids":["F1","F2"],"winner_finding_id":"F2","winner_observation_id":"O2","reason":"same"}]}"#;
         let plan = parse_and_validate_plan(raw, &input_locked).unwrap();
@@ -1173,8 +1214,18 @@ mod tests {
         assert_eq!(plan[0].duplicate_finding_ids, ["f-open"]);
 
         let input_two_locked = sample_input(vec![
-            ("f-l1", true, true, vec![obs("o1", "f-l1", "a1", "Bug", "Edited 1")]),
-            ("f-l2", true, true, vec![obs("o2", "f-l2", "a2", "Bug", "Edited 2")]),
+            (
+                "f-l1",
+                true,
+                true,
+                vec![obs("o1", "f-l1", "a1", "Bug", "Edited 1")],
+            ),
+            (
+                "f-l2",
+                true,
+                true,
+                vec![obs("o2", "f-l2", "a2", "Bug", "Edited 2")],
+            ),
         ]);
         let plan = parse_and_validate_plan(raw, &input_two_locked).unwrap();
         assert!(plan.is_empty(), "two locked findings must never be merged");
@@ -1701,9 +1752,24 @@ mod tests {
     #[test]
     fn skips_clusters_with_no_finding_from_current_group() {
         let mut input = sample_input(vec![
-            ("f-old-1", true, false, vec![obs("o1", "f-old-1", "a1", "Old 1", "Body 1")]),
-            ("f-old-2", true, false, vec![obs("o2", "f-old-2", "a2", "Old 2", "Body 2")]),
-            ("f-new", true, false, vec![obs("o3", "f-new", "a3", "New", "Body 3")]),
+            (
+                "f-old-1",
+                true,
+                false,
+                vec![obs("o1", "f-old-1", "a1", "Old 1", "Body 1")],
+            ),
+            (
+                "f-old-2",
+                true,
+                false,
+                vec![obs("o2", "f-old-2", "a2", "Old 2", "Body 2")],
+            ),
+            (
+                "f-new",
+                true,
+                false,
+                vec![obs("o3", "f-new", "a3", "New", "Body 3")],
+            ),
         ]);
         input.candidates[0].in_current_group = false;
         input.candidates[1].in_current_group = false;
@@ -1934,8 +2000,16 @@ mod tests {
         .unwrap();
 
         let input = gather_input(&ctx, &item.id, "g2").unwrap().unwrap();
-        let c1 = input.candidates.iter().find(|c| c.finding.id == "f1").unwrap();
-        let c2 = input.candidates.iter().find(|c| c.finding.id == "f2").unwrap();
+        let c1 = input
+            .candidates
+            .iter()
+            .find(|c| c.finding.id == "f1")
+            .unwrap();
+        let c2 = input
+            .candidates
+            .iter()
+            .find(|c| c.finding.id == "f2")
+            .unwrap();
         assert!(c1.dismissed && c1.locked && !c1.has_pr_draft);
         assert!(!c2.dismissed && c2.in_current_group && c2.has_pr_draft);
 
@@ -1959,20 +2033,36 @@ mod tests {
             .unwrap();
 
         // f1 remains Dismissed, f2 is linked under f1, and no PR draft remains.
-        let f1 = ctx.with_cache(|c| c.load_finding("f1").unwrap().unwrap()).unwrap();
-        let f2 = ctx.with_cache(|c| c.load_finding("f2").unwrap().unwrap()).unwrap();
+        let f1 = ctx
+            .with_cache(|c| c.load_finding("f1").unwrap().unwrap())
+            .unwrap();
+        let f2 = ctx
+            .with_cache(|c| c.load_finding("f2").unwrap().unwrap())
+            .unwrap();
         assert_eq!(f1.disposition, FindingDisposition::Dismissed);
         assert_eq!(f2.duplicate_of.as_deref(), Some("f1"));
-        assert!(ctx.with_cache(|c| c.load_drafts(&item.id).unwrap()).unwrap().is_empty());
+        assert!(ctx
+            .with_cache(|c| c.load_drafts(&item.id).unwrap())
+            .unwrap()
+            .is_empty());
 
         // Linked duplicates are excluded from future verification passes.
         let prior = reviews::verification_prior_findings(&ctx, "s2");
-        assert_eq!(prior.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["f1"]);
+        assert_eq!(
+            prior.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["f1"]
+        );
     }
 
     #[test]
     fn latest_report_observation_ignores_trailing_verification_notes() {
-        let report = obs("o1", "f1", "a1", "Null deref", "Body describing the null deref");
+        let report = obs(
+            "o1",
+            "f1",
+            "a1",
+            "Null deref",
+            "Body describing the null deref",
+        );
         let mut verification = obs(
             "o2",
             "f1",

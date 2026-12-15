@@ -167,7 +167,10 @@ pub(super) fn aux_model_choice(
         let models = agent.models_for(backend.name());
         let model = if let Some(model) = configured {
             if models.is_empty() && !cli_usable_for_explicit_model(agent, backend) {
-                return Err(format!("{label} provider {} is unavailable", backend.name()));
+                return Err(format!(
+                    "{label} provider {} is unavailable",
+                    backend.name()
+                ));
             }
             model.to_owned()
         } else {

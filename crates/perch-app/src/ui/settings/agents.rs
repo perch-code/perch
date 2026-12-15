@@ -654,9 +654,7 @@ fn review_consolidation_model(page: &Page) -> Row {
     Row::new(
         "agent-review-consolidation-model",
         "Review consolidation model",
-        || {
-            "Choose the model that deduplicates and ranks findings across reviewers.".into()
-        },
+        || "Choose the model that deduplicates and ranks findings across reviewers.".into(),
         control,
     )
     .keywords(&[
@@ -1587,9 +1585,9 @@ mod tests {
             .outline()
             .contains(&"Off".into()));
 
-        state
-            .settings_file
-            .set(Some(file("[agent]\nreview_consolidation_model = 'off'\nreview_consolidation_effort = 'high'\n")));
+        state.settings_file.set(Some(file(
+            "[agent]\nreview_consolidation_model = 'off'\nreview_consolidation_effort = 'high'\n",
+        )));
         settle(&mut ui);
         assert_eq!(review_consolidation_model_label(&page), "Off");
         assert!(named(ui.root_id(), EFFORT).unwrap().is_disabled());
