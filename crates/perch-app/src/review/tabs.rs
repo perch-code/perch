@@ -715,7 +715,9 @@ pub(crate) fn toggle_wrap(app: AppState, state: ReviewState) -> bool {
     true
 }
 
-fn set_layout(app: AppState, state: ReviewState, layout: Layout) {
+/// Stacked or Split, remembered for the next launch, as the view menu
+/// and the menu bar's Diff Layout set it.
+pub(crate) fn set_layout(app: AppState, state: ReviewState, layout: Layout) {
     // A write of the same value would still rebuild the editor.
     if state.layout.get_untracked() == layout {
         return;

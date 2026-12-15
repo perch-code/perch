@@ -257,7 +257,7 @@ impl Menu {
     }
 
     /// The entries as drawn: no separator first, last or twice.
-    fn tidy(mut self) -> Self {
+    pub(crate) fn tidy(mut self) -> Self {
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut foot = None;
         for (index, entry) in self.entries.into_iter().enumerate() {
@@ -381,6 +381,80 @@ impl Menu {
             Entry::Submenu { label, .. } => has(label),
             Entry::Separator => false,
         }
+    }
+}
+
+/// An entry of a menu, for a menu of the platform's to be built from it,
+/// as the menu bar on macOS is: see [`Menu::rows`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) enum Row<'a> {
+    Item(&'a Item),
+    Submenu { label: &'a str, menu: &'a Menu },
+    Separator,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Menu {
+    /// Its entries in order, as they were put in, with a line over its
+    /// footer: [`Menu::tidy`] first for them as drawn.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
+        self.entries
+            .iter()
+            .enumerate()
+            .flat_map(move |(index, entry)| {
+                let line = (self.foot == Some(index)).then_some(Row::Separator);
+                let row = match entry {
+                    Entry::Item(item) => Row::Item(item),
+                    Entry::Submenu { label, menu } => Row::Submenu { label, menu },
+                    Entry::Separator => Row::Separator,
+                };
+                line.into_iter().chain(std::iter::once(row))
+            })
+    }
+
+    /// Whether it can be opened, as a submenu: not greyed as a whole, and
+    /// with something in it.
+    pub(crate) fn can_open(&self) -> bool {
+        self.enabled && !self.is_empty()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Item {
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Whether picking it does anything: not greyed, and with something
+    /// to do.
+    pub(crate) fn can_pick(&self) -> bool {
+        self.enabled && !self.gone.get() && (self.action.is_some() || self.toggle.is_some())
+    }
+
+    /// Whether it is checked, for a row of a set or one that toggles;
+    /// none for a command.
+    pub(crate) fn check_state(&self) -> Option<bool> {
+        self.checked.as_ref().map(Cell::get)
+    }
+
+    /// The keys shown at its end.
+    pub(crate) fn shortcut(&self) -> Option<Shortcut> {
+        self.shortcut
+    }
+
+    /// The words shown at its end in the shortcut's place.
+    pub(crate) fn detail_text(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    /// What picking it runs, kept past the menu: its action, or for a row
+    /// that toggles, the toggle to the state it isn't in now.
+    pub(crate) fn pick(&self) -> Option<Rc<dyn Fn()>> {
+        if let Some(toggle) = self.toggle.clone() {
+            let to = !self.is_checked();
+            return Some(Rc::new(move || toggle(to)));
+        }
+        self.action.clone()
     }
 }
 

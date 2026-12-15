@@ -1,4 +1,4 @@
-//! Perch's windows. Cmd-Shift-N, New Window in the Perch menu, opens
+//! Perch's windows. Cmd-Shift-N, New Window in the File menu, opens
 //! another, each with an item of its own open; Cmd-W closes one. They
 //! share a backend and its broadcasts with other windows in the same
 //! environment. Window-specific replies use the ID assigned by that backend.
@@ -43,6 +43,9 @@ struct App {
     check_update_on_open: Cell<bool>,
     /// Settings… was, the same way: the next window opens on Settings.
     settings_on_open: Cell<bool>,
+    /// The section it was asked for on, from the menu bar's Add
+    /// Repository… or Keyboard Shortcuts.
+    section_on_open: Cell<Option<crate::ui::settings::Section>>,
 }
 
 struct Environment {
@@ -663,6 +666,9 @@ fn window(env: &Environment, settings: Option<AppState>) -> (AppState, ReviewSta
         crate::ui::open_box::show(state, None);
     }
     if app.settings_on_open.replace(false) {
+        if let Some(section) = app.section_on_open.take() {
+            state.settings.section.set(section);
+        }
         crate::ui::settings::show(state, None);
     }
     if app.feedback_on_open.replace(false) {
@@ -1022,15 +1028,15 @@ fn open_window(from: Option<AppState>, saved: Option<SavedWindow>) {
     );
 }
 
-/// New Window, from the Perch menu: laid out as the window in front, or
+/// New Window, from the File menu: laid out as the window in front, or
 /// as the first window was with none left.
 pub fn open_new() {
     open(focused_state());
 }
 
-/// Send Feedback… from the Perch menu: the focused window's dropdown,
+/// Send Feedback… from the Help menu: the focused window's dropdown,
 /// as an Idea unless a draft is there. With no window, one opens with it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub fn show_feedback() {
     let Some(app) = app() else {
         return;
@@ -1108,8 +1114,8 @@ fn star_due() {
     }
 }
 
-/// Star Perch on GitHub, from the Perch menu: its page, in the browser.
-#[cfg(target_os = "macos")]
+/// Star Perch on GitHub, from the Help menu: its page, in the browser.
+#[cfg(any(target_os = "macos", test))]
 pub fn star_on_github() {
     crate::ui::widgets::open_in_browser(crate::feedback::REPO_URL);
 }
@@ -1151,9 +1157,9 @@ pub fn display_facts() -> Vec<String> {
     Vec::new()
 }
 
-/// Open…, from the Perch menu: the box in the window that last had the
+/// Open…, from the File menu: the box in the window that last had the
 /// keyboard, or in a new one with none left.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub fn show_open_box() {
     let Some(app) = app() else {
         return;
@@ -1180,13 +1186,26 @@ pub fn show_open_box() {
 /// had the keyboard, or a new window on Settings when none is open.
 #[cfg(target_os = "macos")]
 pub fn show_settings() {
+    show_settings_at(None);
+}
+
+/// Settings as `show_settings` opens it, on `section` when there is one,
+/// as the menu bar's Add Repository… and Keyboard Shortcuts open it.
+#[cfg(any(target_os = "macos", test))]
+pub fn show_settings_at(section: Option<crate::ui::settings::Section>) {
     let Some(app) = app() else {
         return;
     };
     match focused_state() {
-        Some(state) => crate::ui::settings::show(state, None),
+        Some(state) => {
+            if let Some(section) = section {
+                state.settings.section.set(section);
+            }
+            crate::ui::settings::show(state, None);
+        }
         None => {
             app.settings_on_open.set(true);
+            app.section_on_open.set(section);
             open(None);
         }
     }
@@ -1294,6 +1313,37 @@ pub fn want_code_preview(
     if let Some(backend) = backend {
         backend.want_code_preview(key, item_id, path, outside, line, end_line, base);
     }
+}
+
+/// The window that last had the keyboard, as the menu bar acts on it.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone)]
+pub struct Focused {
+    pub state: AppState,
+    pub review: ReviewState,
+    pub backend: Rc<Backend>,
+    /// A view in the window, for an event to be sent to it by, and the
+    /// window to be found by.
+    pub view: floem::ViewId,
+}
+
+/// The window that last had the keyboard, or the first one open; none
+/// with none open.
+#[cfg(target_os = "macos")]
+pub fn focused_window() -> Option<Focused> {
+    let app = app()?;
+    let focused = app.focused.get();
+    let windows = app.windows.borrow();
+    windows
+        .iter()
+        .find(|w| Some(w.raise) == focused)
+        .or(windows.first())
+        .map(|w| Focused {
+            state: w.state,
+            review: w.review,
+            backend: w.backend.clone(),
+            view: w.raise,
+        })
 }
 
 /// The window that last had the keyboard: the one the pointer is in.

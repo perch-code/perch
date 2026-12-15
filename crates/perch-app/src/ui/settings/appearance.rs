@@ -32,7 +32,7 @@ pub(super) fn groups(page: &Page) -> Vec<Group> {
     ]
 }
 
-pub(super) fn appearance_label(appearance: Appearance) -> &'static str {
+pub(crate) fn appearance_label(appearance: Appearance) -> &'static str {
     match appearance {
         Appearance::System => "System",
         Appearance::Light => "Light",

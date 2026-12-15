@@ -1,5 +1,5 @@
 //! Open…: a one-line box over the window that opens any pull request or
-//! issue from its URL, `owner/repo#57`, or `#57`. The Perch menu puts it
+//! issue from its URL, `owner/repo#57`, or `#57`. The File menu puts it
 //! up, with `Cmd-O`.
 
 use floem::event::EventPropagation;

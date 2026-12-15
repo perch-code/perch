@@ -579,8 +579,12 @@ pub fn current() -> Rc<Keymap> {
 }
 
 /// Whether `key` runs `action`; see [`Keymap::matches`]. Read untracked,
-/// as a key handler is not a view to update.
+/// as a key handler is not a view to update. The menu bar's press for
+/// an action runs it, and no other: see `app_menu::chosen`.
 pub fn pressed(action: Action, key: &KeyboardEvent, typing: bool) -> bool {
+    if let Some(chosen) = crate::app_menu::chosen(key) {
+        return chosen == crate::app_menu::Command::Action(action);
+    }
     KEYMAP.with(|k| k.with_untracked(|keymap| keymap.matches(action, key, typing)))
 }
 

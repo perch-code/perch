@@ -336,7 +336,7 @@ fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) ->
     ));
     let id = switch.view_id();
     let switch = switch
-        .dropdown(move || environment_menu(state, id))
+        .dropdown(move || environment_menu(state, Some(id)))
         .debug_name("window-environment")
         .style(|s| {
             crate::ui::widgets::clickable(s)
@@ -359,8 +359,10 @@ fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) ->
 /// The environments the window can be in, the one it is in checked and
 /// who is signed in to GitHub at the end of each whose engine runs, then
 /// the way to a host not yet connected to: Settings, where one is typed.
-/// A host no window has open can be taken out of the list.
-fn environment_menu(state: AppState, opener: floem::ViewId) -> Menu {
+/// A host no window has open can be taken out of the list. The File
+/// menu lists them too. `opener` gets the keyboard back when Settings,
+/// opened from here, shuts.
+pub(crate) fn environment_menu(state: AppState, opener: Option<floem::ViewId>) -> Menu {
     let mut menu = Menu::new();
     for choice in crate::windows::environments(state) {
         let label = choice
@@ -388,7 +390,7 @@ fn environment_menu(state: AppState, opener: floem::ViewId) -> Menu {
                 .settings
                 .section
                 .set(crate::ui::settings::Section::Environment);
-            crate::ui::settings::show(state, Some(opener));
+            crate::ui::settings::show(state, opener);
         })
     })
 }
@@ -3515,7 +3517,7 @@ mod tests {
         let here = perch_engine::host::HERE_FIRST;
         let opener = find(harness.root_id(), "window-environment").unwrap();
         assert_eq!(
-            environment_menu(state, opener).outline(),
+            environment_menu(state, Some(opener)).outline(),
             [&format!("✓ {here}"), "—", "Connect to SSH host…"]
         );
         state.place.set(crate::remote::Place::Host {
@@ -3525,7 +3527,7 @@ mod tests {
         });
         harness.rebuild();
         assert!(find(opener, "devbox").is_some());
-        let menu = environment_menu(state, opener);
+        let menu = environment_menu(state, Some(opener));
         assert_eq!(
             menu.outline(),
             [here, "✓ me@devbox:2222", "—", "Connect to SSH host…"]

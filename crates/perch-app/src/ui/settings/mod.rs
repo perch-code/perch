@@ -11,6 +11,8 @@
 
 mod agents;
 mod appearance;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use appearance::appearance_label;
 pub(crate) mod controls;
 mod environment;
 mod general;

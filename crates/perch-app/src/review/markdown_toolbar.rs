@@ -108,8 +108,12 @@ impl Format {
     }
 
     /// The style a key asks for, in a box that has the keyboard: by
-    /// default GitHub's keys, with Cmd for Ctrl.
+    /// default GitHub's keys, with Cmd for Ctrl. A heading has no key,
+    /// but the Format menu asks for one as the keys are asked.
     fn of_key(key: &KeyboardEvent) -> Option<Format> {
+        if crate::app_menu::chosen(key) == Some(crate::app_menu::Command::Heading) {
+            return Some(Format::Heading);
+        }
         [
             Format::Bold,
             Format::Italic,

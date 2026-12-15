@@ -1308,7 +1308,7 @@ fn pane_with_bar(
 /// Cmd-W past the open file: close the item, as the X does, and with none
 /// open, the window. All of it in the one handler, as a key whose target is
 /// the root reaches the root's other handlers even once this one stops it.
-/// The Dock icon and the Perch menu's New Window open another window.
+/// The Dock icon and the File menu's New Window open another window.
 fn close_item_or_window(
     state: AppState,
     review: ReviewState,
@@ -3561,7 +3561,7 @@ mod tests {
         assert_eq!(opened(&mut commands), vec![order[1].clone()]);
     }
 
-    /// Open… up as a window opens, as the Perch menu's Open… with no window
+    /// Open… up as a window opens, as the File menu's Open… with no window
     /// has it, keeps the keyboard: the window takes it only when nobody
     /// has asked for it.
     #[test]
