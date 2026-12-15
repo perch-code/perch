@@ -599,7 +599,7 @@ max_memory_mb = 8192           # the default
 Over budget, Perch stops the oldest idle server first. Servers for open views
 can use more than the budget on their own.
 
-Use `[display]` to change the size of the interface. Restart Perch to see the change.
+Use `[display]` to change the size of the interface.
 
 ```toml
 [display]
@@ -607,10 +607,10 @@ zoom = 1.0                     # the default; 0.75 to 2.0
 code_font_size = 12            # the default; 8 to 32
 ```
 
-`zoom` scales the whole window. For example, `1.25` makes text, icons, and
-spacing 25% larger. `code_font_size` sets the editor text size before zoom,
-including headers, hovers, and references. Comments and agent replies follow
-the window zoom.
+`zoom` scales the whole window and applies after a restart. For example, `1.25`
+makes text, icons, and spacing 25% larger. `code_font_size` sets the editor text
+size before zoom, including headers, hovers, and references, and applies
+immediately. Comments and agent replies follow the window zoom.
 
 Use `[ui]` for the theme, light or dark appearance, and code font.
 
@@ -725,7 +725,7 @@ pauses edits in Settings. Choose **Open in editor** to fix the file.
 Most changes take effect immediately. Perch checks installed agents again when
 you change an executable or model list. Lowering **Runs at once** lets active
 runs finish before starting more. Turning off **Start language servers without
-asking** restores prompts for code that needs trust. Zoom, code size, and font
+asking** restores prompts for code that needs trust. Zoom and code font
 changes take effect after a restart. Settings marks them and offers to restart
 Perch.
 

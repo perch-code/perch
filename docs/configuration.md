@@ -28,7 +28,7 @@ machine. Adding a repository or fixing the host’s token triggers the
 ### All config.toml keys
 
 Settings changes only the keys you edit and preserves comments. Most edits
-apply within seconds. Restart the app for `[display]` or `[ui] code_font`
+apply within seconds. Restart the app for `[display] zoom` or `[ui] code_font`
 changes, and restart the engine for `worktrees_dir`.
 
 These settings require an edit to the engine’s file.
@@ -90,7 +90,7 @@ Edit `[remote] command` in the desktop machine’s file.
 | `[ui] theme` | `"classic"` | `"classic"`, `"warm-linen"` or `"blue-mist"`. A fresh Perch home starts with `"warm-linen"`. |
 | `[ui] code_font` | none | Code font off macOS; on macOS code is always SF Mono; applies after a restart |
 | `[display] zoom` | `1.0` | Scales the whole window, `0.75` to `2.0`; applies after a restart |
-| `[display] code_font_size` | `12` | Code font size before zoom, `8` to `32`; applies after a restart |
+| `[display] code_font_size` | `12` | Code font size before zoom, `8` to `32` |
 | `clone_root` | `~` | Parent directory for repositories cloned by name or URL on the machine running the engine. Set **Clone into** in Settings → Repositories, for example to `~/Code`. |
 | `worktrees_dir` | `$PERCH_HOME/worktrees` (normally `~/.perch/worktrees`) | Base directory for new Perch-managed branch worktrees. Applies after an engine restart. |
 | `[remote] host` | none | SSH host to use when there is no saved window session (for example `"chris@devbox:2222"`). Perch subsequently reopens each window in its last environment. |

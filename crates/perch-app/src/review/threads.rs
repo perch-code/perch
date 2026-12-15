@@ -719,7 +719,10 @@ pub fn composer_view(
                 state.composer_box.set(Some(id));
                 whole.get().unwrap_or(id).scroll_to(None);
             }
-            if state.composer_autofocus.get_untracked() {
+            if state.composer_autofocus.get_untracked()
+                && !app.settings.open.get_untracked()
+                && !state.find_focused.get_untracked()
+            {
                 id.request_focus();
             }
         })

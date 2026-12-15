@@ -89,29 +89,29 @@ pub(crate) fn visible_lines(
 const RULE: f64 = 1.0;
 
 /// How wide one digit of a line number is, in the code font at the code's
-/// size, measured once. The font's digits are all one width.
+/// size, measured once per size. The font's digits are all one width.
 fn digit_width() -> f64 {
     thread_local! {
-        static WIDTH: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+        static WIDTH: std::cell::Cell<Option<(u32, f64)>> = const { std::cell::Cell::new(None) };
     }
+    let size = theme::code_font_size();
+    let key = size.to_bits();
     WIDTH.with(|cell| {
-        if let Some(width) = cell.get() {
-            return width;
+        if let Some((cached, width)) = cell.get() {
+            if cached == key {
+                return width;
+            }
         }
         use floem::text::{Attrs, AttrsList, FamilyOwned, TextLayout};
         let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
         let mut layout = TextLayout::new();
         layout.set_text(
             "0123456789",
-            AttrsList::new(
-                Attrs::new()
-                    .family(&family)
-                    .font_size(theme::code_font_size()),
-            ),
+            AttrsList::new(Attrs::new().family(&family).font_size(size)),
             None,
         );
         let width = layout.size().width / 10.0;
-        cell.set(Some(width));
+        cell.set(Some((key, width)));
         width
     })
 }
@@ -923,5 +923,33 @@ mod tests {
         for pair in lines.windows(2) {
             assert_eq!(pair[1], pair[0] + 1);
         }
+    }
+
+    #[test]
+    fn gutter_and_column_widths_follow_live_code_font_size() {
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                theme::set_code_font_size(self.0);
+            }
+        }
+        let _reset = Reset(theme::code_font_size());
+
+        theme::set_code_font_size(12.0);
+        let small_col = column_width();
+        let small_gutter = width(4);
+
+        theme::set_code_font_size(24.0);
+        let large_col = column_width();
+        let large_gutter = width(4);
+        assert!(large_col > small_col, "{large_col} <= {small_col}");
+        assert!(
+            large_gutter > small_gutter,
+            "{large_gutter} <= {small_gutter}"
+        );
+
+        theme::set_code_font_size(12.0);
+        assert_eq!(column_width(), small_col);
+        assert_eq!(width(4), small_gutter);
     }
 }

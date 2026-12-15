@@ -2068,7 +2068,16 @@ mod tests {
         assert!(!shown(&harness, "settings-restart-banner"));
         assert!(!shown(&harness, "settings-restart-note:zoom"));
 
-        // A zoom Perch didn't start with waits for a restart.
+        // Code font size applies live, without asking for a restart.
+        state
+            .settings_file
+            .set(Some(file("[display]\ncode_font_size = 16\n")));
+        settle(&mut harness);
+        assert!(!shown(&harness, "settings-restart-banner"));
+        assert!(!shown(&harness, "settings-restart-note:code-font-size"));
+        assert!(shown(&harness, "settings-reset:code-font-size"));
+
+        // A zoom Perch didn't start with still waits for a restart.
         state
             .settings_file
             .set(Some(file("[display]\nzoom = 1.25\n")));

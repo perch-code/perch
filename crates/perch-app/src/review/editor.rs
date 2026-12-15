@@ -167,10 +167,11 @@ pub fn editor_pane(
     Stack::vertical((
         Stack::new((
             dyn_container(
-                // The epoch changes whenever the active file or its content
-                // changes, and the layout when the toggle is clicked. Another
-                // file or another layout is another editor: a fresh one resets
-                // the layout caches cleanly, and nothing of the old is worth
+                // The epoch changes whenever the active file, its content,
+                // or the code font size changes, and the layout when the
+                // toggle is clicked. Another file, layout, or font size is
+                // another editor: a fresh one resets the layout caches and
+                // row metrics cleanly, and nothing of the old is worth
                 // keeping. What changes under the one file is for editing the
                 // document in place, through the live documents held below.
                 // A picture flipped to its markup, or back, is another view
@@ -2229,11 +2230,15 @@ fn wire_place(
     }
     Effect::new(move |_| {
         let viewport = viewport.get();
-        let caret = cursor.with(|c| c.offset());
+        let (selection_start, caret) = cursor.with(|c| {
+            let offset = c.offset();
+            let start = c.regions_iter().next().map_or(offset, |(s, _, _)| s);
+            (start, offset)
+        });
         if state.editor_epoch.get_untracked() != epoch {
             return;
         }
-        let place = doc.with(|doc| place_of(doc, viewport, caret));
+        let place = doc.with(|doc| place_of(doc, viewport, selection_start, caret));
         state.file_places.update(|places| {
             places.insert(path.clone(), place);
         });
@@ -2241,29 +2246,40 @@ fn wire_place(
 }
 
 /// Where the reader is in a document: see `FilePlace`.
-fn place_of(doc: &Doc, viewport: Rect, caret: usize) -> FilePlace {
+fn place_of(doc: &Doc, viewport: Rect, selection_start: usize, caret: usize) -> FilePlace {
     let line_height = theme::code_line_height() as f64;
     let top = (viewport.y0 / line_height).floor().max(0.0) as usize;
     // From the row the line starts on, so a line wrapped at another
     // width when the place is put back is still where it was.
     let anchor = (top..doc.len()).find_map(|row| {
         let line = doc.display_line(row)?;
-        Some((line, viewport.y0 - doc.lead(row) as f64 * line_height))
+        Some((
+            line,
+            (viewport.y0 - doc.lead(row) as f64 * line_height) / line_height,
+        ))
     });
     let (row, column) = doc.locate(caret);
+    let caret_pos = doc.display_line(row).map(|line| (line, column));
+    let selection_start = (selection_start != caret)
+        .then(|| {
+            let (srow, scol) = doc.locate(selection_start);
+            doc.display_line(srow).map(|line| (line, scol))
+        })
+        .flatten();
     FilePlace {
         anchor,
         x: viewport.x0,
         y: viewport.y0,
-        caret: doc.display_line(row).map(|line| (line, column)),
+        caret: caret_pos,
+        selection_start,
     }
 }
 
-/// Put the caret back on its line, and the view where it was: its line
-/// as far from the top as it was, or the same pixels when the document
-/// no longer shows the line. The caret goes first, since moving it asks
-/// the editor to bring it into view, and the scroll, asked for after
-/// that, is what the editor does last.
+/// Put the caret (and any active selection) back on its lines, and the view
+/// where it was: its line as far from the top as it was, or the same pixels
+/// when the document no longer shows the line. The caret goes first, since
+/// moving it asks the editor to bring it into view, and the scroll, asked
+/// for after that, is what the editor does last.
 fn restore_place(
     place: &FilePlace,
     doc: &Doc,
@@ -2272,17 +2288,39 @@ fn restore_place(
 ) {
     let line_height = theme::code_line_height() as f64;
     // The line's text may have changed under the column since, which
-    // `offset_at` clamps to.
-    let caret = place
-        .caret
-        .and_then(|(line, column)| Some(doc.offset_at(doc.row_of_display(line)?, column)));
+    // `offset_at` / `end_offset_at` clamp to.
+    let resolve = |(line, column): (usize, usize), end: bool| {
+        let row = doc.row_of_display(line)?;
+        Some(if end {
+            doc.end_offset_at(row, column)
+        } else {
+            doc.offset_at(row, column)
+        })
+    };
+    let caret = place.caret.and_then(|pos| {
+        let end = place.selection_start.is_some_and(|start| start < pos);
+        resolve(pos, end)
+    });
+    let selection_start = place.selection_start.and_then(|start| {
+        let end = place.caret.is_some_and(|pos| pos < start);
+        resolve(start, end)
+    });
     if let Some(offset) = caret {
-        cursor.update(|c| c.set_offset(offset, CursorAffinity::Backward, false, false));
+        match selection_start {
+            Some(start) if start != offset => {
+                cursor.update(|c| {
+                    c.set_insert(Selection::region(start, offset, CursorAffinity::Backward))
+                });
+            }
+            _ => {
+                cursor.update(|c| c.set_offset(offset, CursorAffinity::Backward, false, false));
+            }
+        }
     }
     let y = place
         .anchor
         .and_then(|(line, into)| {
-            Some(doc.row_at_or_after_display(line)? as f64 * line_height + into)
+            Some(doc.row_at_or_after_display(line)? as f64 * line_height + into * line_height)
         })
         .unwrap_or(place.y);
     scroll_to.set(Some(Vec2::new(place.x, y.max(0.0))));
@@ -7061,5 +7099,220 @@ mod window {
 
         assert!(!harness.paint_requested());
         assert_eq!(find(harness.root_id(), "inline-card:t1"), Some(card_before));
+    }
+
+    #[test]
+    fn live_code_font_size_rebuilds_editor_keeps_place_and_remeasures_metrics() {
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::theme::set_code_font_size(self.0);
+            }
+        }
+        let _reset = Reset(crate::theme::code_font_size());
+        crate::theme::set_code_font_size(12.0);
+
+        // Long lines that wrap into many rows so we can scroll into the middle
+        // of a wrapped line and verify both parts of `anchor` hold.
+        let long_line = format!("let value = {};\n", "abcdefghij ".repeat(55));
+        let (mut harness, state) = harness_with(long_line.repeat(40), String::new());
+        state.wrap.set(true);
+        state.set_comment_threads(Arc::new(vec![thread_with("t1", 1, 2, &["why?"])]));
+        for _ in 0..3 {
+            rebuilt(&mut harness);
+        }
+
+        let gutter_before = find(harness.root_id(), "gutter").expect("gutter");
+        let gutter_w_before = harness.get_layout_rect(gutter_before).width();
+        let cols_before = state.wrap_columns.get()[0].expect("wrapped columns");
+        let card_rows_before = *state
+            .card_rows
+            .get()
+            .get(&crate::review::doc::CardId::Thread("t1".into()))
+            .expect("measured card rows");
+        let epoch_before = state.editor_epoch.get();
+
+        // Scroll partway into a wrapped line (`anchor = (4, 2.0)`) and select a
+        // multi-line range (lines 4..=6) visible in that viewport.
+        let doc = stacked(state).doc.get();
+        let lead = doc.row_of_display(4).expect("line 4 row");
+        assert!(doc.line_rows(lead).len() >= 5, "line 4 wraps across rows");
+        scroll_rows(&mut harness, lead + 2);
+        let sel_start = doc.offset_at(doc.row_of_display(4).unwrap(), 4);
+        let sel_end = doc.offset_at(doc.row_of_display(6).unwrap(), 10);
+        super::STACKED_CURSOR
+            .with(|c| c.get().unwrap())
+            .update(|c| {
+                c.set_insert(floem::views::editor::core::selection::Selection::region(
+                    sel_start,
+                    sel_end,
+                    floem::views::editor::core::cursor::CursorAffinity::Backward,
+                ))
+            });
+        rebuilt(&mut harness);
+        assert_eq!(state.selection.get(), Some((4, 6)));
+
+        let anchor_before = state
+            .file_places
+            .with(|p| p.get("src/x.rs").and_then(|place| place.anchor))
+            .expect("saved place");
+        assert_eq!(anchor_before.0, 4);
+        assert!(
+            anchor_before.1 > 0.0,
+            "scrolled into a wrapped continuation row: {anchor_before:?}"
+        );
+
+        // Step 12 -> 16 -> 12: wrapped anchor and multi-line selection survive
+        // both ways without jumping to another line.
+        crate::theme::set_code_font_size(16.0);
+        for _ in 0..4 {
+            rebuilt(&mut harness);
+        }
+        assert!(state.editor_epoch.get() > epoch_before, "editor rebuilt");
+        let anchor_at_16 = state
+            .file_places
+            .with(|p| p.get("src/x.rs").and_then(|place| place.anchor))
+            .expect("restored place at 16px");
+        assert_eq!(
+            anchor_at_16, anchor_before,
+            "wrapped line and row offset preserved at 16px"
+        );
+        assert_eq!(
+            state.selection.get(),
+            Some((4, 6)),
+            "multi-line code selection preserved at 16px"
+        );
+
+        crate::theme::set_code_font_size(12.0);
+        for _ in 0..4 {
+            rebuilt(&mut harness);
+        }
+        let anchor_back_12 = state
+            .file_places
+            .with(|p| p.get("src/x.rs").and_then(|place| place.anchor))
+            .expect("restored place back at 12px");
+        assert_eq!(
+            anchor_back_12, anchor_before,
+            "wrapped line and row offset preserved returning to 12px"
+        );
+
+        // Grow to 24px: gutter widens, wrap columns shrink, card reserves fewer
+        // spacer rows.
+        crate::theme::set_code_font_size(24.0);
+        for _ in 0..4 {
+            rebuilt(&mut harness);
+        }
+        let gutter_after = find(harness.root_id(), "gutter").expect("rebuilt gutter");
+        let gutter_w_after = harness.get_layout_rect(gutter_after).width();
+        assert!(
+            gutter_w_after > gutter_w_before,
+            "gutter widened: {gutter_w_after} <= {gutter_w_before}"
+        );
+        let cols_after = state.wrap_columns.get()[0].expect("recomputed wrap columns");
+        assert!(
+            cols_after < cols_before,
+            "fewer columns fit at 24px: {cols_after} >= {cols_before}"
+        );
+        let card_rows_after = *state
+            .card_rows
+            .get()
+            .get(&crate::review::doc::CardId::Thread("t1".into()))
+            .expect("remeasured card rows");
+        assert!(
+            card_rows_after < card_rows_before,
+            "taller code lines need fewer spacer rows: {card_rows_after} >= {card_rows_before}"
+        );
+
+        // When no code editor is mounted (e.g. Conversation), changing the size
+        // does not bump `editor_epoch`.
+        state.show_tab(ItemTab::Conversation);
+        rebuilt(&mut harness);
+        assert!(state.docs.get().is_none());
+        let epoch_off_code = state.editor_epoch.get();
+        crate::theme::set_code_font_size(14.0);
+        rebuilt(&mut harness);
+        assert_eq!(
+            state.editor_epoch.get(),
+            epoch_off_code,
+            "no editor rebuild when not viewing code"
+        );
+    }
+
+    #[test]
+    fn live_code_font_size_change_in_settings_does_not_steal_focus_to_inline_composer() {
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::theme::set_code_font_size(self.0);
+            }
+        }
+        let _reset = Reset(crate::theme::code_font_size());
+        crate::theme::set_code_font_size(12.0);
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = ReviewState::new();
+        let now = "2026-09-18T09:59:00Z".parse().unwrap();
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
+        item.id = "wt".into();
+        state.item.set(Some(Arc::new(item)));
+        state.ready.set(true);
+        state.set_phase(Phase::Ready);
+        state.tab.set(ItemTab::Code);
+        let file = Arc::new(crate::backend::build_loaded_file(
+            "src/x.rs".into(),
+            "fn a() {}\n".repeat(40),
+            "fn a() {}\n".repeat(40),
+            Some(perch_git::ChangeStatus::Modified),
+            false,
+            perch_git::Scope::Branch,
+            String::new(),
+        ));
+        state.open_tab("src/x.rs");
+        state.finish_load("src/x.rs", file);
+
+        // Open an inline composer with autofocus enabled, then open Settings
+        // over Code before changing the code font size.
+        state.open_composer(
+            None,
+            Some(perch_core::Anchor {
+                path: "src/x.rs".into(),
+                line: 2,
+                start_line: 2,
+                side: perch_core::Side::Right,
+                commit_sha: String::new(),
+            }),
+            String::new(),
+            (
+                perch_agent::Backend::ClaudeCode,
+                "sonnet".to_string(),
+                perch_agent::Effort::Medium,
+            ),
+        );
+        app.settings.open.set(true);
+
+        let mut harness = HeadlessHarness::new_with_size(
+            root,
+            crate::ui::app_view(
+                app,
+                state,
+                std::rc::Rc::new(crate::backend::Backend::detached()),
+            ),
+            1200.0,
+            700.0,
+        );
+        for _ in 0..3 {
+            rebuilt(&mut harness);
+        }
+        assert!(!state.composer_focused.get(), "Settings kept focus");
+
+        crate::theme::set_code_font_size(18.0);
+        for _ in 0..4 {
+            rebuilt(&mut harness);
+        }
+        assert!(
+            !state.composer_focused.get(),
+            "rebuilt inline composer must not steal focus while Settings is open"
+        );
     }
 }

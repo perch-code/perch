@@ -1,5 +1,5 @@
-//! Appearance: colors and how big things are drawn. Colors change at
-//! once. The zoom and the code font wait for a restart, since
+//! Appearance: colors and how big things are drawn. Colors and code font
+//! size change at once. Zoom and the code font wait for a restart, since
 //! Perch sets them up as it starts.
 
 use std::rc::Rc;
@@ -301,7 +301,6 @@ fn code_font_size(page: &Page) -> Row {
             .into_any()
         }
     };
-    let pending = page.clone();
     Row::new(
         "code-font-size",
         "Code font size",
@@ -310,10 +309,6 @@ fn code_font_size(page: &Page) -> Row {
     )
     .keywords(&["text", "monospace", "display.code_font_size"])
     .reset("display.code_font_size", Setting::CodeFontSize(None))
-    .restart(move || {
-        let wanted = pending.with_config(|c| c.display.code_font_size);
-        (wanted - theme::started_display().code_font_size).abs() > f32::EPSILON
-    })
 }
 
 /// The file's code font, with a blank one read as none.

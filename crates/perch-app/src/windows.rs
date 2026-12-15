@@ -456,12 +456,14 @@ fn deliver_as_is(app: &Environment, window: WindowId, event: Event) {
     if let Event::Link(link) = &event {
         linked(app, link);
     }
-    // Appearance, theme and keybindings are the whole app's, so they
-    // are taken up once here rather than by each window's state.
+    // Appearance, theme, code font size and keybindings are the whole
+    // app's, so they are taken up once here rather than by each window's
+    // state.
     if let Event::Settings(file) = &event {
         if let Some(config) = &file.config {
             crate::theme::choose(config.ui.appearance);
             crate::theme::set_theme(config.ui.theme);
+            crate::theme::set_code_font_size(config.display.code_font_size);
             crate::keymap::take_up(&config.keybindings);
         }
     }
@@ -2043,5 +2045,43 @@ mod tests {
             Preparing::Failed { message }
                 if message.ends_with("Try it again.") && !message.contains("may have been done")
         ));
+    }
+
+    #[test]
+    fn settings_delivery_updates_code_font_size_live() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::theme::set_code_font_size(self.0);
+                APP.set(None);
+            }
+        }
+        let _reset = Reset(crate::theme::code_font_size());
+        crate::theme::set_code_font_size(12.0);
+
+        let app = Rc::new(App::default());
+        APP.set(Some(app.clone()));
+        let root = TestRoot::new();
+        let (_, events) = std::sync::mpsc::channel();
+        let env = register_environment(&app, None, Backend::detached(), events);
+        let frame = Rect::from_origin_size(Point::ZERO, DEFAULT_SIZE);
+        let _harness = HeadlessHarness::new(root, view(Some(env.model), frame, false, None));
+
+        let mut config = perch_core::ClientConfig::default();
+        config.display.code_font_size = 18.0;
+        let file = crate::backend::SettingsFile {
+            path: std::path::PathBuf::from("/tmp/config.toml"),
+            config: Some(std::sync::Arc::new(config)),
+            error: None,
+            present: Default::default(),
+            warnings: Vec::new(),
+            knowledge_problems: Default::default(),
+            editable_providers: Default::default(),
+            detected_cli_hosts: Vec::new(),
+            client_overlay_only: false,
+        };
+        deliver_as_is(&env, crate::backend::NO_WINDOW, Event::Settings(file));
+        assert_eq!(crate::theme::code_font_size(), 18.0);
     }
 }

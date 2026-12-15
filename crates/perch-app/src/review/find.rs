@@ -241,6 +241,18 @@ pub fn wire(state: ReviewState) {
                 ..b.made.clone()
             } == made
         });
+        // The same file and layout rebuilt in a new editor (for example, a
+        // live code font size change): keep the matches, current index and
+        // anchor without jumping.
+        let same_file_rebuilt = before.as_ref().is_some_and(|b| {
+            b.made.code
+                && made.code
+                && b.made.loaded == made.loaded
+                && Made {
+                    epoch: made.epoch,
+                    ..b.made.clone()
+                } == made
+        });
         // The anchor stands while the caret is where the bar put it, on
         // the match it is on; anywhere else, the reader moved it there.
         let caret = caret(state, false);
@@ -250,6 +262,7 @@ pub fn wire(state: ReviewState) {
                 .with_untracked(|m| m.get(i).map(|m| (m.display, m.start)))
         });
         let anchor = match before.as_ref().and_then(|b| b.anchor) {
+            Some(anchor) if same_file_rebuilt => Some(anchor),
             Some(anchor) if same_editor && was_open && placed.is_some() && placed == caret => {
                 Some(anchor)
             }
@@ -274,7 +287,7 @@ pub fn wire(state: ReviewState) {
         if state.find_matches.with_untracked(|m| **m != *found) {
             state.find_matches.set(found.clone());
         }
-        let current = if reloaded {
+        let current = if reloaded || same_file_rebuilt {
             placed.and_then(|from| found.iter().position(|m| (m.display, m.start) == from))
         } else if same_editor && was_open && open {
             let index = anchor.and_then(|from| nearest(&found, from, true));
@@ -2753,5 +2766,57 @@ mod window {
             cur.rect.y0 < other.rect.y0,
             "deleted match near top is current, added match near bottom is below it"
         );
+    }
+
+    #[test]
+    fn live_code_font_size_change_keeps_find_matches_and_current() {
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::theme::set_code_font_size(self.0);
+            }
+        }
+        let _reset = Reset(crate::theme::code_font_size());
+        crate::theme::set_code_font_size(12.0);
+
+        let (mut harness, state) = harness();
+        harness.dispatch_event(cmd(Code::KeyF, "f"));
+        harness.rebuild();
+        typed(&mut harness, "pat");
+        harness.dispatch_event(enter(Modifiers::empty()));
+        harness.rebuild();
+        assert_eq!(state.find_matches.with(|m| m.len()), 4);
+        assert_eq!(state.find_current.get(), Some(1));
+        let sel_before = selection(state);
+        assert_eq!(sel_before.1 - sel_before.0, 3, "match selected");
+
+        crate::theme::set_code_font_size(18.0);
+        harness.rebuild();
+        harness.paint();
+        assert!(state.find_open.get());
+        assert_eq!(state.find_matches.with(|m| m.len()), 4);
+        assert_eq!(state.find_current.get(), Some(1));
+        assert_eq!(
+            selection(state),
+            sel_before,
+            "match selection preserved across size change"
+        );
+
+        // Shift-Enter steps backward to match 0 rather than sticking on 1.
+        harness.dispatch_event(enter(Modifiers::SHIFT));
+        harness.rebuild();
+        assert_eq!(state.find_current.get(), Some(0));
+
+        // Step back to 1, change size again, and extend the query `pat` ->
+        // `path`: the anchor stays on match 0 rather than jumping ahead.
+        harness.dispatch_event(enter(Modifiers::empty()));
+        harness.rebuild();
+        assert_eq!(state.find_current.get(), Some(1));
+        crate::theme::set_code_font_size(14.0);
+        harness.rebuild();
+        harness.paint();
+        typed(&mut harness, "h");
+        assert_eq!(state.find_query.get(), "path");
+        assert_eq!(state.find_current.get(), Some(0));
     }
 }

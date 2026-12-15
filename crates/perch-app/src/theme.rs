@@ -190,6 +190,13 @@ pub fn styling_id(id: u64) -> u64 {
     id.wrapping_mul(8) + palette * 2 + u64::from(appearance == Appearance::Dark)
 }
 
+/// Like `styling_id`, with the code font size mixed in so a live size
+/// change invalidates a code editor's laid-out lines too.
+pub fn code_styling_id(id: u64) -> u64 {
+    let size = code_font_size().round() as u64;
+    styling_id(id).wrapping_mul(64) + size
+}
+
 const fn rgb(hex: u32) -> Color {
     Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
@@ -585,7 +592,16 @@ pub fn syntax_color(capture: usize) -> Color {
 /// `[display]` from config.toml, set once at startup before any window.
 static DISPLAY: std::sync::OnceLock<perch_core::config::DisplayConfig> = std::sync::OnceLock::new();
 
+thread_local! {
+    /// `[display] code_font_size`, tracked: styles, rich text and the code
+    /// editor follow a change while Perch runs. Its own scope, so no view's
+    /// going takes it with it.
+    static CODE_FONT_SIZE: RwSignal<f32> = Scope::new()
+        .create_rw_signal(perch_core::config::DisplayConfig::default().code_font_size);
+}
+
 pub fn set_display(display: perch_core::config::DisplayConfig) {
+    set_code_font_size(display.code_font_size);
     let _ = DISPLAY.set(display);
 }
 
@@ -593,11 +609,29 @@ fn display() -> perch_core::config::DisplayConfig {
     DISPLAY.get().cloned().unwrap_or_default()
 }
 
-/// `[display]` as Perch started with it. Zoom and the code font size
-/// don't change while Perch runs, so a file that says otherwise waits
-/// for a restart.
+/// `[display]` as Perch started with it. Zoom doesn't change while Perch
+/// runs, so a file that says otherwise waits for a restart.
 pub fn started_display() -> perch_core::config::DisplayConfig {
     display()
+}
+
+/// Switches the code font size while Perch runs, held to the whole range
+/// `config.toml` allows. A no-op when nothing changes, since the code
+/// editor and styles that read it would rebuild.
+pub fn set_code_font_size(size: f32) {
+    let size = if size.is_finite() {
+        size.round().clamp(
+            *perch_core::config::CODE_FONT_SIZE_RANGE.start(),
+            *perch_core::config::CODE_FONT_SIZE_RANGE.end(),
+        )
+    } else {
+        perch_core::config::DisplayConfig::default().code_font_size
+    };
+    CODE_FONT_SIZE.with(|current| {
+        if current.with_untracked(|now| (*now - size).abs() > f32::EPSILON) {
+            current.set(size);
+        }
+    });
 }
 
 /// `[ui] code_font` as Perch started with it, set once at startup.
@@ -636,7 +670,7 @@ pub fn lights_lane_width() -> f64 {
 /// height to place the gutter. `[display] code_font_size` sets the size,
 /// always whole, and the line follows at 1.8.
 pub fn code_font_size() -> f32 {
-    display().code_font_size
+    CODE_FONT_SIZE.with(|size| size.get())
 }
 pub fn code_line_height() -> f32 {
     (code_font_size() * 9.0 / 5.0).ceil()
@@ -1395,6 +1429,48 @@ mod tests {
         assert!(
             ids.iter().all(|&id| id != 0),
             "Greek: a .notdef among {ids:?}"
+        );
+    }
+
+    #[test]
+    fn code_font_size_updates_live_and_keys_code_styling_id() {
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_code_font_size(self.0);
+            }
+        }
+        let _reset = Reset(code_font_size());
+
+        set_code_font_size(12.0);
+        let base_styling = styling_id(7);
+        let base_code_styling = code_styling_id(7);
+        assert_eq!(code_font_size(), 12.0);
+        assert_eq!(code_line_height(), 22.0);
+
+        set_code_font_size(16.0);
+        assert_eq!(code_font_size(), 16.0);
+        assert_eq!(code_line_height(), 29.0);
+        assert_eq!(
+            styling_id(7),
+            base_styling,
+            "composer styling ignores code font size"
+        );
+        assert_ne!(
+            code_styling_id(7),
+            base_code_styling,
+            "code styling invalidates on size change"
+        );
+
+        // Out-of-range and fractional sizes normalize like config.toml.
+        set_code_font_size(40.0);
+        assert_eq!(code_font_size(), 32.0);
+        set_code_font_size(13.4);
+        assert_eq!(code_font_size(), 13.0);
+        set_code_font_size(f32::NAN);
+        assert_eq!(
+            code_font_size(),
+            perch_core::config::DisplayConfig::default().code_font_size
         );
     }
 }

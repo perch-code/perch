@@ -237,7 +237,7 @@ impl PerchStyling {
 
 impl Styling for PerchStyling {
     fn id(&self) -> u64 {
-        theme::styling_id(self.id)
+        theme::code_styling_id(self.id)
     }
 
     fn font_size(&self, _edid: EditorId, _line: usize) -> usize {

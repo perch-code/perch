@@ -139,8 +139,10 @@ struct Page {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FilePlace {
     /// The first line at or under the top of the view, and how far the
-    /// top is below that line's own top: negative when the line is under
-    /// it, below a card or a divider.
+    /// top is below that line's own top, in rows (multiples of
+    /// `code_line_height`): negative when the line is under it, below a
+    /// card or a divider. Stored in rows so a live code font size change
+    /// puts the view back on the same line.
     pub anchor: Option<(usize, f64)>,
     /// The scroll offset, in pixels.
     pub x: f64,
@@ -148,6 +150,9 @@ pub struct FilePlace {
     /// The caret, as a display line and a byte column in it; `None` when
     /// it was on a row that is no line.
     pub caret: Option<(usize, usize)>,
+    /// The selection's anchor end, as a display line and a byte column,
+    /// when a range is selected rather than a collapsed caret.
+    pub selection_start: Option<(usize, usize)>,
 }
 
 /// How Files draws a changed file: head with the removed lines spliced in,
@@ -1923,7 +1928,7 @@ impl ReviewState {
     }
 
     pub fn new() -> Self {
-        Self {
+        let state = Self {
             forge_routing: None,
             pull_request: RwSignal::new(None),
             item: RwSignal::new(None),
@@ -2164,7 +2169,30 @@ impl ReviewState {
             last_position_base: RwSignal::new(false),
             expanded: RwSignal::new(std::collections::HashSet::new()),
             scroll_to_row: RwSignal::new(None),
-        }
+        };
+        // A live code font size change invalidates card spacer row counts
+        // measured at the previous line height and rebuilds any mounted code
+        // editor with fresh gutter widths and line heights. `wrap_columns` is
+        // left intact because the outgoing editor's `columns` memo updates it
+        // for the new glyph width, so the rebuilt editor starts wrapped at the
+        // right column count rather than flashing unwrapped. Bumping
+        // `editor_epoch` synchronously also keeps the outgoing editor's
+        // effects from writing stale places before teardown, and skipping it
+        // when no code editor is mounted avoids resetting preview/picture
+        // views.
+        floem::reactive::Effect::new(move |before: Option<u32>| {
+            let size = crate::theme::code_font_size().to_bits();
+            if before.is_some_and(|prev| prev != size) {
+                floem::reactive::Effect::batch(|| {
+                    state.card_rows.set(HashMap::new());
+                    if state.docs.with_untracked(Option::is_some) {
+                        state.editor_epoch.update(|e| *e += 1);
+                    }
+                });
+            }
+            size
+        });
+        state
     }
 
     pub fn is_open(&self) -> bool {
@@ -7972,6 +8000,7 @@ mod tests {
             x: 0.0,
             y,
             caret: Some((3, 1)),
+            selection_start: None,
         };
 
         open("a");
