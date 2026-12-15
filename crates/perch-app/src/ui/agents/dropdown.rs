@@ -33,7 +33,7 @@ use crate::review::cards::{hover_action, tip_with, track_hover};
 use crate::review::model::ReviewState;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::{clickable, icon_in};
+use crate::ui::widgets::{clickable, sidebar_glyph};
 
 use super::model::{
     active_groups_with_reviews, elapsed_label, group_review_runs, history_runs_with_reviews,
@@ -55,13 +55,9 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
     // The glyph alone, as the gauge beside it, with the count and the dot
     // pinned to its corners.
     let button = Stack::new((
-        // A list either way: an item's details over the runs, or the
-        // runs alone with nothing open.
-        icon_in(
-            move || crate::icons::sidebar_icon(SidebarIcon::BulletList, theme::fg_muted()),
-            theme::fg_muted,
-        )
-        .style(|s| s.pointer_events_none()),
+        // The details card glyph either way: an item's details over the runs,
+        // or the runs alone with nothing open.
+        sidebar_glyph(SidebarIcon::Details, theme::fg_muted).style(|s| s.pointer_events_none()),
         Label::derived(move || count.get().to_string())
             .debug_name("agents count")
             .style(move |s| {

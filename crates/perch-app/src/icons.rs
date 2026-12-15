@@ -652,6 +652,13 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
                      stroke="{c}" stroke-width="1.15"/>
                <path d="M6.3 2.7 V13.3" stroke="{c}" stroke-width="1.15"/>"#
         ),
+        // Three lines inside a rounded square: an item's details and agents.
+        SidebarIcon::Details => format!(
+            r#"<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.5" fill="none" stroke="{c}"
+                     stroke-width="1.15"/>
+               <path d="M4.8 5.5 H11.2 M4.8 8 H11.2 M4.8 10.5 H11.2" fill="none" stroke="{c}"
+                     stroke-width="1.15" stroke-linecap="round"/>"#
+        ),
         SidebarIcon::Back => format!(
             r#"<path d="M13 8 H3.4 M7.2 4.2 L3.4 8 L7.2 11.8" fill="none" stroke="{c}"
                      stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -808,6 +815,8 @@ pub enum SidebarIcon {
     ExpandAll,
     /// A frame with a rule down its left third: the drawer toggle.
     Drawer,
+    /// Three lines inside a rounded square: an item's details and agents.
+    Details,
     /// Arrows left and right: Back and Forward.
     Back,
     Forward,
@@ -915,7 +924,8 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 94] = [
+    pub const ALL: [SidebarIcon; 95] = [
+        SidebarIcon::Details,
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
