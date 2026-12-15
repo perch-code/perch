@@ -1590,6 +1590,9 @@ pub struct ReviewState {
     /// keyed by thread id. Default is collapsed so only the winning review
     /// comment shows first.
     pub expanded_other_reviews: RwSignal<HashSet<String>>,
+    /// Conversation thread cards whose truncated anchored code snippet the
+    /// reader expanded to show every line in the anchor, keyed by thread id.
+    pub expanded_anchors: RwSignal<HashSet<String>>,
     /// Every card that has arrived since launch. A thread's card starts
     /// collapsed when the thread is outdated, and that default is applied
     /// once, when the thread first arrives; after that the reader's own
@@ -2082,6 +2085,7 @@ impl ReviewState {
             folded_threads: RwSignal::new(HashSet::new()),
             shown_resolved: RwSignal::new(HashSet::new()),
             expanded_other_reviews: RwSignal::new(HashSet::new()),
+            expanded_anchors: RwSignal::new(HashSet::new()),
             known_cards: RwSignal::new(HashSet::new()),
             agent_last: RwSignal::new(None),
             work_modes: RwSignal::new(HashMap::new()),
@@ -4929,6 +4933,22 @@ impl ReviewState {
     /// finding are expanded.
     pub fn toggle_other_reviews(&self, thread_id: &str) {
         self.expanded_other_reviews.update(|set| {
+            if !set.remove(thread_id) {
+                set.insert(thread_id.to_string());
+            }
+        });
+    }
+
+    /// Whether a thread card's anchored code snippet on Conversation is
+    /// expanded past its preview cap. Tracked.
+    pub fn anchor_expanded(&self, thread_id: &str) -> bool {
+        self.expanded_anchors.with(|set| set.contains(thread_id))
+    }
+
+    /// Toggle whether a thread card's anchored code snippet shows all of its
+    /// anchored lines or only the first `theme::ANCHOR_LINES`.
+    pub fn toggle_anchor_lines(&self, thread_id: &str) {
+        self.expanded_anchors.update(|set| {
             if !set.remove(thread_id) {
                 set.insert(thread_id.to_string());
             }

@@ -2529,23 +2529,24 @@ fn base_line(
     }
 }
 
-/// The lines, one row each, in the code font. Nothing when there are none.
-pub(crate) fn code_lines(lines: Vec<CodeLine>) -> impl IntoView {
-    if lines.is_empty() {
-        return Empty::new().into_any();
-    }
+/// The lines, one row each, in the code font, without a bottom border.
+fn code_rows(lines: Vec<CodeLine>) -> impl IntoView {
     dyn_stack(
         move || lines.clone().into_iter().enumerate(),
         |(i, _)| *i,
         |(_, line)| code_row(line),
     )
-    .style(|s| {
-        s.flex_col()
-            .width_full()
-            .border_bottom(1.0)
-            .border_color(theme::border())
-    })
-    .into_any()
+    .style(|s| s.flex_col().width_full())
+}
+
+/// The lines, one row each, in the code font. Nothing when there are none.
+pub(crate) fn code_lines(lines: Vec<CodeLine>) -> impl IntoView {
+    if lines.is_empty() {
+        return Empty::new().into_any();
+    }
+    code_rows(lines)
+        .style(|s| s.border_bottom(1.0).border_color(theme::border()))
+        .into_any()
 }
 
 /// The column a line's `+` or `-` sits in, between its number and its
@@ -2651,22 +2652,79 @@ fn code_layout(text: &str, spans: &[perch_syntax::Span]) -> (String, floem::text
     (text.to_string(), attrs)
 }
 
-/// A last row saying how many lines were left out.
-pub(crate) fn more_row(more: usize) -> impl IntoView {
+/// A clickable row under a truncated code snippet: shows how many lines
+/// were left out and expands to reveal them all, or collapses back to the
+/// preview cap.
+pub(crate) fn more_row(
+    more: usize,
+    expanded: Memo<bool>,
+    toggle: impl Fn() + 'static,
+) -> impl IntoView {
     if more == 0 {
         return Empty::new().into_any();
     }
-    Label::derived(move || count_of(more, "more line", "more lines"))
+    let toggle: Rc<dyn Fn()> = Rc::new(toggle);
+    let click = toggle.clone();
+    let icon = Container::new(
+        crate::ui::widgets::icon_in(
+            move || {
+                let icon = if expanded.get() {
+                    SidebarIcon::ChevronUp
+                } else {
+                    SidebarIcon::ChevronDown
+                };
+                crate::icons::sidebar_icon(icon, theme::fg_subtle())
+            },
+            theme::fg_subtle,
+        )
         .style(|s| {
-            s.font_size(theme::TEXT_SECTION)
-                .color(theme::fg_subtle())
-                .padding_left(theme::CODE_ROW_NUMBER_WIDTH + CODE_ROW_MARKER_WIDTH)
-                .height(theme::CODE_ROW_HEIGHT)
+            s.size(12.0, 12.0)
+                .flex_shrink(0.0_f32)
+                .pointer_events_none()
+        }),
+    )
+    .style(|s| {
+        s.width(CODE_ROW_MARKER_WIDTH)
+            .items_center()
+            .justify_center()
+            .flex_shrink(0.0_f32)
+            .pointer_events_none()
+    });
+    let label = Label::derived(move || {
+        if expanded.get() {
+            "Show less".to_string()
+        } else {
+            format!("Show {}", count_of(more, "more line", "more lines"))
+        }
+    })
+    .style(|s| {
+        s.font_size(theme::TEXT_SECTION)
+            .color(theme::fg_muted())
+            .selectable(false)
+            .pointer_events_none()
+    });
+    Stack::horizontal((icon, label))
+        .on_event_stop(el::Click, move |_, _| click())
+        .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
+            if matches!(key.code, Code::Enter | Code::Space) {
+                toggle();
+                EventPropagation::Stop
+            } else {
+                EventPropagation::Continue
+            }
+        })
+        .debug_name("thread-lines-more")
+        .style(|s| {
+            clickable(s)
                 .items_center()
                 .width_full()
-                .selectable(false)
+                .height(24.0)
+                .padding_left(theme::CODE_ROW_NUMBER_WIDTH)
                 .border_bottom(1.0)
                 .border_color(theme::border())
+                .keyboard_navigable()
+                .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
+                .hover(|s| s.background(theme::canvas_hover()))
         })
         .into_any()
 }
@@ -3171,6 +3229,7 @@ pub fn thread_card(
                     Some(anchor) => anchor_block(
                         state,
                         backend.clone(),
+                        thread.id.clone(),
                         anchor,
                         thread.outdated,
                         hunk.clone(),
@@ -4090,6 +4149,7 @@ fn short_finding(value: &str) -> String {
 fn anchor_block(
     state: ReviewState,
     backend: Rc<Backend>,
+    thread_id: String,
     anchor: Anchor,
     outdated: bool,
     hunk: Option<String>,
@@ -4142,7 +4202,11 @@ fn anchor_block(
     } else {
         anchor.clone()
     };
-    dyn_container(
+    let expand_id = thread_id.clone();
+    let expanded = Memo::new(move |_| state.anchor_expanded(&expand_id));
+    let cut_again = Rc::new(Cell::new(false));
+    let asked = cut_again.clone();
+    let block = dyn_container(
         move || (loaded.get(), from_file()),
         move |(loaded, from_file)| {
             let file = (loaded && from_file)
@@ -4151,8 +4215,41 @@ fn anchor_block(
                 .filter(|f| !has_hunk || f.scope == perch_git::Scope::Branch);
             match (file, &hunk) {
                 (Some(file), _) => {
-                    let (lines, more) = anchored_lines(&file, &lines_anchor, theme::ANCHOR_LINES);
-                    Stack::vertical((code_lines(lines), more_row(more)))
+                    let (mut all_lines, _) = anchored_lines(&file, &lines_anchor, usize::MAX);
+                    let more = all_lines.len().saturating_sub(theme::ANCHOR_LINES);
+                    if more == 0 {
+                        return code_lines(all_lines).into_any();
+                    }
+                    let rest = Rc::new(all_lines.split_off(theme::ANCHOR_LINES));
+                    let code = Stack::vertical((
+                        code_rows(all_lines),
+                        dyn_container(
+                            move || expanded.get(),
+                            move |is_expanded| {
+                                if is_expanded {
+                                    code_rows((*rest).clone()).into_any()
+                                } else {
+                                    Empty::new().into_any()
+                                }
+                            },
+                        )
+                        .style(|s| s.width_full()),
+                    ))
+                    .style(|s| {
+                        s.flex_col()
+                            .width_full()
+                            .border_bottom(1.0)
+                            .border_color(theme::border())
+                    });
+                    let toggle_id = thread_id.clone();
+                    let asked = asked.clone();
+                    let toggle = more_row(more, expanded, move || {
+                        if expanded.get_untracked() {
+                            asked.set(true);
+                        }
+                        state.toggle_anchor_lines(&toggle_id);
+                    });
+                    Stack::vertical((code, toggle))
                         .style(|s| s.flex_col().width_full())
                         .into_any()
                 }
@@ -4161,8 +4258,15 @@ fn anchor_block(
             }
         },
     )
-    .debug_name("thread-lines")
-    .style(|s| s.width_full())
+    .debug_name("thread-lines");
+    let id = block.id();
+    block
+        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+            if cut_again.replace(false) {
+                id.scroll_to(None);
+            }
+        })
+        .style(|s| s.width_full())
 }
 
 // ---------------------------------------------------------------------
@@ -4490,7 +4594,14 @@ mod tests {
             side: perch_core::Side::Right,
             commit_sha: String::new(),
         };
-        let _card = anchor_block(state, Rc::new(Backend::detached()), anchor, false, None);
+        let _card = anchor_block(
+            state,
+            Rc::new(Backend::detached()),
+            "t1".into(),
+            anchor,
+            false,
+            None,
+        );
         assert!(!state.is_loading("src/x.rs"), "no checkout to ask of");
 
         state.files_pending.set(None);
@@ -4821,5 +4932,141 @@ mod tests {
             ),
             "Main point."
         );
+    }
+
+    #[test]
+    fn more_row_expands_and_collapses_truncated_anchor_lines() {
+        use crate::ui::agents::test_support::{click, settle, shown};
+
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let body: String = (1..=12).map(|i| format!("line-{i:02}\n")).collect();
+        let file = crate::backend::build_loaded_file(
+            "notes.txt".into(),
+            body,
+            String::new(),
+            Some(perch_git::ChangeStatus::Added),
+            false,
+            perch_git::Scope::Branch,
+            String::new(),
+        );
+        state.files.update(|files| {
+            files.insert("notes.txt".into(), std::sync::Arc::new(file));
+        });
+
+        let anchor = |start, end| Anchor {
+            path: "notes.txt".into(),
+            start_line: start,
+            line: end,
+            side: perch_core::Side::Right,
+            commit_sha: String::new(),
+        };
+        let backend = Rc::new(Backend::detached());
+        let view = Stack::vertical((
+            anchor_block(
+                state,
+                backend.clone(),
+                "t-long".into(),
+                anchor(1, 12),
+                false,
+                None,
+            )
+            .debug_name("long-anchor"),
+            anchor_block(
+                state,
+                backend.clone(),
+                "t-one".into(),
+                anchor(1, 9),
+                false,
+                None,
+            )
+            .debug_name("one-anchor"),
+            anchor_block(state, backend, "t-short".into(), anchor(1, 8), false, None)
+                .debug_name("short-anchor"),
+        ))
+        .style(|s| s.flex_col().width(480.0));
+
+        let mut harness = HeadlessHarness::new_with_size(root, view, 500.0, 800.0);
+        settle(&mut harness);
+
+        let long_id = named(harness.root_id(), "long-anchor").unwrap();
+        let one_id = named(harness.root_id(), "one-anchor").unwrap();
+        let short_id = named(harness.root_id(), "short-anchor").unwrap();
+
+        // Short anchor (<= ANCHOR_LINES) has no toggle row.
+        assert!(named(short_id, "thread-lines-more").is_none());
+
+        // Singular vs plural labels on truncated anchors.
+        assert!(named(one_id, "Label: \"Show 1 more line\"").is_some());
+        assert!(named(long_id, "Label: \"Show 4 more lines\"").is_some());
+        assert!(named(long_id, "Label: \"line-08\"").is_some());
+        assert!(named(long_id, "Label: \"line-09\"").is_none());
+
+        let collapsed_height = long_id.get_visual_rect_no_clip().height();
+
+        // Clicking expands the long anchor without affecting the sibling.
+        let toggle = named(long_id, "thread-lines-more").unwrap();
+        let center = toggle.get_visual_rect_no_clip().center();
+        harness.click(center.x, center.y);
+        settle(&mut harness);
+
+        assert!(state.anchor_expanded("t-long"));
+        assert!(!state.anchor_expanded("t-one"));
+        assert!(named(long_id, "Label: \"line-09\"").is_some());
+        assert!(named(long_id, "Label: \"line-12\"").is_some());
+        assert!(named(long_id, "Label: \"Show less\"").is_some());
+        assert!(named(one_id, "Label: \"Show 1 more line\"").is_some());
+        let expanded_height = long_id.get_visual_rect_no_clip().height();
+        assert!(
+            ((expanded_height - collapsed_height) - 4.0 * theme::CODE_ROW_HEIGHT).abs() < 1.0,
+            "expanded by 4 rows: {collapsed_height} -> {expanded_height}"
+        );
+
+        // Clicking Show less collapses back to the preview cap.
+        let toggle = named(long_id, "thread-lines-more").unwrap();
+        let center = toggle.get_visual_rect_no_clip().center();
+        harness.click(center.x, center.y);
+        settle(&mut harness);
+
+        assert!(!state.anchor_expanded("t-long"));
+        assert!(named(long_id, "Label: \"line-09\"").is_none());
+        assert!(named(long_id, "Label: \"Show 4 more lines\"").is_some());
+        assert!((long_id.get_visual_rect_no_clip().height() - collapsed_height).abs() < 1.0);
+
+        // Keyboard Enter and Space toggle expansion and keep the toggle usable.
+        let press = |code: Code| {
+            floem::event::Event::Key(KeyboardEvent {
+                state: KeyState::Down,
+                key: match code {
+                    Code::Enter => floem::prelude::Key::Named(floem::prelude::NamedKey::Enter),
+                    Code::Space => floem::prelude::Key::Character(" ".into()),
+                    _ => unreachable!(),
+                },
+                code,
+                location: Default::default(),
+                modifiers: Modifiers::empty(),
+                repeat: false,
+                is_composing: false,
+            })
+        };
+        let one_toggle = named(one_id, "thread-lines-more").unwrap();
+        one_toggle.request_focus();
+        settle(&mut harness);
+        harness.dispatch_event(press(Code::Enter));
+        settle(&mut harness);
+        assert!(state.anchor_expanded("t-one"));
+        assert!(named(one_id, "Label: \"line-09\"").is_some());
+        assert!(named(one_id, "Label: \"Show less\"").is_some());
+
+        // Focus remains on the toggle, so pressing Space collapses it again.
+        harness.dispatch_event(press(Code::Space));
+        settle(&mut harness);
+        assert!(!state.anchor_expanded("t-one"));
+        assert!(named(one_id, "Label: \"line-09\"").is_none());
+        assert!(shown(&harness, "Label: \"Show 1 more line\""));
+
+        // Verify clicking helper also hits the first toggle cleanly.
+        click(&mut harness, "thread-lines-more");
+        assert!(state.anchor_expanded("t-long"));
     }
 }
