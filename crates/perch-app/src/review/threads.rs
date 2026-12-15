@@ -1598,10 +1598,9 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
             .item(
                 forge.map_or("forge", ForgeKind::display_name),
                 move |item| {
-                    let item = if forge == Some(ForgeKind::GitHub) {
-                        item.icon(SidebarIcon::GitHub)
-                    } else {
-                        item
+                    let item = match forge.and_then(SidebarIcon::forge) {
+                        Some(icon) => item.icon(icon),
+                        None => item,
                     };
                     item.checked(composer.destination.is_github())
                         .enabled(github_offered)

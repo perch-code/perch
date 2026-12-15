@@ -4,7 +4,7 @@
 //! how `currentColor` resolves inside floem's SVG view.
 
 use floem::peniko::Color;
-use perch_core::SubjectState;
+use perch_core::{ForgeKind, SubjectState};
 
 use crate::theme;
 
@@ -921,6 +921,17 @@ pub enum SidebarIcon {
 }
 
 impl SidebarIcon {
+    /// The forge's mark in menus when Perch carries one.
+    pub const fn forge(kind: ForgeKind) -> Option<Self> {
+        match kind {
+            ForgeKind::GitHub => Some(Self::GitHub),
+            ForgeKind::GitLab
+            | ForgeKind::BitbucketCloud
+            | ForgeKind::BitbucketDataCenter
+            | ForgeKind::Local => None,
+        }
+    }
+
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
@@ -1113,5 +1124,17 @@ mod tests {
         let fallback = sidebar_icon(SidebarIcon::Agents, color);
         assert_eq!(agent_avatar_icon(Some(Backend::OpenCode), color), fallback);
         assert_eq!(agent_avatar_icon(None, color), fallback);
+    }
+
+    #[test]
+    fn forge_icon_returns_marks_perch_carries() {
+        assert_eq!(
+            SidebarIcon::forge(ForgeKind::GitHub),
+            Some(SidebarIcon::GitHub)
+        );
+        assert_eq!(SidebarIcon::forge(ForgeKind::GitLab), None);
+        assert_eq!(SidebarIcon::forge(ForgeKind::BitbucketCloud), None);
+        assert_eq!(SidebarIcon::forge(ForgeKind::BitbucketDataCenter), None);
+        assert_eq!(SidebarIcon::forge(ForgeKind::Local), None);
     }
 }
