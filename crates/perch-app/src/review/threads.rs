@@ -38,7 +38,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::MenuExt;
 use crate::ui::widgets::{
-    badge, clickable, confirmation, editor_box, icon_button, icon_in, name_label, prose_editor,
+    action_button, badge, clickable, editor_box, icon_button, icon_in, name_label, prose_editor,
     sidebar_glyph, text_button, Name,
 };
 
@@ -2803,16 +2803,30 @@ pub(crate) fn chevron_button(
     })
 }
 
-/// "Delete this thread?" with Delete and Cancel, under the thread that
-/// asked, on its card. Nothing else deletes. On a thread of GitHub's,
-/// `github_bound`, it is Perch's messages that go: the questions and
-/// answers asked there, and never the thread or anything on GitHub.
-pub fn delete_confirmation(
+/// Ask inside the card, above the messages. On a remote thread only
+/// Perch's private messages can be deleted here.
+fn delete_confirmation(
     state: ReviewState,
     backend: Rc<Backend>,
-    thread_id: String,
-    github_bound: bool,
+    thread: &CommentThread,
+    face: ThreadFace,
 ) -> impl IntoView {
+    let thread_id = thread.id.clone();
+    let github_bound = thread.is_github_bound();
+    let (title, detail, action) = if github_bound {
+        (
+            "Delete private messages?",
+            "Posted comments and drafts will stay in this thread.",
+            "Delete messages",
+        )
+    } else {
+        let detail = if thread.anchor.is_some() {
+            "This removes the messages and line marker from Perch."
+        } else {
+            "This removes all messages in this thread from Perch."
+        };
+        ("Delete this thread?", detail, "Delete thread")
+    };
     let asking = Memo::new(move |_| {
         state
             .confirm_thread
@@ -2820,27 +2834,23 @@ pub fn delete_confirmation(
     });
     dyn_container(
         move || asking.get(),
-        move |asking| {
-            if !asking {
+        move |show| {
+            if !show {
                 return Empty::new().into_any();
             }
             let backend = backend.clone();
-            let (title, copy) = if github_bound {
-                (
-                    "Delete Perch's messages?",
-                    "The questions and answers asked here go. Remote comments are kept.",
-                )
-            } else {
-                (
-                    "Delete this thread?",
-                    "The question, its answers and the anchor go. Remote comments are kept.",
-                )
-            };
-            confirmation(
-                "delete-thread",
-                title.to_string(),
-                copy.to_string(),
-                "Delete",
+            let cancel = action_button(
+                || "Cancel".to_string(),
+                "cancel-delete-thread",
+                false,
+                move || asking.get(),
+                move || state.confirm_thread.set(None),
+            );
+            let delete = action_button(
+                move || action.to_string(),
+                "confirm-delete-thread",
+                true,
+                move || asking.get(),
                 move || {
                     if let Some(id) = state.confirm_thread.get_untracked() {
                         if github_bound {
@@ -2851,14 +2861,73 @@ pub fn delete_confirmation(
                     }
                     state.confirm_thread.set(None);
                 },
-                move || state.confirm_thread.set(None),
             )
+            .style(|s| {
+                s.background(theme::closed())
+                    .border_color(theme::closed())
+                    .hover(|s| {
+                        s.background(theme::delete_hover())
+                            .border_color(theme::delete_hover())
+                    })
+            });
+            // Let the actions move together below the explanation in a
+            // narrow pane, keeping Delete at the right edge in either case.
+            Stack::horizontal((
+                delete_explanation(title, detail)
+                    .style(|s| s.flex_basis(320.0).flex_grow(1.0_f32).min_width(0.0)),
+                Stack::horizontal((cancel, delete)).style(|s| {
+                    s.gap(8.0)
+                        .justify_end()
+                        .flex_wrap(floem::style::FlexWrap::Wrap)
+                }),
+            ))
+            .debug_name("delete-thread-confirmation")
+            .on_event_stop(el::Click, |_, _| {})
+            .style(move |s| {
+                s.width_full()
+                    .items_center()
+                    .justify_end()
+                    .flex_wrap(floem::style::FlexWrap::Wrap)
+                    .gap(12.0)
+                    .padding_horiz(face.inset())
+                    .padding_vert(12.0)
+                    .background(theme::canvas())
+                    .border_bottom(1.0)
+                    .border_color(theme::border())
+                    .selectable(false)
+            })
             .into_any()
         },
     )
     // Hidden rather than empty while nothing is asked, so it takes no
     // share of the card's gap.
     .style(move |s| s.width_full().apply_if(!asking.get(), |s| s.hide()))
+}
+
+fn delete_explanation(title: &'static str, detail: &'static str) -> impl IntoView {
+    let icon = Container::new(sidebar_glyph(SidebarIcon::Trash, theme::closed)).style(|s| {
+        s.size(32.0, 32.0)
+            .flex_shrink(0.0_f32)
+            .items_center()
+            .justify_center()
+            .border_radius(16.0)
+            .background(theme::closed().with_alpha(0.09))
+    });
+    let text = Stack::vertical((
+        Label::new(title).style(|s| {
+            s.font_size(theme::TEXT_TITLE)
+                .font_weight(theme::weight_strong())
+                .color(theme::fg())
+                .text_wrap()
+        }),
+        Label::new(detail).style(|s| {
+            s.font_size(theme::TEXT_BADGE)
+                .color(theme::fg_muted())
+                .text_wrap()
+        }),
+    ))
+    .style(|s| s.flex_col().gap(3.0).min_width(0.0));
+    Stack::horizontal((icon, text)).style(|s| s.items_center().gap(10.0))
 }
 
 /// The `...` at the end of a thread's header, and the menu under it,
@@ -3121,8 +3190,7 @@ pub(crate) fn notices(
             inset,
         ))
         .style(move |s| s.width_full().apply_if(!finding.get(), |s| s.hide())),
-        delete_confirmation(state, backend, thread.id.clone(), thread.is_github_bound())
-            .style(move |s| s.padding_top(inset).padding_horiz(inset)),
+        delete_confirmation(state, backend, thread, face),
     ))
     .style(|s| s.flex_col().width_full())
 }
@@ -5765,6 +5833,49 @@ mod tests {
         assert!(shown(&harness, "Follow up"));
     }
 
+    #[test]
+    fn thread_delete_actions_wrap_together_and_only_delete_removes_the_thread() {
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let thread = finding_thread("Look here");
+        let (backend, mut commands) = Backend::recording();
+        let view = delete_confirmation(state, Rc::new(backend), &thread, ThreadFace::Inline);
+        let mut harness = HeadlessHarness::new_with_size(root, view, 780.0, 400.0);
+        let root_id = harness.root_id();
+        let rect = |name: &str| find(root_id, name).unwrap().get_visual_rect_no_clip();
+
+        state.confirm_thread.set(Some(thread.id.clone()));
+        harness.rebuild();
+        harness.paint();
+        let cancel = rect("cancel-delete-thread");
+        assert!(rect("line marker").x1 <= cancel.x0);
+        assert!(cancel.y0 < rect("Delete this thread?").y1);
+
+        harness.set_size(320.0, 400.0);
+        harness.rebuild();
+        harness.paint();
+        let cancel = rect("cancel-delete-thread");
+        let delete = rect("confirm-delete-thread");
+        assert!(rect("line marker").y1 <= cancel.y0);
+        assert_eq!(cancel.y0, delete.y0);
+        assert!(cancel.x1 < delete.x0 && delete.x1 <= 320.0);
+
+        click(&mut harness, "cancel-delete-thread");
+        assert_eq!(state.confirm_thread.get(), None);
+        assert!(!shown(&harness, "delete-thread-confirmation"));
+        assert!(commands.try_recv().is_err());
+
+        state.confirm_thread.set(Some(thread.id.clone()));
+        harness.rebuild();
+        harness.paint();
+        click(&mut harness, "Delete thread");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::DeleteCommentThread { id }) if id == thread.id
+        ));
+        assert_eq!(state.confirm_thread.get(), None);
+    }
+
     /// The delete under a thread of GitHub's takes Perch's messages and
     /// leaves the thread: the confirmation says so, and Delete asks the
     /// backend for that and not for the thread.
@@ -5775,17 +5886,12 @@ mod tests {
         let thread = github_thread_with_private_messages();
         state.comment_threads.set(Arc::new(vec![thread.clone()]));
         let (backend, mut commands) = crate::backend::Backend::recording();
-        let view = delete_confirmation(
-            state,
-            Rc::new(backend),
-            thread.id.clone(),
-            thread.is_github_bound(),
-        );
+        let view = delete_confirmation(state, Rc::new(backend), &thread, ThreadFace::Card);
         let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
         harness.rebuild();
         harness.paint();
         assert!(
-            find(harness.root_id(), "Delete Perch's messages?").is_none(),
+            find(harness.root_id(), "delete-thread-confirmation").is_none(),
             "nothing asked yet"
         );
 
@@ -5793,15 +5899,13 @@ mod tests {
         harness.rebuild();
         harness.paint();
         let root_id = harness.root_id();
-        assert!(find(root_id, "Delete Perch's messages?").is_some());
+        assert!(find(root_id, "Delete private messages?").is_some());
         assert!(find(
             root_id,
-            "The questions and answers asked here go. Remote comments are kept."
+            "Posted comments and drafts will stay in this thread."
         )
         .is_some());
-        let delete = find(root_id, "Label: \"Delete\"").expect("a Delete button");
-        let c = delete.get_visual_rect_no_clip().center();
-        harness.click(c.x, c.y);
+        click(&mut harness, "Delete messages");
         match commands.try_recv() {
             Ok(Command::DeletePrivateMessages { thread_id }) => assert_eq!(thread_id, "gh-31"),
             other => panic!("Delete did not ask for Perch's messages: {other:?}"),

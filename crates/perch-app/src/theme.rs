@@ -234,6 +234,10 @@ pub fn merged() -> Color {
 pub fn closed() -> Color {
     pick(rgb(0xd1242f), rgb(0xf85149))
 }
+/// The red delete button under the pointer, with the canvas as its text.
+pub fn delete_hover() -> Color {
+    pick(rgb(0xb41d28), rgb(0xff736d))
+}
 pub fn draft() -> Color {
     pick(rgb(0x59636e), rgb(0x9198a1))
 }
