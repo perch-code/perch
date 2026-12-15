@@ -11,6 +11,8 @@
 //! Item rows and notification rows share these pieces so the three
 //! scopes read as one list.
 
+use std::collections::HashSet;
+
 use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate};
@@ -18,9 +20,9 @@ use floem::style::{CursorStyle, Style};
 use floem::text::TextOverflowChanged;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 use jiff::Timestamp;
-use perch_core::{CheckStatus, ReviewDecision};
+use perch_core::{CheckStatus, ItemKind, RepoKey, ReviewDecision, SubjectKey, SubjectState};
 
-use crate::icons::SidebarIcon;
+use crate::icons::{self, SidebarIcon};
 use crate::review::cards::tip;
 use crate::state::AppState;
 use crate::theme;
@@ -88,6 +90,50 @@ pub fn list_style(s: Style) -> Style {
         .padding_bottom(16.0)
 }
 
+/// Shared by a list's rows. Streaming a response updates the run often,
+/// but only a change in which items are active needs to reach the rows.
+#[derive(Clone, Copy)]
+pub struct AgentActivity {
+    items: Memo<HashSet<String>>,
+    subjects: Memo<HashSet<SubjectKey>>,
+}
+
+impl AgentActivity {
+    pub fn new(state: AppState) -> Self {
+        let items = Memo::new(move |_| state.active_agent_items());
+        // Inbox notifications and Browse results know the subject, not
+        // which of its checkouts an agent is working on.
+        let subjects = Memo::new(move |_| {
+            items.with(|active| {
+                if active.is_empty() {
+                    return HashSet::new();
+                }
+                state.items.with(|all| {
+                    all.iter()
+                        .filter(|item| active.contains(&item.id))
+                        .filter_map(|item| item.subject.as_ref())
+                        .map(crate::state::subject_key)
+                        .collect()
+                })
+            })
+        });
+        Self { items, subjects }
+    }
+
+    pub fn item(self, id: &str) -> Memo<bool> {
+        let id = id.to_owned();
+        Memo::new(move |_| self.items.with(|active| active.contains(&id)))
+    }
+
+    pub fn subject(self, repo: &RepoKey, subject: Option<(ItemKind, u64)>) -> Memo<bool> {
+        let key = subject.map(|(kind, number)| SubjectKey::new(repo.clone(), kind, number));
+        Memo::new(move |_| {
+            key.as_ref()
+                .is_some_and(|key| self.subjects.with(|active| active.contains(key)))
+        })
+    }
+}
+
 /// The box the glyph is centred in, with its gap to the lines.
 pub fn glyph_box(glyph: impl IntoView + 'static) -> impl IntoView {
     Container::new(glyph).style(|s| {
@@ -97,6 +143,37 @@ pub fn glyph_box(glyph: impl IntoView + 'static) -> impl IntoView {
             .margin_right(10.0)
             .flex_shrink(0.0_f32)
     })
+}
+
+/// The PR, issue or branch stays centred in its usual place, with the
+/// two stars of the Agents mark twinkling at its corners while it works.
+pub fn item_glyph(state: Option<SubjectState>, muted: bool, active: Memo<bool>) -> impl IntoView {
+    let color = move || {
+        if muted {
+            theme::nav_subtle()
+        } else {
+            state.map_or_else(theme::nav_muted, icons::state_color)
+        }
+    };
+    let svg = move || match state {
+        Some(state) => icons::state_icon(state),
+        None => icons::sidebar_icon(SidebarIcon::Branch, color()),
+    };
+    let glyph = dyn_container(
+        move || active.get(),
+        move |active| {
+            if !active {
+                return super::widgets::icon_in(svg, color).into_any();
+            }
+            tip(
+                crate::review::run_view::working_glyph(svg(), color),
+                "AI work in progress".to_string(),
+            )
+            .style(|s| s.padding(4.0).pointer_events_auto())
+            .into_any()
+        },
+    );
+    glyph_box(glyph.style(|s| s.flex_shrink(0.0_f32))).debug_name("item glyph")
 }
 
 /// The two lines beside the glyph. The title takes the width the trailing

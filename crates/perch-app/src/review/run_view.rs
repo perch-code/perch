@@ -252,12 +252,12 @@ fn usage_label(run: &RunRecord) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------
-// The spinner
+// Animated activity marks
 // ---------------------------------------------------------------------
 
 /// Seconds a spinner takes to turn once.
 const TURN: f64 = 0.9;
-/// How often a spinner on the screen is drawn again.
+/// How often a mark on the screen is drawn again.
 const FRAME: Duration = Duration::from_millis(66);
 
 /// A quarter arc going round a faint ring, sized by its style. It is
@@ -305,27 +305,27 @@ impl View for Spinner {
         let arc = floem::kurbo::Arc {
             center,
             radii: Vec2::new(radius, radius),
-            start_angle: turned() * TAU,
+            start_angle: cycle(TURN) * TAU,
             sweep_angle: TAU / 4.0,
             x_rotation: 0.0,
         };
         cx.stroke(&arc, (self.color)(), &Stroke::new(stroke));
-        turn_again(self.id, &self.armed);
+        next_frame(self.id, &self.armed);
     }
 }
 
-/// How far round a turning mark is now, of one turn.
-fn turned() -> f64 {
+/// Fraction of a cycle elapsed, shared by marks that appeared at different times.
+fn cycle(period: f64) -> f64 {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    (seconds / TURN).fract()
+    (seconds / period).fract()
 }
 
-/// Asks for a turning mark's next frame from its paint, once a frame
+/// Asks for a mark's next frame from its paint, once a frame
 /// however often it is painted.
-fn turn_again(id: ViewId, armed: &Rc<Cell<bool>>) {
+fn next_frame(id: ViewId, armed: &Rc<Cell<bool>>) {
     if !armed.replace(true) {
         let armed = armed.clone();
         floem::action::exec_after(FRAME, move |_| {
@@ -380,7 +380,7 @@ impl View for TurningArrow {
         }
         // The way the arrow points: clockwise.
         let placed = Affine::translate((width / 2.0, height / 2.0))
-            * Affine::rotate(turned() * TAU)
+            * Affine::rotate(cycle(TURN) * TAU)
             * Affine::scale(scale)
             * Affine::translate((-8.0, -8.0));
         let stroke = Stroke::new(icons::REFRESH_STROKE * scale);
@@ -388,8 +388,49 @@ impl View for TurningArrow {
         for path in &self.strokes {
             cx.stroke(&(placed * path), color, &stroke);
         }
-        turn_again(self.id, &self.armed);
+        next_frame(self.id, &self.armed);
     }
+}
+
+/// The Agents sparkle alternates between opposite corners of the item's
+/// glyph. The glyph returns to full strength as the sparkles trade off.
+pub fn working_glyph(svg: String, ink: impl theme::Ink) -> impl IntoView {
+    let glyph = crate::review::picture::Drawing::parse(&svg).expect("item glyph");
+    let star = Affine::translate((-7.0, -9.2))
+        * BezPath::from_svg(icons::AGENT_SPARKLE).expect("Agents sparkle");
+    let stroke = Stroke::new(icons::AGENT_STROKE);
+    let armed = Rc::new(Cell::new(false));
+    floem::views::canvas(move |cx, size| {
+        let rect = size.to_rect();
+        if rect.is_zero_area() {
+            return;
+        }
+        let pulse = (cycle(1.8) * TAU).cos();
+        cx.draw_svg(
+            glyph.as_svg(),
+            rect,
+            Some(ink().with_alpha(1.0 - 0.2 * pulse.powi(2) as f32)),
+        );
+        let center = rect.center().to_vec2();
+        let color = theme::running();
+        // Give the larger lower-left sparkle room to clear the branch node.
+        for (offset, beat, size) in [
+            (Vec2::new(7.75, -7.75), pulse, 1.0),
+            (Vec2::new(-8.5, 8.5), -pulse, 1.35),
+        ] {
+            let strength = 0.5 + 0.5 * beat;
+            let scale = size * (0.25 + 0.55 * strength);
+            let placed = Affine::translate(center + offset) * Affine::scale(scale);
+            cx.stroke(
+                &(placed * &star),
+                color.with_alpha(strength as f32),
+                &stroke,
+            );
+        }
+        next_frame(cx.target_id.owning_id(), &armed);
+    })
+    .debug_name("working sparkles")
+    .style(|s| s.size(16.0, 16.0))
 }
 
 /// A spinner in a thread's header while an agent works in the thread,

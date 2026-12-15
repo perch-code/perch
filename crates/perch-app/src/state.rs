@@ -1944,6 +1944,34 @@ impl AppState {
         })
     }
 
+    /// Items with AI work in progress. A review can be preparing or
+    /// reconciling findings even when none of its reviewers are running.
+    pub(crate) fn active_agent_items(&self) -> HashSet<String> {
+        let mut active: HashSet<_> = self.agent_runs.with(|runs| {
+            runs.iter()
+                .filter(|run| run.status.is_active())
+                .filter_map(|run| run.item_id.clone())
+                .collect()
+        });
+        self.review_launching
+            .with(|launching| active.extend(launching.keys().cloned()));
+        self.review_groups.with(|all| {
+            for (id, groups) in all {
+                if groups.iter().any(|g| g.group.status.is_active()) {
+                    active.insert(id.clone());
+                }
+            }
+        });
+        self.description_rewrites.with(|rewrites| {
+            for (id, rewrite) in rewrites {
+                if matches!(rewrite, crate::backend::DescriptionRewrite::Running { .. }) {
+                    active.insert(id.clone());
+                }
+            }
+        });
+        active
+    }
+
     /// Open a run's item on Conversation, and bring the run into view once
     /// the item's threads have landed: see `ui::agents::reveal`.
     pub fn begin_agent_run_navigation(
@@ -5472,7 +5500,7 @@ fn hit_key(hit: &perch_core::SearchHit) -> perch_core::SubjectKey {
     perch_core::SubjectKey::new(hit.repo.clone(), hit.kind, hit.number)
 }
 
-fn subject_key(subject: &perch_core::ItemSubject) -> perch_core::SubjectKey {
+pub(crate) fn subject_key(subject: &perch_core::ItemSubject) -> perch_core::SubjectKey {
     perch_core::SubjectKey::new(subject.repo().clone(), subject.kind(), subject.number())
 }
 

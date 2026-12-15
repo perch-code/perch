@@ -25,6 +25,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::ui::items::{item_row, OpenItem};
 use crate::ui::menu::{Menu, MenuExt};
+use crate::ui::nav_row::AgentActivity;
 use crate::ui::titlebar::title_bar;
 use crate::ui::widgets::{
     shortcut_overhang, shortcut_width, sidebar_glyph, with_shortcut_hint, with_shortcut_in_place,
@@ -1309,6 +1310,7 @@ fn item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl I
 /// Worktrees' scrolling list, for either view. Pinned rows come first,
 /// with a rule between them and the rest, and no heading.
 fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl IntoView {
+    let agents = AgentActivity::new(state);
     // One list for the empty message and the rows. A memo, so a write
     // that leaves the view's rows as they were diffs nothing. The rows
     // are keyed on the whole item: a row draws most of it. Both views
@@ -1351,14 +1353,14 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
                 }
             },
         ),
-        item_rows(state, backend.clone(), on_open.clone(), pinned),
+        item_rows(state, backend.clone(), on_open.clone(), pinned, agents),
         crate::ui::nav_row::pin_divider(move || {
             visible.with(|items| {
                 items.first().is_some_and(Item::is_pinned)
                     && items.last().is_some_and(|item| !item.is_pinned())
             })
         }),
-        item_rows(state, backend, on_open, unpinned),
+        item_rows(state, backend, on_open, unpinned, agents),
     ))
     .style(|s| {
         s.flex_col()
@@ -1376,11 +1378,12 @@ fn item_rows(
     backend: Rc<Backend>,
     on_open: OpenItem,
     items: floem::reactive::Memo<Vec<Item>>,
+    agents: AgentActivity,
 ) -> impl IntoView {
     dyn_stack(
         move || items.get(),
         |item: &Item| item.clone(),
-        move |item| item_row(state, backend.clone(), item, on_open.clone()),
+        move |item| item_row(state, backend.clone(), item, on_open.clone(), agents),
     )
     .style(|s| s.flex_col().width_full().gap(1.0))
 }
@@ -1793,8 +1796,13 @@ mod tests {
         };
         pr.checks = Some(perch_core::CheckStatus::Success);
         pr.review_decision = Some(perch_core::ReviewDecision::Approved);
-        let row =
-            crate::ui::items::item_row(state, Rc::new(Backend::detached()), item, Rc::new(|_| {}));
+        let row = item_row(
+            state,
+            Rc::new(Backend::detached()),
+            item,
+            Rc::new(|_| {}),
+            AgentActivity::new(state),
+        );
         let mut window = HeadlessHarness::new_with_size(root, row, 400.0, 100.0);
         repaint(&mut window);
         assert!(find(window.root_id(), "checks passed").is_some());
@@ -1809,6 +1817,109 @@ mod tests {
     fn repaint(harness: &mut HeadlessHarness) {
         harness.rebuild();
         harness.paint();
+    }
+
+    #[test]
+    fn the_sparkles_stay_with_the_item_until_its_last_agent_finishes() {
+        use crate::ui::agents::test_support::{add, record, review};
+        use perch_core::{ReviewGroupStatus, RunStatus};
+
+        let (mut harness, state) = harness();
+        let row = find(harness.root_id(), "item row:pr").unwrap();
+        let other = find(harness.root_id(), "item row:quiet").unwrap();
+        let byline = find(row, "row byline").unwrap();
+        let before = byline.get_visual_rect_no_clip();
+        let glyph = find(row, "item glyph").unwrap().get_visual_rect_no_clip();
+        assert!(find(row, "working sparkles").is_none());
+
+        state.begin_review_launch("pr");
+        repaint(&mut harness);
+        let mark = find(row, "working sparkles").unwrap();
+        let rect = mark.get_visual_rect_no_clip();
+        assert_eq!(rect.center(), glyph.center(), "the icon stays centred");
+        assert!(rect.x1 < before.x0);
+        assert_eq!(byline.get_visual_rect_no_clip(), before);
+        assert!(find(other, "working sparkles").is_none());
+        assert!(harness.paint_and_get_order().contains(&mark));
+
+        let mut group = review(1, &[]);
+        group.group.status = ReviewGroupStatus::Preparing;
+        state.update_review_group("pr".into(), group.clone());
+        repaint(&mut harness);
+        assert!(find(row, "working sparkles").is_some());
+
+        add(state, &[record("question", "pr", RunStatus::Running, 1)]);
+        group.group.status = ReviewGroupStatus::Completed;
+        state.update_review_group("pr".into(), group);
+        harness.pointer_move(rect.center().x, rect.center().y);
+        repaint(&mut harness);
+        assert!(find(row, "row pin").is_some());
+        let mark = find(row, "working sparkles").unwrap();
+        let mut question = record("question", "pr", RunStatus::Running, 1);
+        question.last_event_sequence = 2;
+        state.update_agent_run(&question);
+        repaint(&mut harness);
+        assert_eq!(find(row, "working sparkles"), Some(mark));
+
+        question.status = RunStatus::Stopped;
+        state.update_agent_run(&question);
+        repaint(&mut harness);
+        assert!(find(row, "working sparkles").is_none());
+        assert_eq!(byline.get_visual_rect_no_clip(), before);
+    }
+
+    #[test]
+    fn inbox_sparkles_match_the_subject_or_local_item_independently_of_unread() {
+        use crate::backend::{DescriptionRewrite, Event};
+        use crate::ui::agents::test_support::{add, record};
+
+        let (mut harness, state) = harness();
+        state.notifications.set(vec![
+            notification("57", "org/one", "Pull", SubjectKind::PullRequest, true),
+            notification("1", "org/one", "Issue", SubjectKind::Issue, false),
+        ]);
+        state.item_activity.update(|all| {
+            all.insert("quiet".into(), ran("quiet", "2026-09-20T11:00:00Z"));
+        });
+        add(
+            state,
+            &[record("q", "quiet", perch_core::RunStatus::Running, 0)],
+        );
+        click_tab(&mut harness, SidebarTab::Inbox);
+        let local = find(harness.root_id(), "notification row:item:quiet").unwrap();
+        let pr = find(harness.root_id(), "notification row:57").unwrap();
+        let issue = find(harness.root_id(), "notification row:1").unwrap();
+        assert!(find(local, "working sparkles").is_some());
+        assert!(find(pr, "working sparkles").is_none());
+
+        state.apply(Event::DescriptionRewrite {
+            item_id: "pr".into(),
+            state: DescriptionRewrite::Running {
+                model: "model".into(),
+                effort: String::new(),
+            },
+        });
+        state.begin_review_launch("elsewhere");
+        repaint(&mut harness);
+        assert!(find(pr, "working sparkles").is_some());
+        assert!(!find(pr, "unread dot")
+            .unwrap()
+            .get_visual_rect_no_clip()
+            .is_zero_area());
+        assert!(
+            find(issue, "working sparkles").is_none(),
+            "same number in another repo"
+        );
+
+        state.apply(Event::DescriptionRewrite {
+            item_id: "pr".into(),
+            state: DescriptionRewrite::Failed {
+                message: "cancelled".into(),
+            },
+        });
+        repaint(&mut harness);
+        assert!(find(pr, "working sparkles").is_none());
+        assert!(find(local, "working sparkles").is_some());
     }
 
     fn ran(item_id: &str, at: &str) -> perch_core::ItemActivity {

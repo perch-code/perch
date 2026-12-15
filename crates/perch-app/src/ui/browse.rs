@@ -13,12 +13,12 @@ use floem::views::{dyn_stack, Container, Decorators, Empty, Label, ScrollExt, St
 use perch_core::{ItemKind, SearchHit, SubjectState};
 
 use crate::backend::Backend;
-use crate::icons::{self, SidebarIcon};
+use crate::icons::SidebarIcon;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::nav_row;
-use crate::ui::widgets::{open_in_browser, sidebar_glyph, state_glyph};
+use crate::ui::widgets::{open_in_browser, sidebar_glyph};
 
 /// The Browse tab: the row Open… would take, over the view's results.
 pub fn browse(state: AppState, backend: Rc<Backend>) -> impl IntoView {
@@ -91,6 +91,7 @@ fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 /// A GitHub view's results, searched when the view is picked and again
 /// after each poll while it is on screen.
 fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
+    let agents = nav_row::AgentActivity::new(state);
     let query = Memo::new(move |_| state.browse_query());
     {
         let backend = backend.clone();
@@ -197,7 +198,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     hit.title.clone(),
                 )
             },
-            move |hit| search_row(state, backend.clone(), hit),
+            move |hit| search_row(state, backend.clone(), hit, agents),
         )
         .style(|s| s.flex_col().width_full().gap(1.0)),
         Label::new("Bitbucket repository discovery was limited. Select a repository to search it directly.")
@@ -240,7 +241,12 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 }
 
 /// One result, in the shape every row of the drawer has.
-fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl IntoView {
+fn search_row(
+    state: AppState,
+    backend: Rc<Backend>,
+    hit: SearchHit,
+    agents: nav_row::AgentActivity,
+) -> impl IntoView {
     let subject_state = hit.subject_state();
     let (repo, kind, number) = (hit.repo.clone(), hit.kind, hit.number);
     let unread = {
@@ -262,9 +268,11 @@ fn search_row(state: AppState, backend: Rc<Backend>, hit: SearchHit) -> impl Int
         _ => None,
     };
     let content = Stack::horizontal((
-        nav_row::glyph_box(state_glyph(subject_state, move || {
-            icons::state_color(subject_state)
-        })),
+        nav_row::item_glyph(
+            Some(subject_state),
+            false,
+            agents.subject(&repo, Some((kind, number))),
+        ),
         nav_row::lines(
             nav_row::title_label(hit.title.clone(), false, unread.clone()),
             Stack::horizontal((
@@ -474,6 +482,41 @@ mod tests {
     fn repaint(harness: &mut HeadlessHarness) {
         harness.rebuild();
         harness.paint();
+    }
+
+    #[test]
+    fn sparkles_follow_the_subject_even_when_the_checkout_is_in_a_fork() {
+        let root = TestRoot::new();
+        let state = AppState::new();
+        let pr = perch_engine::test_support::pull_request(812);
+        let pull = SearchHit {
+            repo: pr.repo.clone(),
+            ..hit(812, "Pull")
+        };
+        let issue = SearchHit {
+            kind: ItemKind::Issue,
+            ..pull.clone()
+        };
+        let mut item = perch_core::Item::new(&"me/fork".parse().unwrap(), pull.updated_at);
+        item.subject = Some(perch_core::ItemSubject::PullRequest(pr));
+        let id = item.id.clone();
+        let agents = nav_row::AgentActivity::new(state);
+        let row =
+            |hit| Container::new(search_row(state, Rc::new(Backend::detached()), hit, agents));
+        let (pull, issue) = (row(pull), row(issue));
+        let (pull_id, issue_id) = (pull.view_id(), issue.view_id());
+        let mut harness = HeadlessHarness::new(root, Stack::vertical((pull, issue)));
+
+        state.begin_review_launch(&id);
+        repaint(&mut harness);
+        assert!(find(pull_id, "working sparkles").is_none());
+        state.items.set(vec![item]);
+        repaint(&mut harness);
+        assert!(find(pull_id, "working sparkles").is_some());
+        assert!(find(issue_id, "working sparkles").is_none());
+        state.fail_review_launch(id, "Cancelled".into());
+        repaint(&mut harness);
+        assert!(find(pull_id, "working sparkles").is_none());
     }
 
     /// Picking a GitHub view searches it; the results are rows; Show more

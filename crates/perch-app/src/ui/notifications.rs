@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use perch_core::{CheckRunState, Item, ItemActivity, SubjectKind, SubjectState, Thread};
 
 use crate::backend::Backend;
-use crate::icons::{self, SidebarIcon};
+use crate::icons::SidebarIcon;
 use crate::inbox::{self, InboxRow};
 use crate::items::InboxView;
 use crate::keymap::Action;
@@ -29,7 +29,7 @@ use crate::timefmt;
 use crate::ui::items::OpenItem;
 use crate::ui::menu::{Menu, MenuExt};
 use crate::ui::nav_row;
-use crate::ui::widgets::{icon_button, open_in_browser, sidebar_glyph, state_glyph};
+use crate::ui::widgets::{icon_button, open_in_browser, sidebar_glyph};
 use perch_forge::ForgeCapabilities;
 
 /// Remote notifications and local activity under the current inbox filters.
@@ -40,6 +40,7 @@ pub fn notification_list(
     backend: Rc<Backend>,
     on_open: OpenItem,
 ) -> impl IntoView {
+    let agents = nav_row::AgentActivity::new(state);
     let show = move || state.item_filters.with(|f| f.inbox.view);
     // The virtual stack reads its rows again at every step of a scroll, so
     // they are filtered once here, not there.
@@ -101,6 +102,7 @@ pub fn notification_list(
                     row,
                     away,
                     at,
+                    agents,
                 )
             },
         )
@@ -112,7 +114,15 @@ pub fn notification_list(
             move || unpinned.get(),
             row_key,
             move |(row, away, at)| {
-                let row = inbox_row_view(state, backend.clone(), on_open.clone(), row, away, at);
+                let row = inbox_row_view(
+                    state,
+                    backend.clone(),
+                    on_open.clone(),
+                    row,
+                    away,
+                    at,
+                    agents,
+                );
                 // A virtual stack places rows by their size alone and takes
                 // no gap, so the hairline between rows is part of each.
                 Container::new(row).style(|s| {
@@ -165,11 +175,14 @@ fn inbox_row_view(
     row: InboxRow,
     away: bool,
     at: Timestamp,
+    agents: nav_row::AgentActivity,
 ) -> impl IntoView {
     match row {
-        InboxRow::Thread(thread) => notification_row(state, backend, thread, away, at).into_any(),
+        InboxRow::Thread(thread) => {
+            notification_row(state, backend, thread, away, at, agents).into_any()
+        }
         InboxRow::Local { activity, item } => {
-            local_row(state, backend, on_open, item, activity).into_any()
+            local_row(state, backend, on_open, item, activity, agents).into_any()
         }
     }
 }
@@ -304,6 +317,7 @@ fn local_row(
     on_open: OpenItem,
     item: Item,
     activity: ItemActivity,
+    agents: nav_row::AgentActivity,
 ) -> impl IntoView {
     let hovered = RwSignal::new(false);
     let unread = activity.is_unread();
@@ -311,7 +325,7 @@ fn local_row(
     let menu_item = item.clone();
     let menu_backend = backend.clone();
     let content = Stack::horizontal((
-        nav_row::glyph_box(crate::ui::items::glyph(&item)),
+        crate::ui::items::glyph(&item, agents),
         nav_row::lines(
             nav_row::title_label(item.title().to_string(), false, move || unread),
             local_trailing(state, hovered, backend, item.clone(), unread, activity.at)
@@ -425,6 +439,7 @@ fn notification_row(
     thread: Thread,
     away: bool,
     at: Timestamp,
+    agents: nav_row::AgentActivity,
 ) -> impl IntoView {
     let hovered = RwSignal::new(false);
     let unread = thread.unread;
@@ -438,7 +453,7 @@ fn notification_row(
     let action_backend = backend.clone();
 
     let content = Stack::horizontal((
-        nav_row::glyph_box(notification_glyph(&thread)),
+        notification_glyph(&thread, agents),
         nav_row::lines(
             nav_row::title_label(title, false, move || unread),
             notification_trailing(state, hovered, action_backend, action_thread, away, at)
@@ -824,7 +839,7 @@ pub(crate) fn web_url_by_key(state: AppState) -> Option<String> {
 /// issue in the state a look found it in, and open until one has, since
 /// that is what most of an inbox is; a workflow run by the verdict its
 /// title announces; and a muted mark for the rest.
-fn notification_glyph(thread: &Thread) -> impl IntoView {
+fn notification_glyph(thread: &Thread, agents: nav_row::AgentActivity) -> impl IntoView {
     let (glyph, color): (_, fn() -> floem::peniko::Color) = match &thread.subject.kind {
         SubjectKind::PullRequest | SubjectKind::Issue => {
             let open = if thread.subject.kind == SubjectKind::PullRequest {
@@ -836,7 +851,8 @@ fn notification_glyph(thread: &Thread) -> impl IntoView {
                 .subject_snapshot
                 .as_ref()
                 .map_or(open, |snapshot| snapshot.state);
-            return state_glyph(state, move || icons::state_color(state)).into_any();
+            let active = agents.subject(&thread.repository.key, thread.subject_identity());
+            return nav_row::item_glyph(Some(state), false, active).into_any();
         }
         SubjectKind::CheckSuite => match thread.check_verdict {
             Some(CheckRunState::Failure) => (SidebarIcon::Close, theme::closed),
@@ -850,7 +866,7 @@ fn notification_glyph(thread: &Thread) -> impl IntoView {
         SubjectKind::Release => (SidebarIcon::Bookmark, theme::nav_muted),
         SubjectKind::Other(_) => (SidebarIcon::Comment, theme::nav_muted),
     };
-    sidebar_glyph(glyph, color).into_any()
+    nav_row::glyph_box(sidebar_glyph(glyph, color)).into_any()
 }
 
 /// Who acted last on the subject, the repository, the number, and on a

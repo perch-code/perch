@@ -147,6 +147,11 @@ pub const REFRESH_PATHS: [&str; 2] = ["M13.2 8 a5.2 5.2 0 1 1 -1.6 -3.7", "M13.4
 /// How wide Refresh's strokes are in that box.
 pub const REFRESH_STROKE: f64 = 1.2;
 
+/// The outlined sparkle in the Agents glyph, centred on (7, 9.2).
+pub const AGENT_SPARKLE: &str = "M7 4.2 C7.5 7.3 8.9 8.7 12 9.2 C8.9 9.7 7.5 11.1 7 14.2 \
+     C6.5 11.1 5.1 9.7 2 9.2 C5.1 8.7 6.5 7.3 7 4.2 Z";
+pub const AGENT_STROKE: f64 = 1.1;
+
 /// Sidebar glyphs. Drawn at 16px, tinted by the caller's colour.
 pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
     let c = hex(color);
@@ -445,12 +450,9 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
             r#"<path d="M5.5 4 H10.5 A1.5 1.5 0 0 1 12 5.5 V10.5 A1.5 1.5 0 0 1 10.5 12 H5.5
                        A1.5 1.5 0 0 1 4 10.5 V5.5 A1.5 1.5 0 0 1 5.5 4 Z" fill="{c}"/>"#
         ),
-        // Two four-point sparkles, the mark AI features go by everywhere:
-        // a large outlined one and a small solid one off its shoulder.
         SidebarIcon::Agents => format!(
-            r#"<path d="M7 4.2 C7.5 7.3 8.9 8.7 12 9.2 C8.9 9.7 7.5 11.1 7 14.2
-                       C6.5 11.1 5.1 9.7 2 9.2 C5.1 8.7 6.5 7.3 7 4.2 Z" fill="none"
-                     stroke="{c}" stroke-width="1.1" stroke-linejoin="round"/>
+            r#"<path d="{AGENT_SPARKLE}" fill="none" stroke="{c}" stroke-width="{AGENT_STROKE}"
+                     stroke-linejoin="round"/>
                <path d="M12.2 1.6 C12.4 3 13 3.6 14.4 3.8 C13 4 12.4 4.6 12.2 6
                        C12 4.6 11.4 4 10 3.8 C11.4 3.6 12 3 12.2 1.6 Z" fill="{c}"/>"#
         ),

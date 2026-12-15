@@ -191,6 +191,13 @@ impl Drawing {
         })
     }
 
+    pub(crate) fn as_svg(&self) -> RendererSvg<'_> {
+        RendererSvg {
+            tree: &self.tree,
+            hash: &self.hash,
+        }
+    }
+
     /// The size the SVG says it is, in its own units.
     pub fn size(&self) -> Size {
         let size = self.tree.size();
@@ -586,14 +593,7 @@ impl View for Drawn {
         // Clipped to its canvas: what an SVG draws outside its own bounds
         // would otherwise land on the side beside it.
         cx.clip(&rect);
-        cx.draw_svg(
-            RendererSvg {
-                tree: &self.drawing.tree,
-                hash: &self.drawing.hash,
-            },
-            rect,
-            None::<&Brush>,
-        );
+        cx.draw_svg(self.drawing.as_svg(), rect, None::<&Brush>);
         cx.clear_clip();
         if self.painted != rect.size() {
             self.painted = rect.size();

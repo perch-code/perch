@@ -19,7 +19,7 @@ use floem::views::{dyn_container, Container, Decorators, Empty, Stack, TextInput
 use perch_core::{Item, ItemSubject, SubjectState};
 
 use crate::backend::{Backend, LossPrompt};
-use crate::icons::{self, SidebarIcon};
+use crate::icons::SidebarIcon;
 use crate::review::timeline::count_of;
 use crate::state::AppState;
 use crate::theme;
@@ -27,7 +27,7 @@ use crate::ui::menu::{Menu, MenuExt, Shortcut};
 use crate::ui::nav_row;
 use crate::ui::widgets::{
     confirmation, copy_to_clipboard, icon_button, open_in_browser, open_in_terminal,
-    reveal_in_file_manager, sidebar_glyph, state_glyph,
+    reveal_in_file_manager,
 };
 
 /// Opening an item. Shared by every row.
@@ -45,6 +45,7 @@ pub fn item_row(
     backend: Rc<Backend>,
     item: Item,
     on_open: OpenItem,
+    agents: nav_row::AgentActivity,
 ) -> impl IntoView {
     let hover_id = item.id.clone();
     let leave_id = item.id.clone();
@@ -88,7 +89,7 @@ pub fn item_row(
     )
     .style(|s| s.width_full().min_width(0.0));
     let content = Stack::horizontal((
-        nav_row::glyph_box(glyph(&item)),
+        glyph(&item, agents),
         nav_row::lines(
             title,
             row_trailing(state, actions_backend, row_item, unread)
@@ -251,27 +252,8 @@ fn read_threads(state: AppState, item: &Item) -> Vec<String> {
     })
 }
 
-pub(crate) fn glyph(item: &Item) -> impl IntoView {
-    let state = state_of(item);
-    let muted = item.is_archived();
-    match state {
-        Some(state) => state_glyph(state, move || {
-            if muted {
-                theme::nav_subtle()
-            } else {
-                icons::state_color(state)
-            }
-        })
-        .into_any(),
-        None => {
-            let color = if muted {
-                theme::nav_subtle
-            } else {
-                theme::nav_muted
-            };
-            sidebar_glyph(SidebarIcon::Branch, color).into_any()
-        }
-    }
+pub(crate) fn glyph(item: &Item, agents: nav_row::AgentActivity) -> impl IntoView {
+    nav_row::item_glyph(state_of(item), item.is_archived(), agents.item(&item.id))
 }
 
 /// The faces the byline stacks: who acted last on the pull request or
