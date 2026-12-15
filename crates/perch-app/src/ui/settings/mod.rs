@@ -538,6 +538,14 @@ fn found_title(section: Section, group: &str) -> String {
     format!("{} · {group}", section.label())
 }
 
+/// Turn Settings to `section`, out of any search, as its row in the
+/// list does: for what opens Settings on a section, whether or not it is
+/// open already.
+pub fn show_section(state: AppState, section: Section) {
+    state.settings.query.set(String::new());
+    state.settings.section.set(section);
+}
+
 /// Open the page with the keyboard in its search box, on the section it
 /// was left on. `opener` gets the keyboard back when it shuts.
 ///

@@ -1199,7 +1199,7 @@ pub fn show_settings_at(section: Option<crate::ui::settings::Section>) {
     match focused_state() {
         Some(state) => {
             if let Some(section) = section {
-                state.settings.section.set(section);
+                crate::ui::settings::show_section(state, section);
             }
             crate::ui::settings::show(state, None);
         }
@@ -1322,9 +1322,8 @@ pub struct Focused {
     pub state: AppState,
     pub review: ReviewState,
     pub backend: Rc<Backend>,
-    /// A view in the window, for an event to be sent to it by, and the
-    /// window to be found by.
-    pub view: floem::ViewId,
+    /// The root of the window's views, whose handlers hear its keys.
+    pub root: floem::ViewId,
 }
 
 /// The window that last had the keyboard, or the first one open; none
@@ -1334,16 +1333,16 @@ pub fn focused_window() -> Option<Focused> {
     let app = app()?;
     let focused = app.focused.get();
     let windows = app.windows.borrow();
-    windows
+    let w = windows
         .iter()
         .find(|w| Some(w.raise) == focused)
-        .or(windows.first())
-        .map(|w| Focused {
-            state: w.state,
-            review: w.review,
-            backend: w.backend.clone(),
-            view: w.raise,
-        })
+        .or(windows.first())?;
+    Some(Focused {
+        state: w.state,
+        review: w.review,
+        backend: w.backend.clone(),
+        root: w.state.root.get_untracked()?,
+    })
 }
 
 /// The window that last had the keyboard: the one the pointer is in.

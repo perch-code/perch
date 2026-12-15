@@ -11,8 +11,11 @@
 //! Window, Open… and Settings… hold a key from the keymap, which the menu
 //! hears before any window does, so that they work with none open; New
 //! Window and Open… hold theirs on hidden items of Perch's menu. The
-//! window hears their other keys. While a shortcut in Settings waits for
-//! keys the menu holds none, so the key pressed reaches it.
+//! window hears their other keys. Window's Minimize and full screen hold
+//! the keys macOS gives them, but for one the keymap gives an action, and
+//! the items AppKit adds to the others, Emoji & Symbols say, hold theirs.
+//! While a shortcut in Settings waits for keys the menus hold none, so
+//! the key pressed reaches it.
 
 use std::cell::Cell;
 
@@ -179,12 +182,28 @@ mod mac {
     /// of what the item runs, plus one.
     const OURS: NSInteger = 1 << 40;
 
+    /// What marks the items of Perch's kept from one build of their menu
+    /// to the next: View's Enter Full Screen and the line over it, after
+    /// what AppKit puts before them.
+    const KEPT: NSInteger = 1 << 41;
+
+    /// The modifiers a menu's key is told apart by, as AppKit compares
+    /// them.
+    const CHORD: NSEventModifierFlags = NSEventModifierFlags::Command
+        .union(NSEventModifierFlags::Option)
+        .union(NSEventModifierFlags::Control)
+        .union(NSEventModifierFlags::Shift)
+        .union(NSEventModifierFlags::Function);
+
     /// What the items of a menu run, by place.
     type Picks = Vec<Rc<dyn Fn()>>;
 
     thread_local! {
         /// The items that hold a key, for the keymap to set again.
         static KEYED: RefCell<Vec<(Action, Retained<NSMenuItem>)>> = const { RefCell::new(Vec::new()) };
+        /// Window's items that hold the key macOS apps give them,
+        /// Minimize's and full screen's, and the key.
+        static MACOS_KEYED: RefCell<Vec<(Shortcut, Retained<NSMenuItem>)>> = const { RefCell::new(Vec::new()) };
         /// The menu bar's menus that are built as they open.
         static MENUS: RefCell<Vec<(Title, Retained<NSMenu>)>> = const { RefCell::new(Vec::new()) };
         /// What each of those menus' items run, as it was last built.
@@ -208,16 +227,130 @@ mod mac {
                 item.setKeyEquivalentModifierMask(mask);
             }
         });
+        // Window's hold theirs but for a key the keymap gives an action,
+        // which the window runs, and while a shortcut waits for keys.
+        let _ = MACOS_KEYED.try_with(|keyed| {
+            for (key, item) in keyed.borrow().iter() {
+                let held = (!letting_through() && !bound(*key))
+                    .then(|| super::key_equivalent(key.code))
+                    .flatten();
+                let (equivalent, mask) = match held {
+                    Some(equivalent) => (equivalent, super::mask(key.modifiers)),
+                    None => (String::new(), NSEventModifierFlags::empty()),
+                };
+                item.setKeyEquivalent(&NSString::from_str(&equivalent));
+                item.setKeyEquivalentModifierMask(mask);
+            }
+        });
+    }
+
+    /// Whether a shortcut in Settings waits for keys, which the menus
+    /// leave to it.
+    fn letting_through() -> bool {
+        super::LETTING_THROUGH.try_with(Cell::get).unwrap_or(0) > 0
+    }
+
+    /// Whether the keymap gives `key` to an action.
+    fn bound(key: Shortcut) -> bool {
+        let keymap = crate::keymap::current();
+        Action::ALL
+            .iter()
+            .any(|action| keymap.keys(*action).contains(&key))
+    }
+
+    /// A menu's key, `equivalent` with `mask`, in the form keys are
+    /// compared in: lower case, with Shift for upper case, and without
+    /// Function for a function key's character, which always has it.
+    fn chord(equivalent: &str, mask: NSEventModifierFlags) -> (String, NSEventModifierFlags) {
+        let mut mask = mask & CHORD;
+        if equivalent.chars().any(char::is_uppercase) {
+            mask |= NSEventModifierFlags::Shift;
+        }
+        if equivalent
+            .chars()
+            .any(|c| ('\u{F700}'..='\u{F8FF}').contains(&c))
+        {
+            mask.remove(NSEventModifierFlags::Function);
+        }
+        (equivalent.to_lowercase(), mask)
+    }
+
+    /// The item AppKit added to `menu` whose key `event` is, Emoji &
+    /// Symbols' in Edit say, for the menu to hold it as AppKit would: one
+    /// with Command, Control or Function, as other keys type. None while
+    /// a shortcut waits for keys, and none for a key the keymap gives an
+    /// action, which the window hears.
+    fn claimed(menu: &NSMenu, event: &NSEvent) -> Option<Retained<NSMenuItem>> {
+        if letting_through() {
+            return None;
+        }
+        let pressed = chord(
+            &event.charactersIgnoringModifiers()?.to_string(),
+            event.modifierFlags(),
+        );
+        let item = (0..menu.numberOfItems())
+            .filter_map(|n| menu.itemAtIndex(n))
+            .filter(|item| item.tag() & (OURS | KEPT) == 0 && !item.hasSubmenu())
+            .find(|item| {
+                let held = chord(
+                    &item.keyEquivalent().to_string(),
+                    item.keyEquivalentModifierMask(),
+                );
+                !held.0.is_empty()
+                    && held.1.intersects(
+                        NSEventModifierFlags::Command
+                            | NSEventModifierFlags::Control
+                            | NSEventModifierFlags::Function,
+                    )
+                    && held == pressed
+            })?;
+        let keymap = crate::keymap::current();
+        let given = Action::ALL.iter().any(|action| {
+            keymap.keys(*action).iter().any(|key| {
+                super::key_equivalent(key.code).is_some_and(|equivalent| {
+                    chord(&equivalent, super::mask(key.modifiers)) == pressed
+                })
+            })
+        });
+        (!given).then_some(item)
     }
 
     /// `SEL *`, where AppKit has a menu's delegate write the action of an
     /// item whose key was pressed.
     #[repr(transparent)]
-    struct ActionOut(#[allow(dead_code)] *mut Sel);
+    struct ActionOut(*mut Sel);
 
     // SAFETY: a pointer to a selector, as `SEL *` is.
     unsafe impl Encode for ActionOut {
         const ENCODING: Encoding = Encoding::Pointer(&Encoding::Sel);
+    }
+
+    /// Write where AppKit asks the target and action of `item`, the item
+    /// whose key was pressed, if there is one with an action.
+    ///
+    /// # Safety
+    ///
+    /// `target` and `action` are null or valid to write.
+    unsafe fn give(
+        item: Option<Retained<NSMenuItem>>,
+        target: *mut *mut AnyObject,
+        action: ActionOut,
+    ) -> bool {
+        let Some((sent, item)) = item.and_then(|item| Some((item.action()?, item))) else {
+            return false;
+        };
+        if !target.is_null() {
+            let to = item
+                .target()
+                .map_or(std::ptr::null_mut(), |to| Retained::as_ptr(&to).cast_mut());
+            // SAFETY: the caller's.
+            unsafe { *target = to };
+        }
+        if !action.0.is_null() {
+            // SAFETY: the caller's.
+            unsafe { *action.0 = sent };
+        }
+        true
     }
 
     define_class!(
@@ -248,18 +381,23 @@ mod mac {
         }
 
         impl Target {
-            /// Whether a key pressed is one of the menu's: never, as the
-            /// window hears the keys the menu shows. AppKit then neither
-            /// builds the menu to look nor takes the key from the window.
+            /// Whether a key pressed is one of the menu's: never one of
+            /// Perch's items', as the window hears the keys they show, so
+            /// AppKit neither builds the menu to look nor takes the key
+            /// from the window; but one of an item AppKit added, as
+            /// `claimed` says, whose target and action it is given.
             #[unsafe(method(menuHasKeyEquivalent:forEvent:target:action:))]
             fn menu_has_key_equivalent(
                 &self,
-                _menu: &NSMenu,
-                _event: &NSEvent,
-                _target: *mut *mut AnyObject,
-                _action: ActionOut,
+                menu: &NSMenu,
+                event: &NSEvent,
+                target: *mut *mut AnyObject,
+                action: ActionOut,
             ) -> bool {
-                false
+                // SAFETY: AppKit passes somewhere to write each, or null.
+                // A menu item's target is held elsewhere, as the item
+                // doesn't hold it.
+                unsafe { give(claimed(menu, event), target, action) }
             }
 
             /// An item of a menu `fill` built was picked: run what it
@@ -351,12 +489,13 @@ mod mac {
                 at = Some(n);
             }
         }
-        let at = at.unwrap_or_else(|| menu.numberOfItems());
+        // Perch's items lead the menu, before any AppKit adds.
+        let at = at.unwrap_or(0);
         let built = bar::menu(title, crate::windows::focused_window().as_ref());
         let mut picks = Vec::new();
-        let mut items = items(mtm, target, &built, index, &mut picks);
+        let items = items(mtm, target, &built, index, &mut picks);
         if title == Title::View {
-            items.extend(full_screen(mtm, index));
+            refresh_full_screen(mtm, menu);
         }
         for (n, item) in items.iter().enumerate() {
             menu.insertItem_atIndex(item, at + n as NSInteger);
@@ -466,27 +605,36 @@ mod mac {
         item
     }
 
-    /// Enter Full Screen at the foot of View, for the window with the
-    /// keyboard, or Exit Full Screen with it full screen. Its key is held
-    /// by a hidden twin in Window, as View's keys are the window's.
-    fn full_screen(mtm: MainThreadMarker, index: usize) -> [Retained<NSMenuItem>; 2] {
+    /// Enter Full Screen and the line over it, for the foot of View,
+    /// where they are kept. Its key is held by a hidden twin in Window,
+    /// as View's keys are the window's.
+    fn full_screen(mtm: MainThreadMarker) -> [Retained<NSMenuItem>; 2] {
+        let item = full_screen_item(mtm, ns_string!("Enter Full Screen"));
+        item.setTag(KEPT);
+        let separator = NSMenuItem::separatorItem(mtm);
+        separator.setTag(KEPT);
+        [separator, item]
+    }
+
+    /// View's Enter Full Screen for the window with the keyboard: Exit
+    /// Full Screen with it full screen, and greyed with none.
+    fn refresh_full_screen(mtm: MainThreadMarker, view: &NSMenu) {
+        let Some(item) = (0..view.numberOfItems())
+            .filter_map(|n| view.itemAtIndex(n))
+            .find(|item| item.tag() == KEPT && !item.isSeparatorItem())
+        else {
+            return;
+        };
         let window = NSApplication::sharedApplication(mtm).keyWindow();
         let full = window
             .as_ref()
             .is_some_and(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen));
-        let item = full_screen_item(
-            mtm,
-            if full {
-                ns_string!("Exit Full Screen")
-            } else {
-                ns_string!("Enter Full Screen")
-            },
-        );
+        item.setTitle(if full {
+            ns_string!("Exit Full Screen")
+        } else {
+            ns_string!("Enter Full Screen")
+        });
         item.setEnabled(window.is_some());
-        item.setTag(tag(index, None));
-        let separator = NSMenuItem::separatorItem(mtm);
-        separator.setTag(tag(index, None));
-        [separator, item]
     }
 
     /// An item for the window with the keyboard to go full screen or
@@ -516,32 +664,34 @@ mod mac {
     }
 
     /// Window: Minimize, Zoom and Bring All to Front, to which AppKit adds
-    /// its own and the windows open.
+    /// its own and the windows open. Minimize and a hidden twin of View's
+    /// Enter Full Screen hold their keys as `take_up_keys` gives them.
     fn window_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         let menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Window"));
-        let item = |label: &NSString, action: Sel, key: &NSString| unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), label, Some(action), key)
+        let item = |label: &NSString, action: Sel| unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                label,
+                Some(action),
+                ns_string!(""),
+            )
         };
-        menu.addItem(&item(
-            ns_string!("Minimize"),
-            sel!(performMiniaturize:),
-            ns_string!("m"),
-        ));
-        menu.addItem(&item(
-            ns_string!("Zoom"),
-            sel!(performZoom:),
-            ns_string!(""),
-        ));
-        menu.addItem(&hidden(full_screen_item(
-            mtm,
-            ns_string!("Enter Full Screen"),
-        )));
+        let minimize = item(ns_string!("Minimize"), sel!(performMiniaturize:));
+        menu.addItem(&minimize);
+        menu.addItem(&item(ns_string!("Zoom"), sel!(performZoom:)));
+        let full_screen = hidden(full_screen_item(mtm, ns_string!("Enter Full Screen")));
+        menu.addItem(&full_screen);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item(
             ns_string!("Bring All to Front"),
             sel!(arrangeInFront:),
-            ns_string!(""),
         ));
+        MACOS_KEYED.with(|keyed| {
+            *keyed.borrow_mut() = [("super+m", minimize), ("ctrl+super+f", full_screen)]
+                .into_iter()
+                .filter_map(|(key, item)| Some((Shortcut::parse(key)?, item)))
+                .collect();
+        });
         menu
     }
 
@@ -557,7 +707,10 @@ mod mac {
             return;
         };
         let target: Retained<Target> = unsafe { msg_send![super(mtm.alloc().set_ivars(())), init] };
-        WAKE.set(Some(ExtSendTrigger::new()));
+        // Of no window's views, as they go with their window.
+        WAKE.set(Some(
+            floem::reactive::Scope::new().enter(ExtSendTrigger::new),
+        ));
 
         // About and Check for Updates…, a separator, Settings… and a
         // separator, then Services and a separator of its own before
@@ -617,6 +770,11 @@ mod mac {
         MENUS.with(|menus| *menus.borrow_mut() = built.clone());
         for (title, menu) in &built {
             fill(&target, menu, *title);
+            if *title == Title::View {
+                for item in full_screen(mtm) {
+                    menu.addItem(&item);
+                }
+            }
         }
 
         KEYED.with(|keyed| {

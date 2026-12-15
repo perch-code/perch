@@ -455,6 +455,40 @@ fn focus(editor: &Editor) {
     }
 }
 
+thread_local! {
+    /// The box being written in, with the keyboard: the view it is in,
+    /// and its tabs.
+    static WRITING: std::cell::RefCell<Option<(floem::ViewId, Tabs)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What the box being written in with the keyboard in a window can do,
+/// for the menu bar's Format menu to offer.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Writing {
+    /// Showing Preview, where the styles do nothing.
+    pub previewing: bool,
+    /// With lines a suggestion would change.
+    pub suggests: bool,
+}
+
+/// The box being written in with the keyboard in `window`: none with the
+/// keyboard anywhere else, as a box with no bar of styles.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn writing_in(window: floem::window::WindowId) -> Option<Writing> {
+    let tabs = WRITING.with_borrow(|writing| {
+        writing
+            .as_ref()
+            .filter(|(id, _)| id.is_valid() && id.window_id() == Some(window))
+            .map(|(_, tabs)| tabs.clone())
+    })?;
+    Some(Writing {
+        previewing: tabs.previewing.get_untracked(),
+        suggests: tabs.original_now().is_some(),
+    })
+}
+
 /// Write and Preview over one box: whether it is previewing, and the
 /// editor its styles go into.
 ///
@@ -598,6 +632,35 @@ impl Tabs {
             })
             .style(move |s| s.width_full().apply_if(previewing.get(), |s| s.hide()));
         let write_id = floem::View::id(&write);
+        // Which box has the keyboard, caught on the way down as a text
+        // box stops its focus events.
+        let tabs = self.clone();
+        let write = write
+            .on_event_with_config(
+                floem::event::listener::FocusGained,
+                floem::context::EventCallbackConfig {
+                    phases: floem::context::Phases::CAPTURE_AND_TARGET,
+                },
+                move |_, _| {
+                    WRITING.set(Some((write_id, tabs.clone())));
+                    floem::event::EventPropagation::Continue
+                },
+            )
+            .on_event_with_config(
+                floem::event::listener::FocusLost,
+                floem::context::EventCallbackConfig {
+                    phases: floem::context::Phases::CAPTURE_AND_TARGET,
+                },
+                move |_, _| {
+                    let _ = WRITING.try_with(|writing| {
+                        let mut writing = writing.borrow_mut();
+                        if writing.as_ref().is_some_and(|(id, _)| *id == write_id) {
+                            *writing = None;
+                        }
+                    });
+                    floem::event::EventPropagation::Continue
+                },
+            );
         let editor = self.editor.clone();
         let original = self.original.clone();
         Stack::vertical((

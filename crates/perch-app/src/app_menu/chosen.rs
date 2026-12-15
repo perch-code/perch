@@ -1,9 +1,9 @@
 //! How an item in the menu bar does what its key does. It sends the
-//! window a press no keyboard makes, naming the item's command, to
-//! whatever has the keyboard, down from the window and back up as floem
-//! sends a key. A handler asking whether a key is an action's
-//! (`keymap::pressed`) hears that press as the command's action: so the
-//! item runs where the key would and does what the key would there,
+//! window a press no keyboard makes, naming the item's command: to the
+//! root of the window's views for one of the window's actions, or to
+//! whatever has the keyboard for one of a box's own. A handler asking
+//! whether a key is an action's (`keymap::pressed`) hears that press as
+//! the command's action: so the item does what the key would there,
 //! whatever keys the action has now, or none, and what each action does
 //! stays said in one place, the handlers.
 
@@ -47,33 +47,52 @@ fn press() -> KeyboardEvent {
     }
 }
 
-/// Have the window `view` is in do `command`, at its next update.
+/// Where a command's press goes.
 #[cfg(any(target_os = "macos", test))]
-pub fn send(view: floem::ViewId, command: Command) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum To {
+    /// The root of the window's views, whose handlers hear the window's
+    /// keys: there wherever the keyboard is, past a box that keeps every
+    /// key it is sent, as the code editor does, and past a menu laid
+    /// over the window with the keyboard in it.
+    Root,
+    /// Whatever has the keyboard, down from the window and back up, as a
+    /// key goes: for a box's own commands, as the styles of the one being
+    /// written in.
+    Keyboard,
+}
+
+/// Have the window whose views `root` is the root of do `command`, at
+/// its next update.
+#[cfg(any(target_os = "macos", test))]
+pub fn send(root: floem::ViewId, command: Command, to: To) {
     SENT.set(Some((command, Instant::now())));
-    route(view, press());
-}
-
-/// Press `key`, writing `character`, in the window `view` is in, as the
-/// keyboard would: for Cut, Copy, Paste and the rest of the Edit menu,
-/// which are the box with the keyboard's own keys.
-#[cfg(any(target_os = "macos", test))]
-pub fn send_key(view: floem::ViewId, key: crate::ui::menu::Shortcut, character: &str) {
-    route(
-        view,
-        KeyboardEvent {
-            key: Key::Character(character.into()),
-            code: key.code,
-            modifiers: key.modifiers,
-            ..press()
+    let route = match to {
+        To::Root => floem::event::RouteKind::Directed {
+            target: root.into(),
+            phases: floem::context::Phases::STANDARD,
         },
-    );
+        To::Keyboard => floem::event::RouteKind::Focused {
+            phases: floem::context::Phases::STANDARD,
+        },
+    };
+    root.route_event(floem::event::Event::Key(press()), route);
 }
 
+/// Press `key`, writing `character`, in the window whose views `root`
+/// is the root of, as the keyboard would: for Cut, Copy, Paste and the
+/// rest of the Edit menu, which are the box with the keyboard's own
+/// keys.
 #[cfg(any(target_os = "macos", test))]
-fn route(view: floem::ViewId, key: KeyboardEvent) {
-    view.route_event(
-        floem::event::Event::Key(key),
+pub fn send_key(root: floem::ViewId, key: crate::ui::menu::Shortcut, character: &str) {
+    let press = KeyboardEvent {
+        key: Key::Character(character.into()),
+        code: key.code,
+        modifiers: key.modifiers,
+        ..press()
+    };
+    root.route_event(
+        floem::event::Event::Key(press),
         floem::event::RouteKind::Focused {
             phases: floem::context::Phases::STANDARD,
         },

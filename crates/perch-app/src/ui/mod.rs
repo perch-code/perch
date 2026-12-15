@@ -423,8 +423,8 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     // last one, would leave the next `j` doing nothing. So with nobody
     // holding the keyboard, or the view that held it gone, the window has
     // it, unless a box has taken it meanwhile.
-    let keyboard: Rc<Cell<Option<floem::ViewId>>> = Rc::default();
-    let (gained, lost, gone) = (keyboard.clone(), keyboard.clone(), keyboard);
+    let keyboard = state.keyboard;
+    state.root.set(Some(root_id));
     // Nobody was found holding the keyboard at the last layout. The window
     // takes it at the next, by when a view that asked for it in the same
     // layout, as a box made with the window does, has it.
@@ -435,17 +435,17 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
         // window's size, after every layout; written only when it changes,
         // and a change restyles the drawer within the same update.
         .on_event_cont(el::UpdatePhaseLayout, move |cx, _| {
-            if gone.get().is_none_or(|id| !id.is_valid()) {
+            if keyboard.get_untracked().is_none_or(|id| !id.is_valid()) {
                 // A menu or a picker is laid over the window rather than
                 // in it, so its view with the keyboard is found by looking,
                 // not heard of on the way down.
                 match focused_descendant(cx, root_id.root()) {
                     Some(holder) => {
-                        gone.set(Some(holder));
+                        keyboard.set(Some(holder));
                         unheld.set(false);
                     }
                     None if unheld.get() => {
-                        gone.set(Some(root_id));
+                        keyboard.set(Some(root_id));
                         unheld.set(false);
                         root_id.request_focus();
                     }
@@ -479,7 +479,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 phases: floem::context::Phases::CAPTURE_AND_TARGET,
             },
             move |cx, _| {
-                gained.set(focus_target(cx));
+                keyboard.set(focus_target(cx));
                 EventPropagation::Continue
             },
         )
@@ -493,8 +493,8 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
                 if !cx.window_state.is_focus_within(root_id) {
                     hide_shortcuts();
                 }
-                if lost.get() == focus_target(cx) {
-                    lost.set(None);
+                if keyboard.get_untracked() == focus_target(cx) {
+                    keyboard.set(None);
                     // Looked at again after the next layout, by when a
                     // view the keyboard went on to has said so.
                     root_id.request_layout();
@@ -1454,9 +1454,12 @@ fn typing_key(
 /// `tinted editor`. Told apart by floem's names for its views, as every
 /// form, composer and reply box is one of the two.
 fn text_box_focused(cx: &floem::context::EventCx<'_>, root: floem::ViewId) -> bool {
-    let Some(focused) = focused_descendant(cx, root) else {
-        return false;
-    };
+    focused_descendant(cx, root).is_some_and(is_text_box)
+}
+
+/// Whether `focused`, with the keyboard, is a box that takes typing, as
+/// `text_box_focused` tells.
+pub(crate) fn is_text_box(focused: floem::ViewId) -> bool {
     let name = focused.debug_name();
     if name.contains("TextInput") {
         return true;
@@ -1599,7 +1602,7 @@ fn code_line(text: &'static str) -> impl IntoView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use floem::headless::{HeadlessHarness, TestRoot};
 
@@ -2097,7 +2100,7 @@ mod tests {
     }
 
     /// The same, on `backend`.
-    fn window_with_a_file_open_on(
+    pub(crate) fn window_with_a_file_open_on(
         backend: Rc<Backend>,
     ) -> (HeadlessHarness, AppState, ReviewState) {
         use crate::review::model::{ItemTab, Phase};

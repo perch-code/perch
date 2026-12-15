@@ -588,6 +588,13 @@ pub struct AppState {
     pub added_repo: RwSignal<Option<perch_core::RepoKey>>,
     /// The sidebar's search box, so Cmd-1 can focus it.
     pub search_box: RwSignal<Option<floem::ViewId>>,
+    /// The root of the window's views, whose handlers hear the window's
+    /// keys: for the menu bar to send it an action.
+    pub root: RwSignal<Option<floem::ViewId>>,
+    /// The view with the keyboard, as the root last heard, an overlay's
+    /// too: for the window to have the keyboard back once it has gone,
+    /// and for the menu bar to know what is being typed in.
+    pub keyboard: RwSignal<Option<floem::ViewId>>,
     /// Cmd-1 was pressed with the drawer shut. The box does not exist
     /// until the drawer has been rebuilt, so it takes the keyboard when
     /// it is made and clears this.
@@ -749,6 +756,8 @@ impl AppState {
             new_work: crate::ui::new_work::NewWorkState::new(),
             added_repo: RwSignal::new(None),
             search_box: RwSignal::new(None),
+            root: RwSignal::new(None),
+            keyboard: RwSignal::new(None),
             focus_search: RwSignal::new(false),
             item_query: RwSignal::new(String::new()),
             pending_meta: RwSignal::new(None),

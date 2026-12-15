@@ -31,7 +31,8 @@ use crate::ui::widgets::{clickable, sidebar_glyph};
 pub struct Search {
     pub focused: RwSignal<bool>,
     pub query: RwSignal<String>,
-    options: RwSignal<SearchOptions>,
+    /// Match Case and the rest, as its own box has them.
+    pub(crate) options: RwSignal<SearchOptions>,
     text_box: RwSignal<Option<floem::ViewId>>,
     wants_focus: RwSignal<bool>,
     token: RwSignal<u64>,

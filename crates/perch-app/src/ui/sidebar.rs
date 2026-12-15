@@ -386,10 +386,7 @@ pub(crate) fn environment_menu(state: AppState, opener: Option<floem::ViewId>) -
     }
     menu.separator().item("Connect to SSH host…", |item| {
         item.action(move || {
-            state
-                .settings
-                .section
-                .set(crate::ui::settings::Section::Environment);
+            crate::ui::settings::show_section(state, crate::ui::settings::Section::Environment);
             crate::ui::settings::show(state, opener);
         })
     })

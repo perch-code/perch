@@ -17,14 +17,14 @@ use perch_core::config::{Appearance, Theme};
 use perch_core::Setting;
 
 use crate::items::SidebarTab;
-use crate::keymap::Action;
+use crate::keymap::{Action, Context};
 use crate::review::find::Pane;
 use crate::review::model::{ItemTab, Layout};
 use crate::ui::menu::{Menu, Row, Shortcut};
 use crate::ui::settings::{Page, Section};
 use crate::windows::Focused;
 
-use super::chosen::{self, Command};
+use super::chosen::{self, Command, To};
 
 /// The Field Guide, for Help.
 const GUIDE_URL: &str = "https://perch.chat/guide/";
@@ -90,14 +90,35 @@ fn shows_item(w: &Focused) -> bool {
     free(w) && w.review.is_open() && !w.state.new_work.open.get_untracked()
 }
 
+/// Whether a shortcut in Settings waits for keys: whatever is pressed is
+/// the shortcut's, a press from the menu too.
+fn recording(w: &Focused) -> bool {
+    w.state.settings.capturing.with_untracked(Option::is_some)
+}
+
+/// Whether Cmd-W closes something: not under Open…, Go to File or Start
+/// Work's confirmation, which keep the window's keys, nor while a
+/// shortcut waits for keys.
+fn closable(w: &Focused) -> bool {
+    !recording(w)
+        && !w.state.open_box.open.get_untracked()
+        && !w.review.go_to.open.get_untracked()
+        && w.state.start_work_confirm.with_untracked(Option::is_none)
+}
+
 /// Whether a box is being typed in, which keeps the code's keys and the
-/// item's single letters from the window.
+/// item's single letters from the window: one the window marks as typed
+/// in, or any other one-line box or editor but the code's.
 fn typing(w: &Focused) -> bool {
     w.state.search_focused.get_untracked()
         || w.review.composer_focused.get_untracked()
         || w.review.review_open.get_untracked()
         || w.review.find_focused.get_untracked()
         || w.review.search.focused.get_untracked()
+        || w.state
+            .keyboard
+            .get_untracked()
+            .is_some_and(crate::ui::is_text_box)
 }
 
 /// Whether the window shows an item's Code, with the keyboard on it.
@@ -136,7 +157,7 @@ fn send_row(
     can: bool,
     checked: Option<bool>,
 ) -> Menu {
-    let view = window.filter(|_| can).map(|w| w.view);
+    let to = window.filter(|_| can).map(|w| (w.root, route(w, command)));
     menu.item(label, move |item| {
         let item = match command {
             Command::Action(action) => item.accelerator_for(action),
@@ -146,11 +167,27 @@ fn send_row(
             Some(checked) => item.checked(checked),
             None => item,
         };
-        match view {
-            Some(view) => item.action(move || chosen::send(view, command)),
+        match to {
+            Some((root, to)) => item.action(move || chosen::send(root, command, to)),
             None => item.enabled(false),
         }
     })
+}
+
+/// Where `command`'s press goes: a box's own command to the box with the
+/// keyboard, the window's to its root, wherever the keyboard is.
+fn route(w: &Focused, command: Command) -> To {
+    match command {
+        Command::Heading => To::Keyboard,
+        Command::Action(action) if action.context() == Context::Composer => To::Keyboard,
+        // Find in Files' box has Match Case and the rest of its own.
+        Command::Action(Action::FindMatchCase | Action::FindWholeWord | Action::FindRegex)
+            if w.review.search.focused.get_untracked() =>
+        {
+            To::Keyboard
+        }
+        Command::Action(_) => To::Root,
+    }
 }
 
 /// A row that runs `run`, greyed while it is none.
@@ -205,8 +242,14 @@ fn file(w: Option<&Focused>) -> Menu {
         None => menu.submenu("Environment", |sub| sub.enabled(false)),
     };
     menu = menu.separator().submenu("Open In", |_| open_in(w));
-    menu = act(menu.separator(), "Close", Action::Close, w, w.is_some());
-    let window = w.and_then(|w| w.view.window_id());
+    menu = act(
+        menu.separator(),
+        "Close",
+        Action::Close,
+        w,
+        w.is_some_and(closable),
+    );
+    let window = w.and_then(|w| w.root.window_id());
     run(
         menu,
         "Close Window",
@@ -260,7 +303,7 @@ const EDITS: [Option<(&str, &str, &str)>; 7] = [
 ];
 
 fn edit(w: Option<&Focused>) -> Menu {
-    let view = w.map(|w| w.view);
+    let view = w.filter(|w| !recording(w)).map(|w| w.root);
     let mut menu = Menu::new();
     for edit in EDITS {
         let Some((label, keys, character)) = edit else {
@@ -306,11 +349,16 @@ fn edit(w: Option<&Focused>) -> Menu {
         .submenu("Format", |_| format(w))
 }
 
-/// Where Find looks in the window: the open file's code, or
-/// Conversation's page. None where the window's find keys would do
-/// nothing, as with a box being typed in.
-fn find_pane(w: &Focused) -> Option<Pane> {
-    if !shows_item(w) || typing(w) {
+/// Where the window's find keys look: the open file's code, or
+/// Conversation's page. None where they would do nothing, as with a box
+/// other than a find bar being typed in; Find in Files' box keeps the
+/// rest of them, but not Find itself (`find`).
+fn find_pane(w: &Focused, find: bool) -> Option<Pane> {
+    let typing = w.state.search_focused.get_untracked()
+        || (w.review.search.focused.get_untracked() && !find)
+        || w.review.composer_focused.get_untracked()
+        || w.review.review_open.get_untracked();
+    if !shows_item(w) || typing {
         return None;
     }
     match w.review.tab.get_untracked() {
@@ -321,14 +369,25 @@ fn find_pane(w: &Focused) -> Option<Pane> {
 }
 
 fn find(w: Option<&Focused>) -> Menu {
-    let pane = w.and_then(find_pane);
+    let pane = w.and_then(|w| find_pane(w, false));
     let bar_up = match (w, pane) {
         (Some(w), Some(Pane::Code)) => w.review.find_open.get_untracked(),
         (Some(w), Some(Pane::Conversation)) => w.review.conversation_find_open.get_untracked(),
         _ => false,
     };
-    let options = w.map(|w| w.review.find_options.get_untracked());
-    let mut menu = act(Menu::new(), "Find…", Action::Find, w, pane.is_some());
+    // Find in Files' box toggles its own, with the keyboard in it.
+    let in_files = w.filter(|w| shows_item(w) && w.review.search.focused.get_untracked());
+    let options = match in_files {
+        Some(w) => Some(w.review.search.options.get_untracked()),
+        None => w.map(|w| w.review.find_options.get_untracked()),
+    };
+    let mut menu = act(
+        Menu::new(),
+        "Find…",
+        Action::Find,
+        w,
+        w.is_some_and(|w| find_pane(w, true).is_some()),
+    );
     menu = act(
         menu,
         "Find in Files…",
@@ -345,6 +404,7 @@ fn find(w: Option<&Focused>) -> Menu {
         pane.is_some(),
     );
     menu = menu.separator();
+    let toggles = bar_up || in_files.is_some();
     for (label, action, on) in [
         (
             "Match Case",
@@ -362,7 +422,7 @@ fn find(w: Option<&Focused>) -> Menu {
             options.is_some_and(|o| o.regex),
         ),
     ] {
-        menu = act_checked(menu, label, action, w, bar_up, Some(on));
+        menu = act_checked(menu, label, action, w, toggles, Some(on && toggles));
     }
     act(
         menu.separator(),
@@ -373,10 +433,16 @@ fn find(w: Option<&Focused>) -> Menu {
     )
 }
 
-/// The styles of the box being written in, as its bar has them.
+/// The styles of the box being written in, as its bar has them: only
+/// with the keyboard in a box with a bar of styles, and not while it
+/// shows Preview, where they do nothing.
 fn format(w: Option<&Focused>) -> Menu {
-    let can = w.is_some_and(free);
-    let mut menu = send_row(Menu::new(), "Heading", Command::Heading, w, can, None);
+    let writing = w
+        .filter(|w| free(w))
+        .and_then(|w| w.root.window_id())
+        .and_then(crate::review::markdown_toolbar::writing_in);
+    let styles = writing.is_some_and(|writing| !writing.previewing);
+    let mut menu = send_row(Menu::new(), "Heading", Command::Heading, w, styles, None);
     for row in [
         Some(("Bold", Action::Bold)),
         Some(("Italic", Action::Italic)),
@@ -387,16 +453,27 @@ fn format(w: Option<&Focused>) -> Menu {
         Some(("Numbered List", Action::NumberedList)),
         Some(("Unordered List", Action::BulletList)),
         Some(("Task List", Action::TaskList)),
-        None,
-        Some(("Suggest a Change", Action::Suggest)),
-        Some(("Show Preview", Action::TogglePreview)),
     ] {
         menu = match row {
-            Some((label, action)) => act(menu, label, action, w, can),
+            Some((label, action)) => act(menu, label, action, w, styles),
             None => menu.separator(),
         };
     }
-    menu
+    menu = act(
+        menu.separator(),
+        "Suggest a Change",
+        Action::Suggest,
+        w,
+        writing.is_some_and(|writing| writing.suggests && !writing.previewing),
+    );
+    act_checked(
+        menu,
+        "Show Preview",
+        Action::TogglePreview,
+        w,
+        writing.is_some(),
+        Some(writing.is_some_and(|writing| writing.previewing)),
+    )
 }
 
 fn view(w: Option<&Focused>) -> Menu {
@@ -568,9 +645,15 @@ fn go(w: Option<&Focused>) -> Menu {
         free && w.is_some_and(|w| w.review.history.with_untracked(|h| h.can_go_forward())),
     );
     menu = menu.separator();
-    menu = act(menu, "Next Item", Action::NextItem, w, free);
-    menu = act(menu, "Previous Item", Action::PreviousItem, w, free);
-    let tabs = w.is_some_and(|w| on_code(w) && w.review.tabs.with_untracked(|t| t.len() > 1));
+    // The sidebar's rows, while it shows them.
+    let rows = free && w.is_some_and(|w| w.state.sidebar_open.get_untracked());
+    menu = act(menu, "Next Item", Action::NextItem, w, rows);
+    menu = act(menu, "Previous Item", Action::PreviousItem, w, rows);
+    // The file tabs, from Conversation too, which goes to the first or
+    // the last.
+    let tabs = w.is_some_and(|w| {
+        shows_item(w) && w.review.has_files() && w.review.tabs.with_untracked(|t| !t.is_empty())
+    });
     menu = act(menu, "Next Tab", Action::NextTab, w, tabs);
     menu = act(menu, "Previous Tab", Action::PreviousTab, w, tabs);
     menu = menu.separator();
@@ -621,16 +704,21 @@ fn item(w: Option<&Focused>) -> Menu {
     let mut menu = act(Menu::new(), "Refresh", Action::Refresh, w, shown.is_some()).separator();
     let page_free = shown.is_some_and(|w| !typing(w));
     menu = act(menu, "Comment…", Action::Comment, w, page_free);
+    // Not over a composer already open, whose words it would throw away:
+    // the page's own box to ask in is hidden then too.
     menu = run(
         menu,
         "Ask About This…",
-        shown.cloned().map(|w| {
-            move || {
-                w.review.show_tab(ItemTab::Conversation);
-                w.review
-                    .ask_on_page(crate::review::threads::defaults(w.state));
-            }
-        }),
+        shown
+            .filter(|w| w.review.composer.with_untracked(Option::is_none))
+            .cloned()
+            .map(|w| {
+                move || {
+                    w.review.show_tab(ItemTab::Conversation);
+                    w.review
+                        .ask_on_page(crate::review::threads::defaults(w.state));
+                }
+            }),
     );
     menu = act(
         menu,
@@ -832,6 +920,7 @@ mod tests {
     use std::rc::Rc;
 
     use floem::headless::{HeadlessHarness, TestRoot};
+    use floem::reactive::SignalUpdate;
 
     use super::*;
     use crate::backend::Backend;
@@ -1022,9 +1111,37 @@ mod tests {
             state,
             review,
             backend,
-            view: harness.root_id(),
+            root: state.root.get_untracked().expect("no root"),
         };
         (harness, focused)
+    }
+
+    /// A window with a file of an item's open on Code, the keyboard not
+    /// yet in it.
+    fn window_with_a_file_open() -> (HeadlessHarness, Focused) {
+        let backend = Rc::new(Backend::detached());
+        let (harness, state, review) =
+            crate::ui::tests::window_with_a_file_open_on(backend.clone());
+        let focused = Focused {
+            state,
+            review,
+            backend,
+            root: state.root.get_untracked().expect("no root"),
+        };
+        (harness, focused)
+    }
+
+    /// Put the keyboard in the open file's code.
+    fn into_the_code(harness: &mut HeadlessHarness, w: &Focused) {
+        let doc = w.review.docs.get_untracked().expect("no file shown");
+        let code = doc.layout.head().content.expect("no code");
+        code.request_focus();
+        harness.rebuild();
+        harness.paint();
+        assert!(
+            harness.is_focused(code),
+            "the code didn't take the keyboard"
+        );
     }
 
     /// A row does in the window what its key does there: Hide Sidebar
@@ -1069,15 +1186,114 @@ mod tests {
         assert!(w.state.search_focused.get_untracked(), "not in the search");
         for typed in ["a", "b"] {
             let key = Shortcut::parse(typed).unwrap();
-            chosen::send_key(w.view, key, typed);
+            chosen::send_key(w.root, key, typed);
             harness.rebuild();
         }
         assert_eq!(w.state.item_query.get_untracked(), "ab");
 
         pick(&menu(Title::Edit, Some(&w)), "Select All");
         harness.rebuild();
-        chosen::send_key(w.view, Shortcut::parse("c").unwrap(), "c");
+        chosen::send_key(w.root, Shortcut::parse("c").unwrap(), "c");
         harness.rebuild();
         assert_eq!(w.state.item_query.get_untracked(), "c");
+    }
+
+    /// The window's own rows work wherever the keyboard is: in the code,
+    /// whose editor keeps every key it hears, and nowhere at all.
+    #[test]
+    fn window_rows_work_with_the_keyboard_in_the_code_or_nowhere() {
+        let (mut harness, w) = window_with_a_file_open();
+        into_the_code(&mut harness, &w);
+        assert!(w.state.sidebar_open.get_untracked());
+        pick(&menu(Title::View, Some(&w)), "Hide Sidebar");
+        harness.rebuild();
+        assert!(!w.state.sidebar_open.get_untracked(), "the code kept it");
+
+        harness.root_id().clear_focus();
+        harness.rebuild();
+        pick(&menu(Title::View, Some(&w)), "Show Sidebar");
+        harness.rebuild();
+        assert!(w.state.sidebar_open.get_untracked());
+    }
+
+    /// Close is greyed under a box over the window that keeps its keys,
+    /// and Close and Edit's rows while a shortcut waits for keys, which
+    /// would take the press as the shortcut.
+    #[test]
+    fn close_and_edit_wait_for_a_box_over_the_window_or_a_shortcut_being_set() {
+        let (_harness, w) = window();
+        let can_close = || row(&menu(Title::File, Some(&w)), "Close").can_pick();
+        assert!(can_close());
+        w.state.open_box.open.set(true);
+        assert!(!can_close(), "under Open…");
+        w.state.open_box.open.set(false);
+        w.review.go_to.open.set(true);
+        assert!(!can_close(), "under Go to File");
+        w.review.go_to.open.set(false);
+
+        assert!(row(&menu(Title::Edit, Some(&w)), "Paste").can_pick());
+        w.state.settings.capturing.set(Some(w.root));
+        assert!(!can_close(), "while a shortcut is set");
+        assert!(!row(&menu(Title::Edit, Some(&w)), "Paste").can_pick());
+    }
+
+    /// Next and Previous Item walk the sidebar's rows, so they wait for
+    /// it to show.
+    #[test]
+    fn next_item_waits_for_the_sidebar() {
+        let (_harness, w) = window();
+        assert!(row(&menu(Title::Go, Some(&w)), "Next Item").can_pick());
+        w.state.sidebar_open.set(false);
+        let go = menu(Title::Go, Some(&w));
+        assert!(!row(&go, "Next Item").can_pick());
+        assert!(!row(&go, "Previous Item").can_pick());
+    }
+
+    /// Ask About This… opens the page's box to ask in, and is greyed
+    /// while a box is open, whose words it would throw away.
+    #[test]
+    fn ask_about_this_spares_an_open_composer() {
+        let (mut harness, w) = window_with_a_file_open();
+        pick(&menu(Title::Item, Some(&w)), "Ask About This…");
+        harness.rebuild();
+        assert!(w.review.composer.with_untracked(Option::is_some));
+        assert!(!row(&menu(Title::Item, Some(&w)), "Ask About This…").can_pick());
+    }
+
+    /// With the keyboard in the code's find bar, Find Next and the
+    /// toggles are the bar's; Find in Files' box toggles its own.
+    #[test]
+    fn find_rows_work_from_the_find_bar_and_find_in_files() {
+        let (mut harness, w) = window_with_a_file_open();
+        into_the_code(&mut harness, &w);
+        pick(&menu(Title::Edit, Some(&w)), "Find…");
+        harness.rebuild();
+        harness.paint();
+        assert!(w.review.find_open.get_untracked(), "no find bar");
+        assert!(w.review.find_focused.get_untracked(), "not in the bar");
+        let edit = menu(Title::Edit, Some(&w));
+        assert!(row(&edit, "Find Next").can_pick());
+        assert_eq!(row(&edit, "Match Case").check_state(), Some(false));
+        pick(&edit, "Match Case");
+        harness.rebuild();
+        assert!(w.review.find_options.get_untracked().match_case);
+        assert_eq!(
+            row(&menu(Title::Edit, Some(&w)), "Match Case").check_state(),
+            Some(true)
+        );
+
+        pick(&menu(Title::Edit, Some(&w)), "Find in Files…");
+        harness.rebuild();
+        harness.paint();
+        assert!(
+            w.review.search.focused.get_untracked(),
+            "not in Find in Files"
+        );
+        let edit = menu(Title::Edit, Some(&w));
+        assert_eq!(row(&edit, "Match Case").check_state(), Some(false));
+        pick(&edit, "Regular Expression");
+        harness.rebuild();
+        assert!(w.review.search.options.get_untracked().regex);
+        assert!(!w.review.find_options.get_untracked().regex);
     }
 }
