@@ -34,10 +34,10 @@ use perch_forge::{
     AssigneeForge, AuthScheme, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction,
     ChangeStateFeatures, ChangeStateForge, CiForge, Conditional, CoreFeatures, CreateChangeRequest,
     CreateIssueRequest, FilterState, Forge, ForgeError, HttpClient, InlineCommentDraft,
-    Involvement, IssueFeatures, IssueForge, MergeFeatures, MergeForge, MergeOptions,
-    NotificationForge, NotificationPoll, ParsedForgeUrl, PostedComment, ReactionForge,
-    RemoteFileForge, RepositoryMetaForge, ReviewFeatures, ReviewSubmission, ReviewerForge,
-    SubmittedReview, ThreadResolutionForge, ViewerIdentity, WebUrlTarget,
+    Involvement, IssueFeatures, IssueForge, MergeBaseForge, MergeFeatures, MergeForge,
+    MergeOptions, NotificationForge, NotificationPoll, ParsedForgeUrl, PostedComment,
+    ReactionForge, RemoteFileForge, RepositoryMetaForge, ReviewFeatures, ReviewSubmission,
+    ReviewerForge, SubmittedReview, ThreadResolutionForge, ViewerIdentity, WebUrlTarget,
 };
 
 use crate::types::{
@@ -1193,6 +1193,9 @@ impl Forge for GitLabForge {
     fn repositories(&self) -> Option<&dyn RepositoryMetaForge> {
         Some(self)
     }
+    fn merge_base(&self) -> Option<&dyn MergeBaseForge> {
+        Some(self)
+    }
 }
 
 impl RepositoryMetaForge for GitLabForge {
@@ -1213,6 +1216,17 @@ impl RepositoryMetaForge for GitLabForge {
         repo: &'a RepoKey,
     ) -> BoxFuture<'a, Result<u64, ForgeError>> {
         Box::pin(self.repo_size(repo))
+    }
+}
+
+impl MergeBaseForge for GitLabForge {
+    fn merge_base<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        base_sha: &'a str,
+        head_sha: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ForgeError>> {
+        Box::pin(self.repository_merge_base(repo, base_sha, head_sha))
     }
 }
 

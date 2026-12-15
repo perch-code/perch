@@ -743,6 +743,24 @@ pub trait Forge: Send + Sync {
     fn repositories(&self) -> Option<&dyn RepositoryMetaForge> {
         None
     }
+    fn merge_base(&self) -> Option<&dyn MergeBaseForge> {
+        None
+    }
+}
+
+/// Optional server-side merge-base lookup for commits a local checkout has not
+/// fetched. It has no capability bit: the engine asks in the background and
+/// stays conservative when a forge lacks it.
+pub trait MergeBaseForge: Send + Sync {
+    /// The merge base commit SHA of `base_sha` and `head_sha` in `repo`, or
+    /// `Ok(None)` when either commit is unknown or they share no common
+    /// ancestor.
+    fn merge_base<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        base_sha: &'a str,
+        head_sha: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ForgeError>>;
 }
 
 /// Optional repository metadata the engine consults before cloning and when

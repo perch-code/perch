@@ -45506,6 +45506,359 @@ esac
         );
     }
 
+    /// When a pull request's base branch advances on the forge after Perch
+    /// fetched `refs/perch/base/<n>`, `DraftLines::of` fetches the moved base
+    /// into Perch's bare clone so an unrelated commit on the base branch does
+    /// not turn every finding Perch-only, while a base that genuinely changes
+    /// the merge base still disables drafts.
+    #[tokio::test]
+    async fn draft_lines_fetches_moved_base_sha_for_owned_pr_checkout() {
+        use perch_core::Side::Right;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
+        let repo = RepoKey::github("a/b").unwrap();
+        let initial_pr = pull_seven_on_github(&ctx, dir.path());
+        let bare = ctx.preparer.store().bare_path(&repo);
+        let remote = dir.path().join("remote.git");
+        let source = dir.path().join("source");
+
+        let checkout = ctx
+            .preparer_for_change(&repo, &initial_pr)
+            .await
+            .unwrap()
+            .prepare(&repo, 7, &initial_pr.head_sha, "main", "perch/pr-7", |_| {})
+            .await
+            .unwrap();
+        let base1 = git(&bare, &["rev-parse", "refs/perch/base/7"]);
+        let head1 = initial_pr.head_sha.clone();
+
+        let snapshot = match ctx
+            .review_snapshots
+            .capture(perch_git::SnapshotCapture {
+                snapshot_id: "s-owned".into(),
+                source_checkout: checkout.worktree.clone(),
+                source_repository: repo.to_string(),
+                branch_label: "perch/pr-7".into(),
+                requested_base: "main".into(),
+                base_rev: "refs/perch/base/7".into(),
+                include_worktree: false,
+            })
+            .await
+            .unwrap()
+        {
+            perch_git::CaptureOutcome::Captured(snapshot) => snapshot,
+            perch_git::CaptureOutcome::Empty(range) => panic!("nothing to review: {range:?}"),
+        };
+        assert_eq!(snapshot.manifest.range.base_tip, base1);
+        assert_eq!(snapshot.manifest.range.merge_base, base1);
+        assert_eq!(snapshot.manifest.range.head, head1);
+
+        // Push an unrelated commit on `main` AND a newer commit on the PR ref
+        // on the remote, without fetching either into Perch's bare clone.
+        git(&source, &["checkout", "-q", "theirs"]);
+        std::fs::write(source.join("two.txt"), "two-updated\n").unwrap();
+        git(&source, &["commit", "-qam", "two-updated"]);
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/pull/7/head",
+            ],
+        );
+        git(&source, &["checkout", "-q", "main"]);
+        std::fs::write(source.join("unrelated.txt"), "unrelated\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "unrelated on main"]);
+        git(&source, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        let base2 = git(&source, &["rev-parse", "HEAD"]);
+        assert!(
+            !ctx.preparer.has_commit(&bare, &base2).await,
+            "bare clone must not have base2 before DraftLines fetches it"
+        );
+
+        let mut pull = PullRequest {
+            base_sha: base2.clone(),
+            ..initial_pr.clone()
+        };
+        let mut item = Item::new(&repo, Timestamp::now());
+        item.subject = Some(ItemSubject::PullRequest(pull.clone()));
+        item.checkout = Some(ItemCheckout {
+            branch: "perch/pr-7".into(),
+            base_ref: "main".into(),
+            head_sha: head1.clone(),
+            path: checkout.worktree.clone(),
+            owned: true,
+            ..root_checkout("perch/pr-7")
+        });
+        ctx.with_cache(|c| c.insert_item(&item)).unwrap().unwrap();
+
+        let anchor = perch_core::ReviewAnchor {
+            snapshot_id: "s-owned".into(),
+            path: "two.txt".into(),
+            side: Right,
+            start_line: 1,
+            end_line: 1,
+            commit_sha: head1.clone(),
+            blob_sha: String::new(),
+        };
+
+        let mut lines = reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+            .await
+            .expect("DraftLines fetches unfetched base_sha and keeps findings as drafts");
+        assert!(lines.takes(&anchor).await);
+        assert_eq!(git(&bare, &["rev-parse", "refs/perch/base/7"]), base2);
+        assert_eq!(
+            git(&bare, &["rev-parse", "refs/perch/pull/7/head"]),
+            head1,
+            "refreshing the base must not move refs/perch/pull/7/head"
+        );
+
+        // Now advance `main` on the remote to contain `head1`, genuinely moving
+        // the merge base past `base1`: DraftLines must fetch and return None.
+        git(&source, &["checkout", "-q", "main"]);
+        git(&source, &["merge", "-q", "--no-edit", &head1]);
+        git(&source, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        let base3 = git(&source, &["rev-parse", "HEAD"]);
+        pull.base_sha = base3.clone();
+        item.subject = Some(ItemSubject::PullRequest(pull.clone()));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert!(
+            reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+                .await
+                .is_none(),
+            "a fetched base that moves the merge base must disable drafts"
+        );
+        assert_eq!(git(&bare, &["rev-parse", "refs/perch/base/7"]), base3);
+
+        // A nonexistent SHA that the remote cannot serve degrades cleanly to None.
+        pull.base_sha = "0".repeat(40);
+        item.subject = Some(ItemSubject::PullRequest(pull));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert!(reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+            .await
+            .is_none());
+    }
+
+    /// For a root checkout (the reader's own clone, which Perch does not fetch
+    /// into), `DraftLines::of` asks the forge API for the merge base when
+    /// `pull.base_sha` is missing locally—and on forges like GitLab that report
+    /// `diff_refs.base_sha`, verifies directly without a network round trip.
+    #[tokio::test]
+    async fn draft_lines_uses_forge_merge_base_for_root_checkout_with_unfetched_base() {
+        use perch_core::Side::Right;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("code.rs"), "line 1\nline 2\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        git(&repo, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("code.rs"), "line 1\nline two\n").unwrap();
+        git(&repo, &["commit", "-qam", "feature"]);
+
+        let base_moved = "1".repeat(40);
+        let base_shifted = "2".repeat(40);
+        let base_missing = "3".repeat(40);
+        let other_mb = "4".repeat(40);
+
+        let initial_mb = git(&repo, &["rev-parse", "main"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let compare_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_server = compare_calls.clone();
+        let mb_same = initial_mb.clone();
+        let mb_other = other_mb.clone();
+        let moved_path = format!("/repos/a/b/compare/{base_moved}...{head}?per_page=1&page=2");
+        let shifted_path = format!("/repos/a/b/compare/{base_shifted}...{head}?per_page=1&page=2");
+        let missing_path = format!("/repos/a/b/compare/{base_missing}...{head}?per_page=1&page=2");
+
+        let (hub, _handle) = serve_by_request(move |path, _| {
+            calls_for_server.fetch_add(1, Ordering::SeqCst);
+            if path == moved_path {
+                (
+                    "200 OK",
+                    serde_json::json!({ "merge_base_commit": { "sha": mb_same } }).to_string(),
+                )
+            } else if path == shifted_path {
+                (
+                    "200 OK",
+                    serde_json::json!({ "merge_base_commit": { "sha": mb_other } }).to_string(),
+                )
+            } else if path == missing_path {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            } else {
+                panic!("unexpected GitHub API path: {path}");
+            }
+        });
+
+        let (ctx, _received) = ctx(dir.path(), &hub, &[]);
+        let snapshot = match ctx
+            .review_snapshots
+            .capture(perch_git::SnapshotCapture {
+                snapshot_id: "s-root-forge".into(),
+                source_checkout: repo.clone(),
+                source_repository: "a/b".into(),
+                branch_label: "feature".into(),
+                requested_base: "main".into(),
+                base_rev: "main".into(),
+                include_worktree: false,
+            })
+            .await
+            .unwrap()
+        {
+            perch_git::CaptureOutcome::Captured(snapshot) => snapshot,
+            perch_git::CaptureOutcome::Empty(range) => panic!("nothing to review: {range:?}"),
+        };
+
+        let mut pull = pull_request(7);
+        pull.head_sha = head.clone();
+        pull.base_sha = base_moved.clone();
+        let mut item = Item::new(&"a/b".parse().unwrap(), Timestamp::now());
+        item.subject = Some(ItemSubject::PullRequest(pull.clone()));
+        item.checkout = Some(ItemCheckout {
+            branch: "feature".into(),
+            base_ref: "main".into(),
+            head_sha: head.clone(),
+            path: repo.clone(),
+            ..root_checkout("feature")
+        });
+        ctx.with_cache(|c| c.insert_item(&item)).unwrap().unwrap();
+
+        let anchor = perch_core::ReviewAnchor {
+            snapshot_id: "s-root-forge".into(),
+            path: "code.rs".into(),
+            side: Right,
+            start_line: 2,
+            end_line: 2,
+            commit_sha: head.clone(),
+            blob_sha: String::new(),
+        };
+
+        // 1. Unfetched base_sha whose forge merge base matches snapshot -> drafts enabled.
+        let mut lines = reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+            .await
+            .expect("forge compare API verifies unchanged merge base for root checkout");
+        assert!(lines.takes(&anchor).await);
+        assert_eq!(compare_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Unfetched base_sha whose forge merge base moved -> drafts disabled.
+        pull.base_sha = base_shifted.clone();
+        item.subject = Some(ItemSubject::PullRequest(pull.clone()));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert!(reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+            .await
+            .is_none());
+        assert_eq!(compare_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Unfetched base_sha returning 404 -> drafts disabled.
+        pull.base_sha = base_missing.clone();
+        item.subject = Some(ItemSubject::PullRequest(pull.clone()));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert!(reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+            .await
+            .is_none());
+        assert_eq!(compare_calls.load(Ordering::SeqCst), 3);
+
+        // 4. diff_refs fast path (e.g. GitLab) verifies directly with zero API calls.
+        pull.diff_refs = Some(perch_core::DiffRefs {
+            base_sha: initial_mb.clone(),
+            start_sha: base_moved.clone(),
+            head_sha: head.clone(),
+        });
+        item.subject = Some(ItemSubject::PullRequest(pull.clone()));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert!(reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+            .await
+            .is_some());
+        assert_eq!(compare_calls.load(Ordering::SeqCst), 3);
+
+        pull.diff_refs = Some(perch_core::DiffRefs {
+            base_sha: other_mb,
+            start_sha: base_shifted,
+            head_sha: head,
+        });
+        item.subject = Some(ItemSubject::PullRequest(pull));
+        ctx.with_cache(|c| c.update_item(&item)).unwrap().unwrap();
+        assert!(reviews::DraftLines::of(&ctx, &item.id, &snapshot)
+            .await
+            .is_none());
+        assert_eq!(compare_calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// Starting a review against an owned PR checkout's base branch refreshes
+    /// `refs/perch/base/<n>` when `pull.base_sha` is not yet contained in it,
+    /// skips non-matching bases, and degrades cleanly when offline.
+    #[tokio::test]
+    async fn maybe_refresh_review_base_updates_stale_owned_pr_base_before_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _received) = ctx(dir.path(), &nowhere(), &[]);
+        let repo = RepoKey::github("a/b").unwrap();
+        let initial_pr = pull_seven_on_github(&ctx, dir.path());
+        let bare = ctx.preparer.store().bare_path(&repo);
+        let remote = dir.path().join("remote.git");
+        let source = dir.path().join("source");
+
+        let checkout = ctx
+            .preparer_for_change(&repo, &initial_pr)
+            .await
+            .unwrap()
+            .prepare(&repo, 7, &initial_pr.head_sha, "main", "perch/pr-7", |_| {})
+            .await
+            .unwrap();
+        let base1 = git(&bare, &["rev-parse", "refs/perch/base/7"]);
+
+        git(&source, &["checkout", "-q", "main"]);
+        std::fs::write(source.join("ahead.txt"), "ahead\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "ahead"]);
+        git(&source, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        let base2 = git(&source, &["rev-parse", "HEAD"]);
+
+        let mut pull = PullRequest {
+            base_sha: base2.clone(),
+            ..initial_pr
+        };
+        let item_checkout = ItemCheckout {
+            branch: "perch/pr-7".into(),
+            base_ref: "main".into(),
+            head_sha: pull.head_sha.clone(),
+            path: checkout.worktree.clone(),
+            owned: true,
+            ..root_checkout("perch/pr-7")
+        };
+        let mut item = Item::new(&repo, Timestamp::now());
+        item.subject = Some(ItemSubject::PullRequest(pull.clone()));
+        item.checkout = Some(item_checkout.clone());
+
+        // Reviewing against a different user-selected base does not fetch.
+        reviews::maybe_refresh_review_base(&ctx, &item, &item_checkout, "other").await;
+        assert_eq!(git(&bare, &["rev-parse", "refs/perch/base/7"]), base1);
+
+        // Root-sourced checkouts do not fetch into Perch's bare clone.
+        let sourced_checkout = ItemCheckout {
+            source: Some(dir.path().to_path_buf()),
+            ..item_checkout.clone()
+        };
+        reviews::maybe_refresh_review_base(&ctx, &item, &sourced_checkout, "main").await;
+        assert_eq!(git(&bare, &["rev-parse", "refs/perch/base/7"]), base1);
+
+        // Reviewing against the PR's base branch refreshes refs/perch/base/7.
+        reviews::maybe_refresh_review_base(&ctx, &item, &item_checkout, "main").await;
+        assert_eq!(git(&bare, &["rev-parse", "refs/perch/base/7"]), base2);
+
+        // With the remote unreachable, refresh fails gracefully and keeps base2.
+        std::fs::remove_dir_all(&remote).unwrap();
+        pull.base_sha = "1".repeat(40);
+        item.subject = Some(ItemSubject::PullRequest(pull));
+        reviews::maybe_refresh_review_base(&ctx, &item, &item_checkout, "main").await;
+        assert_eq!(git(&bare, &["rev-parse", "refs/perch/base/7"]), base2);
+    }
+
     /// A stacked pull request's base is a branch Perch's clone may never
     /// have had: the open fetched it into `refs/perch/base/<n>` only. The
     /// review offers it under its own name and reads it from there, as the

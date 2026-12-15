@@ -34,6 +34,10 @@ use super::{append_stored_event, run_labels, send_agent_runs, Ctx, Event};
 
 const REVIEW_HISTORY_PAGE: usize = 500;
 const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a review waits for its pull request's base before it starts from
+/// the one already fetched. The item is locked meanwhile, and the drafts ask
+/// for the base again when the findings are in.
+const BASE_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const VERIFICATION_DELIMITER: &str = "\n\n--- Perch prior-finding verification ---\n\n";
 
 /// What a reviewer said, out of the result a review run keeps: the prose
@@ -620,6 +624,11 @@ async fn start_inner(ctx: &Ctx, request: ReviewLaunchRequest) -> Result<(), Stri
         .as_ref()
         .filter(|checkout| checkout.on_disk && checkout.path.join(".git").exists())
         .ok_or_else(|| "That worktree is not available on disk".to_string())?;
+
+    // Keep refs/perch/base/<n> up to date for owned PR checkouts when GitHub's
+    // base_sha has moved past what was fetched at open time, so the snapshot
+    // and draft eligibility stay aligned with the forge's diff.
+    maybe_refresh_review_base(ctx, &item, checkout, &request.base_ref).await;
 
     // A base that resolves nowhere is passed on by name, for the capture
     // to say so.
@@ -2823,6 +2832,17 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
         output_id,
         run_id,
     } = input;
+    if review_cancelled(ctx, &attempt.id, run_id) {
+        return Err("Review stopped during reconciliation".into());
+    }
+    let group_item_id = cache(ctx, |cache| cache.load_review_group(&attempt.group_id))?
+        .ok_or_else(|| "The review group disappeared during reconciliation".to_string())?
+        .item_id;
+    // Resolve draft eligibility before acquiring `review_reconcile` so a base
+    // fetch for an owned PR checkout never holds the global reconciliation
+    // lock across network I/O.
+    let mut drafts = DraftLines::of(ctx, &group_item_id, snapshot).await;
+
     // Reload after acquiring the fence: a sibling reviewer may have added a
     // finding while this process was extracting its independent result.
     let _reconciliation = ctx.review_reconcile.lock().await;
@@ -2842,7 +2862,6 @@ async fn reconcile_and_ingest(ctx: &Ctx, input: ReconciliationInput<'_>) -> Resu
     }
 
     let mut mappings = MappingCache::new(snapshot, &attempt.id).await?;
-    let mut drafts = DraftLines::of(ctx, &group.item_id, snapshot).await;
     let mut claimed = HashSet::new();
     let mut reconciled = Vec::new();
     for reported in &extraction.findings {
@@ -3366,6 +3385,174 @@ pub(super) struct DraftLines<'a> {
     hunks: HashMap<String, Vec<std::ops::RangeInclusive<u32>>>,
 }
 
+async fn merge_base_in(ctx: &Ctx, repo: &Path, base: &str, head: &str) -> Option<String> {
+    if base.is_empty() || base.starts_with('-') || head.is_empty() || head.starts_with('-') {
+        return None;
+    }
+    ctx.preparer
+        .git()
+        .run(Some(repo), ["merge-base", base, head], GIT_QUERY_TIMEOUT)
+        .await
+        .ok()
+        .map(|out| out.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+}
+
+/// Refresh `refs/perch/base/<n>` in Perch's managed bare clone for an owned
+/// checkout attached to `pull`, leaving `refs/perch/pull/<n>/head` untouched.
+/// Gives up after `BASE_REFRESH_TIMEOUT`.
+async fn refresh_pull_base(
+    ctx: &Ctx,
+    item: &perch_core::Item,
+    pull: &perch_core::PullRequest,
+) -> Result<(), String> {
+    tokio::time::timeout(BASE_REFRESH_TIMEOUT, fetch_pull_base(ctx, item, pull))
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_string()))
+}
+
+async fn fetch_pull_base(
+    ctx: &Ctx,
+    item: &perch_core::Item,
+    pull: &perch_core::PullRequest,
+) -> Result<(), String> {
+    let checkout = item
+        .checkout
+        .as_ref()
+        .filter(|checkout| checkout.on_disk && checkout.owned && checkout.source.is_none())
+        .ok_or_else(|| "checkout is not an owned worktree in Perch's store".to_string())?;
+    if pull.base_ref.is_empty() {
+        return Err("pull request has no base branch".to_string());
+    }
+    let clone = &item.repo;
+    let bare = ctx.preparer.store().bare_path(clone);
+    if !bare.join("HEAD").is_file() {
+        return Err("bare clone is not on disk".to_string());
+    }
+    let (upstream, _) = ctx
+        .change_fetch_spec(clone, pull)
+        .map_err(|error| error.to_string())?;
+    let preparer = ctx
+        .preparer_for_change(clone, pull)
+        .await
+        .map_err(|error| error.to_string())?;
+    let from = if *clone == upstream {
+        "origin".to_owned()
+    } else {
+        preparer
+            .clone_url(&upstream)
+            .map_err(|error| error.to_string())?
+    };
+    preparer
+        .fetch_change_base(&upstream, &bare, &from, pull.number, &pull.base_ref)
+        .await
+        .map_err(|error| error.to_string())?;
+    // If the forge's reported `base_sha` is still not in the object store
+    // (e.g. the base branch was force-pushed), try fetching that commit
+    // directly so `merge-base` can still verify it.
+    if !pull.base_sha.is_empty()
+        && !ctx
+            .preparer
+            .has_commit(&checkout.path, &pull.base_sha)
+            .await
+    {
+        let _ = preparer
+            .fetch_commit(&upstream, &bare, &from, &pull.base_sha)
+            .await;
+    }
+    Ok(())
+}
+
+/// Refresh `refs/perch/base/<n>` before capturing a review snapshot when
+/// reviewing an owned PR checkout against its pull request's base branch and
+/// the forge's `base_sha` is not yet contained in the fetched base ref.
+pub(super) async fn maybe_refresh_review_base(
+    ctx: &Ctx,
+    item: &perch_core::Item,
+    checkout: &perch_core::ItemCheckout,
+    requested_base: &str,
+) {
+    if !checkout.owned || checkout.source.is_some() {
+        return;
+    }
+    let Some(pull) = item.pull_request().filter(|pull| pull.is_open()) else {
+        return;
+    };
+    if requested_base != pull.base_ref || pull.base_sha.is_empty() || pull.base_sha.starts_with('-')
+    {
+        return;
+    }
+    let base_ref = format!("refs/perch/base/{}", pull.number);
+    if ctx
+        .preparer
+        .is_ancestor(&checkout.path, &pull.base_sha, &base_ref)
+        .await
+    {
+        return;
+    }
+    if let Err(error) = refresh_pull_base(ctx, item, pull).await {
+        tracing::info!(
+            item = %item.id,
+            base = %pull.base_ref,
+            base_sha = %pull.base_sha,
+            %error,
+            "could not refresh pull request base before review capture"
+        );
+        return;
+    }
+    let bare = ctx.preparer.store().bare_path(&item.repo);
+    if let Some(mb) = merge_base_in(ctx, &checkout.path, &base_ref, "HEAD").await {
+        if let Err(error) = ctx.hydrate_managed_trees(&item.repo, &bare, &[&mb]).await {
+            tracing::info!(
+                item = %item.id,
+                merge_base = %mb,
+                %error,
+                "could not hydrate refreshed review merge base"
+            );
+        }
+    }
+}
+
+/// Ask the forge API for the merge base of `pull.base_sha` and `head_sha` when
+/// the local checkout does not have `pull.base_sha` (such as a user's own clone
+/// that Perch does not fetch into, or an owned checkout whose git fetch failed).
+async fn forge_merge_base(
+    ctx: &Ctx,
+    item_id: &str,
+    pull: &perch_core::PullRequest,
+    head_sha: &str,
+) -> Option<String> {
+    let (forge, repo) = ctx.forge_for_repo(&pull.repo)?;
+    let lookup = forge.merge_base()?;
+    match tokio::time::timeout(
+        BASE_REFRESH_TIMEOUT,
+        lookup.merge_base(&repo, &pull.base_sha, head_sha),
+    )
+    .await
+    {
+        Ok(Ok(sha)) => sha,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                item = item_id,
+                repo = %repo,
+                base_sha = %pull.base_sha,
+                %error,
+                "could not ask the forge for the pull request's merge base"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                item = item_id,
+                repo = %repo,
+                base_sha = %pull.base_sha,
+                "timed out asking the forge for the pull request's merge base"
+            );
+            None
+        }
+    }
+}
+
 impl<'a> DraftLines<'a> {
     pub(super) async fn of(
         ctx: &Ctx,
@@ -3378,21 +3565,76 @@ impl<'a> DraftLines<'a> {
         if pull.head_sha != range.head {
             return None;
         }
+        // Forges such as GitLab report the exact merge base of their diff on
+        // the pull request payload, which lets us verify the snapshot without
+        // needing the base branch tip locally.
+        if let Some(diff_refs) = pull.diff_refs.as_ref().filter(|refs| {
+            refs.head_sha.eq_ignore_ascii_case(&range.head) && !refs.base_sha.is_empty()
+        }) {
+            if !diff_refs.base_sha.eq_ignore_ascii_case(&range.merge_base) {
+                tracing::info!(
+                    item = item_id,
+                    pull_merge_base = %diff_refs.base_sha,
+                    snapshot_merge_base = %range.merge_base,
+                    "skipping review drafts: forge diff merge base moved past snapshot"
+                );
+                return None;
+            }
+            return Some(Self {
+                snapshot,
+                hunks: HashMap::new(),
+            });
+        }
         // The same base tip has the same merge base. Another has it only
-        // when git says so, which it can only for a base it has fetched.
+        // when git (or, for a base commit not present locally, the forge)
+        // says so.
         if pull.base_sha != range.base_tip {
+            if pull.base_sha.is_empty() || pull.base_sha.starts_with('-') {
+                return None;
+            }
             let checkout = item.checkout.as_ref().filter(|checkout| checkout.on_disk)?;
-            let merge_base = ctx
-                .preparer
-                .git()
-                .run(
-                    Some(&checkout.path),
-                    ["merge-base", pull.base_sha.as_str(), range.head.as_str()],
-                    GIT_QUERY_TIMEOUT,
-                )
-                .await
-                .ok()?;
-            if merge_base.trim() != range.merge_base {
+            let mut merge_base =
+                merge_base_in(ctx, &checkout.path, &pull.base_sha, &range.head).await;
+            if merge_base.is_none()
+                && !ctx
+                    .preparer
+                    .has_commit(&checkout.path, &pull.base_sha)
+                    .await
+            {
+                if checkout.owned && checkout.source.is_none() {
+                    if let Err(error) = refresh_pull_base(ctx, &item, pull).await {
+                        tracing::warn!(
+                            item = item_id,
+                            base = %pull.base_ref,
+                            base_sha = %pull.base_sha,
+                            %error,
+                            "could not fetch pull request base to verify draft eligibility"
+                        );
+                    }
+                    merge_base =
+                        merge_base_in(ctx, &checkout.path, &pull.base_sha, &range.head).await;
+                }
+                if merge_base.is_none() {
+                    merge_base = forge_merge_base(ctx, item_id, pull, &range.head).await;
+                }
+            }
+            let Some(merge_base) = merge_base else {
+                tracing::info!(
+                    item = item_id,
+                    pull_base = %pull.base_sha,
+                    snapshot_base = %range.base_tip,
+                    "skipping review drafts: pull request base commit is unavailable locally"
+                );
+                return None;
+            };
+            if !merge_base.eq_ignore_ascii_case(&range.merge_base) {
+                tracing::info!(
+                    item = item_id,
+                    pull_base = %pull.base_sha,
+                    pull_merge_base = %merge_base,
+                    snapshot_merge_base = %range.merge_base,
+                    "skipping review drafts: pull request merge base moved past snapshot"
+                );
                 return None;
             }
         }

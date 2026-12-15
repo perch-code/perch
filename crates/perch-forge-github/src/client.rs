@@ -637,6 +637,48 @@ impl GitHub {
         Ok(repository.size)
     }
 
+    /// The merge base commit SHA of `base_sha` and `head_sha` as GitHub
+    /// computes it via the compare endpoint, or `Ok(None)` when either commit
+    /// is missing or they share no common ancestor.
+    pub async fn merge_base(
+        &self,
+        repo: &perch_core::RepoKey,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<Option<String>, Error> {
+        validate_commit_oid(base_sha)?;
+        validate_commit_oid(head_sha)?;
+        let repo = self.repo_slug(repo)?;
+        // The first page carries every changed file and its patch. The second
+        // has the merge base without them.
+        let path = format!("/repos/{repo}/compare/{base_sha}...{head_sha}?per_page=1&page=2");
+        #[derive(serde::Deserialize)]
+        struct Compare {
+            merge_base_commit: Option<Commit>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Commit {
+            #[serde(default)]
+            sha: String,
+        }
+        let body = match self.get_text(&path).await {
+            Ok(body) => body,
+            Err(Error::Status { status: 404, .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let compare: Compare =
+            serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        let Some(sha) = compare
+            .merge_base_commit
+            .map(|c| c.sha)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        validate_commit_oid(&sha).map_err(|e| Error::Decode(e.to_string()))?;
+        Ok(Some(sha))
+    }
+
     /// Fetch a pull request by number.
     ///
     /// `repo` is the repository it was asked for under, used only
@@ -4227,5 +4269,67 @@ mod tests {
             enterprise.github_repo(&ghe_nested),
             Err(Error::InvalidRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn merge_base_reads_compare_commit_and_maps_404_to_none() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let missing = "c".repeat(40);
+        let expected_mb = "d".repeat(40);
+        let expected_path =
+            format!("/repos/acme/widgets/compare/{base}...{head}?per_page=1&page=2");
+        let missing_path =
+            format!("/repos/acme/widgets/compare/{missing}...{head}?per_page=1&page=2");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mb_reply = expected_mb.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap();
+                let (status, body) = if path == expected_path {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "merge_base_commit": { "sha": mb_reply } }).to_string(),
+                    )
+                } else if path == missing_path {
+                    ("404 Not Found", r#"{"message":"Not Found"}"#.to_string())
+                } else {
+                    panic!("unexpected path: {path}");
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let gh = GitHub::with_base_uri("token", &format!("http://{addr}")).unwrap();
+        let repo = perch_core::RepoKey::github("acme/widgets").unwrap();
+
+        assert_eq!(
+            gh.merge_base(&repo, &base, &head).await.unwrap(),
+            Some(expected_mb)
+        );
+        assert_eq!(gh.merge_base(&repo, &missing, &head).await.unwrap(), None);
+        assert!(matches!(
+            gh.merge_base(&repo, "not-a-sha", &head).await,
+            Err(Error::InvalidRequest(_))
+        ));
+        server.await.unwrap();
     }
 }

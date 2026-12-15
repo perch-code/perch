@@ -146,6 +146,41 @@ impl GitLabForge {
             })
     }
 
+    pub(super) async fn repository_merge_base(
+        &self,
+        repo: &RepoKey,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<Option<String>, ForgeError> {
+        perch_core::ChangeRefSpec::sha_only(base_sha)
+            .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
+        perch_core::ChangeRefSpec::sha_only(head_sha)
+            .map_err(|e| ForgeError::InvalidRequest(e.to_string()))?;
+        #[derive(serde::Deserialize)]
+        struct MergeBaseCommit {
+            #[serde(default)]
+            id: String,
+        }
+        let url = self.project_url(
+            repo,
+            &format!("/repository/merge_base?refs[]={base_sha}&refs[]={head_sha}"),
+        )?;
+        let commit: MergeBaseCommit = match self.http.get_json(&url).await {
+            Ok(commit) => commit,
+            Err(
+                perch_forge::HttpError::NotFound(_)
+                | perch_forge::HttpError::Status { status: 400, .. },
+            ) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if commit.id.is_empty() {
+            return Ok(None);
+        }
+        perch_core::ChangeRefSpec::sha_only(&commit.id)
+            .map_err(|e| ForgeError::Decode(e.to_string()))?;
+        Ok(Some(commit.id))
+    }
+
     pub(super) async fn find_branch_change(
         &self,
         repo: &RepoKey,
@@ -583,5 +618,101 @@ impl GitLabForge {
             page = next;
         }
         Ok(members)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use perch_core::{Config, RepoKey};
+    use perch_forge::{Forge, ForgeError};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::GitLabForge;
+
+    #[tokio::test]
+    async fn merge_base_reads_commit_id_and_maps_400_and_404_to_none() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let unrelated = "c".repeat(40);
+        let missing = "e".repeat(40);
+        let expected_mb = "d".repeat(40);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_path = format!(
+            "/api/v4/projects/group%2Fapp/repository/merge_base?refs[]={base}&refs[]={head}"
+        );
+        let unrelated_path = format!(
+            "/api/v4/projects/group%2Fapp/repository/merge_base?refs[]={unrelated}&refs[]={head}"
+        );
+        let missing_path = format!(
+            "/api/v4/projects/group%2Fapp/repository/merge_base?refs[]={missing}&refs[]={head}"
+        );
+        let mb_reply = expected_mb.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap();
+                let (status, body) = if path == ok_path {
+                    ("200 OK", serde_json::json!({ "id": mb_reply }).to_string())
+                } else if path == unrelated_path {
+                    (
+                        "400 Bad Request",
+                        r#"{"message":"Could not find merge base"}"#.to_string(),
+                    )
+                } else if path == missing_path {
+                    (
+                        "404 Not Found",
+                        r#"{"message":"404 Commit Not Found"}"#.to_string(),
+                    )
+                } else {
+                    panic!("unexpected path: {path}");
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = Config::parse(&format!(
+            "[forge.providers.lab]\nkind='gitlab'\nhost='gitlab.example'\napi_url='http://{addr}/api/v4'\n[forge.providers.lab.auth]\ntoken='glpat-test'"
+        ))
+        .unwrap()
+        .forge_by_id("lab")
+        .unwrap();
+        let forge = GitLabForge::from_config(&cfg).unwrap();
+        let repo = RepoKey::new("gitlab.example", "group/app").unwrap();
+        let lookup = forge
+            .merge_base()
+            .expect("GitLab implements MergeBaseForge");
+
+        assert_eq!(
+            lookup.merge_base(&repo, &base, &head).await.unwrap(),
+            Some(expected_mb)
+        );
+        assert_eq!(
+            lookup.merge_base(&repo, &unrelated, &head).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            lookup.merge_base(&repo, &missing, &head).await.unwrap(),
+            None
+        );
+        assert!(matches!(
+            lookup.merge_base(&repo, "bad-sha", &head).await,
+            Err(ForgeError::InvalidRequest(_))
+        ));
+        server.await.unwrap();
     }
 }

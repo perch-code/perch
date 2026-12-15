@@ -330,6 +330,10 @@ pub struct Preparer {
     /// brought up to date behind an open issue and one Start work needs do
     /// not race on its ref and its directory.
     homes: Arc<KeyedMutex>,
+    /// Held per pull request while its refs are fetched. Git fails a fetch
+    /// whose `refs/perch/base/<n>` another fetch moved under it, so an open
+    /// and a base refresh take turns.
+    change_fetches: Arc<KeyedMutex>,
     /// Repositories to clone without their history's file contents: see
     /// `clone_partially`.
     partial: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -366,6 +370,13 @@ fn validate_branch(branch: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_oid(oid: &str) -> Result<(), Error> {
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Parse("invalid Git commit OID".into()));
+    }
+    Ok(())
+}
+
 fn validate_change_source(target: &RepoKey, spec: &perch_core::ChangeRefSpec) -> Result<(), Error> {
     if let Some(source) = spec.source_repo() {
         if source.host() != target.host() || source.is_local() {
@@ -387,6 +398,7 @@ impl Preparer {
             store,
             cloning: Arc::default(),
             homes: Arc::default(),
+            change_fetches: Arc::default(),
             partial: Default::default(),
         }
     }
@@ -1718,6 +1730,14 @@ impl Preparer {
             .is_ok()
     }
 
+    /// Whether `repo` has `rev` as a local commit object.
+    pub async fn has_commit(&self, repo: &Path, rev: &str) -> bool {
+        if rev.is_empty() || rev.starts_with('-') {
+            return false;
+        }
+        self.resolve(repo, rev).await.is_some()
+    }
+
     /// The commit a ref names, or `None` when there is no such ref.
     async fn resolve(&self, repo: &Path, name: &str) -> Option<String> {
         self.git
@@ -1794,6 +1814,8 @@ impl Preparer {
         let network = self.network(target)?;
         let remote = self.destination(network, Some(bare), from, false).await?;
         let from = remote.as_str();
+        let key = format!("{}:{number}", bare.display());
+        let _guard = self.change_fetches.lock(&key).await;
         let fetch = |head: &str| {
             [
                 "fetch".to_string(),
@@ -1895,6 +1917,70 @@ impl Preparer {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Fetch a change request's base branch into `refs/perch/base/<n>` and
+    /// `refs/perch/base-of/<n>/...` without moving `refs/perch/pull/<n>/head`.
+    pub async fn fetch_change_base(
+        &self,
+        target: &RepoKey,
+        bare: &Path,
+        from: &str,
+        number: u64,
+        base_ref: &str,
+    ) -> Result<(), Error> {
+        validate_branch(base_ref)?;
+        let network = self.network(target)?;
+        let remote = self.destination(network, Some(bare), from, false).await?;
+        let key = format!("{}:{number}", bare.display());
+        let _guard = self.change_fetches.lock(&key).await;
+        network
+            .run(
+                Some(bare),
+                [
+                    "fetch".to_string(),
+                    "--no-tags".to_string(),
+                    "--atomic".to_string(),
+                    "--".to_string(),
+                    remote,
+                    format!("+refs/heads/{base_ref}:refs/perch/base/{number}"),
+                    format!("+refs/heads/{base_ref}:{}", base_of_ref(number, base_ref)),
+                ],
+                FETCH_TIMEOUT,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Fetch a specific commit object into `bare` without updating any named
+    /// ref. Used when a pull request's reported `base_sha` is no longer
+    /// reachable from `refs/heads/<base_ref>`.
+    pub async fn fetch_commit(
+        &self,
+        target: &RepoKey,
+        bare: &Path,
+        from: &str,
+        commit_sha: &str,
+    ) -> Result<(), Error> {
+        validate_oid(commit_sha)?;
+        let network = self.network(target)?;
+        let remote = self.destination(network, Some(bare), from, false).await?;
+        let key = format!("{}:{commit_sha}", bare.display());
+        let _guard = self.change_fetches.lock(&key).await;
+        network
+            .run(
+                Some(bare),
+                [
+                    "fetch".to_string(),
+                    "--no-tags".to_string(),
+                    "--".to_string(),
+                    remote,
+                    commit_sha.to_string(),
+                ],
+                FETCH_TIMEOUT,
+            )
+            .await?;
         Ok(())
     }
 

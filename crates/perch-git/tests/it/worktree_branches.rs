@@ -190,6 +190,89 @@ async fn a_retargeted_pull_request_fetches_its_new_base() {
 }
 
 #[tokio::test]
+async fn fetch_change_base_refreshes_base_without_moving_pull_head() {
+    let f = Fixture::new();
+    git(&f.remote, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(f.remote.join("pr.txt"), "pr1\n").unwrap();
+    git(&f.remote, &["add", "."]);
+    git(&f.remote, &["commit", "-q", "-m", "pr1"]);
+    let head1 = git(&f.remote, &["rev-parse", "HEAD"]);
+    git(&f.remote, &["update-ref", "refs/pull/7/head", &head1]);
+
+    f.prepare(&head1).await;
+
+    // Advance both main and refs/pull/7/head on the remote.
+    std::fs::write(f.remote.join("pr.txt"), "pr2\n").unwrap();
+    git(&f.remote, &["commit", "-qam", "pr2"]);
+    let head2 = git(&f.remote, &["rev-parse", "HEAD"]);
+    git(&f.remote, &["update-ref", "refs/pull/7/head", &head2]);
+
+    git(&f.remote, &["checkout", "-q", "main"]);
+    std::fs::write(f.remote.join("main.txt"), "moved\n").unwrap();
+    git(&f.remote, &["add", "."]);
+    git(&f.remote, &["commit", "-q", "-m", "moved"]);
+    let base2 = git(&f.remote, &["rev-parse", "HEAD"]);
+
+    assert!(!f.preparer.has_commit(&f.bare(), &base2).await);
+
+    f.preparer
+        .fetch_change_base(&f.id, &f.bare(), "origin", 7, "main")
+        .await
+        .expect("fetch_change_base");
+
+    assert!(f.preparer.has_commit(&f.bare(), &base2).await);
+    assert_eq!(git(&f.bare(), &["rev-parse", "refs/perch/base/7"]), base2);
+    assert_eq!(
+        git(&f.bare(), &["rev-parse", "refs/perch/pull/7/head"]),
+        head1,
+        "fetch_change_base must leave refs/perch/pull/<n>/head untouched"
+    );
+
+    // Invalid or flag-like OIDs are rejected before spawning git.
+    assert!(f
+        .preparer
+        .fetch_commit(&f.id, &f.bare(), "origin", "--upload-pack=evil")
+        .await
+        .is_err());
+    assert!(f
+        .preparer
+        .fetch_commit(&f.id, &f.bare(), "origin", "not-a-sha")
+        .await
+        .is_err());
+}
+
+/// Opening a pull request while a review refreshes its base: both write
+/// `refs/perch/base/<n>`, and git fails the fetch that finds it moved.
+#[tokio::test]
+async fn a_base_refresh_does_not_fail_an_open_running_beside_it() {
+    let f = Fixture::new();
+    let head = git(&f.remote, &["rev-parse", "HEAD"]);
+    git(&f.remote, &["update-ref", "refs/pull/7/head", &head]);
+    f.prepare(&head).await;
+    let bare = f.bare();
+    let spec = perch_core::ChangeRefSpec::new(Some("refs/pull/7/head".into()), "").unwrap();
+
+    for round in 0..10 {
+        let message = format!("round {round}");
+        git(
+            &f.remote,
+            &["commit", "-q", "--allow-empty", "-m", &message],
+        );
+        let (opened, first, second) = tokio::join!(
+            f.preparer
+                .fetch_change(&f.id, &bare, "origin", 7, &spec, "main"),
+            f.preparer
+                .fetch_change_base(&f.id, &bare, "origin", 7, "main"),
+            f.preparer
+                .fetch_change_base(&f.id, &bare, "origin", 7, "main"),
+        );
+        opened.expect("the open's fetch");
+        first.expect("a base refresh");
+        second.expect("another base refresh");
+    }
+}
+
+#[tokio::test]
 async fn checkout_uses_the_fetched_ref_when_the_forge_advertises_no_sha_or_an_older_sha() {
     let f = Fixture::new();
     let published = f.push_commit("first");

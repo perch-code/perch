@@ -18,7 +18,7 @@ use perch_forge::{
     AssigneeForge, BoxFuture, BrowsePage, BrowseQuery, ChangeStateAction, ChangeStateFeatures,
     ChangeStateForge, CheckProbe, CiForge, Conditional, CoreFeatures, CreateChangeRequest,
     CreateIssueRequest, Forge, ForgeError, HistoryForge, InlineCommentDraft, IssueEngagementForge,
-    IssueFeatures, IssueForge, IssueRead, MergeFeatures, MergeForge, MergeOptions,
+    IssueFeatures, IssueForge, IssueRead, MergeBaseForge, MergeFeatures, MergeForge, MergeOptions,
     NotificationFeatures, NotificationForge, NotificationPoll, ParsedForgeUrl, ParticipantForge,
     PostedComment, PostedCommentData, ReactionForge, RemoteFileForge, RepositoryMetaForge,
     ReviewFeatures, ReviewSubmission, ReviewVerdict, ReviewerForge, StarForge, SubjectRead,
@@ -1383,6 +1383,9 @@ impl Forge for GitHubForge {
     fn repositories(&self) -> Option<&dyn RepositoryMetaForge> {
         Some(self)
     }
+    fn merge_base(&self) -> Option<&dyn MergeBaseForge> {
+        Some(self)
+    }
 }
 
 impl ChangeStateForge for GitHubForge {
@@ -2120,6 +2123,22 @@ impl RepositoryMetaForge for GitHubForge {
         Box::pin(async move {
             self.client
                 .repository_size_kb(repo)
+                .await
+                .map_err(|e| self.map_err(e))
+        })
+    }
+}
+
+impl MergeBaseForge for GitHubForge {
+    fn merge_base<'a>(
+        &'a self,
+        repo: &'a RepoKey,
+        base_sha: &'a str,
+        head_sha: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ForgeError>> {
+        Box::pin(async move {
+            self.client
+                .merge_base(repo, base_sha, head_sha)
                 .await
                 .map_err(|e| self.map_err(e))
         })
