@@ -563,7 +563,7 @@ fn location_row(
                 .text_align(floem::text::Alignment::Right)
                 .selectable(false)
         }),
-        line_text(text, symbol),
+        line_text(text, symbol, false),
     ))
     .on_event_stop(el::Click, move |_, _| {
         if base {
@@ -585,13 +585,12 @@ fn location_row(
 }
 
 /// The line's text in the code font, every whole-word occurrence of the
-/// symbol in the accent colour and semibold. Rich text wraps, and a long
-/// line must not; the clip is one row tall, so only the first line shows
-/// and the row keeps its height.
-pub(crate) fn line_text(text: String, symbol: String) -> impl IntoView {
+/// symbol in semibold. Muted lines keep the weight without the accent
+/// colour. Clip rich text to one row so only the first line shows.
+pub(crate) fn line_text(text: String, symbol: String, muted: bool) -> impl IntoView {
     // Laid out again when the appearance changes: the colours are in it.
-    let (first, attrs) = layout(&text, &symbol);
-    rich_text(first, attrs, move || layout(&text, &symbol))
+    let (first, attrs) = layout(&text, &symbol, muted);
+    rich_text(first, attrs, move || layout(&text, &symbol, muted))
         .style(|s| s.width_full())
         .clip()
         .style(|s| {
@@ -601,21 +600,24 @@ pub(crate) fn line_text(text: String, symbol: String) -> impl IntoView {
         })
 }
 
-fn layout(text: &str, symbol: &str) -> (String, AttrsList) {
+fn layout(text: &str, symbol: &str, muted: bool) -> (String, AttrsList) {
     let code: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+    let color = if muted {
+        theme::fg_muted()
+    } else {
+        theme::fg()
+    };
+    let emphasis = if muted { color } else { theme::accent() };
     let base = || {
         Attrs::new()
-            .color(theme::fg())
+            .color(color)
             .font_size(theme::code_font_size())
             .family(&code)
             .line_height(LineHeightValue::Pt(theme::REFERENCES_ROW_HEIGHT as f32))
     };
     let mut list = AttrsList::new(base());
     for range in occurrences(text, symbol) {
-        list.add_span(
-            range,
-            base().weight(theme::weight_strong()).color(theme::accent()),
-        );
+        list.add_span(range, base().weight(theme::weight_strong()).color(emphasis));
     }
     (text.to_string(), list)
 }
@@ -740,6 +742,17 @@ mod tests {
             failed: None,
             asked: None,
         }
+    }
+
+    #[test]
+    fn a_muted_line_keeps_the_symbols_weight_without_the_accent_colour() {
+        let (_, normal) = layout("self.run()", "run", false);
+        assert_eq!(normal.defaults().get_color(), Some(theme::fg()));
+        assert_eq!(normal.get_span(5).get_color(), Some(theme::accent()));
+        let (_, muted) = layout("self.run()", "run", true);
+        assert_eq!(muted.defaults().get_color(), Some(theme::fg_muted()));
+        assert_eq!(muted.get_span(5).get_color(), Some(theme::fg_muted()));
+        assert_eq!(muted.get_span(5).get_weight(), Some(theme::weight_strong()));
     }
 
     #[test]

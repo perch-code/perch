@@ -1788,7 +1788,10 @@ Type Definition**. `Cmd-click` and `Escape` are fixed.
 
 A single match opens immediately. Pick from the results when several match.
 In **Show Call Hierarchy**, expand a caller or switch to **Callees** to follow
-calls in the other direction.
+calls in the other direction. Perch shows likely test callers in grey. It looks
+for test paths such as `tests/` and `*.spec.ts`, test annotations such as
+`@Test` or `#[tokio::test]`, and enclosing test scopes such as `#[cfg(test)]`
+modules, test classes, or `describe(…)` blocks.
 
 ![Call hierarchy for start_compaction_job with an expanded caller and the Callers and Callees buttons](../website/img/guide/callers-light.png)
 

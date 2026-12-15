@@ -82,6 +82,7 @@ pub(crate) enum Row {
         expanded: bool,
         pending: bool,
         repeats: bool,
+        test_caller: bool,
     },
     /// A line under an expanded row with nothing under it: no callers,
     /// or a recursive call, or the calls still on their way.
@@ -125,6 +126,7 @@ pub(crate) fn rows(hierarchy: &Hierarchy) -> Vec<Row> {
             expanded: row.expanded,
             pending: row.pending.is_some(),
             repeats: row.repeats,
+            test_caller: row.test_caller,
         });
         // What an open row with nothing under it says.
         let has_children = hierarchy
@@ -294,8 +296,19 @@ fn tree(state: ReviewState) -> impl IntoView {
                 expanded,
                 pending,
                 repeats,
+                test_caller,
             } => item_row(
-                state, at, depth, name, place, text, emphasis, expanded, pending, repeats,
+                state,
+                at,
+                depth,
+                name,
+                place,
+                text,
+                emphasis,
+                expanded,
+                pending,
+                repeats,
+                test_caller,
             )
             .into_any(),
         },
@@ -332,6 +345,7 @@ fn item_row(
     expanded: bool,
     pending: bool,
     repeats: bool,
+    test_caller: bool,
 ) -> impl IntoView {
     let is_root = depth == 0;
     Stack::horizontal((
@@ -344,7 +358,7 @@ fn item_row(
                 } else {
                     theme::weight_emphasis()
                 })
-                .color(if repeats {
+                .color(if repeats || test_caller {
                     theme::fg_muted()
                 } else {
                     theme::fg()
@@ -362,7 +376,7 @@ fn item_row(
         if text.is_empty() {
             Empty::new().into_any()
         } else {
-            line_text(text, emphasis)
+            line_text(text, emphasis, test_caller)
                 .style(|s| s.margin_left(14.0))
                 .into_any()
         },
@@ -452,6 +466,7 @@ mod tests {
     fn call(name: &str, line: u32, text: &str) -> Call {
         Call {
             item: item(name, line),
+            test_caller: false,
             site: Located {
                 path: format!("src/{name}.rs"),
                 outside: None,
@@ -558,6 +573,42 @@ mod tests {
         assert_eq!(turned.rows.len(), 1);
         assert_eq!(turned.rows[0].pending, Some(11));
         assert_eq!(turned.root.name, "run");
+    }
+
+    #[test]
+    fn a_nested_test_caller_is_muted_and_its_ancestors_are_not() {
+        use floem::headless::{HeadlessHarness, TestRoot};
+        use floem::style::TextColor;
+
+        fn find(id: floem::ViewId, text: &str) -> Option<floem::ViewId> {
+            if id.debug_name().contains(text) {
+                return Some(id);
+            }
+            id.children()
+                .into_iter()
+                .find_map(|child| find(child, text))
+        }
+
+        let root = TestRoot::new();
+        let state = ReviewState::new();
+        let mut hierarchy = Hierarchy::new(item("run", 0), root_place(), Direction::Callers, 1);
+        hierarchy.fill(1, vec![call("step", 2, "run();")]);
+        hierarchy.expanding(1, 2);
+        let mut test = call("handles_empty", 10, "step();");
+        test.test_caller = true;
+        hierarchy.fill(2, vec![test]);
+        state.open_hierarchy(hierarchy);
+        let mut harness = HeadlessHarness::new_with_size(root, tree(state), 900.0, 240.0);
+        harness.rebuild();
+        harness.paint();
+        let color = |name| {
+            let label = find(harness.root_id(), name).unwrap();
+            harness.get_computed_style(label).get(TextColor)
+        };
+        assert_eq!(color("run"), Some(theme::fg()));
+        assert_eq!(color("step"), Some(theme::fg()));
+        assert_eq!(color("handles_empty"), Some(theme::fg_muted()));
+        assert!(theme::dark_check::light_left(&mut harness).is_empty());
     }
 
     #[test]

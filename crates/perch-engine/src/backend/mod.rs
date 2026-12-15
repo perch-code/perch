@@ -40,6 +40,7 @@ use windows::{CommandSender, Fencing, View, Views};
 pub use windows::{EventSender, WindowId, NO_WINDOW};
 
 mod avatar;
+mod calls;
 mod check_watch;
 mod cli_hosts;
 pub(crate) mod client;
@@ -7536,21 +7537,21 @@ fn spawn_calls(
             return;
         };
 
-        // Each call as its item and the location of its first call site.
-        let named: Result<
-            Vec<(
-                perch_lsp::lsp_types::CallHierarchyItem,
-                perch_lsp::lsp_types::Location,
-            )>,
-            perch_lsp::Error,
-        > = match direction {
+        // Each call as its item, first call site, and (for incoming calls) all
+        // call-site positions so mixed test/production callers stay unmuted.
+        let named: Result<Vec<calls::NamedCall>, perch_lsp::Error> = match direction {
             Direction::Callers => client.incoming_calls(item).await.map(|calls| {
                 calls
                     .into_iter()
                     .filter_map(|c| {
                         let range = *c.from_ranges.first()?;
                         let uri = c.from.uri.clone();
-                        Some((c.from, perch_lsp::lsp_types::Location { uri, range }))
+                        let call_sites = c.from_ranges.iter().map(|r| r.start).collect();
+                        Some(calls::NamedCall {
+                            item: c.from,
+                            location: perch_lsp::lsp_types::Location { uri, range },
+                            call_sites,
+                        })
                     })
                     .collect()
             }),
@@ -7561,13 +7562,14 @@ fn spawn_calls(
                         .into_iter()
                         .filter_map(|c| {
                             let range = *c.from_ranges.first()?;
-                            Some((
-                                c.to,
-                                perch_lsp::lsp_types::Location {
+                            Some(calls::NamedCall {
+                                item: c.to,
+                                location: perch_lsp::lsp_types::Location {
                                     uri: uri.clone(),
                                     range,
                                 },
-                            ))
+                                call_sites: Vec::new(),
+                            })
                         })
                         .collect()
                 })
@@ -7583,30 +7585,7 @@ fn spawn_calls(
                 return;
             }
         };
-        let mut calls = Vec::with_capacity(named.len());
-        for (call_item, location) in named {
-            let Some(site) = read_locations(&worktree, &[location], Some(&client), None)
-                .await
-                .into_iter()
-                .next()
-            else {
-                continue;
-            };
-            calls.push(crate::review::model::Call {
-                item: call_item,
-                site,
-            });
-        }
-        // Callers in the order the panel lists locations: by file, the
-        // worktree's first, then by line.
-        calls.sort_by(|a, b| {
-            a.site
-                .outside
-                .is_some()
-                .cmp(&b.site.outside.is_some())
-                .then_with(|| a.site.path.cmp(&b.site.path))
-                .then(a.site.line.cmp(&b.site.line))
-        });
+        let calls = calls::read_calls(&client, direction, named).await;
         let _ = events.send(Event::LspCalls {
             token,
             calls: Ok(calls),
@@ -26866,6 +26845,149 @@ async fn resolve(
     Some((client, worktree.join(path)))
 }
 
+/// Largest file parsed with tree-sitter for enclosing test-scope checks.
+const MAX_SCOPE_PARSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// One file cached by [`LocationReader`]: its raw text, line index, and a
+/// lazily parsed syntax tree for enclosing-scope checks.
+pub(super) struct SourceFile {
+    text: Arc<str>,
+    line_starts: Vec<usize>,
+    scopes: Option<Option<perch_syntax::ScopeTree>>,
+}
+
+impl SourceFile {
+    fn new(text: impl Into<Arc<str>>) -> Self {
+        let text: Arc<str> = text.into();
+        let mut line_starts = vec![0];
+        for (i, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        Self {
+            text,
+            line_starts,
+            scopes: None,
+        }
+    }
+
+    pub(super) fn line(&self, index: usize) -> Option<&str> {
+        let start = *self.line_starts.get(index)?;
+        let end = self
+            .line_starts
+            .get(index + 1)
+            .map_or(self.text.len(), |&next| next.saturating_sub(1));
+        let line = self.text.get(start..end)?;
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+
+    /// Raw source and lazily parsed scope tree for `path`, if supported.
+    /// Parsed off the async executor so large files don't stall workers.
+    pub(super) async fn scopes(&mut self, path: &str) -> Option<(&str, &perch_syntax::ScopeTree)> {
+        if self.scopes.is_none() {
+            let parsed = match perch_syntax::Language::from_path(path) {
+                Some(language) if self.text.len() <= MAX_SCOPE_PARSE_BYTES => {
+                    let text = self.text.clone();
+                    tokio::task::spawn_blocking(move || {
+                        perch_syntax::ScopeTree::parse(language, &text)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                _ => None,
+            };
+            self.scopes = Some(parsed);
+        }
+        let tree = self.scopes.as_ref()?.as_ref()?;
+        Some((&self.text, tree))
+    }
+}
+
+/// The files behind one list of locations or calls. Several callers can
+/// share a file, and a caller's declaration and its call site need the
+/// same version of that file.
+struct LocationReader<'a> {
+    worktree: &'a Path,
+    client: Option<&'a perch_lsp::Client>,
+    base_file: Option<&'a Path>,
+    home: Option<PathBuf>,
+    texts: std::collections::HashMap<PathBuf, SourceFile>,
+}
+
+impl<'a> LocationReader<'a> {
+    fn new(
+        worktree: &'a Path,
+        client: Option<&'a perch_lsp::Client>,
+        base_file: Option<&'a Path>,
+    ) -> Self {
+        Self {
+            worktree,
+            client,
+            base_file,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            texts: std::collections::HashMap::new(),
+        }
+    }
+
+    async fn read(
+        &mut self,
+        location: &perch_lsp::lsp_types::Location,
+    ) -> Option<(crate::review::model::Located, &mut SourceFile)> {
+        let uri = location.uri.as_str();
+        // A class in a jar or the JDK, as jdtls names one: known by its URI
+        // without the query, its text the source jdtls gives.
+        let (target, class_server) = if perch_lsp::server::is_class_file(uri) {
+            let client = self
+                .client
+                .filter(|c| c.kind() == perch_lsp::ServerKind::Jdtls)?;
+            (PathBuf::from(client.remember_class_file(uri)), Some(client))
+        } else {
+            (perch_lsp::client::uri_to_path(uri)?, None)
+        };
+        let (path, outside) = match target.strip_prefix(self.worktree) {
+            Ok(relative) => (relative.to_string_lossy().into_owned(), None),
+            Err(_) => (
+                target.to_string_lossy().into_owned(),
+                Some(crate::review::model::outside_label(
+                    &target,
+                    self.home.as_deref(),
+                )),
+            ),
+        };
+        if !self.texts.contains_key(&target) {
+            // The server counts lines in the text it was given, which for
+            // a file shown under a commit or a base overlay is not the disk's.
+            let text: Option<Arc<str>> = if let Some(server) = class_server {
+                server.class_file_contents(&path).await.map(Arc::from)
+            } else if let Some(given) = self.client.and_then(|c| c.given(&target)) {
+                Some(given)
+            } else {
+                tokio::fs::read_to_string(&target).await.ok().map(Arc::from)
+            };
+            self.texts.insert(
+                target.clone(),
+                SourceFile::new(text.unwrap_or_else(|| Arc::from(""))),
+            );
+        }
+        let file = self.texts.get_mut(&target)?;
+        let line = location.range.start.line as usize;
+        let site = crate::review::model::Located {
+            path,
+            outside,
+            line: line + 1,
+            character: location.range.start.character as usize,
+            text: file
+                .line(line)
+                .map(|l| l.trim().to_string())
+                .unwrap_or_default(),
+            base: self.base_file == Some(target.as_path()),
+        };
+        Some((site, file))
+    }
+}
+
 /// Each location with its line's text, read here so the panel needs no
 /// file loads. A location inside the worktree is relative to it; one
 /// outside, in a dependency or the standard library, keeps its absolute
@@ -26878,83 +27000,12 @@ async fn read_locations(
     client: Option<&perch_lsp::Client>,
     base_file: Option<&Path>,
 ) -> Vec<crate::review::model::Located> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let mut texts: std::collections::HashMap<std::path::PathBuf, Vec<String>> =
-        std::collections::HashMap::new();
+    let mut reader = LocationReader::new(worktree, client, base_file);
     let mut out = Vec::new();
     for location in locations {
-        let uri = location.uri.to_string();
-        // A class in a jar or the JDK, as jdtls names one: known by its URI
-        // without the query, its text the source jdtls gives.
-        if perch_lsp::server::is_class_file(&uri) {
-            let Some(client) = client.filter(|c| c.kind() == perch_lsp::ServerKind::Jdtls) else {
-                continue;
-            };
-            let key = client.remember_class_file(&uri);
-            let target = std::path::PathBuf::from(&key);
-            if !texts.contains_key(&target) {
-                let lines = client
-                    .class_file_contents(&key)
-                    .await
-                    .map(|t| t.lines().map(str::to_string).collect())
-                    .unwrap_or_default();
-                texts.insert(target.clone(), lines);
-            }
-            let line = location.range.start.line as usize;
-            out.push(crate::review::model::Located {
-                outside: Some(crate::review::model::outside_label(
-                    &target,
-                    home.as_deref(),
-                )),
-                path: key,
-                line: line + 1,
-                character: location.range.start.character as usize,
-                text: texts[&target]
-                    .get(line)
-                    .map(|l| l.trim().to_string())
-                    .unwrap_or_default(),
-                base: false,
-            });
-            continue;
+        if let Some((site, _)) = reader.read(location).await {
+            out.push(site);
         }
-        let Some(target) = perch_lsp::client::uri_to_path(&uri) else {
-            continue;
-        };
-        let (path, outside) = match target.strip_prefix(worktree) {
-            Ok(relative) => (relative.to_string_lossy().into_owned(), None),
-            Err(_) => (
-                target.to_string_lossy().into_owned(),
-                Some(crate::review::model::outside_label(
-                    &target,
-                    home.as_deref(),
-                )),
-            ),
-        };
-        if !texts.contains_key(&target) {
-            // The server counts lines in the text it was given, which for
-            // a file shown under a commit or a base overlay is not the disk's.
-            let text = match client.and_then(|c| c.given(&target)) {
-                Some(given) => Some(given.to_string()),
-                None => tokio::fs::read_to_string(&target).await.ok(),
-            };
-            let lines = text
-                .map(|t| t.lines().map(str::to_string).collect())
-                .unwrap_or_default();
-            texts.insert(target.clone(), lines);
-        }
-        let line = location.range.start.line as usize;
-        let text = texts[&target]
-            .get(line)
-            .map(|l| l.trim().to_string())
-            .unwrap_or_default();
-        out.push(crate::review::model::Located {
-            path,
-            outside,
-            line: line + 1,
-            character: location.range.start.character as usize,
-            text,
-            base: base_file == Some(target.as_path()),
-        });
     }
     out.sort_by(|a, b| {
         a.outside

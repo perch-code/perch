@@ -600,6 +600,9 @@ pub struct Call {
     /// line's text. In the caller's file for a caller, and in the file of
     /// the function above for a callee.
     pub site: Located,
+    /// The caller looks like a test. Always false for outgoing calls.
+    #[serde(default)]
+    pub test_caller: bool,
 }
 
 /// How a question runs: which agent, which of its models, and how hard

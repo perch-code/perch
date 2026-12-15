@@ -248,6 +248,7 @@ pub struct HierarchyRow {
     pub depth: usize,
     /// The call sites: none for the root, whose place is its definition.
     pub site: Option<Located>,
+    pub test_caller: bool,
     /// Which name the call's line emphasises: the callee's.
     pub emphasis: String,
     pub expanded: bool,
@@ -296,6 +297,7 @@ impl Hierarchy {
             item: root.clone(),
             depth: 0,
             site: None,
+            test_caller: false,
             emphasis: root.name.clone(),
             expanded: false,
             pending: Some(token),
@@ -333,6 +335,7 @@ impl Hierarchy {
                     item: call.item,
                     depth: depth + 1,
                     site: Some(call.site),
+                    test_caller: call.test_caller,
                     emphasis,
                     expanded: false,
                     pending: None,

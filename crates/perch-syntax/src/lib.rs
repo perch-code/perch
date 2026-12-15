@@ -8,6 +8,9 @@ use std::sync::OnceLock;
 
 use tree_sitter_highlight::{Highlight, HighlightConfiguration, HighlightEvent, Highlighter};
 
+mod scopes;
+pub use scopes::{Scope, ScopeTree};
+
 /// Capture names requested from every grammar, in priority order.
 ///
 /// tree-sitter reports a capture as an index into this list, so the order
@@ -148,6 +151,23 @@ impl Language {
             "clojure" | "clj" | "cljs" | "cljc" | "edn" => Some(Language::Clojure),
             _ => None,
         }
+    }
+
+    pub(crate) fn tree_sitter_language(self) -> Option<tree_sitter::Language> {
+        Some(match self {
+            Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Language::Json => tree_sitter_json::LANGUAGE.into(),
+            Language::Markdown => tree_sitter_md::LANGUAGE.into(),
+            Language::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
+            Language::Yaml => tree_sitter_yaml::LANGUAGE.into(),
+            Language::Go => tree_sitter_go::LANGUAGE.into(),
+            Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Language::Java => tree_sitter_java::LANGUAGE.into(),
+            Language::Python => tree_sitter_python::LANGUAGE.into(),
+            Language::Clojure => tree_sitter_clojure_orchard::LANGUAGE.into(),
+        })
     }
 
     fn config(self) -> Option<&'static HighlightConfiguration> {
