@@ -74,13 +74,16 @@ const NOTIFICATION_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Persisted JSON array of language-server warnings the reader muted via
 /// "Don't show again".
 pub const MUTED_LSP_WARNINGS_META_KEY: &str = "lsp.muted_warnings";
+/// Item IDs whose last selected description tab was Summary.
+pub const SUMMARY_ITEMS_META_KEY: &str = "review.summary_items";
 
 /// Settings the UI keeps between launches. Sent back at startup. Show
 /// whole is not here: it is the open tab's, and every file opens folded.
-pub const UI_META_KEYS: [&str; 6] = [
+pub const UI_META_KEYS: [&str; 7] = [
     "item_filters",
     "review.layout",
     "review.wrap",
+    SUMMARY_ITEMS_META_KEY,
     "drawer.view",
     "drawer.width",
     MUTED_LSP_WARNINGS_META_KEY,

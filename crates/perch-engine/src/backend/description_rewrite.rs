@@ -5,7 +5,7 @@
 //! checks its SQLite cache for a rewrite matching the current prompt, title,
 //! body, head commit (for PRs), model, and effort. On a miss, it spawns a
 //! read-only agent run in the background, stores the result, and emits
-//! [`Event::DescriptionRewrite`] so the UI can animate the replacement.
+//! [`Event::DescriptionRewrite`] so the UI can show the summary.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -65,9 +65,7 @@ pub enum DescriptionRewrite {
         model: String,
         effort: String,
         body: String,
-        /// `true` when freshly generated in this session (triggers the
-        /// transition animation if the reader is viewing the description);
-        /// `false` when loaded from cache.
+        /// `true` when generated in this session, `false` when loaded from cache.
         fresh: bool,
     },
     Failed {

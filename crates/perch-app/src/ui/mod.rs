@@ -105,7 +105,7 @@ pub fn app_view(state: AppState, review: ReviewState, backend: Rc<Backend>) -> i
     let pointer_backend = backend.clone();
     let references_backend = backend.clone();
 
-    // Settings the sidebar asks to be remembered go through here, which is
+    // Settings the UI asks to be remembered go through here, which is
     // where the backend handle is.
     {
         let backend = backend.clone();

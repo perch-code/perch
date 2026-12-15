@@ -2758,60 +2758,191 @@ mod tests {
         assert!(!shown(&harness, "description-more"));
     }
 
-    /// A model-rewritten description shows a quiet provenance bar with an
-    /// inline toggle to flip between the summary and the original text.
-    #[test]
-    fn description_rewrite_bar_shows_provenance_and_toggles_original() {
-        use crate::backend::DescriptionRewrite;
-        use floem::reactive::SignalWith;
+    fn deliver_summary(app: AppState, item_id: &str, body: &str, fresh: bool) {
+        app.apply(crate::backend::Event::DescriptionRewrite {
+            item_id: item_id.into(),
+            state: crate::backend::DescriptionRewrite::Ready {
+                model: "gemini-4-neon".into(),
+                effort: "medium".into(),
+                body: body.into(),
+                fresh,
+            },
+        });
+    }
 
-        let (mut harness, app, state) = app_harness();
-        let item_id = state
-            .item
-            .with_untracked(|i| i.as_ref().unwrap().id.clone());
+    fn start_summary(app: AppState) {
+        app.apply(crate::backend::Event::DescriptionRewrite {
+            item_id: "wt".into(),
+            state: crate::backend::DescriptionRewrite::Running {
+                model: "gemini-4-neon".into(),
+                effort: "medium".into(),
+            },
+        });
+    }
+
+    #[test]
+    fn a_fresh_summary_adds_tabs_without_replacing_the_description() {
+        use floem::prelude::{Code, Modifiers, NamedKey};
+
+        let (mut harness, app, _) = app_harness();
+        let root = harness.root_id();
         assert!(!shown(&harness, "description-rewriting"));
         assert!(!shown(&harness, "description-rewritten"));
 
-        app.description_rewrites.update(|m| {
-            m.insert(
-                item_id.clone(),
-                DescriptionRewrite::Running {
-                    model: "gemini-4-neon".into(),
-                    effort: "medium".into(),
-                },
-            );
-        });
+        start_summary(app);
         settle(&mut harness);
         assert!(shown(&harness, "description-rewriting"));
         assert!(!shown(&harness, "description-rewritten"));
+        let description = find(root, "The description.").unwrap();
 
-        app.description_rewrites.update(|m| {
-            m.insert(
-                item_id.clone(),
-                DescriptionRewrite::Ready {
-                    model: "gemini-4-neon".into(),
-                    effort: "medium".into(),
-                    body: "Concise Churchill summary.".into(),
-                    fresh: false,
-                },
-            );
-        });
+        deliver_summary(app, "wt", "A short summary.", true);
         settle(&mut harness);
         assert!(!shown(&harness, "description-rewriting"));
         assert!(shown(&harness, "description-rewritten"));
-        assert!(find(harness.root_id(), "Show original").is_some());
-        assert!(find(harness.root_id(), "Concise Churchill summary.").is_some());
+        assert_eq!(find(root, "The description."), Some(description));
+        assert!(find(root, "A short summary.").is_none());
+        assert!(!shown(&harness, "description-summary-model"));
 
-        let toggle = find(harness.root_id(), "description-rewrite-toggle").unwrap();
-        click_on(&mut harness, toggle);
-        settle(&mut harness);
-        assert!(find(harness.root_id(), "Show summary").is_some());
-        assert!(find(harness.root_id(), "Concise Churchill summary.").is_none());
+        let original = find(root, "description-original-tab").unwrap();
+        let summary = find(root, "description-summary-tab").unwrap();
+        assert!(find(original, "Description").is_some());
+        assert!(find(summary, "Summary").is_some());
+        assert!(original.get_visual_rect_no_clip().x1 <= summary.get_visual_rect_no_clip().x0);
+        click_on(&mut harness, original);
+        assert_eq!(find(root, "The description."), Some(description));
 
-        click_on(&mut harness, toggle);
+        click_on(&mut harness, summary);
+        assert!(find(root, "A short summary.").is_some());
+        assert!(shown(&harness, "description-summary-model"));
+        assert!(!shown(&harness, "description-more"));
+
+        summary.request_focus();
+        harness.rebuild();
+        for (code, named, tab) in [
+            (Code::ArrowLeft, NamedKey::ArrowLeft, original),
+            (Code::ArrowRight, NamedKey::ArrowRight, summary),
+        ] {
+            harness.dispatch_event(key(code, named, Modifiers::empty(), false));
+            settle(&mut harness);
+            assert!(harness.is_focused(tab));
+            assert_eq!(shown(&harness, "description-summary-model"), tab == summary);
+            assert_eq!(
+                app.summary_items.get_untracked().contains("wt"),
+                tab == summary
+            );
+        }
+    }
+
+    #[test]
+    fn the_description_tab_is_remembered_separately_for_each_item() {
+        use crate::review::cards::more;
+
+        let (mut harness, app, state) = app_harness();
+        let root = harness.root_id();
+        // Even identical descriptions belong to different items.
+        let open = |harness: &mut HeadlessHarness, id: &str| {
+            state
+                .item
+                .update(|item| Arc::make_mut(item.as_mut().unwrap()).id = id.into());
+            settle(harness);
+        };
+        deliver_summary(app, "wt", "First summary.", false);
+        deliver_summary(app, "other", "Second summary.", false);
         settle(&mut harness);
-        assert!(find(harness.root_id(), "Show original").is_some());
-        assert!(find(harness.root_id(), "Concise Churchill summary.").is_some());
+        assert!(find(root, "The description.").is_some());
+        let card = || find(root, "card:description").unwrap();
+        more::pick(&mut harness, card(), "Show summary");
+        assert!(find(root, "First summary.").is_some());
+
+        open(&mut harness, "other");
+        assert!(find(root, "The description.").is_some());
+        click_on(&mut harness, find(root, "description-summary-tab").unwrap());
+        assert!(find(root, "Second summary.").is_some());
+
+        open(&mut harness, "wt");
+        assert!(find(root, "First summary.").is_some());
+        more::pick(&mut harness, card(), "Show original description");
+        open(&mut harness, "other");
+        assert!(find(root, "Second summary.").is_some());
+        open(&mut harness, "wt");
+        assert!(find(root, "The description.").is_some());
+        assert!(!shown(&harness, "description-summary-model"));
+    }
+
+    #[test]
+    fn a_saved_summary_opens_from_cache_but_a_new_run_does_not_switch_tabs() {
+        use crate::backend::{Backend, Command, Event, SUMMARY_ITEMS_META_KEY};
+        use crate::review::model::ItemTab;
+
+        let (backend, mut commands) = Backend::recording();
+        let (mut harness, app, _) = app_harness_on(backend, discussion());
+        deliver_summary(app, "wt", "Cached summary.", false);
+        settle(&mut harness);
+        let summary = find(harness.root_id(), "description-summary-tab").unwrap();
+        click_on(&mut harness, summary);
+        let saved = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                Command::SetMeta { key, value } if key == SUMMARY_ITEMS_META_KEY => Some(value),
+                _ => None,
+            })
+            .expect("the tab choice was saved");
+
+        let (mut harness, app, state) = app_harness();
+        let root = harness.root_id();
+        app.apply(Event::Meta {
+            key: SUMMARY_ITEMS_META_KEY.into(),
+            value: Some(saved),
+        });
+        deliver_summary(app, "wt", "Cached summary.", false);
+        settle(&mut harness);
+        assert!(find(root, "Cached summary.").is_some());
+
+        start_summary(app);
+        settle(&mut harness);
+        assert!(find(root, "The description.").is_some());
+        deliver_summary(app, "wt", "New summary.", true);
+        settle(&mut harness);
+        assert!(find(root, "The description.").is_some());
+        assert!(!shown(&harness, "description-summary-model"));
+
+        // Waiting changed what was available, never the reader's last pick.
+        state.show_tab(ItemTab::Code);
+        settle(&mut harness);
+        state.show_tab(ItemTab::Conversation);
+        settle(&mut harness);
+        assert!(find(root, "New summary.").is_some());
+    }
+
+    #[test]
+    fn the_model_sits_opposite_show_more_and_show_less() {
+        let (mut harness, app, _) = app_harness();
+        deliver_summary(
+            app,
+            "wt",
+            &"A paragraph of the summary.\n\n".repeat(20),
+            false,
+        );
+        settle(&mut harness);
+        let summary = find(harness.root_id(), "description-summary-tab").unwrap();
+        click_on(&mut harness, summary);
+        settle(&mut harness);
+        let root = harness.root_id();
+        let more = find(root, "description-more").unwrap();
+        let model = find(root, "Summarized by Neon 4").unwrap();
+        let body = find(root, "description-text").unwrap();
+        for label in ["Show more", "Show less"] {
+            assert!(find(more, label).is_some());
+            let text = body.get_visual_rect_no_clip();
+            let credit = model.get_visual_rect_no_clip();
+            let button = more.get_visual_rect_no_clip();
+            assert!(credit.y0 >= text.y1 && credit.x0 > button.x1);
+            assert!((credit.x1 - text.x1).abs() < 1.0);
+            assert!((credit.center().y - button.center().y).abs() < 1.0);
+            if label == "Show more" {
+                click_on(&mut harness, more);
+                settle(&mut harness);
+            }
+        }
     }
 
     /// The page's end can be scrolled to, whatever wraps on it. Under a

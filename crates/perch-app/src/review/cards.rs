@@ -1595,54 +1595,49 @@ pub fn description_card(
     whole: RwSignal<bool>,
 ) -> impl IntoView {
     use crate::backend::DescriptionRewrite;
-    use std::cell::RefCell;
 
     let hovered = RwSignal::new(false);
-    let show_original = RwSignal::new(false);
-    let animating: RwSignal<Option<String>> = RwSignal::new(None);
-    let anim_gen = Rc::new(Cell::new(0u64));
-    let animated_body: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-
-    let item_id = state
-        .item
-        .with_untracked(|i| i.as_ref().map(|i| i.id.clone()));
+    let item_id = Memo::new(move |_| state.item.with(|i| i.as_ref().map(|i| i.id.clone())));
     let rewrite = Memo::new(move |_| {
-        let id = item_id.as_deref()?;
-        app.description_rewrites.with(|m| m.get(id).cloned())
+        let id = item_id.get()?;
+        app.description_rewrites.with(|m| m.get(&id).cloned())
     });
 
-    // When a freshly rewritten description arrives while the reader is looking
-    // at this card, play a short matrix-style scramble transition into it.
-    {
-        let original = body.clone();
-        let anim_gen = anim_gen.clone();
-        let animated_body = animated_body.clone();
-        floem::reactive::Effect::new(move |_| {
-            let Some(DescriptionRewrite::Ready {
-                body: rewritten,
-                fresh: true,
-                ..
-            }) = rewrite.get()
-            else {
-                return;
-            };
-            if show_original.get_untracked()
-                || animated_body.borrow().as_deref() == Some(rewritten.as_str())
+    // Restore the reader's tab on opening an item, including when its
+    // cached summary arrives after the page. Finishing a run while the
+    // reader is here only makes the tab available.
+    let show_summary = RwSignal::new(false);
+    floem::reactive::Effect::new(move |previous| {
+        let id = item_id.get();
+        let current = show_summary.get_untracked();
+        let selected = rewrite.with(|rewrite| match rewrite {
+            Some(DescriptionRewrite::Ready { fresh: true, .. })
+                if previous.as_ref() == Some(&id) =>
             {
-                return;
+                current
             }
-            *animated_body.borrow_mut() = Some(rewritten.clone());
-            let token = anim_gen.get().wrapping_add(1);
-            anim_gen.set(token);
-            let from_text = matrix_preview(&original);
-            let to_text = matrix_preview(&rewritten);
-            start_matrix_animation(animating, anim_gen.clone(), token, from_text, to_text, 0);
+            Some(DescriptionRewrite::Ready { .. }) => id
+                .as_ref()
+                .is_some_and(|id| app.summary_items.with(|ids| ids.contains(id))),
+            _ => false,
         });
-    }
+        if current != selected {
+            show_summary.set(selected);
+        }
+        id
+    });
+    let select = move |summary| {
+        if let Some(id) = item_id.get_untracked() {
+            app.remember_summary_tab(&id, summary);
+        }
+        if show_summary.get_untracked() != summary {
+            show_summary.set(summary);
+        }
+    };
 
     let original_body = body.clone();
     let active_body = Memo::new(move |_| {
-        if !show_original.get() {
+        if show_summary.get() {
             if let Some(DescriptionRewrite::Ready { body, .. }) = rewrite.get() {
                 return body;
             }
@@ -1651,56 +1646,32 @@ pub fn description_card(
     });
 
     let body_view = dyn_container(
-        move || {
-            if animating.get().is_some() {
-                None
-            } else {
-                Some(active_body.get())
-            }
-        },
-        move |settled| match settled {
-            None => Label::derived(move || animating.get().unwrap_or_default())
-                .debug_name("description-matrix")
-                .style(|s| {
-                    s.width_full()
-                        .font_family(theme::CODE_FONT_STACK.to_string())
-                        .font_size(theme::TEXT_META)
-                        .line_height(1.45_f32)
-                        .color(theme::fg_muted())
-                        .text_wrap()
-                })
-                .into_any(),
-            Some(text) if text.trim().is_empty() => {
-                Label::derived(|| "No description.".to_string())
+        move || active_body.get(),
+        move |text| {
+            if text.trim().is_empty() {
+                Label::new("No description.")
                     .style(|s| s.font_size(theme::TEXT_BODY).color(theme::fg_subtle()))
                     .into_any()
+            } else {
+                markdown::render_document(&text, state).into_any()
             }
-            Some(text) => markdown::render_document(&text, state).into_any(),
         },
     )
     .style(|s| s.width_full());
 
     let scope = body_view.id();
-    let toggle_view: Rc<dyn Fn()> = {
-        let toggle_anim_gen = anim_gen.clone();
-        Rc::new(move || {
-            toggle_anim_gen.set(toggle_anim_gen.get().wrapping_add(1));
-            animating.set(None);
-            show_original.update(|v| *v = !*v);
-        })
-    };
     let more = More {
         quote: (!body.trim().is_empty()).then(|| quote_reply_action(state, body.clone(), scope)),
         toggle_summary: Some(ToggleRow {
             may: Rc::new(move || matches!(rewrite.get(), Some(DescriptionRewrite::Ready { .. }))),
             label: Rc::new(move || {
-                if show_original.get_untracked() {
-                    "Show summary".to_string()
-                } else {
+                if show_summary.get_untracked() {
                     "Show original description".to_string()
+                } else {
+                    "Show summary".to_string()
                 }
             }),
-            action: toggle_view.clone(),
+            action: Rc::new(move || select(!show_summary.get_untracked())),
         }),
         edit: Some(edit_in_card_action(
             state,
@@ -1724,7 +1695,6 @@ pub fn description_card(
         Some(DescriptionRewrite::Failed { .. }) | None => RewriteBar::Hidden,
     });
 
-    let bar_toggle = toggle_view.clone();
     let rewrite_bar = dyn_container(
         move || bar_state.get(),
         move |bar| match bar {
@@ -1747,66 +1717,7 @@ pub fn description_card(
                 .style(|s| s.items_center().gap(6.0).min_height(22.0))
                 .into_any()
             }
-            RewriteBar::Ready(model) => {
-                let model_name = crate::review::threads::model_label(&model);
-                let toggle_click = bar_toggle.clone();
-                let toggle_key = bar_toggle.clone();
-                Stack::horizontal((
-                    sidebar_glyph(SidebarIcon::Agents, theme::fg_subtle)
-                        .style(|s| s.size(12.0, 12.0).flex_shrink(0.0_f32)),
-                    Label::derived(move || {
-                        if show_original.get() {
-                            "Original description".to_string()
-                        } else {
-                            format!("Summarized by {model_name}")
-                        }
-                    })
-                    .style(|s| {
-                        s.font_size(theme::TEXT_META)
-                            .color(theme::fg_subtle())
-                            .selectable(false)
-                    }),
-                    Label::derived(|| "\u{b7}".to_string()).style(|s| {
-                        s.font_size(theme::TEXT_META)
-                            .color(theme::fg_subtle())
-                            .selectable(false)
-                    }),
-                    Label::derived(move || {
-                        if show_original.get() {
-                            "Show summary".to_string()
-                        } else {
-                            "Show original".to_string()
-                        }
-                    })
-                    .on_event_stop(el::Click, move |_, _| toggle_click())
-                    .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-                        if matches!(key.code, Code::Enter | Code::Space) {
-                            toggle_key();
-                            EventPropagation::Stop
-                        } else {
-                            EventPropagation::Continue
-                        }
-                    })
-                    .debug_name("description-rewrite-toggle")
-                    .style(|s| {
-                        clickable(s)
-                            .font_size(theme::TEXT_META)
-                            .color(theme::fg_muted())
-                            .padding_horiz(6.0)
-                            .height(22.0)
-                            .items_center()
-                            .flex_shrink(0.0_f32)
-                            .border_radius(theme::RADIUS)
-                            .selectable(false)
-                            .keyboard_navigable()
-                            .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
-                            .hover(|s| s.color(theme::fg()).background(theme::canvas_hover()))
-                    }),
-                ))
-                .debug_name("description-rewritten")
-                .style(|s| s.items_center().gap(6.0).min_height(22.0))
-                .into_any()
-            }
+            RewriteBar::Ready(_) => description_tabs(show_summary, select).into_any(),
         },
     )
     .style(move |s| {
@@ -1816,11 +1727,29 @@ pub fn description_card(
             .apply_if(hidden, |s| s.hide())
     });
 
+    let credit = Memo::new(move |_| match bar_state.get() {
+        RewriteBar::Ready(model) if show_summary.get() => {
+            Some(format!("Summarized by {}", threads::model_label(&model)))
+        }
+        _ => None,
+    });
+    let attribution = Label::derived(move || credit.get().unwrap_or_default())
+        .debug_name("description-summary-model")
+        .style(move |s| {
+            s.margin_left(LengthAuto::Auto)
+                .font_size(theme::TEXT_META)
+                .color(theme::fg_subtle())
+                .selectable(false)
+                .min_width(0.0)
+                .text_ellipsis()
+                .apply_if(credit.with(Option::is_none), |s| s.hide())
+        });
+
     let react = reactable(&target);
     let reactions = reactions_under(app, state, backend.clone(), &react);
     let shown = Stack::vertical((
         rewrite_bar,
-        clamped(state, body_view.into_any(), whole),
+        clamped(state, body_view.into_any(), whole, attribution),
         reactions,
     ))
     .style(|s| s.flex_col().width_full())
@@ -1848,103 +1777,108 @@ pub fn description_card(
     )
 }
 
-const MATRIX_STEPS: usize = 16;
-const MATRIX_FRAME_MS: u64 = 38;
-const MATRIX_MAX_CHARS: usize = 1200;
-const MATRIX_GLYPHS: &[char] = &[
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', '#', '$', '%',
-    '&', '*', '+', '=', '~', 'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ',
-];
-
-fn start_matrix_animation(
-    animating: RwSignal<Option<String>>,
-    anim_gen: Rc<Cell<u64>>,
-    token: u64,
-    from: String,
-    to: String,
-    step: usize,
-) {
-    if anim_gen.get() != token {
-        return;
-    }
-    if step >= MATRIX_STEPS {
-        animating.set(None);
-        return;
-    }
-    let progress = (step as f32 + 1.0) / (MATRIX_STEPS as f32 + 1.0);
-    animating.set(Some(matrix_frame(&from, &to, progress, step)));
-    floem::action::exec_after(
-        std::time::Duration::from_millis(MATRIX_FRAME_MS),
-        move |_| {
-            start_matrix_animation(animating, anim_gen, token, from, to, step + 1);
-        },
-    );
-}
-
-/// Strip light markdown punctuation and cap length so the transition stays
-/// compact and fast. Folded `<details>` appendices are omitted because they
-/// stay collapsed once rendered.
-fn matrix_preview(markdown: &str) -> String {
-    let mut out = String::new();
-    for line in markdown.lines().take(20) {
-        let trimmed = line.trim_start();
-        if trimmed
-            .get(..8)
-            .is_some_and(|head| head.eq_ignore_ascii_case("<details"))
-        {
-            break;
+/// The selected tab opens onto the description below the rule.
+fn description_tabs(
+    show_summary: RwSignal<bool>,
+    select: impl Fn(bool) + Copy + 'static,
+) -> impl IntoView {
+    let original_id = floem::ViewId::new();
+    let summary_id = floem::ViewId::new();
+    let tab = move |summary: bool, id, other: floem::ViewId| {
+        let on = move || show_summary.get() == summary;
+        let name = if summary { "Summary" } else { "Description" };
+        let label = Label::new(name).style(move |s| {
+            let on = on();
+            s.font_size(theme::TEXT_META)
+                .font_weight(if on {
+                    theme::weight_emphasis()
+                } else {
+                    theme::weight_body()
+                })
+                .color(if on { theme::fg() } else { theme::fg_muted() })
+                .selectable(false)
+        });
+        let inner = if summary {
+            let ink = move || {
+                if on() {
+                    theme::fg_muted()
+                } else {
+                    theme::fg_subtle()
+                }
+            };
+            Stack::horizontal((
+                sidebar_glyph(SidebarIcon::Agents, ink).style(|s| s.size(14.0, 14.0)),
+                label,
+            ))
+        } else {
+            Stack::horizontal((label,))
         }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        let cleaned = trimmed.trim_start_matches('#').trim_start();
-        for ch in cleaned.chars() {
-            if matches!(ch, '*' | '`') {
-                continue;
-            }
-            out.push(ch);
-            if out.chars().count() >= MATRIX_MAX_CHARS {
-                return out.trim_end().to_string();
-            }
-        }
-    }
-    out.trim_end().to_string()
-}
-
-/// One frame of a matrix-style character sweep from `from` to `to`.
-fn matrix_frame(from: &str, to: &str, progress: f32, tick: usize) -> String {
-    let from_chars: Vec<char> = from.chars().collect();
-    let to_chars: Vec<char> = to.chars().collect();
-    let len = (from_chars.len() as f32
-        + (to_chars.len() as f32 - from_chars.len() as f32) * progress)
-        .round()
-        .max(0.0) as usize;
-    let band = (len as f32 * 0.22).max(12.0);
-    let front = progress * (len as f32 + band);
-
-    let mut out = String::with_capacity(len);
-    for i in 0..len {
-        let target = to_chars.get(i).copied();
-        let source = from_chars.get(i).copied();
-        let pos = i as f32;
-        if pos < front - band {
-            if let Some(ch) = target {
-                out.push(ch);
-            }
-        } else if pos < front {
-            let preserve = target.or(source).filter(|c| *c == '\n' || *c == ' ');
-            if let Some(ws) = preserve {
-                out.push(ws);
+        .style(move |s| {
+            // Inset the page by one pixel on three sides. Vger only
+            // rounds a border when all four sides are alike.
+            s.items_center()
+                .gap(5.0)
+                .padding_horiz(12.0)
+                .height(32.0)
+                .pointer_events_none()
+                .apply_if(on(), |s| {
+                    s.background(theme::canvas())
+                        .border_top_left_radius(theme::RADIUS - 1.0)
+                        .border_top_right_radius(theme::RADIUS - 1.0)
+                })
+        });
+        Container::with_id(id, inner)
+            .on_event_stop(el::Click, move |_, _| select(summary))
+            .on_event(el::KeyDown, move |_, ev: &KeyboardEvent| match ev.code {
+                Code::Enter | Code::Space => {
+                    select(summary);
+                    EventPropagation::Stop
+                }
+                // Either arrow moves to the other tab, as there are two.
+                Code::ArrowLeft | Code::ArrowRight if ev.modifiers.is_empty() => {
+                    select(!summary);
+                    other.request_focus();
+                    EventPropagation::Stop
+                }
+                _ => EventPropagation::Continue,
+            })
+            .debug_name(if summary {
+                "description-summary-tab"
             } else {
-                let idx =
-                    i.wrapping_mul(31).wrapping_add(tick.wrapping_mul(17)) % MATRIX_GLYPHS.len();
-                out.push(MATRIX_GLYPHS[idx]);
-            }
-        } else if let Some(ch) = source.or(target) {
-            out.push(ch);
-        }
-    }
-    out
+                "description-original-tab"
+            })
+            .style(move |s| {
+                let s = clickable(s)
+                    .padding_horiz(1.0)
+                    .padding_top(1.0)
+                    .flex_shrink(0.0_f32)
+                    .border_top_left_radius(theme::RADIUS)
+                    .border_top_right_radius(theme::RADIUS)
+                    .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()));
+                if on() {
+                    // Only the selected tab sits above the rule and in the Tab order.
+                    s.keyboard_navigable()
+                        .background(theme::border())
+                        .z_index(1)
+                } else {
+                    s.focusable().hover(|s| s.background(theme::canvas_hover()))
+                }
+            })
+    };
+    Stack::horizontal((
+        tab(false, original_id, summary_id),
+        tab(true, summary_id, original_id),
+        Empty::new().style(|s| {
+            s.absolute()
+                .inset_bottom(0.0)
+                .width_full()
+                .height(1.0)
+                .background(theme::border())
+                .pointer_events_none()
+        }),
+    ))
+    .debug_name("description-rewritten")
+    .style(|s| s.items_center().gap(2.0).width_full())
 }
 
 /// How tall a description is drawn until the reader asks for the rest:
@@ -1955,7 +1889,8 @@ pub const DESCRIPTION_CLAMP: f64 = 320.0;
 /// A description's text, cut at `DESCRIPTION_CLAMP` when it is taller,
 /// with Show more under it to draw the whole of it while `whole` says so,
 /// and Show less to cut it again. Drawn whole while Cmd-F's bar is up, as
-/// a match in the cut-off part could not be scrolled to.
+/// a match in the cut-off part could not be scrolled to. A summary's
+/// attribution sits opposite Show more, even when the text fits.
 ///
 /// Show less sits at the foot of the whole text, often a screen or more
 /// under its top, and cutting it takes all that from over the reader:
@@ -1965,6 +1900,7 @@ pub(crate) fn clamped(
     state: ReviewState,
     text: floem::AnyView,
     whole: RwSignal<bool>,
+    attribution: impl IntoView,
 ) -> impl IntoView {
     // The text's own height: it does not shrink to the cut, which only
     // clips it.
@@ -1984,6 +1920,28 @@ pub(crate) fn clamped(
         )
         .style(|s| s.width_full().flex_shrink(0.0_f32));
     let cut = Memo::new(move |_| long.get() && !whole.get() && !state.conversation_find_open.get());
+    let more = text_action(
+        move || {
+            if whole.get() {
+                "Show less".to_string()
+            } else {
+                "Show more".to_string()
+            }
+        },
+        "description-more",
+        move || {
+            if whole.get_untracked() {
+                asked.set(true);
+            }
+            whole.update(|whole| *whole = !*whole)
+        },
+    )
+    .style(move |s| {
+        s.margin_left(-8.0)
+            .apply_if(!long.get() || state.conversation_find_open.get(), |s| {
+                s.hide()
+            })
+    });
     let clamped = Stack::vertical((
         Stack::vertical((
             text.clip().debug_name("description-text").style(move |s| {
@@ -1994,29 +1952,12 @@ pub(crate) fn clamped(
             cut_fade(cut),
         ))
         .style(|s| s.flex_col().width_full()),
-        text_action(
-            move || {
-                if whole.get() {
-                    "Show less".to_string()
-                } else {
-                    "Show more".to_string()
-                }
-            },
-            "description-more",
-            move || {
-                if whole.get_untracked() {
-                    asked.set(true);
-                }
-                whole.update(|whole| *whole = !*whole)
-            },
-        )
-        .style(move |s| {
-            s.margin_top(2.0)
-                .margin_left(-8.0)
+        Stack::horizontal((more, attribution)).style(|s| {
+            s.width_full()
+                .items_center()
+                .gap(8.0)
+                .margin_top(2.0)
                 .margin_bottom(-2.0)
-                .apply_if(!long.get() || state.conversation_find_open.get(), |s| {
-                    s.hide()
-                })
         }),
     ))
     .debug_name("description-clamped");
@@ -5149,29 +5090,6 @@ mod tests {
         let small = Size::new(200.0, 60.0);
         assert_eq!(row.fitted(face(100.0, 20.0), small), row);
         assert_eq!(byline.fitted(face(100.0, 20.0), small), byline);
-    }
-
-    #[test]
-    fn matrix_frame_sweeps_from_original_to_rewritten() {
-        let from = "Original PR summary text.";
-        let to = "Rewritten summary with assessment.";
-        let start = matrix_frame(from, to, 0.0, 0);
-        assert_eq!(start, from);
-        let mid = matrix_frame(from, to, 0.5, 4);
-        assert_ne!(mid, from);
-        assert_ne!(mid, to);
-        let end = matrix_frame(from, to, 1.0, 16);
-        assert_eq!(end, to);
-        assert_eq!(
-            matrix_preview("## Summary\n**Bold** `code`"),
-            "Summary\nBold code"
-        );
-        assert_eq!(
-            matrix_preview(
-                "Main point.\n\n<details>\n<summary>Appendix</summary>\nHidden\n</details>"
-            ),
-            "Main point."
-        );
     }
 
     #[test]

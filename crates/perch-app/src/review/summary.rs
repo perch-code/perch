@@ -300,7 +300,7 @@ fn worktree_summary(
                 } else {
                     crate::review::markdown::render_document(&description, state).into_any()
                 };
-                clamped(state, body_view, whole)
+                clamped(state, body_view, whole, Empty::new())
                     .style(move |s| s.width_full().apply_if(editing.get(), |s| s.hide()))
             };
 

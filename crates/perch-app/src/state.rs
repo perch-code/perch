@@ -455,6 +455,8 @@ pub struct AppState {
     pub issue_drafts: RwSignal<HashMap<String, crate::review::close_as_issue::IssueDraft>>,
     /// Automatic model-rewritten PR and issue descriptions, by item id.
     pub description_rewrites: RwSignal<HashMap<String, crate::backend::DescriptionRewrite>>,
+    /// Items the reader left on Summary. Every other item opens on Description.
+    pub summary_items: RwSignal<BTreeSet<String>>,
     /// Ordered persisted events for details the reader has opened. The first
     /// history page does not pull every transcript into memory.
     pub agent_run_events: RwSignal<HashMap<String, Arc<Vec<perch_core::comments::RunEventRecord>>>>,
@@ -592,7 +594,7 @@ pub struct AppState {
     pub focus_search: RwSignal<bool>,
     /// What is typed in the sidebar's search box.
     pub item_query: RwSignal<String>,
-    /// A setting the sidebar wants remembered, picked up by the root view
+    /// A setting the UI wants remembered, picked up by the root view
     /// which has the backend handle.
     pub pending_meta: RwSignal<Option<(String, String)>>,
 
@@ -689,6 +691,7 @@ impl AppState {
             pull_request_drafts: RwSignal::new(HashMap::new()),
             issue_drafts: RwSignal::new(HashMap::new()),
             description_rewrites: RwSignal::new(HashMap::new()),
+            summary_items: RwSignal::new(BTreeSet::new()),
             agent_run_events: RwSignal::new(HashMap::new()),
             agent_run_events_pages: RwSignal::new(HashMap::new()),
             drawer_view: RwSignal::new(crate::ui::drawer::DrawerView::Files),
@@ -912,6 +915,28 @@ impl AppState {
         });
     }
 
+    /// Only a choice by the reader changes what the next visit opens on.
+    pub fn remember_summary_tab(&self, item_id: &str, summary: bool) {
+        if self
+            .summary_items
+            .with_untracked(|ids| ids.contains(item_id))
+            == summary
+        {
+            return;
+        }
+        self.summary_items.update(|ids| {
+            if summary {
+                ids.insert(item_id.to_owned());
+            } else {
+                ids.remove(item_id);
+            }
+        });
+        if let Ok(json) = self.summary_items.with_untracked(serde_json::to_string) {
+            self.pending_meta
+                .set(Some((crate::backend::SUMMARY_ITEMS_META_KEY.into(), json)));
+        }
+    }
+
     /// A kept setting, or `None` for one not kept, which goes back to its
     /// default: a resync says every key, and a window that held a value
     /// another client has since taken out has to drop it.
@@ -948,6 +973,13 @@ impl AppState {
                         .set(value.is_some_and(|value| value.trim() == "on"));
                 }
             }
+            crate::backend::SUMMARY_ITEMS_META_KEY => match value.as_deref() {
+                Some(raw) => match serde_json::from_str(raw) {
+                    Ok(items) => self.summary_items.set(items),
+                    Err(e) => tracing::warn!(error = %e, "ignoring saved summary tabs"),
+                },
+                None => self.summary_items.set(BTreeSet::new()),
+            },
             "drawer.view" => {
                 let view = value
                     .as_deref()
