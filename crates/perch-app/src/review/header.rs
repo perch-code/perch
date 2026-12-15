@@ -115,8 +115,10 @@ fn leading(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl Into
 }
 
 /// The title, cut short with an ellipsis when the bar has no room for all
-/// of it, and then the whole of it is a tip on hover. It takes the pointer
-/// only while it is cut short, and a press on it still drags the window.
+/// of it. Hovering shows the pull request's or issue's number with the full
+/// title, or the full title of a local branch when it is cut short. It takes
+/// the pointer only when the tip has something to add, and a press on it
+/// still drags the window.
 ///
 /// The tip, not just the label, takes the pointer then. floem passes over
 /// a view whose `pointer_events` is none, in capture as well as at the
@@ -140,11 +142,13 @@ fn item_title(state: ReviewState) -> impl IntoView {
                 .text_ellipsis()
                 .min_width(0.0)
         });
-    tip_with(part_of_bar(label), move || title(state))
+    tip_with(part_of_bar(label), move || title_tip(state))
         .debug_name("title tip")
         .style(move |s| {
             s.min_width(0.0)
-                .apply_if(cut_short.get(), |s| s.pointer_events_auto())
+                .apply_if(cut_short.get() || subject_reference(state).is_some(), |s| {
+                    s.pointer_events_auto()
+                })
         })
 }
 
@@ -161,6 +165,41 @@ fn title(state: ReviewState) -> String {
                 .with(|i| i.as_ref().map(|i| i.title().to_string()))
         })
         .unwrap_or_default()
+}
+
+/// The pull request's or the issue's native reference (`#812`, `!812`), or
+/// `None` for a worktree of the reader's own.
+fn subject_reference(state: ReviewState) -> Option<String> {
+    let (kind, number) = state
+        .pull_request
+        .with(|p| {
+            p.as_ref()
+                .map(|p| (perch_core::ItemKind::PullRequest, p.number))
+        })
+        .or_else(|| {
+            state
+                .issue
+                .with(|i| i.as_ref().map(|i| (perch_core::ItemKind::Issue, i.number)))
+        })
+        .or_else(|| {
+            state.item.with(|i| {
+                i.as_ref()
+                    .and_then(|i| i.subject.as_ref())
+                    .map(|s| (s.kind(), s.number()))
+            })
+        })?;
+    Some(kind.reference(state.forge_kind(), number))
+}
+
+/// What the bar's title shows on hover: the pull request's or issue's
+/// reference and full title, or the full title alone for a local branch.
+fn title_tip(state: ReviewState) -> String {
+    let text = title(state);
+    match subject_reference(state) {
+        Some(reference) if text.is_empty() => reference,
+        Some(reference) => format!("{reference} \u{b7} {text}"),
+        None => text,
+    }
 }
 
 /// The item's state as the sidebar's rows draw it: the pull request or
@@ -597,22 +636,44 @@ pub(crate) mod tests {
         );
     }
 
-    /// A title that is cut short takes the pointer, so hovering it shows
-    /// the whole of it. One that fits is the bar's own surface.
+    /// A bare local worktree with no pull request or issue.
+    fn worktree_harness(worktree_title: &str) -> (HeadlessHarness, AppState, ReviewState) {
+        let app = AppState::new();
+        let state = ReviewState::new();
+        let now = "2026-09-20T12:00:00Z".parse().unwrap();
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
+        item.id = "worktree".into();
+        item.worktree_title = Some(worktree_title.into());
+        item.checkout = Some(checkout());
+        state.item.set(Some(Arc::new(item)));
+        state.ready.set(true);
+        state.phase.set(Phase::Ready);
+        state.composer_autofocus.set(false);
+        state.submit_review_autofocus.set(false);
+        let root = TestRoot::new();
+        let view = crate::ui::app_view(app, state, Rc::new(Backend::detached()));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 1400.0, 900.0);
+        harness.rebuild();
+        harness.paint();
+        (harness, app, state)
+    }
+
+    /// A title with something to add on hover — a pull request or issue
+    /// number, or a local branch title that is cut short — takes the pointer.
+    /// A local branch title that fits stays the bar's own surface.
     #[test]
-    fn only_a_title_cut_short_takes_the_pointer() {
-        let (harness, _, _) = pull_request_harness();
+    fn only_a_title_with_a_tip_takes_the_pointer() {
+        let (harness, _, _) = worktree_harness("Short branch");
         let title = rect(&harness, "item title").center();
         let hit = harness.element_id_at(title.x, title.y).unwrap();
         assert_eq!(
             hit.owning_id(),
             named(harness.root_id(), "item bar").unwrap(),
-            "a title that fits took the pointer"
+            "a local branch title that fits took the pointer"
         );
 
-        let mut pull = pull_request(812);
-        pull.title = "Add tracing spans to every read path, ".repeat(8);
-        let (mut harness, _, _) = pull_request_harness_with(pull);
+        let (mut harness, _, _) =
+            worktree_harness(&"Add tracing spans to every read path, ".repeat(8));
         harness.rebuild();
         harness.paint();
         let title = rect(&harness, "item title").center();
@@ -620,7 +681,25 @@ pub(crate) mod tests {
         assert_eq!(
             hit.owning_id(),
             named(harness.root_id(), "item title").unwrap(),
-            "a title cut short let the pointer through"
+            "a local branch title cut short let the pointer through"
+        );
+
+        let (harness, _, _) = pull_request_harness();
+        let title = rect(&harness, "item title").center();
+        let hit = harness.element_id_at(title.x, title.y).unwrap();
+        assert_eq!(
+            hit.owning_id(),
+            named(harness.root_id(), "item title").unwrap(),
+            "a pull request title let the pointer through instead of offering its number on hover"
+        );
+
+        let (harness, _, _) = issue_harness();
+        let title = rect(&harness, "item title").center();
+        let hit = harness.element_id_at(title.x, title.y).unwrap();
+        assert_eq!(
+            hit.owning_id(),
+            named(harness.root_id(), "item title").unwrap(),
+            "an issue title let the pointer through instead of offering its number on hover"
         );
     }
 
@@ -629,17 +708,26 @@ pub(crate) mod tests {
     /// none never hears the pointer rest. Headless runs fire no timers, so
     /// the tip's opening cannot be watched; what it hears can.
     #[test]
-    fn the_tip_of_a_title_cut_short_hears_the_pointer() {
-        let (harness, _, _) = pull_request_harness();
+    fn the_tip_hears_the_pointer_for_a_numbered_item_or_cut_short_title() {
+        let (mut harness, _, state) = worktree_harness("Short branch");
         let tip = named(harness.root_id(), "title tip").unwrap();
         assert!(
             tip.pointer_events_none(),
-            "a title that fits took the pointer"
+            "a local branch title that fits took the pointer"
         );
 
-        let mut pull = pull_request(812);
-        pull.title = "Add tracing spans to every read path, ".repeat(8);
-        let (mut harness, _, _) = pull_request_harness_with(pull);
+        // Opening a pull request on that worktree gives the tip a number to show.
+        state.pull_request.set(Some(Arc::new(pull_request(812))));
+        harness.rebuild();
+        harness.paint();
+        let tip = named(harness.root_id(), "title tip").unwrap();
+        assert!(
+            !tip.pointer_events_none(),
+            "the tip stayed deaf after the worktree gained a pull request"
+        );
+
+        let (mut harness, _, _) =
+            worktree_harness(&"Add tracing spans to every read path, ".repeat(8));
         harness.rebuild();
         harness.paint();
         let tip = named(harness.root_id(), "title tip").unwrap();
@@ -647,6 +735,61 @@ pub(crate) mod tests {
             !tip.pointer_events_none(),
             "the tip of a title cut short is deaf to the pointer"
         );
+
+        let (harness, _, _) = pull_request_harness();
+        let tip = named(harness.root_id(), "title tip").unwrap();
+        assert!(
+            !tip.pointer_events_none(),
+            "the tip of a pull request title is deaf to the pointer"
+        );
+
+        let (harness, _, _) = issue_harness();
+        let tip = named(harness.root_id(), "title tip").unwrap();
+        assert!(
+            !tip.pointer_events_none(),
+            "the tip of an issue title is deaf to the pointer"
+        );
+    }
+
+    #[test]
+    fn title_tip_includes_the_pull_request_or_issue_number() {
+        let (_, _, state) = pull_request_harness();
+        assert_eq!(title_tip(state), "#812 \u{b7} pull 812");
+
+        let mut mr = pull_request(42);
+        mr.repo = "gitlab.com/group/project".parse().unwrap();
+        mr.title = "Add Linux io_uring backend".into();
+        let (_, _, state) = pull_request_harness_with(mr);
+        assert_eq!(title_tip(state), "!42 \u{b7} Add Linux io_uring backend");
+
+        let (_, _, state) = issue_harness();
+        assert_eq!(title_tip(state), "#400 \u{b7} Trace reads");
+
+        let mut gl_issue = (*state.issue.get_untracked().unwrap()).clone();
+        gl_issue.repo = "gitlab.com/group/project".parse().unwrap();
+        gl_issue.number = 19;
+        gl_issue.title = "Track flushes".into();
+        state.issue.set(Some(Arc::new(gl_issue)));
+        assert_eq!(title_tip(state), "#19 \u{b7} Track flushes");
+
+        // Before the full PR detail lands, the item's subject still supplies the number.
+        let pending = ReviewState::new();
+        let now = "2026-09-20T12:00:00Z".parse().unwrap();
+        let mut item = Item::new(&"slatedb/slatedb".parse().unwrap(), now);
+        item.id = "pr".into();
+        item.subject = Some(ItemSubject::PullRequest(pull_request(99)));
+        pending.item.set(Some(Arc::new(item)));
+        assert_eq!(title_tip(pending), "#99 \u{b7} pull 99");
+
+        // Empty title still renders the reference cleanly.
+        let mut untitled = pull_request(7);
+        untitled.title.clear();
+        let (_, _, state) = pull_request_harness_with(untitled);
+        assert_eq!(title_tip(state), "#7");
+
+        // A bare local worktree has no number.
+        let (_, _, state) = worktree_harness("Refactor manifest reader");
+        assert_eq!(title_tip(state), "Refactor manifest reader");
     }
 
     /// Back and Forward sit in the side of the bar that lets the pointer
