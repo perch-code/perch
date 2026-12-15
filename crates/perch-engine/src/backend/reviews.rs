@@ -129,7 +129,8 @@ pub(super) fn link_duplicate(ctx: &Ctx, finding_id: &str, canonical_finding_id: 
             // Its draft went with it.
             ctx.send_threads(&finding.item_id);
             publish_finding(ctx, finding);
-            if let Ok(Some(canonical)) = cache(ctx, |cache| cache.load_finding(canonical_finding_id))
+            if let Ok(Some(canonical)) =
+                cache(ctx, |cache| cache.load_finding(canonical_finding_id))
             {
                 let canonical_group = canonical.created_group_id.clone();
                 publish_finding(ctx, canonical);
@@ -4057,29 +4058,29 @@ fn settle_or_consolidate_group(ctx: &Ctx, group_id: &str) {
         return;
     };
 
-    let choice = match super::review_consolidation::runnable_review_consolidation_model(
-        &ctx.config().agent,
-    ) {
-        Ok(Some(choice)) => choice,
-        Ok(None) => {
-            ctx.review_consolidations
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .finish(group_id);
-            settle_group(ctx, group_id);
-            return;
-        }
-        Err(message) => {
-            tracing::warn!(group = group_id, %message, "review consolidation unavailable");
-            ctx.notice(format!("Review consolidation skipped: {message}"));
-            ctx.review_consolidations
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .finish(group_id);
-            settle_group(ctx, group_id);
-            return;
-        }
-    };
+    let choice =
+        match super::review_consolidation::runnable_review_consolidation_model(&ctx.config().agent)
+        {
+            Ok(Some(choice)) => choice,
+            Ok(None) => {
+                ctx.review_consolidations
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finish(group_id);
+                settle_group(ctx, group_id);
+                return;
+            }
+            Err(message) => {
+                tracing::warn!(group = group_id, %message, "review consolidation unavailable");
+                ctx.notice(format!("Review consolidation skipped: {message}"));
+                ctx.review_consolidations
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finish(group_id);
+                settle_group(ctx, group_id);
+                return;
+            }
+        };
 
     let input = match super::review_consolidation::gather_input(ctx, &group.item_id, group_id) {
         Ok(Some(input)) => input,
