@@ -1776,6 +1776,7 @@ fn row(
             .style(|s| s.size(16.0, 16.0).flex_shrink(0.0_f32))
             .into_any(),
         Some(icon) => sidebar_glyph(icon, icon_fg)
+            .debug_name(format!("menu-icon:{icon:?}"))
             .style(|s| s.size(16.0, 16.0).flex_shrink(0.0_f32))
             .into_any(),
         None => Empty::new()

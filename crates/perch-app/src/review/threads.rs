@@ -1532,25 +1532,29 @@ pub fn subject_word(state: ReviewState) -> &'static str {
 /// lines nor a place on GitHub. A draft being edited stays a draft: the
 /// makers are greyed out, since sending would replace its body, not ask.
 fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
+    use perch_core::ForgeKind;
+
     let choice = move || {
         state
             .composer
             .with(|c| c.as_ref().and_then(|c| c.destination.agent_choice()))
     };
-    let forge_label = move || {
+    let forge_kind = move || {
         state
             .pull_request
-            .with(|pr| pr.as_ref().map(|p| app.forge_name_for_repo(&p.repo)))
+            .with(|pr| pr.as_ref().and_then(|p| app.forge_kind_for_repo(&p.repo)))
             .or_else(|| {
-                state
-                    .issue
-                    .with(|i| i.as_ref().map(|issue| app.forge_name_for_repo(&issue.repo)))
+                state.issue.with(|i| {
+                    i.as_ref()
+                        .and_then(|issue| app.forge_kind_for_repo(&issue.repo))
+                })
             })
-            .unwrap_or("forge")
     };
     let name = move || match choice() {
         Some((_, model, _)) => model_label(&model),
-        None => forge_label().to_string(),
+        None => forge_kind()
+            .map_or("forge", ForgeKind::display_name)
+            .to_string(),
     };
     let effort = move || {
         choice()
@@ -1589,13 +1593,21 @@ fn agent_picker(app: AppState, state: ReviewState) -> impl IntoView {
             },
         );
         let github_offered = state.github_offered(&composer);
-        let destination_label = forge_label();
+        let forge = forge_kind();
         menu.separator()
-            .item(destination_label, move |item| {
-                item.checked(composer.destination.is_github())
-                    .enabled(github_offered)
-                    .action(move || state.set_destination(Destination::GitHub))
-            })
+            .item(
+                forge.map_or("forge", ForgeKind::display_name),
+                move |item| {
+                    let item = if forge == Some(ForgeKind::GitHub) {
+                        item.icon(SidebarIcon::GitHub)
+                    } else {
+                        item
+                    };
+                    item.checked(composer.destination.is_github())
+                        .enabled(github_offered)
+                        .action(move || state.set_destination(Destination::GitHub))
+                },
+            )
             .return_focus(state.composer_box.get_untracked())
     })
     .debug_name("composer-destination")
@@ -1721,7 +1733,7 @@ pub(crate) struct ModelFamily {
 /// the families among them in the order config lists their first model.
 pub(crate) fn model_sections(
     agent: &perch_core::AgentConfig,
-) -> Vec<(&'static str, Vec<ModelFamily>)> {
+) -> Vec<(perch_agent::Backend, Vec<ModelFamily>)> {
     use perch_agent::Backend;
     Backend::ALL
         .into_iter()
@@ -1761,7 +1773,7 @@ pub(crate) fn model_sections(
                     std::cmp::Reverse((version.is_empty(), parts))
                 });
             }
-            Some((maker.label(), families))
+            Some((maker, families))
         })
         .collect()
 }
@@ -1769,9 +1781,9 @@ pub(crate) fn model_sections(
 /// The agent picker's menu, without GitHub: a row per maker, each a
 /// submenu of its models, the newest of each family and then, under a
 /// line, the older versions, with the model chosen at the end of its
-/// maker's row; then Effort, a submenu with the level chosen at its
-/// row's end, where a level the model does not take is shown but cannot
-/// be picked. `selected` is the model chosen, none when the text is for
+/// maker's row. Effort lists only the levels the selected model supports
+/// and shows the chosen level at the end of its row.
+/// `selected` is the model chosen, none when the text is for
 /// GitHub, which leaves Effort out. Picking a model keeps `effort`, or
 /// the nearest the model takes. With `models_enabled` off the makers are
 /// greyed.
@@ -1815,7 +1827,7 @@ pub(crate) fn agent_menu(
     let sections = model_sections(agent);
     let mut menu = Menu::new();
     for (maker, families) in &sections {
-        menu = menu.submenu(*maker, |mut sub| {
+        menu = menu.submenu(maker.label(), |mut sub| {
             for family in families {
                 let (backend, model) = &family.versions[0];
                 sub = model_row(sub, *backend, model);
@@ -1834,7 +1846,7 @@ pub(crate) fn agent_menu(
             if let Some((_, model)) = chosen {
                 sub = sub.detail(model_label(model));
             }
-            sub.enabled(models_enabled)
+            sub.icon(SidebarIcon::Agent(*maker)).enabled(models_enabled)
         });
     }
     if let Some((backend, model)) = selected {
@@ -1842,7 +1854,10 @@ pub(crate) fn agent_menu(
         if !offered.iter().any(|choice| choice == model) {
             return menu;
         }
-        let show_effort = agent.has_efforts_for(backend.name(), model);
+        let effort_choices: Vec<_> = perch_agent::Effort::ALL
+            .into_iter()
+            .filter(|level| agent.effort_supported_for(backend.name(), model, level.name()))
+            .collect();
         let (base, current, speed_choices) = if matches!(
             backend,
             perch_agent::Backend::Codex | perch_agent::Backend::ClaudeCode
@@ -1867,7 +1882,7 @@ pub(crate) fn agent_menu(
         } else {
             (model, None, Vec::new())
         };
-        if speed_choices.len() > 1 || show_effort {
+        if speed_choices.len() > 1 || !effort_choices.is_empty() {
             menu = menu.separator();
         }
         if speed_choices.len() > 1 {
@@ -1885,17 +1900,13 @@ pub(crate) fn agent_menu(
                     .enabled(models_enabled)
             });
         }
-        if show_effort {
-            let model = model.to_owned();
-            let pick = pick.clone();
-            menu = menu.submenu("Effort", move |mut sub| {
-                for level in perch_agent::Effort::ALL {
-                    let takes = agent.effort_supported_for(backend.name(), &model, level.name());
+        if !effort_choices.is_empty() {
+            menu = menu.submenu("Effort", |mut sub| {
+                for level in effort_choices {
                     let pick = pick.clone();
-                    let model = model.clone();
+                    let model = model.to_owned();
                     sub = sub.item(level.label(), move |item| {
                         item.checked(level == effort)
-                            .enabled(takes)
                             .action(move || pick(backend, model.clone(), level))
                     });
                 }
@@ -6565,9 +6576,9 @@ mod tests {
                 .map(|f| f.name.as_str())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(sections[0].0, "Claude");
+        assert_eq!(sections[0].0, Backend::ClaudeCode);
         assert_eq!(names(0), ["Opus", "Sonnet"]);
-        assert_eq!(sections[1].0, "Codex");
+        assert_eq!(sections[1].0, Backend::Codex);
         assert_eq!(names(1), ["Sol", "Astra", "Luna"]);
         let sol = ["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]
             .map(|m| (Backend::Codex, m.to_string()))
@@ -6646,11 +6657,10 @@ mod tests {
             (Cli::Codex, "shared (Fast)".into(), Effort::High)
         );
         let fast = menu();
-        assert!(fast
-            .submenu_named("Effort")
-            .unwrap()
-            .outline()
-            .contains(&"(Ultra)".to_string()));
+        assert_eq!(
+            fast.submenu_named("Effort").unwrap().outline(),
+            ["Low", "✓ High"]
+        );
         fast.submenu_named("Effort").unwrap().choose("Low");
         assert_eq!(
             *chosen.borrow(),
@@ -6731,8 +6741,7 @@ mod tests {
             ]
         );
 
-        // An older version is checked where it is listed, and an effort
-        // it does not take is greyed.
+        // The older version is checked and only its supported efforts appear.
         let menu = agent_menu(
             &agent,
             Some((Backend::Codex, "gpt-5.6-sol")),
@@ -6745,8 +6754,8 @@ mod tests {
             "✓ Sol 5.6"
         );
         assert_eq!(
-            menu.submenu_named("Effort").unwrap().outline()[2..4],
-            ["(High)", "(XHigh)"]
+            menu.submenu_named("Effort").unwrap().outline(),
+            ["Low", "✓ Medium"]
         );
 
         agent.codex.models.push("gpt-6-luna (Fast)".into());
@@ -6859,6 +6868,57 @@ mod tests {
             neon_menu.outline(),
             ["Claude ▸", "Codex ▸", "Gemini ▸", "—", "Effort ▸"]
         );
+    }
+
+    #[test]
+    fn the_destination_menu_lines_up_agent_and_github_marks_before_the_names() {
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let mut agent = versioned_agent();
+        agent.gemini.models = vec!["gemini-4-neon".into()];
+        agent.opencode.models = vec!["provider/model".into()];
+        app.agent.set(agent);
+        let state = state_with_pull_request();
+        state.open_composer(None, None, String::new(), sonnet_medium());
+        let view = Stack::horizontal((agent_picker(app, state),));
+        let mut ui = HeadlessHarness::new_with_size(root, view, 800.0, 400.0);
+        ui.rebuild();
+        ui.paint();
+        click(&mut ui, "composer-destination");
+
+        let rows =
+            perch_agent::Backend::ALL.map(|backend| (backend.label(), SidebarIcon::Agent(backend)));
+        let effort = find(ui.root_id(), "menu-row:Effort").unwrap();
+        let left = find(effort, "Label: \"Effort\"")
+            .unwrap()
+            .get_visual_rect_no_clip()
+            .x0;
+        for (label, icon) in rows.into_iter().chain([("GitHub", SidebarIcon::GitHub)]) {
+            let row = find(ui.root_id(), &format!("menu-row:{label}")).unwrap();
+            let mark = find(row, &format!("menu-icon:{icon:?}"))
+                .unwrap()
+                .get_visual_rect_no_clip();
+            let name = find(row, &format!("Label: {label:?}"))
+                .unwrap()
+                .get_visual_rect_no_clip();
+            assert!(!mark.is_zero_area() && mark.x1 < name.x0, "{label}");
+            assert_eq!(name.x0, left, "{label}");
+        }
+
+        click(&mut ui, "menu-row:GitHub");
+        click(&mut ui, "composer-destination");
+        assert!(shown(&ui, "menu-check:GitHub"));
+        assert!(shown(&ui, "menu-icon:GitHub"));
+        ui.dispatch_event(escape());
+        ui.rebuild();
+
+        let mut mr = pull();
+        mr.repo = "gitlab.com/group/project".parse().unwrap();
+        state.pull_request.set(Some(Arc::new(mr)));
+        ui.rebuild();
+        click(&mut ui, "composer-destination");
+        assert!(shown(&ui, "menu-row:GitLab"));
+        assert!(!shown(&ui, "menu-icon:GitHub"));
     }
 
     /// One button holds the model and the effort, the effort in grey,

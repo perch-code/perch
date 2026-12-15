@@ -43,8 +43,8 @@ pub fn has_agent_logo(backend: perch_agent::Backend) -> bool {
 
 /// The mark of the company behind an agent CLI, in one colour like every
 /// other glyph: Claude's spark, OpenAI's blossom for Codex, and Gemini's
-/// sparkle. Marks are the exception to building from primitives: a mark
-/// is only itself drawn as its owner draws it. OpenCode has none here.
+/// sparkle. OpenCode can run models from different providers, so its
+/// own mark identifies the CLI in the picker only.
 pub fn agent_logo(backend: perch_agent::Backend, color: Color) -> Option<String> {
     let c = hex(color);
     let path = agent_mark(backend)?;
@@ -454,6 +454,16 @@ pub fn sidebar_icon(name: SidebarIcon, color: Color) -> String {
                <path d="M12.2 1.6 C12.4 3 13 3.6 14.4 3.8 C13 4 12.4 4.6 12.2 6
                        C12 4.6 11.4 4 10 3.8 C11.4 3.6 12 3 12.2 1.6 Z" fill="{c}"/>"#
         ),
+        // OpenCode's 4:5 mark, centred in the menu's square (https://opencode.ai/brand).
+        SidebarIcon::Agent(perch_agent::Backend::OpenCode) => format!(
+            r#"<path d="M5 6.5H11V12.5H5Z" fill="{c}" fill-opacity=".2"/>
+               <path d="M2 .5H14V15.5H2Z M5 3.5V12.5H11V3.5Z" fill="{c}"/>"#
+        ),
+        SidebarIcon::Agent(backend) => return agent_avatar_icon(Some(backend), color),
+        SidebarIcon::GitHub => {
+            return include_str!("../../../website/img/github.svg")
+                .replace("<path ", &format!(r#"<path fill="{c}" "#));
+        }
         // A dial's 240° arc with its needle past the middle. The hub sits
         // low so the drawing's box, caps included, is centred on 8,8.
         SidebarIcon::Gauge => format!(
@@ -752,6 +762,9 @@ pub enum SidebarIcon {
     Stop,
     /// Two sparkles: app-wide agent activity.
     Agents,
+    /// The CLI's mark in the model picker.
+    Agent(perch_agent::Backend),
+    GitHub,
     /// A dial with its needle: how much of a plan's limits is used.
     Gauge,
     /// Three vertical bars: usage statistics.
@@ -902,7 +915,7 @@ impl SidebarIcon {
     /// Every glyph, so a test can check them all and a new one cannot be
     /// added without being drawn.
     #[cfg(test)]
-    pub const ALL: [SidebarIcon; 89] = [
+    pub const ALL: [SidebarIcon; 94] = [
         SidebarIcon::Gear,
         SidebarIcon::Palette,
         SidebarIcon::Server,
@@ -973,6 +986,11 @@ impl SidebarIcon {
         SidebarIcon::Plus,
         SidebarIcon::Stop,
         SidebarIcon::Agents,
+        SidebarIcon::Agent(perch_agent::Backend::ClaudeCode),
+        SidebarIcon::Agent(perch_agent::Backend::Codex),
+        SidebarIcon::Agent(perch_agent::Backend::Gemini),
+        SidebarIcon::Agent(perch_agent::Backend::OpenCode),
+        SidebarIcon::GitHub,
         SidebarIcon::Gauge,
         SidebarIcon::BarChart,
         SidebarIcon::Thread,
@@ -1031,14 +1049,15 @@ mod tests {
 
     #[test]
     fn every_sidebar_glyph_is_drawn() {
+        use floem_renderer::usvg;
+
         for icon in SidebarIcon::ALL {
             let svg = sidebar_icon(icon, theme::fg());
-            assert!(svg.starts_with("<svg"), "{icon:?}");
-            assert!(svg.ends_with("</svg>"), "{icon:?}");
-            assert!(svg.contains("viewBox=\"0 0 16 16\""), "{icon:?}");
-            // A glyph with no geometry renders as an empty square, which is
-            // indistinguishable from a missing icon.
-            assert!(svg.contains("<path") || svg.contains("<circle"), "{icon:?}");
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default())
+                .unwrap_or_else(|err| panic!("{icon:?}: {err}"));
+            assert_eq!(tree.size().width(), 16.0, "{icon:?}");
+            assert_eq!(tree.size().height(), 16.0, "{icon:?}");
+            assert!(!tree.root().children().is_empty(), "{icon:?}");
         }
     }
 
