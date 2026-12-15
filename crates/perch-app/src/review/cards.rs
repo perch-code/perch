@@ -3418,19 +3418,26 @@ fn finding_byline(summary: &ReviewFindingSummary) -> impl IntoView {
                 }),
             reviewer,
         )
-        .style(|s| s.min_width(0.0)),
+        .style(|s| s.min_width(0.0).flex_shrink(1.0_f32)),
     ))
-    .style(|s| s.items_center().min_width(0.0).max_width_full())
+    .style(|s| {
+        s.items_center()
+            .min_width(0.0)
+            .flex_shrink(1.0_f32)
+            .max_width_full()
+    })
 }
 
-/// The review number opens exactly the snapshot that first reported the
-/// finding. Other reviews may have seen it on a different revision.
+/// The review link opens the snapshot that first reported the finding.
+/// When later reviews also saw it (and it has not been verified fixed),
+/// their numbers follow quietly beside it.
 fn finding_review(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
     summary: &ReviewFindingSummary,
     original_group: Option<ReviewGroupSummary>,
+    fixed: bool,
 ) -> floem::AnyView {
     let original = original_group
         .as_ref()
@@ -3441,16 +3448,25 @@ fn finding_review(
             .style(finding_meta)
             .into_any();
     };
-    let others = summary
+    let all_others: Vec<String> = summary
         .seen_in_reviews
         .iter()
         .filter(|n| **n != number)
         .map(|n| format!("#{n}"))
-        .collect::<Vec<_>>();
-    let (verb, title) = if others.is_empty() {
-        ("reported in", format!("Review #{number}"))
+        .collect();
+    let has_later = !all_others.is_empty();
+    // A fixed finding was re-checked to confirm the fix rather than
+    // re-reported, so list only the review that first reported it.
+    let others = if fixed { Vec::new() } else { all_others };
+    let (prefix, title) = if others.is_empty() {
+        (None, format!("Review #{number}"))
     } else {
-        ("seen in reviews", format!("#{number}"))
+        (Some("Reviews"), format!("#{number}"))
+    };
+    let original_tip = if has_later {
+        format!("First reported in Review #{number} \u{2014} open snapshot")
+    } else {
+        format!("Reported in Review #{number} \u{2014} open snapshot")
     };
     let label = Label::new(title).style(finding_meta);
     let review = match original_group {
@@ -3463,7 +3479,7 @@ fn finding_review(
                     app.begin_historical_review(state, group.clone(), request_id);
                 })
                 .style(finding_link),
-            "View original review".into(),
+            original_tip,
         )
         .into_any(),
         None => label.into_any(),
@@ -3472,6 +3488,12 @@ fn finding_review(
         absent()
     } else {
         let numbers = others.join(", ");
+        let also_tip =
+            if summary.finding.verification == perch_core::FindingVerification::NotVerified {
+                format!("Also checked in {numbers}")
+            } else {
+                format!("Also seen in {numbers}")
+            };
         tip(
             Label::new(format!(", {numbers}")).style(|s| {
                 finding_meta(s)
@@ -3479,23 +3501,26 @@ fn finding_review(
                     .min_width(0.0)
                     .flex_shrink(1.0_f32)
             }),
-            format!("Also seen in {numbers}"),
+            also_tip,
         )
         .style(|s| s.min_width(0.0))
         .into_any()
     };
-    Stack::horizontal((
-        Label::new(verb).style(|s| finding_meta(s).margin_right(4.0)),
-        review,
-        more,
-    ))
-    .style(|s| s.items_center().min_width(0.0).max_width_full())
-    .into_any()
+    let lead = match prefix {
+        Some(word) => Label::new(word)
+            .style(|s| finding_meta(s).margin_right(4.0))
+            .into_any(),
+        None => absent(),
+    };
+    Stack::horizontal((lead, review, more))
+        .style(|s| s.items_center().min_width(0.0).max_width_full())
+        .into_any()
 }
 
 fn finding_link(s: floem::style::Style) -> floem::style::Style {
     underlined_link(finding_meta(s))
         .color(theme::link())
+        .hover(|s| s.border_color(theme::link()))
         .keyboard_navigable()
         .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()))
 }
@@ -3594,11 +3619,6 @@ pub(crate) fn finding_controls(
                 };
                 let fixed = finding.verification == perch_core::FindingVerification::Fixed
                     || finding.disposition == perch_core::FindingDisposition::VerifiedFixed;
-                let checked_word = if fixed || rechecked {
-                    "· checked at"
-                } else {
-                    "at"
-                };
                 // The checkout has moved past where the finding was last
                 // looked at, so what it says may no longer hold.
                 let last_looked = finding
@@ -3617,14 +3637,39 @@ pub(crate) fn finding_controls(
                     backend.clone(),
                     &summary,
                     original_group.filter(|_| !historical),
+                    fixed,
                 );
                 let revision = match &finding.last_verified_head_sha {
                     Some(sha) => {
                         let open = sha.clone();
-                        Stack::horizontal((
-                            Label::new(checked_word).style(finding_meta),
+                        let short = short_sha(sha);
+                        let not_verified =
+                            finding.verification == perch_core::FindingVerification::NotVerified;
+                        let sha_tip = if fixed {
+                            format!("Verified fixed at commit {short}")
+                        } else if not_verified {
+                            format!("Last verified at commit {short}")
+                        } else if rechecked {
+                            format!("Last checked at commit {short}")
+                        } else {
+                            format!("Reported at commit {short}")
+                        };
+                        let qualifier = if fixed {
+                            Some("fixed")
+                        } else if not_verified && rechecked {
+                            Some("verified")
+                        } else {
+                            None
+                        };
+                        let qualifier_view = match qualifier {
+                            Some(word) => Label::new(word)
+                                .style(|s| finding_meta(s).margin_right(4.0))
+                                .into_any(),
+                            None => absent(),
+                        };
+                        let link = tip(
                             sha_link(
-                                Label::new(short_sha(sha)).debug_name("finding-checked-sha"),
+                                Label::new(short).debug_name("finding-checked-sha"),
                                 move || open_commit(state, &open),
                             )
                             .style(|s| {
@@ -3632,17 +3677,29 @@ pub(crate) fn finding_controls(
                                     .font_family(theme::CODE_FONT_STACK.to_string())
                                     .selectable(true)
                             }),
+                            sha_tip,
+                        );
+                        Stack::horizontal((
+                            Label::new("(").style(finding_meta),
+                            qualifier_view,
+                            link,
+                            Label::new(")").style(finding_meta),
                         ))
-                        .style(|s| s.items_center().gap(4.0))
+                        .style(|s| s.items_center().flex_shrink(0.0_f32))
                         .into_any()
                     }
                     None => absent(),
                 };
-                let status = match finding_status(finding, rechecked) {
-                    Some((text, ink, fill)) => {
-                        crate::ui::widgets::badge(move || text.clone(), ink, fill, None)
-                            .debug_name("finding-status")
-                            .into_any()
+                let status_info = finding_status(finding, rechecked);
+                let has_status = status_info.is_some();
+                let status = match status_info {
+                    Some((text, detail, ink, fill)) => {
+                        let chip = crate::ui::widgets::badge(move || text.clone(), ink, fill, None)
+                            .debug_name("finding-status");
+                        match detail {
+                            Some(detail) => tip(chip, detail).into_any(),
+                            None => chip.into_any(),
+                        }
                     }
                     None => absent(),
                 };
@@ -3667,48 +3724,57 @@ pub(crate) fn finding_controls(
                     _ => absent(),
                 };
 
-                let provenance = Stack::horizontal((review, revision)).style(|s| {
-                    s.items_center()
-                        .gap(4.0)
-                        .flex_wrap(FlexWrap::Wrap)
-                        .max_width_full()
-                });
-                let details = Stack::horizontal((
-                    finding_byline(&summary),
-                    provenance,
-                    status,
-                    reason,
-                    Label::new("Code changed since review")
-                        .debug_name("finding-moved")
-                        .style(move |s| {
-                            finding_meta(s)
-                                .color(theme::notice_fg())
-                                .apply_if(!moved, |s| s.hide())
-                        }),
-                ))
-                .style(|s| {
-                    s.items_center()
-                        .row_col_gap(8.0, 4.0)
-                        .flex_wrap(FlexWrap::Wrap)
-                        .flex_grow(1.0_f32)
-                        // Leave room for a typical reviewer before the
-                        // actions move onto the next line.
-                        .flex_basis(220.0)
-                        .min_width(0.0)
-                });
+                let primary =
+                    Stack::horizontal((finding_byline(&summary), status)).style(move |s| {
+                        s.items_center()
+                            .gap(8.0)
+                            .flex_grow(1000.0_f32)
+                            .flex_shrink(1.0_f32)
+                            // Keep room for severity and a readable reviewer prefix
+                            // (plus any status chip) before wrapping provenance and
+                            // actions onto a second line.
+                            .flex_basis(if has_status { 300.0 } else { 220.0 })
+                            .min_width(0.0)
+                            .max_width_full()
+                    });
+                let provenance = Stack::horizontal((review, revision))
+                    .debug_name("finding-provenance")
+                    .style(|s| {
+                        s.items_center()
+                            .gap(4.0)
+                            .flex_wrap(FlexWrap::Wrap)
+                            .min_width(0.0)
+                            .max_width_full()
+                    });
                 let actions = if historical {
                     absent()
                 } else {
                     finding_actions(backend.clone(), &summary)
                 };
-                Stack::horizontal((details, actions))
+                let trailing = Stack::horizontal((provenance, actions)).style(|s| {
+                    s.items_center()
+                        .row_col_gap(10.0, 4.0)
+                        .flex_wrap(FlexWrap::Wrap)
+                        .flex_grow(1.0_f32)
+                        .min_width(0.0)
+                        .max_width_full()
+                });
+                let moved_notice = Label::new("Code changed since review")
+                    .debug_name("finding-moved")
+                    .style(move |s| {
+                        finding_meta(s)
+                            .color(theme::notice_fg())
+                            .apply_if(!moved, |s| s.hide())
+                    });
+                Stack::horizontal((primary, reason, moved_notice, trailing))
                     .debug_name("finding-band")
-                    // Keep the same grey as the reader's private notes. In
-                    // a split diff, the actions can take their own line.
+                    // Keep the same grey as the reader's private notes. When wide,
+                    // provenance and actions sit flush right on the same row; in a
+                    // split diff, they wrap together as a balanced second row.
                     .style(move |s| {
                         s.items_center()
                             .width_full()
-                            .row_col_gap(8.0, 4.0)
+                            .row_col_gap(10.0, 6.0)
                             .flex_wrap(FlexWrap::Wrap)
                             .padding_vert(7.0)
                             .padding_horiz(inset)
@@ -4008,38 +4074,63 @@ pub(crate) type ChipInk = fn() -> Color;
 fn finding_status(
     finding: &perch_core::Finding,
     rechecked: bool,
-) -> Option<(String, ChipInk, ChipInk)> {
+) -> Option<(String, Option<String>, ChipInk, ChipInk)> {
     use perch_core::{FindingDisposition, FindingVerification};
     if let Some(canonical) = finding.duplicate_of.as_deref() {
-        let text = format!("Duplicate of {}", short_finding(canonical));
-        return Some((text, theme::news_fg, theme::news_bg));
+        return Some((
+            "Duplicate".into(),
+            Some(format!("Duplicate of {}", short_finding(canonical))),
+            theme::news_fg,
+            theme::news_bg,
+        ));
     }
     if let Some(candidate) = finding.possible_duplicate_of.as_deref() {
-        let text = format!("Possible duplicate of {}", short_finding(candidate));
-        return Some((text, theme::news_fg, theme::news_bg));
+        return Some((
+            "Possible duplicate".into(),
+            Some(format!(
+                "Possible duplicate of {}",
+                short_finding(candidate)
+            )),
+            theme::news_fg,
+            theme::news_bg,
+        ));
     }
     if finding.disposition == FindingDisposition::Dismissed {
-        return Some(("Dismissed".into(), theme::fg_muted, theme::badge_bg));
+        return Some(("Dismissed".into(), None, theme::fg_muted, theme::badge_bg));
     }
     if finding.verification == FindingVerification::Fixed
         || finding.disposition == FindingDisposition::VerifiedFixed
     {
         return Some((
             "\u{2713} Verified fixed".into(),
+            None,
             theme::open,
             theme::diff_added_bg,
         ));
     }
     Some(match finding.verification {
-        FindingVerification::Present if rechecked => {
-            ("Still present".into(), theme::fg_muted, theme::badge_bg)
-        }
+        FindingVerification::Present if rechecked => (
+            "Still present".into(),
+            None,
+            theme::fg_muted,
+            theme::badge_bg,
+        ),
         FindingVerification::Present if finding.last_verified_head_sha.is_some() => return None,
-        FindingVerification::Disputed => ("Disputed".into(), theme::notice_fg, theme::notice_bg),
-        FindingVerification::NotVerified => {
-            ("Couldn't verify".into(), theme::fg_muted, theme::badge_bg)
+        FindingVerification::Disputed => {
+            ("Disputed".into(), None, theme::notice_fg, theme::notice_bg)
         }
-        _ => ("Not yet checked".into(), theme::fg_muted, theme::badge_bg),
+        FindingVerification::NotVerified => (
+            "Couldn't verify".into(),
+            None,
+            theme::fg_muted,
+            theme::badge_bg,
+        ),
+        _ => (
+            "Not yet checked".into(),
+            None,
+            theme::fg_muted,
+            theme::badge_bg,
+        ),
     })
 }
 
@@ -4468,9 +4559,12 @@ mod tests {
         let band = rect(&harness, "finding-band");
         let reviewer = rect(&harness, "finding-reviewer");
         let dismiss = rect(&harness, "finding-action");
-        assert!(reviewer.x1 <= dismiss.x0 && dismiss.x1 <= band.x1);
-        assert!(rect(&harness, "view-original").y0 >= reviewer.y1);
+        let original = rect(&harness, "view-original");
+        assert!(reviewer.x1 <= band.x1 && dismiss.x1 <= band.x1);
+        assert!(original.y0 >= reviewer.y1);
+        assert!((original.center().y - dismiss.center().y).abs() < 2.0);
         assert!(shown(&harness, "Still present"));
+        assert!(shown(&harness, "\"Reviews\""));
         click(&mut harness, "\"Dismiss\"");
         assert!(
             matches!(commands.try_recv(), Ok(Command::DismissReviewFinding { finding_id, .. }) if finding_id == "f-1")
@@ -4482,6 +4576,152 @@ mod tests {
         assert!(shown(&harness, "\"#3\""));
         assert!(!shown(&harness, "view-original"));
         assert!(!shown(&harness, "\"Dismiss\""));
+    }
+
+    #[test]
+    fn a_finding_keeps_multi_reviewer_provenance_on_one_line_and_wraps_cleanly() {
+        use crate::ui::agents::test_support::{review, set_reviews, settle, shown};
+        use perch_core::{FindingDisposition, FindingSeverity, FindingVerification};
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = ReviewState::new();
+        let mut f = finding(FindingDisposition::Open, FindingVerification::Present);
+        f.created_group_id = Some("group-1".into());
+        f.last_verified_head_sha = Some("a3e6d1e".into());
+        f.last_checked_head_sha = Some("a3e6d1e".into());
+        let summary = ReviewFindingSummary {
+            finding: f,
+            severity: FindingSeverity::Medium,
+            attributions: vec![
+                ("gemini".into(), "gemini-4-neon".into(), "xhigh".into()),
+                (
+                    "claude-code".into(),
+                    "claude-fable-5-2".into(),
+                    "medium".into(),
+                ),
+                ("codex".into(), "codex-astra-6-3".into(), "max".into()),
+            ],
+            seen_in_reviews: vec![1],
+            backend: None,
+            model: None,
+            original_review_number: Some(1),
+            title: "Ranges >= 4 GiB".into(),
+            other_reviews: Vec::new(),
+        };
+        let mut item = perch_core::Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            summary.finding.created_at,
+        );
+        item.id = "pr".into();
+        state.item.set(Some(std::sync::Arc::new(item)));
+        set_reviews(app, vec![review(1, &[])]);
+        app.update_review_finding("pr".into(), summary);
+        let (backend, _commands) = Backend::recording();
+        let view = Stack::vertical((finding_controls(
+            app,
+            state,
+            Rc::new(backend),
+            "t".into(),
+            theme::THREAD_INSET,
+        ),))
+        .style(|s| s.flex_col().width_full());
+        let mut harness = HeadlessHarness::new_with_size(root, view, 844.0, 220.0);
+        settle(&mut harness);
+
+        let band = rect(&harness, "finding-band");
+        let severity = rect(&harness, "finding-severity");
+        let reviewer = rect(&harness, "finding-reviewer");
+        let provenance = rect(&harness, "finding-provenance");
+        let sha = rect(&harness, "finding-checked-sha");
+        let dismiss = rect(&harness, "finding-action");
+        assert!((severity.center().y - provenance.center().y).abs() < 2.0);
+        assert!((severity.center().y - sha.center().y).abs() < 2.0);
+        assert!((severity.center().y - dismiss.center().y).abs() < 2.0);
+        assert!(reviewer.x1 <= provenance.x0);
+        assert!(provenance.x1 <= dismiss.x0 && dismiss.x1 <= band.x1);
+        assert!(
+            band.height() < 46.0,
+            "expected single-row band height, got {}",
+            band.height()
+        );
+        assert!(shown(&harness, "Review #1"));
+        assert!(shown(&harness, "\"(\""));
+        assert!(shown(&harness, "\")\""));
+        assert!(!shown(&harness, "reported in"));
+
+        // In a split diff, provenance and actions wrap together onto a balanced second row.
+        harness.set_size(342.0, 220.0);
+        settle(&mut harness);
+        let band = rect(&harness, "finding-band");
+        let reviewer = rect(&harness, "finding-reviewer");
+        let provenance = rect(&harness, "finding-provenance");
+        let dismiss = rect(&harness, "finding-action");
+        assert!(provenance.y0 >= reviewer.y1);
+        assert!((provenance.center().y - dismiss.center().y).abs() < 2.0);
+        assert!((provenance.x0 - (band.x0 + theme::THREAD_INSET)).abs() < 2.0);
+        assert!((band.x1 - theme::THREAD_INSET - dismiss.x1).abs() < 2.0);
+        assert!(provenance.x1 <= dismiss.x0);
+    }
+
+    #[test]
+    fn a_fixed_finding_cites_its_original_review_and_fix_commit() {
+        use crate::ui::agents::test_support::{review, set_reviews, settle, shown};
+        use perch_core::{FindingDisposition, FindingSeverity, FindingVerification};
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = ReviewState::new();
+        let mut f = finding(
+            FindingDisposition::VerifiedFixed,
+            FindingVerification::Fixed,
+        );
+        f.created_group_id = Some("group-1".into());
+        f.last_verified_head_sha = Some("b7f92c1".into());
+        f.last_checked_head_sha = Some("b7f92c1".into());
+        let summary = ReviewFindingSummary {
+            finding: f,
+            severity: FindingSeverity::High,
+            attributions: vec![("gemini".into(), "gemini-4-neon".into(), "xhigh".into())],
+            seen_in_reviews: vec![1, 2],
+            backend: None,
+            model: None,
+            original_review_number: Some(1),
+            title: "Fixed issue".into(),
+            other_reviews: Vec::new(),
+        };
+        let mut item = perch_core::Item::new(
+            &"slatedb/slatedb".parse().unwrap(),
+            summary.finding.created_at,
+        );
+        item.id = "pr".into();
+        state.item.set(Some(std::sync::Arc::new(item)));
+        set_reviews(app, vec![review(2, &[]), review(1, &[])]);
+        app.update_review_finding("pr".into(), summary);
+        let (backend, _commands) = Backend::recording();
+        let view = finding_controls(
+            app,
+            state,
+            Rc::new(backend),
+            "t".into(),
+            theme::THREAD_INSET,
+        );
+        let mut harness = HeadlessHarness::new_with_size(root, view, 844.0, 220.0);
+        settle(&mut harness);
+
+        assert!(shown(&harness, "Verified fixed"));
+        assert!(shown(&harness, "Review #1"));
+        assert!(shown(&harness, "\"fixed\""));
+        assert!(shown(&harness, "b7f92c1"));
+        assert!(!shown(&harness, "\"Reviews\""));
+        assert!(!shown(&harness, ", #2"));
+        assert!(!shown(&harness, "\"Dismiss\""));
+        let band = rect(&harness, "finding-band");
+        let severity = rect(&harness, "finding-severity");
+        let provenance = rect(&harness, "finding-provenance");
+        assert!((severity.center().y - provenance.center().y).abs() < 2.0);
+        assert!((band.x1 - theme::THREAD_INSET - provenance.x1).abs() < 2.0);
+        assert!(theme::dark_check::light_left(&mut harness).is_empty());
     }
 
     /// A pill's tip names who left it as GitHub's does, the reader as
