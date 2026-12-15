@@ -1437,23 +1437,6 @@ async fn execute_attempt(
     } else {
         None
     };
-    let schema = if backend == AgentBackend::Codex {
-        let path = captured.root().join(format!("{}.schema.json", attempt.id));
-        if let Err(error) = std::fs::write(&path, perch_agent::review_output_schema()) {
-            finish_failed_attempt(
-                ctx,
-                &attempt,
-                run,
-                lease,
-                TerminalReason::Other,
-                &format!("Could not write the review output schema: {error}"),
-            );
-            return;
-        }
-        Some(path)
-    } else {
-        None
-    };
     let discussion_dir = cache(ctx, |cache| cache.run_context(&run.id))
         .ok()
         .flatten()
@@ -1496,7 +1479,6 @@ async fn execute_attempt(
         merge_base_ref: perch_git::MERGE_BASE_REF.to_string(),
         merge_base_sha: captured.manifest.range.merge_base.clone(),
         head_sha: captured.manifest.range.head.clone(),
-        output_schema: schema,
         instructions: combine_review_instructions(
             ctx.config().prompts.review(),
             instructions.as_deref(),

@@ -2042,7 +2042,7 @@ test -z "${PRIVATE_FORGE+x}" || exit 4
 case "$1" in
     --version) echo '0.156.0' ;;
     debug) echo '{"models":[{"slug":"gateway-model","visibility":"list"}]}' ;;
-    exec) echo '--base --json --output-schema --model --disable --strict-config --ephemeral --ignore-user-config --ignore-rules' ;;
+    exec) echo '--base --json --model --disable --strict-config --ephemeral --ignore-user-config --ignore-rules' ;;
 esac"#;
         let binary = fake(dir.path(), "codex", script);
         let mut config = perch_core::Config::parse(

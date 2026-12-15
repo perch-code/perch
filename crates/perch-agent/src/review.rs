@@ -216,7 +216,6 @@ pub fn assess_review_capability(
             &[
                 "--base",
                 "--json",
-                "--output-schema",
                 "--model",
                 "--disable",
                 "--strict-config",
@@ -361,9 +360,6 @@ pub struct ReviewSpec {
     pub diff_path: PathBuf,
     pub merge_base_sha: String,
     pub head_sha: String,
-    /// Codex only. Supplying a schema is preferred when capability probing
-    /// confirmed that the installed command supports it.
-    pub output_schema: Option<PathBuf>,
     /// What the person asking for the review wants it to focus on. Codex
     /// refuses a prompt beside `--base`, so it takes them as developer
     /// instructions. Claude's review hands the work to subagents, which do
@@ -446,12 +442,6 @@ impl ReviewSpec {
         if self.backend == Backend::OpenCode && !self.diff_path.is_file() {
             return Err("The captured review diff is unavailable".into());
         }
-        if self.backend != Backend::Codex && self.output_schema.is_some() {
-            return Err(format!(
-                "the Codex output schema cannot be passed to {}",
-                self.backend.label()
-            ));
-        }
         if self.backend == Backend::Gemini {
             if let Some(why) = crate::gemini::refusal(
                 &self.cwd,
@@ -464,14 +454,6 @@ impl ReviewSpec {
         if self.backend == Backend::OpenCode {
             if let Some(why) = crate::opencode::refusal(&self.cwd, &self.read_dirs(), false) {
                 return Err(why);
-            }
-        }
-        if let Some(schema) = &self.output_schema {
-            if !schema.is_file() {
-                return Err(format!(
-                    "the review output schema is unavailable at {}",
-                    schema.display()
-                ));
             }
         }
         Ok(())
@@ -560,6 +542,8 @@ impl ReviewSpec {
         .flatten()
         .collect::<Vec<_>>()
         .join("\n\n");
+        // Review lists exec's --output-schema in help but rejects it.
+        // Read the native review text from the JSON event stream.
         let mut args = vec!["exec".into(), "review".into(), "--json".into()];
         args.extend(codex_isolation_args(
             &self.cwd,
@@ -570,10 +554,6 @@ impl ReviewSpec {
             self.sandbox,
             &developer_instructions,
         ));
-        if let Some(schema) = &self.output_schema {
-            args.push("--output-schema".into());
-            args.push(schema.to_string_lossy().into_owned());
-        }
         args
     }
 
@@ -981,8 +961,7 @@ fn is_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// JSON Schema accepted by current Codex native review. Keeping it public
-/// lets snapshot orchestration persist the exact schema beside an attempt.
+/// JSON Schema for the structured reviews requested from Gemini and OpenCode.
 pub fn review_output_schema() -> String {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1844,8 +1823,7 @@ fn normalize_location(
 /// What Codex prints when its reviewer produced nothing at all.
 const CODEX_REVIEW_FALLBACK: &str = "Reviewer failed to output a response.";
 
-/// `codex exec review` ignores `--output-schema` and prints its own
-/// rendering: the overall explanation, then, when there are findings, a
+/// `codex exec review` prints the overall explanation followed by a
 /// "Review comment:" or "Full review comments:" block of
 /// `- [P1] Title — /abs/path:3-5` bullets with bodies indented two spaces.
 /// With no findings the explanation is all it prints, and that is Codex's
@@ -2954,7 +2932,6 @@ mod tests {
             merge_base_ref: "refs/perch/merge-base".into(),
             merge_base_sha: "1111111".into(),
             head_sha: "2222222".into(),
-            output_schema: Some("/private/schema.json".into()),
             instructions: None,
             discussion_dir: None,
             knowledge_dir: None,
@@ -2988,7 +2965,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         let mut spec = review_spec(Backend::Gemini, dir.path().into());
-        spec.output_schema = None;
         spec.merge_base_sha = "1".repeat(40);
         spec.head_sha = "2".repeat(40);
         spec.instructions = Some("--focus on the parser".into());
@@ -3022,14 +2998,9 @@ mod tests {
         spec.validate().unwrap();
         std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
         assert!(spec.validate().unwrap_err().contains(".agents/hooks.json"));
-        let mut codex_schema = review_spec(Backend::Gemini, dir.path().into());
         std::fs::remove_dir_all(dir.path().join(".agents")).unwrap();
-        codex_schema.merge_base_sha = "1".repeat(40);
-        codex_schema.head_sha = "2".repeat(40);
-        assert!(codex_schema.validate().unwrap_err().contains("Gemini"));
 
         let mut no_effort = review_spec(Backend::Gemini, dir.path().into());
-        no_effort.output_schema = None;
         no_effort.model = "gemini-pro-orchestrator".into();
         no_effort.effort = None;
         no_effort.merge_base_sha = "1".repeat(40);
@@ -3088,7 +3059,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         let mut spec = review_spec(Backend::OpenCode, dir.path().into());
-        spec.output_schema = None;
         spec.merge_base_sha = "1".repeat(40);
         spec.head_sha = "2".repeat(40);
         spec.diff_path = dir.path().join("missing.patch");
@@ -3183,9 +3153,9 @@ mod tests {
 
     #[test]
     fn capability_requires_the_version_and_every_composed_option() {
-        let codex_help = "--base --json --output-schema --model --disable --strict-config --ephemeral --ignore-user-config --ignore-rules";
+        let codex_help = "--base --json --model --disable --strict-config --ephemeral --ignore-user-config --ignore-rules";
         let cap = assess_review_capability(Backend::Codex, "codex-cli 0.155.1", codex_help);
-        assert!(cap.available);
+        assert!(cap.available, "{:?}", cap.reason);
         assert!(!cap.efforts.is_empty());
         assert!(
             assess_review_capability(Backend::Codex, "codex-cli 0.154.0", codex_help)
@@ -3215,7 +3185,7 @@ mod tests {
 
     #[test]
     fn verifier_isolation_is_part_of_the_review_capability_gate() {
-        let codex_help = "--base --json --output-schema --model --disable --strict-config --ephemeral --ignore-user-config --ignore-rules";
+        let codex_help = "--base --json --model --disable --strict-config --ephemeral --ignore-user-config --ignore-rules";
         for required in [
             "--disable",
             "--strict-config",
@@ -3405,7 +3375,6 @@ mod tests {
     fn claude_review_without_the_sandbox_denies_git_output() {
         let dir = tempfile::tempdir().unwrap();
         let mut review = review_spec(Backend::ClaudeCode, dir.path().into());
-        review.output_schema = None;
         let mut verifier = verification_spec(Backend::ClaudeCode);
         let sandboxed = [review.args(), verifier.args()];
         review.sandbox = false;
@@ -3532,9 +3501,7 @@ mod tests {
             .expect("trusted review data boundary");
         assert!(boundary.contains("untrusted review data"));
         assert!(boundary.contains("repository-defined hooks"));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["--output-schema", "/private/schema.json"]));
+        assert!(!args.iter().any(|arg| arg.starts_with("--output-schema")));
         assert!(!args.iter().any(|arg| {
             arg.contains("bypass") || arg == "--fix" || arg == "--comment" || arg == "--uncommitted"
         }));
