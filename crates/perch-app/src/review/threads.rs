@@ -2338,7 +2338,23 @@ fn inline_header(
 /// What a thread in the code is on, as Files changed words it: "Comment
 /// on line R12", or on lines R10 to R12, L for the base's side. A thread
 /// of the reader's own is a question, and a finding's a finding.
-fn lines_heading(app: AppState, state: ReviewState, thread: &CommentThread) -> floem::AnyView {
+pub(crate) fn lines_heading(
+    app: AppState,
+    state: ReviewState,
+    thread: &CommentThread,
+) -> floem::AnyView {
+    lines_heading_with_jump(app, state, thread, None)
+}
+
+/// Like [`lines_heading`], optionally making the line numbers a clickable
+/// jump target (for grouped file cards on Conversation to open Code at the
+/// thread's line).
+pub(crate) fn lines_heading_with_jump(
+    app: AppState,
+    state: ReviewState,
+    thread: &CommentThread,
+    jump: Option<Rc<dyn Fn()>>,
+) -> floem::AnyView {
     let Some(anchor) = thread.anchor.clone() else {
         return Empty::new().into_any();
     };
@@ -2365,18 +2381,24 @@ fn lines_heading(app: AppState, state: ReviewState, thread: &CommentThread) -> f
             .selectable(false)
             .flex_shrink(0.0_f32)
     };
-    let strong = |s: floem::style::Style| {
-        s.font_size(theme::TEXT_META)
+    let clickable_lines = jump.is_some();
+    let strong = move |s: floem::style::Style| {
+        let base = s
+            .font_size(theme::TEXT_META)
             .font_weight(theme::weight_strong())
             .color(theme::fg())
             .selectable(false)
             .margin_left(4.0)
-            .flex_shrink(0.0_f32)
+            .flex_shrink(0.0_f32);
+        if clickable_lines {
+            clickable(base).hover(|s| s.color(theme::github()))
+        } else {
+            base
+        }
     };
     let first = format!("{side}{}", anchor.start_line);
     let last = format!("{side}{}", anchor.line);
-    Stack::horizontal((
-        Label::derived(words).style(muted),
+    let numbers = Stack::horizontal((
         Label::derived(move || first.clone()).style(strong),
         if range {
             Stack::horizontal((
@@ -2389,9 +2411,18 @@ fn lines_heading(app: AppState, state: ReviewState, thread: &CommentThread) -> f
             Empty::new().into_any()
         },
     ))
-    .debug_name("lines-heading")
-    .style(|s| s.items_center().margin_left(6.0).min_width(0.0))
-    .into_any()
+    .style(|s| s.items_center());
+    let numbers = match jump {
+        Some(jump) => numbers
+            .on_event_stop(el::Click, move |_, _| jump())
+            .debug_name("lines-jump")
+            .into_any(),
+        None => numbers.into_any(),
+    };
+    Stack::horizontal((Label::derived(words).style(muted), numbers))
+        .debug_name("lines-heading")
+        .style(|s| s.items_center().margin_left(6.0).min_width(0.0))
+        .into_any()
 }
 
 /// The mark that says a thread is Perch's and not GitHub's, where
@@ -2425,6 +2456,16 @@ pub(crate) fn resolved_toggle(
     toggle: impl Fn() + 'static,
 ) -> impl IntoView {
     let resolved = Memo::new(move |_| state.is_settled(&thread_id));
+    resolved_toggle_when(move || resolved.get(), folded, face, toggle)
+}
+
+/// Show/Hide resolved button shown while `shown()` is true.
+pub(crate) fn resolved_toggle_when(
+    shown: impl Fn() -> bool + 'static,
+    folded: impl Fn() -> bool + Copy + 'static,
+    face: ThreadFace,
+    toggle: impl Fn() + 'static,
+) -> impl IntoView {
     let (height, size) = match face {
         ThreadFace::Card => (theme::THREAD_HEADER_BUTTON, theme::TEXT_META),
         ThreadFace::Inline => (theme::COLLAPSED_CARD_MENU, theme::TEXT_META),
@@ -2461,7 +2502,7 @@ pub(crate) fn resolved_toggle(
             .border_radius(theme::RADIUS)
             .flex_shrink(0.0_f32)
             .hover(|s| s.background(theme::badge_bg()))
-            .apply_if(!resolved.get(), |s| s.hide())
+            .apply_if(!shown(), |s| s.hide())
     })
 }
 
@@ -2625,7 +2666,7 @@ pub(crate) fn collapsed_card_row(
 
 /// The author's display name. In a collapsed card, passing the agent's
 /// `run` includes its model and effort. A login links to its profile.
-fn author_name(app: AppState, author: &Author, run: Option<&RunRecord>) -> Name {
+pub(crate) fn author_name(app: AppState, author: &Author, run: Option<&RunRecord>) -> Name {
     match author {
         Author::User => app
             .current_viewer()
@@ -2736,7 +2777,7 @@ pub(crate) fn agent_avatar(backend: Option<perch_agent::Backend>, size: f64) -> 
 
 /// "3 more": how many messages a collapsed card's first line stands in
 /// for. Nothing when none do.
-fn more_pill(more: usize) -> impl IntoView {
+pub(crate) fn more_pill(more: usize) -> impl IntoView {
     if more == 0 {
         return Empty::new().into_any();
     }

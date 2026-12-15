@@ -1586,6 +1586,9 @@ pub struct ReviewState {
     /// is open until it is folded. By thread id, for the app's life.
     pub folded_threads: RwSignal<HashSet<String>>,
     pub shown_resolved: RwSignal<HashSet<String>>,
+    /// Conversation file cards the reader folded to their file header,
+    /// keyed by `<path>:<oldest_thread_id>` for the app's life.
+    pub folded_file_groups: RwSignal<HashSet<String>>,
     /// Findings whose collapsed "other reviews" drawer the reader expanded,
     /// keyed by thread id. Default is collapsed so only the winning review
     /// comment shows first.
@@ -2084,6 +2087,7 @@ impl ReviewState {
             opened_cards: RwSignal::new(HashSet::new()),
             folded_threads: RwSignal::new(HashSet::new()),
             shown_resolved: RwSignal::new(HashSet::new()),
+            folded_file_groups: RwSignal::new(HashSet::new()),
             expanded_other_reviews: RwSignal::new(HashSet::new()),
             expanded_anchors: RwSignal::new(HashSet::new()),
             known_cards: RwSignal::new(HashSet::new()),
@@ -4920,6 +4924,76 @@ impl ReviewState {
                 f.insert(thread_id.to_string());
             }
         });
+    }
+
+    /// Whether a grouped file card on Conversation is folded to its file
+    /// header. A group whose threads are all settled (resolved, fixed, or
+    /// dismissed) and individually folded folds as a whole; any other folds
+    /// when the reader collapsed its file header. Tracked.
+    pub fn is_file_group_folded(&self, group_key: &str, thread_ids: &[String]) -> bool {
+        if !thread_ids.is_empty()
+            && thread_ids
+                .iter()
+                .all(|id| self.is_settled(id) && self.is_folded(id))
+        {
+            return true;
+        }
+        self.folded_file_groups.with(|f| f.contains(group_key))
+    }
+
+    /// A grouped file card's header chevron (or Show/Hide resolved) was
+    /// clicked. When every thread in the group is settled, opening shows
+    /// its threads and hiding folds them back; otherwise it toggles the
+    /// file card's own fold while leaving individual thread folds intact.
+    pub fn toggle_file_group(&self, group_key: &str, thread_ids: &[String]) {
+        let all_settled = !thread_ids.is_empty()
+            && floem::reactive::Effect::untrack(|| thread_ids.iter().all(|id| self.is_settled(id)));
+        let folded =
+            floem::reactive::Effect::untrack(|| self.is_file_group_folded(group_key, thread_ids));
+        if all_settled {
+            floem::reactive::Effect::batch(|| {
+                self.folded_file_groups.update(|f| {
+                    f.remove(group_key);
+                });
+                if folded {
+                    self.shown_resolved.update(|s| {
+                        for id in thread_ids {
+                            s.insert(id.clone());
+                        }
+                    });
+                    self.folded_threads.update(|f| {
+                        for id in thread_ids {
+                            f.remove(id);
+                        }
+                    });
+                } else {
+                    self.shown_resolved.update(|s| {
+                        for id in thread_ids {
+                            s.remove(id);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        self.folded_file_groups.update(|f| {
+            if !f.remove(group_key) {
+                f.insert(group_key.to_string());
+            }
+        });
+    }
+
+    /// Ensures a grouped file card is unfolded (for example, when jumping
+    /// to a thread inside it from a notification or the review popover).
+    pub fn unfold_file_group(&self, group_key: &str) {
+        if self
+            .folded_file_groups
+            .with_untracked(|f| f.contains(group_key))
+        {
+            self.folded_file_groups.update(|f| {
+                f.remove(group_key);
+            });
+        }
     }
 
     /// Whether the collapsed "other reviews" drawer on a consolidated finding

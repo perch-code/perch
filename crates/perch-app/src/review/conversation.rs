@@ -69,11 +69,11 @@ thread_local! {
 }
 
 impl Unfolded {
-    /// How many of the newest cards are built, as `built` says, with the
+    /// How many of the newest entries are built, as `built` says, with the
     /// depth as it is now. Untracked.
-    fn built_untracked(&self, cards: &[Card], held: Option<&Held>) -> usize {
+    fn built_untracked(&self, entries: &[TimelineEntry], held: Option<&Held>) -> usize {
         let (left, newest) = (self.left.get_untracked(), self.newest.get_untracked());
-        built(cards, left, newest, held)
+        built(entries, left, newest, held)
     }
 }
 
@@ -133,9 +133,130 @@ fn newest_first(cards: &[Card]) -> impl Iterator<Item = &Card> {
         .filter(|card| !matches!(card, Card::Description { .. }))
 }
 
+/// One rendered row of Conversation's timeline: a single card, or a
+/// contiguous run of anchored threads sharing a file collapsed into one
+/// file card in top-to-bottom line order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TimelineEntry {
+    Card(Box<Card>),
+    FileThreads {
+        path: String,
+        threads: Vec<perch_core::CommentThread>,
+    },
+}
+
+impl TimelineEntry {
+    fn key(&self) -> String {
+        match self {
+            TimelineEntry::Card(card) => cards::key(card),
+            TimelineEntry::FileThreads { path, threads } => cards::file_threads_key(path, threads),
+        }
+    }
+
+    fn contains_card(&self, id: &CardId) -> bool {
+        match self {
+            TimelineEntry::Card(card) => cards::card_id(card) == *id,
+            TimelineEntry::FileThreads { threads, .. } => match id {
+                CardId::Thread(target) => threads.iter().any(|t| t.id == *target),
+                _ => false,
+            },
+        }
+    }
+
+    fn is_event(&self) -> bool {
+        matches!(self, TimelineEntry::Card(card) if matches!(card.as_ref(), Card::Event(_)))
+    }
+}
+
+/// Top-to-bottom ordering for threads grouped into one file card: live
+/// threads before outdated ones, ascending by anchor end line, base side
+/// before head side (matching unified diffs and keeping same-side anchors
+/// on the same end line adjacent for clustering), then start line, oldest
+/// first for ties on the same line, and by thread id as final tie-breaker.
+fn file_thread_order(
+    a: &perch_core::CommentThread,
+    b: &perch_core::CommentThread,
+) -> std::cmp::Ordering {
+    let key = |t: &perch_core::CommentThread| {
+        let (end, start, side) = t
+            .anchor
+            .as_ref()
+            .map(|anchor| {
+                let side = match anchor.side {
+                    perch_core::Side::Left => 0u8,
+                    perch_core::Side::Right => 1u8,
+                };
+                (
+                    anchor.start_line.max(anchor.line),
+                    anchor.start_line.min(anchor.line),
+                    side,
+                )
+            })
+            .unwrap_or((u32::MAX, u32::MAX, 1));
+        let at = t
+            .messages
+            .first()
+            .map(|m| m.created_at)
+            .unwrap_or(t.created_at);
+        (t.outdated, end, side, start, at)
+    };
+    key(a).cmp(&key(b)).then_with(|| a.id.cmp(&b.id))
+}
+
+/// Groups contiguous runs of anchored threads in `newest_first(cards)` by
+/// file path while preserving chronological order across non-thread entries
+/// (events, comments, reviews, and unanchored item-level threads). Within a
+/// contiguous run, files appear in the order of their newest thread; a file
+/// with only one thread stays a single `Card::Thread`, while two or more
+/// threads on the same file collapse into one `FileThreads` card sorted
+/// top-to-bottom by line number.
+pub(crate) fn group_entries(cards: &[Card]) -> Vec<TimelineEntry> {
+    let mut entries = Vec::new();
+    let mut run: Vec<&perch_core::CommentThread> = Vec::new();
+
+    let flush = |run: &mut Vec<&perch_core::CommentThread>, out: &mut Vec<TimelineEntry>| {
+        if run.is_empty() {
+            return;
+        }
+        let mut by_path: Vec<(String, Vec<perch_core::CommentThread>)> = Vec::new();
+        for thread in run.drain(..) {
+            let Some(path) = thread.anchor.as_ref().map(|a| a.path.as_str()) else {
+                continue;
+            };
+            if let Some((_, group)) = by_path.iter_mut().find(|(p, _)| p == path) {
+                group.push(thread.clone());
+            } else {
+                by_path.push((path.to_string(), vec![thread.clone()]));
+            }
+        }
+        for (path, mut threads) in by_path {
+            if threads.len() == 1 {
+                out.push(TimelineEntry::Card(Box::new(Card::Thread(
+                    threads.pop().unwrap(),
+                ))));
+            } else {
+                threads.sort_by(file_thread_order);
+                out.push(TimelineEntry::FileThreads { path, threads });
+            }
+        }
+    };
+
+    for card in newest_first(cards) {
+        match card {
+            Card::Thread(thread) if thread.anchor.is_some() => run.push(thread),
+            other => {
+                flush(&mut run, &mut entries);
+                entries.push(TimelineEntry::Card(Box::new(other.clone())));
+            }
+        }
+    }
+    flush(&mut run, &mut entries);
+    entries
+}
+
 /// Where the card `id` is in the timeline, the newest at 0.
-fn position(cards: &[Card], id: &CardId) -> Option<usize> {
-    newest_first(cards).position(|card| cards::card_id(card) == *id)
+fn position(entries: &[TimelineEntry], id: &CardId) -> Option<usize> {
+    entries.iter().position(|entry| entry.contains_card(id))
 }
 
 /// The card a composer is open in: a thread with its follow-up box open
@@ -162,50 +283,59 @@ impl Held {
         })
     }
 
-    fn is(&self, card: &Card) -> bool {
-        match (self, card) {
-            (Held::Thread(id), Card::Thread(thread)) => thread.id == *id,
-            (Held::Edit(target), Card::Comment(comment)) => comment.matches_target(target),
-            (Held::Edit(target), Card::Review { review }) => review.matches_target(target),
+    fn is(&self, entry: &TimelineEntry) -> bool {
+        match (self, entry) {
+            (Held::Thread(id), TimelineEntry::Card(card)) => {
+                matches!(card.as_ref(), Card::Thread(thread) if thread.id == *id)
+            }
+            (Held::Thread(id), TimelineEntry::FileThreads { threads, .. }) => {
+                threads.iter().any(|t| t.id == *id)
+            }
+            (Held::Edit(target), TimelineEntry::Card(card)) => match card.as_ref() {
+                Card::Comment(comment) => comment.matches_target(target),
+                Card::Review { review } => review.matches_target(target),
+                _ => false,
+            },
             _ => false,
         }
     }
 }
 
-/// How many of the newest cards the timeline builds, with `left` of the
+/// How many of the newest entries the timeline builds, with `left` of the
 /// oldest not built yet, or `newest` of the newest built while `left` is
 /// `usize::MAX`: never fewer than the first batch, and always down to
 /// the card a composer is open in, however far newer cards have pushed
 /// it. That card is not taken away under the reader as they type in it,
 /// which would take the box and the keyboard with it.
-fn built(cards: &[Card], left: usize, newest: usize, held: Option<&Held>) -> usize {
-    let count = newest_first(cards).count();
+fn built(entries: &[TimelineEntry], left: usize, newest: usize, held: Option<&Held>) -> usize {
+    let count = entries.len();
     let built = if left == usize::MAX {
         newest.min(count)
     } else {
         count.saturating_sub(left)
     };
     let built = built.max(BATCH.min(count));
-    match held.and_then(|held| newest_first(cards).position(|card| held.is(card))) {
+    match held.and_then(|held| entries.iter().position(|entry| held.is(entry))) {
         Some(at) => built.max(at + 1),
         None => built,
     }
 }
 
-/// The cards the timeline builds, `built` of the newest, each key once:
+/// The entries the timeline builds, `built` of the newest, each key once:
 /// the stack under it keeps one view a key, and two event lines can share
 /// one, as two of a reviewer's reviews dismissed in the same second do.
-fn built_cards(cards: &[Card], built: usize) -> impl Iterator<Item = &Card> {
+fn built_entries(entries: &[TimelineEntry], built: usize) -> impl Iterator<Item = &TimelineEntry> {
     let mut keys = HashSet::new();
-    newest_first(cards)
+    entries
+        .iter()
         .take(built)
-        .filter(move |card| keys.insert(cards::key(card)))
+        .filter(move |entry| keys.insert(entry.key()))
 }
 
-/// Builds the timeline down to the card at `at`, the newest at 0, and
+/// Builds the timeline down to the entry at `at`, the newest at 0, and
 /// keeps it built.
-fn build_to(unfolded: Unfolded, cards: &[Card], at: usize) {
-    let left = newest_first(cards).count().saturating_sub(at + 1);
+fn build_to(unfolded: Unfolded, entries: &[TimelineEntry], at: usize) {
+    let left = entries.len().saturating_sub(at + 1);
     if unfolded.left.get_untracked() > left {
         unfolded.left.set(left);
     }
@@ -218,26 +348,26 @@ fn near_end(column: ViewId, offset: f64, height: f64) -> bool {
     height > 0.0 && offset + 2.0 * height >= column.get_layout_rect().y1
 }
 
-/// The room above each timeline card, by its key: cards sit the standard
+/// The room above each timeline entry, by its key: cards sit the standard
 /// gap apart, and an event line, which has no box, a little closer to
-/// whatever is on either side of it. Apart from the cards' keys, and
+/// whatever is on either side of it. Apart from the entries' keys, and
 /// read as each card is styled, so a newer card landing over the one
 /// that was first moves it down without building it again, along with
 /// whatever is open in it.
-fn gaps(cards: &[Card]) -> HashMap<String, f64> {
+fn gaps(entries: &[TimelineEntry]) -> HashMap<String, f64> {
     let mut gaps = HashMap::new();
-    // Whether the card over this one was an event line; `None` for the
+    // Whether the entry over this one was an event line; `None` for the
     // first.
     let mut after_event = None;
-    for card in newest_first(cards) {
-        let event = matches!(card, Card::Event(_));
+    for entry in entries {
+        let event = entry.is_event();
         let gap = match after_event {
             None => 0.0,
             Some(was) if was || event => theme::EVENT_GAP,
             Some(_) => theme::CARD_GAP,
         };
         after_event = Some(event);
-        gaps.insert(cards::key(card), gap);
+        gaps.insert(entry.key(), gap);
     }
     gaps
 }
@@ -318,24 +448,24 @@ impl Place {
 /// away when the composer closes either.
 fn unfold_when_asked(
     state: ReviewState,
-    all: Memo<Vec<Card>>,
+    entries: Memo<Vec<TimelineEntry>>,
     held: Memo<Option<Held>>,
     unfolded: Unfolded,
 ) {
     // Where the card `id` is when it is not built yet.
-    let unbuilt = move |cards: &[Card], id: &CardId| {
-        position(cards, id).filter(|at| *at >= unfolded.built_untracked(cards, None))
+    let unbuilt = move |entries: &[TimelineEntry], id: &CardId| {
+        position(entries, id).filter(|at| *at >= unfolded.built_untracked(entries, None))
     };
     // A card asked for once it is laid out, which one not built never
-    // is. Watched as the cards change too, since one asked for before it
+    // is. Watched as the entries change too, since one asked for before it
     // landed may land past what is built.
     Effect::new(move |_| {
         let Some(id) = state.pending_focus_card.get() else {
             return;
         };
-        all.with(|cards| {
-            if let Some(at) = unbuilt(cards, &id) {
-                build_to(unfolded, cards, at);
+        entries.with(|entries| {
+            if let Some(at) = unbuilt(entries, &id) {
+                build_to(unfolded, entries, at);
             }
         });
     });
@@ -351,9 +481,9 @@ fn unfold_when_asked(
         let Some(id) = asked else {
             return;
         };
-        let built = all.with_untracked(|cards| {
-            let at = unbuilt(cards, &id)?;
-            build_to(unfolded, cards, at);
+        let built = entries.with_untracked(|entries| {
+            let at = unbuilt(entries, &id)?;
+            build_to(unfolded, entries, at);
             Some(at)
         });
         if built.is_some() {
@@ -367,14 +497,15 @@ fn unfold_when_asked(
     });
     Effect::new(move |_| {
         let held = held.get();
-        all.with(|cards| {
+        entries.with(|entries| {
             let at = held.as_ref().and_then(|held| {
-                newest_first(cards)
-                    .position(|card| held.is(card))
-                    .filter(|at| *at >= unfolded.built_untracked(cards, None))
+                entries
+                    .iter()
+                    .position(|entry| held.is(entry))
+                    .filter(|at| *at >= unfolded.built_untracked(entries, None))
             });
             if let Some(at) = at {
-                build_to(unfolded, cards, at);
+                build_to(unfolded, entries, at);
             }
         });
     });
@@ -416,6 +547,19 @@ impl PartialEq for KeyedCard {
     }
 }
 
+/// A timeline entry paired with its `dyn_stack` key, compared by key alone.
+#[derive(Clone)]
+struct KeyedEntry {
+    key: String,
+    entry: TimelineEntry,
+}
+
+impl PartialEq for KeyedEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
 /// One scrolling column, centred, on the page grey, with the find bar
 /// hung over its top right.
 pub fn view(
@@ -431,10 +575,12 @@ pub fn view(
     // Every card, oldest first, as the timeline sorts them; a memo, so a
     // write that changes no card leaves the page alone.
     let all = Memo::new(move |_| cards(state));
+    // Grouped newest-first timeline entries (description excluded).
+    let entries = Memo::new(move |_| all.with(|cards| group_entries(cards)));
     let unfolded = unfolded(state);
     let held = Memo::new(move |_| Held::of(state));
-    unfold_when_asked(state, all, held, unfolded);
-    let gaps = Memo::new(move |_| all.with(|cards| gaps(cards)));
+    unfold_when_asked(state, entries, held, unfolded);
+    let gaps = Memo::new(move |_| entries.with(|entries| gaps(entries)));
     let description = Memo::new(move |_| {
         all.with(|cards| {
             cards
@@ -448,48 +594,46 @@ pub fn view(
         })
     });
     // How far down the timeline is built is worked out here, from the
-    // cards, the composer and the depth as they are now, rather than in a
+    // entries, the composer and the depth as they are now, rather than in a
     // memo of its own or left to the effect that keeps a held card
     // built: run after this, either would have it drop a card at the
     // bottom for a moment and build it again.
     let rows = Memo::new(move |_| {
         let (left, newest) = (unfolded.left.get(), unfolded.newest.get());
         let held = held.get();
-        all.with(|cards| {
-            let built = built(cards, left, newest, held.as_ref());
-            built_cards(cards, built)
-                .map(|card| KeyedCard {
-                    key: cards::key(card),
-                    card: card.clone(),
+        entries.with(|entries| {
+            let built = built(entries, left, newest, held.as_ref());
+            built_entries(entries, built)
+                .map(|entry| KeyedEntry {
+                    key: entry.key(),
+                    entry: entry.clone(),
                 })
                 .collect::<Vec<_>>()
         })
     });
-    // Once the reader scrolls, the cards built so far are theirs as much
+    // Once the reader scrolls, the entries built so far are theirs as much
     // as any they scroll down to later: a card landing at the top no
     // longer takes the oldest of them away.
     let keep = move || {
         if unfolded.left.get_untracked() == usize::MAX {
             let held = held.get_untracked();
-            all.with_untracked(|cards| {
-                let built = unfolded.built_untracked(cards, held.as_ref());
-                unfolded
-                    .left
-                    .set(newest_first(cards).count().saturating_sub(built));
+            entries.with_untracked(|entries| {
+                let built = unfolded.built_untracked(entries, held.as_ref());
+                unfolded.left.set(entries.len().saturating_sub(built));
             });
         }
     };
-    // The next batch of older cards, when there are any left. Not while
+    // The next batch of older entries, when there are any left. Not while
     // the timeline has yet to build the last batch asked for, which the
     // layout asking now has not seen. Counted from the newest end until
     // the reader scrolls, so a page filling the window before GitHub's
     // cards have come does not build every one of them when they do.
     let more = move |timeline: ViewId| {
         let held = held.get_untracked();
-        all.with_untracked(|cards| {
-            let count = newest_first(cards).count();
-            let built = unfolded.built_untracked(cards, held.as_ref());
-            if built < count && timeline.children().len() >= built_cards(cards, built).count() {
+        entries.with_untracked(|entries| {
+            let count = entries.len();
+            let built = unfolded.built_untracked(entries, held.as_ref());
+            if built < count && timeline.children().len() >= built_entries(entries, built).count() {
                 if unfolded.left.get_untracked() == usize::MAX {
                     unfolded.newest.set(built + BATCH);
                 } else {
@@ -517,12 +661,12 @@ pub fn view(
         move |entry| {
             let key = entry.key;
             let gap = move || gaps.with(|gaps| gaps.get(&key).copied().unwrap_or(0.0));
-            card_view(
+            entry_view(
                 app,
                 state,
                 card_backend.clone(),
                 open_file.clone(),
-                entry.card,
+                entry.entry,
                 gap,
                 unfolded,
             )
@@ -773,6 +917,30 @@ pub(crate) fn cards(state: ReviewState) -> Vec<Card> {
     })
 }
 
+/// One timeline entry — either a standalone card or a grouped file card —
+/// with the room above it.
+fn entry_view(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    open_file: OpenFile,
+    entry: TimelineEntry,
+    gap: impl Fn() -> f64 + 'static,
+    unfolded: Unfolded,
+) -> floem::AnyView {
+    match entry {
+        TimelineEntry::Card(card) => {
+            card_view(app, state, backend, open_file, *card, gap, unfolded)
+        }
+        TimelineEntry::FileThreads { path, threads } => {
+            cards::file_threads_card(app, state, backend, open_file, path, threads)
+                .debug_name("card:file")
+                .style(move |s| s.width_full().margin_top(gap()))
+                .into_any()
+        }
+    }
+}
+
 /// One card, with the room above it.
 fn card_view(
     app: AppState,
@@ -907,7 +1075,7 @@ mod tests {
     use std::sync::Arc;
 
     use floem::headless::{HeadlessHarness, TestRoot};
-    use floem::reactive::{SignalGet, SignalUpdate};
+    use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
     use perch_core::{
         Anchor, Author, CommentMessage, CommentThread, Discussion, IssueComment, Item,
         ItemCheckout, ItemSubject, PullEvent, PullEventKind, PullRequest, Review, ReviewComment,
@@ -2476,6 +2644,11 @@ mod tests {
             .map(|i| {
                 let mut thread = thread();
                 thread.id = format!("t{i}");
+                // Distinct files so consecutive-file grouping keeps each
+                // thread its own timeline card.
+                if let Some(anchor) = &mut thread.anchor {
+                    anchor.path = format!("src/file_{i}.rs");
+                }
                 // Resolved, so each is folded to its header and the page
                 // stays short.
                 thread.resolved = true;
@@ -2675,7 +2848,12 @@ mod tests {
         settle(&mut harness);
         let held = super::Held::Edit("IC_EDIT".into());
         assert_eq!(
-            super::built(&super::cards(state), usize::MAX, super::BATCH, Some(&held)),
+            super::built(
+                &super::group_entries(&super::cards(state)),
+                usize::MAX,
+                super::BATCH,
+                Some(&held)
+            ),
             super::BATCH + 2,
             "the first batch does not reach down to the edited card"
         );
@@ -5458,5 +5636,556 @@ mod tests {
         harness.rebuild();
 
         assert!(!harness.paint_requested());
+    }
+
+    fn anchored_thread(
+        id: &str,
+        path: &str,
+        start: u32,
+        end: u32,
+        when: &str,
+        body: &str,
+        origin: ThreadOrigin,
+    ) -> CommentThread {
+        CommentThread {
+            id: id.into(),
+            worktree_id: "wt".into(),
+            origin,
+            remote: None,
+            anchor: Some(Anchor {
+                path: path.into(),
+                start_line: start,
+                line: end,
+                side: Side::Right,
+                commit_sha: "h".into(),
+            }),
+            outdated: false,
+            resolved: false,
+            can_resolve: false,
+            created_at: at(when),
+            messages: vec![CommentMessage {
+                id: format!("{id}-m0"),
+                thread_id: id.into(),
+                origin,
+                author: Author::User,
+                body: body.into(),
+                created_at: at(when),
+                run: None,
+                remote_id: None,
+                handle: None,
+                html_url: None,
+                diff_hunk: None,
+                reactions: Default::default(),
+            }],
+        }
+    }
+
+    fn numbered_loaded_file(path: &str, lines: usize) -> crate::review::model::LoadedFile {
+        let head: String = (1..=lines)
+            .map(|i| format!("let line_{i} = {i};\n"))
+            .collect();
+        crate::backend::build_loaded_file(
+            path.into(),
+            head,
+            String::new(),
+            Some(perch_git::ChangeStatus::Added),
+            false,
+            perch_git::Scope::Branch,
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn interleaved_multi_file_review_groups_each_file_while_events_break_runs() {
+        use super::{group_entries, TimelineEntry};
+        use crate::review::timeline::Card;
+
+        // Oldest first, as `timeline` produces them:
+        // Run 1 (interleaved across vfs_uring.rs and cache.rs):
+        //   t1: vfs_uring.rs:10 at 10:00
+        //   t2: cache.rs:5      at 10:01
+        //   t3: vfs_uring.rs:50 at 10:02
+        //   t4: cache.rs:20     at 10:03
+        // Intervening commit event at 11:00
+        // Run 2 (newer comment on vfs_uring.rs after the commit):
+        //   t5: vfs_uring.rs:80 at 12:00
+        let cards = vec![
+            Card::Thread(anchored_thread(
+                "t1",
+                "src/vfs_uring.rs",
+                10,
+                12,
+                "2026-09-16T10:00:00Z",
+                "first",
+                ThreadOrigin::Remote,
+            )),
+            Card::Thread(anchored_thread(
+                "t2",
+                "src/cache.rs",
+                5,
+                6,
+                "2026-09-16T10:01:00Z",
+                "cache low",
+                ThreadOrigin::Remote,
+            )),
+            Card::Thread(anchored_thread(
+                "t3",
+                "src/vfs_uring.rs",
+                50,
+                52,
+                "2026-09-16T10:02:00Z",
+                "second",
+                ThreadOrigin::Remote,
+            )),
+            Card::Thread(anchored_thread(
+                "t4",
+                "src/cache.rs",
+                20,
+                22,
+                "2026-09-16T10:03:00Z",
+                "cache high",
+                ThreadOrigin::Remote,
+            )),
+            Card::Event(PullEvent::new(
+                PullEventKind::Committed {
+                    sha: "abcdef1".into(),
+                    author: "chris".into(),
+                    login: "chris".into(),
+                    subject: "Fix cache".into(),
+                },
+                at("2026-09-16T11:00:00Z"),
+                "chris",
+            )),
+            Card::Thread(anchored_thread(
+                "t5",
+                "src/vfs_uring.rs",
+                80,
+                82,
+                "2026-09-16T12:00:00Z",
+                "after commit",
+                ThreadOrigin::Remote,
+            )),
+        ];
+
+        let entries = group_entries(&cards);
+        assert_eq!(entries.len(), 4);
+        assert!(
+            matches!(&entries[0], TimelineEntry::Card(card) if matches!(card.as_ref(), Card::Thread(t) if t.id == "t5")),
+            "newer thread after the commit stays its own card at the top"
+        );
+        assert!(
+            matches!(&entries[1], TimelineEntry::Card(card) if matches!(card.as_ref(), Card::Event(_)))
+        );
+        match &entries[2] {
+            TimelineEntry::FileThreads { path, threads } => {
+                assert_eq!(path, "src/cache.rs");
+                let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+                assert_eq!(ids, vec!["t2", "t4"], "sorted top-to-bottom by line");
+            }
+            other => panic!("expected cache.rs file group, got {other:?}"),
+        }
+        match &entries[3] {
+            TimelineEntry::FileThreads { path, threads } => {
+                assert_eq!(path, "src/vfs_uring.rs");
+                let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+                assert_eq!(ids, vec!["t1", "t3"], "sorted top-to-bottom by line");
+            }
+            other => panic!("expected vfs_uring.rs file group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consecutive_threads_on_same_file_group_into_one_file_card_in_line_order() {
+        use crate::backend::Command;
+        use crate::review::model::ItemTab;
+
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        let (mut harness, _, state) = app_harness_prepared(backend, discussion(), |state| {
+            // Two consecutive findings on the same file: line 50 is newer
+            // than line 10, so newest-first would have reversed them without
+            // file grouping.
+            state.comment_threads.set(Arc::new(vec![
+                anchored_thread(
+                    "t-low",
+                    "src/vfs_uring.rs",
+                    10,
+                    12,
+                    "2026-09-16T13:00:00Z",
+                    "earlier line finding",
+                    ThreadOrigin::Remote,
+                ),
+                anchored_thread(
+                    "t-high",
+                    "src/vfs_uring.rs",
+                    50,
+                    52,
+                    "2026-09-16T13:01:00Z",
+                    "later line finding",
+                    ThreadOrigin::Remote,
+                ),
+            ]));
+        });
+        settle(&mut harness);
+
+        // Only one OpenFile request for the grouped file card.
+        let mut opens = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let Command::OpenFile { path, .. } = cmd {
+                opens.push(path);
+            }
+        }
+        assert_eq!(
+            opens
+                .iter()
+                .filter(|p| p.as_str() == "src/vfs_uring.rs")
+                .count(),
+            1,
+            "the grouped file card should load its file once: {opens:?}"
+        );
+
+        state.finish_load(
+            "src/vfs_uring.rs",
+            Arc::new(numbered_loaded_file("src/vfs_uring.rs", 60)),
+        );
+        settle(&mut harness);
+
+        let cards = cards_in_order(&harness);
+        assert_eq!(
+            cards.iter().filter(|c| c.as_str() == "card:file").count(),
+            1,
+            "expected one grouped file card: {cards:?}"
+        );
+        assert_eq!(
+            cards.iter().filter(|c| c.as_str() == "card:thread").count(),
+            0,
+            "grouped threads should not render as standalone thread cards: {cards:?}"
+        );
+
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        let mut all = Vec::new();
+        names(file_card, &mut all);
+        let text = all.join("\n");
+        assert!(text.contains("thread-path - Label: \"src/vfs_uring.rs\""));
+        assert!(text.contains("file-threads-count - Label: \"2 comments\""));
+        assert!(text.contains("Label: \"37 hidden lines\""));
+
+        let nested = all_named(file_card, "nested-thread");
+        assert_eq!(nested.len(), 2);
+        let top_rect = nested[0].get_visual_rect_no_clip();
+        let bot_rect = nested[1].get_visual_rect_no_clip();
+        assert!(
+            top_rect.y1 <= bot_rect.y0,
+            "line 10 thread should sit above line 50 thread: {top_rect:?} vs {bot_rect:?}"
+        );
+        let mut top_names = Vec::new();
+        names(nested[0], &mut top_names);
+        assert!(
+            top_names.join("\n").contains("earlier line finding"),
+            "first nested thread should be the earlier line"
+        );
+        let mut bot_names = Vec::new();
+        names(nested[1], &mut bot_names);
+        assert!(
+            bot_names.join("\n").contains("later line finding"),
+            "second nested thread should be the later line"
+        );
+
+        // Clicking the hidden-lines divider opens Code on the already-loaded
+        // file and scrolls the editor to line 50 (0-based 49).
+        let divider = find(file_card, "file-threads-divider").expect("divider");
+        to_top(&mut harness, divider);
+        click_on(&mut harness, divider);
+        settle(&mut harness);
+        assert_eq!(state.tab.get(), ItemTab::Code);
+        assert_eq!(state.active.get().as_deref(), Some("src/vfs_uring.rs"));
+        assert_eq!(state.jump_to_line.get(), None, "the editor took the jump");
+        let place = state
+            .file_places
+            .with(|places| places.get("src/vfs_uring.rs").cloned())
+            .expect("the editor recorded its scrolled place");
+        assert!(
+            place.y > 0.0,
+            "the editor did not scroll down toward line 50: {place:?}"
+        );
+    }
+
+    #[test]
+    fn file_card_folds_whole_file_and_individual_threads_independently() {
+        let (mut harness, _, state) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                state.comment_threads.set(Arc::new(vec![
+                    anchored_thread(
+                        "t1",
+                        "src/vfs_uring.rs",
+                        10,
+                        12,
+                        "2026-09-16T13:00:00Z",
+                        "first note",
+                        ThreadOrigin::Remote,
+                    ),
+                    anchored_thread(
+                        "t2",
+                        "src/vfs_uring.rs",
+                        50,
+                        52,
+                        "2026-09-16T13:01:00Z",
+                        "second note",
+                        ThreadOrigin::Remote,
+                    ),
+                ]));
+            });
+        state.finish_load(
+            "src/vfs_uring.rs",
+            Arc::new(numbered_loaded_file("src/vfs_uring.rs", 60)),
+        );
+        settle(&mut harness);
+
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert_eq!(all_named(file_card, "thread-messages").len(), 2);
+        assert!(find(file_card, "file-threads-divider").is_some());
+
+        // Folding one thread inside the file card collapses only that thread
+        // and hides its snippet (so no divider is needed above the remaining
+        // open snippet).
+        state.toggle_fold("t1");
+        settle(&mut harness);
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert_eq!(all_named(file_card, "collapsed-row").len(), 1);
+        assert_eq!(all_named(file_card, "thread-messages").len(), 1);
+        assert!(
+            find(file_card, "file-threads-divider").is_none(),
+            "no divider once the first thread's snippet is folded away"
+        );
+
+        // Clicking the file card header chevron collapses the entire file card.
+        let header = find(file_card, "file-threads-header").unwrap();
+        let chevron = find(header, "thread-chevron").unwrap();
+        to_top(&mut harness, chevron);
+        click_on(&mut harness, chevron);
+        settle(&mut harness);
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert!(all_named(file_card, "nested-thread").is_empty());
+
+        // Clicking it again re-opens the file card preserving t1's fold.
+        let header = find(file_card, "file-threads-header").unwrap();
+        let chevron = find(header, "thread-chevron").unwrap();
+        click_on(&mut harness, chevron);
+        settle(&mut harness);
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert_eq!(all_named(file_card, "collapsed-row").len(), 1);
+        assert_eq!(all_named(file_card, "thread-messages").len(), 1);
+    }
+
+    #[test]
+    fn all_settled_threads_collapse_file_card_and_show_thread_unfolds_target() {
+        let (mut harness, _, state) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                state.comment_threads.set(Arc::new(vec![
+                    anchored_thread(
+                        "t1",
+                        "src/vfs_uring.rs",
+                        10,
+                        12,
+                        "2026-09-16T13:00:00Z",
+                        "first settled",
+                        ThreadOrigin::Local,
+                    ),
+                    anchored_thread(
+                        "t2",
+                        "src/vfs_uring.rs",
+                        50,
+                        52,
+                        "2026-09-16T13:01:00Z",
+                        "second settled",
+                        ThreadOrigin::Local,
+                    ),
+                ]));
+            });
+        settle(&mut harness);
+
+        // Settling only t1 folds t1 inside the open file card while t2 stays open.
+        state.settled_findings.set(["t1".to_string()].into());
+        settle(&mut harness);
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert_eq!(all_named(file_card, "resolved-row").len(), 1);
+        assert_eq!(all_named(file_card, "thread-messages").len(), 1);
+
+        // Settling t2 too collapses the whole file card to its header with
+        // Show resolved.
+        state
+            .settled_findings
+            .set(["t1".to_string(), "t2".to_string()].into());
+        settle(&mut harness);
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert!(all_named(file_card, "nested-thread").is_empty());
+        assert!(shown(&harness, "Label: \"Show resolved\""));
+
+        // Jumping to t1 from the review popover / Agents dropdown unfolds
+        // the file card and opens t1 while keeping t2 folded.
+        crate::ui::agents::show_thread(state, "t1");
+        settle(&mut harness);
+        settle(&mut harness);
+        assert!(!state.is_folded("t1"));
+        assert!(state.is_folded("t2"));
+        assert_eq!(
+            state.focus_card.get_untracked(),
+            Some(crate::review::doc::CardId::Thread("t1".into()))
+        );
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert_eq!(all_named(file_card, "thread-messages").len(), 1);
+        assert_eq!(all_named(file_card, "resolved-row").len(), 1);
+
+        // Clicking Hide resolved on the file header folds the whole file card back.
+        let header = find(file_card, "file-threads-header").unwrap();
+        let toggle = find(header, "resolved-toggle").unwrap();
+        to_top(&mut harness, toggle);
+        click_on(&mut harness, toggle);
+        settle(&mut harness);
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        assert!(all_named(file_card, "nested-thread").is_empty());
+    }
+
+    #[test]
+    fn streaming_in_sibling_thread_keeps_composer_and_does_not_repaint_folded_file_card() {
+        let (mut harness, _, state) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                let t1 = anchored_thread(
+                    "t1",
+                    "src/vfs_uring.rs",
+                    10,
+                    12,
+                    "2026-09-16T13:00:00Z",
+                    "question one",
+                    ThreadOrigin::Local,
+                );
+                let mut t2 = anchored_thread(
+                    "t2",
+                    "src/vfs_uring.rs",
+                    50,
+                    52,
+                    "2026-09-16T13:01:00Z",
+                    "question two",
+                    ThreadOrigin::Local,
+                );
+                t2.messages[0].run = Some(RunRecord {
+                    id: "run-sibling".into(),
+                    status: RunStatus::Running,
+                    backend: "claude-code".into(),
+                    model: "sonnet".into(),
+                    effort: "high".into(),
+                    queued_at: at("2026-09-16T13:01:00Z"),
+                    started_at: Some(at("2026-09-16T13:01:01Z")),
+                    ..RunRecord::default()
+                });
+                state.comment_threads.set(Arc::new(vec![t1, t2]));
+            });
+        settle(&mut harness);
+
+        // Open a follow-up composer in t1, then stream into sibling t2:
+        // t1's composer box stays the exact same ViewId.
+        state.open_composer(
+            Some("t1".into()),
+            Some(Anchor {
+                path: "src/vfs_uring.rs".into(),
+                start_line: 10,
+                line: 12,
+                side: Side::Right,
+                commit_sha: "h".into(),
+            }),
+            String::new(),
+            (
+                perch_agent::Backend::ClaudeCode,
+                "sonnet".into(),
+                perch_agent::Effort::Medium,
+            ),
+        );
+        settle(&mut harness);
+        let before = find(harness.root_id(), "composer-box").expect("composer open in t1");
+        state.apply_run_event(
+            "run-sibling",
+            &perch_agent::RunEvent::Text("Still thinking".into()),
+        );
+        settle(&mut harness);
+        assert_eq!(find(harness.root_id(), "composer-box"), Some(before));
+
+        // Close composer and fold the whole file card: streaming in t2 does
+        // not request a Conversation repaint.
+        state.close_composer();
+        let file_card = find(harness.root_id(), "card:file").unwrap();
+        let header = find(file_card, "file-threads-header").unwrap();
+        let chevron = find(header, "thread-chevron").unwrap();
+        to_top(&mut harness, chevron);
+        click_on(&mut harness, chevron);
+        settle(&mut harness);
+        harness.clear_paint_request();
+
+        state.apply_run_event(
+            "run-sibling",
+            &perch_agent::RunEvent::Text("More tokens".into()),
+        );
+        harness.rebuild();
+        assert!(!harness.paint_requested());
+    }
+
+    #[test]
+    fn grouped_file_card_goes_dark_with_the_system() {
+        let (mut harness, _, state) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                let mut resolved = anchored_thread(
+                    "t-resolved",
+                    "src/vfs_uring.rs",
+                    5,
+                    6,
+                    "2026-09-16T13:00:00Z",
+                    "already handled",
+                    ThreadOrigin::Remote,
+                );
+                resolved.resolved = true;
+                let remote_open = anchored_thread(
+                    "t-remote",
+                    "src/vfs_uring.rs",
+                    10,
+                    12,
+                    "2026-09-16T13:01:00Z",
+                    "remote comment",
+                    ThreadOrigin::Remote,
+                );
+                let local_open = anchored_thread(
+                    "t-local",
+                    "src/vfs_uring.rs",
+                    50,
+                    52,
+                    "2026-09-16T13:02:00Z",
+                    "local question",
+                    ThreadOrigin::Local,
+                );
+                let manual_fold = anchored_thread(
+                    "t-folded",
+                    "src/vfs_uring.rs",
+                    55,
+                    56,
+                    "2026-09-16T13:03:00Z",
+                    "manually folded",
+                    ThreadOrigin::Local,
+                );
+                state.comment_threads.set(Arc::new(vec![
+                    resolved,
+                    remote_open,
+                    local_open,
+                    manual_fold,
+                ]));
+            });
+        state.toggle_fold("t-folded");
+        state.finish_load(
+            "src/vfs_uring.rs",
+            Arc::new(numbered_loaded_file("src/vfs_uring.rs", 60)),
+        );
+        settle(&mut harness);
+        let left = crate::theme::dark_check::light_left(&mut harness);
+        assert!(
+            left.is_empty(),
+            "light colours left in dark:\n{}",
+            left.join("\n")
+        );
     }
 }

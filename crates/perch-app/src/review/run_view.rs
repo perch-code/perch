@@ -395,11 +395,16 @@ impl View for TurningArrow {
 /// A spinner in a thread's header while an agent works in the thread,
 /// so a folded thread says so too.
 pub fn running_mark(state: ReviewState, thread_id: String) -> impl IntoView {
+    running_mark_any(state, vec![thread_id])
+}
+
+/// A spinner in a header while an agent works in any of `thread_ids`.
+pub fn running_mark_any(state: ReviewState, thread_ids: Vec<String>) -> impl IntoView {
     let running = Memo::new(move |_| {
         state.comment_threads.with(|threads| {
             threads
                 .iter()
-                .any(|t| t.id == thread_id && t.running_run().is_some())
+                .any(|t| thread_ids.contains(&t.id) && t.running_run().is_some())
         })
     });
     dyn_container(

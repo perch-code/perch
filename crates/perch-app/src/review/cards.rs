@@ -150,6 +150,70 @@ pub(crate) fn thread_key_tail(t: &CommentThread) -> String {
     )
 }
 
+/// What a grouped file card in Conversation is keyed by: the file path and
+/// each thread's structural identity (id, origin, outdated flag, anchor, and
+/// fallback diff hunk). Message edits, replies, and streaming runs are read
+/// live inside each nested thread so activity in one thread does not rebuild
+/// sibling threads or interrupt an open composer in the same file card.
+pub fn file_threads_key(path: &str, threads: &[CommentThread]) -> String {
+    use std::fmt::Write;
+
+    let mut key = format!("file-threads:{path}");
+    for t in threads {
+        let anchor = t
+            .anchor
+            .as_ref()
+            .map(|a| {
+                format!(
+                    "{}:{}:{}:{}",
+                    a.start_line,
+                    a.line,
+                    a.side.name(),
+                    a.commit_sha
+                )
+            })
+            .unwrap_or_default();
+        let hunk = t
+            .messages
+            .first()
+            .filter(|m| m.from_github())
+            .and_then(|m| m.diff_hunk.as_deref())
+            .map(body_hash)
+            .unwrap_or_default();
+        let _ = write!(
+            key,
+            "|{}:{}:{}:{}:{:x}",
+            t.id,
+            t.origin.name(),
+            t.outdated,
+            anchor,
+            hunk
+        );
+    }
+    key
+}
+
+/// Stable fold key for a grouped file card: the file path paired with the
+/// oldest thread in the run, so a newer comment arriving in the same run
+/// keeps the file card's fold state while separate runs on the same file
+/// fold independently.
+pub(crate) fn file_group_fold_key(path: &str, threads: &[CommentThread]) -> String {
+    let oldest = threads
+        .iter()
+        .min_by(|a, b| {
+            let at = |t: &CommentThread| {
+                t.messages
+                    .first()
+                    .map(|m| m.created_at)
+                    .unwrap_or(t.created_at)
+            };
+            at(a).cmp(&at(b)).then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|t| t.id.as_str())
+        .unwrap_or_default();
+    format!("{path}:{oldest}")
+}
+
 /// A body's hash, for a key that must follow an edit which keeps the
 /// body's length.
 pub(crate) fn body_hash(body: &str) -> u64 {
@@ -3279,6 +3343,1189 @@ fn thread_header(
     })
 }
 
+// ---------------------------------------------------------------------
+// Grouped file card (consecutive anchored threads on the same file)
+// ---------------------------------------------------------------------
+
+/// Threads sharing an anchor end line (and side/outdated state) so they
+/// sit together beneath one code snippet inside a grouped file card.
+#[derive(Debug, Clone)]
+pub(crate) struct AnchorCluster {
+    pub(crate) side: perch_core::Side,
+    pub(crate) outdated: bool,
+    /// 1-based inclusive end line shared by the cluster's anchors.
+    pub(crate) end_line: u32,
+    /// 1-based inclusive minimum start line across the cluster's anchors.
+    pub(crate) min_start_line: u32,
+    pub(crate) threads: Vec<CommentThread>,
+}
+
+/// A collapsed seam between two code snippets in a grouped file card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileDivider {
+    /// `count` lines of the file hidden between two snippets, with the
+    /// 1-based line number the next snippet opens on.
+    HiddenLines { count: usize, next_line: usize },
+    /// A boundary where line numbers cannot be subtracted (switching sides
+    /// or entering an outdated historical diff hunk).
+    Break {
+        label: Option<&'static str>,
+        next_line: usize,
+    },
+}
+
+/// One cluster's code block in a grouped file card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnippetBlock {
+    pub(crate) lines: Vec<CodeLine>,
+    /// Additional anchored lines omitted past the preview cap, expandable
+    /// inline with [`more_row`].
+    pub(crate) overflow: Vec<CodeLine>,
+    pub(crate) divider: Option<FileDivider>,
+}
+
+/// Groups already-ordered threads on one file into anchor clusters sharing
+/// `(outdated, side, end_line)`.
+pub(crate) fn cluster_threads(threads: Vec<CommentThread>) -> Vec<AnchorCluster> {
+    let mut clusters: Vec<AnchorCluster> = Vec::new();
+    for thread in threads {
+        let Some(anchor) = thread.anchor.as_ref() else {
+            continue;
+        };
+        let start = anchor.start_line.min(anchor.line);
+        let end = anchor.start_line.max(anchor.line);
+        let side = anchor.side;
+        let outdated = thread.outdated;
+        if let Some(last) = clusters
+            .last_mut()
+            .filter(|c| c.outdated == outdated && c.side == side && c.end_line == end)
+        {
+            last.min_start_line = last.min_start_line.min(start);
+            last.threads.push(thread);
+        } else {
+            clusters.push(AnchorCluster {
+                side,
+                outdated,
+                end_line: end,
+                min_start_line: start,
+                threads: vec![thread],
+            });
+        }
+    }
+    clusters
+}
+
+/// A thread's fallback GitHub diff hunk tail, if it has one.
+fn thread_hunk_lines(thread: &CommentThread) -> Option<Vec<CodeLine>> {
+    thread
+        .messages
+        .first()
+        .filter(|m| m.from_github())
+        .and_then(|m| m.diff_hunk.as_deref())
+        .map(|h| hunk_tail(h, theme::HUNK_LINES))
+        .filter(|h| !h.is_empty())
+}
+
+/// Natural 1-based start line for a thread's snippet window from a loaded
+/// file (matching `anchor_block`: a single-line GitHub comment gets
+/// `HUNK_LINES` context above it).
+fn natural_window_start(anchor: &Anchor, has_hunk: bool) -> u32 {
+    if has_hunk && anchor.start_line == anchor.line {
+        anchor
+            .line
+            .saturating_sub(theme::HUNK_LINES as u32 - 1)
+            .max(1)
+    } else {
+        anchor.start_line.min(anchor.line)
+    }
+}
+
+/// Plans the code snippets and collapsed-lines dividers for each cluster in
+/// a grouped file card. Folded-only clusters emit no snippet; adjacent or
+/// closely spaced snippets (`<= 2 * CONTEXT_LINES` apart) continue without
+/// a divider, mirroring Code's folded mode.
+pub(crate) fn plan_snippets(
+    clusters: &[AnchorCluster],
+    open_flags: &[Vec<bool>],
+    file: Option<&LoadedFile>,
+    at_head: bool,
+) -> Vec<Option<SnippetBlock>> {
+    struct ShownCode {
+        side: perch_core::Side,
+        from_file: bool,
+        outdated: bool,
+        end_line: u32,
+        truncated: bool,
+        intervening_end: Option<u32>,
+    }
+
+    let mut out = Vec::with_capacity(clusters.len());
+    let mut prev: Option<ShownCode> = None;
+
+    for (ci, cluster) in clusters.iter().enumerate() {
+        let flags = open_flags.get(ci);
+        let open_threads: Vec<&CommentThread> = cluster
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(ti, _)| flags.and_then(|f| f.get(*ti).copied()).unwrap_or(true))
+            .map(|(_, t)| t)
+            .collect();
+
+        if open_threads.is_empty() {
+            if let Some(prev) = prev.as_mut() {
+                if !cluster.outdated && !prev.outdated && prev.side == cluster.side {
+                    prev.intervening_end = Some(
+                        prev.intervening_end
+                            .map_or(cluster.end_line, |e| e.max(cluster.end_line)),
+                    );
+                }
+            }
+            out.push(None);
+            continue;
+        }
+
+        let hunks: Vec<Option<Vec<CodeLine>>> =
+            open_threads.iter().map(|t| thread_hunk_lines(t)).collect();
+        let all_have_hunk = hunks.iter().all(Option::is_some);
+        let from_file = !all_have_hunk || (!cluster.outdated && at_head);
+        let file_for_cluster =
+            file.filter(|f| from_file && (!all_have_hunk || f.scope == perch_git::Scope::Branch));
+
+        if let Some(file) = file_for_cluster {
+            let nat_start = open_threads
+                .iter()
+                .zip(hunks.iter())
+                .filter_map(|(t, h)| {
+                    t.anchor
+                        .as_ref()
+                        .map(|a| natural_window_start(a, h.is_some()))
+                })
+                .min()
+                .unwrap_or(cluster.min_start_line);
+            let nat_end = cluster.end_line;
+
+            let (fetch_start, fetch_end, max_lines, divider) = match &prev {
+                None => (nat_start, nat_end, theme::ANCHOR_LINES, None),
+                Some(p)
+                    if p.from_file
+                        && !p.outdated
+                        && !cluster.outdated
+                        && p.side == cluster.side =>
+                {
+                    if !p.truncated && nat_start <= p.end_line.saturating_add(1) {
+                        let start = p.end_line.saturating_add(1).min(nat_end);
+                        (start, nat_end, theme::ANCHOR_LINES, None)
+                    } else if !p.truncated
+                        && p.intervening_end.is_none()
+                        && nat_start.saturating_sub(p.end_line).saturating_sub(1) as usize
+                            <= 2 * crate::review::doc::CONTEXT_LINES
+                    {
+                        let gap = nat_start.saturating_sub(p.end_line).saturating_sub(1) as usize;
+                        (
+                            p.end_line.saturating_add(1),
+                            nat_end,
+                            gap + theme::ANCHOR_LINES,
+                            None,
+                        )
+                    } else {
+                        let base_end = p.intervening_end.unwrap_or(p.end_line);
+                        let divider = if nat_start > base_end.saturating_add(1) {
+                            Some(FileDivider::HiddenLines {
+                                count: (nat_start - base_end - 1) as usize,
+                                next_line: nat_start as usize,
+                            })
+                        } else {
+                            None
+                        };
+                        let start = if p.truncated && nat_start <= p.end_line {
+                            p.end_line.saturating_add(1).min(nat_end)
+                        } else {
+                            nat_start
+                        };
+                        (start, nat_end, theme::ANCHOR_LINES, divider)
+                    }
+                }
+                Some(p) => {
+                    let label = if cluster.outdated {
+                        (!p.outdated).then_some("Outdated")
+                    } else if cluster.side == perch_core::Side::Left {
+                        Some("Base")
+                    } else {
+                        None
+                    };
+                    (
+                        nat_start,
+                        nat_end,
+                        theme::ANCHOR_LINES,
+                        Some(FileDivider::Break {
+                            label,
+                            next_line: nat_start as usize,
+                        }),
+                    )
+                }
+            };
+
+            let fetch_anchor = Anchor {
+                path: file.path.clone(),
+                start_line: fetch_start,
+                line: fetch_end,
+                side: cluster.side,
+                commit_sha: String::new(),
+            };
+            let (mut lines, _) = anchored_lines(file, &fetch_anchor, usize::MAX);
+            if lines.is_empty() {
+                out.push(None);
+            } else {
+                let overflow = if lines.len() > max_lines {
+                    lines.split_off(max_lines)
+                } else {
+                    Vec::new()
+                };
+                prev = Some(ShownCode {
+                    side: cluster.side,
+                    from_file: true,
+                    outdated: cluster.outdated,
+                    end_line: fetch_end,
+                    truncated: !overflow.is_empty(),
+                    intervening_end: None,
+                });
+                out.push(Some(SnippetBlock {
+                    lines,
+                    overflow,
+                    divider,
+                }));
+            }
+        } else if let Some(lines) = hunks.into_iter().flatten().next() {
+            let first_num = lines.iter().find_map(|l| l.number);
+            let last_num = lines.iter().rev().find_map(|l| l.number);
+            let next_start = first_num
+                .map(|n| n as u32)
+                .unwrap_or(cluster.min_start_line);
+            let divider = prev.as_ref().map(|p| {
+                if cluster.outdated {
+                    FileDivider::Break {
+                        label: (!p.outdated).then_some("Outdated"),
+                        next_line: next_start as usize,
+                    }
+                } else if !p.outdated && p.side == cluster.side {
+                    let base_end = p.intervening_end.unwrap_or(p.end_line);
+                    if next_start > base_end.saturating_add(1) {
+                        FileDivider::HiddenLines {
+                            count: (next_start - base_end - 1) as usize,
+                            next_line: next_start as usize,
+                        }
+                    } else {
+                        FileDivider::Break {
+                            label: None,
+                            next_line: next_start as usize,
+                        }
+                    }
+                } else {
+                    FileDivider::Break {
+                        label: (cluster.side == perch_core::Side::Left).then_some("Base"),
+                        next_line: next_start as usize,
+                    }
+                }
+            });
+            prev = Some(ShownCode {
+                side: cluster.side,
+                from_file: false,
+                outdated: cluster.outdated,
+                end_line: last_num.map(|n| n as u32).unwrap_or(cluster.end_line),
+                truncated: false,
+                intervening_end: None,
+            });
+            out.push(Some(SnippetBlock {
+                lines,
+                overflow: Vec::new(),
+                divider,
+            }));
+        } else {
+            out.push(None);
+        }
+    }
+
+    out
+}
+
+/// Consecutive anchored threads on one file, shown in a single file card
+/// mirroring Code's folded mode: one file header, top-to-bottom code
+/// snippets separated by collapsed-lines dividers, and each thread in its
+/// own inset box beneath its lines.
+pub fn file_threads_card(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    open_file: OpenFile,
+    path: String,
+    threads: Vec<CommentThread>,
+) -> impl IntoView {
+    let all_local = threads
+        .iter()
+        .all(|t| t.origin == perch_core::ThreadOrigin::Local);
+    let thread_count = threads.len();
+    let thread_ids: Vec<String> = threads.iter().map(|t| t.id.clone()).collect();
+    let group_key = file_group_fold_key(&path, &threads);
+    let first_anchor = threads
+        .iter()
+        .find_map(|t| t.anchor.clone())
+        .unwrap_or(Anchor {
+            path: path.clone(),
+            start_line: 1,
+            line: 1,
+            side: perch_core::Side::Right,
+            commit_sha: String::new(),
+        });
+
+    let all_settled = {
+        let ids = thread_ids.clone();
+        Memo::new(move |_| !ids.is_empty() && ids.iter().all(|id| state.is_settled(id)))
+    };
+    let has_composer = {
+        let ids = thread_ids.clone();
+        Memo::new(move |_| {
+            !state.composer_in_code()
+                && state.composer.with(|c| {
+                    c.as_ref()
+                        .and_then(|c| c.thread_id.as_deref())
+                        .is_some_and(|id| ids.iter().any(|t| t == id))
+                })
+        })
+    };
+    let file_folded = {
+        let key = group_key.clone();
+        let ids = thread_ids.clone();
+        Memo::new(move |_| state.is_file_group_folded(&key, &ids))
+    };
+
+    // Unfold the file card whenever a composer opens on one of its threads.
+    {
+        let key = group_key.clone();
+        floem::reactive::Effect::new(move |_| {
+            if has_composer.get() {
+                state.unfold_file_group(&key);
+            }
+        });
+    }
+
+    // Unfold the file card (and target thread if settled and folded) when a
+    // notification, review popover, or direct focus targets a thread inside it.
+    {
+        let ids = thread_ids.clone();
+        let key = group_key.clone();
+        floem::reactive::Effect::new(move |_| {
+            let Some(crate::review::doc::CardId::Thread(target)) = state.pending_focus_card.get()
+            else {
+                return;
+            };
+            if ids.iter().any(|id| id == &target) {
+                if floem::reactive::Effect::untrack(|| {
+                    state.is_settled(&target) && state.is_folded(&target)
+                }) {
+                    state.toggle_fold(&target);
+                }
+                state.unfold_file_group(&key);
+            }
+        });
+    }
+    {
+        let ids = thread_ids.clone();
+        let key = group_key.clone();
+        floem::reactive::Effect::new(move |first: Option<()>| {
+            let asked = state.focus_card.get();
+            if first.is_none() {
+                return;
+            }
+            let Some(crate::review::doc::CardId::Thread(target)) = asked else {
+                return;
+            };
+            if ids.iter().any(|id| id == &target) {
+                let was_folded = file_folded.get_untracked();
+                if was_folded
+                    && floem::reactive::Effect::untrack(|| {
+                        state.is_settled(&target) && state.is_folded(&target)
+                    })
+                {
+                    state.toggle_fold(&target);
+                }
+                state.unfold_file_group(&key);
+                if was_folded {
+                    state
+                        .pending_focus_card
+                        .set(Some(crate::review::doc::CardId::Thread(target)));
+                }
+            }
+        });
+    }
+
+    let clusters = Rc::new(cluster_threads(threads));
+    let at_head = Memo::new(move |_| {
+        let checkout = state.item.with(|i| {
+            i.as_ref()
+                .and_then(|i| i.checkout.as_ref())
+                .map(|c| c.head_sha.clone())
+        });
+        let pr = state
+            .pull_request
+            .with(|p| p.as_ref().map(|p| p.head_sha.clone()));
+        checkout.is_some() && checkout == pr && state.stale_head.with(Option::is_none)
+    });
+    let file_version = {
+        let path = path.clone();
+        Memo::new(move |_| {
+            state
+                .files
+                .with(|m| m.get(&path).map(|f| (f.blob.clone(), f.scope.clone())))
+        })
+    };
+
+    // Load the file once for the whole group if any cluster needs lines
+    // from the checkout.
+    {
+        let path = path.clone();
+        let clusters = clusters.clone();
+        let backend = backend.clone();
+        let needs_file = move || {
+            let head = at_head.get();
+            clusters.iter().any(|c| {
+                let all_have_hunk = c.threads.iter().all(|t| thread_hunk_lines(t).is_some());
+                !all_have_hunk || (!c.outdated && head)
+            })
+        };
+        floem::reactive::Effect::new(move |asked: Option<bool>| {
+            if asked == Some(true) || state.files_pending.with(Option::is_some) {
+                return asked.unwrap_or(false);
+            }
+            if !needs_file() {
+                return false;
+            }
+            if state.begin_load(&path) {
+                backend.open_file(&path);
+            }
+            true
+        });
+    }
+
+    let header = file_threads_header(
+        state,
+        open_file.clone(),
+        first_anchor,
+        thread_count,
+        all_local,
+        thread_ids.clone(),
+        group_key.clone(),
+        file_folded,
+        all_settled,
+    );
+
+    let body_path = path.clone();
+    let body_clusters = clusters.clone();
+    let body = dyn_container(
+        move || file_folded.get(),
+        move |folded| {
+            if folded {
+                return Empty::new().into_any();
+            }
+            let snippets = {
+                let clusters = body_clusters.clone();
+                let path = body_path.clone();
+                Memo::new(move |_| {
+                    let _version = file_version.get();
+                    let head = at_head.get();
+                    let open_flags: Vec<Vec<bool>> = clusters
+                        .iter()
+                        .map(|c| c.threads.iter().map(|t| !state.is_folded(&t.id)).collect())
+                        .collect();
+                    let file = state.file(&path);
+                    plan_snippets(&clusters, &open_flags, file.as_deref(), head)
+                })
+            };
+
+            let sections: Vec<floem::AnyView> = body_clusters
+                .iter()
+                .enumerate()
+                .map(|(ci, cluster)| {
+                    let snippet =
+                        Memo::new(move |_| snippets.with(|all| all.get(ci).cloned().flatten()));
+                    let has_snippet = Memo::new(move |_| snippet.with(Option::is_some));
+                    let snippet_path = body_path.clone();
+                    let snippet_open = open_file.clone();
+                    let cluster_base = cluster.side == perch_core::Side::Left;
+                    let expand_key = cluster
+                        .threads
+                        .first()
+                        .map(|t| t.id.clone())
+                        .unwrap_or_default();
+                    let expanded = {
+                        let expand_key = expand_key.clone();
+                        Memo::new(move |_| state.anchor_expanded(&expand_key))
+                    };
+                    let cut_again = Rc::new(Cell::new(false));
+                    let asked = cut_again.clone();
+                    let snippet_view = dyn_container(
+                        move || snippet.get(),
+                        move |block| match block {
+                            Some(block) => {
+                                let has_divider = block.divider.is_some();
+                                let divider = match block.divider {
+                                    Some(divider) => file_divider_row(
+                                        state,
+                                        snippet_open.clone(),
+                                        snippet_path.clone(),
+                                        cluster_base,
+                                        divider,
+                                    )
+                                    .into_any(),
+                                    None => Empty::new().into_any(),
+                                };
+                                let code_and_more = if block.overflow.is_empty() {
+                                    code_lines(block.lines).into_any()
+                                } else {
+                                    let more = block.overflow.len();
+                                    let rest = Rc::new(block.overflow);
+                                    let code = Stack::vertical((
+                                        code_rows(block.lines),
+                                        dyn_container(
+                                            move || expanded.get(),
+                                            move |is_expanded| {
+                                                if is_expanded {
+                                                    code_rows((*rest).clone()).into_any()
+                                                } else {
+                                                    Empty::new().into_any()
+                                                }
+                                            },
+                                        )
+                                        .style(|s| s.width_full()),
+                                    ))
+                                    .style(|s| {
+                                        s.flex_col()
+                                            .width_full()
+                                            .border_bottom(1.0)
+                                            .border_color(theme::border())
+                                    });
+                                    let toggle_key = expand_key.clone();
+                                    let asked = asked.clone();
+                                    let toggle = more_row(more, expanded, move || {
+                                        if expanded.get_untracked() {
+                                            asked.set(true);
+                                        }
+                                        state.toggle_anchor_lines(&toggle_key);
+                                    });
+                                    Stack::vertical((code, toggle))
+                                        .style(|s| s.flex_col().width_full())
+                                        .into_any()
+                                };
+                                Stack::vertical((divider, code_and_more))
+                                    .debug_name("thread-lines")
+                                    .style(move |s| {
+                                        s.flex_col()
+                                            .width_full()
+                                            .apply_if(ci > 0 && !has_divider, |s| {
+                                                s.border_top(1.0).border_color(theme::border())
+                                            })
+                                    })
+                                    .into_any()
+                            }
+                            None => Empty::new().into_any(),
+                        },
+                    );
+                    let snippet_id = snippet_view.id();
+                    let snippet_view = snippet_view
+                        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+                            if cut_again.replace(false) {
+                                snippet_id.scroll_to(None);
+                            }
+                        })
+                        .style(|s| s.width_full());
+
+                    let thread_views: Vec<floem::AnyView> = cluster
+                        .threads
+                        .iter()
+                        .map(|thread| {
+                            nested_thread_view(
+                                app,
+                                state,
+                                backend.clone(),
+                                open_file.clone(),
+                                thread.clone(),
+                                !all_local,
+                            )
+                            .into_any()
+                        })
+                        .collect();
+                    let threads_box = Stack::vertical_from_iter(thread_views).style(move |s| {
+                        s.flex_col()
+                            .width_full()
+                            .gap(8.0)
+                            .padding_horiz(theme::THREAD_INSET)
+                            .padding_bottom(10.0)
+                            .padding_top(if ci == 0 || has_snippet.get() {
+                                10.0
+                            } else {
+                                0.0
+                            })
+                    });
+
+                    Stack::vertical((snippet_view, threads_box))
+                        .style(|s| s.flex_col().width_full())
+                        .into_any()
+                })
+                .collect();
+
+            Stack::vertical_from_iter(sections)
+                .style(|s| s.flex_col().width_full())
+                .into_any()
+        },
+    )
+    .style(|s| s.width_full());
+
+    Stack::vertical((header, body)).style(move |s| {
+        let s = s.flex_col().width_full();
+        if all_local {
+            perch_surface(s)
+        } else {
+            github_surface(s)
+        }
+    })
+}
+
+/// Header across a grouped file card: chevron to fold the whole file, the
+/// file path (opening Code), comment count, Perch only when every thread is
+/// local, running spinner if any thread is active, and Show/Hide resolved
+/// when every thread in the file card is settled.
+#[allow(clippy::too_many_arguments)]
+fn file_threads_header(
+    state: ReviewState,
+    open_file: OpenFile,
+    first_anchor: Anchor,
+    count: usize,
+    all_local: bool,
+    thread_ids: Vec<String>,
+    group_key: String,
+    folded: Memo<bool>,
+    all_settled: Memo<bool>,
+) -> impl IntoView {
+    let chevron_key = group_key.clone();
+    let chevron_ids = thread_ids.clone();
+    let toggle_key = group_key;
+    let toggle_ids = thread_ids.clone();
+    Stack::horizontal((
+        threads::chevron_button(
+            move || !folded.get(),
+            theme::THREAD_HEADER_BUTTON,
+            16.0,
+            move || state.toggle_file_group(&chevron_key, &chevron_ids),
+        )
+        .style(|s| s.margin_right(8.0)),
+        path_link(state, open_file, first_anchor),
+        Label::new(count_of(count, "comment", "comments"))
+            .debug_name("file-threads-count")
+            .style(|s| {
+                s.font_size(theme::TEXT_META)
+                    .color(theme::fg_muted())
+                    .margin_left(8.0)
+                    .flex_shrink(0.0_f32)
+                    .selectable(false)
+            }),
+        threads::local_chip(all_local),
+        crate::review::run_view::running_mark_any(state, thread_ids),
+        Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
+        threads::resolved_toggle_when(
+            move || all_settled.get(),
+            move || folded.get(),
+            ThreadFace::Card,
+            move || state.toggle_file_group(&toggle_key, &toggle_ids),
+        ),
+    ))
+    .debug_name("file-threads-header")
+    .style(move |s| {
+        s.items_center()
+            .width_full()
+            .padding(theme::THREAD_HEADER_PADDING)
+            .apply_if(!folded.get(), |s| {
+                s.border_bottom(1.0).border_color(theme::border_muted())
+            })
+    })
+}
+
+/// Collapsed-lines divider band between two non-adjacent code snippets in a
+/// grouped file card, styled like Code's diff dividers. Clicking opens the
+/// file in Code at the next snippet's line.
+fn file_divider_row(
+    state: ReviewState,
+    open_file: OpenFile,
+    path: String,
+    base: bool,
+    divider: FileDivider,
+) -> impl IntoView {
+    let (text, next_line) = match divider {
+        FileDivider::HiddenLines { count, next_line } => {
+            (count_of(count, "hidden line", "hidden lines"), next_line)
+        }
+        FileDivider::Break { label, next_line } => {
+            (label.unwrap_or("\u{22ef}").to_string(), next_line)
+        }
+    };
+    tip(
+        Stack::horizontal((
+            Container::new(
+                sidebar_glyph(SidebarIcon::ExpandAll, theme::diff_divider_fg)
+                    .style(|s| s.size(13.0, 13.0)),
+            )
+            .style(|s| {
+                s.width(theme::CODE_ROW_NUMBER_WIDTH)
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink(0.0_f32)
+            }),
+            Label::new(text).style(|s| {
+                s.font_family(theme::CODE_FONT_STACK.to_string())
+                    .font_size(theme::TEXT_BADGE)
+                    .color(theme::diff_divider_fg())
+                    .padding_left(8.0)
+                    .selectable(false)
+                    .text_ellipsis()
+                    .min_width(0.0)
+            }),
+        ))
+        .on_event_stop(el::Click, move |_, _| {
+            state.one_move(|| {
+                state.show_tab(ItemTab::Code);
+                open_file(&path);
+            });
+            state.jump_base.set(base);
+            state.jump_to_line.set(Some(next_line.saturating_sub(1)));
+        })
+        .debug_name("file-threads-divider")
+        .style(|s| {
+            clickable(s)
+                .items_center()
+                .width_full()
+                .height(theme::CODE_ROW_HEIGHT + 4.0)
+                .background(theme::diff_divider_bg())
+                .border_top(1.0)
+                .border_bottom(1.0)
+                .border_color(theme::border())
+        }),
+        "Open in Code".to_string(),
+    )
+    .style(|s| s.width_full())
+}
+
+/// One thread inside a grouped file card: an inset rounded box mirroring
+/// Code's inline thread cards, with its own fold toggle, surface tint,
+/// focus flash, and scroll target.
+fn nested_thread_view(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    open_file: OpenFile,
+    thread: CommentThread,
+    show_local_chip: bool,
+) -> impl IntoView {
+    let local = thread.origin == perch_core::ThreadOrigin::Local;
+    let card_id = crate::review::doc::CardId::Thread(thread.id.clone());
+    let folded = {
+        let id = thread.id.clone();
+        Memo::new(move |_| state.is_folded(&id))
+    };
+    let settled = {
+        let id = thread.id.clone();
+        Memo::new(move |_| state.is_settled(&id))
+    };
+    let flashing = RwSignal::new(false);
+    threads::wire_flash(state, card_id.clone(), flashing);
+
+    let inner_thread = thread.clone();
+    let content = dyn_container(
+        move || (folded.get(), settled.get()),
+        move |(is_folded, is_settled)| {
+            if is_folded && is_settled {
+                nested_resolved_row(
+                    app,
+                    state,
+                    open_file.clone(),
+                    inner_thread.clone(),
+                    show_local_chip,
+                )
+                .into_any()
+            } else if is_folded {
+                nested_collapsed_row(app, state, inner_thread.clone(), show_local_chip).into_any()
+            } else {
+                nested_open_thread(
+                    app,
+                    state,
+                    backend.clone(),
+                    open_file.clone(),
+                    inner_thread.clone(),
+                    show_local_chip,
+                )
+                .into_any()
+            }
+        },
+    )
+    .style(|s| s.width_full());
+
+    let view = Container::new(content)
+        .debug_name("nested-thread")
+        .style(move |s| {
+            let base = s.width_full().border(1.0).border_radius(theme::RADIUS);
+            let (bg, border) = if local {
+                (theme::perch_bg(), theme::border_muted())
+            } else {
+                (theme::canvas(), theme::border())
+            };
+            base.background(bg).border_color(if flashing.get() {
+                theme::accent()
+            } else {
+                border
+            })
+        });
+
+    let view_id = view.id();
+    let focus_id = card_id.clone();
+    floem::reactive::Effect::new(move |first: Option<()>| {
+        let focused = state.focus_card.with(|f| f.as_ref() == Some(&focus_id));
+        if first.is_some() && focused {
+            view_id.scroll_to(None);
+        }
+    });
+    let pending_id = card_id;
+    view.on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+        if state
+            .pending_focus_card
+            .with_untracked(|p| p.as_ref() == Some(&pending_id))
+        {
+            state.pending_focus_card.set(None);
+            state.focus_card.set(Some(pending_id.clone()));
+        }
+    })
+}
+
+/// Click action that opens `anchor`'s file on Code at its starting line.
+fn jump_to_anchor(state: ReviewState, open_file: OpenFile, anchor: Anchor) -> Rc<dyn Fn()> {
+    let path = anchor.path;
+    let line = anchor.start_line.min(anchor.line) as usize;
+    let base = anchor.side == perch_core::Side::Left;
+    Rc::new(move || {
+        state.one_move(|| {
+            state.show_tab(ItemTab::Code);
+            open_file(&path);
+        });
+        state.jump_base.set(base);
+        state.jump_to_line.set(Some(line.saturating_sub(1)));
+    })
+}
+
+/// Reactive `...` thread menu for a nested thread inside a grouped file
+/// card so adding or removing private messages on a remote thread updates
+/// the menu without rebuilding the enclosing file card.
+fn reactive_thread_menu(
+    state: ReviewState,
+    thread: &CommentThread,
+    size: f64,
+    open: impl Fn() + 'static,
+) -> impl IntoView {
+    let github_bound = thread.is_github_bound();
+    let tid = thread.id.clone();
+    let has_menu = Memo::new(move |_| {
+        if !github_bound {
+            return true;
+        }
+        state.comment_threads.with(|ts| {
+            ts.iter()
+                .find(|t| t.id == tid)
+                .is_some_and(|t| t.messages.iter().any(|m| m.is_private()))
+        })
+    });
+    let fallback = thread.clone();
+    let tid = thread.id.clone();
+    let open = Rc::new(open);
+    dyn_container(
+        move || has_menu.get(),
+        move |show| {
+            if !show {
+                return Empty::new().into_any();
+            }
+            let live = state
+                .comment_threads
+                .with_untracked(|ts| ts.iter().find(|t| t.id == tid).cloned())
+                .unwrap_or_else(|| fallback.clone());
+            let open = open.clone();
+            threads::thread_menu(state, &live, size, move || open()).into_any()
+        },
+    )
+    .style(|s| s.items_center().flex_shrink(0.0_f32))
+}
+
+/// An open thread inside a grouped file card: compact line header, finding
+/// controls / delete confirmation, messages, other reviews, and follow-up.
+fn nested_open_thread(
+    app: AppState,
+    state: ReviewState,
+    backend: Rc<Backend>,
+    open_file: OpenFile,
+    thread: CommentThread,
+    show_local_chip: bool,
+) -> impl IntoView {
+    let chevron_id = thread.id.clone();
+    let header_id = thread.id.clone();
+    let toggle_id = thread.id.clone();
+    let jump = thread
+        .anchor
+        .clone()
+        .map(|anchor| jump_to_anchor(state, open_file, anchor));
+    let header = Stack::horizontal((
+        threads::chevron_button(
+            || true,
+            theme::CARD_CHEVRON_SLOT,
+            theme::CARD_CHEVRON_GLYPH,
+            move || state.toggle_fold(&chevron_id),
+        ),
+        threads::lines_heading_with_jump(app, state, &thread, jump),
+        threads::outdated_pill(thread.outdated),
+        threads::local_chip(show_local_chip && !thread.is_github_bound()),
+        crate::review::run_view::running_mark(state, thread.id.clone()),
+        Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
+        threads::resolved_toggle(
+            state,
+            thread.id.clone(),
+            || false,
+            ThreadFace::Inline,
+            move || state.toggle_fold(&toggle_id),
+        ),
+        reactive_thread_menu(state, &thread, theme::COLLAPSED_CARD_MENU, || {})
+            .style(|s| s.margin_left(4.0)),
+    ))
+    .on_event_stop(el::Click, move |_, _| state.toggle_fold(&header_id))
+    .debug_name("thread-header")
+    .style(|s| {
+        clickable(s)
+            .items_center()
+            .width_full()
+            .height(theme::INLINE_THREAD_HEADER)
+            .padding_horiz(theme::COLLAPSED_CARD_PADDING)
+            .border_bottom(1.0)
+            .border_color(theme::border_muted())
+    });
+
+    Stack::vertical((
+        header,
+        threads::notices(app, state, backend.clone(), &thread, ThreadFace::Card),
+        threads::messages_view(
+            app,
+            state,
+            backend.clone(),
+            thread.id.clone(),
+            ThreadFace::Card,
+        ),
+        other_reviews(
+            app,
+            state,
+            backend.clone(),
+            thread.id.clone(),
+            ThreadFace::Card,
+        ),
+        threads::follow_up(app, state, backend, thread.id.clone(), ThreadFace::Card),
+    ))
+    .style(|s| s.flex_col().width_full())
+}
+
+/// A settled (resolved, fixed, or dismissed) thread folded inside a grouped
+/// file card, mirroring Code's resolved inline row.
+fn nested_resolved_row(
+    app: AppState,
+    state: ReviewState,
+    open_file: OpenFile,
+    thread: CommentThread,
+    show_local_chip: bool,
+) -> impl IntoView {
+    let chevron_id = thread.id.clone();
+    let row_id = thread.id.clone();
+    let toggle_id = thread.id.clone();
+    let open_id = thread.id.clone();
+    let jump = thread
+        .anchor
+        .clone()
+        .map(|anchor| jump_to_anchor(state, open_file, anchor));
+    Stack::horizontal((
+        threads::chevron_button(
+            || false,
+            theme::CARD_CHEVRON_SLOT,
+            theme::CARD_CHEVRON_GLYPH,
+            move || state.toggle_fold(&chevron_id),
+        ),
+        threads::lines_heading_with_jump(app, state, &thread, jump),
+        threads::outdated_pill(thread.outdated),
+        threads::local_chip(show_local_chip && !thread.is_github_bound()),
+        Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
+        threads::resolved_toggle(
+            state,
+            thread.id.clone(),
+            || true,
+            ThreadFace::Inline,
+            move || state.toggle_fold(&toggle_id),
+        ),
+        reactive_thread_menu(state, &thread, theme::COLLAPSED_CARD_MENU, move || {
+            if state.is_folded(&open_id) {
+                state.toggle_fold(&open_id);
+            }
+        })
+        .style(|s| s.margin_left(theme::COLLAPSED_CARD_PILL_GAP)),
+    ))
+    .on_event_stop(el::Click, move |_, _| state.toggle_fold(&row_id))
+    .debug_name("resolved-row")
+    .style(|s| {
+        clickable(s)
+            .items_center()
+            .width_full()
+            .height(theme::INLINE_THREAD_HEADER)
+            .padding_horiz(theme::COLLAPSED_CARD_PADDING)
+    })
+}
+
+/// An open thread manually folded by the reader inside a grouped file card:
+/// chevron, line range, author, first line of the first message, reply
+/// count, and pills.
+fn nested_collapsed_row(
+    app: AppState,
+    state: ReviewState,
+    thread: CommentThread,
+    show_local_chip: bool,
+) -> impl IntoView {
+    let chevron_id = thread.id.clone();
+    let row_id = thread.id.clone();
+    let open_id = thread.id.clone();
+    let summary_id = thread.id.clone();
+    let fallback_first = thread.messages.first().cloned();
+    let fallback_len = thread.messages.len();
+    let line_badge = thread.anchor.as_ref().map(|a| {
+        let side = match a.side {
+            perch_core::Side::Left => "L",
+            perch_core::Side::Right => "R",
+        };
+        let start = a.start_line.min(a.line);
+        let end = a.start_line.max(a.line);
+        if start == end {
+            format!("{side}{start}")
+        } else {
+            format!("{side}{start}\u{2013}{side}{end}")
+        }
+    });
+
+    // Read the first message's summary and reply count live without waking
+    // on streaming step updates.
+    let summary = Memo::new(move |_| {
+        state.comment_threads.with(|ts| {
+            let live = ts.iter().find(|t| t.id == summary_id);
+            let first = live
+                .and_then(|t| t.messages.first())
+                .or(fallback_first.as_ref());
+            let author = first
+                .map(|m| m.author.clone())
+                .unwrap_or(perch_core::Author::User);
+            let run_id = first.and_then(|m| m.run.as_ref().map(|r| r.id.clone()));
+            let line = first
+                .map(|m| crate::review::timeline::first_line(&m.body))
+                .unwrap_or_default();
+            let more = live
+                .map(|t| t.messages.len())
+                .unwrap_or(fallback_len)
+                .saturating_sub(1);
+            (author, run_id, line, more)
+        })
+    });
+
+    let tid_for_run = thread.id.clone();
+    let preview = dyn_container(
+        move || summary.get(),
+        move |(author, _run_id, line, more)| {
+            let run = state.comment_threads.with_untracked(|ts| {
+                ts.iter()
+                    .find(|t| t.id == tid_for_run)
+                    .and_then(|t| t.messages.first())
+                    .and_then(|m| m.run.clone())
+            });
+            let av = threads::author_avatar(
+                app,
+                state,
+                &author,
+                run.as_ref(),
+                theme::COLLAPSED_CARD_AVATAR,
+            );
+            Stack::horizontal((
+                av.style(|s| s.margin_left(6.0).flex_shrink(0.0_f32)),
+                crate::ui::widgets::name_label(
+                    move || threads::author_name(app, &author, run.as_ref()),
+                    |s| {
+                        s.font_size(theme::TEXT_META)
+                            .font_weight(theme::weight_strong())
+                            .color(theme::fg())
+                            .selectable(false)
+                            .margin_left(6.0)
+                            .flex_shrink(0.0_f32)
+                    },
+                ),
+                Label::derived(move || line.clone()).style(|s| {
+                    s.font_size(theme::TEXT_META)
+                        .color(theme::fg_muted())
+                        .selectable(false)
+                        .margin_left(6.0)
+                        .text_ellipsis()
+                        .min_width(0.0)
+                        .flex_grow(1.0_f32)
+                }),
+                threads::more_pill(more),
+            ))
+            .style(|s| s.items_center().min_width(0.0).flex_grow(1.0_f32))
+            .into_any()
+        },
+    )
+    .style(|s| s.items_center().min_width(0.0).flex_grow(1.0_f32));
+
+    Stack::horizontal((
+        threads::chevron_button(
+            || false,
+            theme::CARD_CHEVRON_SLOT,
+            theme::CARD_CHEVRON_GLYPH,
+            move || state.toggle_fold(&chevron_id),
+        ),
+        match line_badge {
+            Some(badge) => Label::new(badge)
+                .style(|s| {
+                    s.font_family(theme::CODE_FONT_STACK.to_string())
+                        .font_size(theme::TEXT_BADGE)
+                        .color(theme::fg_muted())
+                        .margin_left(6.0)
+                        .flex_shrink(0.0_f32)
+                        .selectable(false)
+                })
+                .into_any(),
+            None => Empty::new().into_any(),
+        },
+        preview,
+        threads::outdated_pill(thread.outdated),
+        threads::local_chip(show_local_chip && !thread.is_github_bound()),
+        crate::review::run_view::running_mark(state, thread.id.clone()),
+        reactive_thread_menu(state, &thread, theme::COLLAPSED_CARD_MENU, move || {
+            if state.is_folded(&open_id) {
+                state.toggle_fold(&open_id);
+            }
+        })
+        .style(|s| s.margin_left(theme::COLLAPSED_CARD_PILL_GAP)),
+    ))
+    .on_event_stop(el::Click, move |_, _| state.toggle_fold(&row_id))
+    .debug_name("collapsed-row")
+    .style(|s| {
+        clickable(s)
+            .items_center()
+            .width_full()
+            .height(theme::INLINE_THREAD_HEADER)
+            .padding_horiz(theme::COLLAPSED_CARD_PADDING)
+    })
+}
+
 /// The review finding a thread is the discussion of: from the historical
 /// review being read, or else from the item's. `None` for an ordinary
 /// thread. Tracked.
@@ -5226,5 +6473,234 @@ mod tests {
         // Verify clicking helper also hits the first toggle cleanly.
         click(&mut harness, "thread-lines-more");
         assert!(state.anchor_expanded("t-long"));
+    }
+
+    fn snippet_thread(
+        id: &str,
+        start: u32,
+        end: u32,
+        side: perch_core::Side,
+        outdated: bool,
+        hunk: Option<&str>,
+    ) -> CommentThread {
+        use perch_core::{Author, CommentMessage, ThreadOrigin};
+        let origin = if hunk.is_some() {
+            ThreadOrigin::Remote
+        } else {
+            ThreadOrigin::Local
+        };
+        CommentThread {
+            id: id.into(),
+            worktree_id: "wt".into(),
+            origin,
+            remote: None,
+            anchor: Some(Anchor {
+                path: "src/vfs_uring.rs".into(),
+                start_line: start,
+                line: end,
+                side,
+                commit_sha: "h".into(),
+            }),
+            outdated,
+            resolved: false,
+            can_resolve: false,
+            created_at: crate::review::timeline::tests::at("2026-09-16T12:00:00Z"),
+            messages: vec![CommentMessage {
+                id: format!("{id}-m0"),
+                thread_id: id.into(),
+                origin,
+                author: Author::User,
+                body: format!("body {id}"),
+                created_at: crate::review::timeline::tests::at("2026-09-16T12:00:00Z"),
+                run: None,
+                remote_id: hunk.map(|_| perch_core::RemoteId::new(format!("gh:rc:{id}"))),
+                handle: None,
+                html_url: None,
+                diff_hunk: hunk.map(str::to_string),
+                reactions: Default::default(),
+            }],
+        }
+    }
+
+    fn numbered_file(lines: usize) -> LoadedFile {
+        let text: String = (1..=lines)
+            .map(|i| format!("let line_{i} = {i};\n"))
+            .collect();
+        crate::backend::build_loaded_file(
+            "src/vfs_uring.rs".into(),
+            text.clone(),
+            text,
+            Some(perch_git::ChangeStatus::Modified),
+            false,
+            perch_git::Scope::Branch,
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn plan_snippets_emits_hidden_lines_divider_between_disjoint_ranges() {
+        let file = numbered_file(100);
+        let clusters = cluster_threads(vec![
+            snippet_thread("t1", 10, 12, perch_core::Side::Right, false, None),
+            snippet_thread("t2", 50, 52, perch_core::Side::Right, false, None),
+        ]);
+        assert_eq!(clusters.len(), 2);
+        let planned = plan_snippets(&clusters, &[vec![true], vec![true]], Some(&file), true);
+        let first = planned[0].as_ref().expect("first snippet");
+        assert_eq!(first.divider, None);
+        assert_eq!(
+            first
+                .lines
+                .iter()
+                .filter_map(|l| l.number)
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        let second = planned[1].as_ref().expect("second snippet");
+        assert_eq!(
+            second.divider,
+            Some(FileDivider::HiddenLines {
+                count: 37,
+                next_line: 50
+            })
+        );
+        assert_eq!(
+            second
+                .lines
+                .iter()
+                .filter_map(|l| l.number)
+                .collect::<Vec<_>>(),
+            vec![50, 51, 52]
+        );
+    }
+
+    #[test]
+    fn plan_snippets_bridges_small_gaps_and_continues_overlaps_without_divider() {
+        let file = numbered_file(60);
+        let clusters = cluster_threads(vec![
+            snippet_thread("t1", 10, 12, perch_core::Side::Right, false, None),
+            // Gap of 2 lines (13, 14) <= 2 * CONTEXT_LINES: bridged cleanly.
+            snippet_thread("t2", 15, 17, perch_core::Side::Right, false, None),
+            // Overlaps 16..=17: only continuation lines 18..=19 shown.
+            snippet_thread("t3", 16, 19, perch_core::Side::Right, false, None),
+        ]);
+        let planned = plan_snippets(
+            &clusters,
+            &[vec![true], vec![true], vec![true]],
+            Some(&file),
+            true,
+        );
+        assert_eq!(
+            planned[0]
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .filter_map(|l| l.number)
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        assert_eq!(planned[1].as_ref().unwrap().divider, None);
+        assert_eq!(
+            planned[1]
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .filter_map(|l| l.number)
+                .collect::<Vec<_>>(),
+            vec![13, 14, 15, 16, 17]
+        );
+        assert_eq!(planned[2].as_ref().unwrap().divider, None);
+        assert_eq!(
+            planned[2]
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .filter_map(|l| l.number)
+                .collect::<Vec<_>>(),
+            vec![18, 19]
+        );
+    }
+
+    #[test]
+    fn plan_snippets_clusters_same_end_line_and_skips_folded_clusters() {
+        let file = numbered_file(100);
+        let clusters = cluster_threads(vec![
+            snippet_thread("t1", 10, 12, perch_core::Side::Right, false, None),
+            snippet_thread("t2", 11, 12, perch_core::Side::Right, false, None),
+            snippet_thread("t3", 30, 32, perch_core::Side::Right, false, None),
+            snippet_thread("t4", 50, 52, perch_core::Side::Right, false, None),
+        ]);
+        assert_eq!(clusters.len(), 3, "t1 and t2 share end_line 12");
+        assert_eq!(clusters[0].threads.len(), 2);
+
+        // t1 folded, t2 open -> cluster 0 still renders t2's lines (11..=12).
+        // Cluster 1 (t3 at 30..=32) folded -> emits None, and cluster 2's
+        // divider measures from 32 to 50 (17 lines).
+        let planned = plan_snippets(
+            &clusters,
+            &[vec![false, true], vec![false], vec![true]],
+            Some(&file),
+            true,
+        );
+        assert_eq!(
+            planned[0]
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .filter_map(|l| l.number)
+                .collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+        assert_eq!(planned[1], None);
+        assert_eq!(
+            planned[2].as_ref().unwrap().divider,
+            Some(FileDivider::HiddenLines {
+                count: 17,
+                next_line: 50
+            })
+        );
+
+        // When cluster 0 and 1 are both folded, cluster 2 is the first shown
+        // snippet so it has no divider above it.
+        let planned = plan_snippets(
+            &clusters,
+            &[vec![false, false], vec![false], vec![true]],
+            Some(&file),
+            true,
+        );
+        assert_eq!(planned[0], None);
+        assert_eq!(planned[1], None);
+        assert_eq!(planned[2].as_ref().unwrap().divider, None);
+    }
+
+    #[test]
+    fn plan_snippets_marks_outdated_hunk_section_with_outdated_break() {
+        let file = numbered_file(40);
+        let clusters = cluster_threads(vec![
+            snippet_thread("t1", 10, 12, perch_core::Side::Right, false, None),
+            snippet_thread(
+                "t2",
+                5,
+                6,
+                perch_core::Side::Right,
+                true,
+                Some("@@ -5,2 +5,2 @@\n-old\n+new"),
+            ),
+        ]);
+        let planned = plan_snippets(&clusters, &[vec![true], vec![true]], Some(&file), true);
+        assert_eq!(planned[0].as_ref().unwrap().divider, None);
+        let second = planned[1].as_ref().expect("outdated hunk snippet");
+        assert_eq!(
+            second.divider,
+            Some(FileDivider::Break {
+                label: Some("Outdated"),
+                next_line: 5
+            })
+        );
+        assert_eq!(second.lines.len(), 2);
     }
 }
