@@ -93,6 +93,46 @@ fn image_requests_and_replies_from_older_peers_have_no_account_context() {
 }
 
 #[test]
+fn comment_threads_test_threads_round_trips_and_defaults_for_older_peers() {
+    let event = Event::CommentThreads {
+        item_id: "item-1".into(),
+        threads: Vec::new(),
+        review_group_id: None,
+        review_request_id: None,
+        test_threads: std::collections::BTreeSet::from(["t-1".into(), "t-2".into()]),
+    };
+    round_trip(&event);
+
+    let mut json = serde_json::to_value(&event).unwrap();
+    json["CommentThreads"]
+        .as_object_mut()
+        .unwrap()
+        .remove("test_threads");
+    let old: Event = serde_json::from_value(json).unwrap();
+    assert!(matches!(
+        old,
+        Event::CommentThreads { test_threads, .. } if test_threads.is_empty()
+    ));
+
+    let empty = Event::CommentThreads {
+        item_id: "item-1".into(),
+        threads: Vec::new(),
+        review_group_id: None,
+        review_request_id: None,
+        test_threads: Default::default(),
+    };
+    let empty_json = serde_json::to_value(&empty).unwrap();
+    assert!(
+        empty_json["CommentThreads"]
+            .as_object()
+            .unwrap()
+            .get("test_threads")
+            .is_none(),
+        "empty test_threads is omitted on the wire"
+    );
+}
+
+#[test]
 fn open_subject_sends_a_host_qualified_repository() {
     let command = Command::OpenSubject {
         repo: "ghe.example/Team/Tools".parse().unwrap(),

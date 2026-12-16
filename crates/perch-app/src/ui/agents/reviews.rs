@@ -713,6 +713,8 @@ struct FindingRow {
     settled: Option<&'static str>,
     /// Whether its thread has anything in it to show.
     shown: bool,
+    /// Whether the finding's anchored lines sit in test code.
+    test_code: bool,
 }
 
 /// What the review found, worst first: each finding's severity, its first
@@ -753,6 +755,7 @@ fn findings(app: AppState, review: ReviewState, summary: ReviewGroupSummary) -> 
                         }),
                         settled: settled_word(&f.finding),
                         shown: first.is_some(),
+                        test_code: review.is_test_thread(&f.finding.thread_id),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -823,6 +826,7 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
         place,
         settled,
         shown,
+        test_code,
         ..
     } = row;
     let faded = settled.is_some();
@@ -890,6 +894,13 @@ fn finding_row(review: ReviewState, row: FindingRow, first: bool) -> impl IntoVi
                 .flex_grow(1.0_f32)
                 .flex_basis(0.0)
         }),
+        if test_code {
+            crate::review::threads::test_code_badge()
+                .style(|s| s.flex_shrink(0.0_f32).margin_top(1.0))
+                .into_any()
+        } else {
+            Empty::new().style(|s| s.hide()).into_any()
+        },
     ))
     .on_event_stop(el::Click, move |_, _| go())
     .debug_name("agent-review-finding")
@@ -1731,6 +1742,47 @@ mod tests {
                 Command::RetryReviewAttempt { attempt_id } if attempt_id == "attempt-gemini"
             )),
             "Retry did not retry the incomplete attempt"
+        );
+    }
+
+    #[test]
+    fn findings_list_marks_test_code_findings_and_updates_live() {
+        use std::collections::BTreeSet;
+
+        let (mut harness, _, state) = popover();
+        click(&mut harness, "agent-review-head");
+        let list = named(harness.root_id(), "agent-review-findings").expect("findings list");
+        assert!(named(list, "test-code-pill").is_none());
+
+        state.set_test_threads(Arc::new(BTreeSet::from(["t-low".into()])));
+        settle(&mut harness);
+        let list = named(harness.root_id(), "agent-review-findings").expect("findings list");
+        let rows: Vec<_> = {
+            fn collect(id: floem::ViewId, out: &mut Vec<floem::ViewId>) {
+                if id.debug_name().contains("agent-review-finding")
+                    && !id.debug_name().contains("agent-review-findings")
+                {
+                    out.push(id);
+                }
+                for child in id.children() {
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(list, &mut out);
+            out
+        };
+        assert_eq!(rows.len(), 2);
+        // Sorted worst-first: High (prod) first, Low (test) second.
+        assert!(named(rows[0], "test-code-pill").is_none());
+        let pill = named(rows[1], "test-code-pill").expect("test finding shows Test pill");
+        assert!(harness.get_layout_rect(pill).width() > 0.0);
+
+        let left = crate::theme::dark_check::light_left(&mut harness);
+        assert!(
+            left.is_empty(),
+            "light colours left in dark:\n{}",
+            left.join("\n")
         );
     }
 }

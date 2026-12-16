@@ -63,6 +63,7 @@ pub(crate) mod runs;
 mod search;
 mod settings;
 mod star;
+mod test_code;
 pub(crate) mod update;
 mod windows;
 
@@ -1369,6 +1370,10 @@ pub enum Event {
         /// older request even when it belongs to the same open item.
         review_group_id: Option<String>,
         review_request_id: Option<u64>,
+        /// Thread IDs whose anchored lines sit in test code (by path or
+        /// enclosing test scope). Omitted when empty for wire compatibility.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+        test_threads: std::collections::BTreeSet<String>,
     },
     /// One step of a run, applied in place to the run it names.
     AgentStep {
@@ -5185,6 +5190,7 @@ async fn run(
         runs: run_manager,
         review_capabilities,
         review_snapshots,
+        test_code_cache: Arc::default(),
         navigation_requests: fencing.navigation.clone(),
         scope_requests: fencing.scopes.clone(),
         search_generation: Default::default(),
@@ -7818,6 +7824,8 @@ struct Ctx {
     review_capabilities: Arc<std::sync::RwLock<Arc<Vec<perch_agent::ReviewCapability>>>>,
     /// Perch-owned immutable source/object storage.
     review_snapshots: Arc<ReviewSnapshotStore>,
+    /// Cached test-code classifications for anchored comment line ranges.
+    test_code_cache: Arc<std::sync::Mutex<test_code::Cache>>,
     /// Latest view navigation, shared with the synchronous UI command handle
     /// so stale work is fenced before the worker receives the newer command.
     navigation_requests: Arc<NavigationRequests>,
@@ -8955,9 +8963,10 @@ impl Ctx {
                 .filter(|open| open.item_id == item_id)
                 .map(|open| {
                     (
+                        open.checkout.clone(),
+                        open.checkout_state == CheckoutState::Ready,
                         open.scope.clone(),
-                        open.checkout.merge_base.clone(),
-                        open.checkout.head_sha.clone(),
+                        open.scope_gen,
                         open.review_snapshot_id.clone(),
                         open.review_group_id.clone(),
                         open.review_request_id,
@@ -8965,183 +8974,345 @@ impl Ctx {
                     )
                 })
         });
-        let review_fence = view
-            .as_ref()
-            .and_then(
-                |(_, _, _, _, group_id, request_id, _)| match (group_id, request_id) {
-                    (Some(group_id), Some(request_id)) => Some((group_id.clone(), *request_id)),
-                    _ => None,
-                },
-            );
-        let threads = self.with_cache(|cache| -> Result<Vec<CommentThread>, CacheError> {
-            let mut threads = cache.load_comment_threads(item_id)?;
-            let Some((scope, merge_base, head, exact_snapshot_id, historical_group_id, _, files)) =
-                view.as_ref()
-            else {
-                return Ok(threads);
-            };
-            let findings = cache.list_findings(item_id, None)?;
-            let finding_threads = findings
-                .iter()
-                .map(|finding| finding.thread_id.clone())
-                .collect::<std::collections::HashSet<_>>();
-
-            // Durable review anchors describe a snapshot's pair of Git
-            // sides. A committed branch snapshot shows inline only under
-            // Branch at its exact range; a review of uncommitted work shows
-            // anchor by anchor, where the view reads the same as what was
-            // reviewed. Anything else stays in Conversation as
-            // outdated/original evidence.
-            let (target_snapshot, worktree) = match exact_snapshot_id.as_deref() {
-                Some(snapshot_id) if *scope == perch_git::Scope::Branch => {
-                    (cache.load_review_snapshot(snapshot_id)?, None)
-                }
-                Some(_) => (None, None),
-                None => {
-                    let snapshots = cache.list_review_snapshots(item_id)?;
-                    let committed = snapshots
-                        .iter()
-                        .find(|snapshot| {
-                            *scope == perch_git::Scope::Branch
-                                && snapshot.merge_base_sha == *merge_base
-                                && snapshot.head_sha == *head
-                        })
-                        .cloned();
-                    match (
-                        committed,
-                        reviews::WorktreeProjection::of(scope, merge_base, head, files),
-                    ) {
-                        (Some(snapshot), _) => (Some(snapshot), None),
-                        (None, Some(projection)) => (
-                            reviews::WorktreeProjection::target(snapshots, head),
-                            Some(projection),
-                        ),
-                        (None, None) => (None, None),
+        let review_fence =
+            view.as_ref()
+                .and_then(|(_, _, _, _, _, group_id, request_id, _)| {
+                    match (group_id, request_id) {
+                        (Some(group_id), Some(request_id)) => Some((group_id.clone(), *request_id)),
+                        _ => None,
                     }
-                }
-            };
-
-            // A live checkout which has moved away from every retained
-            // snapshot has no safe numeric projection. Keep the durable
-            // original anchor only as an outdated/original-code affordance;
-            // the inline renderer deliberately does not place outdated
-            // anchors on the displayed file.
-            let Some(target_snapshot) = target_snapshot else {
-                Self::mark_review_threads_outdated(&mut threads, &finding_threads);
-                return Ok(threads);
-            };
-
-            let historical = match historical_group_id.as_deref() {
-                Some(group_id) => cache.load_review_group(group_id)?,
-                None => None,
-            };
-            let historical_attempts = match historical.as_ref() {
-                Some(group) => cache
-                    .list_reviewer_attempts(&group.id)?
-                    .into_iter()
-                    .map(|attempt| attempt.id)
-                    .collect::<std::collections::HashSet<_>>(),
-                None => std::collections::HashSet::new(),
-            };
-            let mut historical_findings = std::collections::HashSet::new();
-
-            // Finding-thread anchors are immutable evidence. Project only the
-            // in-memory copy sent to the current view, using an observation or
-            // recorded mapping which explicitly targets the displayed
-            // snapshot. The durable original anchor remains untouched.
-            for finding in findings {
-                let observations = cache.list_finding_observations(&finding.id)?;
-                let eligible = observations
-                    .iter()
-                    .filter(|observation| {
-                        historical.is_none()
-                            || historical_attempts.contains(&observation.attempt_id)
-                    })
-                    .collect::<Vec<_>>();
-                if historical.is_some() && eligible.is_empty() {
-                    continue;
-                }
-                if historical.is_some() {
-                    historical_findings.insert(finding.thread_id.clone());
-                }
-                let observation_projection = eligible.into_iter().rev().find_map(|observation| {
-                    (observation.snapshot_id == target_snapshot.id
-                        && matches!(
-                            observation.kind,
-                            perch_core::ObservationKind::Reported
-                                | perch_core::ObservationKind::VerifiedPresent
-                        ))
-                    .then(|| observation.anchor.clone())
-                    .flatten()
                 });
-                let projected = match observation_projection {
-                    Some(anchor) => Some(anchor),
-                    None => {
-                        // Mapping rows are newest first. An explicit newest
-                        // Unmapped decision must shadow an older Mapped row;
-                        // otherwise a force-push can revive a stale line.
-                        cache
-                            .list_anchor_mappings(&finding.id, Some(&target_snapshot.id))?
-                            .into_iter()
-                            .find(|mapping| {
-                                historical.is_none()
-                                    || mapping.created_by_attempt_id.as_ref().is_some_and(
-                                        |attempt_id| historical_attempts.contains(attempt_id),
-                                    )
-                            })
-                            .and_then(|mapping| {
-                                (mapping.status == perch_core::AnchorMappingStatus::Mapped)
-                                    .then_some(mapping.target_anchor)
-                                    .flatten()
-                            })
-                    }
-                };
-                let Some(thread) = threads
-                    .iter_mut()
-                    .find(|thread| thread.id == finding.thread_id)
+        let threads = self.with_cache(
+            |cache| -> Result<(Vec<CommentThread>, Vec<perch_core::ReviewSnapshot>), CacheError> {
+                let mut threads = cache.load_comment_threads(item_id)?;
+                let Some((
+                    checkout,
+                    _,
+                    scope,
+                    _,
+                    exact_snapshot_id,
+                    historical_group_id,
+                    _,
+                    files,
+                )) = view.as_ref()
                 else {
-                    continue;
+                    return Ok((threads, Vec::new()));
                 };
-                thread.outdated = true;
-                let projected = projected.filter(|anchor| {
-                    worktree
-                        .as_ref()
-                        .is_none_or(|worktree| worktree.shows(&target_snapshot, anchor))
-                });
-                let Some(projected) = projected else { continue };
-                thread.anchor = Some(perch_core::Anchor {
-                    path: projected.path,
-                    start_line: projected.start_line,
-                    line: projected.end_line,
-                    side: projected.side,
-                    commit_sha: projected.commit_sha,
-                });
-                thread.outdated = false;
-            }
+                let merge_base = &checkout.merge_base;
+                let head = &checkout.head_sha;
+                let findings = cache.list_findings(item_id, None)?;
+                let finding_threads = findings
+                    .iter()
+                    .map(|finding| finding.thread_id.clone())
+                    .collect::<std::collections::HashSet<_>>();
 
-            if let Some(group) = historical {
-                let cutoff = group.ended_at.unwrap_or_else(Timestamp::now);
-                threads.retain(|thread| {
-                    if finding_threads.contains(&thread.id) {
-                        historical_findings.contains(&thread.id)
-                    } else {
-                        thread.created_at <= cutoff
+                let mut snapshots: Option<Vec<perch_core::ReviewSnapshot>> = None;
+
+                // Durable review anchors describe a snapshot's pair of Git
+                // sides. A committed branch snapshot shows inline only under
+                // Branch at its exact range; a review of uncommitted work shows
+                // anchor by anchor, where the view reads the same as what was
+                // reviewed. Anything else stays in Conversation as
+                // outdated/original evidence.
+                let (target_snapshot, worktree) = match exact_snapshot_id.as_deref() {
+                    Some(snapshot_id) if *scope == perch_git::Scope::Branch => {
+                        (cache.load_review_snapshot(snapshot_id)?, None)
                     }
-                });
-            }
-            Ok(threads)
-        });
+                    Some(_) => (None, None),
+                    None => {
+                        let list = cache.list_review_snapshots(item_id)?;
+                        snapshots = Some(list.clone());
+                        let committed = list
+                            .iter()
+                            .find(|snapshot| {
+                                *scope == perch_git::Scope::Branch
+                                    && snapshot.merge_base_sha == *merge_base
+                                    && snapshot.head_sha == *head
+                            })
+                            .cloned();
+                        match (
+                            committed,
+                            reviews::WorktreeProjection::of(scope, merge_base, head, files),
+                        ) {
+                            (Some(snapshot), _) => (Some(snapshot), None),
+                            (None, Some(projection)) => (
+                                reviews::WorktreeProjection::target(list, head),
+                                Some(projection),
+                            ),
+                            (None, None) => (None, None),
+                        }
+                    }
+                };
+
+                // A live checkout which has moved away from every retained
+                // snapshot has no safe numeric projection. Keep the durable
+                // original anchor only as an outdated/original-code affordance;
+                // the inline renderer deliberately does not place outdated
+                // anchors on the displayed file.
+                let Some(target_snapshot) = target_snapshot else {
+                    Self::mark_review_threads_outdated(&mut threads, &finding_threads);
+                    let snaps = match snapshots {
+                        Some(list) => list,
+                        None if threads.iter().any(|t| t.outdated && t.anchor.is_some()) => {
+                            cache.list_review_snapshots(item_id)?
+                        }
+                        None => Vec::new(),
+                    };
+                    return Ok((threads, snaps));
+                };
+
+                let historical = match historical_group_id.as_deref() {
+                    Some(group_id) => cache.load_review_group(group_id)?,
+                    None => None,
+                };
+                let historical_attempts = match historical.as_ref() {
+                    Some(group) => cache
+                        .list_reviewer_attempts(&group.id)?
+                        .into_iter()
+                        .map(|attempt| attempt.id)
+                        .collect::<std::collections::HashSet<_>>(),
+                    None => std::collections::HashSet::new(),
+                };
+                let mut historical_findings = std::collections::HashSet::new();
+
+                // Finding-thread anchors are immutable evidence. Project only the
+                // in-memory copy sent to the current view, using an observation or
+                // recorded mapping which explicitly targets the displayed
+                // snapshot. The durable original anchor remains untouched.
+                for finding in findings {
+                    let observations = cache.list_finding_observations(&finding.id)?;
+                    let eligible = observations
+                        .iter()
+                        .filter(|observation| {
+                            historical.is_none()
+                                || historical_attempts.contains(&observation.attempt_id)
+                        })
+                        .collect::<Vec<_>>();
+                    if historical.is_some() && eligible.is_empty() {
+                        continue;
+                    }
+                    if historical.is_some() {
+                        historical_findings.insert(finding.thread_id.clone());
+                    }
+                    let observation_projection = eligible.into_iter().rev().find_map(|observation| {
+                        (observation.snapshot_id == target_snapshot.id
+                            && matches!(
+                                observation.kind,
+                                perch_core::ObservationKind::Reported
+                                    | perch_core::ObservationKind::VerifiedPresent
+                            ))
+                        .then(|| observation.anchor.clone())
+                        .flatten()
+                    });
+                    let projected = match observation_projection {
+                        Some(anchor) => Some(anchor),
+                        None => {
+                            // Mapping rows are newest first. An explicit newest
+                            // Unmapped decision must shadow an older Mapped row;
+                            // otherwise a force-push can revive a stale line.
+                            cache
+                                .list_anchor_mappings(&finding.id, Some(&target_snapshot.id))?
+                                .into_iter()
+                                .find(|mapping| {
+                                    historical.is_none()
+                                        || mapping.created_by_attempt_id.as_ref().is_some_and(
+                                            |attempt_id| historical_attempts.contains(attempt_id),
+                                        )
+                                })
+                                .and_then(|mapping| {
+                                    (mapping.status == perch_core::AnchorMappingStatus::Mapped)
+                                        .then_some(mapping.target_anchor)
+                                        .flatten()
+                                })
+                        }
+                    };
+                    let Some(thread) = threads
+                        .iter_mut()
+                        .find(|thread| thread.id == finding.thread_id)
+                    else {
+                        continue;
+                    };
+                    thread.outdated = true;
+                    let projected = projected.filter(|anchor| {
+                        worktree
+                            .as_ref()
+                            .is_none_or(|worktree| worktree.shows(&target_snapshot, anchor))
+                    });
+                    let Some(projected) = projected else { continue };
+                    thread.anchor = Some(perch_core::Anchor {
+                        path: projected.path,
+                        start_line: projected.start_line,
+                        line: projected.end_line,
+                        side: projected.side,
+                        commit_sha: projected.commit_sha,
+                    });
+                    thread.outdated = false;
+                }
+
+                if let Some(group) = historical {
+                    let cutoff = group.ended_at.unwrap_or_else(Timestamp::now);
+                    threads.retain(|thread| {
+                        if finding_threads.contains(&thread.id) {
+                            historical_findings.contains(&thread.id)
+                        } else {
+                            thread.created_at <= cutoff
+                        }
+                    });
+                }
+                let snaps = match snapshots {
+                    Some(list) => list,
+                    None if threads.iter().any(|t| t.outdated && t.anchor.is_some()) => {
+                        cache.list_review_snapshots(item_id)?
+                    }
+                    None => Vec::new(),
+                };
+                Ok((threads, snaps))
+            },
+        );
         match threads {
-            Some(Ok(threads)) => {
+            Some(Ok((threads, snapshots))) => {
+                let (test_threads, pending) = self.classify_thread_test_code(
+                    &threads,
+                    view.as_ref()
+                        .map(|(checkout, ready, scope, scope_gen, _, _, _, files)| {
+                            (checkout, *ready, scope, *scope_gen, files.as_slice())
+                        }),
+                    &snapshots,
+                );
                 let _ = self.events.send(Event::CommentThreads {
                     item_id: item_id.to_string(),
                     threads,
                     review_group_id: review_fence.as_ref().map(|(group_id, _)| group_id.clone()),
                     review_request_id: review_fence.as_ref().map(|(_, request_id)| *request_id),
+                    test_threads,
                 });
+                if !pending.is_empty() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let ctx = self.clone();
+                        let item_id = item_id.to_string();
+                        let git = self.preparer.git().clone();
+                        let cache = self.test_code_cache.clone();
+                        let review_snapshots = self.review_snapshots.clone();
+                        handle.spawn(async move {
+                            let any_test =
+                                test_code::classify_batch(cache, git, review_snapshots, pending)
+                                    .await;
+                            if any_test {
+                                ctx.resend_threads_for_matching_views(
+                                    &item_id,
+                                    review_fence.as_ref(),
+                                );
+                            }
+                        });
+                    } else if let Ok(mut cache) = self.test_code_cache.lock() {
+                        let keys: Vec<_> = pending
+                            .into_iter()
+                            .map(|(spec, lo, hi)| (spec.key, lo, hi))
+                            .collect();
+                        cache.cancel(&keys);
+                    }
+                }
             }
             Some(Err(e)) => tracing::warn!(error = %e, "could not load threads"),
             None => {}
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn classify_thread_test_code(
+        &self,
+        threads: &[CommentThread],
+        view: Option<(
+            &perch_git::Checkout,
+            bool,
+            &perch_git::Scope,
+            u64,
+            &[perch_git::ChangedFile],
+        )>,
+        snapshots: &[perch_core::ReviewSnapshot],
+    ) -> (
+        std::collections::BTreeSet<String>,
+        Vec<(test_code::SourceSpec, u32, u32)>,
+    ) {
+        let mut test_threads = std::collections::BTreeSet::new();
+        let mut pending = Vec::new();
+        let ready_view = view.filter(|(_, ready, _, _, _)| *ready);
+        let mut cache = self.test_code_cache.lock().ok();
+        for thread in threads {
+            let Some(anchor) = thread.anchor.as_ref() else {
+                continue;
+            };
+            if test_code::test_path(&anchor.path, false) {
+                test_threads.insert(thread.id.clone());
+                continue;
+            }
+            let Some((checkout, _, scope, scope_gen, files)) = ready_view else {
+                continue;
+            };
+            let Some(spec) = test_code::resolve_anchor_source(
+                checkout,
+                scope,
+                scope_gen,
+                files,
+                snapshots,
+                anchor,
+                thread.outdated,
+            ) else {
+                continue;
+            };
+            if let Some(cache) = cache.as_deref_mut() {
+                match cache.lookup_or_queue(spec, anchor.start_line, anchor.line) {
+                    test_code::Lookup::Hit(true) => {
+                        test_threads.insert(thread.id.clone());
+                    }
+                    test_code::Lookup::Hit(false) | test_code::Lookup::InFlight => {}
+                    test_code::Lookup::Miss(spec, lo, hi) => {
+                        pending.push((spec, lo, hi));
+                    }
+                }
+            }
+        }
+        (test_threads, pending)
+    }
+
+    fn resend_threads_for_matching_views(
+        &self,
+        item_id: &str,
+        review_fence: Option<&(String, u64)>,
+    ) {
+        let matches_fence = |ctx: &Ctx| {
+            ctx.slot.lock().ok().is_some_and(|slot| {
+                slot.as_ref().is_some_and(|open| {
+                    if open.item_id != item_id {
+                        return false;
+                    }
+                    match review_fence {
+                        Some((group_id, request_id)) => {
+                            open.review_group_id.as_deref() == Some(group_id.as_str())
+                                && open.review_request_id == Some(*request_id)
+                        }
+                        None => open.review_group_id.is_none(),
+                    }
+                })
+            })
+        };
+        if review_fence.is_some() {
+            if matches_fence(self) {
+                self.send_threads_for_view(item_id);
+            }
+            return;
+        }
+        let open = self.views_for(item_id);
+        if open.is_empty() {
+            if matches_fence(self) {
+                self.send_threads_for_view(item_id);
+            }
+        } else {
+            for view in open {
+                if matches_fence(&view) {
+                    view.send_threads_for_view(item_id);
+                }
+            }
         }
     }
 
@@ -27788,6 +27959,7 @@ mod tests {
             runs,
             review_capabilities: Default::default(),
             review_snapshots: Arc::new(ReviewSnapshotStore::new(dir.join("store"))),
+            test_code_cache: Arc::default(),
             navigation_requests: Arc::default(),
             scope_requests: Arc::default(),
             search_generation: Default::default(),
@@ -50620,6 +50792,7 @@ while True:
             threads: Vec::new(),
             review_group_id: None,
             review_request_id: None,
+            test_threads: Default::default(),
         }
         .for_one_window());
 

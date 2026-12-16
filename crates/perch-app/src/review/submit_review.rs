@@ -393,6 +393,7 @@ fn draft_row(
     let linked = lines.is_some();
     let message_id = draft.message_id.clone();
     let thread_id = draft.thread_id.clone();
+    let test_thread_id = draft.thread_id.clone();
     let delete = move || {
         if state.submit_review_pending.with_untracked(Option::is_some) {
             return;
@@ -504,6 +505,10 @@ fn draft_row(
                     })
                     .apply_if(linked, |s| clickable(s).hover(|s| s.color(theme::github())))
             }),
+            crate::review::threads::test_code_pill_when(
+                move || state.is_test_thread(&test_thread_id),
+                6.0,
+            ),
             dyn_container(
                 move || written_against.get(),
                 |note| match note {
@@ -2515,5 +2520,61 @@ mod tests {
         assert!(named(harness.root_id(), "submit-review-option:comment").is_some());
         assert!(named(harness.root_id(), "submit-review-option:approve").is_none());
         assert!(named(harness.root_id(), "submit-review-option:request-changes").is_none());
+    }
+
+    #[test]
+    fn drafts_list_marks_test_code_drafts_and_updates_live() {
+        use std::collections::BTreeSet;
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = review_state();
+        state.set_comment_threads(Arc::new(vec![
+            draft_thread("t-prod", "head-sha", None, "Production draft"),
+            draft_thread("t-test", "head-sha", None, "Test draft"),
+        ]));
+        open(state, None);
+        let view = control(app, state, Rc::new(Backend::detached()));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 760.0, 800.0);
+        harness.rebuild();
+        harness.paint();
+
+        let rows = |harness: &HeadlessHarness| {
+            fn collect(id: floem::ViewId, out: &mut Vec<floem::ViewId>) {
+                if id.debug_name().contains("draft-row") {
+                    out.push(id);
+                }
+                for child in id.children() {
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(harness.root_id(), &mut out);
+            out
+        };
+        let has_pill = |harness: &HeadlessHarness, row: floem::ViewId| {
+            named(row, "test-code-pill").is_some_and(|id| harness.get_layout_rect(id).width() > 0.0)
+        };
+
+        let before = rows(&harness);
+        assert_eq!(before.len(), 2);
+        assert!(!has_pill(&harness, before[0]));
+        assert!(!has_pill(&harness, before[1]));
+
+        state.set_test_threads(Arc::new(BTreeSet::from(["t-test".into()])));
+        harness.rebuild();
+        harness.paint();
+
+        let after = rows(&harness);
+        assert_eq!(after.len(), 2);
+        assert!(!has_pill(&harness, after[0]));
+        assert!(has_pill(&harness, after[1]));
+
+        let left = crate::theme::dark_check::light_left(&mut harness);
+        assert!(
+            left.is_empty(),
+            "light colours left in dark:\n{}",
+            left.join("\n")
+        );
     }
 }

@@ -6740,4 +6740,124 @@ mod tests {
             left.join("\n")
         );
     }
+
+    #[test]
+    fn conversation_cards_mark_test_code_threads_and_folded_all_test_file_groups() {
+        use std::collections::BTreeSet;
+
+        fn count_pills(harness: &HeadlessHarness, root: floem::ViewId) -> usize {
+            let mut count = 0;
+            if root.debug_name().contains("test-code-pill")
+                && harness.get_layout_rect(root).width() > 0.0
+            {
+                count += 1;
+            }
+            for child in root.children() {
+                count += count_pills(harness, child);
+            }
+            count
+        }
+
+        let (mut harness, _, state) =
+            app_harness_prepared(crate::backend::Backend::detached(), discussion(), |state| {
+                let solo_test = anchored_thread(
+                    "t-solo-test",
+                    "tests/solo_test.rs",
+                    4,
+                    6,
+                    "2026-09-16T13:00:00Z",
+                    "standalone test thread",
+                    ThreadOrigin::Remote,
+                );
+                let mixed_prod = anchored_thread(
+                    "t-mixed-prod",
+                    "src/db.rs",
+                    10,
+                    12,
+                    "2026-09-16T13:01:00Z",
+                    "prod finding",
+                    ThreadOrigin::Remote,
+                );
+                let mixed_test = anchored_thread(
+                    "t-mixed-test",
+                    "src/db.rs",
+                    50,
+                    52,
+                    "2026-09-16T13:02:00Z",
+                    "test finding",
+                    ThreadOrigin::Remote,
+                );
+                let group_test_a = anchored_thread(
+                    "t-all-a",
+                    "tests/all_test.rs",
+                    5,
+                    6,
+                    "2026-09-16T13:03:00Z",
+                    "first test comment",
+                    ThreadOrigin::Remote,
+                );
+                let group_test_b = anchored_thread(
+                    "t-all-b",
+                    "tests/all_test.rs",
+                    20,
+                    22,
+                    "2026-09-16T13:04:00Z",
+                    "second test comment",
+                    ThreadOrigin::Remote,
+                );
+                state.comment_threads.set(Arc::new(vec![
+                    solo_test,
+                    mixed_prod,
+                    mixed_test,
+                    group_test_a,
+                    group_test_b,
+                ]));
+                state.set_test_threads(Arc::new(BTreeSet::from([
+                    "t-solo-test".into(),
+                    "t-mixed-test".into(),
+                    "t-all-a".into(),
+                    "t-all-b".into(),
+                ])));
+            });
+        state.finish_load("src/db.rs", Arc::new(numbered_loaded_file("src/db.rs", 60)));
+        state.finish_load(
+            "tests/all_test.rs",
+            Arc::new(numbered_loaded_file("tests/all_test.rs", 30)),
+        );
+        settle(&mut harness);
+
+        // 1 standalone test card + 1 test nested thread in src/db.rs + 2 test nested threads in tests/all_test.rs.
+        assert_eq!(count_pills(&harness, harness.root_id()), 4);
+
+        // Folding the all-test file card moves the Test pill onto its file header (4 - 2 + 1 = 3).
+        let all_test_threads = state.comment_threads.with_untracked(|ts| {
+            ts.iter()
+                .filter(|t| t.id == "t-all-a" || t.id == "t-all-b")
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let key = crate::review::cards::file_group_fold_key("tests/all_test.rs", &all_test_threads);
+        state.toggle_file_group(&key, &["t-all-a".into(), "t-all-b".into()]);
+        settle(&mut harness);
+        assert_eq!(count_pills(&harness, harness.root_id()), 3);
+
+        // Folding the mixed file card shows no Test pill on its file header (3 - 1 = 2).
+        let mixed_threads = state.comment_threads.with_untracked(|ts| {
+            ts.iter()
+                .filter(|t| t.id == "t-mixed-prod" || t.id == "t-mixed-test")
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let mixed_key = crate::review::cards::file_group_fold_key("src/db.rs", &mixed_threads);
+        state.toggle_file_group(&mixed_key, &["t-mixed-prod".into(), "t-mixed-test".into()]);
+        settle(&mut harness);
+        assert_eq!(count_pills(&harness, harness.root_id()), 2);
+
+        let left = crate::theme::dark_check::light_left(&mut harness);
+        assert!(
+            left.is_empty(),
+            "light colours left in dark:\n{}",
+            left.join("\n")
+        );
+    }
 }

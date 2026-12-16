@@ -2165,6 +2165,46 @@ pub fn outdated_pill(outdated: bool) -> impl IntoView {
     .into_any()
 }
 
+/// The quiet `Test` badge shared by thread headers, findings, and drafts.
+pub(crate) fn test_code_badge() -> impl IntoView {
+    cards::tip(
+        badge(
+            || "Test".to_string(),
+            theme::fg_muted,
+            theme::badge_bg,
+            Some(theme::border),
+        )
+        .debug_name("test-code-pill"),
+        "Anchored to test code.".to_string(),
+    )
+}
+
+/// The `Test` pill shown when `shown()` is true, hidden otherwise so parents
+/// with a flex gap leave no empty space.
+pub(crate) fn test_code_pill_when(
+    shown: impl Fn() -> bool + 'static,
+    margin_left: f64,
+) -> impl IntoView {
+    let shown = Memo::new(move |_| shown());
+    dyn_container(
+        move || shown.get(),
+        move |is_test| {
+            if !is_test {
+                return Empty::new().style(|s| s.hide()).into_any();
+            }
+            test_code_badge()
+                .style(move |s| s.apply_if(margin_left > 0.0, |s| s.margin_left(margin_left)))
+                .into_any()
+        },
+    )
+    .style(move |s| s.flex_shrink(0.0_f32).apply_if(!shown.get(), |s| s.hide()))
+}
+
+/// The `Test` pill beside a thread whose anchored lines sit in test code.
+pub(crate) fn test_code_pill(state: ReviewState, thread_id: String) -> impl IntoView {
+    test_code_pill_when(move || state.is_test_thread(&thread_id), 8.0)
+}
+
 // ---------------------------------------------------------------------
 // Threads
 // ---------------------------------------------------------------------
@@ -2312,6 +2352,7 @@ fn inline_header(
     Stack::horizontal((
         chevron(state, card_id, true),
         lines_heading(app, state, thread),
+        test_code_pill(state, thread.id.clone()),
         outdated_pill(thread.outdated),
         local_chip(!thread.is_github_bound()),
         crate::review::run_view::running_mark(state, thread.id.clone()),
@@ -2523,6 +2564,7 @@ fn resolved_row(app: AppState, state: ReviewState, thread: CommentThread) -> imp
     Stack::horizontal((
         chevron(state, card_id, false),
         lines_heading(app, state, &thread),
+        test_code_pill(state, thread.id.clone()),
         outdated_pill(thread.outdated),
         local_chip(!thread.is_github_bound()),
         Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
@@ -2609,6 +2651,7 @@ fn collapsed_row(app: AppState, state: ReviewState, thread: CommentThread) -> im
         move || author_name(app, &author, run.as_ref()),
         line,
         thread.messages.len().saturating_sub(1),
+        test_code_pill(state, thread.id.clone()).into_any(),
         thread.outdated,
         trailing,
     )
@@ -2616,7 +2659,7 @@ fn collapsed_row(app: AppState, state: ReviewState, thread: CommentThread) -> im
 
 /// A card in the code collapsed to its one row: the chevron, the face
 /// and name of the `author`, the first `line` of the first message, how
-/// many `more` messages follow, Outdated, and at the end whatever the
+/// many `more` messages follow, Test, Outdated, and at the end whatever the
 /// card puts there. The author is read each time it is drawn, since who
 /// the reader is can land after the card is built. A click anywhere on
 /// the row that is not on one of its controls opens the card.
@@ -2628,6 +2671,7 @@ pub(crate) fn collapsed_card_row(
     author: impl Fn() -> Name + 'static,
     line: String,
     more: usize,
+    test_pill: floem::AnyView,
     outdated: bool,
     trailing: floem::AnyView,
 ) -> impl IntoView {
@@ -2653,6 +2697,7 @@ pub(crate) fn collapsed_card_row(
                 .flex_grow(1.0_f32)
         }),
         more_pill(more),
+        test_pill,
         outdated_pill(outdated),
         trailing,
     ))
@@ -11140,5 +11185,66 @@ mod tests {
         harness.rebuild();
         harness.paint();
         assert!(!shown(&harness, "other-reviews-list"));
+    }
+
+    #[test]
+    fn test_code_pill_appears_on_inline_open_collapsed_and_resolved_threads() {
+        use std::collections::BTreeSet;
+
+        let root = TestRoot::new();
+        let app = AppState::new();
+        let state = state_with_pull_request();
+        let mut test_open = resolvable_thread(false);
+        test_open.id = "t-test-open".into();
+        let mut test_resolved = resolvable_thread(true);
+        test_resolved.id = "t-test-resolved".into();
+        let mut prod_open = resolvable_thread(false);
+        prod_open.id = "t-prod".into();
+
+        state.comment_threads.set(Arc::new(vec![
+            test_open.clone(),
+            test_resolved.clone(),
+            prod_open.clone(),
+        ]));
+        let (backend, _commands) = crate::backend::Backend::recording();
+        let backend = Rc::new(backend);
+        let view = floem::views::Stack::vertical((
+            thread_card(app, state, backend.clone(), test_open).debug_name("test-open"),
+            thread_card(app, state, backend.clone(), test_resolved).debug_name("test-resolved"),
+            thread_card(app, state, backend, prod_open).debug_name("prod-open"),
+        ))
+        .style(|s| s.width(600.0));
+        let mut harness = HeadlessHarness::new_with_size(root, view, 800.0, 900.0);
+        harness.rebuild();
+        harness.paint();
+
+        let has_pill = |harness: &HeadlessHarness, card: &str| {
+            let root = find(harness.root_id(), card).unwrap();
+            find(root, "test-code-pill").is_some_and(|id| harness.get_layout_rect(id).width() > 0.0)
+        };
+        assert!(!has_pill(&harness, "test-open"));
+        assert!(!has_pill(&harness, "test-resolved"));
+        assert!(!has_pill(&harness, "prod-open"));
+
+        // Engine classification lands: only the test threads show the Test pill.
+        state.set_test_threads(Arc::new(BTreeSet::from([
+            "t-test-open".into(),
+            "t-test-resolved".into(),
+        ])));
+        harness.rebuild();
+        harness.paint();
+        assert!(has_pill(&harness, "test-open"));
+        assert!(has_pill(&harness, "test-resolved"));
+        assert!(!has_pill(&harness, "prod-open"));
+
+        // Collapsing an open test thread keeps the Test pill on the collapsed row.
+        state.toggle_card(&CardId::Thread("t-test-open".into()));
+        harness.rebuild();
+        harness.paint();
+        assert!(has_pill(&harness, "test-open"));
+        assert!(
+            crate::theme::dark_check::light_left(&mut harness).is_empty(),
+            "test-code pills follow dark mode"
+        );
     }
 }

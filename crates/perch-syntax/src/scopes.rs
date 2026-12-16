@@ -101,6 +101,35 @@ impl ScopeTree {
             _ => Vec::new(),
         }
     }
+
+    /// Enclosing scopes for a source line (0-based line, 0-based UTF-8 byte
+    /// column of the line's first non-whitespace character, or `0` if blank),
+    /// from innermost to outermost.
+    ///
+    /// Unlike [`Self::enclosing_scopes`], which answers for an expression or
+    /// identifier inside a body, this also associates attribute/decorator lines
+    /// (`#[test]`, `#[cfg(test)]`, `@pytest.fixture`) and test-block header
+    /// lines (`describe("…", () => {`, `if (import.meta.vitest) {`) with the
+    /// scope they introduce.
+    pub fn line_scopes<'a>(&self, source: &'a str, line: usize, column: usize) -> Vec<Scope<'a>> {
+        let point = Point::new(line, column);
+        let root = self.tree.root_node();
+        if point > root.end_position() {
+            return Vec::new();
+        }
+        let Some(start) = root.descendant_for_point_range(point, point) else {
+            return Vec::new();
+        };
+        match self.language {
+            Language::Rust => rust_scopes(source, rust_line_target(start)),
+            Language::Java => java_scopes(source, start),
+            Language::Python => python_scopes(source, python_line_target(start)),
+            Language::JavaScript | Language::TypeScript | Language::Tsx => {
+                js_line_scopes(source, js_line_target(start))
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -373,6 +402,158 @@ fn python_bases<'a>(node: Node<'_>, source: &'a str) -> Vec<&'a str> {
 }
 
 fn js_scopes<'a>(source: &'a str, start: Node<'_>) -> Vec<Scope<'a>> {
+    js_scopes_inner(source, start, false)
+}
+
+fn js_line_scopes<'a>(source: &'a str, start: Node<'_>) -> Vec<Scope<'a>> {
+    js_scopes_inner(source, start, true)
+}
+
+fn js_call_has_callback(node: Node<'_>) -> bool {
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let has_callback = args.named_children(&mut cursor).any(|child| {
+        matches!(
+            child.kind(),
+            "arrow_function" | "function_expression" | "generator_function"
+        )
+    });
+    has_callback
+}
+
+fn rust_line_target(start: Node<'_>) -> Node<'_> {
+    let mut current = Some(start);
+    while let Some(node) = current {
+        match node.kind() {
+            "attribute_item" => {
+                if node.parent().is_some_and(|p| p.kind() == "match_arm") {
+                    return start;
+                }
+                return rust_following_owner(node).unwrap_or(start);
+            }
+            "line_comment" | "block_comment" => {
+                return rust_comment_owner(node).unwrap_or(start);
+            }
+            "function_item" | "mod_item" | "impl_item" | "struct_item" | "enum_item"
+            | "trait_item" | "union_item" | "block" | "match_arm" | "source_file" => {
+                return start;
+            }
+            _ => current = node.parent(),
+        }
+    }
+    start
+}
+
+fn rust_following_owner(node: Node<'_>) -> Option<Node<'_>> {
+    let mut next = node.next_sibling();
+    while let Some(sibling) = next {
+        match sibling.kind() {
+            "attribute_item" | "line_comment" | "block_comment" => next = sibling.next_sibling(),
+            _ => return Some(sibling),
+        }
+    }
+    None
+}
+
+/// Associate a comment with a following item when it sits inside an attribute
+/// sequence (e.g., `#[cfg(test)] /// docs mod tests`) or immediately above an
+/// attribute with no blank line between them.
+fn rust_comment_owner(comment: Node<'_>) -> Option<Node<'_>> {
+    let mut prev = comment.prev_sibling();
+    while let Some(sibling) = prev {
+        match sibling.kind() {
+            "attribute_item" => return rust_following_owner(comment),
+            "line_comment" | "block_comment" => prev = sibling.prev_sibling(),
+            _ => break,
+        }
+    }
+    let mut prev_end = comment.end_position().row;
+    let mut next = comment.next_sibling();
+    while let Some(sibling) = next {
+        if sibling.start_position().row > prev_end + 1 {
+            return None;
+        }
+        match sibling.kind() {
+            "attribute_item" => return rust_following_owner(sibling),
+            "line_comment" | "block_comment" => {
+                prev_end = sibling.end_position().row;
+                next = sibling.next_sibling();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn python_line_target(start: Node<'_>) -> Node<'_> {
+    let mut current = Some(start);
+    while let Some(node) = current {
+        match node.kind() {
+            "decorator" => {
+                if let Some(def) = node
+                    .parent()
+                    .filter(|p| p.kind() == "decorated_definition")
+                    .and_then(|p| p.child_by_field_name("definition"))
+                {
+                    return def;
+                }
+                return start;
+            }
+            "function_definition" | "class_definition" | "module" => return start,
+            _ => current = node.parent(),
+        }
+    }
+    start
+}
+
+fn js_line_target(start: Node<'_>) -> Node<'_> {
+    let mut current = Some(start);
+    while let Some(node) = current {
+        match node.kind() {
+            "decorator" => {
+                let Some(parent) = node.parent() else {
+                    return start;
+                };
+                if parent.kind() == "class_body" {
+                    let mut next = node.next_sibling();
+                    while let Some(sibling) = next {
+                        match sibling.kind() {
+                            "decorator" | "comment" => next = sibling.next_sibling(),
+                            "method_definition" => return sibling,
+                            _ => return start,
+                        }
+                    }
+                    return start;
+                }
+                if parent.kind() == "export_statement" {
+                    let mut cursor = parent.walk();
+                    let decl = parent.named_children(&mut cursor).find(|c| {
+                        matches!(
+                            c.kind(),
+                            "class_declaration" | "abstract_class_declaration" | "class"
+                        )
+                    });
+                    if let Some(decl) = decl {
+                        return decl;
+                    }
+                }
+                return start;
+            }
+            "method_definition"
+            | "function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+            | "program" => return start,
+            _ => current = node.parent(),
+        }
+    }
+    start
+}
+
+fn js_scopes_inner<'a>(source: &'a str, start: Node<'_>, include_headers: bool) -> Vec<Scope<'a>> {
     let mut out = Vec::new();
     let mut current = Some(start);
     let mut prev: Option<Node<'_>> = None;
@@ -417,7 +598,7 @@ fn js_scopes<'a>(source: &'a str, start: Node<'_>) -> Vec<Scope<'a>> {
                 });
             }
             "call_expression" => {
-                if from_callback_arg {
+                if from_callback_arg || (include_headers && js_call_has_callback(node)) {
                     if let (Some(callee), Some(args)) = (
                         field_text(node, "function", source),
                         node.child_by_field_name("arguments"),
@@ -433,8 +614,13 @@ fn js_scopes<'a>(source: &'a str, start: Node<'_>) -> Vec<Scope<'a>> {
                 from_callback_arg = false;
             }
             "if_statement" => {
-                if prev.is_some_and(|child| node.child_by_field_name("consequence") == Some(child))
-                {
+                let from_consequence = prev
+                    .is_some_and(|child| node.child_by_field_name("consequence") == Some(child));
+                let from_header = include_headers
+                    && !prev.is_some_and(|child| {
+                        node.child_by_field_name("alternative") == Some(child)
+                    });
+                if from_consequence || from_header {
                     if let Some(cond) = field_text(node, "condition", source) {
                         out.push(Scope::Condition {
                             text: cond
@@ -779,6 +965,136 @@ class Suite {
 
         let decorated = scopes_at(Language::TypeScript, src, "in_decorated");
         assert!(decorated.contains(&Scope::Function {
+            name: Some("checks"),
+            attributes: vec!["@Test"],
+        }));
+    }
+
+    fn line_scopes_for<'a>(language: Language, source: &'a str, needle: &str) -> Vec<Scope<'a>> {
+        let offset = source.find(needle).expect("needle present");
+        let line = source[..offset].bytes().filter(|&b| b == b'\n').count();
+        let line_text = source.lines().nth(line).unwrap_or("");
+        let col = line_text
+            .bytes()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(0);
+        let tree = ScopeTree::parse(language, source).expect("language supports scopes");
+        tree.line_scopes(source, line, col)
+    }
+
+    #[test]
+    fn line_scopes_cover_attributes_decorators_and_test_headers() {
+        let rust_src = r#"// Unrelated comment
+
+#[cfg(test)]
+/// Module doc comment.
+mod tests {
+    #[tokio::test]
+    #[ignore]
+    async fn handles_flush() {
+        assert_eq!(1, 1);
+    }
+}
+
+fn prod() {
+    #[cfg(test)]
+    let x = 1;
+    let y = 2;
+}
+"#;
+        let unrelated = line_scopes_for(Language::Rust, rust_src, "// Unrelated");
+        assert!(!unrelated
+            .iter()
+            .any(|s| matches!(s, Scope::Container { .. } | Scope::Function { .. })));
+
+        for needle in [
+            "#[cfg(test)]",
+            "/// Module doc",
+            "mod tests",
+            "#[tokio::test]",
+            "#[ignore]",
+            "assert_eq!",
+        ] {
+            let scopes = line_scopes_for(Language::Rust, rust_src, needle);
+            assert!(
+                scopes.iter().any(|s| matches!(
+                    s,
+                    Scope::Container { attributes, .. } if attributes.contains(&"#[cfg(test)]")
+                )),
+                "{needle}: {scopes:?}"
+            );
+        }
+        let test_fn_attr = line_scopes_for(Language::Rust, rust_src, "#[ignore]");
+        assert!(test_fn_attr.iter().any(|s| matches!(
+            s,
+            Scope::Function { name: Some("handles_flush"), attributes }
+                if attributes.contains(&"#[tokio::test]")
+        )));
+        let cfg_stmt = line_scopes_for(Language::Rust, rust_src, "    #[cfg(test)]");
+        assert!(cfg_stmt.iter().any(|s| matches!(
+            s,
+            Scope::Block { attributes } if attributes.contains(&"#[cfg(test)]")
+        )));
+        let prod_stmt = line_scopes_for(Language::Rust, rust_src, "let y = 2");
+        assert!(!prod_stmt.iter().any(|s| matches!(s, Scope::Block { .. })));
+
+        let py_src = r#"import pytest
+
+@pytest.fixture
+def client():
+    return None
+"#;
+        let py_dec = line_scopes_for(Language::Python, py_src, "@pytest.fixture");
+        assert!(py_dec.iter().any(|s| matches!(
+            s,
+            Scope::Function { name: Some("client"), attributes }
+                if attributes.contains(&"@pytest.fixture")
+        )));
+
+        let ts_src = r#"function prod() {
+    return test(direct_arg());
+}
+
+describe("reader", () => {
+    it.skip("handles empty", () => {
+        expect(1).toBe(1);
+    });
+});
+
+if (import.meta.vitest) {
+    vitest_call();
+} else {
+    else_call();
+}
+
+class Suite {
+    @Test
+    checks() {}
+}
+"#;
+        let direct = line_scopes_for(Language::TypeScript, ts_src, "return test(direct_arg");
+        assert!(!direct
+            .iter()
+            .any(|s| matches!(s, Scope::CallbackCall { .. })));
+
+        let describe_head = line_scopes_for(Language::TypeScript, ts_src, "describe(\"reader\"");
+        assert!(describe_head.contains(&Scope::CallbackCall {
+            callee: "describe",
+            arg_count: 2,
+        }));
+
+        let vitest_head = line_scopes_for(Language::TypeScript, ts_src, "if (import.meta.vitest)");
+        assert!(vitest_head.contains(&Scope::Condition {
+            text: "import.meta.vitest",
+        }));
+
+        let else_body = line_scopes_for(Language::TypeScript, ts_src, "else_call();");
+        assert!(!else_body
+            .iter()
+            .any(|s| matches!(s, Scope::Condition { .. })));
+
+        let ts_dec = line_scopes_for(Language::TypeScript, ts_src, "@Test");
+        assert!(ts_dec.contains(&Scope::Function {
             name: Some("checks"),
             attributes: vec!["@Test"],
         }));

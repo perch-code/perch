@@ -3309,6 +3309,7 @@ fn thread_header(
         )
         .style(|s| s.margin_right(8.0)),
         location,
+        threads::test_code_pill(state, thread.id.clone()),
         threads::outdated_pill(thread.outdated),
         threads::local_chip(!thread.is_github_bound()),
         crate::review::run_view::running_mark(state, thread.id.clone()),
@@ -4005,6 +4006,7 @@ fn file_threads_header(
     let chevron_ids = thread_ids.clone();
     let toggle_key = group_key;
     let toggle_ids = thread_ids.clone();
+    let test_ids = thread_ids.clone();
     Stack::horizontal((
         threads::chevron_button(
             move || !folded.get(),
@@ -4023,6 +4025,14 @@ fn file_threads_header(
                     .flex_shrink(0.0_f32)
                     .selectable(false)
             }),
+        threads::test_code_pill_when(
+            move || {
+                folded.get()
+                    && !test_ids.is_empty()
+                    && test_ids.iter().all(|id| state.is_test_thread(id))
+            },
+            8.0,
+        ),
         threads::local_chip(all_local),
         crate::review::run_view::running_mark_any(state, thread_ids),
         Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
@@ -4262,6 +4272,7 @@ fn nested_open_thread(
             move || state.toggle_fold(&chevron_id),
         ),
         threads::lines_heading_with_jump(app, state, &thread, jump),
+        threads::test_code_pill(state, thread.id.clone()),
         threads::outdated_pill(thread.outdated),
         threads::local_chip(show_local_chip && !thread.is_github_bound()),
         crate::review::run_view::running_mark(state, thread.id.clone()),
@@ -4335,6 +4346,7 @@ fn nested_resolved_row(
             move || state.toggle_fold(&chevron_id),
         ),
         threads::lines_heading_with_jump(app, state, &thread, jump),
+        threads::test_code_pill(state, thread.id.clone()),
         threads::outdated_pill(thread.outdated),
         threads::local_chip(show_local_chip && !thread.is_github_bound()),
         Empty::new().style(|s| s.flex_grow(1.0_f32).min_width(12.0)),
@@ -4483,6 +4495,7 @@ fn nested_collapsed_row(
             None => Empty::new().into_any(),
         },
         preview,
+        threads::test_code_pill(state, thread.id.clone()),
         threads::outdated_pill(thread.outdated),
         threads::local_chip(show_local_chip && !thread.is_github_bound()),
         crate::review::run_view::running_mark(state, thread.id.clone()),

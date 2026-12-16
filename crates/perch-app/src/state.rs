@@ -2395,6 +2395,7 @@ impl AppState {
                 threads,
                 review_group_id,
                 review_request_id,
+                test_threads,
             } => {
                 let expected_historical = review.historical_review.with(|selected| {
                     selected.as_ref().and_then(|summary| {
@@ -2442,7 +2443,10 @@ impl AppState {
                 }
                 let open = review.item.with(|i| i.as_ref().map(|i| i.id.clone()));
                 if open.as_deref() == Some(item_id.as_str()) {
-                    review.set_comment_threads(Arc::new(threads));
+                    floem::reactive::Effect::batch(|| {
+                        review.set_comment_threads(Arc::new(threads));
+                        review.set_test_threads(Arc::new(test_threads));
+                    });
                     if let Some(pending) = self.pending_agent_navigation.get().filter(|pending| {
                         pending.token == self.agent_navigation_token.get_untracked()
                             && self.expected_navigation_id.get_untracked()
@@ -6969,6 +6973,7 @@ mod tests {
                 threads: Vec::new(),
                 review_group_id: None,
                 review_request_id: None,
+                test_threads: Default::default(),
             },
             review,
         );
@@ -6999,6 +7004,7 @@ mod tests {
                 threads: Vec::new(),
                 review_group_id: None,
                 review_request_id: None,
+                test_threads: Default::default(),
             },
             review,
         );
@@ -9083,6 +9089,7 @@ mod tests {
             threads: vec![github_thread(resolved)],
             review_group_id: None,
             review_request_id: None,
+            test_threads: Default::default(),
         };
         app.apply_with_review(threads(false), review);
         assert!(!review.is_resolved("gh-31"));
@@ -10029,6 +10036,7 @@ mod tests {
                 threads: Vec::new(),
                 review_group_id: Some("group-a".into()),
                 review_request_id: Some(21),
+                test_threads: Default::default(),
             },
             review,
         );
@@ -10093,6 +10101,7 @@ mod tests {
             threads: Vec::new(),
             review_group_id: group.map(str::to_string),
             review_request_id: request,
+            test_threads: Default::default(),
         };
 
         review
@@ -10518,5 +10527,36 @@ mod tests {
         assert_eq!(state.drawer_slid(), 1.0);
         state.show_drawer(false);
         assert_eq!(state.drawer_slid(), 0.0);
+    }
+
+    #[test]
+    fn comment_threads_test_classification_survives_page_restore_and_updates() {
+        use std::collections::BTreeSet;
+
+        let app = AppState::new();
+        let review = ReviewState::new();
+        app.begin_item_review(review, "Opening", "wt", 1);
+        app.apply_with_review(review_ready("wt", 1), review);
+        app.apply_with_review(
+            Event::CommentThreads {
+                item_id: "wt".into(),
+                threads: vec![github_thread(false)],
+                review_group_id: None,
+                review_request_id: None,
+                test_threads: BTreeSet::from(["gh-31".into()]),
+            },
+            review,
+        );
+        assert!(review.is_test_thread("gh-31"));
+        assert!(!review.is_test_thread("other"));
+
+        review.begin("Opening another");
+        assert!(!review.is_test_thread("gh-31"));
+
+        review.begin_item("wt", "Opening");
+        assert!(
+            review.is_test_thread("gh-31"),
+            "kept page restores test-thread flags"
+        );
     }
 }

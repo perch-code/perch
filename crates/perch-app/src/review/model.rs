@@ -123,6 +123,7 @@ struct Page {
     expanded: std::collections::HashSet<String>,
     files: HashMap<String, Arc<LoadedFile>>,
     comment_threads: Arc<Vec<CommentThread>>,
+    test_threads: Arc<std::collections::BTreeSet<String>>,
     symbols: HashMap<String, Arc<Outline>>,
     names: HashMap<String, Named>,
 }
@@ -1539,6 +1540,9 @@ pub struct ReviewState {
 
     /// Every thread in the open worktree, with messages and runs.
     pub comment_threads: RwSignal<Arc<Vec<CommentThread>>>,
+    /// Threads whose anchored lines sit in test code, as classified by the
+    /// engine from path conventions and enclosing syntax scopes.
+    pub test_threads: RwSignal<Arc<std::collections::BTreeSet<String>>>,
     /// The threads of the item's findings that are fixed or dismissed.
     /// Code leaves them out, and Conversation folds them to their header
     /// as it does a resolved thread. Empty on a past review, which shows
@@ -2096,6 +2100,7 @@ impl ReviewState {
             opening_retry: RwSignal::new(None),
             docs: RwSignal::new(None),
             comment_threads: RwSignal::new(Arc::new(Vec::new())),
+            test_threads: RwSignal::new(Arc::new(std::collections::BTreeSet::new())),
             settled_findings: RwSignal::new(HashSet::new()),
             duplicate_findings: RwSignal::new(HashSet::new()),
             composer: RwSignal::new(None),
@@ -2373,6 +2378,8 @@ impl ReviewState {
         self.changed_only.set(true);
         self.lsp_status.set(ServerStatuses::default());
         self.comment_threads.set(Arc::new(Vec::new()));
+        self.test_threads
+            .set(Arc::new(std::collections::BTreeSet::new()));
         self.settled_findings.set(HashSet::new());
         self.duplicate_findings.set(HashSet::new());
         self.composer.set(None);
@@ -2682,6 +2689,7 @@ impl ReviewState {
             expanded: self.expanded.get_untracked(),
             files: self.files.get_untracked(),
             comment_threads: self.comment_threads.get_untracked(),
+            test_threads: self.test_threads.get_untracked(),
             symbols: self.symbols.get_untracked(),
             names: self.names.get_untracked(),
         };
@@ -2778,6 +2786,7 @@ impl ReviewState {
             self.changed_only.set(page.changed_only);
             self.files.set(page.files.clone());
             self.comment_threads.set(page.comment_threads.clone());
+            self.test_threads.set(page.test_threads.clone());
             self.symbols.set(page.symbols.clone());
             self.names.set(page.names.clone());
             // The tabs whose files were never read wait for the open, which
@@ -5145,8 +5154,23 @@ impl ReviewState {
                 self.sent_composer.set(None);
                 self.forget_composer_rows();
             }
-            self.comment_threads.set(threads);
+            if arrived || self.comment_threads.with_untracked(|cur| *cur != threads) {
+                self.comment_threads.set(threads);
+            }
         });
+    }
+
+    /// Update the set of threads classified as test code, avoiding redundant
+    /// notifications when unchanged.
+    pub fn set_test_threads(&self, test_threads: Arc<std::collections::BTreeSet<String>>) {
+        if self.test_threads.with_untracked(|cur| *cur != test_threads) {
+            self.test_threads.set(test_threads);
+        }
+    }
+
+    /// Whether `thread_id`'s anchored lines sit in test code. Tracked.
+    pub fn is_test_thread(&self, thread_id: &str) -> bool {
+        self.test_threads.with(|ids| ids.contains(thread_id))
     }
 
     /// The composer's laid-out rows are the card's that was, and the next

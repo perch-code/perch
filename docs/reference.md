@@ -348,7 +348,11 @@ including while the agent is still answering or after a stopped or failed run.
 
 In Code, the thread sits under the relevant lines. Conversation shows the file
 and line numbers. In a split diff, `L12` refers to the old file and `R12` to
-the new one.
+the new one. Threads, agent review findings, and drafts anchored to test code
+carry a **Test** badge, using the same test-path and enclosing-scope detection
+as [Show Call Hierarchy](#code-navigation) (`tests/`, `*.spec.ts`,
+`#[cfg(test)]` modules, `@Test`, `describe(…)` blocks, and similar scopes) so
+production comments stay unmarked.
 
 **Resolve** and **Unresolve** take effect immediately on all four forges
 when you have permission. Perch restores the previous state
