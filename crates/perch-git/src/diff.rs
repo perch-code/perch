@@ -141,7 +141,7 @@ impl FileDiff {
 
 /// Every line of the head file marked against the base.
 pub fn file_diff(base: &str, head: &str) -> FileDiff {
-    let base_lines: Vec<&str> = base.lines().collect();
+    let mut base_lines: Option<Vec<&str>> = None;
     let head_line_count = head.lines().count();
 
     let input = InternedInput::new(lines(base), lines(head));
@@ -176,6 +176,7 @@ pub fn file_diff(base: &str, head: &str) -> FileDiff {
             }
 
             if removed > 0 {
+                let base_lines = base_lines.get_or_insert_with(|| base.lines().collect());
                 deleted.push(DeletedRun {
                     before_line: start.min(head_line_count),
                     base_line: before.start as usize,

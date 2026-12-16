@@ -266,7 +266,7 @@ impl LoadedFile {
         buffer: &DisplayBuffer,
         alignment: &[(Option<usize>, Option<usize>)],
     ) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
-        let mut base_to_display: Vec<Option<usize>> = Vec::new();
+        let mut base_to_display: Vec<Option<usize>> = Vec::with_capacity(alignment.len());
         let mut display_to_base = vec![None; buffer.len()];
         let mut set_base = |base: usize, display: usize| {
             if base >= base_to_display.len() {

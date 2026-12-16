@@ -342,11 +342,18 @@ fn next_frame(id: ViewId, armed: &Rc<Cell<bool>>) {
 /// The refresh arrow going round, sized by its style: something still
 /// in progress. Drawn from the glyph's own strokes, as the spinner is
 /// drawn and for its reason, and turning on its clock.
+static REFRESH_STROKES: LazyLock<Vec<BezPath>> = LazyLock::new(|| {
+    icons::REFRESH_PATHS
+        .iter()
+        .filter_map(|path| BezPath::from_svg(path).ok())
+        .collect()
+});
+
 pub struct TurningArrow {
     id: ViewId,
     color: Box<dyn Fn() -> Color>,
     armed: Rc<Cell<bool>>,
-    strokes: Vec<BezPath>,
+    strokes: &'static [BezPath],
 }
 
 pub fn turning_arrow(color: impl theme::Ink) -> TurningArrow {
@@ -354,10 +361,7 @@ pub fn turning_arrow(color: impl theme::Ink) -> TurningArrow {
         id: ViewId::new(),
         color: Box::new(color),
         armed: Rc::new(Cell::new(false)),
-        strokes: icons::REFRESH_PATHS
-            .iter()
-            .filter_map(|path| BezPath::from_svg(path).ok())
-            .collect(),
+        strokes: &REFRESH_STROKES,
     }
 }
 
@@ -387,7 +391,7 @@ impl View for TurningArrow {
             * Affine::translate((-8.0, -8.0));
         let stroke = Stroke::new(icons::REFRESH_STROKE * scale);
         let color = (self.color)();
-        for path in &self.strokes {
+        for path in self.strokes {
             cx.stroke(&(placed * path), color, &stroke);
         }
         next_frame(self.id, &self.armed);
@@ -445,7 +449,7 @@ pub fn working_shine() -> impl IntoView {
 /// The Agents sparkle alternates between opposite corners of the item's
 /// glyph. The glyph returns to full strength as the sparkles trade off.
 pub fn working_glyph(svg: String, ink: impl theme::Ink) -> impl IntoView {
-    let glyph = Drawing::parse(&svg).expect("item glyph");
+    let glyph = icons::cached_svg_from_str(&svg).expect("item glyph");
     sparkles(Some(glyph), ink)
 }
 
@@ -454,9 +458,11 @@ pub fn working_sparkles() -> impl IntoView {
     sparkles(None, theme::running)
 }
 
-fn sparkles(glyph: Option<Drawing>, ink: impl theme::Ink) -> impl IntoView {
-    let star = Affine::translate((-7.0, -9.2))
-        * BezPath::from_svg(icons::AGENT_SPARKLE).expect("Agents sparkle");
+fn sparkles(glyph: Option<std::sync::Arc<icons::CachedSvg>>, ink: impl theme::Ink) -> impl IntoView {
+    static STAR: LazyLock<BezPath> = LazyLock::new(|| {
+        Affine::translate((-7.0, -9.2))
+            * BezPath::from_svg(icons::AGENT_SPARKLE).expect("Agents sparkle")
+    });
     let stroke = Stroke::new(icons::AGENT_STROKE);
     let armed = Rc::new(Cell::new(false));
     floem::views::canvas(move |cx, size| {
@@ -467,7 +473,10 @@ fn sparkles(glyph: Option<Drawing>, ink: impl theme::Ink) -> impl IntoView {
         let pulse = (cycle(1.8) * TAU).cos();
         let stars = if let Some(glyph) = &glyph {
             cx.draw_svg(
-                glyph.as_svg(),
+                floem_renderer::Svg {
+                    tree: &glyph.tree,
+                    hash: &glyph.hash,
+                },
                 rect,
                 Some(ink().with_alpha(1.0 - 0.2 * pulse.powi(2) as f32)),
             );
@@ -490,7 +499,7 @@ fn sparkles(glyph: Option<Drawing>, ink: impl theme::Ink) -> impl IntoView {
             let scale = size * (0.25 + 0.55 * strength);
             let placed = Affine::translate(center + offset) * Affine::scale(scale);
             cx.stroke(
-                &(placed * &star),
+                &(placed * &*STAR),
                 color.with_alpha(strength as f32),
                 &stroke,
             );
@@ -692,10 +701,23 @@ pub fn timeline(
             .into_iter()
             .enumerate()
             .map(|(i, segment)| {
-                let place = match running {
-                    false => Place::Done,
-                    true if Some(i) == latest => Place::Live,
-                    true => Place::Past,
+                let place = match &segment {
+                    // Notes render identically live or done; keeping Place
+                    // constant avoids rebuilding and re-parsing completed
+                    // note Markdown whenever the run advances or ends.
+                    Segment::Note(_) | Segment::Steer(_, false) => Place::Done,
+                    Segment::Steer(_, true) => {
+                        if running {
+                            Place::Live
+                        } else {
+                            Place::Done
+                        }
+                    }
+                    Segment::Tools(_) => match running {
+                        false => Place::Done,
+                        true if Some(i) == latest => Place::Live,
+                        true => Place::Past,
+                    },
                 };
                 (i, segment, place)
             })
@@ -1140,7 +1162,7 @@ mod tests {
             (arc.center() - Point::new(8.0, 8.0)).hypot() < 0.1,
             "{arc:?}"
         );
-        for stroke in &arrow.strokes {
+        for stroke in arrow.strokes {
             let bounds = stroke.bounding_box();
             assert!(
                 bounds.x0 >= 0.0 && bounds.y0 >= 0.0 && bounds.x1 <= 16.0 && bounds.y1 <= 16.0,

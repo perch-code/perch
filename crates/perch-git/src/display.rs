@@ -52,6 +52,11 @@ pub struct DisplayBuffer {
     pub rows: Vec<Row>,
     /// Display lines that begin a change, for next and previous change.
     pub change_starts: Vec<usize>,
+    /// O(1) index from zero-based `head_line` to its display line in `rows`.
+    /// Empty for plain/identity buffers (where display line == head line) or
+    /// buffers deserialized from JSON (which fall back cleanly).
+    #[serde(skip)]
+    head_to_display: Vec<usize>,
 }
 
 impl DisplayBuffer {
@@ -67,6 +72,7 @@ impl DisplayBuffer {
             text: text.to_string(),
             rows,
             change_starts: Vec::new(),
+            head_to_display: Vec::new(),
         }
     }
 
@@ -75,20 +81,11 @@ impl DisplayBuffer {
     /// `diff` carries the removed lines and where they were; `base`, the
     /// file it was taken against, only sizes the buffer.
     pub fn unified(head: &str, base: &str, diff: &FileDiff) -> Self {
-        let head_lines: Vec<&str> = head.lines().collect();
-
-        // Where each removed run was anchored, and which base line it began
-        // at, so ghost lines can be highlighted with the base file's spans.
-        let mut deletions_at: Vec<Vec<(usize, &str)>> = vec![Vec::new(); head_lines.len() + 1];
-        for run in &diff.deleted {
-            let anchor = run.before_line.min(head_lines.len());
-            for (offset, line) in run.lines.iter().enumerate() {
-                deletions_at[anchor].push((run.base_line + offset, line.as_str()));
-            }
-        }
-
+        let deleted_lines: usize = diff.deleted.iter().map(|r| r.lines.len()).sum();
+        let head_count_est = diff.line_status.len();
         let mut text = String::with_capacity(head.len() + base.len() / 4);
-        let mut rows = Vec::with_capacity(head_lines.len() + diff.deleted.len());
+        let mut rows = Vec::with_capacity(head_count_est + deleted_lines);
+        let mut head_to_display = Vec::with_capacity(head_count_est);
         let mut change_starts = Vec::new();
         let mut previous_changed = false;
 
@@ -100,13 +97,104 @@ impl DisplayBuffer {
             rows.push(row);
         };
 
-        for (head_line, line) in head_lines.iter().enumerate() {
-            for (base_line, ghost) in &deletions_at[head_line] {
-                let changed = true;
-                if !previous_changed {
+        let sorted_deleted = diff
+            .deleted
+            .windows(2)
+            .all(|w| w[0].before_line <= w[1].before_line);
+
+        if sorted_deleted {
+            let mut del_idx = 0usize;
+            for (head_line, line) in head.lines().enumerate() {
+                while del_idx < diff.deleted.len() && diff.deleted[del_idx].before_line <= head_line
+                {
+                    let run = &diff.deleted[del_idx];
+                    for (offset, ghost) in run.lines.iter().enumerate() {
+                        if !previous_changed {
+                            change_starts.push(rows.len());
+                        }
+                        previous_changed = true;
+                        push(
+                            &mut text,
+                            &mut rows,
+                            ghost,
+                            Row::Deleted {
+                                base_line: run.base_line + offset,
+                            },
+                        );
+                    }
+                    del_idx += 1;
+                }
+
+                let status = diff.status_at(head_line);
+                let changed = status != LineStatus::Unchanged;
+                if changed && !previous_changed {
                     change_starts.push(rows.len());
                 }
                 previous_changed = changed;
+                head_to_display.push(rows.len());
+                push(&mut text, &mut rows, line, Row::Head { head_line, status });
+            }
+
+            // Anything removed from the end of the file.
+            while del_idx < diff.deleted.len() {
+                let run = &diff.deleted[del_idx];
+                for (offset, ghost) in run.lines.iter().enumerate() {
+                    if !previous_changed {
+                        change_starts.push(rows.len());
+                    }
+                    previous_changed = true;
+                    push(
+                        &mut text,
+                        &mut rows,
+                        ghost,
+                        Row::Deleted {
+                            base_line: run.base_line + offset,
+                        },
+                    );
+                }
+                del_idx += 1;
+            }
+        } else {
+            let head_lines: Vec<&str> = head.lines().collect();
+            let mut deletions_at: Vec<Vec<(usize, &str)>> = vec![Vec::new(); head_lines.len() + 1];
+            for run in &diff.deleted {
+                let anchor = run.before_line.min(head_lines.len());
+                for (offset, line) in run.lines.iter().enumerate() {
+                    deletions_at[anchor].push((run.base_line + offset, line.as_str()));
+                }
+            }
+
+            for (head_line, line) in head_lines.iter().enumerate() {
+                for (base_line, ghost) in &deletions_at[head_line] {
+                    if !previous_changed {
+                        change_starts.push(rows.len());
+                    }
+                    previous_changed = true;
+                    push(
+                        &mut text,
+                        &mut rows,
+                        ghost,
+                        Row::Deleted {
+                            base_line: *base_line,
+                        },
+                    );
+                }
+
+                let status = diff.status_at(head_line);
+                let changed = status != LineStatus::Unchanged;
+                if changed && !previous_changed {
+                    change_starts.push(rows.len());
+                }
+                previous_changed = changed;
+                head_to_display.push(rows.len());
+                push(&mut text, &mut rows, line, Row::Head { head_line, status });
+            }
+
+            for (base_line, ghost) in &deletions_at[head_lines.len()] {
+                if !previous_changed {
+                    change_starts.push(rows.len());
+                }
+                previous_changed = true;
                 push(
                     &mut text,
                     &mut rows,
@@ -116,30 +204,6 @@ impl DisplayBuffer {
                     },
                 );
             }
-
-            let status = diff.status_at(head_line);
-            let changed = status != LineStatus::Unchanged;
-            if changed && !previous_changed {
-                change_starts.push(rows.len());
-            }
-            previous_changed = changed;
-            push(&mut text, &mut rows, line, Row::Head { head_line, status });
-        }
-
-        // Anything removed from the end of the file.
-        for (base_line, ghost) in &deletions_at[head_lines.len()] {
-            if !previous_changed {
-                change_starts.push(rows.len());
-            }
-            previous_changed = true;
-            push(
-                &mut text,
-                &mut rows,
-                ghost,
-                Row::Deleted {
-                    base_line: *base_line,
-                },
-            );
         }
 
         if !rows.is_empty() {
@@ -150,6 +214,7 @@ impl DisplayBuffer {
             text,
             rows,
             change_starts,
+            head_to_display,
         }
     }
 
@@ -167,6 +232,12 @@ impl DisplayBuffer {
 
     /// Translate a head-file line back to where it is displayed.
     pub fn display_line(&self, head_line: usize) -> Option<usize> {
+        if !self.head_to_display.is_empty() {
+            return self.head_to_display.get(head_line).copied();
+        }
+        if self.rows.get(head_line).and_then(|r| r.head_line()) == Some(head_line) {
+            return Some(head_line);
+        }
         self.rows
             .iter()
             .position(|r| r.head_line() == Some(head_line))
@@ -181,11 +252,13 @@ impl DisplayBuffer {
     }
 
     pub fn next_change(&self, from: usize) -> Option<usize> {
-        self.change_starts.iter().copied().find(|s| *s > from)
+        let idx = self.change_starts.partition_point(|&s| s <= from);
+        self.change_starts.get(idx).copied()
     }
 
     pub fn previous_change(&self, from: usize) -> Option<usize> {
-        self.change_starts.iter().copied().rev().find(|s| *s < from)
+        let idx = self.change_starts.partition_point(|&s| s < from);
+        idx.checked_sub(1).map(|i| self.change_starts[i])
     }
 }
 

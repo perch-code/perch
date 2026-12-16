@@ -395,10 +395,11 @@ fn tree_row(
     };
     // A file the pull request touched carries its status, churn and Viewed
     // check, so the changes are marked while browsing the whole tree.
-    let file = move || changed.with(|c| c.get(&file_path).cloned());
+    let file = Memo::new(move |_| changed.with(|c| c.get(&file_path).cloned()));
     // A viewed file drops to the subtle colour, name and counts alike, so
     // what is left to read stands out from what is done.
     let viewed = move || changed.with(|c| c.get(&viewed_path).is_some_and(|f| state.is_viewed(f)));
+    let dir_open = Memo::new(move |_| is_dir.then(&is_expanded));
 
     let row = Stack::horizontal((
         Empty::new().style(move |s| s.width(depth as f64 * 12.0).flex_shrink(0.0_f32)),
@@ -407,7 +408,7 @@ fn tree_row(
         // it is a button of its own, so a directory that is itself a
         // change, a submodule, can be opened by its row and still shut.
         Container::new(dyn_container(
-            move || is_dir.then(&is_expanded),
+            move || dir_open.get(),
             move |open| match open {
                 Some(true) => sidebar_glyph(SidebarIcon::ChevronDown, theme::fg_subtle).into_any(),
                 Some(false) => {
@@ -433,7 +434,7 @@ fn tree_row(
                 .justify_center()
                 .margin_right(3.0)
         }),
-        Label::derived(move || label.clone()).style(move |s| {
+        Label::new(label).style(move |s| {
             s.font_size(theme::TEXT_META)
                 .color(if viewed() {
                     theme::fg_subtle()
@@ -451,10 +452,13 @@ fn tree_row(
                 .min_width(0.0)
                 .text_ellipsis()
         }),
-        dyn_container(file, move |file| match file {
-            Some(file) => change_marks(state, file, backend.clone()).into_any(),
-            None => Empty::new().into_any(),
-        })
+        dyn_container(
+            move || file.get(),
+            move |file| match file {
+                Some(file) => change_marks(state, file, backend.clone()).into_any(),
+                None => Empty::new().into_any(),
+            },
+        )
         .style(|s| s.flex_shrink(0.0_f32)),
     ))
     .on_event_stop(el::Click, move |_, _| {

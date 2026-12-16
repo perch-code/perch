@@ -312,10 +312,41 @@ async fn discovery_env(
 }
 
 async fn find_agents(agent: &mut perch_core::AgentConfig, hard_scrub: &[String]) -> Vec<String> {
-    let mut problems = find_gemini(agent, hard_scrub).await;
-    find_opencode(agent, hard_scrub, &mut problems).await;
-    find_claude(agent, hard_scrub, &mut problems).await;
-    find_codex(agent, hard_scrub, &mut problems).await;
+    let mut gemini_cfg = Box::new(agent.clone());
+    let mut opencode_cfg = Box::new(agent.clone());
+    let mut claude_cfg = Box::new(agent.clone());
+    let mut codex_cfg = Box::new(agent.clone());
+
+    let (gemini_problems, opencode_problems, claude_problems, codex_problems) = tokio::join!(
+        Box::pin(async { find_gemini(&mut gemini_cfg, hard_scrub).await }),
+        Box::pin(async {
+            let mut p = Vec::new();
+            find_opencode(&mut opencode_cfg, hard_scrub, &mut p).await;
+            p
+        }),
+        Box::pin(async {
+            let mut p = Vec::new();
+            find_claude(&mut claude_cfg, hard_scrub, &mut p).await;
+            p
+        }),
+        Box::pin(async {
+            let mut p = Vec::new();
+            find_codex(&mut codex_cfg, hard_scrub, &mut p).await;
+            p
+        }),
+    );
+
+    agent.gemini = gemini_cfg.gemini;
+    agent.opencode = opencode_cfg.opencode;
+    agent.binary = claude_cfg.binary;
+    agent.binary_version = claude_cfg.binary_version;
+    agent.models = claude_cfg.models;
+    agent.codex = codex_cfg.codex;
+
+    let mut problems = gemini_problems;
+    problems.extend(opencode_problems);
+    problems.extend(claude_problems);
+    problems.extend(codex_problems);
     problems
 }
 
@@ -650,13 +681,12 @@ pub async fn load_display(
         scope.sides(&checkout.merge_base, &checkout.head_sha)
     };
     let git = preparer.git();
-    let head = perch_git::read_side(git, &checkout.worktree, &head_rev, path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let base = perch_git::read_side(git, &checkout.worktree, &base_rev, path)
-        .await
-        .ok()
-        .flatten();
+    let (head_res, base_res) = tokio::join!(
+        perch_git::read_side(git, &checkout.worktree, &head_rev, path),
+        perch_git::read_side(git, &checkout.worktree, &base_rev, path),
+    );
+    let head = head_res.map_err(|e| e.to_string())?;
+    let base = base_res.ok().flatten();
     if head.is_none() && base.is_none() {
         return Err(format!("{path} is not there"));
     }

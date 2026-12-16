@@ -59,7 +59,7 @@ use crate::theme;
 use crate::timefmt;
 use crate::ui::profile_card::with_profile_card_for;
 use crate::ui::widgets::{
-    action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard, icon_in,
+    action_button_with_icon, avatar, clickable, confirmation, copy_to_clipboard,
     open_in_browser, sidebar_glyph, underlined_link, Name,
 };
 
@@ -1263,6 +1263,7 @@ fn reactions_row(
     let pill_target = target.clone();
     let pill_backend = backend.clone();
     let empty_target = target.clone();
+    let groups = Memo::new(move |_| state.reactions_of(&each_target).groups);
     let empty = Memo::new(move |_| {
         state
             .reactions
@@ -1270,7 +1271,7 @@ fn reactions_row(
     });
     Stack::horizontal((
         dyn_stack(
-            move || state.reactions_of(&each_target).groups,
+            move || groups.get(),
             // The pill is rebuilt on any change to it: it is a glyph and
             // a number, and the row is at most eight of them.
             |g| g.clone(),
@@ -1313,12 +1314,12 @@ fn reaction_pill(
     let busy = Memo::new(move |_| state.is_reacting(&target, kind));
     tip_with(
         Stack::horizontal((
-            Label::derived(move || kind.emoji().to_string()).style(|s| {
+            Label::new(kind.emoji()).style(|s| {
                 s.font_size(theme::TEXT_META)
                     .selectable(false)
                     .pointer_events_none()
             }),
-            Label::derived(move || count.to_string()).style(move |s| {
+            Label::new(count.to_string()).style(move |s| {
                 s.font_size(theme::TEXT_BADGE)
                     .font_weight(theme::weight_emphasis())
                     .color(if mine {
@@ -2057,37 +2058,47 @@ const CUT_FADE_OVERRUN: f32 = 2.0;
 /// showed through to the cut. Clicks and selection go through it to the
 /// text.
 fn cut_fade(cut: Memo<bool>) -> impl IntoView {
-    let mut clear = 1.0_f32;
-    let layers = (0..CUT_FADE)
-        .map(|i| {
-            // Eased, so the fade starts gently and the last line is gone.
-            let t = (i + 1) as f32 / CUT_FADE as f32;
-            let left = 1.0 - t * t * (3.0 - 2.0 * t);
-            // What this layer must hide of what the ones above let through.
-            let alpha = (1.0 - left / clear).clamp(0.0, 1.0);
-            clear = left;
-            Empty::new().style(move |s| {
-                s.absolute()
-                    .inset_left(0.0)
-                    .inset_right(0.0)
-                    .inset_top(i as f32)
-                    // Past the foot, so no feathered edge lies on the cut.
-                    .inset_bottom(-CUT_FADE_OVERRUN)
-                    .background(theme::canvas().with_alpha(alpha))
-            })
-        })
-        .collect::<Vec<_>>();
-    Stack::vertical_from_iter(layers)
-        .debug_name("description-fade")
-        .style(move |s| {
-            s.absolute()
-                .inset_left(0.0)
-                .inset_right(0.0)
-                .inset_bottom(0.0)
-                .height(CUT_FADE as f32)
-                .pointer_events_none()
-                .apply_if(!cut.get(), |s| s.hide())
-        })
+    dyn_container(
+        move || cut.get(),
+        |is_cut| {
+            if !is_cut {
+                return Empty::new().into_any();
+            }
+            let mut clear = 1.0_f32;
+            let layers = (0..CUT_FADE)
+                .map(|i| {
+                    // Eased, so the fade starts gently and the last line is gone.
+                    let t = (i + 1) as f32 / CUT_FADE as f32;
+                    let left = 1.0 - t * t * (3.0 - 2.0 * t);
+                    // What this layer must hide of what the ones above let through.
+                    let alpha = (1.0 - left / clear).clamp(0.0, 1.0);
+                    clear = left;
+                    Empty::new().style(move |s| {
+                        s.absolute()
+                            .inset_left(0.0)
+                            .inset_right(0.0)
+                            .inset_top(i as f32)
+                            // Past the foot, so no feathered edge lies on the cut.
+                            .inset_bottom(-CUT_FADE_OVERRUN)
+                            .background(theme::canvas().with_alpha(alpha))
+                    })
+                })
+                .collect::<Vec<_>>();
+            Stack::vertical_from_iter(layers)
+                .debug_name("description-fade")
+                .style(|s| s.width_full().height_full().pointer_events_none())
+                .into_any()
+        },
+    )
+    .style(move |s| {
+        s.absolute()
+            .inset_left(0.0)
+            .inset_right(0.0)
+            .inset_bottom(0.0)
+            .height(CUT_FADE as f32)
+            .pointer_events_none()
+            .apply_if(!cut.get(), |s| s.hide())
+    })
 }
 
 /// A summary's byline, with the full model id on hover even when the
@@ -2101,11 +2112,8 @@ fn summary_credit(model: String) -> impl IntoView {
                 .flex_shrink(0.0_f32)
                 .selectable(false)
         }),
-        icon_in(
-            move || crate::icons::agent_avatar_icon(backend, theme::fg_muted()),
-            theme::fg_muted,
-        )
-        .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32)),
+        crate::ui::widgets::agent_avatar_glyph(backend, theme::fg_muted)
+            .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32)),
         Label::new(threads::model_label(&model)).style(|s| {
             s.font_size(theme::TEXT_BADGE)
                 .font_weight(theme::weight_emphasis())
@@ -2532,12 +2540,8 @@ fn base_line(
 
 /// The lines, one row each, in the code font, without a bottom border.
 fn code_rows(lines: Vec<CodeLine>) -> impl IntoView {
-    dyn_stack(
-        move || lines.clone().into_iter().enumerate(),
-        |(i, _)| *i,
-        |(_, line)| code_row(line),
-    )
-    .style(|s| s.flex_col().width_full())
+    Stack::vertical_from_iter(lines.into_iter().map(code_row))
+        .style(|s| s.flex_col().width_full())
 }
 
 /// The lines, one row each, in the code font. Nothing when there are none.
@@ -2564,7 +2568,7 @@ pub(crate) fn code_row(line: CodeLine) -> impl IntoView {
     };
     let text = code_text(line.text, line.spans, tint);
     Stack::horizontal((
-        Label::derived(move || number.clone()).style(|s| {
+        Label::new(number).style(|s| {
             s.width(theme::CODE_ROW_NUMBER_WIDTH)
                 .padding_right(10.0)
                 .text_align(floem::text::Alignment::End)
@@ -2574,7 +2578,7 @@ pub(crate) fn code_row(line: CodeLine) -> impl IntoView {
                 .selectable(false)
                 .flex_shrink(0.0_f32)
         }),
-        Label::derived(move || marker.to_string()).style(move |s| {
+        Label::new(marker).style(move |s| {
             s.width(CODE_ROW_MARKER_WIDTH)
                 .padding_left(8.0)
                 .font_family(theme::CODE_FONT_STACK.to_string())
@@ -2606,7 +2610,7 @@ fn code_text(text: String, spans: Vec<perch_syntax::Span>, tint: Tint) -> floem:
     use floem::views::ClipExt;
 
     if spans.is_empty() || tint == Tint::Removed {
-        return Label::derived(move || text.clone())
+        return Label::new(text)
             .style(move |s| {
                 s.font_family(theme::CODE_FONT_STACK.to_string())
                     .font_size(theme::TEXT_BADGE)
@@ -2618,24 +2622,30 @@ fn code_text(text: String, spans: Vec<perch_syntax::Span>, tint: Tint) -> floem:
             .into_any();
     }
     // Laid out again when the appearance changes: the colours are in it.
-    let (first, attrs) = code_layout(&text, &spans);
-    floem::views::rich_text(first, attrs, move || code_layout(&text, &spans))
-        .style(|s| s.width_full())
-        .clip()
-        .style(|s| {
-            s.height(theme::CODE_ROW_HEIGHT)
-                .flex_grow(1.0_f32)
-                .min_width(0.0)
-        })
-        .into_any()
+    // `rich_text` runs the closure immediately inside an Effect and queues an
+    // update before first layout, so an empty placeholder avoids shaping twice.
+    floem::views::rich_text(
+        String::new(),
+        floem::text::AttrsList::new(floem::text::Attrs::new()),
+        move || code_layout(&text, &spans),
+    )
+    .style(|s| s.width_full())
+    .clip()
+    .style(|s| {
+        s.height(theme::CODE_ROW_HEIGHT)
+            .flex_grow(1.0_f32)
+            .min_width(0.0)
+    })
+    .into_any()
 }
 
 fn code_layout(text: &str, spans: &[perch_syntax::Span]) -> (String, floem::text::AttrsList) {
-    use floem::text::{Attrs, AttrsList, FamilyOwned, LineHeightValue};
+    use floem::text::{Attrs, AttrsList, LineHeightValue};
 
-    let families: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+    let palette = theme::current_palette();
+    let families = theme::code_font_families();
     let default = Attrs::new()
-        .family(&families)
+        .family(families)
         .font_size(theme::TEXT_BADGE)
         .weight(theme::weight_body())
         .color(theme::fg())
@@ -2646,7 +2656,9 @@ fn code_layout(text: &str, spans: &[perch_syntax::Span]) -> (String, floem::text
         if span.start < end && text.is_char_boundary(span.start) && text.is_char_boundary(end) {
             attrs.add_span(
                 span.start..end,
-                default.clone().color(theme::syntax_color(span.capture)),
+                default
+                    .clone()
+                    .color(theme::syntax_color_for(palette, span.capture)),
             );
         }
     }
@@ -2667,14 +2679,13 @@ pub(crate) fn more_row(
     let toggle: Rc<dyn Fn()> = Rc::new(toggle);
     let click = toggle.clone();
     let icon = Container::new(
-        crate::ui::widgets::icon_in(
+        crate::ui::widgets::dynamic_sidebar_glyph(
             move || {
-                let icon = if expanded.get() {
+                if expanded.get() {
                     SidebarIcon::ChevronUp
                 } else {
                     SidebarIcon::ChevronDown
-                };
-                crate::icons::sidebar_icon(icon, theme::fg_subtle())
+                }
             },
             theme::fg_subtle,
         )
@@ -3075,27 +3086,31 @@ fn event_target(
 /// The attributes of an event's text: the line's words, muted, and each
 /// run's own face over them.
 fn event_attrs(faces: &[(std::ops::Range<usize>, Face)]) -> floem::text::AttrsList {
-    use floem::text::{Attrs, AttrsList, FamilyOwned};
-    let prose: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::FONT_STACK).collect();
-    let code: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+    use floem::text::{Attrs, AttrsList};
+    let fg = theme::fg();
+    let fg_muted = theme::fg_muted();
+    let prose = theme::font_families();
+    let code = theme::code_font_families();
+    let weight_body = theme::weight_body();
+    let weight_emphasis = theme::weight_emphasis();
     let words = || {
         Attrs::new()
-            .family(&prose)
+            .family(prose)
             .font_size(theme::TEXT_META)
-            .weight(theme::weight_body())
-            .color(theme::fg_muted())
+            .weight(weight_body)
+            .color(fg_muted)
     };
     let mut list = AttrsList::new(words());
     for (range, face) in faces {
         let attrs = match face {
             Face::Muted => continue,
-            Face::Plain => words().color(theme::fg()),
-            Face::Strong => words().color(theme::fg()).weight(theme::weight_emphasis()),
+            Face::Plain => words().color(fg),
+            Face::Strong => words().color(fg).weight(weight_emphasis),
             Face::Code => Attrs::new()
-                .family(&code)
+                .family(code)
                 .font_size(theme::PROSE_CODE_FONT_SIZE)
-                .weight(theme::weight_body())
-                .color(theme::fg_muted()),
+                .weight(weight_body)
+                .color(fg_muted),
         };
         list.add_span(range.clone(), attrs);
     }
@@ -5060,19 +5075,18 @@ pub(crate) fn other_reviews(
             let toggle_thread = thread_id.clone();
             let toggle_key_thread = thread_id.clone();
             let header = Stack::horizontal((
-                crate::ui::widgets::icon_in(
+                crate::ui::widgets::dynamic_sidebar_glyph(
                     move || {
-                        let icon = if expanded.get() {
+                        if expanded.get() {
                             SidebarIcon::ChevronDown
                         } else {
                             SidebarIcon::ChevronRight
-                        };
-                        crate::icons::sidebar_icon(icon, theme::fg_subtle())
+                        }
                     },
                     theme::fg_subtle,
                 )
                 .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32)),
-                Label::derived(move || summary_label.clone()).style(|s| {
+                Label::new(summary_label).style(|s| {
                     s.font_size(theme::TEXT_BADGE)
                         .font_weight(theme::weight_emphasis())
                         .color(theme::fg_muted())

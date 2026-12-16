@@ -1,27 +1,9 @@
 use floem::peniko::Color;
-use floem::reactive::{RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
 use perch_core::config::Theme;
 
+use super::{current_palette, rgb, Appearance};
 #[cfg(test)]
-use super::pick;
-use super::{appearance, rgb, Appearance};
-
-thread_local! {
-    static THEME: RwSignal<Theme> = Scope::new().create_rw_signal(Theme::Classic);
-}
-
-pub(crate) fn current_palette() -> (Theme, Appearance) {
-    (THEME.with(|theme| theme.get()), appearance())
-}
-
-/// Restyles all views that read a palette color.
-pub fn set_theme(to: Theme) {
-    THEME.with(|theme| {
-        if theme.with_untracked(|now| *now != to) {
-            theme.set(to);
-        }
-    });
-}
+use super::dark_check;
 
 // Keep the six versions of each role together. The same table supplies both
 // the live style functions and the explicit palette used by Settings previews.
@@ -40,20 +22,15 @@ macro_rules! palettes {
 
         $(
             $(#[$doc])*
+            #[allow(dead_code)]
             pub fn $role() -> Color {
+                let (theme, appearance) = current_palette();
                 #[cfg(test)]
-                {
-                    let theme = THEME.with(|theme| theme.get());
-                    pick(
-                        colors(theme, Appearance::Light).$role,
-                        colors(theme, Appearance::Dark).$role,
-                    )
-                }
-                #[cfg(not(test))]
-                {
-                    let (theme, appearance) = current_palette();
-                    colors(theme, appearance).$role
-                }
+                dark_check::served(
+                    colors(theme, Appearance::Light).$role,
+                    colors(theme, Appearance::Dark).$role,
+                );
+                colors(theme, appearance).$role
             }
         )*
     };

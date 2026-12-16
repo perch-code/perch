@@ -102,12 +102,15 @@ fn digit_width() -> f64 {
                 return width;
             }
         }
-        use floem::text::{Attrs, AttrsList, FamilyOwned, TextLayout};
-        let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+        use floem::text::{Attrs, AttrsList, TextLayout};
         let mut layout = TextLayout::new();
         layout.set_text(
             "0123456789",
-            AttrsList::new(Attrs::new().family(&family).font_size(size)),
+            AttrsList::new(
+                Attrs::new()
+                    .family(theme::code_font_families())
+                    .font_size(size),
+            ),
             None,
         );
         let width = layout.size().width / 10.0;
@@ -165,6 +168,9 @@ pub(crate) fn column_offset(scroll_top: f64, line_height: f64) -> f64 {
     -(scroll_top.rem_euclid(line_height))
 }
 
+type ThreadMark = (String, ThreadOrigin, bool, bool);
+type ThreadMarks = Memo<std::collections::HashMap<usize, ThreadMark>>;
+
 /// The gutter of the stacked layout, over the document the editor beside
 /// it is laying out.
 pub fn diff_gutter(
@@ -175,12 +181,13 @@ pub fn diff_gutter(
     viewport: RwSignal<Rect>,
     scroll_delta: RwSignal<Vec2>,
 ) -> impl IntoView {
+    let marks: ThreadMarks = Memo::new(move |_| file.with(|file| state.thread_marks_at(file)));
     column(
         viewport,
         scroll_delta,
         doc,
         file,
-        move |file, row, entry| gutter_row(state, app, file, doc, row, entry),
+        move |file, row, entry| gutter_row(state, app, file, doc, row, entry, marks),
     )
 }
 
@@ -221,13 +228,33 @@ pub fn side_gutter(
     viewport: RwSignal<Rect>,
     scroll_delta: RwSignal<Vec2>,
 ) -> impl IntoView {
+    let anchor_side = match side {
+        Side::Base => AnchorSide::Left,
+        Side::Head => AnchorSide::Right,
+    };
+    let marks: ThreadMarks =
+        Memo::new(move |_| file.with(|file| state.thread_marks_on(file, anchor_side)));
     column(
         viewport,
         scroll_delta,
         doc,
         file,
-        move |file, row, entry| side_row(state, app, file, side, doc, row, entry),
+        move |file, row, entry| side_row(state, app, file, side, doc, row, entry, marks),
     )
+}
+
+#[derive(Clone)]
+struct GutterRow {
+    file_ptr: usize,
+    file: Arc<LoadedFile>,
+    row: usize,
+    entry: DocRow,
+}
+
+impl PartialEq for GutterRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.file_ptr == other.file_ptr && self.row == other.row && self.entry == other.entry
+    }
 }
 
 /// The rows in view, slid to the scroll, in a column `width` wide beside
@@ -246,30 +273,48 @@ fn column<V: IntoView + 'static>(
     let line_height = theme::code_line_height() as f64;
     let width = file.with_untracked(|file| width_of(file));
 
-    let visible = move || {
+    // Split vertical scroll from horizontal so sideways scrolling never wakes
+    // the gutter, and memoize visible rows so `dyn_stack` only runs when the
+    // set of visible rows actually changes rather than on every scroll pixel.
+    let vert = Memo::new(move |_| {
         let vp = viewport.get();
+        (vp.y0, vp.height())
+    });
+    let visible_range = Memo::new(move |_| {
+        let (y0, height) = vert.get();
+        let len = doc.with(|d| d.len());
+        visible_lines(y0, height, line_height, len)
+    });
+    let visible = Memo::new(move |_| {
+        let range = visible_range.get();
         let file = file.get();
+        let file_ptr = Arc::as_ptr(&file) as usize;
         // The document is read here, tracked, so one that changes under
         // the editor changes the column with it.
         doc.with(|d| {
-            visible_lines(vp.y0, vp.height(), line_height, d.len())
+            range
                 .into_iter()
-                .map(|row| (file.clone(), row, d.rows[row].clone()))
+                .filter(|&row| row < d.rows.len())
+                .map(|row| GutterRow {
+                    file_ptr,
+                    file: file.clone(),
+                    row,
+                    entry: d.rows[row].clone(),
+                })
                 .collect::<Vec<_>>()
         })
-    };
+    });
 
     let column = dyn_stack(
-        visible,
-        |(file, row, entry)| (Arc::as_ptr(file) as usize, *row, entry.clone()),
-        move |(file, index, entry)| row(file, index, entry),
+        move || visible.get(),
+        |item| (item.file_ptr, item.row, item.entry.clone()),
+        move |item| row(item.file, item.row, item.entry),
     )
     .style(move |s| {
         // The whole column slides by the sub-line remainder of the
-        // scroll. Reading the viewport here, in a style closure, is what
-        // keeps it live: style closures re-run when their signals change,
-        // whereas a value captured when a row was built does not.
-        let offset = column_offset(viewport.get().y0, line_height);
+        // scroll. Reading the vertical viewport here keeps it live while
+        // ignoring horizontal scroll.
+        let offset = column_offset(vert.with(|(y0, _)| *y0), line_height);
         s.absolute().inset_top(offset).width_full().flex_col()
     });
 
@@ -333,7 +378,7 @@ impl AnchorRow {
 /// question can be anchored on, or nothing at all.
 #[derive(Clone, Copy)]
 enum Slot {
-    Anchor(AnchorRow),
+    Anchor(AnchorRow, ThreadMarks),
     Blank,
 }
 
@@ -345,6 +390,7 @@ fn gutter_row(
     doc: RwSignal<Arc<Doc>>,
     row: usize,
     entry: DocRow,
+    marks: ThreadMarks,
 ) -> AnyView {
     let DocRow::Line { display, tint } = entry else {
         return other_row(state, app, file, doc, row, entry, true);
@@ -368,11 +414,12 @@ fn gutter_row(
         number,
         dimmed,
         change_bar_color(tint),
-        Slot::Anchor(AnchorRow::Stacked(display)),
+        Slot::Anchor(AnchorRow::Stacked(display), marks),
     )
 }
 
 /// A row of one side's gutter in a split.
+#[allow(clippy::too_many_arguments)]
 fn side_row(
     state: ReviewState,
     app: AppState,
@@ -381,6 +428,7 @@ fn side_row(
     doc: RwSignal<Arc<Doc>>,
     row: usize,
     entry: DocRow,
+    marks: ThreadMarks,
 ) -> AnyView {
     let DocRow::Line { display, tint } = entry else {
         // The divider's expanders are on the base side, at the row's left
@@ -395,15 +443,18 @@ fn side_row(
     let (number, slot) = match side {
         Side::Base => (
             Some(display + 1),
-            Slot::Anchor(AnchorRow::Base {
-                base: display,
-                removed: tint == Tint::Deleted,
-            }),
+            Slot::Anchor(
+                AnchorRow::Base {
+                    base: display,
+                    removed: tint == Tint::Deleted,
+                },
+                marks,
+            ),
         ),
         Side::Head => match file.buffer.head_line(display) {
             Some(head) => (
                 Some(head + 1),
-                Slot::Anchor(AnchorRow::Head { display, head }),
+                Slot::Anchor(AnchorRow::Head { display, head }, marks),
             ),
             None => (None, Slot::Blank),
         },
@@ -571,13 +622,13 @@ fn row_view(
     slot: Slot,
 ) -> AnyView {
     let records = match slot {
-        Slot::Anchor(anchor) if anchor.offers_plus(&file) => {
+        Slot::Anchor(anchor, _) if anchor.offers_plus(&file) => {
             Some(matches!(anchor, AnchorRow::Base { .. }))
         }
-        Slot::Anchor(_) | Slot::Blank => None,
+        Slot::Anchor(_, _) | Slot::Blank => None,
     };
     let slot_view = match slot {
-        Slot::Anchor(anchor) => anchor_slot(state, app, file, key, anchor).into_any(),
+        Slot::Anchor(anchor, marks) => anchor_slot(state, app, file, key, anchor, marks).into_any(),
         Slot::Blank => Empty::new().into_any(),
     };
 
@@ -592,7 +643,7 @@ fn row_view(
         // The number, set against the bar. The gutter is as wide as the
         // file's widest number needs, so that one sits the gap `width`
         // leaves from the slot, and every other is further off.
-        Label::derived(move || number.map(|n| n.to_string()).unwrap_or_default()).style(move |s| {
+        Label::new(number.map(|n| n.to_string()).unwrap_or_default()).style(move |s| {
             s.flex_grow(1.0_f32)
                 .min_width(0.0)
                 .selectable(false)
@@ -661,36 +712,28 @@ fn anchor_slot(
     file: Arc<LoadedFile>,
     key: usize,
     anchor: AnchorRow,
+    marks: ThreadMarks,
 ) -> impl IntoView {
     let offers_plus = anchor.offers_plus(&file);
     let base_row = matches!(anchor, AnchorRow::Base { .. });
-    let marker_file = file.clone();
     let plus_file = file;
+    let mark_line = match anchor {
+        AnchorRow::Stacked(display) => display,
+        AnchorRow::Base { base, .. } => base,
+        AnchorRow::Head { head, .. } => head,
+    };
 
-    // Memoized so streaming `comment_threads` updates or pointer moves on
-    // other lines do not rebuild every visible gutter slot.
-    let shown = Memo::new(move |_| {
-        let thread = match anchor {
-            AnchorRow::Stacked(display) => state.thread_ending_at(&marker_file, display),
-            AnchorRow::Base { base, .. } => {
-                state.thread_ending_on(&marker_file, AnchorSide::Left, base)
-            }
-            AnchorRow::Head { head, .. } => {
-                state.thread_ending_on(&marker_file, AnchorSide::Right, head)
-            }
-        }
-        .map(|t| {
-            let draft = t.messages.iter().any(|m| m.is_draft());
-            (t.id, t.origin, t.outdated, draft)
-        });
-        let hovered = offers_plus
+    // Split thread-mark lookup from pointer hover so hovering gutter rows
+    // never touches `comment_threads` or clones thread data.
+    let thread = Memo::new(move |_| marks.with(|m| m.get(&mark_line).cloned()));
+    let hovered = Memo::new(move |_| {
+        offers_plus
             && state.hovered_line.get() == Some(key)
-            && state.hovered_base.get() == base_row;
-        (thread, hovered)
+            && state.hovered_base.get() == base_row
     });
 
     dyn_container(
-        move || shown.get(),
+        move || (thread.get(), hovered.get()),
         move |(thread, hovered)| match (thread, hovered) {
             // A thread on this line and the pointer elsewhere, or on a row
             // that offers no `+`: solid in GitHub's blue when it holds a

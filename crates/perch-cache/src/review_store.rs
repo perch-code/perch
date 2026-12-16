@@ -944,22 +944,33 @@ impl Cache {
         before_number: Option<u64>,
         limit: usize,
     ) -> Result<Vec<ReviewGroup>, CacheError> {
-        let sql = format!(
-            "SELECT {GROUP_COLUMNS} FROM review_groups
-             WHERE item_id=?1 AND (?2 IS NULL OR number < ?2)
-             ORDER BY number DESC LIMIT ?3"
-        );
-        let rows = {
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mapped = stmt.query_map(
-                params![
-                    item_id,
-                    before_number.map(|value| value as i64),
-                    limit.clamp(1, 500) as i64
-                ],
-                read_group_row,
-            )?;
-            mapped.collect::<Result<Vec<_>, _>>()?
+        static SQL_ALL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {GROUP_COLUMNS} FROM review_groups
+                 WHERE item_id=?1
+                 ORDER BY number DESC LIMIT ?2"
+            )
+        });
+        static SQL_BEFORE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {GROUP_COLUMNS} FROM review_groups
+                 WHERE item_id=?1 AND number < ?2
+                 ORDER BY number DESC LIMIT ?3"
+            )
+        });
+        let limit = limit.clamp(1, 500) as i64;
+        let rows = match before_number {
+            Some(before) => {
+                let mut stmt = self.conn.prepare_cached(&SQL_BEFORE)?;
+                let mapped =
+                    stmt.query_map(params![item_id, before as i64, limit], read_group_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare_cached(&SQL_ALL)?;
+                let mapped = stmt.query_map(params![item_id, limit], read_group_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
         };
         rows.into_iter().map(group_from_row).collect()
     }
@@ -972,12 +983,14 @@ impl Cache {
         &self,
         group_id: &str,
     ) -> Result<Vec<ReviewerAttempt>, CacheError> {
-        let sql = format!(
-            "SELECT {ATTEMPT_COLUMNS} FROM reviewer_attempts
-             WHERE group_id=?1 ORDER BY backend, attempt_number, created_at, id"
-        );
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {ATTEMPT_COLUMNS} FROM reviewer_attempts
+                 WHERE group_id=?1 ORDER BY backend, attempt_number, created_at, id"
+            )
+        });
         let rows = {
-            let mut stmt = self.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare_cached(&SQL)?;
             let mapped = stmt.query_map(params![group_id], read_attempt_row)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
@@ -1566,18 +1579,31 @@ impl Cache {
         item_id: &str,
         disposition: Option<FindingDisposition>,
     ) -> Result<Vec<Finding>, CacheError> {
-        let sql = format!(
-            "SELECT {FINDING_COLUMNS} FROM review_findings
-             WHERE item_id=?1 AND (?2 IS NULL OR disposition=?2)
-             ORDER BY updated_at DESC, id"
-        );
-        let rows = {
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mapped = stmt.query_map(
-                params![item_id, disposition.map(FindingDisposition::name)],
-                read_finding_row,
-            )?;
-            mapped.collect::<Result<Vec<_>, _>>()?
+        static SQL_ALL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {FINDING_COLUMNS} FROM review_findings
+                 WHERE item_id=?1
+                 ORDER BY updated_at DESC, id"
+            )
+        });
+        static SQL_BY_DISP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {FINDING_COLUMNS} FROM review_findings
+                 WHERE item_id=?1 AND disposition=?2
+                 ORDER BY updated_at DESC, id"
+            )
+        });
+        let rows = match disposition {
+            Some(disp) => {
+                let mut stmt = self.conn.prepare_cached(&SQL_BY_DISP)?;
+                let mapped = stmt.query_map(params![item_id, disp.name()], read_finding_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare_cached(&SQL_ALL)?;
+                let mapped = stmt.query_map(params![item_id], read_finding_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
         };
         rows.into_iter().map(finding_from_row).collect()
     }
@@ -1622,16 +1648,31 @@ impl Cache {
         finding_id: &str,
         target_snapshot_id: Option<&str>,
     ) -> Result<Vec<AnchorMapping>, CacheError> {
-        let sql = format!(
-            "SELECT {MAPPING_COLUMNS} FROM review_anchor_mappings
-             WHERE finding_id=?1 AND (?2 IS NULL OR target_snapshot_id=?2)
-             ORDER BY created_at DESC, id DESC"
-        );
-        let rows = {
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mapped =
-                stmt.query_map(params![finding_id, target_snapshot_id], read_mapping_row)?;
-            mapped.collect::<Result<Vec<_>, _>>()?
+        static SQL_ALL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {MAPPING_COLUMNS} FROM review_anchor_mappings
+                 WHERE finding_id=?1
+                 ORDER BY created_at DESC, id DESC"
+            )
+        });
+        static SQL_TARGET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {MAPPING_COLUMNS} FROM review_anchor_mappings
+                 WHERE finding_id=?1 AND target_snapshot_id=?2
+                 ORDER BY created_at DESC, id DESC"
+            )
+        });
+        let rows = match target_snapshot_id {
+            Some(target) => {
+                let mut stmt = self.conn.prepare_cached(&SQL_TARGET)?;
+                let mapped = stmt.query_map(params![finding_id, target], read_mapping_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare_cached(&SQL_ALL)?;
+                let mapped = stmt.query_map(params![finding_id], read_mapping_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
         };
         rows.into_iter().map(mapping_from_row).collect()
     }
@@ -1640,12 +1681,14 @@ impl Cache {
         &self,
         finding_id: &str,
     ) -> Result<Vec<FindingAuditEntry>, CacheError> {
-        let sql = format!(
-            "SELECT {AUDIT_COLUMNS} FROM finding_audit_entries
-             WHERE finding_id=?1 ORDER BY created_at, id"
-        );
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {AUDIT_COLUMNS} FROM finding_audit_entries
+                 WHERE finding_id=?1 ORDER BY created_at, id"
+            )
+        });
         let rows = {
-            let mut stmt = self.conn.prepare(&sql)?;
+            let mut stmt = self.conn.prepare_cached(&SQL)?;
             let mapped = stmt.query_map(params![finding_id], read_audit_row)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };

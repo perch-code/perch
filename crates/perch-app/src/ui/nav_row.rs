@@ -175,18 +175,21 @@ pub fn item_glyph(state: Option<SubjectState>, muted: bool, active: Memo<bool>) 
             state.map_or_else(theme::nav_muted, icons::state_color)
         }
     };
-    let svg = move || match state {
-        Some(state) => icons::state_icon(state),
-        None => icons::sidebar_icon(SidebarIcon::Branch, color()),
-    };
     let glyph = dyn_container(
         move || active.get(),
         move |active| {
             if !active {
-                return super::widgets::icon_in(svg, color).into_any();
+                return match state {
+                    Some(state) => super::widgets::state_glyph(state, color).into_any(),
+                    None => sidebar_glyph(SidebarIcon::Branch, color).into_any(),
+                };
             }
+            let svg = match state {
+                Some(state) => icons::state_icon(state),
+                None => icons::sidebar_icon(SidebarIcon::Branch, color()),
+            };
             tip(
-                crate::review::run_view::working_glyph(svg(), color),
+                crate::review::run_view::working_glyph(svg, color),
                 "AI work in progress".to_string(),
             )
             .style(|s| s.padding(4.0).pointer_events_auto())
@@ -361,11 +364,11 @@ pub fn byline(
         ))
         .debug_name("row avatar")
         .style(|s| s.margin_right(6.0).flex_shrink(0.0_f32)),
-        Label::derived(move || place.clone()).style(muted_text),
+        Label::new(place).style(muted_text),
         if reference.is_empty() {
             Empty::new().into_any()
         } else {
-            Label::derived(move || reference.clone())
+            Label::new(reference)
                 .style(move |s| muted_text(s).margin_left(10.0))
                 .into_any()
         },
@@ -384,7 +387,7 @@ pub fn byline(
 /// Nothing when there's nothing to say.
 pub fn note(text: Option<String>, color: impl theme::Ink) -> impl IntoView {
     match text {
-        Some(text) => Label::derived(move || text.clone())
+        Some(text) => Label::new(text)
             .debug_name("row note")
             .style(move |s| {
                 s.font_size(theme::TEXT_BADGE)

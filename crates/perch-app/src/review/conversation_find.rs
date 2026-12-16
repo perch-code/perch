@@ -131,21 +131,27 @@ fn from_top(state: ReviewState, hits: &[Hit]) -> (usize, usize) {
 /// Each view looked through tinted with its matches, the one the bar is
 /// on among them, and the views no longer looked through cleared.
 fn tint(views: &[ViewId], hits: &[Hit], current: Option<usize>) {
+    let active: std::collections::HashSet<ViewId> = views.iter().copied().collect();
     LOOKED.with_borrow(|before| {
-        for view in before.iter().filter(|v| !views.contains(v)) {
+        for view in before.iter().filter(|v| !active.contains(v)) {
             linked_text::mark_found(*view, Vec::new(), None);
         }
     });
-    for &view in views {
-        let mut ranges = Vec::new();
-        let mut on = None;
-        for (i, hit) in hits.iter().enumerate().filter(|(_, h)| h.view == view) {
-            if Some(i) == current {
-                on = Some(ranges.len());
-            }
-            ranges.push(hit.start..hit.end);
+    let mut by_view: std::collections::HashMap<ViewId, (Vec<std::ops::Range<usize>>, Option<usize>)> =
+        std::collections::HashMap::new();
+    for (i, hit) in hits.iter().enumerate() {
+        let entry = by_view.entry(hit.view).or_insert_with(|| (Vec::new(), None));
+        if Some(i) == current {
+            entry.1 = Some(entry.0.len());
         }
-        linked_text::mark_found(view, ranges, on);
+        entry.0.push(hit.start..hit.end);
+    }
+    for &view in views {
+        if let Some((ranges, on)) = by_view.remove(&view) {
+            linked_text::mark_found(view, ranges, on);
+        } else {
+            linked_text::mark_found(view, Vec::new(), None);
+        }
     }
 }
 

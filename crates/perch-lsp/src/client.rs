@@ -24,7 +24,7 @@ use lsp_types::{
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::server::{ServerKind, ServerSpec, Status};
 use crate::transport::{decode, decode_result, frame, parse_header_block, Incoming};
@@ -145,7 +145,9 @@ pub struct Client {
     told: std::sync::Mutex<(mpsc::UnboundedSender<ServerEvent>, Status)>,
     /// Holds the server's file texts steady while an ask temporarily swaps
     /// in a file's base text and puts back what was there before.
-    overlay_gate: Mutex<()>,
+    /// Serializes base-side overlay swaps while allowing concurrent head-side
+    /// requests (`overlay: None`) via read locks.
+    overlay_gate: RwLock<()>,
     /// The files given to the server, by URI: the version each is at and
     /// the text it was given, which it reads in place of the disk's.
     documents: std::sync::Mutex<HashMap<String, (i32, Arc<str>)>>,
@@ -613,7 +615,7 @@ impl Client {
     /// Close every file the server was given, so it reads them from disk
     /// again: a server kept for later may outlive the text it was given.
     pub async fn close_documents(&self) {
-        let _guard = self.overlay_gate.lock().await;
+        let _guard = self.overlay_gate.write().await;
         let given: Vec<String> = self
             .documents
             .lock()
@@ -634,10 +636,11 @@ impl Client {
     where
         F: std::future::Future<Output = T>,
     {
-        let _guard = self.overlay_gate.lock().await;
         let Some(text) = overlay else {
+            let _guard = self.overlay_gate.read().await;
             return f.await;
         };
+        let _guard = self.overlay_gate.write().await;
         let previous = self.given(path);
         self.did_open(path, text).await;
         let out = f.await;
@@ -1181,45 +1184,44 @@ impl Client {
         self.encoding() == PositionEncodingKind::UTF8
     }
 
-    fn text_for_uri(
+    fn indexed_text_for_uri<'a>(
         &self,
         uri: &str,
-        cache: &mut HashMap<String, Option<Arc<str>>>,
-    ) -> Option<Arc<str>> {
-        if let Some(cached) = cache.get(uri) {
-            return cached.clone();
+        cache: &'a mut HashMap<String, Option<IndexedText>>,
+    ) -> Option<&'a IndexedText> {
+        if !cache.contains_key(uri) {
+            let text = self
+                .documents
+                .lock()
+                .ok()
+                .and_then(|docs| docs.get(uri).map(|(_, text)| text.clone()))
+                .or_else(|| {
+                    let key = uri.split('?').next().unwrap_or(uri);
+                    self.class_file_texts
+                        .lock()
+                        .ok()
+                        .and_then(|files| files.get(uri).or_else(|| files.get(key)).cloned())
+                })
+                .or_else(|| {
+                    let path = uri_to_path(uri)?;
+                    std::fs::read_to_string(path).ok().map(Arc::from)
+                });
+            cache.insert(uri.to_string(), text.map(IndexedText::new));
         }
-        let text = self
-            .documents
-            .lock()
-            .ok()
-            .and_then(|docs| docs.get(uri).map(|(_, text)| text.clone()))
-            .or_else(|| {
-                let key = uri.split('?').next().unwrap_or(uri);
-                self.class_file_texts
-                    .lock()
-                    .ok()
-                    .and_then(|files| files.get(uri).or_else(|| files.get(key)).cloned())
-            })
-            .or_else(|| {
-                let path = uri_to_path(uri)?;
-                std::fs::read_to_string(path).ok().map(Arc::from)
-            });
-        cache.insert(uri.to_string(), text.clone());
-        text
+        cache.get(uri).and_then(Option::as_ref)
     }
 
     fn convert_position_to_server(
         &self,
         uri: &str,
         pos: &mut Position,
-        cache: &mut HashMap<String, Option<Arc<str>>>,
+        cache: &mut HashMap<String, Option<IndexedText>>,
     ) {
         if self.is_utf8() {
             return;
         }
-        if let Some(text) = self.text_for_uri(uri, cache) {
-            if let Some(line) = nth_line(&text, pos.line) {
+        if let Some(indexed) = self.indexed_text_for_uri(uri, cache) {
+            if let Some(line) = indexed.line(pos.line) {
                 pos.character = utf8_col_to_encoding(line, pos.character, &self.encoding());
             }
         }
@@ -1229,13 +1231,13 @@ impl Client {
         &self,
         uri: &str,
         pos: &mut Position,
-        cache: &mut HashMap<String, Option<Arc<str>>>,
+        cache: &mut HashMap<String, Option<IndexedText>>,
     ) {
         if self.is_utf8() {
             return;
         }
-        if let Some(text) = self.text_for_uri(uri, cache) {
-            if let Some(line) = nth_line(&text, pos.line) {
+        if let Some(indexed) = self.indexed_text_for_uri(uri, cache) {
+            if let Some(line) = indexed.line(pos.line) {
                 pos.character = encoding_col_to_utf8(line, pos.character, &self.encoding());
             }
         }
@@ -1245,7 +1247,7 @@ impl Client {
         &self,
         uri: &str,
         range: &mut lsp_types::Range,
-        cache: &mut HashMap<String, Option<Arc<str>>>,
+        cache: &mut HashMap<String, Option<IndexedText>>,
     ) {
         self.convert_position_to_server(uri, &mut range.start, cache);
         self.convert_position_to_server(uri, &mut range.end, cache);
@@ -1255,7 +1257,7 @@ impl Client {
         &self,
         uri: &str,
         range: &mut lsp_types::Range,
-        cache: &mut HashMap<String, Option<Arc<str>>>,
+        cache: &mut HashMap<String, Option<IndexedText>>,
     ) {
         self.convert_position_from_server(uri, &mut range.start, cache);
         self.convert_position_from_server(uri, &mut range.end, cache);
@@ -1275,7 +1277,7 @@ impl Client {
     fn convert_call_hierarchy_item_from_server(
         &self,
         item: &mut CallHierarchyItem,
-        cache: &mut HashMap<String, Option<Arc<str>>>,
+        cache: &mut HashMap<String, Option<IndexedText>>,
     ) {
         let uri = item.uri.as_str().to_string();
         self.convert_range_from_server(&uri, &mut item.range, cache);
@@ -1285,7 +1287,7 @@ impl Client {
     fn convert_call_hierarchy_item_to_server(
         &self,
         item: &mut CallHierarchyItem,
-        cache: &mut HashMap<String, Option<Arc<str>>>,
+        cache: &mut HashMap<String, Option<IndexedText>>,
     ) {
         let uri = item.uri.as_str().to_string();
         self.convert_range_to_server(&uri, &mut item.range, cache);
@@ -1472,6 +1474,37 @@ fn convert_columns_from_disk(
     updates
 }
 
+/// Pre-indexed file text for O(1) line lookups when translating UTF-16/UTF-32
+/// LSP coordinates across many diagnostics, symbols, or references.
+struct IndexedText {
+    text: Arc<str>,
+    line_starts: Vec<usize>,
+}
+
+impl IndexedText {
+    fn new(text: Arc<str>) -> Self {
+        let mut line_starts = Vec::with_capacity((text.len() / 32).max(2));
+        line_starts.push(0);
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        Self { text, line_starts }
+    }
+
+    fn line(&self, line: u32) -> Option<&str> {
+        let idx = line as usize;
+        let &start = self.line_starts.get(idx)?;
+        let end = self
+            .line_starts
+            .get(idx + 1)
+            .map_or(self.text.len(), |&next| next - 1);
+        let slice = &self.text[start..end];
+        Some(slice.strip_suffix('\r').unwrap_or(slice))
+    }
+}
+
 fn nth_line(text: &str, line: u32) -> Option<&str> {
     text.split('\n')
         .nth(line as usize)
@@ -1552,7 +1585,7 @@ async fn read_loop(
         );
         Some(reason.to_string())
     };
-    let mut reader = BufReader::new(stdout);
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     let mut headers = Vec::new();
     let mut reported = Reported {
         // rust-analyzer says how it is with its server status; the others
@@ -1563,19 +1596,21 @@ async fn read_loop(
 
     loop {
         headers.clear();
-        // Headers end at a blank line. Read byte-wise: the body that follows
-        // is binary-length delimited, so the reader must not over-consume.
+        // Headers end at a blank line (`\r\n`). Reading line-by-line via
+        // `read_until(b'\n')` avoids per-byte async loop overhead while never
+        // over-consuming into the binary-length body that follows.
         loop {
-            let mut byte = [0u8; 1];
-            match reader.read_exact(&mut byte).await {
-                Ok(_) => headers.push(byte[0]),
+            let before = headers.len();
+            match reader.read_until(b'\n', &mut headers).await {
+                Ok(0) => return None,
+                Ok(_) => {}
                 Err(_) => return None,
-            }
-            if headers.ends_with(b"\r\n\r\n") {
-                break;
             }
             if headers.len() > 8192 {
                 return unframed("it sent headers with no end");
+            }
+            if &headers[before..] == b"\r\n" {
+                break;
             }
         }
 

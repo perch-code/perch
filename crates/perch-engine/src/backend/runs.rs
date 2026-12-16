@@ -1016,9 +1016,9 @@ impl RunManager {
     ) -> Option<RunRecord> {
         let cache = self.inner.cache.as_ref()?;
         let guard = cache.lock().ok()?;
-        let run = guard.load_run(id).ok().flatten()?;
-        if run.status.is_terminal() || !run.status.can_transition_to(status) {
-            return Some(run);
+        let current_status = guard.load_run_status(id).ok().flatten()?;
+        if current_status.is_terminal() || !current_status.can_transition_to(status) {
+            return guard.load_run(id).ok().flatten();
         }
         let event = if status.is_terminal() {
             RunEvent::Terminated {
@@ -1102,29 +1102,19 @@ fn owner_exists(cache: &perch_cache::Cache, owner: &RunOwner) -> Result<bool, St
             thread_id,
             request_id,
         } => {
-            if cache
-                .load_item(item_id)
+            if !cache
+                .item_is_unarchived(item_id)
                 .map_err(|error| error.to_string())?
-                .is_none_or(|item| item.is_archived())
             {
                 return Ok(false);
             }
-            Ok(cache
-                .load_comment_threads(item_id)
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|thread| thread.id == *thread_id)
-                .is_some_and(|thread| {
-                    thread
-                        .messages
-                        .iter()
-                        .any(|message| message.id == *request_id)
-                }))
+            cache
+                .comment_message_exists(item_id, thread_id, request_id)
+                .map_err(|error| error.to_string())
         }
-        RunOwner::Review { item_id, .. } => Ok(cache
-            .load_item(item_id)
-            .map_err(|error| error.to_string())?
-            .is_some_and(|item| !item.is_archived())),
+        RunOwner::Review { item_id, .. } => cache
+            .item_is_unarchived(item_id)
+            .map_err(|error| error.to_string()),
         RunOwner::Unavailable { .. } => Ok(false),
     }
 }

@@ -238,11 +238,9 @@ fn char_len(text: &str) -> usize {
 /// Strictly ordered ranking tuple for a single matched field (name or
 /// description): exact match first, higher fuzzy score, tighter span,
 /// earlier match start, and shorter text.
-fn match_rank(
-    exact: bool,
-    score: &Score,
-    text_len: usize,
-) -> (bool, Reverse<u32>, usize, usize, usize) {
+type MatchRank = (bool, Reverse<u32>, usize, usize, usize);
+
+fn match_rank(exact: bool, score: &Score, text_len: usize) -> MatchRank {
     let (span, start) = match (score.name.first(), score.name.last()) {
         (Some(first), Some(last)) => (last.end - first.start, first.start),
         _ => (usize::MAX, usize::MAX),
@@ -265,6 +263,16 @@ fn matches<'a>(
         .map(Prepared::new)
         .filter(|w| !w.is_empty())
         .collect();
+    let format_description = |path: &str, symbol: &SymbolInfo| {
+        let place = match section {
+            Section::Document => format!(":{}", symbol.start.line + 1),
+            _ => format!("{}:{}", path, symbol.start.line + 1),
+        };
+        match symbol.container.as_deref().filter(|s| !s.is_empty()) {
+            Some(parent) => format!("{parent} · {place}"),
+            None => place,
+        }
+    };
     let mut matcher = Matcher::default();
     let mut hits: Vec<_> = symbols
         .filter_map(|(path, symbol)| {
@@ -274,44 +282,43 @@ fn matches<'a>(
                 matcher.score(&symbol.name, "", &symbol.name, &name, true)?
             };
             let name_exact = !name.is_empty() && name_score.score == PATH_SCORE;
-            let place = match section {
-                Section::Document => format!(":{}", symbol.start.line + 1),
-                _ => format!("{}:{}", path, symbol.start.line + 1),
-            };
-            let description = match symbol.container.as_deref().filter(|s| !s.is_empty()) {
-                Some(parent) => format!("{parent} · {place}"),
-                None => place,
-            };
-            let mut detail_score = Score::default();
-            let mut detail_exact = false;
-            for word in &context_words {
-                let in_desc = matcher.score(&description, "", &description, word, true);
-                let in_name = matcher.score(&symbol.name, "", &symbol.name, word, true);
-                match (in_desc, in_name) {
-                    (Some(desc), Some(sym)) if sym.score > desc.score => {
-                        name_score.score = name_score.score.saturating_add(sym.score);
-                        name_score.name.extend(sym.name);
-                    }
-                    (Some(desc), _) => {
-                        if context_words.len() == 1 && desc.score == PATH_SCORE {
-                            detail_exact = true;
+            let (description, detail_score, detail_exact) = if context_words.is_empty() {
+                (None, Score::default(), false)
+            } else {
+                let description = format_description(path, symbol);
+                let mut detail_score = Score::default();
+                let mut detail_exact = false;
+                for word in &context_words {
+                    let in_desc = matcher.score(&description, "", &description, word, true);
+                    let in_name = matcher.score(&symbol.name, "", &symbol.name, word, true);
+                    match (in_desc, in_name) {
+                        (Some(desc), Some(sym)) if sym.score > desc.score => {
+                            name_score.score = name_score.score.saturating_add(sym.score);
+                            name_score.name.extend(sym.name);
                         }
-                        detail_score.score = detail_score.score.saturating_add(desc.score);
-                        detail_score.name.extend(desc.name);
+                        (Some(desc), _) => {
+                            if context_words.len() == 1 && desc.score == PATH_SCORE {
+                                detail_exact = true;
+                            }
+                            detail_score.score = detail_score.score.saturating_add(desc.score);
+                            detail_score.name.extend(desc.name);
+                        }
+                        (None, Some(sym)) => {
+                            name_score.score = name_score.score.saturating_add(sym.score);
+                            name_score.name.extend(sym.name);
+                        }
+                        (None, None) => return None,
                     }
-                    (None, Some(sym)) => {
-                        name_score.score = name_score.score.saturating_add(sym.score);
-                        name_score.name.extend(sym.name);
-                    }
-                    (None, None) => return None,
                 }
-            }
-            if !context_words.is_empty() {
                 name_score.name = merged(name_score.name);
                 detail_score.name = merged(detail_score.name);
-            }
+                (Some(description), detail_score, detail_exact)
+            };
             let name_rank = match_rank(name_exact, &name_score, char_len(&symbol.name));
-            let detail_rank = match_rank(detail_exact, &detail_score, char_len(&description));
+            let detail_rank = match description.as_deref() {
+                Some(desc) => match_rank(detail_exact, &detail_score, char_len(desc)),
+                None => match_rank(false, &detail_score, 0),
+            };
             Some((
                 kind(symbol.kind, path),
                 name_rank,
@@ -325,9 +332,26 @@ fn matches<'a>(
         })
         .collect();
     let unfiltered = name.is_empty() && context_words.is_empty();
-    // An unfiltered document reads from top to bottom. A workspace can
-    // receive replies in any order, so ties there also use path and position.
-    hits.sort_by(|a, b| {
+    let cmp_hit = |a: &(
+        &'static str,
+        MatchRank,
+        MatchRank,
+        &str,
+        &SymbolInfo,
+        Option<String>,
+        Vec<std::ops::Range<usize>>,
+        Vec<std::ops::Range<usize>>,
+    ),
+                   b: &(
+        &'static str,
+        MatchRank,
+        MatchRank,
+        &str,
+        &SymbolInfo,
+        Option<String>,
+        Vec<std::ops::Range<usize>>,
+        Vec<std::ops::Range<usize>>,
+    )| {
         if grouped && a.0 != b.0 {
             return a.0.cmp(b.0);
         }
@@ -349,10 +373,14 @@ fn matches<'a>(
             .then_with(|| a.4.name.cmp(&b.4.name))
             .then_with(|| a.3.cmp(b.3))
             .then_with(|| a.4.start.cmp(&b.4.start))
-    });
-    if section == Section::Workspace {
+    };
+    // An unfiltered document reads from top to bottom. A workspace can
+    // receive replies in any order, so ties there also use path and position.
+    if section == Section::Workspace && hits.len() > MAX_PICKS {
+        hits.select_nth_unstable_by(MAX_PICKS - 1, cmp_hit);
         hits.truncate(MAX_PICKS);
     }
+    hits.sort_by(cmp_hit);
     if hits.is_empty() {
         return Results::note(match section {
             Section::Workspace if name.is_empty() => "Type a symbol name to search the workspace",
@@ -364,6 +392,7 @@ fn matches<'a>(
         .into_iter()
         .map(
             |(kind, _, _, path, symbol, description, name_matches, directory_matches)| {
+                let description = description.unwrap_or_else(|| format_description(path, symbol));
                 Pick::Symbol {
                     hit: Hit {
                         path: path.into(),

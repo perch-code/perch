@@ -4,9 +4,25 @@
 //! a colour is the caller's job, so this crate carries no theme and no UI
 //! dependency.
 
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 use tree_sitter_highlight::{Highlight, HighlightConfiguration, HighlightEvent, Highlighter};
+
+thread_local! {
+    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+}
+
+fn with_highlighter<R>(f: impl FnOnce(&mut Highlighter) -> R) -> R {
+    HIGHLIGHTER.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut fallback = Highlighter::new();
+            f(&mut fallback)
+        }
+    })
+}
 
 mod scopes;
 pub use scopes::{Scope, ScopeTree};
@@ -68,7 +84,7 @@ pub struct Span {
     pub capture: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Language {
     Rust,
     Json,
@@ -94,26 +110,53 @@ impl Language {
             return Some(Language::Java);
         }
         let name = path.rsplit('/').next().unwrap_or(path);
-        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-
-        match ext.as_deref() {
-            Some("rs") => Some(Language::Rust),
-            Some("json") => Some(Language::Json),
-            Some("md" | "markdown") => Some(Language::Markdown),
-            Some("toml") => Some(Language::Toml),
-            Some("yaml" | "yml") => Some(Language::Yaml),
-            Some("go") => Some(Language::Go),
-            Some("js" | "mjs" | "cjs" | "jsx") => Some(Language::JavaScript),
-            Some("ts" | "mts" | "cts") => Some(Language::TypeScript),
-            Some("tsx") => Some(Language::Tsx),
-            Some("java") => Some(Language::Java),
-            Some("py" | "pyi" | "pyw") => Some(Language::Python),
-            Some("clj" | "cljs" | "cljc" | "cljd" | "edn" | "bb") => Some(Language::Clojure),
-            // Files whose name carries the type rather than an extension.
-            _ => match name {
-                "Cargo.lock" => Some(Language::Toml),
-                _ => None,
-            },
+        if let Some((_, ext)) = name.rsplit_once('.') {
+            if ext.eq_ignore_ascii_case("rs") {
+                return Some(Language::Rust);
+            } else if ext.eq_ignore_ascii_case("json") {
+                return Some(Language::Json);
+            } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+                return Some(Language::Markdown);
+            } else if ext.eq_ignore_ascii_case("toml") {
+                return Some(Language::Toml);
+            } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+                return Some(Language::Yaml);
+            } else if ext.eq_ignore_ascii_case("go") {
+                return Some(Language::Go);
+            } else if ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("mjs")
+                || ext.eq_ignore_ascii_case("cjs")
+                || ext.eq_ignore_ascii_case("jsx")
+            {
+                return Some(Language::JavaScript);
+            } else if ext.eq_ignore_ascii_case("ts")
+                || ext.eq_ignore_ascii_case("mts")
+                || ext.eq_ignore_ascii_case("cts")
+            {
+                return Some(Language::TypeScript);
+            } else if ext.eq_ignore_ascii_case("tsx") {
+                return Some(Language::Tsx);
+            } else if ext.eq_ignore_ascii_case("java") {
+                return Some(Language::Java);
+            } else if ext.eq_ignore_ascii_case("py")
+                || ext.eq_ignore_ascii_case("pyi")
+                || ext.eq_ignore_ascii_case("pyw")
+            {
+                return Some(Language::Python);
+            } else if ext.eq_ignore_ascii_case("clj")
+                || ext.eq_ignore_ascii_case("cljs")
+                || ext.eq_ignore_ascii_case("cljc")
+                || ext.eq_ignore_ascii_case("cljd")
+                || ext.eq_ignore_ascii_case("edn")
+                || ext.eq_ignore_ascii_case("bb")
+            {
+                return Some(Language::Clojure);
+            }
+        }
+        // Files whose name carries the type rather than an extension.
+        match name {
+            "Cargo.lock" => Some(Language::Toml),
+            _ => None,
         }
     }
 
@@ -136,20 +179,46 @@ impl Language {
 
     /// The grammar a fenced block's language names, as GitHub reads it.
     pub fn from_fence(lang: &str) -> Option<Self> {
-        match lang.to_ascii_lowercase().as_str() {
-            "rust" | "rs" => Some(Language::Rust),
-            "json" => Some(Language::Json),
-            "markdown" | "md" => Some(Language::Markdown),
-            "toml" => Some(Language::Toml),
-            "yaml" | "yml" => Some(Language::Yaml),
-            "go" | "golang" => Some(Language::Go),
-            "javascript" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::JavaScript),
-            "typescript" | "ts" | "mts" | "cts" => Some(Language::TypeScript),
-            "tsx" => Some(Language::Tsx),
-            "java" => Some(Language::Java),
-            "python" | "py" => Some(Language::Python),
-            "clojure" | "clj" | "cljs" | "cljc" | "edn" => Some(Language::Clojure),
-            _ => None,
+        if lang.eq_ignore_ascii_case("rust") || lang.eq_ignore_ascii_case("rs") {
+            Some(Language::Rust)
+        } else if lang.eq_ignore_ascii_case("json") {
+            Some(Language::Json)
+        } else if lang.eq_ignore_ascii_case("markdown") || lang.eq_ignore_ascii_case("md") {
+            Some(Language::Markdown)
+        } else if lang.eq_ignore_ascii_case("toml") {
+            Some(Language::Toml)
+        } else if lang.eq_ignore_ascii_case("yaml") || lang.eq_ignore_ascii_case("yml") {
+            Some(Language::Yaml)
+        } else if lang.eq_ignore_ascii_case("go") || lang.eq_ignore_ascii_case("golang") {
+            Some(Language::Go)
+        } else if lang.eq_ignore_ascii_case("javascript")
+            || lang.eq_ignore_ascii_case("js")
+            || lang.eq_ignore_ascii_case("jsx")
+            || lang.eq_ignore_ascii_case("mjs")
+            || lang.eq_ignore_ascii_case("cjs")
+        {
+            Some(Language::JavaScript)
+        } else if lang.eq_ignore_ascii_case("typescript")
+            || lang.eq_ignore_ascii_case("ts")
+            || lang.eq_ignore_ascii_case("mts")
+            || lang.eq_ignore_ascii_case("cts")
+        {
+            Some(Language::TypeScript)
+        } else if lang.eq_ignore_ascii_case("tsx") {
+            Some(Language::Tsx)
+        } else if lang.eq_ignore_ascii_case("java") {
+            Some(Language::Java)
+        } else if lang.eq_ignore_ascii_case("python") || lang.eq_ignore_ascii_case("py") {
+            Some(Language::Python)
+        } else if lang.eq_ignore_ascii_case("clojure")
+            || lang.eq_ignore_ascii_case("clj")
+            || lang.eq_ignore_ascii_case("cljs")
+            || lang.eq_ignore_ascii_case("cljc")
+            || lang.eq_ignore_ascii_case("edn")
+        {
+            Some(Language::Clojure)
+        } else {
+            None
         }
     }
 
@@ -195,7 +264,7 @@ impl Language {
                 tree_sitter_rust::LANGUAGE,
                 "rust",
                 tree_sitter_rust::HIGHLIGHTS_QUERY,
-                tree_sitter_rust::INJECTIONS_QUERY,
+                "",
                 ""
             ),
             Language::Json => grammar!(
@@ -243,7 +312,7 @@ impl Language {
                 tree_sitter_javascript::LANGUAGE,
                 "javascript",
                 &JAVASCRIPT_HIGHLIGHTS,
-                tree_sitter_javascript::INJECTIONS_QUERY,
+                "",
                 tree_sitter_javascript::LOCALS_QUERY
             ),
             Language::TypeScript => grammar!(
@@ -251,7 +320,7 @@ impl Language {
                 tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
                 "typescript",
                 &TYPESCRIPT_HIGHLIGHTS,
-                tree_sitter_javascript::INJECTIONS_QUERY,
+                "",
                 &TYPESCRIPT_LOCALS
             ),
             Language::Tsx => grammar!(
@@ -259,7 +328,7 @@ impl Language {
                 tree_sitter_typescript::LANGUAGE_TSX,
                 "tsx",
                 &TSX_HIGHLIGHTS,
-                tree_sitter_javascript::INJECTIONS_QUERY,
+                "",
                 &TYPESCRIPT_LOCALS
             ),
             Language::Java => grammar!(
@@ -332,7 +401,7 @@ fn markdown_inline() -> Option<&'static HighlightConfiguration> {
                 tree_sitter_md::INLINE_LANGUAGE.into(),
                 "markdown_inline",
                 tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
-                tree_sitter_md::INJECTION_QUERY_INLINE,
+                "",
                 "",
             )
             .map_err(|e| tracing::warn!(error = %e, "markdown inline grammar failed to load"))
@@ -352,52 +421,53 @@ pub fn highlight(language: Language, source: &str) -> Vec<Span> {
         return Vec::new();
     };
 
-    let mut highlighter = Highlighter::new();
-    // Markdown's emphasis, code spans and links live in a second grammar
-    // the block grammar injects; everything else injects nothing.
-    let events = match highlighter.highlight(config, source.as_bytes(), None, None, |name| {
-        if name == "markdown_inline" {
-            markdown_inline()
-        } else {
-            None
-        }
-    }) {
-        Ok(events) => events,
-        Err(e) => {
-            tracing::warn!(language = language.name(), error = %e, "highlight failed");
-            return Vec::new();
-        }
-    };
-
-    let mut spans = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-
-    for event in events {
-        match event {
-            Ok(HighlightEvent::HighlightStart(Highlight(index))) => stack.push(index),
-            Ok(HighlightEvent::HighlightEnd) => {
-                stack.pop();
+    with_highlighter(|highlighter| {
+        // Markdown's emphasis, code spans and links live in a second grammar
+        // the block grammar injects; everything else injects nothing.
+        let events = match highlighter.highlight(config, source.as_bytes(), None, None, |name| {
+            if name == "markdown_inline" {
+                markdown_inline()
+            } else {
+                None
             }
-            Ok(HighlightEvent::Source { start, end }) => {
-                // The innermost capture wins, which is what a theme expects.
-                if let Some(&capture) = stack.last() {
-                    if start < end {
-                        spans.push(Span {
-                            start,
-                            end,
-                            capture,
-                        });
+        }) {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::warn!(language = language.name(), error = %e, "highlight failed");
+                return Vec::new();
+            }
+        };
+
+        let mut spans = Vec::with_capacity(source.len() / 8);
+        let mut stack: Vec<usize> = Vec::with_capacity(8);
+
+        for event in events {
+            match event {
+                Ok(HighlightEvent::HighlightStart(Highlight(index))) => stack.push(index),
+                Ok(HighlightEvent::HighlightEnd) => {
+                    stack.pop();
+                }
+                Ok(HighlightEvent::Source { start, end }) => {
+                    // The innermost capture wins, which is what a theme expects.
+                    if let Some(&capture) = stack.last() {
+                        if start < end {
+                            spans.push(Span {
+                                start,
+                                end,
+                                capture,
+                            });
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "highlight event error");
-                break;
+                Err(e) => {
+                    tracing::warn!(error = %e, "highlight event error");
+                    break;
+                }
             }
         }
-    }
 
-    spans
+        spans
+    })
 }
 
 /// Markdown, with inline styles.
@@ -407,38 +477,87 @@ pub fn highlight(language: Language, source: &str) -> Vec<Span> {
 /// the inline grammar is run over the text directly and its spans dropped
 /// inside fenced code. For a question in a text box, that is the whole job.
 pub fn highlight_markdown(source: &str) -> Vec<Span> {
-    let mut spans = highlight(Language::Markdown, source);
+    let mut spans = with_highlighter(|highlighter| {
+        let Some(config) = Language::Markdown.config() else {
+            return Vec::new();
+        };
+        let events = match highlighter.highlight(config, source.as_bytes(), None, None, |name| {
+            if name == "markdown_inline" {
+                markdown_inline()
+            } else {
+                None
+            }
+        }) {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::warn!(language = "Markdown", error = %e, "highlight failed");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::with_capacity(source.len() / 8);
+        let mut stack: Vec<usize> = Vec::with_capacity(8);
+        for event in events {
+            match event {
+                Ok(HighlightEvent::HighlightStart(Highlight(index))) => stack.push(index),
+                Ok(HighlightEvent::HighlightEnd) => {
+                    stack.pop();
+                }
+                Ok(HighlightEvent::Source { start, end }) => {
+                    if let Some(&capture) = stack.last() {
+                        if start < end {
+                            out.push(Span {
+                                start,
+                                end,
+                                capture,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "highlight event error");
+                    break;
+                }
+            }
+        }
+        out
+    });
 
     let Some(inline) = markdown_inline() else {
         return spans;
     };
     let fences = fenced_ranges(source);
-    let mut highlighter = Highlighter::new();
-    let events = match highlighter.highlight(inline, source.as_bytes(), None, None, |_| None) {
-        Ok(events) => events,
-        Err(_) => return spans,
-    };
-    let mut stack: Vec<usize> = Vec::new();
-    for event in events.flatten() {
-        match event {
-            HighlightEvent::HighlightStart(Highlight(index)) => stack.push(index),
-            HighlightEvent::HighlightEnd => {
-                stack.pop();
-            }
-            HighlightEvent::Source { start, end } => {
-                if let Some(&capture) = stack.last() {
-                    let in_fence = fences.iter().any(|f| f.contains(&start));
-                    if start < end && !in_fence {
-                        spans.push(Span {
-                            start,
-                            end,
-                            capture,
-                        });
+    with_highlighter(|highlighter| {
+        let events = match highlighter.highlight(inline, source.as_bytes(), None, None, |_| None) {
+            Ok(events) => events,
+            Err(_) => return,
+        };
+        let mut stack: Vec<usize> = Vec::with_capacity(8);
+        let mut fence_idx = 0usize;
+        for event in events.flatten() {
+            match event {
+                HighlightEvent::HighlightStart(Highlight(index)) => stack.push(index),
+                HighlightEvent::HighlightEnd => {
+                    stack.pop();
+                }
+                HighlightEvent::Source { start, end } => {
+                    if let Some(&capture) = stack.last() {
+                        while fence_idx < fences.len() && fences[fence_idx].end <= start {
+                            fence_idx += 1;
+                        }
+                        let in_fence =
+                            fence_idx < fences.len() && fences[fence_idx].contains(&start);
+                        if start < end && !in_fence {
+                            spans.push(Span {
+                                start,
+                                end,
+                                capture,
+                            });
+                        }
                     }
                 }
             }
         }
-    }
+    });
     spans.sort_by_key(|s| (s.start, s.end));
     spans
 }
@@ -465,80 +584,182 @@ fn fenced_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
 
 /// Spans grouped per line, with byte offsets relative to the line start.
 ///
-/// The editor styles one line at a time, so doing the split once here keeps
-/// the per-line path free of searching.
+/// Stored in a flat compressed-sparse-row (CSR) layout behind an `Arc`, so
+/// constructing it performs a handful of contiguous allocations rather than
+/// one `Vec` per line, and cloning is an O(1) refcount bump.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LineSpans {
-    lines: Vec<Vec<Span>>,
+    inner: Option<Arc<LineSpansInner>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct LineSpansInner {
+    spans: Vec<Span>,
+    /// Start index in `spans` for each line, plus trailing sentinel `spans.len()`.
+    offsets: Vec<u32>,
 }
 
 impl LineSpans {
     pub fn new(source: &str, spans: &[Span]) -> Self {
+        let bytes = source.as_bytes();
         // Byte offset where each line starts.
-        let mut starts = vec![0usize];
-        for (i, b) in source.bytes().enumerate() {
+        let mut starts = Vec::with_capacity((bytes.len() / 32).max(2));
+        starts.push(0usize);
+        for (i, &b) in bytes.iter().enumerate() {
             if b == b'\n' {
                 starts.push(i + 1);
             }
         }
-        let line_count = source.lines().count().max(1);
-        let mut lines = vec![Vec::new(); line_count];
+        let line_count = if bytes.is_empty() {
+            1
+        } else if bytes.last() == Some(&b'\n') {
+            (starts.len() - 1).max(1)
+        } else {
+            starts.len()
+        };
 
-        for span in spans {
-            // The line this span begins on.
-            let line = match starts.binary_search(&span.start) {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
+        if spans.is_empty() {
+            return Self {
+                inner: Some(Arc::new(LineSpansInner {
+                    spans: Vec::new(),
+                    offsets: vec![0u32; line_count + 1],
+                })),
             };
+        }
+
+        // Helper: find line index of `pos` using a monotonic cursor when possible.
+        let find_line = |pos: usize, cursor: &mut usize| -> usize {
+            let mut c = *cursor;
+            if c < starts.len() && pos >= starts[c] {
+                while c + 1 < starts.len() && starts[c + 1] <= pos {
+                    c += 1;
+                }
+                *cursor = c;
+                c
+            } else {
+                let line = match starts.binary_search(&pos) {
+                    Ok(i) => i,
+                    Err(i) => i.saturating_sub(1),
+                };
+                *cursor = line;
+                line
+            }
+        };
+
+        let line_end_for = |line: usize| -> usize {
+            let line_start = starts[line];
+            let next_start = starts.get(line + 1).copied();
+            let mut line_end = next_start
+                .unwrap_or(bytes.len() + 1)
+                .saturating_sub(1)
+                .min(bytes.len());
+            if next_start.is_some() && line_end > line_start && bytes[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
+            line_end
+        };
+
+        // Pass 1: count pieces per line into CSR offsets.
+        let mut offsets = vec![0u32; line_count + 1];
+        let mut cursor = 0usize;
+        for span in spans {
+            let line = find_line(span.start, &mut cursor);
             if line >= line_count {
                 continue;
             }
-
-            // A span crossing a newline is cut at each boundary so every
-            // piece is addressable in its own line's coordinates.
             let mut current_line = line;
             let mut start = span.start;
             while start < span.end && current_line < line_count {
-                let line_start = starts[current_line];
-                let next_start = starts.get(current_line + 1).copied();
-                let mut line_end = next_start
-                    .unwrap_or(source.len() + 1)
-                    .saturating_sub(1)
-                    .min(source.len());
-                if next_start.is_some()
-                    && line_end > line_start
-                    && source.as_bytes()[line_end - 1] == b'\r'
-                {
-                    line_end -= 1;
+                let line_end = line_end_for(current_line);
+                if span.end.min(line_end) > start {
+                    offsets[current_line + 1] += 1;
                 }
-
-                let piece_end = span.end.min(line_end);
-                if piece_end > start {
-                    lines[current_line].push(Span {
-                        start: start - line_start,
-                        end: piece_end - line_start,
-                        capture: span.capture,
-                    });
-                }
-
                 current_line += 1;
                 start = starts.get(current_line).copied().unwrap_or(span.end);
             }
         }
 
-        Self { lines }
+        // Prefix sum to get starting offsets per line.
+        let mut total = 0u32;
+        for slot in &mut offsets {
+            total += *slot;
+            *slot = total;
+        }
+        let total_spans = total as usize;
+        if total_spans == 0 {
+            return Self {
+                inner: Some(Arc::new(LineSpansInner {
+                    spans: Vec::new(),
+                    offsets,
+                })),
+            };
+        }
+
+        // Pass 2: scatter pieces into the flat buffer, preserving per-line order.
+        let mut packed = vec![
+            Span {
+                start: 0,
+                end: 0,
+                capture: 0,
+            };
+            total_spans
+        ];
+        let mut write_pos = offsets[..line_count].to_vec();
+        cursor = 0;
+        for span in spans {
+            let line = find_line(span.start, &mut cursor);
+            if line >= line_count {
+                continue;
+            }
+            let mut current_line = line;
+            let mut start = span.start;
+            while start < span.end && current_line < line_count {
+                let line_start = starts[current_line];
+                let line_end = line_end_for(current_line);
+                let piece_end = span.end.min(line_end);
+                if piece_end > start {
+                    let dst = write_pos[current_line] as usize;
+                    packed[dst] = Span {
+                        start: start - line_start,
+                        end: piece_end - line_start,
+                        capture: span.capture,
+                    };
+                    write_pos[current_line] += 1;
+                }
+                current_line += 1;
+                start = starts.get(current_line).copied().unwrap_or(span.end);
+            }
+        }
+
+        Self {
+            inner: Some(Arc::new(LineSpansInner {
+                spans: packed,
+                offsets,
+            })),
+        }
     }
 
     pub fn line(&self, line: usize) -> &[Span] {
-        self.lines.get(line).map(|v| v.as_slice()).unwrap_or(&[])
+        let Some(inner) = self.inner.as_deref() else {
+            return &[];
+        };
+        if line + 1 < inner.offsets.len() {
+            let start = inner.offsets[line] as usize;
+            let end = inner.offsets[line + 1] as usize;
+            &inner.spans[start..end]
+        } else {
+            &[]
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.lines.len()
+        self.inner
+            .as_deref()
+            .map_or(0, |inner| inner.offsets.len().saturating_sub(1))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.len() == 0
     }
 }
 

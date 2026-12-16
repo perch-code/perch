@@ -3,10 +3,144 @@
 //! Colour is baked into each string at build time, which avoids depending on
 //! how `currentColor` resolves inside floem's SVG view.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
 use floem::peniko::Color;
+use floem_renderer::usvg;
 use perch_core::{ForgeKind, SubjectState};
 
 use crate::theme;
+
+/// A pre-parsed vector icon and stable renderer cache key.
+///
+/// Every icon is single-colour and drawn through Floem's `OverrideColorSvg` /
+/// alpha-mask path using the view's `TextColor` (or `SvgColor`), so parsing
+/// each glyph once with opaque black and sharing the parsed `usvg::Tree` +
+/// cache key across every instance and colour produces bit-for-bit identical
+/// output while eliminating repeated XML parsing, SHA-256 hashing, and
+/// duplicate GPU atlas masks.
+pub(crate) struct CachedSvg {
+    pub tree: usvg::Tree,
+    pub hash: [u8; 8],
+    pub width: f32,
+    pub height: f32,
+}
+
+impl CachedSvg {
+    fn parse(markup: &str, key_tag: u8, key_hash: u64) -> Option<Arc<Self>> {
+        let tree = usvg::Tree::from_str(markup, &usvg::Options::default()).ok()?;
+        let size = tree.size();
+        let mut hasher = DefaultHasher::new();
+        b"perch-icon-svg".hash(&mut hasher);
+        key_tag.hash(&mut hasher);
+        key_hash.hash(&mut hasher);
+        Some(Arc::new(Self {
+            tree,
+            hash: hasher.finish().to_be_bytes(),
+            width: size.width(),
+            height: size.height(),
+        }))
+    }
+}
+
+thread_local! {
+    static SIDEBAR_SVG_CACHE: RefCell<HashMap<SidebarIcon, Arc<CachedSvg>>> =
+        RefCell::new(HashMap::new());
+    static STATE_SVG_CACHE: RefCell<[Option<Arc<CachedSvg>>; 7]> =
+        const { RefCell::new([const { None }; 7]) };
+    static AGENT_LOGO_SVG_CACHE: RefCell<HashMap<perch_agent::Backend, Arc<CachedSvg>>> =
+        RefCell::new(HashMap::new());
+    static RAW_SVG_CACHE: RefCell<HashMap<String, Option<Arc<CachedSvg>>>> =
+        RefCell::new(HashMap::new());
+}
+
+const RAW_SVG_CACHE_LIMIT: usize = 512;
+
+fn state_index(state: SubjectState) -> usize {
+    match state {
+        SubjectState::IssueOpen => 0,
+        SubjectState::IssueClosed => 1,
+        SubjectState::IssueNotPlanned => 2,
+        SubjectState::PrOpen => 3,
+        SubjectState::PrDraft => 4,
+        SubjectState::PrMerged => 5,
+        SubjectState::PrClosed => 6,
+    }
+}
+
+pub(crate) fn cached_sidebar_svg(name: SidebarIcon) -> Arc<CachedSvg> {
+    SIDEBAR_SVG_CACHE.with(|cache| {
+        if let Some(svg) = cache.borrow().get(&name) {
+            return Arc::clone(svg);
+        }
+        let markup = sidebar_icon(name, Color::BLACK);
+        let mut h = DefaultHasher::new();
+        name.hash(&mut h);
+        let svg = CachedSvg::parse(&markup, 1, h.finish())
+            .expect("sidebar icon SVG must parse");
+        cache.borrow_mut().insert(name, Arc::clone(&svg));
+        svg
+    })
+}
+
+pub(crate) fn cached_state_svg(state: SubjectState) -> Arc<CachedSvg> {
+    // PrOpen and PrDraft share identical geometry; keep their own slots so
+    // state_index stays direct and zero-alloc.
+    let idx = state_index(state);
+    STATE_SVG_CACHE.with(|cache| {
+        if let Some(svg) = &cache.borrow()[idx] {
+            return Arc::clone(svg);
+        }
+        let markup = state_icon_with_hex(state, "#000000");
+        let svg = CachedSvg::parse(&markup, 2, idx as u64)
+            .expect("state icon SVG must parse");
+        cache.borrow_mut()[idx] = Some(Arc::clone(&svg));
+        svg
+    })
+}
+
+pub(crate) fn cached_agent_logo_svg(backend: perch_agent::Backend) -> Option<Arc<CachedSvg>> {
+    if !has_agent_logo(backend) {
+        return None;
+    }
+    AGENT_LOGO_SVG_CACHE.with(|cache| {
+        if let Some(svg) = cache.borrow().get(&backend) {
+            return Some(Arc::clone(svg));
+        }
+        let markup = agent_logo(backend, Color::BLACK)?;
+        let mut h = DefaultHasher::new();
+        backend.hash(&mut h);
+        let svg = CachedSvg::parse(&markup, 3, h.finish())?;
+        cache.borrow_mut().insert(backend, Arc::clone(&svg));
+        Some(svg)
+    })
+}
+
+pub(crate) fn cached_agent_avatar_svg(backend: Option<perch_agent::Backend>) -> Arc<CachedSvg> {
+    backend
+        .and_then(cached_agent_logo_svg)
+        .unwrap_or_else(|| cached_sidebar_svg(SidebarIcon::Agents))
+}
+
+pub(crate) fn cached_svg_from_str(markup: &str) -> Option<Arc<CachedSvg>> {
+    RAW_SVG_CACHE.with(|cache| {
+        if let Some(entry) = cache.borrow().get(markup) {
+            return entry.clone();
+        }
+        let mut h = DefaultHasher::new();
+        markup.hash(&mut h);
+        let parsed = CachedSvg::parse(markup, 4, h.finish());
+        let mut map = cache.borrow_mut();
+        if map.len() >= RAW_SVG_CACHE_LIMIT {
+            map.clear();
+        }
+        map.insert(markup.to_owned(), parsed.clone());
+        parsed
+    })
+}
 
 /// Wrap a fragment in a 16x16 SVG envelope.
 /// Every icon is drawn in a single colour.
@@ -83,8 +217,12 @@ pub fn state_color(state: SubjectState) -> Color {
 /// Icon for a resolved issue or pull request state.
 pub fn state_icon(state: SubjectState) -> String {
     let c = hex(state_color(state));
+    state_icon_with_hex(state, &c)
+}
+
+fn state_icon_with_hex(state: SubjectState, c: &str) -> String {
     let body = match state {
-        SubjectState::IssueOpen => issue_body(&c),
+        SubjectState::IssueOpen => issue_body(c),
         SubjectState::IssueClosed => format!(
             r#"<circle cx="8" cy="8" r="6.3" fill="none" stroke="{c}" stroke-width="1.2"/>
                <path d="M5.1 8.2 L7.1 10.2 L11 5.9" fill="none" stroke="{c}"
@@ -94,7 +232,7 @@ pub fn state_icon(state: SubjectState) -> String {
             r#"<circle cx="8" cy="8" r="6.3" fill="none" stroke="{c}" stroke-width="1.2"/>
                <path d="M3.9 12.1 L12.1 3.9" stroke="{c}" stroke-width="1.2" stroke-linecap="round"/>"#
         ),
-        SubjectState::PrOpen | SubjectState::PrDraft => pull_request_body(&c),
+        SubjectState::PrOpen | SubjectState::PrDraft => pull_request_body(c),
         SubjectState::PrMerged => format!(
             r#"<circle cx="4.5" cy="3.4" r="1.9" fill="none" stroke="{c}" stroke-width="1.2"/>
                <circle cx="4.5" cy="12.6" r="1.9" fill="none" stroke="{c}" stroke-width="1.2"/>
@@ -733,7 +871,7 @@ fn expander_dots(c: &str, top: f64) -> String {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarIcon {
     Bookmark,
     Check,

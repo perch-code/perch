@@ -3,9 +3,11 @@
 //! Each palette has light and dark variants. GitHub states, links, and
 //! most syntax colors keep their familiar meaning across themes.
 
+use std::sync::LazyLock;
+
 use floem::peniko::Color;
 use floem::reactive::{RwSignal, Scope, SignalGet, SignalUpdate, SignalWith};
-use floem::text::{FontWeight, FONT_CONTEXT};
+use floem::text::{FamilyOwned, FontWeight, FONT_CONTEXT};
 use fontique::{FallbackKey, FamilyId, FontInfoOverride, Script};
 use perch_core::config::Theme;
 
@@ -20,16 +22,31 @@ pub enum Appearance {
 }
 
 thread_local! {
-    /// The appearance every colour is picked by. Its own scope, so no
-    /// view's going takes it with it.
-    static APPEARANCE: RwSignal<Appearance> = Scope::new().create_rw_signal(Appearance::Light);
+    /// The theme and appearance every colour is picked by, combined into one
+    /// signal so palette reads track a single reactive dependency. Its own
+    /// scope, so no view's going takes it with it.
+    static PALETTE: RwSignal<(Theme, Appearance)> =
+        Scope::new().create_rw_signal((Theme::Classic, Appearance::Light));
+}
+
+pub(crate) fn current_palette() -> (Theme, Appearance) {
+    PALETTE.with(|p| p.get())
+}
+
+/// Restyles all views that read a palette color.
+pub fn set_theme(to: Theme) {
+    PALETTE.with(|p| {
+        if p.with_untracked(|now| now.0 != to) {
+            p.update(|now| now.0 = to);
+        }
+    });
 }
 
 /// The appearance the colours are in, tracked: a style or an effect that
 /// reads a colour runs again when the appearance changes, so a view that
 /// names its colours in its style restyles itself.
 pub fn appearance() -> Appearance {
-    APPEARANCE.with(|a| a.get())
+    PALETTE.with(|p| p.get().1)
 }
 
 thread_local! {
@@ -126,9 +143,9 @@ fn system_now() -> Option<Appearance> {
 /// Switches every colour, from the window's theme. A no-op when nothing
 /// changes, since every style that read a colour would run again.
 pub fn set_appearance(to: Appearance) {
-    APPEARANCE.with(|a| {
-        if a.with_untracked(|now| *now != to) {
-            a.set(to);
+    PALETTE.with(|p| {
+        if p.with_untracked(|now| now.1 != to) {
+            p.update(|now| now.1 = to);
         }
     });
 }
@@ -345,18 +362,14 @@ pub fn panel_shadow() -> Color {
     pick(rgba(0x000000, 0x30), rgba(0x000000, 0x80))
 }
 
-/// Avatar placeholders, cycled by name so a row is stable between launches.
-pub fn avatar_tints() -> [Color; 6] {
-    [
-        (0xddf4ff, 0x1c2b3a),
-        (0xddffe6, 0x1b3324),
-        (0xfae7ff, 0x2e2238),
-        (0xffefdb, 0x3a2a1a),
-        (0xffe3e3, 0x3a2020),
-        (0xe7ebff, 0x23263d),
-    ]
-    .map(|(light, dark)| pick(rgb(light), rgb(dark)))
-}
+const AVATAR_TINT_PAIRS: [(u32, u32); 6] = [
+    (0xddf4ff, 0x1c2b3a),
+    (0xddffe6, 0x1b3324),
+    (0xfae7ff, 0x2e2238),
+    (0xffefdb, 0x3a2a1a),
+    (0xffe3e3, 0x3a2020),
+    (0xe7ebff, 0x23263d),
+];
 
 /// Type scale, in whole pixels, as Codex's desktop window sets it: a 14px
 /// base for a row's title, the prose and a summary's rows; a step down
@@ -403,12 +416,26 @@ pub fn weight_strong() -> FontWeight {
     FontWeight::SEMI_BOLD
 }
 
+static FONT_FAMILIES: LazyLock<Vec<FamilyOwned>> =
+    LazyLock::new(|| FamilyOwned::parse_list(FONT_STACK).collect());
+static CODE_FONT_FAMILIES_PARSED: LazyLock<Vec<FamilyOwned>> =
+    LazyLock::new(|| FamilyOwned::parse_list(CODE_FONT_STACK).collect());
+
+/// Pre-parsed `FONT_STACK` families so callers avoid re-parsing on every layout.
+pub fn font_families() -> &'static [FamilyOwned] {
+    &FONT_FAMILIES
+}
+
+/// Pre-parsed `CODE_FONT_STACK` families so callers avoid re-parsing on every layout.
+pub fn code_font_families() -> &'static [FamilyOwned] {
+    &CODE_FONT_FAMILIES_PARSED
+}
+
 /// How wide `text` is in the body font at `size`.
 pub fn text_width(text: &str, size: f32) -> f64 {
-    use floem::text::{Attrs, AttrsList, FamilyOwned, TextLayout};
+    use floem::text::{Attrs, AttrsList, TextLayout};
 
-    let family: Vec<FamilyOwned> = FamilyOwned::parse_list(FONT_STACK).collect();
-    let attrs = AttrsList::new(Attrs::new().font_size(size).family(&family));
+    let attrs = AttrsList::new(Attrs::new().font_size(size).family(font_families()));
     TextLayout::new_with_text(text, attrs, None).size().width
 }
 
@@ -496,8 +523,8 @@ pub const FONT_STACK: &str = "system-ui";
 /// A stable tint for a login, so the same person keeps the same placeholder.
 pub fn tint_for(seed: &str) -> Color {
     let sum: u32 = seed.bytes().map(u32::from).sum();
-    let tints = avatar_tints();
-    tints[(sum as usize) % tints.len()]
+    let (light, dark) = AVATAR_TINT_PAIRS[(sum as usize) % AVATAR_TINT_PAIRS.len()];
+    pick(rgb(light), rgb(dark))
 }
 
 // ---------------------------------------------------------------------------
@@ -526,75 +553,70 @@ pub fn status_renamed() -> Color {
     pick(rgb(0x8250df), rgb(0xab7df8))
 }
 
-fn syntax_keyword() -> Color {
-    pick(rgb(0xcf222e), rgb(0xff7b72))
-}
-pub fn syntax_string() -> Color {
-    pick(rgb(0x0a3069), rgb(0xa5d6ff))
-}
-fn syntax_comment() -> Color {
-    pick(rgb(0x6e7781), rgb(0x8b949e))
-}
-fn syntax_function() -> Color {
-    pick(rgb(0x8250df), rgb(0xd2a8ff))
-}
-fn syntax_type() -> Color {
-    pick(rgb(0x953800), rgb(0xffa657))
-}
-fn syntax_number() -> Color {
-    pick(rgb(0x0550ae), rgb(0x79c0ff))
-}
-fn syntax_variable() -> Color {
-    syntax_default()
-}
-fn syntax_punct() -> Color {
-    pick(rgb(0x57606a), rgb(0xb1bac4))
-}
-fn syntax_tag() -> Color {
-    pick(rgb(0x116329), rgb(0x7ee787))
-}
-
-/// Colour for a capture index from `perch_syntax::CAPTURES`.
-pub fn syntax_color(capture: usize) -> Color {
-    // The order here mirrors CAPTURES exactly.
-    const COLORS: &[fn() -> Color] = &[
-        syntax_function, // attribute
-        syntax_comment,  // comment
-        syntax_number,   // constant
-        syntax_number,   // constant.builtin
-        syntax_type,     // constructor
-        syntax_string,   // escape
-        syntax_function, // function
-        syntax_function, // function.builtin
-        syntax_function, // function.macro
-        syntax_function, // function.method
-        syntax_keyword,  // keyword
-        syntax_type,     // label
-        syntax_number,   // number
-        syntax_keyword,  // operator
-        syntax_variable, // property
-        syntax_punct,    // punctuation
-        syntax_punct,    // punctuation.bracket
-        syntax_punct,    // punctuation.delimiter
-        syntax_string,   // string
-        syntax_string,   // string.special
-        syntax_tag,      // tag
-        syntax_type,     // type
-        syntax_type,     // type.builtin
-        syntax_variable, // variable
-        syntax_keyword,  // variable.builtin
-        syntax_variable, // variable.parameter
-        syntax_punct,    // punctuation.special
-        syntax_default,  // text.emphasis
-        syntax_string,   // text.literal
-        accent,          // text.reference
-        syntax_default,  // text.strong
-        syntax_default,  // text.title
-        accent,          // text.uri
-    ];
-    COLORS
-        .get(capture)
-        .map_or_else(syntax_default, |color| color())
+/// Colour for a capture index from `perch_syntax::CAPTURES`, computed from a
+/// pre-fetched `(Theme, Appearance)` palette without touching reactive signals
+/// per token.
+pub fn syntax_color_for(palette: (Theme, Appearance), capture: usize) -> Color {
+    let (theme, appearance) = palette;
+    let pick_fixed = |light: Color, dark: Color| -> Color {
+        #[cfg(test)]
+        dark_check::served(light, dark);
+        match appearance {
+            Appearance::Light => light,
+            Appearance::Dark => dark,
+        }
+    };
+    let palette_colors = colors(theme, appearance);
+    #[cfg(test)]
+    let _record = |role: fn(&Palette) -> Color| {
+        dark_check::served(
+            role(colors(theme, Appearance::Light)),
+            role(colors(theme, Appearance::Dark)),
+        );
+        role(palette_colors)
+    };
+    let default_fg = {
+        #[cfg(test)]
+        {
+            _record(|p| p.syntax_default)
+        }
+        #[cfg(not(test))]
+        {
+            palette_colors.syntax_default
+        }
+    };
+    let accent_fg = {
+        #[cfg(test)]
+        {
+            _record(|p| p.accent)
+        }
+        #[cfg(not(test))]
+        {
+            palette_colors.accent
+        }
+    };
+    match capture {
+        // attribute, function, function.builtin, function.macro, function.method
+        0 | 6 | 7 | 8 | 9 => pick_fixed(rgb(0x8250df), rgb(0xd2a8ff)),
+        // comment
+        1 => pick_fixed(rgb(0x6e7781), rgb(0x8b949e)),
+        // constant, constant.builtin, number
+        2 | 3 | 12 => pick_fixed(rgb(0x0550ae), rgb(0x79c0ff)),
+        // constructor, label, type, type.builtin
+        4 | 11 | 21 | 22 => pick_fixed(rgb(0x953800), rgb(0xffa657)),
+        // escape, string, string.special, text.literal
+        5 | 18 | 19 | 28 => pick_fixed(rgb(0x0a3069), rgb(0xa5d6ff)),
+        // keyword, operator, variable.builtin
+        10 | 13 | 24 => pick_fixed(rgb(0xcf222e), rgb(0xff7b72)),
+        // punctuation, punctuation.bracket, punctuation.delimiter, punctuation.special
+        15 | 16 | 17 | 26 => pick_fixed(rgb(0x57606a), rgb(0xb1bac4)),
+        // tag
+        20 => pick_fixed(rgb(0x116329), rgb(0x7ee787)),
+        // text.reference, text.uri
+        29 | 32 => accent_fg,
+        // property, variable, variable.parameter, text.emphasis, text.strong, text.title, fallback
+        _ => default_fg,
+    }
 }
 
 /// `[display]` from config.toml, set once at startup before any window.

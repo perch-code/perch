@@ -13,7 +13,7 @@ use floem::event::EventPropagation;
 use floem::prelude::*;
 use floem::reactive::{Memo, SignalGet, SignalUpdate, SignalWith};
 use floem::style::{CursorStyle, LengthAuto};
-use floem::views::{dyn_container, dyn_stack, Container, Decorators, Empty, Label, Stack};
+use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack};
 use perch_cache::WorkGrantRecord;
 use perch_core::{CheckState, Checks, Item, ItemKind, ItemSubject, MentionableUser, SubjectState};
 
@@ -524,11 +524,8 @@ fn non_open_state(state: ReviewState) -> impl IntoView {
         move || badge.get(),
         move |subject| match subject {
             Some(subject) => Stack::horizontal((
-                floem::views::svg(move || icons::state_icon(subject)).style(move |s| {
-                    s.size(13.0, 13.0)
-                        .color(icons::state_color(subject))
-                        .flex_shrink(0.0_f32)
-                }),
+                crate::ui::widgets::state_glyph(subject, move || icons::state_color(subject))
+                    .style(|s| s.size(13.0, 13.0).flex_shrink(0.0_f32)),
                 Label::derived(move || state_word(subject, state.presentation()).to_string())
                     .style(move |s| {
                         s.font_size(theme::TEXT_META)
@@ -1605,8 +1602,8 @@ fn as_of_view(
                         .style(|s| s.size(13.0, 13.0))
                         .into_any()
                 } else {
-                    svg(move || icons::sidebar_icon(SidebarIcon::Refresh, theme::fg_subtle()))
-                        .style(|s| s.size(13.0, 13.0).color(theme::fg_subtle()))
+                    sidebar_glyph(SidebarIcon::Refresh, theme::fg_subtle)
+                        .style(|s| s.size(13.0, 13.0))
                         .into_any()
                 }
             },
@@ -2013,9 +2010,8 @@ fn state_pill(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                 let changes = may.0 || may.1;
                 let color = move || icons::state_color(subject);
                 let pill = Stack::horizontal((
-                    floem::views::svg(move || icons::state_icon(subject)).style(move |s| {
+                    crate::ui::widgets::state_glyph(subject, color).style(|s| {
                         s.size(14.0, 14.0)
-                            .color(color())
                             .flex_shrink(0.0_f32)
                             .margin_right(theme::PROPERTY_GLYPH_GAP)
                             .pointer_events_none()
@@ -3590,44 +3586,40 @@ fn reviewers_view(
     app: AppState,
     reviewers: Vec<(String, String, Option<String>)>,
 ) -> impl IntoView {
-    dyn_stack(
-        move || reviewers.clone(),
-        |(login, ..)| login.clone(),
-        move |(login, url, verdict)| {
-            let seed = login.clone();
-            Stack::horizontal((
-                avatar(app, move || url.clone(), theme::SUMMARY_AVATAR, seed)
-                    .style(|s| s.margin_right(5.0)),
-                name_label(
-                    move || Name::Login(login.clone()),
-                    |s| s.font_size(theme::TEXT_BADGE).color(theme::fg_muted()),
-                ),
-                match verdict {
-                    Some(state) => {
-                        let review = perch_core::Review {
-                            viewer_can_update: false,
-                            remote_id: None,
-                            handle: None,
-                            reactions: Default::default(),
-                            id: 0,
-                            user: String::new(),
-                            user_avatar_url: String::new(),
-                            body: String::new(),
-                            state,
-                            submitted_at: None,
-                            html_url: String::new(),
-                        };
-                        let (icon, color) = verdict_glyph(&review);
-                        sidebar_glyph(icon, color)
-                            .style(|s| s.size(12.0, 12.0).margin_left(4.0))
-                            .into_any()
-                    }
-                    None => Empty::new().into_any(),
-                },
-            ))
-            .style(|s| s.items_center())
-        },
-    )
+    Stack::horizontal_from_iter(reviewers.into_iter().map(move |(login, url, verdict)| {
+        let seed = login.clone();
+        Stack::horizontal((
+            avatar(app, move || url.clone(), theme::SUMMARY_AVATAR, seed)
+                .style(|s| s.margin_right(5.0)),
+            name_label(
+                move || Name::Login(login.clone()),
+                |s| s.font_size(theme::TEXT_BADGE).color(theme::fg_muted()),
+            ),
+            match verdict {
+                Some(state) => {
+                    let review = perch_core::Review {
+                        viewer_can_update: false,
+                        remote_id: None,
+                        handle: None,
+                        reactions: Default::default(),
+                        id: 0,
+                        user: String::new(),
+                        user_avatar_url: String::new(),
+                        body: String::new(),
+                        state,
+                        submitted_at: None,
+                        html_url: String::new(),
+                    };
+                    let (icon, color) = verdict_glyph(&review);
+                    sidebar_glyph(icon, color)
+                        .style(|s| s.size(12.0, 12.0).margin_left(4.0))
+                        .into_any()
+                }
+                None => Empty::new().into_any(),
+            },
+        ))
+        .style(|s| s.items_center())
+    }))
     .style(|s| {
         s.items_center()
             .flex_wrap(floem::taffy::FlexWrap::Wrap)
@@ -3896,39 +3888,35 @@ fn assignees(
     logins: Vec<String>,
     assignable: Memo<Option<Arc<Vec<MentionableUser>>>>,
 ) -> impl IntoView {
-    dyn_stack(
-        move || logins.clone(),
-        |l| l.clone(),
-        move |login| {
-            let seed = login.clone();
-            let face = login.clone();
-            let url = move || {
-                // Read untracked there; a comment's face may come later.
-                state.discussion.track();
-                state.issue_comments.track();
-                Some(avatar_url_for(state, &face))
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| {
-                        assignable.with(|users| {
-                            users
-                                .as_ref()?
-                                .iter()
-                                .find(|u| u.login == face)
-                                .map(|u| u.avatar_url.clone())
-                        })
+    Stack::horizontal_from_iter(logins.into_iter().map(move |login| {
+        let seed = login.clone();
+        let face = login.clone();
+        let url = move || {
+            // Read untracked there; a comment's face may come later.
+            state.discussion.track();
+            state.issue_comments.track();
+            Some(avatar_url_for(state, &face))
+                .filter(|u| !u.is_empty())
+                .or_else(|| {
+                    assignable.with(|users| {
+                        users
+                            .as_ref()?
+                            .iter()
+                            .find(|u| u.login == face)
+                            .map(|u| u.avatar_url.clone())
                     })
-                    .unwrap_or_default()
-            };
-            Stack::horizontal((
-                avatar(app, url, theme::SUMMARY_AVATAR, seed).style(|s| s.margin_right(5.0)),
-                name_label(
-                    move || Name::Login(login.clone()),
-                    |s| s.font_size(theme::TEXT_BADGE).color(theme::fg_muted()),
-                ),
-            ))
-            .style(|s| s.items_center())
-        },
-    )
+                })
+                .unwrap_or_default()
+        };
+        Stack::horizontal((
+            avatar(app, url, theme::SUMMARY_AVATAR, seed).style(|s| s.margin_right(5.0)),
+            name_label(
+                move || Name::Login(login.clone()),
+                |s| s.font_size(theme::TEXT_BADGE).color(theme::fg_muted()),
+            ),
+        ))
+        .style(|s| s.items_center())
+    }))
     .style(|s| {
         s.items_center()
             .flex_wrap(floem::taffy::FlexWrap::Wrap)
@@ -4023,7 +4011,7 @@ fn assign_menu(
 }
 
 fn milestone(name: String) -> impl IntoView {
-    Label::derived(move || name.clone()).style(|s| {
+    Label::new(name).style(|s| {
         s.font_size(theme::TEXT_BADGE)
             .color(theme::fg_muted())
             .text_ellipsis()
@@ -4032,11 +4020,11 @@ fn milestone(name: String) -> impl IntoView {
 }
 
 /// A row of chips, one per item.
-fn chips<T: Clone + std::hash::Hash + Eq + 'static, V: IntoView + 'static>(
+fn chips<T: 'static, V: IntoView + 'static>(
     items: Vec<T>,
     chip: impl Fn(T) -> V + 'static,
 ) -> impl IntoView {
-    dyn_stack(move || items.clone(), |i| i.clone(), chip).style(|s| {
+    Stack::horizontal_from_iter(items.into_iter().map(chip)).style(|s| {
         s.items_center()
             .flex_wrap(floem::taffy::FlexWrap::Wrap)
             .gap(4.0)
@@ -4052,7 +4040,7 @@ fn chip(
 ) -> impl IntoView {
     let clicks = on_click.is_some();
     Container::new(
-        Label::derived(move || text.clone())
+        Label::new(text)
             .style(move |s| badge_text(s, ink()).text_ellipsis().max_width(200.0)),
     )
     .on_event_stop(el::Click, move |_, _| {

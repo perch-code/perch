@@ -500,6 +500,18 @@ pub fn slice_lines(
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
+    slice_line_refs(&all, line, end_line, max_lines)
+}
+
+/// Slice a compact window of lines from already-split line references around
+/// `line..=end_line` (1-based), returning
+/// `(start_line, focus_start, focus_end, lines, total_lines)`.
+pub fn slice_line_refs(
+    all: &[&str],
+    line: Option<usize>,
+    end_line: Option<usize>,
+    max_lines: usize,
+) -> (usize, Option<usize>, Option<usize>, Vec<String>, usize) {
     // Ignore a lone trailing empty line from a final newline.
     let total = if all.len() > 1 && all.last() == Some(&"") {
         all.len() - 1

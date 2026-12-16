@@ -18,7 +18,7 @@ use crate::{
 };
 
 const AWARD_QUERY: &str =
-    "awardEmoji(first:1) { nodes { name user { username } } pageInfo { hasNextPage } }";
+    "awardEmoji(first:50) { nodes { name user { username } } pageInfo { hasNextPage } }";
 
 /// A field a GraphQL request needs that this GitLab's schema lacks. GitLab
 /// answers one as an ordinary query error, and only the caller that asked

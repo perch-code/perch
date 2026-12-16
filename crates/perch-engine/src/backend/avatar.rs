@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use image::{imageops, ImageFormat};
@@ -26,6 +27,39 @@ use image::{imageops, ImageFormat};
 /// cut, a decode and an encode, is most of what that costs: some
 /// milliseconds a face in a debug build.
 static CUT: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> = LazyLock::new(Default::default);
+
+/// Faces already read from disk and cut, keyed by `(disk_path, is_app_avatar)`,
+/// so repeated item broadcasts avoid re-reading avatar files from disk or
+/// contending on the SQLite cache mutex.
+static DISK_CUT: LazyLock<Mutex<HashMap<(PathBuf, bool), Vec<u8>>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn load_drawn_in(dir: &Path, key: &str, is_app_avatar: bool) -> Option<Vec<u8>> {
+    let path = perch_cache::avatar_path_in(dir, key);
+    let cache_key = (path.clone(), is_app_avatar);
+    if let Some(hit) = DISK_CUT.lock().ok().and_then(|m| m.get(&cache_key).cloned()) {
+        return Some(hit);
+    }
+    let raw = std::fs::read(&path).ok()?;
+    let cut = drawn(raw, is_app_avatar);
+    if let Ok(mut memo) = DISK_CUT.lock() {
+        if memo.len() >= 1024 {
+            memo.clear();
+        }
+        memo.insert(cache_key, cut.clone());
+    }
+    Some(cut)
+}
+
+pub(crate) fn remember_drawn_in(dir: &Path, key: &str, is_app_avatar: bool, cut: &[u8]) {
+    let path = perch_cache::avatar_path_in(dir, key);
+    if let Ok(mut memo) = DISK_CUT.lock() {
+        if memo.len() >= 1024 {
+            memo.clear();
+        }
+        memo.insert((path, is_app_avatar), cut.to_vec());
+    }
+}
 
 /// How round an app's face is, as a share of its side: GitHub's 4px on
 /// a 16px bot. The window rounds what it draws of one by it too.

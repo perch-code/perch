@@ -33,6 +33,60 @@ pub fn reactable_ids(discussion: &Discussion) -> Vec<String> {
         .collect()
 }
 
+/// Apply fetched reactions and permissions to every matching node in a single
+/// O(N) pass instead of scanning the entire discussion once per node ID.
+pub fn apply_all<T>(
+    discussion: &mut Discussion,
+    by_id: &std::collections::HashMap<String, T>,
+    mut apply: impl FnMut(&T, &mut Reactions, &mut bool, Option<&mut bool>),
+) {
+    if by_id.is_empty() {
+        return;
+    }
+    if let Some(id) = discussion.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(node) = by_id.get(id) {
+            apply(
+                node,
+                &mut discussion.reactions,
+                &mut discussion.viewer_can_update,
+                None,
+            );
+        }
+    }
+    for c in &mut discussion.comments {
+        if let Some(id) = c.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(node) = by_id.get(id) {
+                apply(
+                    node,
+                    &mut c.reactions,
+                    &mut c.viewer_can_update,
+                    Some(&mut c.viewer_can_delete),
+                );
+            }
+        }
+    }
+    for r in &mut discussion.reviews {
+        if let Some(id) = r.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(node) = by_id.get(id) {
+                apply(node, &mut r.reactions, &mut r.viewer_can_update, None);
+            }
+        }
+    }
+    for c in &mut discussion.review_comments {
+        if let Some(id) = c.handle.as_ref().map(|h| h.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(node) = by_id.get(id) {
+                apply(
+                    node,
+                    &mut c.reactions,
+                    &mut c.viewer_can_update,
+                    Some(&mut c.viewer_can_delete),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 /// Put the reactions read for a node on whatever here has that node id.
 /// Whether anything did. An empty id names nothing, not the entries an
 /// older build kept without one.
@@ -40,6 +94,8 @@ pub fn set_reactions(discussion: &mut Discussion, node_id: &str, reactions: &Rea
     each_node(discussion, node_id, |n| *n.reactions = reactions.clone())
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 /// Mark whether the reader may delete the comment with this node id, in
 /// the conversation or on a line. An empty id names nothing.
 pub fn set_deletable(discussion: &mut Discussion, node_id: &str, deletable: bool) {
@@ -50,6 +106,7 @@ pub fn set_deletable(discussion: &mut Discussion, node_id: &str, deletable: bool
     });
 }
 
+#[cfg(test)]
 /// Mark whether the reader may edit what has this node id: the
 /// description, a comment in the conversation or on a line, or a review's
 /// summary. An empty id names nothing.
@@ -57,18 +114,22 @@ pub fn set_updatable(discussion: &mut Discussion, node_id: &str, updatable: bool
     each_node(discussion, node_id, |n| *n.viewer_can_update = updatable);
 }
 
+#[cfg(test)]
 /// What a read changes on one node of a discussion, borrowed.
 struct NodeMut<'a> {
     reactions: &'a mut Reactions,
     viewer_can_update: &'a mut bool,
     /// `None` for the description and a review, which are never deleted.
+    #[allow(dead_code)]
     viewer_can_delete: Option<&'a mut bool>,
 }
 
+#[cfg(test)]
 fn is_node(handle: &Option<RemoteHandle>, node_id: &str) -> bool {
     handle.as_ref().is_some_and(|h| h.as_str() == node_id)
 }
 
+#[cfg(test)]
 /// Run `f` on everything here whose handle is this node id.
 fn each_node(discussion: &mut Discussion, node_id: &str, mut f: impl FnMut(NodeMut<'_>)) -> bool {
     if node_id.is_empty() {

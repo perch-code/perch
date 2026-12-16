@@ -417,14 +417,24 @@ impl Git {
         let mut command = self.command(cwd, args);
         // Respect per-clone and global SSH identities before forcing batch
         // mode. The config query is local and carries no account credentials.
+        // Skip `ls-remote --get-url`, which only queries local config.
+        let needs_ssh_config = {
+            let mut has_net_cmd = false;
+            let mut is_get_url = false;
+            for arg in command.as_std().get_args() {
+                match arg.to_str() {
+                    Some("push" | "fetch" | "clone" | "ls-remote") => has_net_cmd = true,
+                    Some("--get-url") => is_get_url = true,
+                    _ => {}
+                }
+            }
+            has_net_cmd && !is_get_url
+        };
         if !self.endpoint.as_ref().is_some_and(|e| e.is_http())
             && std::env::var("GIT_SSH_COMMAND")
                 .ok()
                 .is_none_or(|cmd| cmd.trim().is_empty())
-            && command
-                .as_std()
-                .get_args()
-                .any(|arg| matches!(arg.to_str(), Some("push" | "fetch" | "clone" | "ls-remote")))
+            && needs_ssh_config
         {
             let lookup = Git::plain().command(cwd, ["config", "--get", "core.sshCommand"]);
             if let Ok(bytes) = stdout(lookup, Duration::from_secs(5)).await {
@@ -567,22 +577,26 @@ impl BlobReader {
                 .and_then(|size| size.trim_end().parse::<usize>().ok())
                 .filter(|size| *size <= max_bytes)
             else {
-                // Drop the process without reading an oversized or non-blob
-                // body. The next blob gets a fresh stream.
-                return Ok(None);
+                // `missing` and `ambiguous` responses have no body bytes, so
+                // the batch stream remains cleanly synchronized and reusable.
+                // Oversized or non-blob records drop the child instead of
+                // draining their body.
+                let keep_stream =
+                    header.ends_with(" missing\n") || header.ends_with(" ambiguous\n");
+                return Ok((None, keep_stream));
             };
             let mut bytes = vec![0; size];
             stdout.read_exact(&mut bytes).await?;
             if stdout.read_u8().await? != b'\n' {
                 return Err(std::io::Error::other("invalid git cat-file record"));
             }
-            Ok(Some(bytes))
+            Ok((Some(bytes), true))
         };
-        let result = tokio::time::timeout(Duration::from_secs(30), read)
+        let (result, keep_stream) = tokio::time::timeout(Duration::from_secs(30), read)
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(|e| Error::Io(e.to_string()))?;
-        if result.is_some() {
+        if keep_stream {
             self.process = Some((child, stdout));
         }
         Ok(result)

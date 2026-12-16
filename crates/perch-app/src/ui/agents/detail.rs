@@ -719,15 +719,21 @@ fn result_section(
 ) -> impl IntoView {
     let events_id = id.clone();
     let page_state_id = id.clone();
+    let snapshot = Memo::new(move |_| {
+        let run = current_run(state, &id, &initial);
+        let events = current_events(state, &events_id);
+        let has_more = state.agent_run_events_page_state(&page_state_id).has_more;
+        let (result, incomplete) = response_text(&run, &events, has_more);
+        let error = (!matches!(run.status, AgentRunStatus::Completed))
+            .then(|| run.terminal_display())
+            .flatten();
+        (result, incomplete, run.repository, error, run.status)
+    });
     dyn_container(
-        move || {
-            (
-                current_run(state, &id, &initial),
-                current_events(state, &events_id),
-                state.agent_run_events_page_state(&page_state_id).has_more,
-            )
+        move || snapshot.get(),
+        move |(result, incomplete, repository, error, status)| {
+            result_content(state, result, incomplete, repository, error, status).into_any()
         },
-        move |(run, events, has_more)| result_content(state, run, events, has_more).into_any(),
     )
 }
 
@@ -788,25 +794,21 @@ fn response_text(
 
 fn result_content(
     app: AppState,
-    run: AgentRunSummary,
-    events: Arc<Vec<RunEventRecord>>,
-    has_more: bool,
+    result: String,
+    incomplete: Option<&'static str>,
+    repository: String,
+    error: Option<String>,
+    status: AgentRunStatus,
 ) -> impl IntoView {
-    let (result, incomplete) = response_text(&run, &events, has_more);
-    let repository = run.repository.clone();
-    let error = (!matches!(run.status, AgentRunStatus::Completed))
-        .then(|| run.terminal_display())
-        .flatten();
-    let outcome_color = status_color(run.status);
+    let outcome_color = status_color(status);
     let result_is_empty = result.trim().is_empty();
-    let status = run.status;
     let hidden = error.is_none() && result_is_empty && incomplete.is_none();
     let content = match (
         error.filter(|_| status != AgentRunStatus::Completed),
         result_is_empty,
     ) {
         (Some(error), false) => Stack::vertical((
-            Container::new(Label::derived(move || error.clone()).style(move |s| {
+            Container::new(Label::new(error).style(move |s| {
                 s.font_size(theme::TEXT_BODY)
                     .color(outcome_color())
                     .line_height(theme::PROSE_LINE_HEIGHT)
@@ -826,7 +828,7 @@ fn result_content(
         .style(|s| s.flex_col().width_full().gap(12.0))
         .into_any(),
         (Some(error), true) => {
-            Container::new(Label::derived(move || error.clone()).style(move |s| {
+            Container::new(Label::new(error).style(move |s| {
                 s.font_size(theme::TEXT_BODY)
                     .color(outcome_color())
                     .line_height(theme::PROSE_LINE_HEIGHT)
@@ -850,7 +852,7 @@ fn result_content(
     };
     let content = if let Some(message) = incomplete {
         Stack::vertical((
-            Container::new(Label::derived(move || message.to_string()).style(|s| {
+            Container::new(Label::new(message).style(|s| {
                 s.font_size(theme::TEXT_META)
                     .color(theme::fg_subtle())
                     .line_height(theme::PROSE_LINE_HEIGHT)
@@ -871,7 +873,7 @@ fn result_content(
         content
     };
     Stack::vertical((
-        heading(if run.status == AgentRunStatus::Failed {
+        heading(if status == AgentRunStatus::Failed {
             "ERROR"
         } else {
             "RESPONSE"
@@ -887,18 +889,18 @@ fn result_content(
 }
 
 fn usage_section(state: AppState, id: Arc<String>, initial: Arc<AgentRunSummary>) -> impl IntoView {
+    let usage = Memo::new(move |_| usage_label(&current_run(state, &id, &initial)));
     dyn_container(
-        move || current_run(state, &id, &initial),
-        |run| usage_content(run).into_any(),
+        move || usage.get(),
+        |usage| usage_content(usage).into_any(),
     )
 }
 
-fn usage_content(run: AgentRunSummary) -> impl IntoView {
-    let usage = usage_label(&run);
+fn usage_content(usage: String) -> impl IntoView {
     let hidden = usage.is_empty();
     Stack::vertical((
         heading("USAGE"),
-        Label::derived(move || usage.clone()).style(|s| {
+        Label::new(usage).style(|s| {
             s.font_size(theme::TEXT_BADGE)
                 .color(theme::fg_subtle())
                 .text_wrap()
@@ -1153,13 +1155,10 @@ mod tests {
 
     /// How tall `text` is in the code font, wrapped at `width`.
     fn code_height(text: &str, size: f32, leading: f32, wrap: OverflowWrap, width: f64) -> f64 {
-        use floem::text::{
-            Attrs, AttrsList, FamilyOwned, LineHeightValue, TextLayout, TextWrapMode,
-        };
-        let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+        use floem::text::{Attrs, AttrsList, LineHeightValue, TextLayout, TextWrapMode};
         let attrs = Attrs::new()
             .font_size(size)
-            .family(&family)
+            .family(theme::code_font_families())
             .line_height(LineHeightValue::Normal(leading));
         let mut layout = TextLayout::new();
         layout.set_text_wrap_mode(TextWrapMode::Wrap);

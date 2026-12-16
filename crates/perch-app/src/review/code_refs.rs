@@ -352,88 +352,16 @@ fn is_reserved(name: &str) -> bool {
 
 /// A file's extension, which after a dot makes the text a file's name.
 pub(super) fn is_extension(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "rs" | "md"
-            | "toml"
-            | "json"
-            | "yaml"
-            | "yml"
-            | "txt"
-            | "lock"
-            | "py"
-            | "go"
-            | "js"
-            | "ts"
-            | "tsx"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "mts"
-            | "cts"
-            | "java"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "ps1"
-            | "bat"
-            | "html"
-            | "htm"
-            | "css"
-            | "scss"
-            | "sass"
-            | "less"
-            | "xml"
-            | "svg"
-            | "csv"
-            | "proto"
-            | "sql"
-            | "fbs"
-            | "sst"
-            | "log"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "cxx"
-            | "hh"
-            | "hpp"
-            | "hxx"
-            | "rb"
-            | "kt"
-            | "kts"
-            | "swift"
-            | "cs"
-            | "php"
-            | "ini"
-            | "cfg"
-            | "conf"
-            | "env"
-            | "tf"
-            | "tfvars"
-            | "hcl"
-            | "nix"
-            | "lua"
-            | "zig"
-            | "ex"
-            | "exs"
-            | "erl"
-            | "hs"
-            | "ml"
-            | "scala"
-            | "groovy"
-            | "gradle"
-            | "cmake"
-            | "mk"
-            | "vue"
-            | "svelte"
-            | "graphql"
-            | "gql"
-            | "rst"
-            | "adoc"
-    )
+    const EXTENSIONS: &[&str] = &[
+        "rs", "md", "toml", "json", "yaml", "yml", "txt", "lock", "py", "go", "js", "ts", "tsx",
+        "jsx", "mjs", "cjs", "mts", "cts", "java", "sh", "bash", "zsh", "fish", "ps1", "bat",
+        "html", "htm", "css", "scss", "sass", "less", "xml", "svg", "csv", "proto", "sql", "fbs",
+        "sst", "log", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "rb", "kt", "kts", "swift",
+        "cs", "php", "ini", "cfg", "conf", "env", "tf", "tfvars", "hcl", "nix", "lua", "zig", "ex",
+        "exs", "erl", "hs", "ml", "scala", "groovy", "gradle", "cmake", "mk", "vue", "svelte",
+        "graphql", "gql", "rst", "adoc",
+    ];
+    EXTENSIONS.iter().any(|ext| name.eq_ignore_ascii_case(ext))
 }
 
 /// Something a run of code may name, at its byte range in the run: a

@@ -2267,22 +2267,25 @@ impl ReviewState {
         }
         self.new_work_step.set(None);
         self.reset_checkout();
-        // Whatever the last item still has on its way, a discussion or a
-        // list of commits, must not land on the one being opened. Until
-        // Ready says which item this is, there is none.
-        self.item.set(None);
-        self.preparing.set(Preparing::Working {
-            message: message.into(),
-            percent: None,
+        floem::reactive::Effect::batch(|| {
+            // Whatever the last item still has on its way, a discussion or a
+            // list of commits, must not land on the one being opened. Until
+            // Ready says which item this is, there is none.
+            self.item.set(None);
+            self.preparing.set(Preparing::Working {
+                message: message.into(),
+                percent: None,
+            });
+            self.opening.set(true);
+            self.set_phase(Phase::Preparing);
         });
-        self.opening.set(true);
-        self.set_phase(Phase::Preparing);
     }
 
     /// Forget the open checkout: its files, tabs, threads and the rest.
     /// The item and `opening` are the caller's to set. Its pane is kept,
     /// for the next time it opens.
     fn reset_checkout(&self) {
+        floem::reactive::Effect::batch(|| {
         self.remember_here();
         self.remember_pane();
         self.keep_page();
@@ -2459,6 +2462,7 @@ impl ReviewState {
         // And an `@`'s list, with the people GitHub found in the item's
         // repository.
         self.mentions.reset();
+        });
     }
 
     /// Prepare to install an accepted live result. Agent history navigation
@@ -2756,70 +2760,112 @@ impl ReviewState {
             self.begin(message);
             return;
         }
-        if !self.quiet.get_untracked() {
-            self.arrival.set(None);
-        }
-        self.new_work_step.set(None);
-        self.reset_checkout();
-        let page = self
-            .pages
-            .try_update(|pages| {
-                let at = pages.iter().position(|(kept, _)| kept == item_id)?;
-                Some(pages.remove(at).1)
-            })
-            .flatten();
-        let Some(page) = page else {
-            self.item.set(None);
-            self.preparing.set(Preparing::Working {
-                message: message.into(),
-                percent: None,
-            });
-            self.opening.set(true);
-            self.set_phase(Phase::Preparing);
-            return;
-        };
         floem::reactive::Effect::batch(|| {
-            self.item.set(Some(page.item.clone()));
-            self.pull_request.set(page.pull_request.clone());
-            self.issue.set(page.issue.clone());
-            self.issue_comments.set(page.issue_comments.clone());
-            self.issue_events.set(page.issue_events.clone());
-            self.issue_closable.set(page.issue_closable);
-            self.issue_reopenable.set(page.issue_reopenable);
-            self.home.set(page.home.clone());
-            self.fetched_at.set(page.fetched_at);
-            self.stale_head.set(page.stale_head.clone());
-            self.offline.set(page.offline);
-            self.scope.set(page.scope.clone());
-            self.scope_gen.set(page.scope_gen);
-            self.commits.set(page.commits.clone());
-            self.dirty.set(page.dirty);
-            self.since_head.set(page.since_head.clone());
-            self.last_run.set(page.last_run.clone());
-            self.reactions.set(page.reactions.clone());
-            self.submitted_reviews.set(page.submitted_reviews.clone());
-            self.discussion.set(page.discussion.clone());
-            self.checks.set(page.checks.clone());
-            self.pull_request_overview
-                .set(page.pull_request_overview.clone());
-            self.viewed.set(page.viewed.clone());
-            self.reveals.set(page.reveals.clone());
-            self.expanded.set(page.expanded.clone());
-            self.changed_files.set(page.changed_files.clone());
-            self.tree.set(page.tree.clone());
-            self.changed_only.set(page.changed_only);
-            self.files.set(page.files.clone());
-            self.comment_threads.set(page.comment_threads.clone());
-            self.test_threads.set(page.test_threads.clone());
-            self.symbols.set(page.symbols.clone());
-            self.names.set(page.names.clone());
+            if !self.quiet.get_untracked() {
+                self.arrival.set(None);
+            }
+            self.new_work_step.set(None);
+            self.reset_checkout();
+            let page = self
+                .pages
+                .try_update(|pages| {
+                    let at = pages.iter().position(|(kept, _)| kept == item_id)?;
+                    Some(pages.remove(at).1)
+                })
+                .flatten();
+            let Some(page) = page else {
+                self.item.set(None);
+                self.preparing.set(Preparing::Working {
+                    message: message.into(),
+                    percent: None,
+                });
+                self.opening.set(true);
+                self.set_phase(Phase::Preparing);
+                return;
+            };
+            let phase = page.phase;
+            match std::rc::Rc::try_unwrap(page) {
+                Ok(page) => {
+                    self.item.set(Some(page.item));
+                    self.pull_request.set(page.pull_request);
+                    self.issue.set(page.issue);
+                    self.issue_comments.set(page.issue_comments);
+                    self.issue_events.set(page.issue_events);
+                    self.issue_closable.set(page.issue_closable);
+                    self.issue_reopenable.set(page.issue_reopenable);
+                    self.home.set(page.home);
+                    self.fetched_at.set(page.fetched_at);
+                    self.stale_head.set(page.stale_head);
+                    self.offline.set(page.offline);
+                    self.scope.set(page.scope);
+                    self.scope_gen.set(page.scope_gen);
+                    self.commits.set(page.commits);
+                    self.dirty.set(page.dirty);
+                    self.since_head.set(page.since_head);
+                    self.last_run.set(page.last_run);
+                    self.reactions.set(page.reactions);
+                    self.submitted_reviews.set(page.submitted_reviews);
+                    self.discussion.set(page.discussion);
+                    self.checks.set(page.checks);
+                    self.pull_request_overview.set(page.pull_request_overview);
+                    self.viewed.set(page.viewed);
+                    self.reveals.set(page.reveals);
+                    self.expanded.set(page.expanded);
+                    self.changed_files.set(page.changed_files);
+                    self.tree.set(page.tree);
+                    self.changed_only.set(page.changed_only);
+                    self.files.set(page.files);
+                    self.comment_threads.set(page.comment_threads);
+                    self.test_threads.set(page.test_threads);
+                    self.symbols.set(page.symbols);
+                    self.names.set(page.names);
+                }
+                Err(page) => {
+                    self.item.set(Some(page.item.clone()));
+                    self.pull_request.set(page.pull_request.clone());
+                    self.issue.set(page.issue.clone());
+                    self.issue_comments.set(page.issue_comments.clone());
+                    self.issue_events.set(page.issue_events.clone());
+                    self.issue_closable.set(page.issue_closable);
+                    self.issue_reopenable.set(page.issue_reopenable);
+                    self.home.set(page.home.clone());
+                    self.fetched_at.set(page.fetched_at);
+                    self.stale_head.set(page.stale_head.clone());
+                    self.offline.set(page.offline);
+                    self.scope.set(page.scope.clone());
+                    self.scope_gen.set(page.scope_gen);
+                    self.commits.set(page.commits.clone());
+                    self.dirty.set(page.dirty);
+                    self.since_head.set(page.since_head.clone());
+                    self.last_run.set(page.last_run.clone());
+                    self.reactions.set(page.reactions.clone());
+                    self.submitted_reviews.set(page.submitted_reviews.clone());
+                    self.discussion.set(page.discussion.clone());
+                    self.checks.set(page.checks.clone());
+                    self.pull_request_overview
+                        .set(page.pull_request_overview.clone());
+                    self.viewed.set(page.viewed.clone());
+                    self.reveals.set(page.reveals.clone());
+                    self.expanded.set(page.expanded.clone());
+                    self.changed_files.set(page.changed_files.clone());
+                    self.tree.set(page.tree.clone());
+                    self.changed_only.set(page.changed_only);
+                    self.files.set(page.files.clone());
+                    self.comment_threads.set(page.comment_threads.clone());
+                    self.test_threads.set(page.test_threads.clone());
+                    self.symbols.set(page.symbols.clone());
+                    self.names.set(page.names.clone());
+                }
+            }
             // The tabs whose files were never read wait for the open, which
-            // asks for them; the rest show as they were.
-            let unread: Vec<String> = self
-                .restore_pane()
-                .into_iter()
-                .filter(|path| !page.files.contains_key(path))
-                .collect();
+            // asks for them; the rest show as they were. Must run after
+            // `self.item` and `self.files` are installed.
+            let unread: Vec<String> = self.files.with_untracked(|files| {
+                self.restore_pane()
+                    .into_iter()
+                    .filter(|path| !files.contains_key(path))
+                    .collect()
+            });
             self.loading.set(unread.iter().cloned().collect());
             self.files_reload.set(unread);
             self.preparing.set(Preparing::Idle);
@@ -2828,7 +2874,7 @@ impl ReviewState {
             self.ready.set(true);
             // Written even when it is the phase already: the pane is built
             // on this write, and the item it was built for is another.
-            self.phase.set(page.phase);
+            self.phase.set(phase);
         });
     }
 
@@ -3267,18 +3313,20 @@ impl ReviewState {
 
     /// Leave the review view for the sidebar's empty main area.
     pub fn close(&self) {
-        // Under new work the reader is not on the item, and does not
-        // leave it: new work's own step already remembered it. With
-        // nothing showing, there is nothing to leave either.
-        if self.new_work_open.get_untracked() || self.current_place().is_none() {
-            self.quietly(|| self.reset_checkout());
-        } else {
-            self.reset_checkout();
-        }
-        self.opening.set(false);
-        self.item.set(None);
-        self.preparing.set(Preparing::Idle);
-        self.set_phase(Phase::Preparing);
+        floem::reactive::Effect::batch(|| {
+            // Under new work the reader is not on the item, and does not
+            // leave it: new work's own step already remembered it. With
+            // nothing showing, there is nothing to leave either.
+            if self.new_work_open.get_untracked() || self.current_place().is_none() {
+                self.quietly(|| self.reset_checkout());
+            } else {
+                self.reset_checkout();
+            }
+            self.opening.set(false);
+            self.item.set(None);
+            self.preparing.set(Preparing::Idle);
+            self.set_phase(Phase::Preparing);
+        });
     }
 
     /// Start a new request, invalidating any answer still in flight.
@@ -3413,12 +3461,16 @@ impl ReviewState {
 
     /// The uses arrived. Kept only for the ask still waiting: the caret
     /// may have moved on since.
-    pub fn finish_highlights(&self, token: u64, ranges: Highlights) {
+    pub fn finish_highlights(&self, token: u64, mut ranges: Highlights) {
         if self
             .highlight_ask
             .with_untracked(|a| a.as_ref().is_some_and(|(t, _)| *t == token))
         {
-            self.highlights.set(Arc::new(ranges));
+            ranges.head.sort_unstable();
+            ranges.base.sort_unstable();
+            if self.highlights.with_untracked(|old| **old != ranges) {
+                self.highlights.set(Arc::new(ranges));
+            }
         }
     }
 
@@ -4267,39 +4319,41 @@ impl ReviewState {
     ///
     /// Returns true when the caller should ask the backend to load the file.
     pub fn open_tab(&self, path: &str) -> bool {
-        // A jump or a link remembered where it left before it opened the
-        // file; Back and Forward remember nothing.
-        if !self.opening_for_jump.get_untracked()
-            && self.active.with_untracked(|a| a.as_deref() != Some(path))
-        {
-            self.remember_here();
-        }
-        let already_open = self.tabs.with(|t| t.iter().any(|x| x.path == path));
-        if !already_open {
-            let mut dropped = None;
-            self.tabs.update(|tabs| {
-                tabs.push(Tab {
-                    path: path.to_string(),
-                    origin: Origin::of_path(path),
-                });
-                // Oldest first, so the cap drops the least recently opened.
-                if tabs.len() > MAX_TABS {
-                    dropped = Some(tabs.remove(0));
-                }
-            });
-            if let Some(dropped) = dropped {
-                self.forget_whole(&dropped.path);
-                self.forget_place(&dropped.path);
+        floem::reactive::Effect::batch(|| {
+            // A jump or a link remembered where it left before it opened the
+            // file; Back and Forward remember nothing.
+            if !self.opening_for_jump.get_untracked()
+                && self.active.with_untracked(|a| a.as_deref() != Some(path))
+            {
+                self.remember_here();
             }
-        }
-        self.active.set(Some(path.to_string()));
-        self.remember_recent(path);
-        self.cursor_line.set(0);
-        // The tint was another file's, or another caret's.
-        self.clear_highlights();
-        self.editor_epoch.update(|e| *e += 1);
+            let already_open = self.tabs.with(|t| t.iter().any(|x| x.path == path));
+            if !already_open {
+                let mut dropped = None;
+                self.tabs.update(|tabs| {
+                    tabs.push(Tab {
+                        path: path.to_string(),
+                        origin: Origin::of_path(path),
+                    });
+                    // Oldest first, so the cap drops the least recently opened.
+                    if tabs.len() > MAX_TABS {
+                        dropped = Some(tabs.remove(0));
+                    }
+                });
+                if let Some(dropped) = dropped {
+                    self.forget_whole(&dropped.path);
+                    self.forget_place(&dropped.path);
+                }
+            }
+            self.active.set(Some(path.to_string()));
+            self.remember_recent(path);
+            self.cursor_line.set(0);
+            // The tint was another file's, or another caret's.
+            self.clear_highlights();
+            self.editor_epoch.update(|e| *e += 1);
 
-        self.begin_load(path)
+            self.begin_load(path)
+        })
     }
 
     /// The open file closed under an open composer. One that was drawn in
@@ -4370,40 +4424,42 @@ impl ReviewState {
     }
 
     pub fn close_tab(&self, path: &str) {
-        let was_active = self.active.with(|a| a.as_deref() == Some(path));
-        // Back opens it again, as in VS Code.
-        if was_active {
-            self.remember_here();
-        }
-        let composer_was_in_code = self.composer_in_code_untracked();
-        let mut neighbour = None;
-
-        self.tabs.update(|tabs| {
-            if let Some(i) = tabs.iter().position(|t| t.path == path) {
-                tabs.remove(i);
-                neighbour = tabs
-                    .get(i)
-                    .or_else(|| tabs.get(i.saturating_sub(1)))
-                    .map(|t| t.path.clone());
+        floem::reactive::Effect::batch(|| {
+            let was_active = self.active.with(|a| a.as_deref() == Some(path));
+            // Back opens it again, as in VS Code.
+            if was_active {
+                self.remember_here();
             }
+            let composer_was_in_code = self.composer_in_code_untracked();
+            let mut neighbour = None;
+
+            self.tabs.update(|tabs| {
+                if let Some(i) = tabs.iter().position(|t| t.path == path) {
+                    tabs.remove(i);
+                    neighbour = tabs
+                        .get(i)
+                        .or_else(|| tabs.get(i.saturating_sub(1)))
+                        .map(|t| t.path.clone());
+                }
+            });
+            // Show whole was the tab's: opened again, the file opens folded.
+            self.forget_whole(path);
+
+            // Keep the loaded content: reopening a closed tab should not refetch.
+            if was_active {
+                if let Some(neighbour) = &neighbour {
+                    self.remember_recent(neighbour);
+                }
+                self.active.set(neighbour);
+                self.cursor_line.set(0);
+                self.editor_epoch.update(|e| *e += 1);
+                self.keep_composer_in_view(composer_was_in_code);
+            }
+            // So was the place in the file: opened again, it opens at its top.
+            // Forgotten once its editor is no longer the one showing, which
+            // folding it again above may have moved the caret of.
+            self.forget_place(path);
         });
-        // Show whole was the tab's: opened again, the file opens folded.
-        self.forget_whole(path);
-
-        // Keep the loaded content: reopening a closed tab should not refetch.
-        if was_active {
-            if let Some(neighbour) = &neighbour {
-                self.remember_recent(neighbour);
-            }
-            self.active.set(neighbour);
-            self.cursor_line.set(0);
-            self.editor_epoch.update(|e| *e += 1);
-            self.keep_composer_in_view(composer_was_in_code);
-        }
-        // So was the place in the file: opened again, it opens at its top.
-        // Forgotten once its editor is no longer the one showing, which
-        // folding it again above may have moved the caret of.
-        self.forget_place(path);
     }
 
     /// The files the open item has had on screen, the most recent first.
@@ -4529,12 +4585,14 @@ impl ReviewState {
     /// editor repaints from the new sides rather than the stale ones.
     /// Returns the paths to ask the backend for.
     pub fn change_scope(&self, scope: Scope, files: Arc<Vec<ChangedFile>>) -> Vec<String> {
-        self.scope.set(scope);
-        self.set_changed_files(files);
-        let paths = self.reload_loaded(|_| true);
-        self.files.set(HashMap::new());
-        self.editor_epoch.update(|e| *e += 1);
-        paths
+        floem::reactive::Effect::batch(|| {
+            self.scope.set(scope);
+            self.set_changed_files(files);
+            let paths = self.reload_loaded(|_| true);
+            self.files.set(HashMap::new());
+            self.editor_epoch.update(|e| *e += 1);
+            paths
+        })
     }
 
     /// The scope read again with a new list under it: the working tree
@@ -4662,22 +4720,31 @@ impl ReviewState {
     pub fn anchors_in(&self, path: &str) -> Vec<(usize, usize)> {
         let file = self.files.with(|files| files.get(path).cloned());
         let mut out = self.comment_threads.with(|threads| {
-            let visible = threads
-                .iter()
-                .filter(|thread| !thread.outdated && self.thread_visible(thread))
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut out = anchors_of(&visible, path);
-            if let Some(file) = file.as_deref() {
-                out.extend(
-                    visible
-                        .iter()
-                        .filter_map(|thread| thread.anchor.as_ref())
-                        .filter(|anchor| {
-                            anchor.path == path && anchor.side == perch_core::Side::Left
-                        })
-                        .flat_map(|anchor| aligned_head_ranges(file, anchor)),
-                );
+            let mut out = Vec::new();
+            for thread in threads.iter() {
+                let Some(anchor) = thread.anchor.as_ref() else {
+                    continue;
+                };
+                if anchor.path != path || thread.outdated || !self.thread_visible(thread) {
+                    continue;
+                }
+                match anchor.side {
+                    perch_core::Side::Right => {
+                        let (first, last) = (
+                            anchor.start_line.min(anchor.line),
+                            anchor.start_line.max(anchor.line),
+                        );
+                        out.push((
+                            first.saturating_sub(1) as usize,
+                            last.saturating_sub(1) as usize,
+                        ));
+                    }
+                    perch_core::Side::Left => {
+                        if let Some(file) = file.as_deref() {
+                            out.extend(aligned_head_ranges(file, anchor));
+                        }
+                    }
+                }
             }
             out
         });
@@ -4714,7 +4781,11 @@ impl ReviewState {
         self.comment_threads.with(|threads| {
             let visible = threads
                 .iter()
-                .filter(|thread| !thread.outdated && self.thread_visible(thread))
+                .filter(|thread| {
+                    !thread.outdated
+                        && thread.anchor.as_ref().is_some_and(|a| a.path == path)
+                        && self.thread_visible(thread)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             let collapsed: HashSet<CardId> = visible
@@ -6041,6 +6112,7 @@ impl ReviewState {
     /// as github.com puts a range's thread under its last line. A left-side
     /// anchor ends on its base row: an exact ghost when the line was
     /// changed or removed, otherwise the head row paired with it.
+    #[cfg(test)]
     pub fn thread_ending_at(
         &self,
         file: &LoadedFile,
@@ -6060,9 +6132,72 @@ impl ReviewState {
         })
     }
 
+    /// Map every display line in `file` that has a current thread ending on it
+    /// to its first matching thread badge in one O(T) pass without cloning
+    /// `CommentThread`s.
+    pub(crate) fn thread_marks_at(
+        &self,
+        file: &LoadedFile,
+    ) -> HashMap<usize, (String, perch_core::ThreadOrigin, bool, bool)> {
+        self.comment_threads.with(|threads| {
+            let mut out = HashMap::new();
+            for thread in threads.iter() {
+                let Some(anchor) = thread.anchor.as_ref() else {
+                    continue;
+                };
+                if anchor.path != file.path || thread.outdated || !self.thread_visible(thread) {
+                    continue;
+                }
+                if let Some(display_line) =
+                    display_line_of_anchor_line(file, anchor.side, anchor.start_line.max(anchor.line))
+                {
+                    out.entry(display_line).or_insert_with(|| {
+                        let draft = thread.messages.iter().any(|m| m.is_draft());
+                        (thread.id.clone(), thread.origin, thread.outdated, draft)
+                    });
+                }
+            }
+            out
+        })
+    }
+
+    /// Map every zero-based line on `side` of `file` that has a current thread
+    /// ending on it to its first matching thread badge in one O(T) pass without
+    /// cloning `CommentThread`s.
+    pub(crate) fn thread_marks_on(
+        &self,
+        file: &LoadedFile,
+        side: perch_core::Side,
+    ) -> HashMap<usize, (String, perch_core::ThreadOrigin, bool, bool)> {
+        self.comment_threads.with(|threads| {
+            let mut out = HashMap::new();
+            for thread in threads.iter() {
+                let Some(anchor) = thread.anchor.as_ref() else {
+                    continue;
+                };
+                if anchor.path != file.path
+                    || anchor.side != side
+                    || thread.outdated
+                    || !self.thread_visible(thread)
+                {
+                    continue;
+                }
+                let last = anchor.start_line.max(anchor.line);
+                if let Some(line) = last.checked_sub(1).map(|l| l as usize) {
+                    out.entry(line).or_insert_with(|| {
+                        let draft = thread.messages.iter().any(|m| m.is_draft());
+                        (thread.id.clone(), thread.origin, thread.outdated, draft)
+                    });
+                }
+            }
+            out
+        })
+    }
+
     /// The current thread whose anchor ends on a zero-based line of one
     /// particular side. Split gutters use this so a paired row does not show
     /// a left-side marker in the head gutter, or vice versa.
+    #[cfg(test)]
     pub fn thread_ending_on(
         &self,
         file: &LoadedFile,

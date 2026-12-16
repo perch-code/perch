@@ -4,9 +4,15 @@
 //! enclosing module or class, or a callback-taking call around a nested
 //! helper—without running an extra language-server request.
 
+use std::cell::RefCell;
+
 use tree_sitter::{Node, Parser, Point, Tree};
 
 use crate::Language;
+
+thread_local! {
+    static SCOPE_PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
 
 /// A parsed file that can report the enclosing scopes around a position.
 pub struct ScopeTree {
@@ -64,9 +70,17 @@ impl ScopeTree {
             | Language::Go
             | Language::Clojure => return None,
         };
-        let mut parser = Parser::new();
-        parser.set_language(&ts_language).ok()?;
-        let tree = parser.parse(source, None)?;
+        let tree = SCOPE_PARSER.with(|cell| {
+            if let Ok(mut parser) = cell.try_borrow_mut() {
+                parser.reset();
+                parser.set_language(&ts_language).ok()?;
+                parser.parse(source, None)
+            } else {
+                let mut parser = Parser::new();
+                parser.set_language(&ts_language).ok()?;
+                parser.parse(source, None)
+            }
+        })?;
         Some(Self { language, tree })
     }
 

@@ -303,7 +303,8 @@ const SWITCH_PADDING: f64 = 4.0;
 /// so the three are one button, and its menu moves the window to another
 /// environment. While an update waits, only the face is left of it.
 fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) -> impl IntoView {
-    let login = move || state.current_viewer().map(|v| v.0).unwrap_or_default();
+    let login =
+        floem::reactive::Memo::new(move |_| state.current_viewer().map(|v| v.0).unwrap_or_default());
     let viewer_face = floem::reactive::Memo::new(move |_| {
         let entry = state
             .current_viewer()
@@ -312,13 +313,17 @@ fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) ->
             22.0,
             entry.as_ref().is_some_and(|avatar| avatar.is_app_avatar),
         );
-        (radius, entry.map(|avatar| avatar.bytes))
+        (
+            radius,
+            entry.map(|avatar| crate::ui::widgets::AvatarBytes(avatar.bytes)),
+        )
     });
     // The face is built once, and the viewer can arrive after it: the
     // initial follows the login.
-    let face = dyn_container(login, move |login| {
-        crate::ui::widgets::avatar_from_memo(viewer_face, 22.0, login).into_any()
-    })
+    let face = dyn_container(
+        move || login.get(),
+        move |login| crate::ui::widgets::avatar_from_memo(viewer_face, 22.0, login).into_any(),
+    )
     .style(|s| s.flex_shrink(0.0_f32));
     let environment = move || {
         state
@@ -328,7 +333,7 @@ fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) ->
             .unwrap_or_else(|| perch_engine::host::HERE_FIRST.into())
     };
     let names = Stack::horizontal((
-        Label::derived(login)
+        Label::derived(move || login.get())
             .debug_name("window-login")
             .style(move |s| {
                 s.font_size(theme::TEXT_BODY)
@@ -337,7 +342,7 @@ fn environment_switch(state: AppState, updating: floem::reactive::Memo<bool>) ->
                     .min_width(0.0)
                     .max_width_full()
                     // Nobody signed in yet: the environment has the line.
-                    .apply_if(login().is_empty(), |s| s.hide())
+                    .apply_if(login.with(String::is_empty), |s| s.hide())
             }),
         Label::derived(environment)
             .debug_name("window-environment-name")
@@ -802,23 +807,19 @@ fn search_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
 fn filter_button(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     // Anything the current list is narrowed or ordered by lights the
     // button.
-    let narrowed = move || state.effective_sidebar_filters().narrowed();
+    let narrowed =
+        floem::reactive::Memo::new(move |_| state.effective_sidebar_filters().narrowed());
     // The menu is on the button, and a click lands on the deepest view
-    // under the pointer, so the glyph and the container that rebuilds it
-    // both let the click through.
+    // under the pointer, so the glyph lets the click through.
     Container::new(
-        dyn_container(narrowed, |on| {
-            sidebar_glyph(SidebarIcon::Filter, move || {
-                if on {
-                    theme::accent()
-                } else {
-                    theme::nav_muted()
-                }
-            })
-            .style(|s| s.size(14.0, 14.0).pointer_events_none())
-            .into_any()
+        sidebar_glyph(SidebarIcon::Filter, move || {
+            if narrowed.get() {
+                theme::accent()
+            } else {
+                theme::nav_muted()
+            }
         })
-        .style(|s| s.pointer_events_none()),
+        .style(|s| s.size(14.0, 14.0).pointer_events_none()),
     )
     .dropdown(move || match state.item_filters.with_untracked(|f| f.tab) {
         SidebarTab::Inbox => inbox_menu(state, backend.clone()),
@@ -831,7 +832,7 @@ fn filter_button(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             .size(32.0, 32.0)
             .items_center()
             .justify_center()
-            .background(if narrowed() {
+            .background(if narrowed.get() {
                 theme::nav_selected_pressed()
             } else {
                 theme::nav_selected()
@@ -1306,6 +1307,7 @@ fn item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl I
     // A memo: every filter change writes the filters, and a container
     // keyed on the signal would build its list again on each.
     let tab = floem::reactive::Memo::new(move |_| state.item_filters.with(|filters| filters.tab));
+    let news = floem::reactive::Memo::new(move |_| state.held_back_news());
     Stack::vertical((
         dyn_container(
             move || tab.get(),
@@ -1324,8 +1326,8 @@ fn item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> impl I
         )
         .style(|s| s.width_full().flex_grow(1.0_f32).min_height(0.0)),
         crate::ui::widgets::news_pill(
-            move || state.held_back_news().unwrap_or_default(),
-            move || state.held_back_news().is_some(),
+            move || news.get().unwrap_or_default(),
+            move || news.with(Option::is_some),
             move || state.show_held_back(),
         ),
     ))
@@ -1353,23 +1355,22 @@ fn local_item_list(state: AppState, backend: Rc<Backend>, on_open: OpenItem) -> 
     let unpinned = floem::reactive::Memo::new(move |_| {
         visible.with(|items| items.iter().filter(|i| !i.is_pinned()).cloned().collect())
     });
+    let empty_message = floem::reactive::Memo::new(move |_| {
+        let view = state.item_filters.with(|f| f.worktrees.view);
+        if !visible.with(Vec::is_empty) {
+            None
+        } else if state.item_query.with(|q| !q.trim().is_empty()) || has_rows_unnarrowed(state) {
+            Some("No matching items")
+        } else {
+            Some(match view {
+                WorktreeView::Worktrees => "No worktrees",
+                WorktreeView::Recent => "Nothing opened yet",
+            })
+        }
+    });
     Stack::vertical((
         dyn_container(
-            move || {
-                let view = state.item_filters.with(|f| f.worktrees.view);
-                if !visible.with(Vec::is_empty) {
-                    None
-                } else if state.item_query.with(|q| !q.trim().is_empty())
-                    || has_rows_unnarrowed(state)
-                {
-                    Some("No matching items")
-                } else {
-                    Some(match view {
-                        WorktreeView::Worktrees => "No worktrees",
-                        WorktreeView::Recent => "Nothing opened yet",
-                    })
-                }
-            },
+            move || empty_message.get(),
             |message| {
                 if let Some(message) = message {
                     Label::new(message)

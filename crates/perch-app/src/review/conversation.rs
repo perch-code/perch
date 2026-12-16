@@ -448,9 +448,20 @@ impl Place {
         if self.offset.get() <= 0.0 {
             return None;
         }
-        self.seen
-            .borrow()
-            .iter()
+        let seen = self.seen.borrow();
+        if rows.len() > 16 && seen.len() > 2 {
+            let mut by_id = HashMap::with_capacity(rows.len());
+            for &(row, y0, y1) in rows {
+                if y1 > y0 {
+                    by_id.entry(row).or_insert(y0);
+                }
+            }
+            return seen
+                .iter()
+                .find_map(|(id, was)| by_id.get(id).map(|now| now - was))
+                .filter(|moved| moved.abs() >= 0.5);
+        }
+        seen.iter()
             .find_map(|(id, was)| {
                 rows.iter()
                     .find(|(row, y0, y1)| row == id && y1 > y0)

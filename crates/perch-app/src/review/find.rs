@@ -146,14 +146,13 @@ pub fn nearest(matches: &[Match], from: (usize, usize), forward: bool) -> Option
     if matches.is_empty() {
         return None;
     }
-    let at = |m: &Match| (m.display, m.start);
+    let idx = matches.partition_point(|m| (m.display, m.start) < from);
     Some(if forward {
-        matches.iter().position(|m| at(m) >= from).unwrap_or(0)
+        if idx < matches.len() { idx } else { 0 }
+    } else if idx > 0 {
+        idx - 1
     } else {
-        matches
-            .iter()
-            .rposition(|m| at(m) < from)
-            .unwrap_or(matches.len() - 1)
+        matches.len() - 1
     })
 }
 
@@ -269,23 +268,38 @@ pub fn wire(state: ReviewState) {
             _ => caret,
         };
 
-        let (found, error) = match &file {
-            Some(file) if open => match matches(&file.buffer.text, &query, options) {
-                Ok(found) => (found, None),
-                Err(error) => (Vec::new(), Some(error)),
-            },
-            _ => (Vec::new(), None),
+        let reuse_matches = before.as_ref().is_some_and(|b| {
+            b.made.open == open
+                && b.made.query == made.query
+                && b.made.options == made.options
+                && b.made.code == made.code
+                && b.made.loaded == made.loaded
+        });
+        let (found, error) = if reuse_matches {
+            (
+                state.find_matches.get_untracked(),
+                state.find_error.get_untracked(),
+            )
+        } else {
+            match &file {
+                Some(file) if open => match matches(&file.buffer.text, &query, options) {
+                    Ok(found) => (Arc::new(found), None),
+                    Err(error) => (Arc::new(Vec::new()), Some(error)),
+                },
+                _ => (Arc::new(Vec::new()), None),
+            }
         };
-        let found = Arc::new(found);
 
         // Written only when they change: the editor lays its rows out
         // again on either of the first two, and neither changes for a
         // file opened while the bar is down.
-        if state.find_error.with_untracked(|e| *e != error) {
-            state.find_error.set(error);
-        }
-        if state.find_matches.with_untracked(|m| **m != *found) {
-            state.find_matches.set(found.clone());
+        if !reuse_matches {
+            if state.find_error.with_untracked(|e| *e != error) {
+                state.find_error.set(error);
+            }
+            if state.find_matches.with_untracked(|m| **m != *found) {
+                state.find_matches.set(found.clone());
+            }
         }
         let current = if reloaded || same_file_rebuilt {
             placed.and_then(|from| found.iter().position(|m| (m.display, m.start) == from))
@@ -992,7 +1006,12 @@ pub(crate) fn layout_ticks(positions: &TickPositions, height: f64) -> TickLayout
         .filter(|f| f.is_finite())
         .map(|f| span(f, theme::FIND_TICK_HEIGHT))
         .collect();
-    raw.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    if !raw
+        .windows(2)
+        .all(|w| w[0].0.total_cmp(&w[1].0).then_with(|| w[0].1.total_cmp(&w[1].1)).is_le())
+    {
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    }
     let mut others: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
     for (y0, y1) in raw {
         if let Some(last) = others.last_mut() {

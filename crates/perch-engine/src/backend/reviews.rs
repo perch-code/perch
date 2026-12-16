@@ -605,9 +605,11 @@ fn summary_of(
 
     let attempt = primary.and_then(|observation| attempts.get(&observation.attempt_id));
     let original_review_number = match finding.created_group_id.as_deref() {
-        Some(group_id) => {
-            cache(ctx, |cache| cache.load_review_group(group_id))?.map(|group| group.number)
-        }
+        Some(group_id) => match group_numbers.get(group_id).copied() {
+            Some(number) => number,
+            None => cache(ctx, |cache| cache.load_review_group(group_id))?
+                .map(|group| group.number),
+        },
         None => None,
     };
     Ok(ReviewFindingSummary {
@@ -631,8 +633,7 @@ fn summary_of(
 /// else the one it asked for, and its effort.
 fn attribution(ctx: &Ctx, attempt: &ReviewerAttempt) -> Result<(String, String, String), String> {
     let reported = match attempt.run_id.as_deref() {
-        Some(id) => cache(ctx, |cache| cache.load_run_projection(id))?
-            .map(|run| run.model)
+        Some(id) => cache(ctx, |cache| cache.load_run_effective_model(id))?
             .filter(|model| !model.trim().is_empty()),
         None => None,
     };

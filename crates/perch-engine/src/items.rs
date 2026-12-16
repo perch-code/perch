@@ -978,12 +978,16 @@ pub fn recent_items(
         .filter(|item| item.is_pinned() || opened(item))
         .partition(|item| item.is_pinned());
     sort_pins(&mut pinned);
-    rest.sort_by(|a, b| {
+    let recent_cmp = |a: &&Item, b: &&Item| {
         b.last_opened_at
             .cmp(&a.last_opened_at)
             .then_with(|| a.id.cmp(&b.id))
-    });
-    rest.truncate(RECENT_LIMIT);
+    };
+    if rest.len() > RECENT_LIMIT {
+        rest.select_nth_unstable_by(RECENT_LIMIT, recent_cmp);
+        rest.truncate(RECENT_LIMIT);
+    }
+    rest.sort_by(recent_cmp);
     sort_items(&mut rest, filters.worktrees.recent);
     pinned
         .into_iter()

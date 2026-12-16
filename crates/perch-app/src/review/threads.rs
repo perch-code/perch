@@ -38,7 +38,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::ui::menu::MenuExt;
 use crate::ui::widgets::{
-    action_button, badge, clickable, editor_box, icon_button, icon_in, name_label, prose_editor,
+    action_button, badge, clickable, editor_box, icon_button, name_label, prose_editor,
     sidebar_glyph, text_button, Name,
 };
 
@@ -758,6 +758,11 @@ pub fn composer_view(
             .apply_if(posting_here(), |s| s.hide())
     });
     let unboxed = follow_up && (!editing || face == ThreadFace::Inline);
+    let remote_line = Memo::new(move |_| {
+        state
+            .composer
+            .with(|c| c.as_ref().and_then(|c| single_remote_line(state, c)))
+    });
     let whole_box = Stack::vertical((
         tabs.view_titled(
             state,
@@ -771,11 +776,7 @@ pub fn composer_view(
             close,
         ),
         dyn_container(
-            move || {
-                state
-                    .composer
-                    .with(|c| c.as_ref().and_then(|c| single_remote_line(state, c)))
-            },
+            move || remote_line.get(),
             |line| match line {
                 Some(line) => Label::new(format!(
                     "This forge will attach the comment to line {line}."
@@ -1110,7 +1111,7 @@ fn composer_footer(
         })
         .into_any();
     }
-    let mode = move || {
+    let mode = Memo::new(move |_| {
         if posting() {
             FooterMode::Posting
         } else if state.composer_confirming.get() {
@@ -1118,8 +1119,8 @@ fn composer_footer(
         } else {
             FooterMode::Ready
         }
-    };
-    dyn_container(mode, move |mode| match mode {
+    });
+    dyn_container(move || mode.get(), move |mode| match mode {
         FooterMode::Ready => Stack::horizontal((
             agent_picker(app, state),
             access_picker(app, state, backend.clone()),
@@ -2540,15 +2541,16 @@ pub(crate) fn resolved_toggle_when(
         ThreadFace::Card => (theme::THREAD_HEADER_BUTTON, theme::TEXT_META),
         ThreadFace::Inline => (theme::COLLAPSED_CARD_MENU, theme::TEXT_META),
     };
+    let folded = std::rc::Rc::new(folded);
+    let folded_icon = folded.clone();
     Stack::horizontal((
-        crate::ui::widgets::icon_in(
+        crate::ui::widgets::dynamic_sidebar_glyph(
             move || {
-                let icon = if folded() {
+                if folded_icon() {
                     SidebarIcon::Unfold
                 } else {
                     SidebarIcon::Fold
-                };
-                crate::icons::sidebar_icon(icon, theme::fg_muted())
+                }
             },
             theme::fg_muted,
         )
@@ -2831,12 +2833,9 @@ pub(crate) fn agent_avatar(backend: Option<perch_agent::Backend>, size: f64) -> 
         None => "agent-logo:generic".to_string(),
     };
     Container::new(
-        icon_in(
-            move || icons::agent_avatar_icon(logo_backend, theme::fg_muted()),
-            theme::fg_muted,
-        )
-        .debug_name(mark_name)
-        .style(move |s| s.size(size * 0.6, size * 0.6)),
+        crate::ui::widgets::agent_avatar_glyph(logo_backend, theme::fg_muted)
+            .debug_name(mark_name)
+            .style(move |s| s.size(size * 0.6, size * 0.6)),
     )
     .debug_name("agent-avatar")
     .style(move |s| {
@@ -2896,14 +2895,13 @@ pub(crate) fn chevron_button(
         }
     };
     Container::new(
-        crate::ui::widgets::icon_in(
+        crate::ui::widgets::dynamic_sidebar_glyph(
             move || {
-                let icon = if open() {
+                if open() {
                     SidebarIcon::ChevronDown
                 } else {
                     SidebarIcon::ChevronRight
-                };
-                crate::icons::sidebar_icon(icon, color())
+                }
             },
             color,
         )
@@ -4559,6 +4557,12 @@ pub fn run_block(
 /// A run as the thread list has it now, or as it was handed over when
 /// the list no longer has it.
 pub(crate) fn live_run(state: ReviewState, initial: RunRecord) -> Memo<RunRecord> {
+    // Terminal runs do not stream further updates; returning a non-tracking
+    // memo avoids scanning `comment_threads` and cloning finished runs on
+    // every token emitted by unrelated active runs.
+    if !initial.status.is_active() {
+        return Memo::new(move |_| initial.clone());
+    }
     Memo::new(move |_| {
         state
             .comment_threads

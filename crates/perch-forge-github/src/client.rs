@@ -1908,11 +1908,17 @@ impl GitHub {
             .handle
             .as_ref()
             .is_some_and(|h| read.contains_key(h.as_str()));
-        for (id, node) in read {
-            nodes::set_reactions(discussion, &id, &node.reactions);
-            nodes::set_deletable(discussion, &id, node.viewer_can_delete);
-            nodes::set_updatable(discussion, &id, node.viewer_can_update);
-        }
+        nodes::apply_all(
+            discussion,
+            &read,
+            |node, reactions, viewer_can_update, viewer_can_delete| {
+                *reactions = node.reactions.clone();
+                *viewer_can_update = node.viewer_can_update;
+                if let Some(d) = viewer_can_delete {
+                    *d = node.viewer_can_delete;
+                }
+            },
+        );
         Ok(body_read)
     }
 
@@ -1933,18 +1939,60 @@ impl GitHub {
 
     /// The reactions on each of the nodes named and whether the reader
     /// may delete it, by id, a hundred to a query.
+    async fn read_nodes_chunk(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, NodeReading>, Error> {
+        let payload = serde_json::json!({
+            "query": reactions_query(),
+            "variables": { "ids": ids },
+        });
+        let data: ReactionsData = self.graphql(&payload, "reactions").await?;
+        Ok(data.by_id(ids))
+    }
+
     async fn read_nodes(
         &self,
         node_ids: &[String],
     ) -> Result<std::collections::HashMap<String, NodeReading>, Error> {
-        let mut all = std::collections::HashMap::new();
-        for ids in node_ids.chunks(NODES_PER_QUERY) {
-            let payload = serde_json::json!({
-                "query": reactions_query(),
-                "variables": { "ids": ids },
-            });
-            let data: ReactionsData = self.graphql(&payload, "reactions").await?;
-            all.extend(data.by_id(ids));
+        if node_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let chunks: Vec<&[String]> = node_ids.chunks(NODES_PER_QUERY).collect();
+        let mut all = std::collections::HashMap::with_capacity(node_ids.len());
+        for batch in chunks.chunks(4) {
+            match batch {
+                [a] => all.extend(self.read_nodes_chunk(a).await?),
+                [a, b] => {
+                    let (ra, rb) =
+                        tokio::try_join!(self.read_nodes_chunk(a), self.read_nodes_chunk(b))?;
+                    all.extend(ra);
+                    all.extend(rb);
+                }
+                [a, b, c] => {
+                    let (ra, rb, rc) = tokio::try_join!(
+                        self.read_nodes_chunk(a),
+                        self.read_nodes_chunk(b),
+                        self.read_nodes_chunk(c),
+                    )?;
+                    all.extend(ra);
+                    all.extend(rb);
+                    all.extend(rc);
+                }
+                [a, b, c, d] => {
+                    let (ra, rb, rc, rd) = tokio::try_join!(
+                        self.read_nodes_chunk(a),
+                        self.read_nodes_chunk(b),
+                        self.read_nodes_chunk(c),
+                        self.read_nodes_chunk(d),
+                    )?;
+                    all.extend(ra);
+                    all.extend(rb);
+                    all.extend(rc);
+                    all.extend(rd);
+                }
+                _ => unreachable!(),
+            }
         }
         Ok(all)
     }
@@ -2939,9 +2987,10 @@ impl GitHub {
         let repo = self.repo_slug(repo)?;
         let runs = format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100");
         let statuses = format!("/repos/{repo}/commits/{sha}/status?per_page=100");
-        let (runs_tag, runs_body) = self.probe(&runs, tags.runs.as_deref()).await?;
-        self.check_read_credentials(credentials)?;
-        let (statuses_tag, statuses_body) = self.probe(&statuses, tags.statuses.as_deref()).await?;
+        let ((runs_tag, runs_body), (statuses_tag, statuses_body)) = tokio::try_join!(
+            self.probe(&runs, tags.runs.as_deref()),
+            self.probe(&statuses, tags.statuses.as_deref()),
+        )?;
         self.check_read_credentials(credentials)?;
         let runs = runs_body
             .as_deref()

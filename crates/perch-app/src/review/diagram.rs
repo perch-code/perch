@@ -14,7 +14,9 @@
 //! picture whole and no bigger than [`picture::MAX_SIDE`] on a side, so
 //! an opened diagram is cut into tiles it can each draw.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use floem::event::EventPropagation;
 use floem::kurbo::{Rect, Size};
@@ -31,19 +33,56 @@ use crate::review::picture::{self, Drawing};
 use crate::theme;
 use crate::ui::widgets::icon_button;
 
+const DIAGRAM_CACHE_LIMIT: usize = 64;
+
+thread_local! {
+    static DIAGRAM_CACHE: RefCell<HashMap<(u64, usize, u64), Result<(Drawing, String), String>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn diagram_cache_key(source: &str, palette_id: u64) -> (u64, usize, u64) {
+    let mut h = DefaultHasher::new();
+    source.hash(&mut h);
+    (h.finish(), source.len(), palette_id)
+}
+
+/// `source` laid out and parsed as a `Drawing` + SVG in the current palette's
+/// colours, caching across remounts and theme toggles and avoiding a redundant
+/// second SVG parse when `fit` does not alter the `viewBox`.
+fn render_cached(source: &str, palette_id: u64) -> Result<(Drawing, String), String> {
+    let key = diagram_cache_key(source, palette_id);
+    if let Some(hit) = DIAGRAM_CACHE.with_borrow(|cache| cache.get(&key).cloned()) {
+        return hit;
+    }
+    let result = (|| {
+        let svg = mermaid_svg::render_with(source, &perch_theme()).map_err(|e| e.to_string())?;
+        let drawing = Drawing::parse(&svg)?;
+        match fit(&svg, drawing.size(), drawing.bounds()) {
+            Some(fitted) => Ok((Drawing::parse(&fitted)?, fitted)),
+            None => Ok((drawing, svg)),
+        }
+    })();
+    DIAGRAM_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= DIAGRAM_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+    });
+    result
+}
+
 /// `source` laid out and drawn in the appearance's colours, or why not.
 #[cfg(test)]
 pub fn render(source: &str) -> Result<Drawing, String> {
-    Drawing::parse(&markup(source)?)
+    render_cached(source, theme::styling_id(0)).map(|(drawing, _)| drawing)
 }
 
 /// `source` laid out as an SVG in the appearance's colours. mermaid-svg
 /// can draw past the frame it gives itself, a sequence diagram's note to
 /// self say, so the frame is widened to what it draws.
+#[cfg(test)]
 fn markup(source: &str) -> Result<String, String> {
-    let svg = mermaid_svg::render_with(source, &perch_theme()).map_err(|e| e.to_string())?;
-    let drawing = Drawing::parse(&svg)?;
-    Ok(fit(&svg, drawing.size(), drawing.bounds()).unwrap_or(svg))
+    render_cached(source, theme::styling_id(0)).map(|(_, svg)| svg)
 }
 
 /// Room left around what is drawn past the frame.
@@ -154,13 +193,13 @@ fn tiles(svg: &str) -> Option<(Size, Vec<(Rect, Drawing)>)> {
 /// One shrunk to fit opens at its own size on a click. One that can't be
 /// laid out is what `broken` makes of mermaid-svg's reason.
 pub fn view(source: String, broken: impl Fn(String) -> AnyView + 'static) -> impl IntoView {
-    dyn_container(theme::current_palette, move |_| {
-        let laid_out = markup(&source).and_then(|svg| Ok((Drawing::parse(&svg)?, svg)));
-        match laid_out {
+    dyn_container(
+        || theme::styling_id(0),
+        move |palette_id| match render_cached(&source, palette_id) {
             Ok((drawing, svg)) => figure(drawing, svg).into_any(),
             Err(why) => broken(why),
-        }
-    })
+        },
+    )
     .debug_name("diagram")
     .style(|s| s.width_full())
 }

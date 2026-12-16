@@ -1,15 +1,22 @@
 //! Small building blocks shared by the panels.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Weak};
+
 use floem::event::EventPropagation;
-use floem::peniko::Color;
+use floem::peniko::{Blob, Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality};
 use floem::prelude::*;
+use floem::reactive::Effect;
 use floem::style::Style;
-use floem::views::{dyn_container, img, svg, Container, Decorators, Empty, Label, Stack};
+use floem::views::{dyn_container, Container, Decorators, Empty, Label, Stack, SvgClass, SvgColor};
+use floem::{Renderer, View, ViewId};
 use perch_core::SubjectState;
 
-use crate::icons::{self, SidebarIcon};
+use crate::icons::{self, CachedSvg, SidebarIcon};
 use crate::state::{AppState, Checked};
-use floem::style::ObjectFit;
 
 use crate::theme::{self, Ink};
 
@@ -831,6 +838,138 @@ pub(crate) fn underlined_link(s: floem::style::Style) -> floem::style::Style {
     .hover(|s| s.border_color(theme::fg_muted()))
 }
 
+floem::prop_extractor! {
+    CachedSvgStyle {
+        svg_color: SvgColor,
+        text_color: floem::style::TextColor,
+    }
+}
+
+struct CachedSvgView {
+    id: ViewId,
+    svg: Option<Arc<CachedSvg>>,
+    svg_style: CachedSvgStyle,
+    aspect_ratio: f32,
+}
+
+impl CachedSvgView {
+    fn from_cached(svg: Option<Arc<CachedSvg>>) -> Self {
+        let aspect_ratio = match svg.as_ref() {
+            Some(s) if s.height != 0.0 => s.width / s.height,
+            Some(_) => f32::NAN,
+            None => 1.0,
+        };
+        Self {
+            id: ViewId::new(),
+            svg,
+            svg_style: Default::default(),
+            aspect_ratio,
+        }
+    }
+}
+
+impl View for CachedSvgView {
+    fn id(&self) -> ViewId {
+        self.id
+    }
+
+    fn debug_name(&self) -> Cow<'static, str> {
+        "Svg".into()
+    }
+
+    fn view_style(&self) -> Option<Style> {
+        if !self.aspect_ratio.is_nan() {
+            Some(Style::new().aspect_ratio(self.aspect_ratio))
+        } else {
+            None
+        }
+    }
+
+    fn style_pass(&mut self, cx: &mut floem::context::StyleCx<'_>) {
+        let style = cx.style();
+        self.svg_style.read_style(cx, &style);
+        if let Some(svg) = &self.svg {
+            let aspect_ratio = svg.width / svg.height;
+            if self.aspect_ratio != aspect_ratio {
+                self.aspect_ratio = aspect_ratio;
+            }
+        }
+    }
+
+    fn update(&mut self, _cx: &mut floem::context::UpdateCx, state: Box<dyn std::any::Any>) {
+        if let Ok(next) = state.downcast::<Option<Arc<CachedSvg>>>() {
+            let next = *next;
+            let same = match (&self.svg, &next) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return;
+            }
+            let old_size = self.svg.as_ref().map(|s| (s.width, s.height));
+            let new_size = next.as_ref().map(|s| (s.width, s.height));
+            self.aspect_ratio = next.as_ref().map_or(f32::NAN, |s| {
+                if s.height == 0.0 {
+                    f32::NAN
+                } else {
+                    s.width / s.height
+                }
+            });
+            self.svg = next;
+            if old_size != new_size {
+                self.id.request_layout();
+            }
+            self.id.request_paint();
+        }
+    }
+
+    fn paint(&mut self, cx: &mut floem::context::PaintCx) {
+        if let Some(svg) = self.svg.as_ref() {
+            let layout = self.id.get_layout().unwrap_or_default();
+            let rect = floem::kurbo::Size::new(
+                f64::from(layout.size.width),
+                f64::from(layout.size.height),
+            )
+            .to_rect();
+            let color = self
+                .svg_style
+                .svg_color()
+                .or_else(|| self.svg_style.text_color().map(Brush::Solid));
+            cx.draw_svg(
+                floem_renderer::Svg {
+                    tree: &svg.tree,
+                    hash: &svg.hash,
+                },
+                rect,
+                color.as_ref(),
+            );
+        }
+    }
+}
+
+fn static_cached_icon(
+    svg: Option<Arc<CachedSvg>>,
+    color: impl Fn() -> Color + 'static,
+) -> impl IntoView {
+    CachedSvgView::from_cached(svg)
+        .class(SvgClass)
+        .style(move |s| s.size(16.0, 16.0).color(color()))
+}
+
+fn reactive_cached_icon(
+    source: impl Fn() -> Option<Arc<CachedSvg>> + 'static,
+    color: impl Fn() -> Color + 'static,
+) -> impl IntoView {
+    let view = CachedSvgView::from_cached(None);
+    let id = view.id;
+    Effect::new(move |_| {
+        id.update_state(source());
+    });
+    view.class(SvgClass)
+        .style(move |s| s.size(16.0, 16.0).color(color()))
+}
+
 /// A 16px icon in a colour of its own.
 ///
 /// floem draws an SVG in the view's text colour rather than the markup's
@@ -840,17 +979,44 @@ pub fn icon_in(
     source: impl Fn() -> String + 'static,
     color: impl Fn() -> Color + 'static,
 ) -> impl IntoView {
-    svg(source).style(move |s| s.size(16.0, 16.0).color(color()))
+    reactive_cached_icon(
+        move || {
+            let markup = source();
+            icons::cached_svg_from_str(&markup)
+        },
+        color,
+    )
 }
 
 pub fn sidebar_glyph(name: SidebarIcon, color: impl Ink) -> impl IntoView {
-    icon_in(move || icons::sidebar_icon(name, color()), color)
+    static_cached_icon(Some(icons::cached_sidebar_svg(name)), color)
+}
+
+pub fn dynamic_sidebar_glyph(
+    name: impl Fn() -> SidebarIcon + 'static,
+    color: impl Fn() -> Color + 'static,
+) -> impl IntoView {
+    reactive_cached_icon(move || Some(icons::cached_sidebar_svg(name())), color)
 }
 
 /// The pull request or issue state glyph GitHub draws, in `color`: the
 /// state's own colour on a live row, or a grey on an archived one.
 pub fn state_glyph(state: SubjectState, color: impl Ink) -> impl IntoView {
-    icon_in(move || icons::state_icon(state), color)
+    static_cached_icon(Some(icons::cached_state_svg(state)), color)
+}
+
+pub(crate) fn agent_logo_glyph(
+    backend: perch_agent::Backend,
+    color: impl Fn() -> Color + 'static,
+) -> impl IntoView {
+    static_cached_icon(icons::cached_agent_logo_svg(backend), color)
+}
+
+pub(crate) fn agent_avatar_glyph(
+    backend: Option<perch_agent::Backend>,
+    color: impl Fn() -> Color + 'static,
+) -> impl IntoView {
+    static_cached_icon(Some(icons::cached_agent_avatar_svg(backend)), color)
 }
 
 /// A checkbox.
@@ -865,10 +1031,11 @@ pub fn checkbox(
     // picks the fill, and a closure that captures a thread id is not Copy.
     let checked = std::rc::Rc::new(checked);
     let for_glyph = checked.clone();
+    let checked_memo = floem::reactive::Memo::new(move |_| for_glyph());
 
     let box_ = Container::new(
         dyn_container(
-            move || for_glyph(),
+            move || checked_memo.get(),
             |checked| match checked {
                 Checked::Empty => Empty::new().into_any(),
                 Checked::Full => sidebar_glyph(SidebarIcon::Check, theme::canvas).into_any(),
@@ -997,11 +1164,8 @@ pub fn icon_button(
     color: impl Fn() -> Color + 'static + Copy,
     on_click: impl Fn() + 'static,
 ) -> impl IntoView {
-    Container::new(icon_in(
-        move || icons::sidebar_icon(glyph(), color()),
-        color,
-    ))
-    .on_event_stop(floem::event::listener::Click, move |_, _| on_click())
+    Container::new(dynamic_sidebar_glyph(glyph, color))
+        .on_event_stop(floem::event::listener::Click, move |_, _| on_click())
     .style(|s| {
         clickable(s)
             .size(26.0, 26.0)
@@ -1243,7 +1407,7 @@ pub(crate) fn error_line(message: Option<String>, debug: &'static str) -> floem:
     Stack::horizontal((
         sidebar_glyph(SidebarIcon::Warning, theme::closed)
             .style(|s| s.size(14.0, 14.0).margin_right(7.0).flex_shrink(0.0_f32)),
-        Label::derived(move || message.clone())
+        Label::new(message)
             .debug_name(debug)
             .style(|s| {
                 s.min_width(0.0)
@@ -1280,12 +1444,145 @@ pub fn avatar(
     avatar_for_repo(state, url, size, seed, None)
 }
 
+/// Arc-wrapped avatar PNG bytes with O(1) pointer-identity fast path in
+/// `PartialEq`, so unchanged avatars in memoized views don't memcmp kilobytes
+/// of PNG data whenever an unrelated avatar arrives.
+#[derive(Clone, Debug)]
+pub(crate) struct AvatarBytes(pub Arc<Vec<u8>>);
+
+impl PartialEq for AvatarBytes {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+struct DecodedAvatar {
+    brush: ImageBrush,
+    hash: [u8; 8],
+}
+
+const AVATAR_DECODE_CACHE_LIMIT: usize = 512;
+
+thread_local! {
+    static AVATAR_PTR_CACHE: RefCell<HashMap<usize, (Weak<Vec<u8>>, Arc<DecodedAvatar>)>> =
+        RefCell::new(HashMap::new());
+    static AVATAR_CONTENT_CACHE: RefCell<HashMap<(u64, u64, usize), Arc<DecodedAvatar>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn avatar_content_key(bytes: &[u8]) -> (u64, u64, usize) {
+    let mut h1 = DefaultHasher::new();
+    bytes.hash(&mut h1);
+    let mut h2 = DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15_u64.hash(&mut h2);
+    bytes.len().hash(&mut h2);
+    for chunk in bytes.chunks(16) {
+        chunk.hash(&mut h2);
+    }
+    (h1.finish(), h2.finish(), bytes.len())
+}
+
+fn decode_cached_avatar(bytes: &Arc<Vec<u8>>) -> Arc<DecodedAvatar> {
+    let ptr = Arc::as_ptr(bytes) as usize;
+    if let Some(hit) = AVATAR_PTR_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&ptr)
+            .and_then(|(weak, decoded)| {
+                weak.upgrade()
+                    .is_some_and(|w| Arc::ptr_eq(&w, bytes))
+                    .then(|| Arc::clone(decoded))
+            })
+    }) {
+        return hit;
+    }
+
+    let content_key = avatar_content_key(bytes);
+    let decoded = AVATAR_CONTENT_CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&content_key) {
+            return Arc::clone(hit);
+        }
+        let image = image::load_from_memory(bytes).ok();
+        let width = image.as_ref().map_or(0, |img| img.width());
+        let height = image.as_ref().map_or(0, |img| img.height());
+        let rgba = image.map_or_else(Vec::new, |img| img.into_rgba8().into_vec());
+        let mut h = DefaultHasher::new();
+        b"perch-avatar-img".hash(&mut h);
+        content_key.hash(&mut h);
+        let brush = ImageBrush::new(ImageData {
+            data: Blob::new(Arc::new(rgba)),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width,
+            height,
+        })
+        .with_quality(ImageQuality::High);
+        let decoded = Arc::new(DecodedAvatar {
+            brush,
+            hash: h.finish().to_be_bytes(),
+        });
+        let mut map = cache.borrow_mut();
+        if map.len() >= AVATAR_DECODE_CACHE_LIMIT {
+            map.clear();
+        }
+        map.insert(content_key, Arc::clone(&decoded));
+        decoded
+    });
+
+    AVATAR_PTR_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= AVATAR_DECODE_CACHE_LIMIT {
+            map.retain(|_, (weak, _)| weak.strong_count() > 0);
+            if map.len() >= AVATAR_DECODE_CACHE_LIMIT {
+                map.clear();
+            }
+        }
+        map.insert(ptr, (Arc::downgrade(bytes), Arc::clone(&decoded)));
+    });
+    decoded
+}
+
+struct CachedAvatarImg {
+    id: ViewId,
+    decoded: Arc<DecodedAvatar>,
+}
+
+impl CachedAvatarImg {
+    fn new(bytes: &Arc<Vec<u8>>) -> Self {
+        Self {
+            id: ViewId::new(),
+            decoded: decode_cached_avatar(bytes),
+        }
+    }
+}
+
+impl View for CachedAvatarImg {
+    fn id(&self) -> ViewId {
+        self.id
+    }
+
+    fn debug_name(&self) -> Cow<'static, str> {
+        "Img".into()
+    }
+
+    fn paint(&mut self, cx: &mut floem::context::PaintCx) {
+        let content_rect = self.id.get_content_rect_local();
+        cx.draw_img(
+            floem_renderer::Img {
+                img: self.decoded.brush.clone(),
+                hash: &self.decoded.hash,
+            },
+            content_rect,
+        );
+    }
+}
+
 pub(crate) fn avatar_memo(
     state: AppState,
     url: impl Fn() -> String + 'static,
     size: f64,
     repo: Option<String>,
-) -> floem::reactive::Memo<(f64, Option<std::sync::Arc<Vec<u8>>>)> {
+) -> floem::reactive::Memo<(f64, Option<AvatarBytes>)> {
     // Every face reads the one map of avatars, and a dyn_container rebuilds
     // on every write to what it reads. Keyed on the map itself, each face
     // arriving rebuilt every face on screen, decoding its picture again: at
@@ -1298,12 +1595,15 @@ pub(crate) fn avatar_memo(
             None => state.avatar_for(&url),
         };
         let is_app = entry.as_ref().is_some_and(|entry| entry.is_app_avatar);
-        (avatar_radius(size, is_app), entry.map(|entry| entry.bytes))
+        (
+            avatar_radius(size, is_app),
+            entry.map(|entry| AvatarBytes(entry.bytes)),
+        )
     })
 }
 
 pub(crate) fn avatar_from_memo(
-    face: floem::reactive::Memo<(f64, Option<std::sync::Arc<Vec<u8>>>)>,
+    face: floem::reactive::Memo<(f64, Option<AvatarBytes>)>,
     size: f64,
     seed: String,
 ) -> impl IntoView {
@@ -1313,8 +1613,8 @@ pub(crate) fn avatar_from_memo(
             // The picture comes cut to its shape (`backend::avatar`) and is
             // drawn as it is, filling its square. A clip would round it with
             // a hard edge, and not at all half under the top of a list.
-            Some(bytes) => img(move || bytes.as_ref().clone())
-                .style(move |s| s.size(size, size).object_fit(ObjectFit::Fill))
+            Some(bytes) => CachedAvatarImg::new(&bytes.0)
+                .style(move |s| s.size(size, size))
                 .into_any(),
             None => {
                 let initial = seed
@@ -1323,7 +1623,7 @@ pub(crate) fn avatar_from_memo(
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "?".into());
                 let seed = seed.clone();
-                Container::new(Label::derived(move || initial.clone()).style(move |s| {
+                Container::new(Label::new(initial).style(move |s| {
                     s.font_size((size * 0.44) as f32)
                         .font_weight(theme::weight_strong())
                         .color(theme::fg_muted())

@@ -63,7 +63,7 @@ use floem::reactive::Memo;
 use floem::taffy::prelude::auto;
 use floem::taffy::GridTemplateComponent;
 use floem::text::{
-    Attrs, AttrsList, FamilyOwned, FontStyle, FontWeight, InlineBox, LineHeightValue,
+    Attrs, AttrsList, FontStyle, FontWeight, InlineBox, LineHeightValue,
 };
 use floem::views::{Container, Decorators, Empty, Label, Stack};
 use floem::AnyView;
@@ -72,7 +72,7 @@ use pulldown_cmark::{
     Tag, TagEnd,
 };
 
-use crate::icons::{self, SidebarIcon};
+use crate::icons::SidebarIcon;
 use crate::review::code_refs::{self, linked_run, Plan, Refs};
 use crate::review::emoji::emojify;
 use crate::review::images;
@@ -84,7 +84,7 @@ use crate::review::math::{self, Formula};
 use crate::review::model::ReviewState;
 use crate::review::suggestion::{Original, OriginalAt, SuggestionRange};
 use crate::theme;
-use crate::ui::widgets::{clickable, follow_link, icon_in, sidebar_glyph};
+use crate::ui::widgets::{clickable, follow_link, sidebar_glyph};
 
 /// The extensions GitHub renders. Not `Options::all()`: smart punctuation,
 /// wikilinks, definition lists, heading attributes and metadata blocks
@@ -3193,14 +3193,13 @@ fn details_view(summary: Vec<Span>, blocks: Vec<Block>, ctx: Ctx) -> AnyView {
     let side = theme::CHEVRON_GLYPH;
     // Centred on the first line of the summary, as a task box is.
     let lift = ((ctx.size * theme::PROSE_LINE_HEIGHT) as f64 - side) / 2.0;
-    let chevron = icon_in(
+    let chevron = crate::ui::widgets::dynamic_sidebar_glyph(
         move || {
-            let glyph = if shown.get() {
+            if shown.get() {
                 SidebarIcon::ChevronDown
             } else {
                 SidebarIcon::ChevronRight
-            };
-            icons::sidebar_icon(glyph, theme::fg_muted())
+            }
         },
         theme::fg_muted,
     )
@@ -3585,13 +3584,13 @@ fn suggestion_view(lines: Vec<String>, original: Option<Original>, foot: Option<
 /// A fenced block's text in the code font, its links in the links'
 /// colour.
 fn code_attrs(size: f32, links: &[(Range<usize>, Target)]) -> AttrsList {
-    let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+    let family = theme::code_font_families();
     let base = || {
         Attrs::new()
             .color(theme::fg())
             .font_size(size)
             .weight(theme::weight_body())
-            .family(&family)
+            .family(family)
             .line_height(LineHeightValue::Normal(theme::PROSE_CODE_LINE_HEIGHT))
     };
     let mut list = AttrsList::new(base());
@@ -3817,14 +3816,13 @@ fn references_view(references: Vec<Reference>, ctx: Ctx) -> AnyView {
 
             let title = reference.title.clone();
             let title_view = linked_line(title, Vec::new(), move || {
-                let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::FONT_STACK).collect();
                 let ink = if is_on() { theme::link() } else { theme::fg() };
                 let attrs = AttrsList::new(
                     Attrs::new()
                         .color(ink)
                         .font_size(title_size)
                         .weight(theme::weight_body())
-                        .family(&family)
+                        .family(theme::font_families())
                         .line_height(LineHeightValue::Normal(1.3)),
                 );
                 (attrs, Vec::new())
@@ -4045,9 +4043,12 @@ fn prose_view(
 ) -> AnyView {
     let plan = plan(&spans, refs);
     linked_run(plan, refs, move |links| {
-        let (text, _, links, _, formulas, citations) =
+        let (text, attrs, links, strikes, formulas, citations) =
             layout(&spans, size, weight, color, leading, links, refs);
         let (spans, styled_links) = (spans.clone(), links.clone());
+        // Reuse the initial `(attrs, strikes)` computed above on mount instead
+        // of running `layout()` a second time immediately inside `linked()`.
+        let initial = std::cell::RefCell::new(Some((attrs, strikes)));
         linked_text_citing(
             text,
             links,
@@ -4055,6 +4056,9 @@ fn prose_view(
             citations,
             hovered_citation,
             move || {
+                if let Some(first) = initial.borrow_mut().take() {
+                    return first;
+                }
                 let (_, attrs, _, strikes, _, _) = layout(
                     &spans,
                     size,
@@ -4178,14 +4182,14 @@ fn layout(
     Vec<Inline>,
     Vec<Citation>,
 ) {
-    let body: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::FONT_STACK).collect();
-    let code: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+    let body = theme::font_families();
+    let code = theme::code_font_families();
     let base = || {
         Attrs::new()
             .color(color())
             .font_size(size)
             .weight(weight)
-            .family(&body)
+            .family(body)
             .line_height(leading)
     };
     let mut list = AttrsList::new(base());
@@ -4284,7 +4288,7 @@ fn layout(
                 attrs = attrs.font_style(FontStyle::Italic);
             }
             if span.code {
-                attrs = attrs.family(&code).font_size(small_size(size));
+                attrs = attrs.family(code).font_size(small_size(size));
             }
             if linked {
                 attrs = attrs.color(ink);

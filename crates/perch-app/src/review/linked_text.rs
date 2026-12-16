@@ -69,7 +69,7 @@ use floem::peniko::Color;
 use floem::reactive::{Effect, RwSignal, SignalGet, SignalTrack, SignalUpdate};
 use floem::style::{CursorStyle, NoWrapOverflow, Selectable, TextOverflow};
 use floem::text::{
-    Attrs, AttrsList, Cursor, FamilyOwned, OverflowWrap, Selection, TextLayout, TextSelection,
+    Attrs, AttrsList, Cursor, OverflowWrap, Selection, TextLayout, TextSelection,
     TextWrapMode,
 };
 use floem::ui_events::keyboard::{Code, KeyState, KeyboardEvent};
@@ -809,7 +809,6 @@ fn linked(
         cut: Cell::new(None),
     });
     LEAVES.with_borrow_mut(|leaves| {
-        leaves.retain(|_, leaf| leaf.strong_count() > 0);
         leaves.insert(id, Rc::downgrade(&leaf));
     });
     if has_citations {
@@ -898,6 +897,9 @@ fn linked(
             if selected.as_ref().is_some_and(|(owner, _)| *owner == id) {
                 *selected = None;
             }
+        });
+        LEAVES.with_borrow_mut(|leaves| {
+            leaves.remove(&id);
         });
     })
 }
@@ -1650,7 +1652,11 @@ impl LinkedText {
                     }
                     return EventPropagation::Continue;
                 }
-                let hit = self.hit_at(point);
+                let hit = if self.links.is_empty() && self.leaf.citations.is_empty() {
+                    None
+                } else {
+                    self.hit_at(point)
+                };
                 let prev = self.hovered.get();
                 if hit != prev {
                     match hit {
@@ -1805,28 +1811,36 @@ impl View for LinkedText {
 
     fn paint(&mut self, cx: &mut PaintCx) {
         // What the find bar found goes down first, then the selection,
-        // under the rules and the glyphs.
-        let found = self
-            .with_shadow(|layout, origin| {
-                let (ranges, current) = &*self.leaf.found.borrow();
-                let mut rects = Vec::new();
-                for (i, range) in ranges.iter().enumerate() {
-                    let range = self.leaf.shadow_range(range.clone());
-                    let color = if Some(i) == *current {
-                        theme::find_current_bg()
-                    } else {
-                        theme::find_match_bg()
-                    };
-                    let selection = layout.selection_from_byte_range(range.start, range.end);
-                    layout.selection_geometry_with_line_metrics(&selection, |x0, y0, x1, y1| {
-                        rects.push((Rect::new(x0, y0, x1, y1) + origin.to_vec2(), color));
-                    });
-                }
-                rects
-            })
-            .unwrap_or_default();
-        for (rect, color) in found {
-            cx.fill(&rect, color, 0.0);
+        // under the rules and the glyphs. Skip building the shadow layout
+        // completely when there are no active find hits in this leaf.
+        let has_found = !self.leaf.found.borrow().0.is_empty();
+        if has_found {
+            let found = self
+                .with_shadow(|layout, origin| {
+                    let (ranges, current) = &*self.leaf.found.borrow();
+                    let mut rects = Vec::new();
+                    for (i, range) in ranges.iter().enumerate() {
+                        let range = self.leaf.shadow_range(range.clone());
+                        let color = if Some(i) == *current {
+                            theme::find_current_bg()
+                        } else {
+                            theme::find_match_bg()
+                        };
+                        let selection = layout.selection_from_byte_range(range.start, range.end);
+                        layout.selection_geometry_with_line_metrics(&selection, |x0, y0, x1, y1| {
+                            rects.push((Rect::new(x0, y0, x1, y1) + origin.to_vec2(), color));
+                        });
+                    }
+                    rects
+                })
+                .unwrap_or_default();
+            for (rect, color) in found {
+                cx.fill(&rect, color, 0.0);
+            }
+        } else if self.leaf.one_line {
+            // Single-line ellipsized text keeps its cut point current for
+            // ellipsis selection and copy semantics.
+            let _ = self.with_shadow(|_, _| ());
         }
         // The selection: this view's own, or what a drag from another
         // took of it.
@@ -2109,22 +2123,35 @@ fn draw_citation_pill(cx: &mut PaintCx, rect: Rect, number: usize, font_size: f3
         theme::fg_muted()
     };
     cx.fill(&rect.to_rounded_rect(rect.height() / 2.0), bg, 0.0);
-    let family: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::FONT_STACK).collect();
-    let attrs = AttrsList::new(
-        Attrs::new()
-            .color(fg)
-            .font_size(font_size)
-            .weight(theme::weight_strong())
-            .family(&family),
-    );
-    let mut layout = TextLayout::new();
-    layout.set_text(&number.to_string(), attrs, None);
-    let size = layout.size();
-    let pos = Point::new(
-        rect.x0 + (rect.width() - size.width) / 2.0,
-        rect.y0 + (rect.height() - size.height) / 2.0,
-    );
-    layout.draw(cx, pos);
+    thread_local! {
+        static PILL_LAYOUTS: RefCell<HashMap<(usize, u32, [u8; 4]), TextLayout>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (number, font_size.to_bits(), fg.to_rgba8().to_u8_array());
+    PILL_LAYOUTS.with_borrow_mut(|cache| {
+        if !cache.contains_key(&key) {
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            let attrs = AttrsList::new(
+                Attrs::new()
+                    .color(fg)
+                    .font_size(font_size)
+                    .weight(theme::weight_strong())
+                    .family(theme::font_families()),
+            );
+            let mut layout = TextLayout::new();
+            layout.set_text(&number.to_string(), attrs, None);
+            cache.insert(key, layout);
+        }
+        let layout = cache.get(&key).expect("pill layout cached");
+        let size = layout.size();
+        let pos = Point::new(
+            rect.x0 + (rect.width() - size.width) / 2.0,
+            rect.y0 + (rect.height() - size.height) / 2.0,
+        );
+        layout.draw(cx, pos);
+    });
 }
 
 /// One rule per run of glyphs a strike crosses, at that run's strikeout

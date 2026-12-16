@@ -42,8 +42,9 @@ pub fn tab_bar(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl 
     // A memo, so the file's notes are built again when a file comes to
     // show or goes, and not on every write to the tab.
     let showing_file = floem::reactive::Memo::new(move |_| on_file(state));
+    let tabs_empty = floem::reactive::Memo::new(move |_| state.tabs.with(|t| t.is_empty()));
     Stack::horizontal((
-        dyn_container(move || state.tabs.with(|t| t.is_empty()), {
+        dyn_container(move || tabs_empty.get(), {
             let backend = backend.clone();
             move |empty| {
                 if empty {
@@ -357,14 +358,14 @@ fn close_button(on_close: impl Fn() + 'static) -> impl IntoView {
 /// picture has no lines on the screen to jump between, so it has none of
 /// this until it is shown as markup, and neither does Conversation.
 fn change_nav(state: ReviewState) -> impl IntoView {
-    let count = move || {
+    let count = floem::reactive::Memo::new(move |_| {
         if !on_file(state) || state.drawn() {
             return 0;
         }
         state.active_file().map(|f| f.change_count()).unwrap_or(0)
-    };
+    });
 
-    dyn_container(count, move |n| {
+    dyn_container(move || count.get(), move |n| {
         if n == 0 {
             Empty::new().into_any()
         } else {

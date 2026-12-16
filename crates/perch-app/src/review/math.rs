@@ -84,9 +84,10 @@ impl PartialEq for Formula {
     }
 }
 
-/// The formulas typeset so far, by TeX and whether set as display math,
-/// with `None` for one that could not be.
-type Typeset = HashMap<(String, bool), Option<Rc<Formula>>>;
+/// The formulas typeset so far, indexed by TeX string and inline/display slot,
+/// with `Some(None)` for one that could not be. Keying the map by `String`
+/// lets cache hits look up by `&str` with zero allocation.
+type Typeset = HashMap<String, [Option<Option<Rc<Formula>>>; 2]>;
 
 thread_local! {
     static FONT: Option<MathFont> = MathFont::stix_two_math().ok();
@@ -97,16 +98,17 @@ thread_local! {
 /// own; `None` when it cannot be. Kept for the session, so a thread drawn
 /// again sets nothing again.
 pub fn typeset(source: &str, display: bool) -> Option<Rc<Formula>> {
-    let key = (source.to_string(), display);
-    if let Some(set) = SET.with_borrow(|set| set.get(&key).cloned()) {
-        return set;
+    let slot = usize::from(display);
+    if let Some(hit) = SET.with_borrow(|set| set.get(source).and_then(|pair| pair[slot].clone())) {
+        return hit;
     }
     let formula = set(source, display).map(Rc::new);
     SET.with_borrow_mut(|set| {
         if set.len() >= KEPT {
             set.clear();
         }
-        set.insert(key, formula.clone());
+        let pair = set.entry(source.to_string()).or_insert([None, None]);
+        pair[slot] = Some(formula.clone());
     });
     formula
 }

@@ -164,7 +164,13 @@ impl Cache {
             return Ok(None);
         };
         // A legacy ID has no kind. It cannot designate one of two same-number subjects.
-        Ok(self.conn.query_row("SELECT MIN(id) FROM history_subjects WHERE repo=?1 AND number=?2 HAVING count(*)=1",params![repo.canonical(), number],|r|r.get(0)).optional()?)
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT MIN(id) FROM history_subjects WHERE repo=?1 AND number=?2 HAVING count(*)=1",
+            )?
+            .query_row(params![repo.canonical(), number], |r| r.get(0))
+            .optional()?)
     }
 
     pub fn delete_history_subject(&self, id: &str) -> Result<(), CacheError> {
@@ -190,11 +196,12 @@ impl Cache {
         };
         let Some((subject, discussion, web_url)) = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT subject_json,discussion_json,web_url FROM history_subjects WHERE id=?1",
-                [&id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)),
-            )
+            )?
+            .query_row([&id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
+            })
             .optional()?
         else {
             return Ok(None);
@@ -212,7 +219,7 @@ impl Cache {
     pub fn load_history_locations(&self) -> Result<Vec<(String, HistorySubject)>, CacheError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT repo, number, kind = 'pr' FROM history_subjects")?;
+            .prepare_cached("SELECT repo, number, kind = 'pr' FROM history_subjects")?;
         let rows = stmt.query_map([], |row| {
             let kind = if row.get::<_, bool>(2)? {
                 SubjectKind::PullRequest
@@ -236,7 +243,7 @@ impl Cache {
     ) -> Result<Vec<HistorySubject>, CacheError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT number, kind = 'pr' FROM history_subjects WHERE repo = ?1")?;
+            .prepare_cached("SELECT number, kind = 'pr' FROM history_subjects WHERE repo = ?1")?;
         let rows = stmt.query_map([repo.canonical()], |r| {
             Ok(HistorySubject {
                 number: r.get(0)?,
@@ -251,7 +258,7 @@ impl Cache {
     }
 
     pub fn load_history_ids(&self) -> Result<Vec<String>, CacheError> {
-        let mut stmt = self.conn.prepare("SELECT id FROM history_subjects")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id FROM history_subjects")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

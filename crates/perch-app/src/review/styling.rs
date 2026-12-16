@@ -22,9 +22,8 @@ use floem::views::editor::id::EditorId;
 use floem::views::editor::layout::{LineExtraStyle, TextLayoutLine};
 use floem::views::editor::text::Styling;
 use floem::views::editor::EditorStyle;
-use perch_syntax::Span;
 
-use crate::review::doc::{Doc, DocRow, Piece, Tint};
+use crate::review::doc::{Doc, DocRow, Tint};
 use crate::review::editor::Side;
 use crate::review::find::Match;
 use crate::review::model::{Highlights, LiveFile};
@@ -52,7 +51,6 @@ pub struct PerchStyling {
     /// bar is on. Read live the same way.
     find: RwSignal<Arc<Vec<Match>>>,
     find_current: RwSignal<Option<usize>>,
-    families: Vec<FamilyOwned>,
     /// Cache key. Bumped per loaded file so the editor drops layouts from the
     /// file before; without this a second file reuses the first one's colours.
     id: u64,
@@ -76,7 +74,6 @@ impl PerchStyling {
             highlights,
             find,
             find_current,
-            families: FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect(),
             id,
         }
     }
@@ -100,16 +97,110 @@ impl PerchStyling {
         }
     }
 
-    /// The columns of the caret's symbol's uses on a row: those on the
-    /// row's head line or base line, clamped to the part of the line the
-    /// row shows. A row that is neither, a divider, filler or spacer, has
-    /// none; a use inside a fold is on no row until a reveal puts it on
-    /// one.
-    fn highlights_for(&self, row: usize) -> Vec<(usize, usize)> {
-        let (head, base) = self
+    /// Push extra background styles for the caret's symbol's uses on `row`,
+    /// skipping work immediately when there are no active highlights.
+    fn push_highlights(&self, row: usize, line_height: f64, layout_line: &mut TextLayoutLine) {
+        if self.highlights.with_untracked(|h| h.is_empty()) {
+            return;
+        }
+        let (head, base, piece) = self
             .doc
-            .with_untracked(|d| (d.head_line(row), d.base_line(row)));
-        let piece = self.piece(row);
+            .with_untracked(|d| (d.head_line(row), d.base_line(row), d.piece(row)));
+        let color = theme::symbol_highlight_bg();
+        self.highlights.with_untracked(|h| {
+            let (ranges, target) = if let Some(head) = head {
+                (&h.head, head)
+            } else if let Some(base) = base {
+                (&h.base, base)
+            } else {
+                return;
+            };
+            // `finish_highlights` keeps ranges sorted by line, so we jump
+            // straight to `target` in O(log H); if unsorted (e.g. direct test
+            // construction), fall back to a scan.
+            let is_sorted = ranges.windows(2).all(|w| w[0].0 <= w[1].0);
+            if is_sorted {
+                let first = ranges.partition_point(|(line, _, _)| *line < target);
+                for &(line, start, end) in &ranges[first..] {
+                    if line != target {
+                        break;
+                    }
+                    if let Some((start, end)) = piece.clip(start, end) {
+                        push_range_bg(layout_line, start, end, line_height, color);
+                    }
+                }
+            } else {
+                for &(line, start, end) in ranges {
+                    if line == target {
+                        if let Some((start, end)) = piece.clip(start, end) {
+                            push_range_bg(layout_line, start, end, line_height, color);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Push extra background styles for the find bar's matches on `row`,
+    /// skipping work immediately when the find match list is empty.
+    fn push_matches(&self, row: usize, line_height: f64, layout_line: &mut TextLayoutLine) {
+        if self.find.with_untracked(|m| m.is_empty()) {
+            return;
+        }
+        let Some((display, tint, piece)) = self.doc.with_untracked(|d| match d.rows.get(row) {
+            Some(DocRow::Line { display, tint } | DocRow::Wrap { display, tint }) => {
+                Some((*display, *tint, d.piece(row)))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let display = match self.side {
+            Some(Side::Base) => match self.file.with_untracked(|f| f.display_of_base(display)) {
+                Some(d) => d,
+                None => return,
+            },
+            _ => display,
+        };
+        let mark_current = match (self.side, tint) {
+            (Some(Side::Base), Tint::Plain) => self
+                .active_side
+                .is_some_and(|a| a.get_untracked() == Side::Base),
+            (Some(Side::Head), Tint::Plain) => self
+                .active_side
+                .is_none_or(|a| a.get_untracked() == Side::Head),
+            _ => true,
+        };
+        let current = self.find_current.get_untracked();
+        self.find.with_untracked(|matches| {
+            let first = matches.partition_point(|m| m.display < display);
+            if matches.get(first).is_none_or(|m| m.display != display) {
+                return;
+            }
+            let match_bg = theme::find_match_bg();
+            let mut current_bg = None;
+            for (i, m) in matches[first..]
+                .iter()
+                .take_while(|m| m.display == display)
+                .enumerate()
+            {
+                if let Some((start, end)) = piece.clip(m.start, m.end) {
+                    let color = if mark_current && current == Some(first + i) {
+                        *current_bg.get_or_insert_with(theme::find_current_bg)
+                    } else {
+                        match_bg
+                    };
+                    push_range_bg(layout_line, start, end, line_height, color);
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn highlights_for(&self, row: usize) -> Vec<(usize, usize)> {
+        let (head, base, piece) = self
+            .doc
+            .with_untracked(|d| (d.head_line(row), d.base_line(row), d.piece(row)));
         self.highlights.with_untracked(|h| {
             let (ranges, target) = if let Some(head) = head {
                 (&h.head, head)
@@ -126,16 +217,14 @@ impl PerchStyling {
         })
     }
 
-    /// The columns of the find bar's matches on a row, each with whether
-    /// it is the one the bar is on: those on the row's unified display
-    /// line, clamped to the part of the line the row shows. On a split's
-    /// base side the row's line is a base line, mapped to its ghost or its
-    /// aligned unchanged row in the unified buffer; an unchanged row's
-    /// current match is marked on the active side alone.
+    #[cfg(test)]
     fn matches_for(&self, row: usize) -> Vec<(usize, usize, bool)> {
-        let (Some(DocRow::Line { display, tint }) | Some(DocRow::Wrap { display, tint })) =
-            self.row(row)
-        else {
+        let Some((display, tint, piece)) = self.doc.with_untracked(|d| match d.rows.get(row) {
+            Some(DocRow::Line { display, tint } | DocRow::Wrap { display, tint }) => {
+                Some((*display, *tint, d.piece(row)))
+            }
+            _ => None,
+        }) else {
             return Vec::new();
         };
         let display = match self.side {
@@ -154,10 +243,8 @@ impl PerchStyling {
                 .is_none_or(|a| a.get_untracked() == Side::Head),
             _ => true,
         };
-        let piece = self.piece(row);
         let current = self.find_current.get_untracked();
         self.find.with_untracked(|matches| {
-            // In order down the file, so the row's are one run of it.
             let first = matches.partition_point(|m| m.display < display);
             matches[first..]
                 .iter()
@@ -171,68 +258,61 @@ impl PerchStyling {
         })
     }
 
-    fn row(&self, row: usize) -> Option<DocRow> {
-        self.doc.with_untracked(|d| d.rows.get(row).cloned())
-    }
-
-    /// Highlight spans for a row, taken from whichever side of the diff
-    /// its line came from, as columns of the part of the line the row
-    /// shows. A row that is no line has none.
-    fn spans_for(&self, row: usize) -> Vec<Span> {
-        let (Some(DocRow::Line { display, .. }) | Some(DocRow::Wrap { display, .. })) =
-            self.row(row)
-        else {
+    #[cfg(test)]
+    fn spans_for(&self, row: usize) -> Vec<perch_syntax::Span> {
+        let Some((display, piece)) = self.doc.with_untracked(|d| match d.rows.get(row) {
+            Some(DocRow::Line { display, .. } | DocRow::Wrap { display, .. }) => {
+                Some((*display, d.piece(row)))
+            }
+            _ => None,
+        }) else {
             return Vec::new();
         };
-        let piece = self.piece(row);
-        let spans = self.file.with_untracked(|file| {
-            match self.side {
-                // The base side's document is over the base file, whose
-                // display lines are its own.
+        self.file.with_untracked(|file| {
+            let spans = match self.side {
                 Some(Side::Base) => file.base_spans.line(display),
                 Some(Side::Head) | None => match file.buffer.row(display) {
                     Some(perch_git::Row::Head { head_line, .. }) => file.head_spans.line(head_line),
                     Some(perch_git::Row::Deleted { base_line }) => file.base_spans.line(base_line),
                     None => &[],
                 },
-            }
-            .to_vec()
-        });
-        spans
-            .into_iter()
-            .filter_map(|span| {
-                let (start, end) = piece.clip(span.start, span.end)?;
-                Some(Span { start, end, ..span })
-            })
-            .collect()
+            };
+            spans
+                .iter()
+                .filter_map(|span| {
+                    let (start, end) = piece.clip(span.start, span.end)?;
+                    Some(perch_syntax::Span {
+                        start,
+                        end,
+                        ..*span
+                    })
+                })
+                .collect()
+        })
     }
+}
 
-    /// Whether a row is a ghost of the stacked view: a removed line spliced
-    /// in among the head's. A split's left is the old file whole, and reads
-    /// in full colour.
-    fn is_ghost(&self, row: usize) -> bool {
-        self.side.is_none()
-            && matches!(
-                self.row(row),
-                Some(
-                    DocRow::Line {
-                        tint: Tint::Deleted,
-                        ..
-                    } | DocRow::Wrap {
-                        tint: Tint::Deleted,
-                        ..
-                    }
-                )
-            )
+fn push_range_bg(
+    layout_line: &mut TextLayoutLine,
+    start: usize,
+    end: usize,
+    height: f64,
+    color: floem::peniko::Color,
+) {
+    let x0 = layout_line.text.cursor_point(start, Affinity::Downstream).x;
+    let x1 = layout_line.text.cursor_point(end, Affinity::Upstream).x;
+    if x1 <= x0 {
+        return;
     }
-
-    fn line_len(&self, row: usize) -> usize {
-        self.doc.with_untracked(|d| d.line(row).len())
-    }
-
-    fn piece(&self, row: usize) -> Piece {
-        self.doc.with_untracked(|d| d.piece(row))
-    }
+    layout_line.extra_style.push(LineExtraStyle {
+        x: x0,
+        y: 0.0,
+        width: Some(x1 - x0),
+        height,
+        bg_color: Some(color),
+        under_line: None,
+        wave_line: None,
+    });
 }
 
 impl Styling for PerchStyling {
@@ -250,7 +330,7 @@ impl Styling for PerchStyling {
     }
 
     fn font_family(&self, _edid: EditorId, _line: usize) -> Cow<'_, [FamilyOwned]> {
-        Cow::Borrowed(&self.families)
+        Cow::Borrowed(theme::code_font_families())
     }
 
     fn tab_width(&self, _edid: EditorId, _line: usize) -> usize {
@@ -270,25 +350,52 @@ impl Styling for PerchStyling {
         default: Attrs,
         attrs: &mut AttrsList,
     ) {
-        // Removed code is context, not the thing under review, so it is
-        // dimmed rather than fully coloured.
-        if self.is_ghost(line) {
-            let span_len = self.line_len(line);
-            if span_len > 0 {
-                attrs.add_span(0..span_len, default.clone().color(theme::diff_deleted_fg()));
+        let Some((display, tint, piece, line_len)) =
+            self.doc.with_untracked(|d| match d.rows.get(line) {
+                Some(DocRow::Line { display, tint } | DocRow::Wrap { display, tint }) => {
+                    Some((*display, *tint, d.piece(line), d.line(line).len()))
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        // Removed code in the stacked view is context, not the thing under
+        // review, so it is dimmed rather than fully coloured.
+        if self.side.is_none() && tint == Tint::Deleted {
+            if line_len > 0 {
+                attrs.add_span(0..line_len, default.clone().color(theme::diff_deleted_fg()));
             }
             return;
         }
 
-        for span in self.spans_for(line) {
-            if span.start >= span.end {
-                continue;
+        let palette = theme::current_palette();
+        self.file.with_untracked(|file| {
+            let spans = match self.side {
+                // The base side's document is over the base file, whose
+                // display lines are its own.
+                Some(Side::Base) => file.base_spans.line(display),
+                Some(Side::Head) | None => match file.buffer.row(display) {
+                    Some(perch_git::Row::Head { head_line, .. }) => file.head_spans.line(head_line),
+                    Some(perch_git::Row::Deleted { base_line }) => file.base_spans.line(base_line),
+                    None => &[],
+                },
+            };
+            for span in spans {
+                let Some((start, end)) = piece.clip(span.start, span.end) else {
+                    continue;
+                };
+                if start < end {
+                    attrs.add_span(
+                        start..end,
+                        default
+                            .clone()
+                            .color(theme::syntax_color_for(palette, span.capture)),
+                    );
+                }
             }
-            attrs.add_span(
-                span.start..span.end,
-                default.clone().color(theme::syntax_color(span.capture)),
-            );
-        }
+        });
     }
 
     fn apply_layout_styles(
@@ -300,37 +407,14 @@ impl Styling for PerchStyling {
     ) {
         // The symbol's uses, then the find bar's matches over them: the
         // range's columns as the layout places them.
-        let uses = self
-            .highlights_for(line)
-            .into_iter()
-            .map(|(start, end)| (start, end, theme::symbol_highlight_bg()));
-        let matches = self
-            .matches_for(line)
-            .into_iter()
-            .map(|(start, end, current)| {
-                let color = if current {
-                    theme::find_current_bg()
-                } else {
-                    theme::find_match_bg()
-                };
-                (start, end, color)
-            });
-        for (start, end, color) in uses.chain(matches) {
-            let x0 = layout_line.text.cursor_point(start, Affinity::Downstream).x;
-            let x1 = layout_line.text.cursor_point(end, Affinity::Upstream).x;
-            if x1 <= x0 {
-                continue;
-            }
-            layout_line.extra_style.push(LineExtraStyle {
-                x: x0,
-                y: 0.0,
-                width: Some(x1 - x0),
-                height: theme::code_line_height() as f64,
-                bg_color: Some(color),
-                under_line: None,
-                wave_line: None,
-            });
+        if self.highlights.with_untracked(|h| h.is_empty())
+            && self.find.with_untracked(|m| m.is_empty())
+        {
+            return;
         }
+        let line_height = theme::code_line_height() as f64;
+        self.push_highlights(line, line_height, layout_line);
+        self.push_matches(line, line_height, layout_line);
     }
 
     fn weight(&self, _edid: EditorId, _line: usize) -> FontWeight {

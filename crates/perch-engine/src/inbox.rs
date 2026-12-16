@@ -80,12 +80,17 @@ pub fn rows(
     local.sort_by(|a, b| b.0.at.cmp(&a.0.at).then_with(|| a.1.id.cmp(&b.1.id)));
 
     // Before each thread, whatever happened locally after the time its
-    // row shows.
-    let listed = listed_at(threads);
+    // row shows. Maintain the running minimum inline instead of allocating a
+    // HashMap<String, Timestamp> cloning every thread ID.
     let mut out = Vec::with_capacity(threads.len() + local.len());
     let mut local = local.into_iter().peekable();
+    let mut bound: Option<Timestamp> = None;
     for thread in threads {
-        let at = listed.get(&thread.id).copied().unwrap_or(thread.updated_at);
+        let at = match bound {
+            Some(prev) => prev.min(thread.updated_at),
+            None => thread.updated_at,
+        };
+        bound = Some(at);
         while let Some((activity, item)) = local.next_if(|(a, _)| a.at > at) {
             out.push(InboxRow::Local {
                 activity: activity.clone(),
@@ -232,15 +237,17 @@ impl Search {
     /// Whether `login` opened what an `author:` word asks for. The start
     /// of a login is enough, so the list narrows as it is typed.
     fn admits_author(&self, login: &str, is_viewer: bool) -> bool {
+        if self.authors.is_empty() {
+            return true;
+        }
         let login = login.to_lowercase();
-        self.authors.is_empty()
-            || self.authors.iter().any(|author| {
-                if author == "@me" {
-                    is_viewer
-                } else {
-                    login.starts_with(author)
-                }
-            })
+        self.authors.iter().any(|author| {
+            if author == "@me" {
+                is_viewer
+            } else {
+                login.starts_with(author)
+            }
+        })
     }
 
     fn matches_thread_text(

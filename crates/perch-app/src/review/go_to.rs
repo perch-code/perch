@@ -296,11 +296,12 @@ fn letter_score(
 fn fuzzy(
     scores: &mut Vec<u32>,
     runs: &mut Vec<u32>,
+    positions: &mut Vec<usize>,
     target: &[char],
     target_lower: &[char],
     piece: &Piece,
     gaps: bool,
-) -> Option<(u32, Vec<usize>)> {
+) -> Option<u32> {
     let (t, q) = (target.len(), piece.letters.len());
     if q == 0 || t < q {
         return None;
@@ -347,8 +348,8 @@ fn fuzzy(
         return None;
     }
     // Back from the bottom right: a matched cell is a position, then up
-    // and left; any other, left.
-    let mut positions = Vec::with_capacity(q);
+    // and left; any other, left. Reuses `positions` across candidates.
+    positions.clear();
     let (mut qi, mut ti) = (q, t);
     while qi > 0 && ti > 0 {
         if runs[(qi - 1) * t + ti - 1] == 0 {
@@ -360,7 +361,7 @@ fn fuzzy(
         }
     }
     positions.reverse();
-    Some((total, positions))
+    Some(total)
 }
 
 /// Positions as ranges, a run of neighbours in one.
@@ -422,6 +423,7 @@ fn in_order(text: &str, letters: &[char]) -> bool {
 struct Matcher {
     scores: Vec<u32>,
     runs: Vec<u32>,
+    positions: Vec<usize>,
     name: Vec<char>,
     name_lower: Vec<char>,
     /// The directory, a slash and the name, when there is a directory.
@@ -444,7 +446,12 @@ impl Matcher {
     ) -> Option<Score> {
         // A match of one run is a list of one range.
         #[allow(clippy::single_range_in_vec_init)]
-        if query.path.len() == path.len() && query.path.to_lowercase() == path.to_lowercase() {
+        let exact_path = if query.path.is_ascii() && path.is_ascii() {
+            query.path.eq_ignore_ascii_case(path)
+        } else {
+            query.path.len() == path.len() && query.path.to_lowercase() == path.to_lowercase()
+        };
+        if exact_path {
             let whole = |text: &str| match text.chars().count() {
                 0 => Vec::new(),
                 n => vec![0..n],
@@ -498,9 +505,10 @@ impl Matcher {
     fn single(&mut self, piece: &Piece, prefer_name: bool, gaps: bool) -> Option<Score> {
         let gaps = gaps && !piece.exact;
         if prefer_name || self.directory == 0 {
-            if let Some((score, positions)) = fuzzy(
+            if let Some(score) = fuzzy(
                 &mut self.scores,
                 &mut self.runs,
+                &mut self.positions,
                 &self.name,
                 &self.name_lower,
                 piece,
@@ -520,7 +528,7 @@ impl Matcher {
                 }
                 return Some(Score {
                     score: NAME_SCORE + score,
-                    name: spans(&positions),
+                    name: spans(&self.positions),
                     directory: Vec::new(),
                 });
             }
@@ -528,9 +536,10 @@ impl Matcher {
         if self.directory == 0 {
             return None;
         }
-        let (score, positions) = fuzzy(
+        let score = fuzzy(
             &mut self.scores,
             &mut self.runs,
+            &mut self.positions,
             &self.path,
             &self.path_lower,
             piece,
@@ -540,7 +549,7 @@ impl Matcher {
         // slash itself is neither's.
         let split = self.directory + 1;
         let (mut name, mut directory) = (Vec::new(), Vec::new());
-        for r in spans(&positions) {
+        for r in spans(&self.positions) {
             if r.end > split {
                 name.push(r.start.max(split) - split..r.end - split);
             }
@@ -783,14 +792,20 @@ impl Results {
 /// every letter typed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Files {
-    paths: Vec<String>,
-    set: HashSet<String>,
+    paths: Vec<Arc<str>>,
+    set: HashSet<Arc<str>>,
 }
 
 impl Files {
     pub fn new(paths: Vec<String>) -> Files {
-        let set = paths.iter().cloned().collect();
-        Files { paths, set }
+        let mut arcs: Vec<Arc<str>> = Vec::with_capacity(paths.len());
+        let mut set: HashSet<Arc<str>> = HashSet::with_capacity(paths.len());
+        for path in paths {
+            let arc: Arc<str> = Arc::from(path);
+            set.insert(Arc::clone(&arc));
+            arcs.push(arc);
+        }
+        Files { paths: arcs, set }
     }
 
     fn contains(&self, path: &str) -> bool {
@@ -815,18 +830,19 @@ pub struct Sources<'a> {
 /// order, then the changed files the tree lacks, which are the deleted
 /// ones, and a changed directory, a submodule, which opens as a file.
 pub fn candidates(tree: &[TreeEntry], changed: &[ChangedFile]) -> Vec<String> {
-    let mut files: Vec<String> = tree
-        .iter()
-        .filter(|e| !e.is_dir)
-        .map(|e| e.path.clone())
-        .collect();
-    let known: HashSet<String> = files.iter().cloned().collect();
-    files.extend(
-        changed
-            .iter()
-            .filter(|f| !known.contains(&f.path))
-            .map(|f| f.path.clone()),
-    );
+    let mut files: Vec<String> = Vec::with_capacity(tree.len());
+    let mut known: HashSet<&str> = HashSet::with_capacity(tree.len());
+    for entry in tree {
+        if !entry.is_dir {
+            known.insert(entry.path.as_str());
+            files.push(entry.path.clone());
+        }
+    }
+    for file in changed {
+        if !known.contains(file.path.as_str()) {
+            files.push(file.path.clone());
+        }
+    }
     files
 }
 
@@ -932,7 +948,7 @@ pub fn results(query: &str, sources: &Sources) -> Results {
         .files
         .paths
         .iter()
-        .map(String::as_str)
+        .map(Arc::as_ref)
         .filter(|p| !listed.contains(p))
         .filter_map(|path| {
             let (name, directory) = parts(path);

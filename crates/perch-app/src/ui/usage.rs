@@ -429,17 +429,17 @@ fn window_row(window: Window, now: Timestamp) -> impl IntoView {
 /// The CLI's mark, as tall as its name's capitals, drawn in the name's
 /// colour.
 fn logo(backend: perch_agent::Backend) -> floem::AnyView {
-    if icons::agent_logo(backend, theme::fg()).is_none() {
+    if !icons::has_agent_logo(backend) {
         return Empty::new().into_any();
     }
-    svg(move || icons::agent_logo(backend, theme::fg()).unwrap_or_default())
-        .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32).color(theme::fg()))
+    crate::ui::widgets::agent_logo_glyph(backend, theme::fg)
+        .style(|s| s.size(14.0, 14.0).flex_shrink(0.0_f32))
         .debug_name(format!("usage-logo:{}", backend.name()))
         .into_any()
 }
 
 fn line(text: String, color: impl theme::Ink) -> impl IntoView {
-    Label::derived(move || text.clone()).style(move |s| {
+    Label::new(text).style(move |s| {
         s.font_size(theme::TEXT_BADGE)
             .color(color())
             .selectable(false)

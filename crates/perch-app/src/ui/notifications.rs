@@ -63,21 +63,22 @@ pub fn notification_list(
     });
     let pinned_backend = backend.clone();
     let pinned_open = on_open.clone();
+    let empty_note = Memo::new(move |_| {
+        if let Some(message) = local_inbox_note(state, show()) {
+            Some(message)
+        } else if rows.with(|r| r.is_empty()) {
+            Some(match show() {
+                InboxView::Done => "No notifications marked Done",
+                InboxView::Snoozed => "No snoozed notifications",
+                InboxView::Inbox => "No matching notifications",
+            })
+        } else {
+            None
+        }
+    });
     Stack::vertical((
         dyn_container(
-            move || {
-                if let Some(message) = local_inbox_note(state, show()) {
-                    Some(message)
-                } else if rows.with(|r| r.is_empty()) {
-                    Some(match show() {
-                        InboxView::Done => "No notifications marked Done",
-                        InboxView::Snoozed => "No snoozed notifications",
-                        InboxView::Inbox => "No matching notifications",
-                    })
-                } else {
-                    None
-                }
-            },
+            move || empty_note.get(),
             |message| match message {
                 Some(message) => Label::new(message)
                     .style(|s| {
@@ -150,8 +151,8 @@ fn row_key((row, away, at): &PlacedRow) -> RowKey {
             thread.unread,
             thread.pinned_at.is_some(),
             // Done marks the revision the row holds.
-            thread.updated_at.to_string(),
-            at.to_string(),
+            thread.updated_at,
+            *at,
             thread.snoozed_until,
             // The face and the state arrive after the row does.
             thread.subject_snapshot.clone(),
@@ -159,7 +160,7 @@ fn row_key((row, away, at): &PlacedRow) -> RowKey {
         // A new run, a read, a rename, or a close redraws it.
         InboxRow::Local { activity, item } => RowKey::Local(
             item.id.clone(),
-            activity.at.to_string(),
+            activity.at,
             activity.is_unread(),
             item.is_pinned(),
             item.title().to_string(),
@@ -293,12 +294,12 @@ enum RowKey {
         bool,
         bool,
         bool,
-        String,
-        String,
+        Timestamp,
+        Timestamp,
         Option<Timestamp>,
         Option<perch_core::SubjectSnapshot>,
     ),
-    Local(String, String, bool, bool, String, Option<SubjectState>),
+    Local(String, Timestamp, bool, bool, String, Option<SubjectState>),
 }
 
 /// The rows visible under the shared sidebar controls. Item-only settings
@@ -935,14 +936,14 @@ fn notification_trailing(
 ) -> impl IntoView {
     let unread = thread.unread;
     let snoozed_until = thread.snoozed_until;
+    let show_actions = {
+        let repo = thread.repository.key.clone();
+        Memo::new(move |_| {
+            hovered.get() && (away || state.repo_supports(&repo, ForgeCapabilities::NOTIFICATIONS))
+        })
+    };
     dyn_container(
-        {
-            let repo = thread.repository.key.clone();
-            move || {
-                hovered.get()
-                    && (away || state.repo_supports(&repo, ForgeCapabilities::NOTIFICATIONS))
-            }
-        },
+        move || show_actions.get(),
         move |hovered| {
             if !hovered {
                 let when = match snoozed_until {

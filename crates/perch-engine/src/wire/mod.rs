@@ -24,7 +24,7 @@ pub mod remote;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -429,13 +429,18 @@ async fn next_event_line<R: AsyncBufRead + Unpin>(
                     ));
                 }
                 let bytes = std::mem::take(line);
-                let (bytes, parsed) = tokio::task::spawn_blocking(move || {
+                let (mut bytes, parsed) = tokio::task::spawn_blocking(move || {
                     let parsed = serde_json::from_slice::<EventLine>(bytes.trim_ascii_end())
                         .map_err(|error| error.to_string());
                     (bytes, parsed)
                 })
                 .await
                 .unwrap_or_else(|error| (Vec::new(), Err(error.to_string())));
+                // Release giant line allocations (multi-MB files/pictures)
+                // instead of pinning peak capacity for the session lifetime.
+                if bytes.capacity() > 256 * 1024 {
+                    bytes = Vec::new();
+                }
                 *line = bytes;
                 return Ok(Some(parsed));
             }
@@ -444,10 +449,12 @@ async fn next_event_line<R: AsyncBufRead + Unpin>(
 }
 
 /// A stream's read side that notes when it last gave anything, which is
-/// how long the engine has heard nothing from a client.
+/// how long the engine has heard nothing from a client. Uses an atomic
+/// millisecond offset instead of taking a mutex on every read chunk.
 struct Heard<R> {
     read: R,
-    at: Arc<Mutex<Instant>>,
+    origin: Instant,
+    elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for Heard<R> {
@@ -459,9 +466,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for Heard<R> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.read).poll_read(cx, buf);
         if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            if let Ok(mut at) = self.at.lock() {
-                *at = Instant::now();
-            }
+            let ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            self.elapsed_ms.store(ms, Ordering::Relaxed);
         }
         polled
     }
@@ -659,11 +665,16 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (read, mut write) = tokio::io::split(stream);
-    let heard = Arc::new(Mutex::new(Instant::now()));
-    let mut read = BufReader::new(Heard {
-        read,
-        at: heard.clone(),
-    });
+    let heard_origin = Instant::now();
+    let heard_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut read = BufReader::with_capacity(
+        64 * 1024,
+        Heard {
+            read,
+            origin: heard_origin,
+            elapsed_ms: heard_ms.clone(),
+        },
+    );
     let mut line = Vec::new();
     // A client that never says hello, an ssh session stuck before the app
     // writes, is given up on like one gone quiet later.
@@ -785,31 +796,39 @@ where
     let mut writer = tokio::spawn({
         let done = done.clone();
         async move {
+            let mut write = tokio::io::BufWriter::with_capacity(64 * 1024, write);
             while let Some(line) = to_write.recv().await {
                 let started = Instant::now();
-                let bytes = line.len();
-                let written = async {
+                let mut batch_bytes = line.len();
+                let write_res: std::io::Result<()> = async {
                     write.write_all(&line).await?;
+                    // Coalesce burst events already queued before flushing once.
+                    while let Ok(next) = to_write.try_recv() {
+                        batch_bytes += next.len();
+                        write.write_all(&next).await?;
+                    }
                     write.flush().await
-                };
-                if let Err(error) = written.await {
+                }
+                .await;
+                if let Err(error) = write_res {
                     tracing::info!(%error, "client stopped reading");
                     done.notify_one();
                     return;
                 }
                 let elapsed = started.elapsed();
                 let left = backlog
-                    .fetch_sub(bytes, Ordering::Relaxed)
-                    .saturating_sub(bytes);
+                    .fetch_sub(batch_bytes, Ordering::Relaxed)
+                    .saturating_sub(batch_bytes);
                 if elapsed >= SLOW_WRITE {
                     tracing::warn!(
-                        bytes,
+                        bytes = batch_bytes,
                         backlog = left,
                         waited = ?elapsed,
                         "writing an event to a client was slow"
                     );
                 }
             }
+            let _ = write.flush().await;
             let _ = write.shutdown().await;
         }
     });
@@ -820,7 +839,7 @@ where
         let (done, silent) = (done.clone(), silent.clone());
         async move {
             loop {
-                let heard = *heard.lock().unwrap_or_else(|e| e.into_inner());
+                let heard = heard_origin + Duration::from_millis(heard_ms.load(Ordering::Relaxed));
                 // An unlimited wait, as the loopback's, never comes due.
                 let Some(due) = heard.checked_add(limits.idle) else {
                     return;
@@ -916,7 +935,7 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (read, mut write) = tokio::io::split(stream);
-    let mut read = BufReader::new(read);
+    let mut read = BufReader::with_capacity(64 * 1024, read);
     let mut line = Vec::new();
     write_line(&mut write, &Hello::connect()).await?;
     // A login shell on the far side of ssh may say something of its own
@@ -972,7 +991,7 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (read, mut write) = tokio::io::split(stream);
-    let mut read = BufReader::new(read);
+    let mut read = BufReader::with_capacity(64 * 1024, read);
     let mut line = Vec::new();
     let hello = Hello {
         intent: Intent::Stop {

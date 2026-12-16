@@ -52,7 +52,7 @@ pub fn item_row(
     let open_target = item.clone();
     let selected = {
         let id = item.id.clone();
-        move || state.open_item.with(|o| o.as_deref() == Some(id.as_str()))
+        Memo::new(move |_| state.open_item.with(|o| o.as_deref() == Some(id.as_str())))
     };
     let archived = item.is_archived();
     let unread = unread(state, &item);
@@ -65,11 +65,12 @@ pub fn item_row(
     let title_item = item.clone();
     let row_debug_name = format!("item row:{}", item.id);
 
+    let is_renaming = {
+        let id = item.id.clone();
+        Memo::new(move |_| state.renaming.with(|r| r.as_deref() == Some(id.as_str())))
+    };
     let title = dyn_container(
-        {
-            let id = item.id.clone();
-            move || state.renaming.with(|r| r.as_deref() == Some(id.as_str()))
-        },
+        move || is_renaming.get(),
         {
             let unread = unread.clone();
             move |renaming| {
@@ -109,7 +110,7 @@ pub fn item_row(
             })
         })
         .right_click_menu(move || item_menu(state, menu_backend.clone(), menu_item.clone()))
-        .style(move |s| nav_row::row_style(s, selected()));
+        .style(move |s| nav_row::row_style(s, selected.get()));
     let row = Container::new(row).style(nav_row::row_gutter);
 
     // What opens under the row: a Delete confirmation, or the backend
@@ -344,6 +345,11 @@ fn byline_with(
     };
     let subject_repo = item.subject_repo().clone();
     let forge = state.forge_kind_for_repo(&subject_repo);
+    let shown_checks = Memo::new(move |_| {
+        checks.filter(|_| {
+            state.repo_supports(&subject_repo, perch_forge::ForgeCapabilities::CI_CHECKS)
+        })
+    });
     nav_row::byline(
         state,
         faces,
@@ -352,12 +358,7 @@ fn byline_with(
         reference,
         Stack::horizontal((
             dyn_container(
-                move || {
-                    checks.filter(|_| {
-                        state
-                            .repo_supports(&subject_repo, perch_forge::ForgeCapabilities::CI_CHECKS)
-                    })
-                },
+                move || shown_checks.get(),
                 move |checks| nav_row::chips(checks, review, forge),
             ),
             activity_note(activity),

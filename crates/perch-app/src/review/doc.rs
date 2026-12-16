@@ -593,9 +593,9 @@ struct Builder {
 }
 
 impl Builder {
-    fn with_capacity(rows: usize, folds: &[Run]) -> Self {
+    fn with_capacity(rows: usize, text_bytes: usize, folds: &[Run]) -> Self {
         Self {
-            text: String::new(),
+            text: String::with_capacity(text_bytes),
             rows: Vec::with_capacity(rows),
             folds: folds.to_vec(),
             heads: Vec::with_capacity(rows),
@@ -695,11 +695,6 @@ impl Builder {
         }
     }
 
-    /// The rows a card takes, under the line just pushed.
-    fn push_cards(&mut self, cards: &[Card], display: usize) {
-        self.push_spacers(cards.iter().filter(|c| c.after_display_line == display));
-    }
-
     /// The rows each card takes, one card after another; how many in all.
     fn push_spacers<'a>(&mut self, cards: impl Iterator<Item = &'a Card>) -> usize {
         let mut pushed = 0;
@@ -729,22 +724,31 @@ impl Builder {
         if !self.rows.is_empty() {
             self.text.push('\n');
         }
-        let mut display_rows = Vec::new();
+        let max_display = self
+            .rows
+            .iter()
+            .filter_map(|entry| match entry {
+                DocRow::Line { display, .. } => Some(*display),
+                _ => None,
+            })
+            .max();
+        let mut display_rows = match max_display {
+            Some(max) => vec![None; max + 1],
+            None => Vec::new(),
+        };
         for (row, entry) in self.rows.iter().enumerate() {
             if let DocRow::Line { display, .. } = entry {
-                if *display >= display_rows.len() {
-                    display_rows.resize(display + 1, None);
-                }
                 display_rows[*display] = Some(row);
             }
         }
         // A wrapped line is on the row it starts on.
-        let mut head_rows = Vec::new();
+        let max_head = self.heads.iter().filter_map(|h| *h).max();
+        let mut head_rows = match max_head {
+            Some(max) => vec![None; max + 1],
+            None => Vec::new(),
+        };
         for (row, head) in self.heads.iter().enumerate() {
             if let Some(head) = head {
-                if *head >= head_rows.len() {
-                    head_rows.resize(head + 1, None);
-                }
                 head_rows[*head].get_or_insert(row);
             }
         }
@@ -820,7 +824,17 @@ fn display_of_heads(buffer: &DisplayBuffer) -> Vec<usize> {
 pub fn build(buffer: &DisplayBuffer, folds: &[Run], cards: &[Card], columns: Option<usize>) -> Doc {
     let lines: Vec<&str> = buffer.text.lines().collect();
     let reserved: usize = cards.iter().map(|c| c.rows).sum();
-    let mut out = Builder::with_capacity(buffer.len() + reserved, folds);
+    let cards_by_line: Option<std::collections::HashMap<usize, Vec<&Card>>> = if cards.is_empty() {
+        None
+    } else {
+        let mut map: std::collections::HashMap<usize, Vec<&Card>> =
+            std::collections::HashMap::with_capacity(cards.len());
+        for card in cards {
+            map.entry(card.after_display_line).or_default().push(card);
+        }
+        Some(map)
+    };
+    let mut out = Builder::with_capacity(buffer.len() + reserved, buffer.text.len() + reserved, folds);
     let mut next_fold = 0;
 
     let mut display = 0;
@@ -849,7 +863,9 @@ pub fn build(buffer: &DisplayBuffer, folds: &[Run], cards: &[Card], columns: Opt
             base,
             columns,
         );
-        out.push_cards(cards, display);
+        if let Some(list) = cards_by_line.as_ref().and_then(|m| m.get(&display)) {
+            out.push_spacers(list.iter().copied());
+        }
         display += 1;
     }
     out.finish()
@@ -895,8 +911,19 @@ pub fn build_split(
     }
 
     let reserved: usize = cards.iter().map(|c| c.rows).sum();
-    let mut left = Builder::with_capacity(alignment.len() + reserved, folds);
-    let mut right = Builder::with_capacity(alignment.len() + reserved, folds);
+    let cards_by_line: Option<std::collections::HashMap<usize, Vec<&Card>>> = if cards.is_empty() {
+        None
+    } else {
+        let mut map: std::collections::HashMap<usize, Vec<&Card>> =
+            std::collections::HashMap::with_capacity(cards.len());
+        for card in cards {
+            map.entry(card.after_display_line).or_default().push(card);
+        }
+        Some(map)
+    };
+    let mut left = Builder::with_capacity(alignment.len() + reserved, base.len() + reserved, folds);
+    let mut right =
+        Builder::with_capacity(alignment.len() + reserved, buffer.text.len() + reserved, folds);
     let mut next_fold = 0;
     // The last display line of the fold being skipped, while one is.
     let mut skip_to: Option<usize> = None;
@@ -970,20 +997,28 @@ pub fn build_split(
         // side. A rewritten line pairs its ghost with the line, so a row
         // can have both; the ghost's cards come first, as the stacked
         // layout has them, since the ghost is spliced above the line.
-        let ghost = base_line.and_then(|b| display_of_ghost.get(&b).copied());
-        let under: Vec<&Card> = ghost
-            .into_iter()
-            .chain(display)
-            .flat_map(|under| cards.iter().filter(move |c| c.after_display_line == under))
-            .collect();
-        if !under.is_empty() {
-            let (from_left, from_right) = (left.rows.len(), right.rows.len());
-            let on = |side| under.iter().copied().filter(move |c| c.side == side);
-            let rows = left
-                .push_spacers(on(Side::Left))
-                .max(right.push_spacers(on(Side::Right)));
-            left.fill_to(from_left, rows);
-            right.fill_to(from_right, rows);
+        if let Some(cards_by_line) = cards_by_line.as_ref() {
+            let ghost = base_line.and_then(|b| display_of_ghost.get(&b).copied());
+            let mut under: Vec<&Card> = Vec::new();
+            if let Some(g) = ghost {
+                if let Some(list) = cards_by_line.get(&g) {
+                    under.extend(list.iter().copied());
+                }
+            }
+            if let Some(d) = display {
+                if let Some(list) = cards_by_line.get(&d) {
+                    under.extend(list.iter().copied());
+                }
+            }
+            if !under.is_empty() {
+                let (from_left, from_right) = (left.rows.len(), right.rows.len());
+                let on = |side| under.iter().copied().filter(move |c| c.side == side);
+                let rows = left
+                    .push_spacers(on(Side::Left))
+                    .max(right.push_spacers(on(Side::Right)));
+                left.fill_to(from_left, rows);
+                right.fill_to(from_right, rows);
+            }
         }
     }
 

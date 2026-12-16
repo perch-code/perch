@@ -5167,6 +5167,9 @@ async fn run(
         events.clone(),
     );
     let _ = hub.runs.set(run_manager.clone());
+    let avatar_dir = cache
+        .as_ref()
+        .and_then(|c| c.lock().ok().and_then(|g| g.avatar_dir().map(Path::to_path_buf)));
     let ctx = Ctx {
         rewrites: Arc::new(std::sync::Mutex::new(
             description_rewrite::RewriteState::default(),
@@ -5177,6 +5180,7 @@ async fn run(
         test_public_github: Default::default(),
         preparer: preparer.clone(),
         cache: cache.clone(),
+        avatar_dir,
         config: shared_config,
         settings,
         slot: checkout.clone(),
@@ -7795,6 +7799,9 @@ struct Ctx {
     test_public_github: Arc<std::sync::RwLock<Option<TestPublicGitHub>>>,
     preparer: Arc<Preparer>,
     cache: SharedCache,
+    /// Immutable avatar directory extracted once from `cache`, so reading and
+    /// writing avatar files on disk never contends on `Mutex<Cache>`.
+    avatar_dir: Option<PathBuf>,
     /// Read through `config()`. Swapped whole whenever config.toml is
     /// taken up again: after a write from Settings or Add repository, and
     /// after an edit made outside Perch. Its `agent` is what discovery
@@ -9325,6 +9332,18 @@ impl Ctx {
                 thread.outdated = true;
             }
         }
+    }
+
+    fn avatar_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.avatar_dir {
+            return Some(dir.clone());
+        }
+        self.cache
+            .as_ref()?
+            .lock()
+            .ok()?
+            .avatar_dir()
+            .map(Path::to_path_buf)
     }
 
     /// Run one closure against the cache. The guard never crosses an await.
@@ -12606,7 +12625,18 @@ async fn finish_open(
     );
 
     let scope = opening_scope(ctx, &item.id, &checkout, since.as_deref()).await;
-    let files = match scoped_files(ctx, Some(&item), &checkout, &scope).await {
+    let item_for_scope = item.clone();
+    let mut item = item;
+    let tree_worktree = checkout.worktree.clone();
+    let tree_fut = tokio::task::spawn_blocking(move || {
+        perch_git::list_tree(&tree_worktree, 50_000).unwrap_or_default()
+    });
+    let (files_res, tree_res, diverged) = tokio::join!(
+        Box::pin(scoped_files(ctx, Some(&item_for_scope), &checkout, &scope)),
+        tree_fut,
+        Box::pin(count_divergence(ctx.preparer.git(), &mut item)),
+    );
+    let files = match files_res {
         Ok(f) => Arc::new(f),
         Err(e) => {
             ctx.send_navigation_event(
@@ -12619,15 +12649,9 @@ async fn finish_open(
             return false;
         }
     };
-    let worktree = checkout.worktree.clone();
-    let tree = tokio::task::spawn_blocking(move || {
-        perch_git::list_tree(&worktree, 50_000).unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
+    let tree = tree_res.unwrap_or_default();
 
-    let mut item = item;
-    if count_divergence(ctx.preparer.git(), &mut item).await {
+    if diverged {
         ctx.with_cache(|c| c.update_item(&item));
         ctx.send_items();
     }
@@ -13101,19 +13125,22 @@ async fn send_commits(
     scope_revision: Option<u64>,
 ) {
     let git = ctx.preparer.git();
-    let commits = if merge_base.is_empty() || merge_base == head {
-        Vec::new()
-    } else {
-        match perch_git::log(git, worktree, merge_base, head).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(item = item_id, error = %e, "could not list the commits");
-                Vec::new()
+    let commits_fut = Box::pin(async {
+        if merge_base.is_empty() || merge_base == head {
+            Vec::new()
+        } else {
+            match perch_git::log(git, worktree, merge_base, head).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(item = item_id, error = %e, "could not list the commits");
+                    Vec::new()
+                }
             }
         }
-    };
-    let dirt = perch_git::dirt(git, worktree).await.unwrap_or_default();
-    let last_run = last_run(ctx, item_id, None).await;
+    });
+    let dirt_fut = Box::pin(async { perch_git::dirt(git, worktree).await.unwrap_or_default() });
+    let last_run_fut = Box::pin(last_run(ctx, item_id, None));
+    let (commits, dirt, last_run) = tokio::join!(commits_fut, dirt_fut, last_run_fut);
     let event = Event::CommitsReady {
         navigation_id,
         scope_gen,
@@ -25746,138 +25773,72 @@ async fn open_file(
     // the index, or the disk. A file outside the changed list is the same
     // under every scope, so it is read from disk, where it may be binary,
     // untracked or too big, which the changed list would have said.
-    let head = match &entry {
-        Some(f) if f.status == perch_git::ChangeStatus::Deleted => String::new(),
-        Some(_) => match perch_git::read_side(git, &checkout.worktree, &head_rev, &path).await {
-            Ok(Some(text)) if text.len() > MAX_FILE_BYTES => {
-                send_file_event_if_current(
-                    &navigation_requests,
-                    &slot,
-                    &events,
-                    navigation_id,
-                    &item_id,
-                    scope_gen,
-                    Event::FileFailed {
-                        navigation_id,
-                        scope_gen,
-                        item_id: item_id.clone(),
-                        path,
-                        message: "file is too large to display".into(),
-                    },
-                );
-                return None;
-            }
-            Ok(Some(text)) => text,
-            Ok(None) => {
-                send_file_event_if_current(
-                    &navigation_requests,
-                    &slot,
-                    &events,
-                    navigation_id,
-                    &item_id,
-                    scope_gen,
-                    Event::FileFailed {
-                        navigation_id,
-                        scope_gen,
-                        item_id: item_id.clone(),
-                        path,
-                        message: "file is not there".into(),
-                    },
-                );
-                return None;
-            }
-            Err(e) => {
-                send_file_event_if_current(
-                    &navigation_requests,
-                    &slot,
-                    &events,
-                    navigation_id,
-                    &item_id,
-                    scope_gen,
-                    Event::FileFailed {
-                        navigation_id,
-                        scope_gen,
-                        item_id: item_id.clone(),
-                        path,
-                        message: e.to_string(),
-                    },
-                );
-                return None;
-            }
-        },
-        None => match tokio::fs::read(checkout.worktree.join(&path)).await {
-            Ok(bytes) if bytes.len() > MAX_FILE_BYTES => {
-                send_file_event_if_current(
-                    &navigation_requests,
-                    &slot,
-                    &events,
-                    navigation_id,
-                    &item_id,
-                    scope_gen,
-                    Event::FileFailed {
-                        navigation_id,
-                        scope_gen,
-                        item_id: item_id.clone(),
-                        path,
-                        message: "file is too large to display".into(),
-                    },
-                );
-                return None;
-            }
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    send_file_event_if_current(
-                        &navigation_requests,
-                        &slot,
-                        &events,
-                        navigation_id,
-                        &item_id,
-                        scope_gen,
-                        Event::FileFailed {
-                            navigation_id,
-                            scope_gen,
-                            item_id: item_id.clone(),
-                            path,
-                            message: "file is not text".into(),
-                        },
-                    );
-                    return None;
+    let head_fut = async {
+        match &entry {
+            Some(f) if f.status == perch_git::ChangeStatus::Deleted => Ok(String::new()),
+            Some(_) => match perch_git::read_side(git, &checkout.worktree, &head_rev, &path).await {
+                Ok(Some(text)) if text.len() > MAX_FILE_BYTES => {
+                    Err("file is too large to display".to_string())
                 }
+                Ok(Some(text)) => Ok(text),
+                Ok(None) => Err("file is not there".to_string()),
+                Err(e) => Err(e.to_string()),
             },
-            Err(e) => {
-                send_file_event_if_current(
-                    &navigation_requests,
-                    &slot,
-                    &events,
-                    navigation_id,
-                    &item_id,
-                    scope_gen,
-                    Event::FileFailed {
-                        navigation_id,
-                        scope_gen,
-                        item_id: item_id.clone(),
-                        path,
-                        message: e.to_string(),
-                    },
-                );
-                return None;
+            None => {
+                let full = checkout.worktree.join(&path);
+                if let Ok(meta) = tokio::fs::metadata(&full).await {
+                    if meta.is_file() && meta.len() > MAX_FILE_BYTES as u64 {
+                        return Err("file is too large to display".to_string());
+                    }
+                }
+                match tokio::fs::read(full).await {
+                    Ok(bytes) if bytes.len() > MAX_FILE_BYTES => {
+                        Err("file is too large to display".to_string())
+                    }
+                    Ok(bytes) => String::from_utf8(bytes)
+                        .map_err(|_| "file is not text".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
             }
-        },
+        }
     };
-    let base = match &entry {
-        None
-        | Some(perch_git::ChangedFile {
-            status: perch_git::ChangeStatus::Added,
-            ..
-        }) => String::new(),
-        Some(f) => {
-            let source = f.old_path.clone().unwrap_or_else(|| f.path.clone());
-            perch_git::read_side(git, &checkout.worktree, &base_rev, &source)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default()
+    let base_fut = async {
+        match &entry {
+            None
+            | Some(perch_git::ChangedFile {
+                status: perch_git::ChangeStatus::Added,
+                ..
+            }) => String::new(),
+            Some(f) => {
+                let source = f.old_path.as_deref().unwrap_or(&f.path);
+                perch_git::read_side(git, &checkout.worktree, &base_rev, source)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            }
+        }
+    };
+    let (head_res, base) = tokio::join!(head_fut, base_fut);
+    let head = match head_res {
+        Ok(text) => text,
+        Err(message) => {
+            send_file_event_if_current(
+                &navigation_requests,
+                &slot,
+                &events,
+                navigation_id,
+                &item_id,
+                scope_gen,
+                Event::FileFailed {
+                    navigation_id,
+                    scope_gen,
+                    item_id: item_id.clone(),
+                    path,
+                    message,
+                },
+            );
+            return None;
         }
     };
 
@@ -25986,15 +25947,26 @@ async fn open_outside_file(
         None
     };
     let read = match class_file {
-        Some(Some(text)) => Ok(text.into_bytes()),
+        Some(Some(text)) => Ok(Some(text.into_bytes())),
         Some(None) => Err(std::io::Error::other("jdtls has nothing for it")),
-        None => tokio::fs::read(&path).await,
+        None => {
+            if let Ok(meta) = tokio::fs::metadata(&path).await {
+                if meta.is_file() && meta.len() > MAX_FILE_BYTES as u64 {
+                    Ok(None)
+                } else {
+                    tokio::fs::read(&path).await.map(Some)
+                }
+            } else {
+                tokio::fs::read(&path).await.map(Some)
+            }
+        }
     };
     let (text, truncated) = match read {
-        Ok(bytes) if bytes.len() > MAX_FILE_BYTES => {
+        Ok(None) => ("This file is too large to show.".to_string(), true),
+        Ok(Some(bytes)) if bytes.len() > MAX_FILE_BYTES => {
             ("This file is too large to show.".to_string(), true)
         }
-        Ok(bytes) => match String::from_utf8(bytes) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
             Ok(text) => (text, false),
             Err(_) => ("This file is not text.".to_string(), true),
         },
@@ -27241,7 +27213,7 @@ pub fn build_loaded_file(
     blob: String,
 ) -> crate::review::model::LoadedFile {
     use perch_git::{file_diff, DisplayBuffer};
-    use perch_syntax::{highlight, Language, LineSpans};
+    use perch_syntax::{highlight, LineSpans};
 
     let language = perch_syntax::Language::from_path(&path);
 
@@ -27294,14 +27266,48 @@ pub fn build_loaded_file(
     let (base_to_display, display_to_base) =
         crate::review::model::LoadedFile::base_maps(&buffer, &alignment);
 
-    let spans_for = |text: &str, lang: Option<Language>| match lang {
-        Some(lang) if !text.is_empty() => LineSpans::new(text, &highlight(lang, text)),
-        _ => LineSpans::default(),
+    let (head_spans, base_spans) = match language {
+        Some(lang) if !head.is_empty() && !base.is_empty() => {
+            if head == base {
+                let spans = cached_line_spans(lang, &head);
+                (spans.clone(), spans)
+            } else if head.len() + base.len() >= 8192 {
+                // Highlight both sides concurrently when both are uncached and
+                // nontrivial; cached sides return immediately in O(1).
+                let head_key = span_cache_key(lang, &head);
+                let base_key = span_cache_key(lang, &base);
+                let cached_head = lookup_line_spans(&head_key);
+                let cached_base = lookup_line_spans(&base_key);
+                match (cached_head, cached_base) {
+                    (Some(h), Some(b)) => (h, b),
+                    (Some(h), None) => (h, compute_and_cache_spans(lang, &base, base_key)),
+                    (None, Some(b)) => (compute_and_cache_spans(lang, &head, head_key), b),
+                    (None, None) => std::thread::scope(|s| {
+                        let base_handle = s.spawn(|| LineSpans::new(&base, &highlight(lang, &base)));
+                        let h = LineSpans::new(&head, &highlight(lang, &head));
+                        let b = base_handle
+                            .join()
+                            .unwrap_or_else(|_| LineSpans::new(&base, &highlight(lang, &base)));
+                        store_line_spans(head_key, h.clone());
+                        store_line_spans(base_key, b.clone());
+                        (h, b)
+                    }),
+                }
+            } else {
+                (
+                    cached_line_spans(lang, &head),
+                    cached_line_spans(lang, &base),
+                )
+            }
+        }
+        Some(lang) if !head.is_empty() => (cached_line_spans(lang, &head), LineSpans::default()),
+        Some(lang) if !base.is_empty() => (LineSpans::default(), cached_line_spans(lang, &base)),
+        _ => (LineSpans::default(), LineSpans::default()),
     };
 
     crate::review::model::LoadedFile {
-        head_spans: spans_for(&head, language),
-        base_spans: spans_for(&base, language),
+        head_spans,
+        base_spans,
         path,
         origin,
         language,
@@ -27318,6 +27324,61 @@ pub fn build_loaded_file(
         blob,
         picture,
     }
+}
+
+type SpanCacheKey = (perch_syntax::Language, [u8; 32]);
+
+const SPAN_CACHE_CAPACITY: usize = 64;
+
+static LINE_SPAN_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<(SpanCacheKey, perch_syntax::LineSpans)>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SPAN_CACHE_CAPACITY))
+});
+
+fn span_cache_key(lang: perch_syntax::Language, text: &str) -> SpanCacheKey {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+    (lang, digest)
+}
+
+fn lookup_line_spans(key: &SpanCacheKey) -> Option<perch_syntax::LineSpans> {
+    let mut cache = LINE_SPAN_CACHE.lock().ok()?;
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos)?;
+    let spans = entry.1.clone();
+    cache.push_back(entry);
+    Some(spans)
+}
+
+fn store_line_spans(key: SpanCacheKey, spans: perch_syntax::LineSpans) {
+    let Ok(mut cache) = LINE_SPAN_CACHE.lock() else {
+        return;
+    };
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+        cache.remove(pos);
+    } else if cache.len() >= SPAN_CACHE_CAPACITY {
+        cache.pop_front();
+    }
+    cache.push_back((key, spans));
+}
+
+fn compute_and_cache_spans(
+    lang: perch_syntax::Language,
+    text: &str,
+    key: SpanCacheKey,
+) -> perch_syntax::LineSpans {
+    let spans = perch_syntax::LineSpans::new(text, &perch_syntax::highlight(lang, text));
+    store_line_spans(key, spans.clone());
+    spans
+}
+
+fn cached_line_spans(lang: perch_syntax::Language, text: &str) -> perch_syntax::LineSpans {
+    let key = span_cache_key(lang, text);
+    if let Some(spans) = lookup_line_spans(&key) {
+        return spans;
+    }
+    compute_and_cache_spans(lang, text, key)
 }
 
 type SharedCache = Option<Arc<std::sync::Mutex<Cache>>>;
@@ -27388,9 +27449,9 @@ fn spawn_forge_avatar(
                 .map(|a| a.bytes.clone())
         }),
         None => ctx
-            .with_cache(|cache| cache.load_avatar(&public_key))
-            .flatten()
-            .map(|raw| avatar::drawn(raw, is_app_avatar)),
+            .avatar_dir()
+            .as_deref()
+            .and_then(|dir| avatar::load_drawn_in(dir, &public_key, is_app_avatar)),
     };
     if let Some(bytes) = kept {
         ctx.with_current_forges(&connections, || {
@@ -27424,7 +27485,10 @@ fn spawn_forge_avatar(
             Ok(raw) => {
                 let bytes = avatar::drawn(raw.clone(), is_app_avatar);
                 if private.is_none() {
-                    ctx.with_cache(|cache| cache.store_avatar(&public_key, &raw));
+                    if let Some(dir) = ctx.avatar_dir() {
+                        let _ = perch_cache::store_avatar_in(&dir, &public_key, &raw);
+                        avatar::remember_drawn_in(&dir, &public_key, is_app_avatar, &bytes);
+                    }
                 }
                 ctx.with_current_forges(&connections, || {
                     if let Some(forge) = &private {
@@ -27945,6 +28009,9 @@ mod tests {
             drivers,
             test_public_github: Arc::new(std::sync::RwLock::new(Some(test_override))),
             preparer: Arc::new(Preparer::new(Store::new(dir.join("store")), None)),
+            avatar_dir: cache
+                .as_ref()
+                .and_then(|c| c.lock().ok().and_then(|g| g.avatar_dir().map(Path::to_path_buf))),
             cache,
             config: config_lock,
             settings: Default::default(),

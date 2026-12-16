@@ -9,11 +9,13 @@ use hosts::Hosts;
 use session::{SavedWindow, Session};
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use floem::action::TimerToken;
-use floem::ext_event::update_signal_from_channel;
+use floem::ext_event::{register_ext_trigger, ExtSendTrigger};
 use floem::kurbo::{Point, Rect, Size, Vec2};
 use floem::prelude::*;
 use floem::reactive::{Effect, RwSignal, Scope, SignalGet, SignalUpdate};
@@ -367,12 +369,50 @@ fn register_environment(
         if env.host.is_some() {
             refresh_client_settings(&env);
         }
-        let incoming = RwSignal::new(None::<(WindowId, Event)>);
-        update_signal_from_channel(incoming.write_only(), events);
+        // Drain backend events through a coalescing queue: one OS wakeup per
+        // burst, zero cloning of `Event`, and one reactive batch per drain.
+        let queue: Arc<Mutex<VecDeque<(WindowId, Event)>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let trigger = ExtSendTrigger::new();
+        {
+            let queue = Arc::clone(&queue);
+            std::thread::Builder::new()
+                .name("perch-event-pump".into())
+                .spawn(move || {
+                    while let Ok(item) = events.recv() {
+                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        let wake = guard.is_empty();
+                        guard.push_back(item);
+                        while let Ok(more) = events.try_recv() {
+                            guard.push_back(more);
+                        }
+                        drop(guard);
+                        if wake {
+                            register_ext_trigger(trigger);
+                        }
+                    }
+                })
+                .expect("spawn event pump thread");
+        }
         let weak = Rc::downgrade(&env);
         Effect::new(move |_| {
-            if let (Some(env), Some((window, event))) = (weak.upgrade(), incoming.get()) {
-                Effect::untrack(|| env.scope.enter(|| deliver(&env, window, event)));
+            trigger.track();
+            let batch = {
+                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            if batch.is_empty() {
+                return;
+            }
+            if let Some(env) = weak.upgrade() {
+                Effect::untrack(|| {
+                    env.scope.enter(|| {
+                        Effect::batch(|| {
+                            for (window, event) in batch {
+                                deliver(&env, window, event);
+                            }
+                        });
+                    });
+                });
             }
         });
         env

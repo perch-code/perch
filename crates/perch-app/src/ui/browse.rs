@@ -6,6 +6,7 @@
 //! the database.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, SignalGet, SignalWith};
@@ -41,8 +42,11 @@ pub(super) fn open_repository_settings(state: AppState) {
 /// URL, `owner/repo#57` or `#57`. It opens as a result's row does, under
 /// the progress card, which says what is wrong if it can't.
 fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
-    let label = move || {
+    let label = Memo::new(move |_| {
         let text = state.item_query.get();
+        if text.trim().is_empty() {
+            return None;
+        }
         let hosts = state.configured_forge_hosts();
         crate::reference::parse(&text, &hosts)?;
         Some(match crate::ui::open_box::target(state, &text) {
@@ -56,13 +60,13 @@ fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             ),
             Err(_) => format!("Open {}", text.trim()),
         })
-    };
+    });
     let row = Container::new(
         Stack::horizontal((
             nav_row::glyph_box(
                 sidebar_glyph(SidebarIcon::Search, theme::nav_muted).style(|s| s.size(14.0, 14.0)),
             ),
-            Label::derived(move || label().unwrap_or_default()).style(|s| {
+            Label::derived(move || label.get().unwrap_or_default()).style(|s| {
                 s.font_size(theme::TEXT_TITLE)
                     .color(theme::nav_fg())
                     .text_ellipsis()
@@ -84,7 +88,7 @@ fn open_row(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     Container::new(row).style(move |s| {
         nav_row::row_gutter(s)
             .margin_top(8.0)
-            .apply_if(label().is_none(), |s| s.hide())
+            .apply_if(label.with(Option::is_none), |s| s.hide())
     })
 }
 
@@ -114,16 +118,20 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
             polls
         });
     }
-    let page = move || {
+    let page = Memo::new(move |_| {
         let query = query.get()?;
-        state.browse.with(|all| all.get(&query).cloned())
-    };
-    let visible = move || {
-        let hits = page().map(|page| page.hits).unwrap_or_default();
-        state
-            .item_query
-            .with(|q| crate::items::search_hits(&hits, q, |repo| state.forge_kind_for_repo(repo)))
-    };
+        state.browse.with(|all| all.get(&query).cloned().map(Arc::new))
+    });
+    let visible = Memo::new(move |_| {
+        page.with(|page| {
+            let Some(page) = page else {
+                return Vec::new();
+            };
+            state.item_query.with(|q| {
+                crate::items::search_hits(&page.hits, q, |repo| state.forge_kind_for_repo(repo))
+            })
+        })
+    });
     let needs_repository = move || {
         query.get().is_none()
             && state.item_filters.with(|f| f.repository.is_none())
@@ -133,18 +141,24 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
     };
     let more_backend = backend.clone();
     Stack::vertical((
-        Label::derived(move || page().and_then(|page| page.error).unwrap_or_default())
-            .debug_name("browse error")
-            .style(move |s| {
-                let shown = page().is_some_and(|page| page.error.is_some());
-                s.font_size(theme::TEXT_META)
-                    .color(theme::nav_muted())
-                    .padding_horiz(theme::NAV_GUTTER + 8.0)
-                    .padding_bottom(8.0)
-                    .text_wrap()
-                    .width_full()
-                    .apply_if(!shown, |s| s.hide())
-            }),
+        Label::derived(move || {
+            page.with(|page| {
+                page.as_ref()
+                    .and_then(|page| page.error.clone())
+                    .unwrap_or_default()
+            })
+        })
+        .debug_name("browse error")
+        .style(move |s| {
+            let shown = page.with(|page| page.as_ref().is_some_and(|page| page.error.is_some()));
+            s.font_size(theme::TEXT_META)
+                .color(theme::nav_muted())
+                .padding_horiz(theme::NAV_GUTTER + 8.0)
+                .padding_bottom(8.0)
+                .text_wrap()
+                .width_full()
+                .apply_if(!shown, |s| s.hide())
+        }),
         Label::derived(move || {
             if query.get().is_none() {
                 let local = state.item_filters.with(|f| {
@@ -159,7 +173,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                 }
                 .to_string();
             }
-            match page() {
+            page.with(|page| match page.as_deref() {
                 None => "Loading…".to_string(),
                 Some(page) if page.pages == 0 && page.error.is_none() => "Loading…".to_string(),
                 Some(page) if page.hits.is_empty() && page.pages > 0 => "Nothing here".to_string(),
@@ -167,12 +181,12 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                     "No matching results".to_string()
                 }
                 Some(_) => String::new(),
-            }
+            })
         })
         .debug_name("browse empty")
         .style(move |s| {
-            let empty =
-                visible().is_empty() && !page().is_some_and(|p| p.error.is_some() && p.pages == 0);
+            let empty = visible.with(Vec::is_empty)
+                && !page.with(|p| p.as_ref().is_some_and(|p| p.error.is_some() && p.pages == 0));
             s.font_size(theme::TEXT_META)
                 .color(theme::nav_subtle())
                 .padding(24.0)
@@ -187,7 +201,7 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         )
         .style(move |s| s.margin(12.0).apply_if(!needs_repository(), |s| s.hide())),
         dyn_stack(
-            visible,
+            move || visible.get(),
             |hit: &SearchHit| {
                 (
                     hit.repo.clone(),
@@ -203,13 +217,20 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
         .style(|s| s.flex_col().width_full().gap(1.0)),
         Label::new("Bitbucket repository discovery was limited. Select a repository to search it directly.")
             .debug_name("browse repository limit")
-            .style(move |s| s.font_size(theme::TEXT_META).color(theme::nav_subtle()).padding(8.0)
-                .apply_if(!page().is_some_and(|p| p.discovery_limited), |s| s.hide())),
+            .style(move |s| {
+                s.font_size(theme::TEXT_META)
+                    .color(theme::nav_subtle())
+                    .padding(8.0)
+                    .apply_if(
+                        !page.with(|p| p.as_ref().is_some_and(|p| p.discovery_limited)),
+                        |s| s.hide(),
+                    )
+            }),
         Label::new("Show more")
             .debug_name("browse more")
             .on_event_stop(el::Click, move |_, _| {
-                if let (Some(query), Some(page)) = (query.get_untracked(), page()) {
-                    if let Some(cursor) = page.next_cursor {
+                if let (Some(query), Some(page)) = (query.get_untracked(), page.get_untracked()) {
+                    if let Some(cursor) = page.next_cursor.clone() {
                         more_backend.browse(
                             &query,
                             page.pages + 1,
@@ -221,7 +242,9 @@ fn search_list(state: AppState, backend: Rc<Backend>) -> impl IntoView {
                 }
             })
             .style(move |s| {
-                let more = page().is_some_and(|page| page.next_cursor.is_some());
+                let more = page.with(|page| {
+                    page.as_ref().is_some_and(|page| page.next_cursor.is_some())
+                });
                 crate::ui::widgets::clickable(s)
                     .font_size(theme::TEXT_META)
                     .color(theme::nav_muted())

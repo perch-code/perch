@@ -1007,7 +1007,10 @@ async fn read_body(mut response: reqwest::Response, req: &Request<'_>) -> Result
     if !truncate && response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(too_large());
     }
-    let mut bytes = BytesMut::new();
+    let initial_cap = response
+        .content_length()
+        .map_or(0, |n| (n as usize).min(limit).min(4 * 1024 * 1024));
+    let mut bytes = BytesMut::with_capacity(initial_cap);
     while let Some(chunk) = response
         .chunk()
         .await

@@ -668,38 +668,47 @@ impl Preparer {
         validate_branch(base_ref)?;
         let head_sha = ref_spec.fallback_sha();
         let bare = self.ensure_bare(id, &mut on_step).await?;
+        let pull_ref = format!("refs/perch/pull/{number}/head");
+        let existing_pull = self.resolve_pull(&bare, number, base_ref).await;
         let previous = match prefetched {
             Some(prefetched) => prefetched.previous,
-            None => {
-                self.resolve(&bare, &format!("refs/perch/pull/{number}/head"))
-                    .await
-            }
+            None => match &existing_pull {
+                Some((head, _, _)) => Some(head.clone()),
+                None => self.resolve(&bare, &pull_ref).await,
+            },
         };
 
-        if !self.has_pull(&bare, number, head_sha, base_ref).await {
-            on_step(Step::Fetching);
-            self.fetch_change(id, &bare, "origin", number, ref_spec, base_ref)
-                .await?;
-        }
-        // Named refs and fork branches can advance after the API snapshot, and a
-        // named ref is also usable without any advertised fallback SHA.
-        let fetched_head = self
-            .resolve(&bare, &format!("refs/perch/pull/{number}/head"))
-            .await
-            .ok_or_else(|| Error::Parse(format!("no fetched head for change {number}")))?;
+        let fetched_head = match existing_pull {
+            Some((head, base, base_of))
+                if head.eq_ignore_ascii_case(head_sha) && base == base_of =>
+            {
+                head
+            }
+            _ => {
+                on_step(Step::Fetching);
+                self.fetch_change(id, &bare, "origin", number, ref_spec, base_ref)
+                    .await?;
+                // Named refs and fork branches can advance after the API snapshot, and a
+                // named ref is also usable without any advertised fallback SHA.
+                self.resolve(&bare, &pull_ref)
+                    .await
+                    .ok_or_else(|| Error::Parse(format!("no fetched head for change {number}")))?
+            }
+        };
         let head_sha = fetched_head.as_str();
         let base_local = format!("refs/perch/base/{number}");
 
         let mut merge_base = self.merge_base(&bare, &base_local, head_sha).await?;
 
-        self.fill_blobs(&bare, head_sha, &mut on_step).await?;
+        self.fill_blobs_many(&bare, &[head_sha, &merge_base], &mut on_step)
+            .await?;
         on_step(Step::CreatingWorktree);
         let destination = self.store.worktree_path(id, branch);
         let (existing, replaced) = self
             .find_pull_worktree(id, &bare, branch, &destination, preferred_path)
             .await?;
-        let worktree = if let Some(existing) = existing {
-            existing
+        let (worktree, existing_head) = if let Some((existing, head)) = existing {
+            (existing, (!head.is_empty()).then_some(head))
         } else {
             self.prepare_worktree_destination(&destination)?;
             for path in replaced {
@@ -742,17 +751,20 @@ impl Preparer {
                     )
                     .await?;
             }
-            destination
+            (destination, None)
         };
 
         // Whether the directory was just made or already here, make sure it
         // is at the head that was asked for, unless someone has work in it.
-        let on_disk = self
-            .git
-            .run(Some(&worktree), ["rev-parse", "HEAD"], QUERY_TIMEOUT)
-            .await?
-            .trim()
-            .to_string();
+        let on_disk = match existing_head {
+            Some(head) => head,
+            None => self
+                .git
+                .run(Some(&worktree), ["rev-parse", "HEAD"], QUERY_TIMEOUT)
+                .await?
+                .trim()
+                .to_string(),
+        };
 
         let (head_sha, stale) = if on_disk == head_sha {
             (head_sha.to_string(), None)
@@ -775,9 +787,12 @@ impl Preparer {
         };
 
         if stale.is_some() {
-            merge_base = self.merge_base(&bare, &base_local, &head_sha).await?;
+            let new_merge_base = self.merge_base(&bare, &base_local, &head_sha).await?;
+            if new_merge_base != merge_base {
+                merge_base = new_merge_base;
+                self.fill_blobs(&bare, &merge_base, &mut on_step).await?;
+            }
         }
-        self.fill_blobs(&bare, &merge_base, &mut on_step).await?;
 
         Ok(Checkout {
             worktree,
@@ -817,7 +832,16 @@ impl Preparer {
         rev: &str,
         on_step: &mut (impl FnMut(Step) + Send),
     ) -> Result<(), Error> {
-        if let Some(missing) = self.missing_blobs(repo, &[rev]).await? {
+        self.fill_blobs_many(repo, &[rev], on_step).await
+    }
+
+    async fn fill_blobs_many(
+        &self,
+        repo: &Path,
+        revs: &[&str],
+        on_step: &mut (impl FnMut(Step) + Send),
+    ) -> Result<(), Error> {
+        if let Some(missing) = self.missing_blobs(repo, revs).await? {
             self.fetch_missing_blobs(repo, missing, on_step).await?;
         }
         Ok(())
@@ -1488,6 +1512,24 @@ impl Preparer {
             return Ok(false);
         }
         let common = self.git_dir(repo, "--git-common-dir").await?;
+        self.owns_worktree_with_common(&common, worktree, branch, allow_detached)
+            .await
+    }
+
+    async fn owns_worktree_with_common(
+        &self,
+        common: &Path,
+        worktree: &Path,
+        branch: &str,
+        allow_detached: bool,
+    ) -> Result<bool, Error> {
+        let marker = worktree.join(".git");
+        if !marker
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return Ok(false);
+        }
         let admin = self.git_dir(worktree, "--git-dir").await?;
         if admin.parent() != Some(common.join("worktrees").as_path()) {
             return Ok(false);
@@ -1524,7 +1566,7 @@ impl Preparer {
         branch: &str,
         destination: &Path,
         preferred_path: Option<&Path>,
-    ) -> Result<(Option<PathBuf>, Vec<PathBuf>), Error> {
+    ) -> Result<(Option<(PathBuf, String)>, Vec<PathBuf>), Error> {
         let default = self
             .store
             .root()
@@ -1569,17 +1611,24 @@ impl Preparer {
         });
 
         let mut replaced = Vec::new();
+        if candidates.is_empty() {
+            return Ok((None, replaced));
+        }
+        if !(bare.join(".git").exists() || bare.join("HEAD").is_file()) {
+            return Ok((None, replaced));
+        }
+        let common = self.git_dir(bare, "--git-common-dir").await?;
         let mut verification_error = None;
         for (real, entry) in candidates {
             match self
-                .owns_worktree(bare, &entry.path, branch, entry.branch.is_none())
+                .owns_worktree_with_common(&common, &entry.path, branch, entry.branch.is_none())
                 .await
             {
                 Ok(true) => {
                     let path = alias_rank(&real)
                         .map(|rank| aliases[rank].0.to_path_buf())
                         .unwrap_or(entry.path);
-                    return Ok((Some(path), replaced));
+                    return Ok((Some((path, entry.head_sha)), replaced));
                 }
                 Ok(false) if entry.branch.as_deref() == Some(branch) => {
                     replaced.push(entry.path);
@@ -1987,8 +2036,13 @@ impl Preparer {
     /// Whether the last `fetch_change` for this pull request saw `head_sha`
     /// as its head and fetched its base from `base_ref`. One local git
     /// call; anything missing or unreadable is a no.
-    pub async fn has_pull(&self, bare: &Path, number: u64, head_sha: &str, base_ref: &str) -> bool {
-        let Ok(out) = self
+    async fn resolve_pull(
+        &self,
+        bare: &Path,
+        number: u64,
+        base_ref: &str,
+    ) -> Option<(String, String, String)> {
+        let out = self
             .git
             .run(
                 Some(bare),
@@ -2002,16 +2056,22 @@ impl Preparer {
                 QUERY_TIMEOUT,
             )
             .await
-        else {
-            return false;
-        };
+            .ok()?;
         let mut shas = out.lines().map(str::trim);
         match (shas.next(), shas.next(), shas.next()) {
             (Some(head), Some(base), Some(base_of)) => {
-                head.eq_ignore_ascii_case(head_sha) && base == base_of
+                Some((head.to_string(), base.to_string(), base_of.to_string()))
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    pub async fn has_pull(&self, bare: &Path, number: u64, head_sha: &str, base_ref: &str) -> bool {
+        self.resolve_pull(bare, number, base_ref)
+            .await
+            .is_some_and(|(head, base, base_of)| {
+                head.eq_ignore_ascii_case(head_sha) && base == base_of
+            })
     }
 
     /// Whether a worktree has uncommitted changes, untracked files included.
@@ -2135,6 +2195,36 @@ impl Preparer {
 
     /// Drop refs a run recorded, where they are still there to drop.
     pub async fn drop_refs(&self, repo: &Path, references: &[String]) {
+        if references.is_empty() {
+            return;
+        }
+        if references.len() == 1 {
+            let _ = self
+                .git
+                .run(Some(repo), ["update-ref", "-d", &references[0]], QUERY_TIMEOUT)
+                .await;
+            return;
+        }
+        let mut args = vec!["for-each-ref".to_string(), "--format=delete %(refname)".to_string()];
+        args.extend(references.iter().cloned());
+        if let Ok(cmds) = self.git.run(Some(repo), args, QUERY_TIMEOUT).await {
+            if cmds.trim().is_empty() {
+                return;
+            }
+            if self
+                .git
+                .run_with_input(
+                    Some(repo),
+                    ["update-ref", "--stdin"],
+                    cmds.as_bytes(),
+                    QUERY_TIMEOUT,
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
         for reference in references {
             let _ = self
                 .git

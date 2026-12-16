@@ -326,19 +326,35 @@ pub async fn changed_files(
     };
 
     // `--raw` carries what `--name-status` does and the blob on each side
-    // besides, which is what Viewed keys on.
-    let raw = diff(git, worktree, &["--raw", "--no-abbrev"], &revs).await?;
-    let numstat = diff(git, worktree, &["--numstat"], &revs).await?;
-    let raw = parse_raw(&raw);
+    // besides, which is what Viewed keys on. Combining `--raw` and `--numstat`
+    // in a single `git diff -M -z` invocation performs rename detection once.
+    let (combined, untracked_out) = if head == Rev::Worktree {
+        let (combined, untracked) = tokio::try_join!(
+            diff(git, worktree, &["--raw", "--no-abbrev", "--numstat"], &revs),
+            git.run(
+                Some(worktree),
+                ["ls-files", "--others", "--exclude-standard", "-z"],
+                QUERY_TIMEOUT,
+            )
+        )?;
+        (combined, Some(untracked))
+    } else {
+        (
+            diff(git, worktree, &["--raw", "--no-abbrev", "--numstat"], &revs).await?,
+            None,
+        )
+    };
+    let (raw, numstat) = split_raw_and_numstat(&combined);
+    let raw = parse_raw(raw);
     let mut irregular: HashSet<String> = raw
         .iter()
         .filter(|c| !c.regular)
         .map(|c| c.path.clone())
         .collect();
-    let mut files = assemble(raw, parse_numstat(&numstat));
+    let mut files = assemble(raw, parse_numstat(numstat));
 
-    if head == Rev::Worktree {
-        add_untracked(git, worktree, &mut files, &mut irregular).await?;
+    if let Some(untracked_out) = untracked_out {
+        add_untracked(&untracked_out, worktree, &mut files, &mut irregular).await?;
         // git prints the null sha for a working tree file rather than
         // hashing it, so the head blobs are taken from disk.
         hash_on_disk(git, worktree, &mut files, &irregular).await?;
@@ -346,6 +362,41 @@ pub async fn changed_files(
     }
 
     Ok(files)
+}
+
+/// Split combined `git diff --raw --no-abbrev --numstat -z` output into its
+/// `--raw` and `--numstat` slices without copying.
+///
+/// Every `--raw -z` record starts with `:` and consumes 2 NUL-terminated fields
+/// (header + path), or 3 fields for renames/copies (`R*`/`C*`). The remaining
+/// tail is the exact `--numstat -z` output.
+pub(crate) fn split_raw_and_numstat(combined: &str) -> (&str, &str) {
+    let bytes = combined.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() && bytes[pos] == b':' {
+        let Some(rel_nul) = bytes[pos..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let header = &combined[pos..pos + rel_nul];
+        pos += rel_nul + 1;
+        let is_rename_or_copy = header
+            .strip_prefix(':')
+            .unwrap_or(header)
+            .split(' ')
+            .nth(4)
+            .is_some_and(|code| code.starts_with('R') || code.starts_with('C'));
+        let Some(p1) = bytes[pos..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        pos += p1 + 1;
+        if is_rename_or_copy {
+            let Some(p2) = bytes[pos..].iter().position(|&b| b == 0) else {
+                break;
+            };
+            pos += p2 + 1;
+        }
+    }
+    (&combined[..pos], &combined[pos..])
 }
 
 /// `git diff -M -z <flags> <revs>` in the worktree.
@@ -369,21 +420,15 @@ async fn diff(
 /// index but still on disk shows as deleted against `HEAD` and untracked
 /// at once, and one row is enough.
 async fn add_untracked(
-    git: &Git,
+    out: &str,
     worktree: &Path,
     files: &mut Vec<ChangedFile>,
     irregular: &mut HashSet<String>,
 ) -> Result<(), Error> {
-    let out = git
-        .run(
-            Some(worktree),
-            ["ls-files", "--others", "--exclude-standard", "-z"],
-            QUERY_TIMEOUT,
-        )
-        .await?;
+    let mut seen: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
 
     for path in out.split('\0').filter(|p| !p.is_empty()) {
-        if files.iter().any(|f| f.path == path) {
+        if !seen.insert(path.to_string()) {
             continue;
         }
         let full = worktree.join(path);
@@ -414,12 +459,12 @@ async fn add_untracked(
             continue;
         }
         let kind = meta.file_type();
-        let (additions, binary) = match worktree_blob_with_kind(&full, kind).await {
-            Ok((bytes, kind)) => {
+        let (additions, binary) = match count_worktree_lines_with_kind(&full, kind).await {
+            Ok((counts, kind)) => {
                 if !kind.is_file() {
                     irregular.insert(path.to_string());
                 }
-                count_lines(&bytes)
+                counts
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
@@ -438,6 +483,52 @@ async fn add_untracked(
         });
     }
     Ok(())
+}
+
+/// Count lines and detect binary status for a working-tree entry without
+/// buffering arbitrarily large files into RAM.
+async fn count_worktree_lines_with_kind(
+    path: &Path,
+    kind: std::fs::FileType,
+) -> std::io::Result<((u32, bool), std::fs::FileType)> {
+    use tokio::io::AsyncReadExt;
+
+    if kind.is_symlink() {
+        let bytes = tokio::fs::read_link(path)
+            .await?
+            .into_os_string()
+            .into_encoded_bytes();
+        return Ok((count_lines(&bytes), kind));
+    }
+    if !kind.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a file or symlink", path.display()),
+        ));
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut checked = 0usize;
+    let mut newlines = 0usize;
+    let mut last_byte: Option<u8> = None;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if checked < 8000 {
+            let check_len = (8000 - checked).min(n);
+            if chunk[..check_len].contains(&0) {
+                return Ok(((0, true), kind));
+            }
+            checked += check_len;
+        }
+        newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+        last_byte = Some(chunk[n - 1]);
+    }
+    let unterminated = usize::from(last_byte.is_some_and(|b| b != b'\n'));
+    Ok((((newlines + unterminated) as u32, false), kind))
 }
 
 /// Read a working-tree file before any clean filters. For a symlink the
@@ -502,11 +593,29 @@ async fn hash_on_disk(
         return Ok(());
     }
 
-    let args = ["hash-object", "--"]
-        .iter()
-        .map(|s| s.to_string())
-        .chain(paths.clone());
-    match git.run(Some(worktree), args, DIFF_TIMEOUT).await {
+    // Pass paths over stdin when none contain newlines to avoid argv limits.
+    let batch_result = if paths.iter().all(|p| !p.contains(['\n', '\r'])) {
+        let mut stdin_bytes = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum());
+        for p in &paths {
+            stdin_bytes.extend_from_slice(p.as_bytes());
+            stdin_bytes.push(b'\n');
+        }
+        git.run_with_input(
+            Some(worktree),
+            ["hash-object", "--stdin-paths"],
+            &stdin_bytes,
+            DIFF_TIMEOUT,
+        )
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        let args = ["hash-object", "--"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain(paths.clone());
+        git.run(Some(worktree), args, DIFF_TIMEOUT).await
+    };
+    match batch_result {
         Ok(out) => {
             let mut shas = out.lines();
             for file in files.iter_mut().filter(|f| on_disk(f)) {

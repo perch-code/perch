@@ -26,16 +26,22 @@ impl std::fmt::Display for DownloadError {
     }
 }
 
-/// A client that sends no token, following redirects (GitHub sends a
+/// A shared client that sends no token, following redirects (GitHub sends a
 /// release's files from another host).
-fn anonymous() -> Result<reqwest::Client, DownloadError> {
-    reqwest::Client::builder()
-        .user_agent(concat!("perch/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(600))
-        .build()
-        .map_err(|e| DownloadError::Failed(e.to_string()))
+fn anonymous() -> Result<&'static reqwest::Client, DownloadError> {
+    static CLIENT: std::sync::LazyLock<Result<reqwest::Client, String>> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("perch/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .connect_timeout(std::time::Duration::from_secs(20))
+                .timeout(std::time::Duration::from_secs(600))
+                .build()
+                .map_err(|e| e.to_string())
+        });
+    CLIENT
+        .as_ref()
+        .map_err(|e| DownloadError::Failed(e.clone()))
 }
 
 /// The release `url` answers with, [`PERCH_LATEST`] in the app, asked

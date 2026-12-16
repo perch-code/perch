@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use floem::action::TimerToken;
-use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use jiff::Timestamp;
 use perch_core::{AgentConfig, DeclaredRepo, Item, ItemSubject, Thread};
 
@@ -397,6 +397,10 @@ pub struct AppState {
     /// Perch's visible notification list, in GitHub response order after local
     /// Done watermarks have been applied.
     pub notifications: RwSignal<Vec<Thread>>,
+    /// Derived unread subject index for O(1) `subject_unread` lookups without
+    /// scanning every notification or notifying unrelated rows when unread
+    /// status is unchanged.
+    unread_subjects: Memo<HashMap<perch_core::RepoKey, HashSet<(perch_core::ItemKind, u64)>>>,
     /// The threads marked Done in Perch that GitHub still lists, newest
     /// first: Inbox's View › Done.
     pub done_notifications: RwSignal<Vec<Thread>>,
@@ -667,6 +671,23 @@ impl AppState {
     }
 
     pub fn new() -> Self {
+        let notifications = RwSignal::new(Vec::<Thread>::new());
+        let unread_subjects = Memo::new(move |_| {
+            notifications.with(|threads| {
+                let mut map: HashMap<perch_core::RepoKey, HashSet<(perch_core::ItemKind, u64)>> =
+                    HashMap::new();
+                for thread in threads {
+                    if thread.unread {
+                        if let Some(identity) = thread.subject_identity() {
+                            map.entry(thread.repository.key.clone())
+                                .or_default()
+                                .insert(identity);
+                        }
+                    }
+                }
+                map
+            })
+        });
         Self {
             avatars: RwSignal::new(HashMap::new()),
             avatar_generation: RwSignal::new(None),
@@ -686,7 +707,8 @@ impl AppState {
             browse: RwSignal::new(HashMap::new()),
             polls: RwSignal::new(0),
             items: RwSignal::new(Vec::new()),
-            notifications: RwSignal::new(Vec::new()),
+            notifications,
+            unread_subjects,
             done_notifications: RwSignal::new(Vec::new()),
             snoozed_notifications: RwSignal::new(Vec::new()),
             pending_items: RwSignal::new(None),
@@ -787,6 +809,7 @@ impl AppState {
         fn copy<T: Clone + 'static>(to: RwSignal<T>, from: RwSignal<T>) {
             to.set(from.get_untracked());
         }
+        Effect::batch(|| {
         copy(self.avatars, data.avatars);
         copy(self.avatar_generation, data.avatar_generation);
         copy(self.repos, data.repos);
@@ -857,6 +880,7 @@ impl AppState {
             copy(to.run_changes, data.run_changes);
             copy(to.layout, settings.layout);
         }
+        });
     }
 
     /// Track both broadcasts so a pasted URL is re-evaluated when the engine's
@@ -1853,17 +1877,29 @@ impl AppState {
             truncated: false,
         };
         self.agent_run_events.update(|all| {
-            let mut events = all
-                .get(run_id)
-                .map(|events| events.as_ref().clone())
-                .unwrap_or_default();
-            if let Some(index) = events.iter().position(|event| event.sequence == sequence) {
-                events[index] = record;
-            } else {
-                events.push(record);
-                events.sort_by_key(|event| event.sequence);
+            let Some(entry) = all.get_mut(run_id) else {
+                return;
+            };
+            let events = Arc::make_mut(entry);
+            match events.last() {
+                Some(last) if last.sequence < sequence => {
+                    events.push(record);
+                }
+                None => {
+                    events.push(record);
+                }
+                Some(last) if last.sequence == sequence => {
+                    *events.last_mut().unwrap() = record;
+                }
+                Some(_) => {
+                    let pos = events.partition_point(|e| e.sequence < sequence);
+                    if events.get(pos).is_some_and(|e| e.sequence == sequence) {
+                        events[pos] = record;
+                    } else {
+                        events.insert(pos, record);
+                    }
+                }
             }
-            all.insert(run_id.to_string(), Arc::new(events));
         });
     }
 
@@ -2097,6 +2133,10 @@ impl AppState {
 
     /// Fold one backend event into the sidebar or the review view.
     pub fn apply_with_review(&self, event: Event, review: crate::review::model::ReviewState) {
+        Effect::batch(|| self.apply_with_review_inner(event, review));
+    }
+
+    fn apply_with_review_inner(&self, event: Event, review: crate::review::model::ReviewState) {
         use crate::review::model::{ItemTab, Phase, Preparing};
 
         match event {
@@ -2215,12 +2255,15 @@ impl AppState {
                     review.comment_threads.set(Arc::new(Vec::new()));
                 }
                 if fresh {
-                    for path in review.restore_pane() {
-                        self.reload.update(|reload| reload.push(path));
+                    let paths = review.restore_pane();
+                    if !paths.is_empty() {
+                        self.reload.update(|reload| reload.extend(paths));
                     }
                 } else {
                     let paths = review.reload_all();
-                    self.reload.update(|reload| reload.extend(paths));
+                    if !paths.is_empty() {
+                        self.reload.update(|reload| reload.extend(paths));
+                    }
                 }
                 review.ready.set(true);
                 review.set_phase(Phase::Ready);
@@ -2677,8 +2720,9 @@ impl AppState {
                     // this retained snapshot. Forget current-snapshot file
                     // buffers and let the normal reload queue ask for the
                     // historical versions of any open tabs.
-                    for path in review.change_scope(perch_git::Scope::Branch, files) {
-                        self.reload.update(|reload| reload.push(path));
+                    let paths = review.change_scope(perch_git::Scope::Branch, files);
+                    if !paths.is_empty() {
+                        self.reload.update(|reload| reload.extend(paths));
                     }
                     review.tree.set(tree);
                     review.show_tab(ItemTab::Code);
@@ -3798,6 +3842,10 @@ impl AppState {
 
     /// Fold one event into what the sidebar and the popup read.
     pub fn apply(&self, event: Event) {
+        Effect::batch(|| self.apply_inner(event));
+    }
+
+    fn apply_inner(&self, event: Event) {
         match event {
             Event::LspUpdateAvailable {
                 navigation_id,
@@ -4489,11 +4537,8 @@ impl AppState {
         kind: perch_core::ItemKind,
         number: u64,
     ) -> bool {
-        self.notifications.with(|threads| {
-            threads
-                .iter()
-                .any(|thread| thread.unread && thread.is_about(repo, kind, number))
-        })
+        self.unread_subjects
+            .with(|unread| unread.get(repo).is_some_and(|set| set.contains(&(kind, number))))
     }
 
     /// The unread notification about the given pull request or issue,
@@ -5398,14 +5443,22 @@ impl AppState {
         if url.is_empty() {
             return None;
         }
-        let key = avatar_key(repo, url);
-        let account = match repo {
-            Some(raw) => raw
-                .parse::<perch_core::RepoKey>()
-                .ok()
-                .and_then(|r| self.forge_for_repo(&r))
-                .map(|f| f.id),
-            None => self.forges.with(|forges| {
+        let parsed_repo = repo.and_then(|r| r.parse::<perch_core::RepoKey>().ok());
+        // Fast path: check repo-scoped key first so a cache hit avoids reading
+        // `repos`/`forges` signals and formatting an account fallback key.
+        let key = match parsed_repo.as_ref() {
+            Some(repo) => Some(format!("{}\0{url}", repo.canonical())),
+            None => None,
+        };
+        if let Some(hit) = self
+            .avatars
+            .with(|m| m.get(key.as_deref().unwrap_or(url)).cloned())
+        {
+            return Some(hit);
+        }
+        let account = match parsed_repo.as_ref() {
+            Some(repo) => self.forge_for_repo(repo).map(|f| f.id),
+            None if repo.is_none() => self.forges.with(|forges| {
                 let mut viewers = forges.iter().filter(|f| {
                     f.viewer_identity
                         .as_ref()
@@ -5414,11 +5467,14 @@ impl AppState {
                 let first = viewers.next()?;
                 viewers.next().is_none().then(|| first.id.clone())
             }),
+            None => None,
         };
+        let account_key = account.map(|account| format!("account:{account}\0{url}"));
         self.avatars.with(|m| {
-            m.get(&key)
-                .or_else(|| m.get(&format!("account:{}\0{url}", account.as_ref()?)))
-                .or_else(|| m.get(url))
+            account_key
+                .as_deref()
+                .and_then(|k| m.get(k))
+                .or_else(|| key.is_some().then(|| m.get(url)).flatten())
                 .cloned()
         })
     }

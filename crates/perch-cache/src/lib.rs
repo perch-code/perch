@@ -2245,41 +2245,43 @@ fn update_run_row(conn: &Connection, run: &RunRecord) -> Result<(), CacheError> 
         .latest_activity
         .as_deref()
         .map(|activity| bounded_string(activity, MAX_RUN_ACTIVITY_BYTES).0);
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "UPDATE runs SET effective_model=?2, effective_effort=?3, session_id=?4,
          prompt_snapshot=?5, status=?6, terminal_reason=?7, cost_usd=?8, duration_ms=?9,
          usage_json=?10, error=?11, started_at=?12, ended_at=?13, final_result=?14,
          final_result_truncated=?15, latest_activity=?16, last_event_sequence=?17,
          work_before=?18, work_after=?19 WHERE id=?1",
-        params![
-            run.id,
-            run.model,
-            run.effort,
-            run.session_id,
-            run.prompt_snapshot,
-            run.status.name(),
-            run.terminal_reason.map(TerminalReason::name),
-            run.cost_usd,
-            run.duration_ms.map(|value| value as i64),
-            run.usage.as_ref().map(serde_json::to_string).transpose()?,
-            run.error,
-            run.started_at.map(|value| value.to_string()),
-            run.ended_at.map(|value| value.to_string()),
-            final_result,
-            (run.final_result_truncated || result_was_truncated) as i64,
-            latest_activity,
-            run.last_event_sequence as i64,
-            run.work_before,
-            run.work_after,
-        ],
     )?;
+    stmt.execute(params![
+        run.id,
+        run.model,
+        run.effort,
+        run.session_id,
+        run.prompt_snapshot,
+        run.status.name(),
+        run.terminal_reason.map(TerminalReason::name),
+        run.cost_usd,
+        run.duration_ms.map(|value| value as i64),
+        run.usage.as_ref().map(serde_json::to_string).transpose()?,
+        run.error,
+        run.started_at.map(|value| value.to_string()),
+        run.ended_at.map(|value| value.to_string()),
+        final_result,
+        (run.final_result_truncated || result_was_truncated) as i64,
+        latest_activity,
+        run.last_event_sequence as i64,
+        run.work_before,
+        run.work_after,
+    ])?;
     Ok(())
 }
 
+static SQL_LOAD_RUN: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1"));
+
 fn load_run_on(conn: &Connection, id: &str) -> Result<Option<RunRecord>, CacheError> {
-    let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1");
     let row = conn
-        .prepare_cached(&sql)?
+        .prepare_cached(&SQL_LOAD_RUN)?
         .query_row(params![id], read_run_db_row)
         .optional()?;
     row.map(|row| {
@@ -2292,8 +2294,8 @@ fn load_run_on(conn: &Connection, id: &str) -> Result<Option<RunRecord>, CacheEr
 /// Load only the mutable run projection. Event append and lifecycle updates
 /// must not rescan the historical tool stream on every write.
 fn load_run_projection_on(conn: &Connection, id: &str) -> Result<Option<RunRecord>, CacheError> {
-    let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1");
-    conn.query_row(&sql, params![id], read_run_db_row)
+    conn.prepare_cached(&SQL_LOAD_RUN)?
+        .query_row(params![id], read_run_db_row)
         .optional()?
         .map(|row| run_from_db(row, Vec::new()))
         .transpose()
@@ -2339,17 +2341,25 @@ fn load_run_events_on(
     limit: usize,
 ) -> Result<Vec<RunEventRecord>, CacheError> {
     let limit = limit.clamp(1, 500) as i64;
-    let rows = {
-        let mut stmt = conn.prepare(
-            "SELECT run_id, sequence, event_id, occurred_at, payload_json, truncated
-             FROM run_events WHERE run_id=?1 AND (?2 IS NULL OR sequence < ?2)
-             ORDER BY sequence DESC LIMIT ?3",
-        )?;
-        let mapped = stmt.query_map(
-            params![run_id, before_sequence.map(|value| value as i64), limit],
-            read_event_row,
-        )?;
-        mapped.collect::<Result<Vec<_>, _>>()?
+    let rows = match before_sequence {
+        Some(before) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT run_id, sequence, event_id, occurred_at, payload_json, truncated
+                 FROM run_events WHERE run_id=?1 AND sequence < ?2
+                 ORDER BY sequence DESC LIMIT ?3",
+            )?;
+            let mapped = stmt.query_map(params![run_id, before as i64, limit], read_event_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT run_id, sequence, event_id, occurred_at, payload_json, truncated
+                 FROM run_events WHERE run_id=?1
+                 ORDER BY sequence DESC LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(params![run_id, limit], read_event_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        }
     };
     let mut events = rows
         .into_iter()
@@ -2364,12 +2374,11 @@ fn load_event_by_id(
     run_id: &str,
     event_id: &str,
 ) -> Result<Option<RunEventRecord>, CacheError> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT run_id, sequence, event_id, occurred_at, payload_json, truncated
          FROM run_events WHERE run_id=?1 AND event_id=?2",
-        params![run_id, event_id],
-        read_event_row,
-    )
+    )?
+    .query_row(params![run_id, event_id], read_event_row)
     .optional()?
     .map(event_from_row)
     .transpose()
@@ -2461,20 +2470,29 @@ fn load_steps_on(conn: &Connection, run_id: &str) -> Result<Vec<RunStep>, CacheE
 }
 
 fn insert_event_row(conn: &Connection, event: &RunEventRecord) -> Result<(), CacheError> {
-    conn.execute(
+    let payload = serde_json::to_string(&event.event)?;
+    insert_event_row_with_json(conn, event, &payload)
+}
+
+fn insert_event_row_with_json(
+    conn: &Connection,
+    event: &RunEventRecord,
+    payload: &str,
+) -> Result<(), CacheError> {
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO run_events
          (run_id, sequence, event_id, occurred_at, kind, payload_json, truncated)
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            event.run_id,
-            event.sequence as i64,
-            event.event_id,
-            event.occurred_at.to_string(),
-            event.event.kind(),
-            serde_json::to_string(&event.event)?,
-            event.truncated as i64,
-        ],
     )?;
+    stmt.execute(params![
+        event.run_id,
+        event.sequence as i64,
+        event.event_id,
+        event.occurred_at.to_string(),
+        event.event.kind(),
+        payload,
+        event.truncated as i64,
+    ])?;
     Ok(())
 }
 
@@ -2608,7 +2626,7 @@ fn append_run_event_on(
         return Err(CacheError::TerminalRun(run_id.to_string()));
     }
     let mut event = event.clone();
-    truncate_event(&mut event);
+    let payload = serialize_and_truncate_event(&mut event)?;
     apply_event_to_run(&mut run, &event.event, event.occurred_at, event.truncated)?;
     let sequence = run.last_event_sequence + 1;
     run.last_event_sequence = sequence;
@@ -2620,7 +2638,7 @@ fn append_run_event_on(
         event: event.event,
         truncated: event.truncated,
     };
-    insert_event_row(conn, &stored)?;
+    insert_event_row_with_json(conn, &stored, &payload)?;
     update_run_row(conn, &run)?;
     Ok(RunEventAppend::Appended(stored))
 }
@@ -2669,9 +2687,10 @@ fn truncate_string(value: &mut String, max: usize) {
     }
 }
 
-fn truncate_event(event: &mut NewRunEvent) {
-    if serde_json::to_vec(&event.event).is_ok_and(|json| json.len() <= MAX_RUN_EVENT_BYTES) {
-        return;
+fn serialize_and_truncate_event(event: &mut NewRunEvent) -> Result<String, CacheError> {
+    let json = serde_json::to_string(&event.event)?;
+    if json.len() <= MAX_RUN_EVENT_BYTES {
+        return Ok(json);
     }
     match &mut event.event {
         RunEvent::Text { text } => truncate_string(text, 60 * 1024),
@@ -2686,13 +2705,16 @@ fn truncate_event(event: &mut NewRunEvent) {
     // JSON escaping can make a byte-bounded string several times larger.
     // Bound every string too, shrinking again only when the encoded payload
     // still exceeds the storage contract.
+    let mut encoded = serde_json::to_string(&event.event)?;
     for max in [8 * 1024, 2 * 1024, 512] {
-        if serde_json::to_vec(&event.event).is_ok_and(|json| json.len() <= MAX_RUN_EVENT_BYTES) {
+        if encoded.len() <= MAX_RUN_EVENT_BYTES {
             break;
         }
         truncate_event_strings(&mut event.event, max);
+        encoded = serde_json::to_string(&event.event)?;
     }
     event.truncated = true;
+    Ok(encoded)
 }
 
 fn truncate_event_strings(event: &mut RunEvent, max: usize) {
@@ -3368,6 +3390,7 @@ impl Cache {
         )?;
         // The engine may be in the middle of a write.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        tune_connection(&conn, true);
         let found = conn
             .query_row(
                 "SELECT value FROM meta WHERE key='schema_version'",
@@ -3412,9 +3435,13 @@ impl Cache {
         db_path: Option<&Path>,
     ) -> Result<(Self, CacheOpen), CacheError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        if db_path.is_some() {
+            conn.pragma_update(None, "journal_mode", "WAL").ok();
+            conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        }
+        tune_connection(&conn, false);
         let outcome = initialize_schema(&mut conn, db_path)?;
-        conn.pragma_update(None, "journal_mode", "WAL").ok();
-        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        ensure_perf_indexes(&conn)?;
         Ok((
             Self {
                 conn,
@@ -3880,23 +3907,41 @@ impl Cache {
         active: impl Fn(Option<&Thread>) -> bool,
     ) -> Result<Option<Thread>, CacheError> {
         let tx = self.conn.unchecked_transaction()?;
-        let found = tx
-            .query_row(
+        let found = {
+            let mut stmt = tx.prepare_cached(
                 "SELECT forge_id, thread_id, json FROM notification_dismissals
-                 WHERE ('forge:' || forge_id || ':' || thread_id) = ?1
-                    OR (forge_id = 'github' AND thread_id = ?1)
-                 ORDER BY CASE WHEN ('forge:' || forge_id || ':' || thread_id) = ?1 THEN 0 ELSE 1 END
-                 LIMIT 1",
-                params![thread_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
+                 WHERE forge_id = ?1 AND thread_id = ?2",
+            )?;
+            // Exact `forge:<owner>:<native>` match takes precedence over legacy bare GitHub id.
+            let exact = if let Some(rest) = thread_id.strip_prefix("forge:") {
+                if let Some((owner, native)) = rest.split_once(':') {
+                    stmt.query_row(params![owner, native], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .optional()?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match exact {
+                Some(hit) => Some(hit),
+                None => stmt
+                    .query_row(params!["github", thread_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .optional()?,
+            }
+        };
         let Some((owner, native, json)) = found else {
             return Ok(None);
         };
@@ -4044,59 +4089,151 @@ impl Cache {
     // -----------------------------------------------------------------
 
     /// Every thread in a worktree, with its messages and their runs.
+    /// Batch-loads all threads and messages for the worktree in two queries
+    /// instead of one query per thread.
     pub fn load_comment_threads(
         &self,
         worktree_id: &str,
     ) -> Result<Vec<CommentThread>, CacheError> {
-        let created_key = sql_ts_key("created_at");
-        let sql = format!(
-            "SELECT id, origin, path, start_line, line, side, commit_sha, outdated, resolved,
-                    created_at, can_resolve, remote_id, root_comment_id, reply_handle,
-                    resolve_handle, has_remote_state
-             FROM comment_threads WHERE worktree_id = ?1 ORDER BY {created_key}"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![worktree_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, i64>(10)?,
-                r.get::<_, Option<String>>(11)?,
-                r.get::<_, Option<String>>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                r.get::<_, Option<String>>(14)?,
-                r.get::<_, i64>(15)?,
-            ))
-        })?;
+        static SQL_THREADS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let created_key = sql_ts_key("created_at");
+            format!(
+                "SELECT id, origin, path, start_line, line, side, commit_sha, outdated, resolved,
+                        created_at, can_resolve, remote_id, root_comment_id, reply_handle,
+                        resolve_handle, has_remote_state
+                 FROM comment_threads WHERE worktree_id = ?1 ORDER BY {created_key}"
+            )
+        });
+        static SQL_MESSAGES_BY_WORKTREE: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| {
+                let created_key = sql_ts_key("m.created_at");
+                format!(
+                    "SELECT m.thread_id, m.id, m.origin, m.author_kind, m.author, m.author_model,
+                            m.body, m.run_id, m.created_at, m.remote_id, m.handle, m.html_url,
+                            m.diff_hunk, m.reactions_json
+                     FROM comment_messages m
+                     JOIN comment_threads t ON t.id = m.thread_id
+                     WHERE t.worktree_id = ?1
+                     ORDER BY {created_key}, m.rowid"
+                )
+            });
 
-        let mut threads = Vec::new();
-        for row in rows {
-            let (
-                id,
-                origin,
-                path,
-                start,
-                line,
-                side,
-                sha,
-                outdated,
-                resolved,
-                created,
-                can_resolve,
-                remote_id,
-                root_comment_id,
-                reply_handle,
-                resolve_handle,
-                has_remote_state,
-            ) = row?;
+        let raw_threads = {
+            let mut stmt = self.conn.prepare_cached(&SQL_THREADS)?;
+            let rows = stmt.query_map(params![worktree_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, Option<String>>(14)?,
+                    r.get::<_, i64>(15)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if raw_threads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let raw_messages = {
+            let mut stmt = self.conn.prepare_cached(&SQL_MESSAGES_BY_WORKTREE)?;
+            let rows = stmt.query_map(params![worktree_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut messages_by_thread: HashMap<String, Vec<CommentMessage>> =
+            HashMap::with_capacity(raw_threads.len());
+        for (
+            thread_id,
+            id,
+            origin,
+            kind,
+            author,
+            model,
+            body,
+            run_id,
+            created,
+            remote_id,
+            handle,
+            html_url,
+            diff_hunk,
+            reactions,
+        ) in raw_messages
+        {
+            let Ok(created_at) = created.parse::<Timestamp>() else {
+                continue;
+            };
+            let run = match run_id {
+                Some(run_id) => self.load_run(&run_id)?,
+                None => None,
+            };
+            messages_by_thread
+                .entry(thread_id.clone())
+                .or_default()
+                .push(CommentMessage {
+                    id,
+                    thread_id,
+                    origin: comments::sql::origin(&origin),
+                    author: comments::sql::author(&kind, author, model),
+                    body,
+                    created_at,
+                    run,
+                    remote_id: remote_id.map(perch_core::RemoteId::new),
+                    handle: handle.map(perch_core::RemoteHandle::new),
+                    html_url,
+                    diff_hunk,
+                    reactions: reactions_of(reactions),
+                });
+        }
+
+        let mut threads = Vec::with_capacity(raw_threads.len());
+        for (
+            id,
+            origin,
+            path,
+            start,
+            line,
+            side,
+            sha,
+            outdated,
+            resolved,
+            created,
+            can_resolve,
+            remote_id,
+            root_comment_id,
+            reply_handle,
+            resolve_handle,
+            has_remote_state,
+        ) in raw_threads
+        {
             let Ok(created_at) = created.parse::<Timestamp>() else {
                 continue;
             };
@@ -4130,7 +4267,7 @@ impl Cache {
                     remote_state,
                 }
             });
-            let messages = self.load_messages(&id)?;
+            let messages = messages_by_thread.remove(&id).unwrap_or_default();
             threads.push(CommentThread {
                 id,
                 worktree_id: worktree_id.to_string(),
@@ -4147,14 +4284,17 @@ impl Cache {
         Ok(threads)
     }
 
+    #[cfg(test)]
     fn load_messages(&self, thread_id: &str) -> Result<Vec<CommentMessage>, CacheError> {
-        let created_key = sql_ts_key("created_at");
-        let sql = format!(
-            "SELECT id, origin, author_kind, author, author_model, body, run_id, created_at,
-                    remote_id, handle, html_url, diff_hunk, reactions_json
-             FROM comment_messages WHERE thread_id = ?1 ORDER BY {created_key}, rowid"
-        );
-        let mut stmt = self.conn.prepare_cached(&sql)?;
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let created_key = sql_ts_key("created_at");
+            format!(
+                "SELECT id, origin, author_kind, author, author_model, body, run_id, created_at,
+                        remote_id, handle, html_url, diff_hunk, reactions_json
+                 FROM comment_messages WHERE thread_id = ?1 ORDER BY {created_key}, rowid"
+            )
+        });
+        let mut stmt = self.conn.prepare_cached(&SQL)?;
         let rows = stmt.query_map(params![thread_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -4212,6 +4352,54 @@ impl Cache {
             });
         }
         Ok(out)
+    }
+
+    /// O(1) existence check for a specific comment message in a thread and worktree.
+    pub fn comment_message_exists(
+        &self,
+        worktree_id: &str,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<bool, CacheError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM comment_messages WHERE id = ?1 AND thread_id = ?2 AND worktree_id = ?3 LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![message_id, thread_id, worktree_id], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Lightweight point lookup for a run's status without loading columns or events.
+    pub fn load_run_status(&self, id: &str) -> Result<Option<RunStatus>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT status FROM runs WHERE id = ?1")?;
+        let raw: Option<String> = stmt.query_row(params![id], |r| r.get(0)).optional()?;
+        raw.map(|s| {
+            RunStatus::parse(&s).ok_or_else(|| CacheError::Corrupt(format!("unknown status {s}")))
+        })
+        .transpose()
+    }
+
+    /// Lightweight point lookup for a run's effective model without loading 40 columns.
+    pub fn load_run_effective_model(&self, id: &str) -> Result<Option<String>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT effective_model FROM runs WHERE id = ?1")?;
+        Ok(stmt.query_row(params![id], |r| r.get(0)).optional()?)
+    }
+
+    /// Point check for whether an item exists and is not archived, without
+    /// deserializing `subject_json`.
+    pub fn item_is_unarchived(&self, id: &str) -> Result<bool, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT archived_at IS NULL FROM items WHERE id = ?1")?;
+        Ok(stmt
+            .query_row(params![id], |r| r.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
     }
 
     pub fn load_run(&self, id: &str) -> Result<Option<RunRecord>, CacheError> {
@@ -4862,21 +5050,54 @@ impl Cache {
         cursor: Option<&RunHistoryCursor>,
         limit: usize,
     ) -> Result<RunHistoryPage, CacheError> {
+        static SQL_ALL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let ended_key = sql_ts_key("ended_at");
+            format!(
+                "SELECT {RUN_SUMMARY_COLUMNS} FROM runs
+                 WHERE status IN ('completed','failed','stopped','interrupted')
+                 ORDER BY {ended_key} DESC, id DESC LIMIT ?1"
+            )
+        });
+        static SQL_ITEM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let ended_key = sql_ts_key("ended_at");
+            format!(
+                "SELECT {RUN_SUMMARY_COLUMNS} FROM runs
+                 WHERE status IN ('completed','failed','stopped','interrupted')
+                   AND owner_item_id=?1
+                 ORDER BY {ended_key} DESC, id DESC LIMIT ?2"
+            )
+        });
+        static SQL_GENERAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let ended_key = sql_ts_key("ended_at");
+            format!(
+                "SELECT {RUN_SUMMARY_COLUMNS} FROM runs
+                 WHERE status IN ('completed','failed','stopped','interrupted')
+                   AND (?1 IS NULL OR owner_item_id=?1)
+                   AND (?2 IS NULL OR backend=?2)
+                   AND (?3 IS NULL OR status=?3)
+                   AND (?4 IS NULL OR {ended_key} < ?4 OR ({ended_key} = ?4 AND id < ?5))
+                 ORDER BY {ended_key} DESC, id DESC LIMIT ?6"
+            )
+        });
         let limit = limit.clamp(1, 500);
-        let ended = cursor.map(|cursor| format_timestamp(cursor.ended_at));
-        let cursor_id = cursor.map(|cursor| cursor.id.as_str());
-        let ended_key = sql_ts_key("ended_at");
-        let sql = format!(
-            "SELECT {RUN_SUMMARY_COLUMNS} FROM runs
-             WHERE status IN ('completed','failed','stopped','interrupted')
-               AND (?1 IS NULL OR owner_item_id=?1)
-               AND (?2 IS NULL OR backend=?2)
-               AND (?3 IS NULL OR status=?3)
-               AND (?4 IS NULL OR {ended_key} < ?4 OR ({ended_key} = ?4 AND id < ?5))
-             ORDER BY {ended_key} DESC, id DESC LIMIT ?6"
-        );
-        let rows = {
-            let mut stmt = self.conn.prepare(&sql)?;
+        let rows = if cursor.is_none() && filter.backend.is_none() && filter.status.is_none() {
+            match filter.item_id.as_deref() {
+                None => {
+                    let mut stmt = self.conn.prepare_cached(&SQL_ALL)?;
+                    let mapped = stmt.query_map(params![(limit + 1) as i64], read_run_summary_db_row)?;
+                    mapped.collect::<Result<Vec<_>, _>>()?
+                }
+                Some(item_id) => {
+                    let mut stmt = self.conn.prepare_cached(&SQL_ITEM)?;
+                    let mapped =
+                        stmt.query_map(params![item_id, (limit + 1) as i64], read_run_summary_db_row)?;
+                    mapped.collect::<Result<Vec<_>, _>>()?
+                }
+            }
+        } else {
+            let ended = cursor.map(|cursor| format_timestamp(cursor.ended_at));
+            let cursor_id = cursor.map(|cursor| cursor.id.as_str());
+            let mut stmt = self.conn.prepare_cached(&SQL_GENERAL)?;
             let mapped = stmt.query_map(
                 params![
                     filter.item_id.as_deref(),
@@ -6097,10 +6318,36 @@ impl Cache {
     }
 
     pub fn item_activity(&self, item_id: &str) -> Result<Option<ItemActivity>, CacheError> {
-        Ok(self
-            .load_item_activity()?
-            .into_iter()
-            .find(|a| a.item_id == item_id))
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT item_id, at, event_json, read_at, done_at, local_unread
+             FROM item_activity WHERE item_id = ?1",
+        )?;
+        let Some((item_id, at, event, read_at, done_at, local_unread)) = stmt
+            .query_row(params![item_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let (Ok(at), Ok(event)) = (at.parse(), serde_json::from_str(&event)) else {
+            return Ok(None);
+        };
+        Ok(Some(ItemActivity {
+            item_id,
+            at,
+            event,
+            read_at: stamp(read_at),
+            done_at: stamp(done_at),
+            local_unread: local_unread != 0,
+        }))
     }
 
     /// The reader opened the item: its current event is read. Whether
@@ -6212,7 +6459,7 @@ impl Cache {
     pub fn peek_meta(db_path: &Path, key: &str) -> Option<String> {
         let conn = Connection::open_with_flags(
             db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok()?;
         conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
@@ -6222,20 +6469,104 @@ impl Cache {
         .ok()?
     }
 
+    pub fn avatar_dir(&self) -> Option<&Path> {
+        self.avatar_dir.as_deref()
+    }
+
     pub fn avatar_path(&self, url: &str) -> Option<PathBuf> {
-        Some(self.avatar_dir.as_ref()?.join(format!("{}.img", hash(url))))
+        Some(avatar_path_in(self.avatar_dir.as_deref()?, url))
     }
 
     pub fn load_avatar(&self, url: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.avatar_path(url)?).ok()
+        load_avatar_in(self.avatar_dir.as_deref()?, url)
     }
 
     pub fn store_avatar(&self, url: &str, bytes: &[u8]) -> Result<(), CacheError> {
-        if let Some(path) = self.avatar_path(url) {
-            std::fs::write(path, bytes)?;
+        if let Some(dir) = self.avatar_dir.as_deref() {
+            store_avatar_in(dir, url, bytes)?;
         }
         Ok(())
     }
+}
+
+pub fn avatar_path_in(dir: &Path, url: &str) -> PathBuf {
+    dir.join(format!("{}.img", hash(url)))
+}
+
+pub fn load_avatar_in(dir: &Path, url: &str) -> Option<Vec<u8>> {
+    std::fs::read(avatar_path_in(dir, url)).ok()
+}
+
+pub fn store_avatar_in(dir: &Path, url: &str, bytes: &[u8]) -> Result<(), CacheError> {
+    std::fs::write(avatar_path_in(dir, url), bytes)?;
+    Ok(())
+}
+
+fn tune_connection(conn: &Connection, read_only: bool) {
+    let cache_kib = if read_only { -16000i64 } else { -32000i64 };
+    conn.pragma_update(None, "cache_size", cache_kib).ok();
+    conn.pragma_update(None, "temp_store", "MEMORY").ok();
+    conn.pragma_update(None, "mmap_size", 268_435_456i64).ok();
+    conn.set_prepared_statement_cache_capacity(128);
+}
+
+const PERF_INDEX_NAMES: [&str; 10] = [
+    "idx_history_subjects_repo_num_kind",
+    "idx_comment_messages_run_id",
+    "idx_review_observations_message",
+    "idx_review_findings_created_group",
+    "idx_items_from_item_id",
+    "idx_review_anchor_mappings_target",
+    "idx_review_anchor_mappings_attempt",
+    "idx_finding_audit_related",
+    "idx_runs_item_history",
+    "idx_notification_dismissals_snoozed",
+];
+
+fn ensure_perf_indexes(conn: &Connection) -> Result<(), CacheError> {
+    let existing: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+            'idx_history_subjects_repo_num_kind',
+            'idx_comment_messages_run_id',
+            'idx_review_observations_message',
+            'idx_review_findings_created_group',
+            'idx_items_from_item_id',
+            'idx_review_anchor_mappings_target',
+            'idx_review_anchor_mappings_attempt',
+            'idx_finding_audit_related',
+            'idx_runs_item_history',
+            'idx_notification_dismissals_snoozed'
+        )",
+        [],
+        |r| r.get(0),
+    )?;
+    if existing == PERF_INDEX_NAMES.len() as i64 {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_history_subjects_repo_num_kind
+             ON history_subjects(repo, number, kind);
+         CREATE INDEX IF NOT EXISTS idx_comment_messages_run_id
+             ON comment_messages(run_id) WHERE run_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_review_observations_message
+             ON review_observations(message_id) WHERE message_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_review_findings_created_group
+             ON review_findings(created_group_id) WHERE duplicate_of_id IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_items_from_item_id
+             ON items(from_item_id) WHERE from_item_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_review_anchor_mappings_target
+             ON review_anchor_mappings(target_snapshot_id);
+         CREATE INDEX IF NOT EXISTS idx_review_anchor_mappings_attempt
+             ON review_anchor_mappings(created_by_attempt_id);
+         CREATE INDEX IF NOT EXISTS idx_finding_audit_related
+             ON finding_audit_entries(related_finding_id) WHERE related_finding_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_runs_item_history
+             ON runs(owner_item_id, ended_at DESC, id DESC)
+             WHERE status IN ('completed','failed','stopped','interrupted');
+         CREATE INDEX IF NOT EXISTS idx_notification_dismissals_snoozed
+             ON notification_dismissals(snoozed_until) WHERE snoozed_until IS NOT NULL;",
+    )?;
+    Ok(())
 }
 
 /// FNV-1a. Only needs to give each URL a stable, collision-unlikely filename.

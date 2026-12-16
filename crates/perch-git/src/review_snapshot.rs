@@ -258,6 +258,7 @@ impl ReviewSnapshot {
     pub async fn mapping_snapshot(&self) -> Result<MappingSnapshot, SnapshotError> {
         let git = Git::new(None);
         let repo = self.retained_repo();
+        let mut blobs = git.blob_reader(&repo);
         let mut documents = Vec::new();
         let mut seen = HashSet::new();
         for file in &self.manifest.files {
@@ -271,10 +272,15 @@ impl ReviewSnapshot {
                 let text = if file.binary || file.is_gitlink(side) {
                     None
                 } else {
-                    let bytes = git
-                        .run_bytes(Some(&repo), ["cat-file", "blob", blob], QUERY_TIMEOUT)
-                        .await?;
-                    String::from_utf8(bytes).ok()
+                    match blobs.read(blob, usize::MAX).await? {
+                        Some(bytes) => String::from_utf8(bytes).ok(),
+                        None => {
+                            return Err(SnapshotError::Git(crate::Error::Git {
+                                status: 1,
+                                stderr: format!("missing blob {blob} in snapshot"),
+                            }));
+                        }
+                    }
                 };
                 let counterpart_path = match side {
                     DiffSide::Left => file.head_blob.as_ref().map(|_| file.path.clone()),
@@ -470,18 +476,19 @@ impl ReviewSnapshotStore {
 
         let range = self.resolve_range(&source, &request).await?;
         after_resolve(&range);
-        let diff = self.binary_diff(&source, &range).await?;
+        let (diff, files) = tokio::try_join!(
+            self.binary_diff(&source, &range),
+            range_files(
+                &self.git,
+                &source,
+                &range.merge_base,
+                &range.head,
+                CAPTURE_TIMEOUT,
+            ),
+        )?;
         if diff.is_empty() {
             return Ok(CaptureOutcome::Empty(range));
         }
-        let files = range_files(
-            &self.git,
-            &source,
-            &range.merge_base,
-            &range.head,
-            CAPTURE_TIMEOUT,
-        )
-        .await?;
 
         let staging =
             create_unique_directory(&self.root, &format!(".{}.partial", request.snapshot_id))?;
@@ -507,7 +514,7 @@ impl ReviewSnapshotStore {
             staging.join(MANIFEST_FILE),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
-        make_tree_readonly(&staging.join(CHECKOUT_DIR))?;
+        make_tree_readonly_async(staging.join(CHECKOUT_DIR)).await?;
 
         match std::fs::rename(&staging, &final_root) {
             Ok(()) => cleanup.disarm(),
@@ -541,7 +548,7 @@ impl ReviewSnapshotStore {
         let checkout = snapshot.checkout();
         if checkout.exists() {
             self.verify_checkout(&snapshot, &checkout).await?;
-            make_tree_readonly(&checkout)?;
+            make_tree_readonly_async(checkout.clone()).await?;
             return Ok(checkout);
         }
 
@@ -555,7 +562,7 @@ impl ReviewSnapshotStore {
             &snapshot.manifest.range,
         )
         .await?;
-        make_tree_readonly(&candidate)?;
+        make_tree_readonly_async(candidate.clone()).await?;
         // macOS rejects renaming a directory whose own mode is read-only.
         // Keep only the unpublished root owner-writable for the rename; every
         // descendant is already hardened, and the destination root is made
@@ -572,7 +579,7 @@ impl ReviewSnapshotStore {
                 // exact clean checkout for this snapshot, never an arbitrary
                 // directory which happened to appear at the destination.
                 self.verify_checkout(&snapshot, &checkout).await?;
-                make_tree_readonly(&checkout)?;
+                make_tree_readonly_async(checkout.clone()).await?;
                 Ok(checkout)
             }
             Err(error) => Err(io_error(
@@ -899,19 +906,18 @@ impl ReviewSnapshotStore {
         retained_repo: &Path,
         range: &ResolvedReviewRange,
     ) -> Result<(), SnapshotError> {
-        for (name, oid) in [
-            (BASE_TIP_REF, range.base_tip.as_str()),
-            (MERGE_BASE_REF, range.merge_base.as_str()),
-            (HEAD_REF, range.head.as_str()),
-        ] {
-            self.git
-                .run(
-                    Some(retained_repo),
-                    ["update-ref", name, oid],
-                    QUERY_TIMEOUT,
-                )
-                .await?;
-        }
+        let stdin = format!(
+            "update {BASE_TIP_REF} {}\nupdate {MERGE_BASE_REF} {}\nupdate {HEAD_REF} {}\n",
+            range.base_tip, range.merge_base, range.head
+        );
+        self.git
+            .run_with_input(
+                Some(retained_repo),
+                ["update-ref", "--stdin"],
+                stdin.as_bytes(),
+                QUERY_TIMEOUT,
+            )
+            .await?;
         Ok(())
     }
 
@@ -1061,6 +1067,12 @@ fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf, Snaps
 /// Symlinks are never followed. The native-agent sandbox remains the primary
 /// boundary; these permissions make accidental edits fail at the filesystem
 /// too and allow concurrent readers to share one checkout safely.
+async fn make_tree_readonly_async(path: PathBuf) -> Result<(), SnapshotError> {
+    tokio::task::spawn_blocking(move || make_tree_readonly(&path))
+        .await
+        .map_err(|error| SnapshotError::Io(format!("joining tree hardening task: {error}")))?
+}
+
 fn make_tree_readonly(path: &Path) -> Result<(), SnapshotError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| io_error(&format!("reading metadata for {}", path.display()), error))?;
@@ -1135,11 +1147,15 @@ fn set_owner_writable(
 
     let mut permissions = metadata.permissions();
     let mode = permissions.mode();
-    permissions.set_mode(if writable {
+    let desired = if writable {
         mode | 0o200
     } else {
         mode & !0o222
-    });
+    };
+    if desired == mode {
+        return Ok(());
+    }
+    permissions.set_mode(desired);
     std::fs::set_permissions(path, permissions).map_err(|error| {
         io_error(
             &format!("changing permissions for {}", path.display()),
@@ -1192,27 +1208,13 @@ async fn range_files(
     head: &str,
     timeout: Duration,
 ) -> Result<Vec<SnapshotFile>, SnapshotError> {
-    let raw = git
+    let combined = git
         .run_bytes(
             Some(repo),
             [
                 "diff",
                 "--raw",
                 "--no-abbrev",
-                "-z",
-                "--find-renames",
-                merge_base,
-                head,
-                "--",
-            ],
-            timeout,
-        )
-        .await?;
-    let numstat = git
-        .run_bytes(
-            Some(repo),
-            [
-                "diff",
                 "--numstat",
                 "-z",
                 "--find-renames",
@@ -1223,7 +1225,10 @@ async fn range_files(
             timeout,
         )
         .await?;
-    parse_snapshot_files(&raw, &numstat)
+    let combined = std::str::from_utf8(&combined)
+        .map_err(|_| SnapshotError::Manifest("non-UTF-8 path in snapshot diff".into()))?;
+    let (raw, numstat) = crate::scope::split_raw_and_numstat(combined);
+    parse_snapshot_files(raw.as_bytes(), numstat.as_bytes())
 }
 
 /// The lines on `side` of a changed file that its hunks show, one range

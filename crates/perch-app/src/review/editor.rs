@@ -51,7 +51,7 @@ use floem::views::{
 use perch_core::CommentThread;
 
 use crate::backend::Backend;
-use crate::icons::{self, SidebarIcon};
+use crate::icons::SidebarIcon;
 use crate::review::cards;
 use crate::review::doc::{self, Card, CardId, Doc, DocRow, Reveals, Run, Tint};
 use crate::review::find;
@@ -74,7 +74,7 @@ use crate::review::threads::{self, ThreadFace};
 use crate::review::OpenFile;
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::widgets::{centered_message, clickable, icon_in};
+use crate::ui::widgets::{centered_message, clickable};
 
 pub fn editor_pane(
     app: AppState,
@@ -164,6 +164,22 @@ pub fn editor_pane(
                 .is_some_and(|file| picture::Picture::when_parsed(&file).is_none())
     });
 
+    let editor_key = Memo::new(move |_| {
+        let path = state.active.get();
+        let source = path.as_deref().is_some_and(|path| state.shows_source(path));
+        let preview = path
+            .as_deref()
+            .is_some_and(|path| state.as_preview.with(|p| p.contains(path)));
+        (
+            path,
+            state.editor_epoch.get(),
+            state.layout.get(),
+            source,
+            preview,
+            drawing.get(),
+        )
+    });
+
     Stack::vertical((
         Stack::new((
             dyn_container(
@@ -177,21 +193,7 @@ pub fn editor_pane(
                 // A picture flipped to its markup, or back, is another view
                 // of the file the same way, and so is markdown flipped to
                 // its preview.
-                move || {
-                    let path = state.active.get();
-                    let source = path.as_deref().is_some_and(|path| state.shows_source(path));
-                    let preview = path
-                        .as_deref()
-                        .is_some_and(|path| state.as_preview.with(|p| p.contains(path)));
-                    (
-                        path,
-                        state.editor_epoch.get(),
-                        state.layout.get(),
-                        source,
-                        preview,
-                        drawing.get(),
-                    )
-                },
+                move || editor_key.get(),
                 move |(path, epoch, layout, source, preview, _)| {
                     // Whatever editor stood here is going with its documents;
                     // the one built below registers its own.
@@ -794,25 +796,26 @@ fn apply(
     reloaded: bool,
 ) {
     let old = live.doc.get_untracked();
+    let new = Arc::new(new);
     let region = if reloaded {
         doc::changed_region_renumbered(&old, &new)
     } else {
         doc::changed_region(&old, &new)
     };
-    if *old != new {
-        live.doc.set(Arc::new(new.clone()));
+    if region.is_some() || *old != *new {
+        live.doc.set(Arc::clone(&new));
     }
     let Some(region) = region else {
         return;
     };
-    let replacement = new.text[region.new_bytes.clone()].to_string();
+    let replacement = &new.text[region.new_bytes.clone()];
     live.handle.edit_single(
         Selection::region(
             region.old_bytes.start,
             region.old_bytes.end,
             CursorAffinity::Backward,
         ),
-        &replacement,
+        replacement,
         EditType::Other,
     );
 
@@ -921,17 +924,39 @@ pub(crate) fn row_tint(row: &DocRow) -> Option<Color> {
 /// before the text, which a line style left bare.
 fn tint_layer(doc: RwSignal<Arc<Doc>>, viewport: RwSignal<Rect>) -> impl IntoView {
     let line_height = theme::code_line_height() as f64;
-    let visible = move || {
+    let vert = Memo::new(move |_| {
         let vp = viewport.get();
+        (vp.y0, vp.height())
+    });
+    let visible_range = Memo::new(move |_| {
+        let (y0, height) = vert.get();
+        let len = doc.with(|d| d.len());
+        visible_lines(y0, height, line_height, len)
+    });
+    let visible = Memo::new(move |_| {
+        let range = visible_range.get();
         doc.with(|d| {
-            visible_lines(vp.y0, vp.height(), line_height, d.len())
-                .into_iter()
-                .map(|row| (row, d.behind(row).clone()))
-                .collect::<Vec<_>>()
+            let mut out = Vec::with_capacity(range.len());
+            let mut behind = range
+                .first()
+                .copied()
+                .filter(|&r| r < d.rows.len())
+                .map(|r| d.behind(r));
+            for row in range {
+                let Some(entry) = d.rows.get(row) else {
+                    break;
+                };
+                if !matches!(entry, DocRow::Spacer { .. }) {
+                    behind = Some(entry);
+                }
+                let effective = behind.unwrap_or(entry);
+                out.push((row, effective.clone()));
+            }
+            out
         })
-    };
+    });
     let column = dyn_stack(
-        visible,
+        move || visible.get(),
         |(row, entry)| (*row, entry.clone()),
         move |(row, entry)| {
             Empty::new()
@@ -947,7 +972,7 @@ fn tint_layer(doc: RwSignal<Arc<Doc>>, viewport: RwSignal<Rect>) -> impl IntoVie
     .style(move |s| {
         // Slid by the sub-line remainder of the scroll, read live here
         // as the gutter reads it.
-        let offset = column_offset(viewport.get().y0, line_height);
+        let offset = column_offset(vert.with(|(y0, _)| *y0), line_height);
         s.absolute().inset_top(offset).width_full().flex_col()
     });
 
@@ -1026,12 +1051,21 @@ fn divider_layer(
             folds.with(|folds| doc::hunk_labels(&file.buffer, base, folds))
         })
     });
-    // Each divider in view once, by its rows, however many of them are.
-    let visible = move || {
+    let vert = Memo::new(move |_| {
         let vp = viewport.get();
+        (vp.y0, vp.height())
+    });
+    let visible_range = Memo::new(move |_| {
+        let (y0, height) = vert.get();
+        let len = doc.with(|d| d.len());
+        visible_lines(y0, height, line_height, len)
+    });
+    // Each divider in view once, by its rows, however many of them are.
+    let visible = Memo::new(move |_| {
+        let range = visible_range.get();
         doc.with(|d| {
             let mut out: Vec<(std::ops::Range<usize>, Run)> = Vec::new();
-            for row in visible_lines(vp.y0, vp.height(), line_height, d.len()) {
+            for row in range {
                 let (Some(span), Some(run)) = (d.divider_span(row), d.run_of(row)) else {
                     continue;
                 };
@@ -1041,11 +1075,23 @@ fn divider_layer(
             }
             out
         })
-    };
+    });
     let stack = dyn_stack(
-        visible,
+        move || visible.get(),
         |(span, run)| (span.clone(), *run),
-        move |(span, _)| divider_bar(state, file, doc, labels, span, viewport, scroll_delta, bars),
+        move |(span, _)| {
+            divider_bar(
+                state,
+                file,
+                doc,
+                labels,
+                span,
+                viewport,
+                vert,
+                scroll_delta,
+                bars,
+            )
+        },
     )
     .style(|s| s.size_full());
 
@@ -1078,6 +1124,7 @@ fn divider_bar(
     labels: Memo<Vec<Option<String>>>,
     span: std::ops::Range<usize>,
     viewport: RwSignal<Rect>,
+    vert: Memo<(f64, f64)>,
     scroll_delta: RwSignal<Vec2>,
     bars: Bars,
 ) -> impl IntoView {
@@ -1127,7 +1174,7 @@ fn divider_bar(
     bar.style(move |s| {
         // Read live, as the gutter reads its offset: the bar outlives a
         // scroll, and a position captured when it was built would not.
-        let top = start as f64 * line_height - viewport.get().y0;
+        let top = start as f64 * line_height - vert.with(|(y0, _)| *y0);
         s.absolute()
             .inset_top(top)
             .inset_left(0.0)
@@ -1190,19 +1237,22 @@ fn divider_header(
             .color(theme::diff_divider_fg())
             .text_ellipsis()
     });
+    let reset_ranges = Memo::new(move |_| {
+        if state.hovered_line.get() != Some(start) {
+            return None;
+        }
+        let run = doc.with(|d| d.run_of(start))?;
+        let reset_file = file.get();
+        let defaults = doc::runs(&reset_file.buffer, &state.anchors_in(&reset_file.path));
+        let ranges = doc.with(|d| doc::reset_ranges(&d.folds, &defaults, run));
+        let reveals = state.reveals_for(&reset_file.path, &reset_file.blob);
+        ranges
+            .iter()
+            .any(|&(a, b)| reveals.overlaps(a, b))
+            .then_some(ranges)
+    });
     let reset = dyn_container(
-        move || {
-            let hovered = state.hovered_line.get() == Some(start);
-            let run = doc.with(|d| d.run_of(start)).filter(|_| hovered)?;
-            let reset_file = file.get();
-            let defaults = doc::runs(&reset_file.buffer, &state.anchors_in(&reset_file.path));
-            let ranges = doc.with(|d| doc::reset_ranges(&d.folds, &defaults, run));
-            let reveals = state.reveals_for(&reset_file.path, &reset_file.blob);
-            ranges
-                .iter()
-                .any(|&(a, b)| reveals.overlaps(a, b))
-                .then_some(ranges)
-        },
+        move || reset_ranges.get(),
         move |ranges| match ranges {
             Some(ranges) => fold_again(state, file, ranges).into_any(),
             None => Empty::new().into_any(),
@@ -1232,11 +1282,8 @@ fn fold_again(state: ReviewState, file: LiveFile, ranges: Vec<(usize, usize)>) -
     };
     cards::tip(
         Container::new(
-            icon_in(
-                move || icons::sidebar_icon(SidebarIcon::Undo, color()),
-                color,
-            )
-            .style(|s| s.size(theme::CHEVRON_GLYPH, theme::CHEVRON_GLYPH)),
+            crate::ui::widgets::sidebar_glyph(SidebarIcon::Undo, color)
+                .style(|s| s.size(theme::CHEVRON_GLYPH, theme::CHEVRON_GLYPH)),
         )
         .debug_name("fold again")
         .on_event_stop(el::Click, move |_, _| {
@@ -1398,6 +1445,7 @@ fn card_layer(
                 .collect::<Vec<_>>()
         })
     });
+    let scroll_y = Memo::new(move |_| viewport.get().y0);
     let stack = dyn_stack(
         move || cards.get(),
         |entry| entry.key.clone(),
@@ -1408,6 +1456,7 @@ fn card_layer(
                 backend.clone(),
                 doc,
                 viewport,
+                scroll_y,
                 scroll_delta,
                 across,
                 scroll_to,
@@ -1454,6 +1503,7 @@ fn inline_card(
     backend: Rc<Backend>,
     doc: RwSignal<Arc<Doc>>,
     viewport: RwSignal<Rect>,
+    scroll_y: Memo<f64>,
     scroll_delta: RwSignal<Vec2>,
     across: Option<RwSignal<Vec2>>,
     scroll_to: RwSignal<Option<Vec2>>,
@@ -1516,7 +1566,7 @@ fn inline_card(
         } else {
             theme::CARD_INSET
         };
-        let top = row as f64 * line_height - viewport.get().y0 + inset;
+        let top = row as f64 * line_height - scroll_y.get() + inset;
         s.absolute()
             .inset_top(top)
             .inset_left(left)
@@ -2195,10 +2245,15 @@ fn wire_highlights(
         // A reload set in place may colour the same text anew.
         file.track();
         state.highlights.track();
-        state.find_matches.track();
+        let has_find_matches = state.find_matches.with(|m| !m.is_empty());
         state.find_current.track();
-        if let Some(active) = active {
-            active.track();
+        // `active_side` only distinguishes which side marks the current find
+        // match on unchanged lines, so pane focus switches need not wipe the
+        // text layout cache when Find has no matches.
+        if has_find_matches {
+            if let Some(active) = active {
+                active.track();
+            }
         }
         // The layouts built with the editor are right; only a change
         // after that makes them stale.
@@ -2240,7 +2295,11 @@ fn wire_place(
         }
         let place = doc.with(|doc| place_of(doc, viewport, selection_start, caret));
         state.file_places.update(|places| {
-            places.insert(path.clone(), place);
+            if let Some(slot) = places.get_mut(&path) {
+                *slot = place;
+            } else {
+                places.insert(path.clone(), place);
+            }
         });
     });
 }

@@ -12,7 +12,7 @@
 use floem::prelude::*;
 use floem::reactive::{Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::style::{CursorStyle, Position};
-use floem::text::{Attrs, AttrsList, FamilyOwned, LineHeightValue};
+use floem::text::{Attrs, AttrsList, LineHeightValue};
 use floem::views::{
     dyn_container, dyn_stack, rich_text, ClipExt, Container, Decorators, Empty, Label, ScrollExt,
     Stack,
@@ -589,35 +589,40 @@ fn location_row(
 /// colour. Clip rich text to one row so only the first line shows.
 pub(crate) fn line_text(text: String, symbol: String, muted: bool) -> impl IntoView {
     // Laid out again when the appearance changes: the colours are in it.
-    let (first, attrs) = layout(&text, &symbol, muted);
-    rich_text(first, attrs, move || layout(&text, &symbol, muted))
-        .style(|s| s.width_full())
-        .clip()
-        .style(|s| {
-            s.height(theme::REFERENCES_ROW_HEIGHT)
-                .flex_grow(1.0_f32)
-                .min_width(0.0)
-        })
+    rich_text(
+        String::new(),
+        AttrsList::new(Attrs::new()),
+        move || layout(&text, &symbol, muted),
+    )
+    .style(|s| s.width_full())
+    .clip()
+    .style(|s| {
+        s.height(theme::REFERENCES_ROW_HEIGHT)
+            .flex_grow(1.0_f32)
+            .min_width(0.0)
+    })
 }
 
 fn layout(text: &str, symbol: &str, muted: bool) -> (String, AttrsList) {
-    let code: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
     let color = if muted {
         theme::fg_subtle()
     } else {
         theme::fg()
     };
     let emphasis = if muted { color } else { theme::accent() };
+    let code = theme::code_font_families();
+    let size = theme::code_font_size();
+    let weight_strong = theme::weight_strong();
     let base = || {
         Attrs::new()
             .color(color)
-            .font_size(theme::code_font_size())
-            .family(&code)
+            .font_size(size)
+            .family(code)
             .line_height(LineHeightValue::Pt(theme::REFERENCES_ROW_HEIGHT as f32))
     };
     let mut list = AttrsList::new(base());
     for range in occurrences(text, symbol) {
-        list.add_span(range, base().weight(theme::weight_strong()).color(emphasis));
+        list.add_span(range, base().weight(weight_strong).color(emphasis));
     }
     (text.to_string(), list)
 }

@@ -30,7 +30,7 @@ use floem::style::{
     TextOverflow,
 };
 use floem::text::{
-    Attrs, AttrsList, FamilyOwned, LineHeightValue, OverflowWrap, WordBreakStrength,
+    Attrs, AttrsList, LineHeightValue, OverflowWrap, WordBreakStrength,
 };
 use floem::views::{dyn_container, rich_text, ClipExt, Container, Decorators, Empty, Label, Stack};
 use floem::{AnyView, ViewId};
@@ -789,27 +789,40 @@ fn code_preview_from_loaded(
     end_line: Option<usize>,
     base: bool,
 ) -> Option<CodePreview> {
-    let source: String = if base {
-        file.base_buffer.as_ref()?.text.clone()
-    } else if file.status.is_none() {
-        file.buffer.text.clone()
-    } else {
-        // Reconstruct pure head lines, skipping deleted ghost rows.
-        let mut head_lines = Vec::new();
-        for (row, text) in file.buffer.rows.iter().zip(file.buffer.text.split('\n')) {
-            if matches!(row, perch_git::Row::Head { .. }) {
-                head_lines.push(text.strip_suffix('\r').unwrap_or(text));
-            }
-        }
-        head_lines.join("\n")
-    };
-    let (start_line, focus_start, focus_end, lines, total_lines) =
+    let (start_line, focus_start, focus_end, lines, total_lines) = if base {
+        let text = &file.base_buffer.as_ref()?.text;
         perch_forge::preview::slice_lines(
-            &source,
+            text,
             line,
             end_line,
             perch_forge::preview::PREVIEW_CODE_LINES,
-        );
+        )
+    } else if file.status.is_none() {
+        perch_forge::preview::slice_lines(
+            &file.buffer.text,
+            line,
+            end_line,
+            perch_forge::preview::PREVIEW_CODE_LINES,
+        )
+    } else {
+        // Pure head lines without allocating and joining the full file text.
+        let head_lines: Vec<&str> = file
+            .buffer
+            .rows
+            .iter()
+            .zip(file.buffer.text.split('\n'))
+            .filter_map(|(row, text)| {
+                matches!(row, perch_git::Row::Head { .. })
+                    .then(|| text.strip_suffix('\r').unwrap_or(text))
+            })
+            .collect();
+        perch_forge::preview::slice_line_refs(
+            &head_lines,
+            line,
+            end_line,
+            perch_forge::preview::PREVIEW_CODE_LINES,
+        )
+    };
     Some(CodePreview {
         path: path.to_string(),
         outside,
@@ -2586,7 +2599,7 @@ fn highlight_single_line(path: &str, line: &str) -> Vec<perch_syntax::Span> {
 
 fn highlighted_code_text(text: String, spans: Vec<perch_syntax::Span>) -> AnyView {
     if spans.is_empty() {
-        return Label::derived(move || text.clone())
+        return Label::new(text)
             .style(|s| {
                 s.font_family(theme::CODE_FONT_STACK.to_string())
                     .font_size(theme::TEXT_BADGE)
@@ -2598,18 +2611,21 @@ fn highlighted_code_text(text: String, spans: Vec<perch_syntax::Span>) -> AnyVie
             })
             .into_any();
     }
-    let (first, attrs) = snippet_layout(&text, &spans);
-    rich_text(first, attrs, move || snippet_layout(&text, &spans))
-        .style(|s| s.width_full().selectable(false))
-        .clip()
-        .style(|s| s.height(CODE_LINE_HEIGHT).flex_grow(1.0_f32).min_width(0.0))
-        .into_any()
+    rich_text(
+        String::new(),
+        AttrsList::new(Attrs::new()),
+        move || snippet_layout(&text, &spans),
+    )
+    .style(|s| s.width_full().selectable(false))
+    .clip()
+    .style(|s| s.height(CODE_LINE_HEIGHT).flex_grow(1.0_f32).min_width(0.0))
+    .into_any()
 }
 
 fn snippet_layout(text: &str, spans: &[perch_syntax::Span]) -> (String, AttrsList) {
-    let families: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+    let palette = theme::current_palette();
     let default = Attrs::new()
-        .family(&families)
+        .family(theme::code_font_families())
         .font_size(theme::TEXT_BADGE)
         .weight(theme::weight_body())
         .color(theme::fg())
@@ -2620,7 +2636,9 @@ fn snippet_layout(text: &str, spans: &[perch_syntax::Span]) -> (String, AttrsLis
         if span.start < end && text.is_char_boundary(span.start) && text.is_char_boundary(end) {
             attrs.add_span(
                 span.start..end,
-                default.clone().color(theme::syntax_color(span.capture)),
+                default
+                    .clone()
+                    .color(theme::syntax_color_for(palette, span.capture)),
             );
         }
     }

@@ -295,11 +295,12 @@ fn title_tip(state: ReviewState) -> String {
 /// issue glyph in the state's colour. A branch has no state, and keeps its
 /// own glyph.
 fn state_glyph(state: ReviewState) -> impl IntoView {
+    let subject = floem::reactive::Memo::new(move |_| subject_state(state));
     dyn_container(
-        move || subject_state(state),
+        move || subject.get(),
         move |s| match s {
-            Some(state) => floem::views::svg(move || icons::state_icon(state))
-                .style(move |s| s.size(16.0, 16.0).color(icons::state_color(state)))
+            Some(state) => crate::ui::widgets::state_glyph(state, move || icons::state_color(state))
+                .style(|s| s.size(16.0, 16.0))
                 .into_any(),
             None => sidebar_glyph(SidebarIcon::Branch, theme::fg_muted)
                 .style(|s| s.size(16.0, 16.0))

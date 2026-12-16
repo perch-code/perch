@@ -35,7 +35,7 @@ use floem::kurbo::{Rect, Vec2};
 use floem::prelude::*;
 use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalWith};
 use floem::style::Position;
-use floem::text::{Attrs, AttrsList, FamilyOwned, LineHeightValue, TextLayout};
+use floem::text::{Attrs, AttrsList, LineHeightValue, TextLayout};
 use floem::views::{dyn_stack, rich_text, ClipExt, Container, Decorators, Empty, Label, Stack};
 use perch_git::ChangeStatus;
 
@@ -317,30 +317,42 @@ pub(crate) fn layer(
             })
         })
     });
-    let pins = Memo::new(move |_| {
+    let vert = Memo::new(move |_| {
         let vp = viewport.get();
-        let max = max_for(vp.height(), line_height);
-        placed.with(|p| pinned(p, vp.y0, line_height, max))
+        (vp.y0, vp.height())
+    });
+    let horiz = Memo::new(move |_| viewport.get().x0);
+    let pins = Memo::new(move |_| {
+        let (y0, height) = vert.get();
+        let max = max_for(height, line_height);
+        placed.with(|p| pinned(p, y0, line_height, max))
+    });
+    // Keyed on pinned line membership only (excluding sliding `y`), so
+    // `dyn_stack` never calls `request_all()` while a sticky header slides.
+    let pin_keys = Memo::new(move |_| {
+        let file = live_file.with(|f| Arc::as_ptr(f) as usize);
+        pins.with(|p| {
+            p.iter()
+                .map(|pin| (pin.line, pin.slot, pin.start_row, file))
+                .collect::<Vec<_>>()
+        })
     });
 
     // Keyed by the file as well, so a line whose text a reload changed is
     // drawn again.
     let rows = dyn_stack(
-        move || {
-            let file = live_file.with(|f| Arc::as_ptr(f) as usize);
-            pins.get()
-                .into_iter()
-                .map(|pin| (pin, file))
-                .collect::<Vec<_>>()
-        },
-        |(pin, file)| (pin.line, pin.slot, *file),
-        move |(pin, _)| {
+        move || pin_keys.get(),
+        |&(line, slot, _, file)| (line, slot, file),
+        move |(line, slot, start_row, _)| {
             pinned_row(
                 live_file.get_untracked(),
                 doc,
                 pins,
-                pin,
+                line,
+                slot,
+                start_row,
                 viewport,
+                horiz,
                 gutter_width,
                 scroll_delta,
                 across,
@@ -384,15 +396,17 @@ fn pinned_row(
     file: Arc<LoadedFile>,
     doc: RwSignal<Arc<Doc>>,
     pins: Memo<Vec<Pin>>,
-    pin: Pin,
+    line: usize,
+    slot: usize,
+    start_row: usize,
     viewport: RwSignal<Rect>,
+    horiz: Memo<f64>,
     gutter_width: f64,
     scroll_delta: RwSignal<Vec2>,
     across: Option<RwSignal<Vec2>>,
     scroll_to: Rc<dyn Fn(f64)>,
 ) -> impl IntoView {
     let line_height = theme::code_line_height() as f64;
-    let Pin { line, slot, .. } = pin;
     let (text, attrs) = line_layout(&file, line);
     let width = {
         let mut layout = TextLayout::new();
@@ -407,15 +421,15 @@ fn pinned_row(
     // The row's own tint, as the line is drawn in the code: a pinned `fn`
     // that the change added reads as added.
     let tint = move || {
-        let row = pins.with(|p| p.iter().find(|p| p.line == line).map(|p| p.start_row));
         doc.with(|d| {
-            row.and_then(|r| d.rows.get(r))
+            d.rows
+                .get(start_row)
                 .filter(|r| matches!(r, DocRow::Line { .. }))
                 .and_then(row_tint)
         })
     };
 
-    let number = Label::derived(move || (line + 1).to_string()).style(move |s| {
+    let number = Label::new((line + 1).to_string()).style(move |s| {
         s.width(gutter_width)
             .height_full()
             .flex_shrink(0.0_f32)
@@ -436,7 +450,7 @@ fn pinned_row(
         // sideways under a row built before the scroll.
         s.absolute()
             .inset_top(0.0)
-            .inset_left(theme::CODE_GUTTER_GAP - viewport.get().x0)
+            .inset_left(theme::CODE_GUTTER_GAP - horiz.get())
             .width(width)
             .height(line_height)
             .selectable(false)
@@ -488,9 +502,9 @@ fn line_layout(file: &LoadedFile, line: usize) -> (String, AttrsList) {
         file.head_spans.line(line)
     };
     let (text, map) = expand_tabs(raw);
-    let families: Vec<FamilyOwned> = FamilyOwned::parse_list(theme::CODE_FONT_STACK).collect();
+    let palette = theme::current_palette();
     let default = Attrs::new()
-        .family(&families)
+        .family(theme::code_font_families())
         .font_size(theme::code_font_size())
         .weight(theme::weight_body())
         .color(theme::fg())
@@ -503,7 +517,9 @@ fn line_layout(file: &LoadedFile, line: usize) -> (String, AttrsList) {
         if start < end {
             attrs.add_span(
                 start..end,
-                default.clone().color(theme::syntax_color(span.capture)),
+                default
+                    .clone()
+                    .color(theme::syntax_color_for(palette, span.capture)),
             );
         }
     }

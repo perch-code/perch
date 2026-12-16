@@ -53,29 +53,42 @@ pub enum Incoming {
 }
 
 pub fn decode(body: &str) -> Incoming {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(body) else {
         return Incoming::Other;
     };
 
-    let method = value.get("method").and_then(Value::as_str);
-    let id = value.get("id");
+    let has_method = map.get("method").and_then(Value::as_str).is_some();
+    let has_id = map.contains_key("id");
 
-    match (method, id) {
+    match (has_method, has_id) {
         // A request from the server carries both a method and an id.
-        (Some(method), Some(id)) => Incoming::Request {
-            id: id.clone(),
-            method: method.to_string(),
-            params: value.get("params").cloned().unwrap_or(Value::Null),
-        },
-        (Some(method), None) => Incoming::Notification {
-            method: method.to_string(),
-            params: value.get("params").cloned().unwrap_or(Value::Null),
-        },
-        (None, Some(id)) => {
-            let Some(id) = id.as_i64() else {
+        (true, true) => {
+            let Some(Value::String(method)) = map.remove("method") else {
                 return Incoming::Other;
             };
-            if let Some(error) = value.get("error") {
+            let Some(id) = map.remove("id") else {
+                return Incoming::Other;
+            };
+            Incoming::Request {
+                id,
+                method,
+                params: map.remove("params").unwrap_or(Value::Null),
+            }
+        }
+        (true, false) => {
+            let Some(Value::String(method)) = map.remove("method") else {
+                return Incoming::Other;
+            };
+            Incoming::Notification {
+                method,
+                params: map.remove("params").unwrap_or(Value::Null),
+            }
+        }
+        (false, true) => {
+            let Some(id) = map.get("id").and_then(Value::as_i64) else {
+                return Incoming::Other;
+            };
+            if let Some(error) = map.remove("error") {
                 let message = error
                     .get("message")
                     .and_then(Value::as_str)
@@ -88,10 +101,10 @@ pub fn decode(body: &str) -> Incoming {
             }
             Incoming::Response {
                 id,
-                result: Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+                result: Ok(map.remove("result").unwrap_or(Value::Null)),
             }
         }
-        (None, None) => Incoming::Other,
+        (false, false) => Incoming::Other,
     }
 }
 

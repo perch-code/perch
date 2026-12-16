@@ -577,35 +577,35 @@ pub async fn branch_readiness(
     base: &str,
 ) -> Result<BranchReadiness, Error> {
     let range = format!("{base}..HEAD");
-    let ahead = git
-        .run(
+    let (ahead_res, status_res, head_branch_res, log_res) = tokio::join!(
+        git.run(
             Some(worktree),
             ["rev-list", "--count", &range],
             QUERY_TIMEOUT,
-        )
-        .await?;
+        ),
+        crate::sandbox::status_entries(git, worktree),
+        git.run(
+            Some(worktree),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            QUERY_TIMEOUT,
+        ),
+        git.run(
+            Some(worktree),
+            ["log", "-n", "50", "--format=%s%x1f%b%x1e", &range],
+            QUERY_TIMEOUT,
+        ),
+    );
+    let ahead = ahead_res?;
     let ahead = ahead
         .trim()
         .parse::<u32>()
         .map_err(|e| Error::Parse(format!("commit count {ahead:?}: {e}")))?;
-    let dirty_files = crate::sandbox::status_entries(git, worktree).await?.len() as u32;
-    let head_branch = git
-        .run(
-            Some(worktree),
-            ["symbolic-ref", "--quiet", "--short", "HEAD"],
-            QUERY_TIMEOUT,
-        )
-        .await
+    let dirty_files = status_res?.len() as u32;
+    let head_branch = head_branch_res
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let log = git
-        .run(
-            Some(worktree),
-            ["log", "-n", "50", "--format=%s%x1f%b%x1e", &range],
-            QUERY_TIMEOUT,
-        )
-        .await?;
+    let log = log_res?;
     Ok(BranchReadiness {
         ahead,
         dirty_files,

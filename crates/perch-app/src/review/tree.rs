@@ -79,11 +79,19 @@ pub fn with_paths<'a>(
     if missing.is_empty() {
         return None;
     }
-    let mut merged = tree.to_vec();
-    for entry in missing {
-        let at = merged.partition_point(|e| compare_entries(e, &entry).is_lt());
-        merged.insert(at, entry);
+    missing.sort_by(compare_entries);
+    let mut merged = Vec::with_capacity(tree.len() + missing.len());
+    let mut existing = tree.iter().peekable();
+    let mut added_iter = missing.into_iter().peekable();
+    while let (Some(&e), Some(a)) = (existing.peek(), added_iter.peek()) {
+        if compare_entries(e, a).is_le() {
+            merged.push(existing.next().unwrap().clone());
+        } else {
+            merged.push(added_iter.next().unwrap());
+        }
     }
+    merged.extend(existing.cloned());
+    merged.extend(added_iter);
     Some(merged)
 }
 
@@ -111,24 +119,39 @@ pub fn changed_only<'a>(
 /// tree is folded: in the whole worktree such runs are rare and a reader
 /// expects one row per directory.
 pub fn rows(entries: &[TreeEntry], fold: bool) -> Vec<Row> {
-    // The directories folded into their one child.
-    let folded: HashSet<&str> = if fold {
-        let mut children: HashMap<&str, (usize, bool)> = HashMap::new();
-        for entry in entries {
-            if let Some(parent) = parent(&entry.path) {
-                let slot = children.entry(parent).or_insert((0, false));
-                slot.0 += 1;
-                slot.1 = entry.is_dir;
-            }
-        }
-        entries
+    if !fold {
+        return entries
             .iter()
-            .filter(|e| e.is_dir && matches!(children.get(e.path.as_str()), Some((1, true))))
-            .map(|e| e.path.as_str())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+            .map(|entry| {
+                let label = match parent(&entry.path) {
+                    Some(above) => entry.path[above.len() + 1..].to_string(),
+                    None => entry.path.clone(),
+                };
+                Row {
+                    path: entry.path.clone(),
+                    head: entry.path.clone(),
+                    label,
+                    is_dir: entry.is_dir,
+                    depth: entry.depth,
+                }
+            })
+            .collect();
+    }
+
+    // The directories folded into their one child.
+    let mut children: HashMap<&str, (usize, bool)> = HashMap::new();
+    for entry in entries {
+        if let Some(parent) = parent(&entry.path) {
+            let slot = children.entry(parent).or_insert((0, false));
+            slot.0 += 1;
+            slot.1 = entry.is_dir;
+        }
+    }
+    let folded: HashSet<&str> = entries
+        .iter()
+        .filter(|e| e.is_dir && matches!(children.get(e.path.as_str()), Some((1, true))))
+        .map(|e| e.path.as_str())
+        .collect();
 
     entries
         .iter()
@@ -165,16 +188,43 @@ pub fn rows(entries: &[TreeEntry], fold: bool) -> Vec<Row> {
 /// Order is preserved, so a directory is still immediately followed by its
 /// own contents.
 pub fn visible(rows: &[Row], expanded: &HashSet<String>) -> Vec<Row> {
-    rows.iter()
-        .filter(|row| ancestors(&row.head).all(|dir| expanded.contains(dir)))
-        .cloned()
-        .collect()
+    if expanded.is_empty() {
+        return rows.iter().filter(|row| row.depth == 0).cloned().collect();
+    }
+    let mut out = Vec::new();
+    let mut hidden_depth: Option<usize> = None;
+    for row in rows {
+        if let Some(d) = hidden_depth {
+            if row.depth > d {
+                continue;
+            }
+            hidden_depth = None;
+        }
+        if ancestors(&row.head).all(|dir| expanded.contains(dir)) {
+            out.push(row.clone());
+            if row.is_dir && !is_expanded(row, expanded) {
+                hidden_depth = Some(row.depth);
+            }
+        } else {
+            hidden_depth = Some(row.depth.saturating_sub(1));
+        }
+    }
+    out
 }
 
 /// Whether a directory row shows its contents: every directory it stands
 /// for is expanded.
 pub fn is_expanded(row: &Row, expanded: &HashSet<String>) -> bool {
-    row.is_dir && row.directories().iter().all(|dir| expanded.contains(*dir))
+    if !row.is_dir {
+        return false;
+    }
+    if row.head == row.path {
+        return expanded.contains(&row.path);
+    }
+    ancestors(&row.path)
+        .filter(|dir| dir.len() >= row.head.len())
+        .chain(std::iter::once(row.path.as_str()))
+        .all(|dir| expanded.contains(dir))
 }
 
 /// Expand or collapse a directory row. A folded run opens as one, and

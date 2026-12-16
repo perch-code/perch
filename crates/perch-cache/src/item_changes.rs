@@ -19,32 +19,48 @@ impl Cache {
     ) -> Result<(), CacheError> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute_batch("CREATE TEMP TABLE item_changes (id TEXT PRIMARY KEY NOT NULL)")?;
-        for (table, owner) in [
-            ("items", "$.id"),
-            ("history_subjects", "$.id"),
-            ("discussions", "$.item_id"),
-            ("checks", "$.item_id"),
-            ("comment_threads", "$.worktree_id"),
+        for (table, owner_sql) in [
+            ("items", "SELECT $.id WHERE $.id IS NOT NULL"),
+            ("history_subjects", "SELECT $.id WHERE $.id IS NOT NULL"),
+            ("discussions", "SELECT $.item_id WHERE $.item_id IS NOT NULL"),
+            ("checks", "SELECT $.item_id WHERE $.item_id IS NOT NULL"),
+            (
+                "comment_threads",
+                "SELECT $.worktree_id WHERE $.worktree_id IS NOT NULL",
+            ),
             (
                 "comment_messages",
-                "(SELECT worktree_id FROM comment_threads WHERE id=$.thread_id)",
+                "SELECT COALESCE($.worktree_id, (SELECT worktree_id FROM comment_threads WHERE id=$.thread_id)) \
+                 WHERE $.worktree_id IS NOT NULL OR EXISTS (SELECT 1 FROM comment_threads WHERE id=$.thread_id AND worktree_id IS NOT NULL)",
             ),
-            ("review_snapshots", "$.item_id"),
-            ("review_groups", "$.item_id"),
+            (
+                "review_snapshots",
+                "SELECT $.item_id WHERE $.item_id IS NOT NULL",
+            ),
+            (
+                "review_groups",
+                "SELECT $.item_id WHERE $.item_id IS NOT NULL",
+            ),
             (
                 "reviewer_attempts",
-                "(SELECT item_id FROM review_groups WHERE id=$.group_id)",
+                "SELECT item_id FROM review_groups WHERE id=$.group_id AND item_id IS NOT NULL",
             ),
-            ("review_findings", "$.item_id"),
+            (
+                "review_findings",
+                "SELECT $.item_id WHERE $.item_id IS NOT NULL",
+            ),
             (
                 "review_observations",
-                "(SELECT item_id FROM review_findings WHERE id=$.finding_id)",
+                "SELECT item_id FROM review_findings WHERE id=$.finding_id AND item_id IS NOT NULL",
             ),
             (
                 "finding_audit_entries",
-                "(SELECT item_id FROM review_findings WHERE id=$.finding_id)",
+                "SELECT item_id FROM review_findings WHERE id=$.finding_id AND item_id IS NOT NULL",
             ),
-            ("runs", "$.owner_item_id"),
+            (
+                "runs",
+                "SELECT $.owner_item_id WHERE $.owner_item_id IS NOT NULL",
+            ),
         ] {
             for (event, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
                 let condition = match (table, event) {
@@ -59,11 +75,11 @@ impl Cache {
                     }
                     _ => "",
                 };
-                let owner = owner.replace('$', row);
+                let select_owner = owner_sql.replace('$', row);
                 tx.execute_batch(&format!(
                     "CREATE TEMP TRIGGER mark_{table}_{event} AFTER {event} ON main.{table}
                      {condition} BEGIN
-                       INSERT INTO item_changes SELECT {owner} WHERE {owner} IS NOT NULL
+                       INSERT INTO item_changes {select_owner}
                        ON CONFLICT(id) DO NOTHING;
                      END;"
                 ))?;
