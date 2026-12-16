@@ -271,13 +271,7 @@ fn bar(
                                     .map(|n| format!("Queue #{n}"))
                                     .unwrap_or_default();
                             }
-                            let last = r
-                                .latest_activity
-                                .as_deref()
-                                .filter(|s| !s.is_empty() && *s != "Tool call completed")
-                                .or_else(|| r.steps.last().map(|step| step.summary.as_str()))
-                                .unwrap_or_default();
-                            detail::brief_action(last)
+                            detail::latest_action(r).unwrap_or_default()
                         })
                         .unwrap_or_default()
                 })

@@ -445,9 +445,9 @@ pub const DRAWER_MAX_WIDTH: f64 = 620.0;
 /// room from it and lies over it instead: enough for the item bar's
 /// controls and the tab strip's, with the title given way.
 pub const MAIN_MIN_WIDTH: f64 = 620.0;
-/// The Agents dropdown under the bar's button: as wide as Review's popover,
-/// and as tall as this before it scrolls.
-pub const AGENTS_DROPDOWN_WIDTH: f64 = 430.0;
+/// The Agents dropdown leaves room for the agent's mark and a line of
+/// findings. Its heading stays in place when the list scrolls.
+pub const AGENTS_DROPDOWN_WIDTH: f64 = 460.0;
 pub const AGENTS_DROPDOWN_MAX_HEIGHT: f64 = 560.0;
 /// The popovers over the drawer's footer, bug reports and plan usage, one
 /// width for both: the bug report's preview wants the room.

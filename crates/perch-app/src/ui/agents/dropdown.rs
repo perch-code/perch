@@ -1,5 +1,6 @@
-//! Global agent history. The open item’s runs come first, followed by
-//! other items’ active and recent runs. Details live under the item title.
+//! Global agent history. Working runs lead the list, then finished ones.
+//! Within each, the open item's come first. The scope switch can narrow
+//! the list to just that item.
 //!
 //! A question's run goes to its thread on Conversation, where its answer
 //! is; a reviewer's run, or a review's row, to the review in the Review
@@ -11,32 +12,48 @@
 //! from anywhere. Its count is every item's running and queued work, and a
 //! dot says a run is waiting on the reader.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use floem::event::EventPropagation;
 use floem::prelude::*;
-use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::reactive::{Effect, Memo, RwSignal, SignalGet, SignalTrack, SignalUpdate, SignalWith};
 use floem::style::Position;
 use floem::views::{dyn_container, Container, Decorators, Empty, Label, ScrollExt, Stack};
 
 use crate::backend::Backend;
 use crate::icons::SidebarIcon;
-use crate::review::cards::{hover_action, tip_with, track_hover};
+use crate::review::cards::{hover_action, tip_on_overflow, tip_with, track_hover};
 use crate::review::model::ReviewState;
+use crate::review::{header, review_launch, run_view, threads};
 use crate::state::AppState;
-use crate::theme;
-use crate::ui::widgets::{clickable, sidebar_glyph};
+use crate::ui::widgets::{clickable, on_press, sidebar_glyph};
+use crate::{theme, timefmt};
 
 use super::model::{
-    active_groups_with_reviews, elapsed_label, group_review_runs, history_runs_with_reviews,
-    item_runs, with_every_review, AgentReviewRunGroup, AgentRunEntry, AgentRunStatus,
-    AgentRunSummary,
+    active_groups_with_reviews, duration_label, elapsed_label, group_review_runs,
+    history_runs_with_reviews, item_runs, seconds_between, with_every_review, AgentReviewRunGroup,
+    AgentRunEntry, AgentRunPurpose, AgentRunStatus, AgentRunSummary,
 };
-use super::{queue_position, reviews, run_actions, status_color};
+use super::{detail, queue_position, reviews, run_actions};
 
 /// How many finished runs the dropdown lists.
 pub const RECENT_RUNS: usize = 15;
+const HEADER_HEIGHT: f64 = 48.0;
+const ROW_HEIGHT: f64 = 54.0;
+const ROW_GAP: f64 = 2.0;
+const LIST_PADDING: f64 = 5.0;
+
+/// Leave room below the bar and open on whole rows.
+fn list_height(window_height: f64) -> f64 {
+    let room = (window_height - theme::REVIEW_HEADER_HEIGHT - 12.0)
+        .min(theme::AGENTS_DROPDOWN_MAX_HEIGHT)
+        - HEADER_HEIGHT;
+    let padding = 2.0 * LIST_PADDING - ROW_GAP;
+    let stride = ROW_HEIGHT + ROW_GAP;
+    let count = ((room - padding) / stride).floor().max(1.0);
+    count * stride + padding
+}
 
 /// The button, and the dropdown under it while it is open.
 pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
@@ -56,14 +73,14 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
                     .inset_right(-3.0)
                     .font_size(10.0)
                     .font_weight(theme::weight_emphasis())
-                    .color(theme::fg_muted())
+                    .color(theme::running())
                     .height(15.0)
                     .min_width(15.0)
                     .padding_horiz(3.0)
                     .border(1.5)
                     .border_color(theme::canvas())
                     .border_radius(7.5)
-                    .background(theme::badge_bg())
+                    .background(theme::github_bg())
                     .items_center()
                     .justify_center()
                     .selectable(false)
@@ -78,7 +95,7 @@ pub fn button(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl 
                 .border(1.5)
                 .border_color(theme::canvas())
                 .border_radius(4.0)
-                .background(theme::accent())
+                .background(theme::draft_yellow())
                 .pointer_events_none()
                 .apply_if(!waiting(), |s| s.hide())
         }),
@@ -245,6 +262,7 @@ fn run_row_eq(a: &AgentRunSummary, b: &AgentRunSummary) -> bool {
         && a.purpose == b.purpose
         && a.request == b.request
         && a.backend == b.backend
+        && a.model == b.model
         && a.mode == b.mode
         && a.status == b.status
         && a.queue_position == b.queue_position
@@ -317,12 +335,7 @@ impl PartialEq for Listing {
     }
 }
 
-fn listing(app: AppState, review: ReviewState) -> Listing {
-    let review_groups = app.review_groups.with(|all| {
-        all.values()
-            .flat_map(|groups| groups.iter().cloned())
-            .collect::<Vec<_>>()
-    });
+fn listing(app: AppState, review: ReviewState, this_only: bool) -> Listing {
     let this_id = review
         .item
         .with(|item| item.as_ref().map(|item| item.id.clone()));
@@ -338,6 +351,18 @@ fn listing(app: AppState, review: ReviewState) -> Listing {
                 .item_runs
                 .with(|pages| pages.get(&id).map(|page| (page.has_more, page.loading)));
             ThisItem { id, entries, page }
+        });
+        if this_only && this.is_some() {
+            return Listing {
+                this,
+                working: Vec::new(),
+                finished: Vec::new(),
+            };
+        }
+        let review_groups = app.review_groups.with(|all| {
+            all.values()
+                .flat_map(|groups| groups.iter().cloned())
+                .collect::<Vec<_>>()
         });
         let working = active_groups_with_reviews(runs, None, &review_groups)
             .into_iter()
@@ -357,22 +382,26 @@ fn listing(app: AppState, review: ReviewState) -> Listing {
     })
 }
 
-/// The title of the item a run is on, or where it ran when the item is
-/// gone.
-fn item_title(app: AppState, run: &AgentRunSummary) -> String {
-    run.item_id
-        .as_deref()
-        .and_then(|id| app.item(id))
-        .map(|item| item.title().to_string())
-        .unwrap_or_else(|| run.group_label())
+/// Keep a reference to another item short enough to read alongside the
+/// agent and duration, even when the item's title is a whole sentence.
+fn item_label(app: AppState, item: &perch_core::Item) -> String {
+    if let Some(subject) = &item.subject {
+        let repo = subject.repo();
+        let reference = subject
+            .kind()
+            .reference(app.forge_kind_for_repo(repo), subject.number());
+        format!("{} {reference}", repo.display_name())
+    } else {
+        item.title().to_string()
+    }
 }
 
 /// The rows in the order they are drawn, for the arrow keys to move
 /// through, and which one has the keyboard.
 #[derive(Clone)]
 struct Rows {
-    ids: Rc<RefCell<Vec<floem::ViewId>>>,
-    at: RwSignal<Option<usize>>,
+    ids: Rc<RefCell<Vec<(String, floem::ViewId)>>>,
+    selected: RwSignal<Option<String>>,
     /// Whether the arrows have been used. The first row has the keyboard
     /// from the start, but is lit for it only once the keys are in use,
     /// so a click that opens the dropdown doesn't light a row it isn't on.
@@ -381,27 +410,36 @@ struct Rows {
 
 impl Rows {
     /// Note a row as the next in order, and follow it taking the keyboard.
-    fn add<V: IntoView + 'static>(&self, view: V) -> impl IntoView {
+    fn add<V: IntoView + 'static>(&self, name: String, view: V) -> impl IntoView {
         let view = view.into_intermediate();
-        let index = {
-            let mut ids = self.ids.borrow_mut();
-            ids.push(view.view_id());
-            ids.len() - 1
-        };
-        let (at, keyed) = (self.at, self.keyed);
-        view.on_event_cont(el::FocusGained, move |_, _| at.set(Some(index)))
+        self.ids.borrow_mut().push((name.clone(), view.view_id()));
+        let (selected, keyed) = (self.selected, self.keyed);
+        view.debug_name(name.clone())
+            .on_event_cont(el::FocusGained, move |_, _| {
+                selected.set(Some(name.clone()))
+            })
             .style(move |s| {
                 s.apply_if(keyed.get(), |s| {
-                    s.focus(|s| s.background(theme::canvas_hover()))
+                    s.focus(|s| s.background(theme::menu_hover()))
                 })
             })
+    }
+
+    fn index(&self) -> Option<usize> {
+        self.selected.with_untracked(|selected| {
+            let selected = selected.as_ref()?;
+            self.ids
+                .borrow()
+                .iter()
+                .position(|(key, _)| key == selected)
+        })
     }
 }
 
 fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl IntoView {
     let rows = Rows {
         ids: Rc::new(RefCell::new(Vec::new())),
-        at: RwSignal::new(None),
+        selected: RwSignal::new(None),
         keyed: RwSignal::new(false),
     };
     // The open item's runs, the first page, the first time it is listed.
@@ -411,30 +449,29 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
     {
         super::load_item_runs(app, &backend, &id);
     }
-    let listing = Memo::new(move |_| listing(app, review));
+    let this_only = RwSignal::new(false);
+    let listing = Memo::new(move |_| {
+        let current = this_only.get();
+        (listing(app, review, current), current)
+    });
     let build_rows = rows.clone();
     let body = dyn_container(
         move || listing.get(),
-        move |listing| {
+        move |(listing, current)| {
             build_rows.ids.borrow_mut().clear();
             let rows = &build_rows;
             let this_empty = listing.this.as_ref().is_none_or(|this| {
                 this.entries.is_empty() && this.page.is_none_or(|(more, _)| !more)
             });
             if this_empty && listing.working.is_empty() && listing.finished.is_empty() {
-                return Label::derived(|| "No agent runs yet".to_string())
-                    .style(|s| {
-                        s.font_size(theme::TEXT_META)
-                            .color(theme::fg_subtle())
-                            .padding(16.0)
-                            .selectable(false)
-                    })
-                    .into_any();
+                let loading = listing
+                    .this
+                    .is_some_and(|this| this.page.is_some_and(|(_, loading)| loading));
+                return empty_state(loading, current).into_any();
             }
-            let mut sections = vec![heading("Agents").into_any()];
+            let mut sections = Vec::new();
             let other = |run: AgentRunSummary| {
-                let title = item_title(app, &run);
-                row(app, review, backend.clone(), rows, run, Some(title)).into_any()
+                row(app, review, backend.clone(), rows, run, false).into_any()
             };
             // What is working, the open item's first; then what finished,
             // its own again first.
@@ -450,7 +487,7 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
                 for entry in entries {
                     sections.push(match entry {
                         AgentRunEntry::Run(run) => {
-                            row(app, review, backend.clone(), rows, run, None).into_any()
+                            row(app, review, backend.clone(), rows, run, true).into_any()
                         }
                         AgentRunEntry::ReviewGroup(group) => {
                             review_row(app, review, backend.clone(), rows, group).into_any()
@@ -466,56 +503,84 @@ fn popover(app: AppState, review: ReviewState, backend: Rc<Backend>) -> impl Int
             }
             sections.extend(listing.finished.into_iter().map(other));
             Stack::vertical_from_iter(sections)
-                .style(|s| s.flex_col().width_full().padding_vert(6.0))
+                .style(|s| s.flex_col().width_full().padding(LIST_PADDING).gap(ROW_GAP))
                 .into_any()
         },
     )
     .style(|s| s.width_full().max_width_full());
 
-    // The keyboard goes to the first row as the dropdown opens, and the
-    // arrows move it along the rows.
-    let first = rows.ids.clone();
-    let asked = Rc::new(std::cell::Cell::new(false));
+    let panel = Stack::vertical((
+        heading(review, this_only),
+        body.scroll()
+            .scroll_to(move || {
+                this_only.track();
+                Some(floem::kurbo::Point::ZERO)
+            })
+            .style(move |s| {
+                s.width_full()
+                    .scrollbar_width(crate::ui::menu::GUTTER)
+                    .max_height(list_height(app.window_height.get()))
+            }),
+    ));
+    // Start at the top when opening or changing scope. When a run ends
+    // and the rows move, keep the keyboard on the same run. An empty
+    // scope keeps focus on the panel so Left can switch back.
+    let panel_id = panel.view_id();
+    let previous = Cell::new(None);
     let keys = rows.clone();
-    Container::new(
-        body.style(|s| s.flex_col().width_full().max_width_full())
-            .scroll()
-            .style(|s| s.width_full().max_height(theme::AGENTS_DROPDOWN_MAX_HEIGHT)),
-    )
-    .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
-        if !asked.replace(true) {
-            if let Some(id) = first.borrow().first() {
-                id.request_focus();
+    panel
+        .on_event_cont(el::UpdatePhaseLayout, move |_, _| {
+            let scope = this_only.get_untracked();
+            let ids = rows.ids.borrow();
+            let first = ids.first().map_or(panel_id, |(_, id)| *id);
+            let last = previous.replace(Some((scope, first)));
+            if last == Some((scope, first)) {
+                return;
             }
-        }
-    })
-    .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
-        let step: isize = match key.code {
-            Code::ArrowDown => 1,
-            Code::ArrowUp => -1,
-            _ => return EventPropagation::Continue,
-        };
-        if !keys.keyed.get_untracked() {
-            keys.keyed.set(true);
-        }
-        let rows = keys.ids.borrow();
-        if rows.is_empty() {
-            return EventPropagation::Stop;
-        }
-        let next = match keys.at.get_untracked() {
-            Some(i) => (i as isize + step).clamp(0, rows.len() as isize - 1) as usize,
-            None if step > 0 => 0,
-            None => rows.len() - 1,
-        };
-        rows[next].request_focus();
-        EventPropagation::Stop
-    })
-    .style(|s| {
-        s.width(theme::AGENTS_DROPDOWN_WIDTH)
-            .flex_col()
-            .apply(crate::ui::menu::panel_surface(floem::style::Style::new()))
-    })
-    .debug_name("agents-dropdown")
+            if last.is_some_and(|(old, _)| old == scope) && rows.keyed.get_untracked() {
+                if let Some(i) = rows.index() {
+                    ids[i].1.request_focus();
+                    ids[i].1.scroll_to(None);
+                    return;
+                }
+            }
+            first.request_focus();
+        })
+        .on_event(el::KeyDown, move |_, key: &KeyboardEvent| {
+            let step: isize = match key.code {
+                Code::ArrowDown => 1,
+                Code::ArrowUp => -1,
+                Code::ArrowLeft | Code::ArrowRight
+                    if key.modifiers.is_empty() && review.item.with_untracked(Option::is_some) =>
+                {
+                    this_only.set(key.code == Code::ArrowRight);
+                    return EventPropagation::Stop;
+                }
+                _ => return EventPropagation::Continue,
+            };
+            if !keys.keyed.get_untracked() {
+                keys.keyed.set(true);
+            }
+            let rows = keys.ids.borrow();
+            if rows.is_empty() {
+                return EventPropagation::Stop;
+            }
+            let next = match keys.index() {
+                Some(i) => (i as isize + step).clamp(0, rows.len() as isize - 1) as usize,
+                None if step > 0 => 0,
+                None => rows.len() - 1,
+            };
+            rows[next].1.request_focus();
+            rows[next].1.scroll_to(None);
+            EventPropagation::Stop
+        })
+        .style(|s| {
+            s.width(theme::AGENTS_DROPDOWN_WIDTH)
+                .focusable()
+                .flex_col()
+                .apply(crate::ui::menu::panel_surface(floem::style::Style::new()))
+        })
+        .debug_name("agents-dropdown")
 }
 
 /// Whether one of the open item's rows is working: its run, or any of a
@@ -527,77 +592,296 @@ fn is_working(entry: &AgentRunEntry) -> bool {
     }
 }
 
-fn heading(text: &'static str) -> impl IntoView {
-    Label::derived(move || text.to_uppercase()).style(|s| {
-        s.font_size(theme::TEXT_SECTION)
-            .font_weight(theme::weight_emphasis())
-            .color(theme::fg_subtle())
-            .padding_horiz(14.0)
-            .padding_top(8.0)
-            .padding_bottom(4.0)
+fn heading(review: ReviewState, this_only: RwSignal<bool>) -> impl IntoView {
+    let segment = move |current: bool, label: floem::AnyView| {
+        on_press(Container::new(label), move || this_only.set(current))
+            .debug_name(if current {
+                "agents-this-item"
+            } else {
+                "agents-all-items"
+            })
+            .style(move |s| {
+                let on = current == this_only.get();
+                s.height(24.0)
+                    .padding_horiz(10.0)
+                    .items_center()
+                    .border_radius(6.0)
+                    .font_size(theme::TEXT_BADGE)
+                    .font_weight(theme::weight_emphasis())
+                    .color(if on { theme::fg() } else { theme::fg_muted() })
+                    .apply_if(on, |s| {
+                        s.background(theme::menu_bg())
+                            .box_shadow_blur(2.0)
+                            .box_shadow_v_offset(1.0)
+                            .box_shadow_color(theme::shadow())
+                    })
+                    .apply_if(!on, |s| s.hover(|s| s.color(theme::fg())))
+            })
+    };
+    let current = Stack::horizontal((
+        dyn_container(
+            move || {
+                review
+                    .item
+                    .with(|item| item.as_ref()?.subject.as_ref().map(|s| s.kind()))
+            },
+            move |kind| {
+                let glyph = match kind {
+                    Some(perch_core::ItemKind::PullRequest) => SidebarIcon::PullRequest,
+                    Some(perch_core::ItemKind::Issue) => SidebarIcon::Issue,
+                    None => SidebarIcon::Branch,
+                };
+                sidebar_glyph(glyph, move || {
+                    if this_only.get() {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    }
+                })
+                .style(|s| s.size(13.0, 13.0))
+            },
+        ),
+        Label::derived(move || {
+            header::subject_reference(review).unwrap_or_else(|| "This worktree".into())
+        }),
+    ))
+    .style(|s| s.gap(4.0).items_center().pointer_events_none());
+    let switch = Stack::horizontal((
+        segment(
+            false,
+            Label::new("All items")
+                .style(|s| s.pointer_events_none())
+                .into_any(),
+        ),
+        segment(true, current.into_any()),
+    ))
+    .style(move |s| {
+        s.items_center()
+            .padding(2.0)
+            .gap(2.0)
+            .background(theme::badge_bg())
+            .border_radius(8.0)
+            .apply_if(review.item.with(Option::is_none), |s| s.hide())
+    });
+    Stack::horizontal((
+        Label::new("Agents").style(|s| {
+            s.font_size(theme::TEXT_SECTION_TITLE)
+                .font_weight(theme::weight_strong())
+                .color(theme::fg())
+                .selectable(false)
+        }),
+        switch,
+    ))
+    .style(|s| {
+        s.width_full()
+            .height(HEADER_HEIGHT)
+            .padding_left(16.0)
+            .padding_right(12.0)
+            .items_center()
+            .justify_between()
+            .border_bottom(1.0)
+            .border_color(theme::menu_separator())
+    })
+}
+
+fn empty_state(loading: bool, this_only: bool) -> impl IntoView {
+    let message = if loading {
+        "Loading runs…"
+    } else if this_only {
+        "No runs on this item yet"
+    } else {
+        "No agent runs yet"
+    };
+    Stack::horizontal((
+        sidebar_glyph(SidebarIcon::Agents, theme::fg_subtle),
+        Label::new(message),
+    ))
+    .style(|s| {
+        s.width_full()
+            .height(80.0)
+            .gap(8.0)
+            .items_center()
+            .justify_center()
+            .font_size(theme::TEXT_META)
+            .color(theme::fg_muted())
             .selectable(false)
     })
 }
 
-/// A row's frame: a spinner while it works or a dot for how it ended, two
-/// lines beside it, and what can be done with it under the pointer. A press or Enter runs `go`
-/// while it is `available`.
-#[allow(clippy::too_many_arguments)]
-fn frame(
-    rows: &Rows,
-    name: String,
+/// A working agent keeps its identity inside the spinner. Finished runs
+/// keep the agent mark, except when an outcome needs attention.
+#[derive(Clone, Copy)]
+struct Mark {
+    icon: SidebarIcon,
     status: AgentRunStatus,
-    dot_color: fn() -> floem::peniko::Color,
-    subject: impl Fn() -> String + 'static,
+    waiting: Memo<bool>,
+    incomplete: bool,
+}
+
+impl Mark {
+    fn color(self) -> floem::peniko::Color {
+        if self.waiting.get() || self.incomplete {
+            return theme::notice_fg();
+        }
+        match self.status {
+            AgentRunStatus::Interrupted => theme::notice_fg(),
+            AgentRunStatus::Failed => theme::closed(),
+            AgentRunStatus::Starting | AgentRunStatus::Running | AgentRunStatus::Stopping => {
+                theme::running()
+            }
+            AgentRunStatus::Completed if self.icon == SidebarIcon::TaskList => {
+                theme::alert_important()
+            }
+            AgentRunStatus::Completed | AgentRunStatus::Stopped | AgentRunStatus::Queued => {
+                theme::fg_muted()
+            }
+        }
+    }
+
+    fn view(self) -> impl IntoView {
+        let icon = dyn_container(
+            move || self.waiting.get(),
+            move |waiting| {
+                let icon = match self.status {
+                    _ if waiting => SidebarIcon::Important,
+                    _ if self.incomplete => SidebarIcon::Warning,
+                    AgentRunStatus::Queued => SidebarIcon::Clock,
+                    AgentRunStatus::Failed | AgentRunStatus::Interrupted => SidebarIcon::Warning,
+                    AgentRunStatus::Stopped => SidebarIcon::Skip,
+                    _ => self.icon,
+                };
+                sidebar_glyph(icon, move || self.color()).debug_name(format!("agent mark {icon:?}"))
+            },
+        );
+        let ring = if self.status.may_stop() {
+            run_view::spinner(theme::running)
+                .style(move |s| {
+                    s.absolute()
+                        .inset(0.0)
+                        .apply_if(self.waiting.get(), |s| s.hide())
+                })
+                .into_any()
+        } else {
+            Empty::new().into_any()
+        };
+        Stack::new((icon, ring)).style(move |s| {
+            s.size(28.0, 28.0)
+                .border_radius(14.0)
+                .flex_shrink(0.0_f32)
+                .items_center()
+                .justify_center()
+                .background(self.color().with_alpha(0.10))
+                .pointer_events_none()
+        })
+    }
+}
+
+/// The right edge always has room for a clock. Live work counts up from
+/// the start, while history says how recently the run finished.
+fn clock(app: AppState, mark: Mark, when: Option<jiff::Timestamp>) -> impl IntoView {
+    let active = mark.status.is_active();
+    Label::derived(move || {
+        let Some(at) = when else { return String::new() };
+        if active {
+            return duration_label(seconds_between(at, app.agent_now.get()));
+        }
+        let age = timefmt::short(at, app.now.get());
+        if age == "now" {
+            age
+        } else {
+            format!("{age} ago")
+        }
+    })
+    .debug_name("agent time")
+    .style(move |s| {
+        s.font_size(theme::TEXT_BADGE)
+            .color(if active {
+                mark.color()
+            } else {
+                theme::fg_muted()
+            })
+            .flex_shrink(0.0_f32)
+            .selectable(false)
+    })
+}
+
+struct Row {
+    name: String,
+    subject: String,
+    mark: Mark,
+    when: Option<jiff::Timestamp>,
+    available: bool,
+}
+
+/// The prompt gets the full line. Keep the time separate from the detail
+/// so a long path, title or step can never push it out of view.
+fn frame(
+    app: AppState,
+    rows: &Rows,
+    row: Row,
     detail: impl Fn() -> String + 'static,
     actions: impl FnOnce(RwSignal<bool>) -> floem::AnyView,
-    available: bool,
     go: Rc<dyn Fn()>,
 ) -> impl IntoView {
+    let Row {
+        name,
+        subject,
+        mark,
+        when,
+        available,
+    } = row;
     let hovered = RwSignal::new(false);
     let click = go.clone();
-    // Both marks fill a 12px column, the dot centred in it.
-    let mark = if status.is_active() {
-        crate::review::run_view::spinner(theme::running)
-            .style(|s| s.size(12.0, 12.0).margin_top(3.0).flex_shrink(0.0_f32))
-            .into_any()
-    } else {
-        Empty::new()
-            .style(move |s| {
-                s.size(7.0, 7.0)
-                    .border_radius(4.0)
-                    .background(dot_color())
-                    .margin_top(6.0)
-                    .margin_left(2.0)
-                    .margin_right(3.0)
-                    .flex_shrink(0.0_f32)
+    let active = mark.status.is_active() && !mark.status.is_queued();
+    let title = Label::new(subject.clone()).style(move |s| {
+        s.font_size(theme::TEXT_META)
+            .font_weight(theme::weight_emphasis())
+            .color(theme::fg())
+            .text_ellipsis()
+            .min_width(0.0)
+            .width_full()
+            .selectable(false)
+    });
+    let detail = Memo::new(move |_| {
+        if !available {
+            "Source unavailable".to_string()
+        } else if mark.waiting.get() {
+            format!("Waiting on you · {}", detail())
+        } else {
+            detail()
+        }
+    });
+    let byline = Label::derived(move || detail.get()).style(move |s| {
+        let highlight = mark.waiting.get() || mark.incomplete || mark.status.may_retry();
+        s.font_size(theme::TEXT_BADGE)
+            .color(if highlight {
+                mark.color()
+            } else {
+                theme::fg_muted()
             })
-            .into_any()
-    };
+            .text_ellipsis()
+            .min_width(0.0)
+            .width_full()
+            .selectable(false)
+    });
     let view = Stack::horizontal((
-        mark,
+        mark.view(),
         Stack::vertical((
-            Label::derived(subject).style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .color(theme::fg())
-                    .text_ellipsis()
-                    .width_full()
-                    .selectable(false)
-            }),
-            Label::derived(detail).style(|s| {
-                s.font_size(theme::TEXT_BADGE)
-                    .color(theme::fg_subtle())
-                    .text_ellipsis()
-                    .width_full()
-                    .selectable(false)
-            }),
+            tip_on_overflow(title, move || subject.clone()).style(|s| s.width_full()),
+            Stack::horizontal((
+                tip_on_overflow(byline, move || detail.get())
+                    .style(|s| s.flex_grow(1.0_f32).flex_basis(0.0)),
+                clock(app, mark, when),
+            ))
+            .style(|s| s.width_full().items_center().gap(8.0)),
         ))
         .style(|s| {
             s.flex_col()
-                .gap(2.0)
+                .gap(3.0)
                 .min_width(0.0)
                 .flex_grow(1.0_f32)
                 .flex_basis(0.0)
+                .margin_left(10.0)
         }),
         Container::new(actions(hovered)).style(|s| s.flex_shrink(0.0_f32).items_center()),
     ))
@@ -614,95 +898,127 @@ fn frame(
             EventPropagation::Continue
         }
     })
-    .debug_name(name)
     .style(move |s| {
         let base = s
             .width_full()
-            .items_start()
-            .gap(6.0)
-            .padding_left(12.0)
-            .padding_right(8.0)
-            .padding_vert(7.0)
-            .keyboard_navigable();
+            .height(ROW_HEIGHT)
+            .items_center()
+            .padding_horiz(10.0)
+            .border_radius(crate::ui::menu::ROW_RADIUS)
+            .keyboard_navigable()
+            .apply_if(active, |s| s.background(mark.color().with_alpha(0.07)));
         if available {
-            clickable(base).hover(|s| s.background(theme::canvas_hover()))
+            clickable(base).hover(|s| {
+                s.background(if active {
+                    mark.color().with_alpha(0.13)
+                } else {
+                    theme::menu_hover()
+                })
+            })
         } else {
             base.opacity(0.6_f32)
         }
     });
-    track_hover(rows.add(view), hovered)
+    track_hover(rows.add(name, view), hovered)
 }
 
-/// One run: its status, what it was asked, and under that what ran it and
-/// for how long, or, on another item, that item and how long the run has
-/// worked or how it ended.
+/// Each row follows just its own step, so streaming output changes only
+/// that line and leaves the keyboard and scroll position alone.
 fn row(
     app: AppState,
     review: ReviewState,
     backend: Rc<Backend>,
     rows: &Rows,
     run: AgentRunSummary,
-    item: Option<String>,
+    current: bool,
 ) -> impl IntoView {
-    let available = run.source_available
-        && run
-            .item_id
-            .as_deref()
-            .is_some_and(|id| app.item(id).is_some());
-    let subject = run.subject();
-    let work = match run.mode {
-        perch_core::RunMode::Work => "Work · ",
-        perch_core::RunMode::Ask => "",
-    };
-    let who = format!("{work}{}", run.backend_label());
+    let owner = run.item_id.as_deref().and_then(|id| app.item(id));
+    let available = run.source_available && owner.is_some();
+    let elsewhere = owner
+        .filter(|_| !current)
+        .map(|item| item_label(app, &item));
     let status = run.status;
-    let queue = queue_position(app, &run.id);
     let waiting_id = run.id.clone();
-    let timed = run.clone();
+    let waiting = Memo::new(move |_| {
+        available
+            && status.is_active()
+            && review
+                .approvals
+                .with(|pending| pending.iter().any(|p| p.run_id == waiting_id))
+    });
+    let icon = if run.purpose == AgentRunPurpose::Review {
+        SidebarIcon::TaskList
+    } else {
+        threads::agent_backend(&run.backend, &run.model)
+            .map_or(SidebarIcon::Agents, SidebarIcon::Agent)
+    };
+    let row = Row {
+        name: format!("agents-dropdown-run:{}", run.id),
+        subject: run.subject(),
+        mark: Mark {
+            icon,
+            status,
+            waiting,
+            incomplete: false,
+        },
+        when: Some(run.ended_at.unwrap_or_else(|| run.ran_at())),
+        available,
+    };
+    let who = match run.mode {
+        perch_core::RunMode::Work => format!("{} · Work", run.backend_label()),
+        perch_core::RunMode::Ask => run.backend_label().to_owned(),
+    };
+    let id = run.id.clone();
+    let thread = run.thread_id.clone();
+    let elapsed = (!status.is_active()).then(|| elapsed_label(&run, || app.agent_now.get()));
     let detail = move || {
-        if !available {
-            return "Source unavailable".to_string();
-        }
-        let waiting = review
-            .approvals
-            .with(|pending| pending.iter().any(|p| p.run_id == waiting_id));
-        if let Some(item) = &item {
-            return if waiting {
-                format!("{item} · Waiting on you")
-            } else if status.is_active() {
-                format!("{item} · {}", elapsed_label(&timed, || app.agent_now.get()))
-            } else {
-                format!("{item} · {}", status.label())
-            };
-        }
-        if waiting {
-            return format!("{who} · Waiting on you");
-        }
-        let elapsed = elapsed_label(&timed, || app.agent_now.get());
-        match (status, queue) {
-            (AgentRunStatus::Queued, Some(position)) => {
-                let queued_for = elapsed.strip_prefix("Queued ").unwrap_or(&elapsed);
-                format!("{who} · Queue #{position} · {queued_for}")
+        let mut parts = vec![who.clone()];
+        if !waiting.get() {
+            match status {
+                AgentRunStatus::Queued => parts.push(
+                    queue_position(app, &id)
+                        .map_or_else(|| "Queued".into(), |n| format!("Queue #{n}")),
+                ),
+                AgentRunStatus::Running | AgentRunStatus::Completed => {}
+                _ => parts.push(status.label().to_string()),
             }
-            _ if !status.is_active() => format!("{who} · {} · {elapsed}", status.label()),
-            _ => format!("{who} · {elapsed}"),
         }
+        if let Some(elapsed) = &elapsed {
+            parts.push(elapsed.clone());
+        }
+        if let Some(item) = &elsewhere {
+            parts.push(item.clone());
+        } else if let Some(thread) = &thread {
+            if let Some(anchor) = review.comment_threads.with(|threads| {
+                threads
+                    .iter()
+                    .find(|t| &t.id == thread)?
+                    .anchor
+                    .as_ref()
+                    .map(|a| a.label())
+            }) {
+                parts.push(anchor);
+            }
+        }
+        if status == AgentRunStatus::Running && !waiting.get() {
+            let step = app.agent_runs.with(|runs| {
+                runs.iter()
+                    .find(|r| r.id == id)
+                    .and_then(detail::latest_action)
+            });
+            parts.push(step.unwrap_or_else(|| "Running".to_string()));
+        }
+        parts.join(" · ")
     };
     let actions_backend = backend.clone();
-    let go: Rc<dyn Fn()> = Rc::new({
-        let run = run.clone();
-        move || go_to_run(app, review, &backend, &run)
-    });
+    let go_run = run.clone();
     frame(
+        app,
         rows,
-        format!("agents-dropdown-run:{}", run.id),
-        status,
-        status_color(status),
-        move || subject.clone(),
+        row,
         detail,
         move |hovered| run_actions(hovered, actions_backend, &run).into_any(),
-        available,
-        go,
+        Rc::new(move || go_to_run(app, review, &backend, &go_run)),
     )
 }
 
@@ -730,8 +1046,34 @@ fn review_row(
     .filter(|part| !part.is_empty())
     .collect::<Vec<_>>()
     .join(" \u{b7} ");
-    let detail_group = group.clone();
-    let detail = move || reviews::how_label(&detail_group, || app.agent_now.get());
+    let detail = match &group.summary {
+        Some(summary) if status.is_active() => review_launch::progress_label(summary),
+        None if status.is_active() => status.label().to_owned(),
+        _ => reviews::how_label(&group, || app.agent_now.get()),
+    };
+    let ids = group.runs.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let waiting = Memo::new(move |_| {
+        status.is_active()
+            && review
+                .approvals
+                .with(|pending| pending.iter().any(|p| ids.contains(&p.run_id)))
+    });
+    let summary = group.summary.as_ref();
+    let row = Row {
+        name: format!("agents-dropdown-review:{}", group.key),
+        subject,
+        mark: Mark {
+            icon: SidebarIcon::TaskList,
+            status,
+            waiting,
+            incomplete: status == AgentRunStatus::Completed
+                && summary.is_some_and(reviews::has_incomplete_ingestion),
+        },
+        when: summary
+            .and_then(|s| s.group.ended_at)
+            .or_else(|| group.ran_at()),
+        available: true,
+    };
     let retry = reviews::retryable_attempts(&group);
     let stop = reviews::stoppable(&group);
     let actions = move |hovered: RwSignal<bool>| -> floem::AnyView {
@@ -766,18 +1108,7 @@ fn review_row(
         close(review, false);
         super::open_review(review, key.clone());
     });
-    let dot_color = reviews::group_dot_color(&group);
-    frame(
-        rows,
-        format!("agents-dropdown-review:{}", group.key),
-        status,
-        dot_color,
-        move || subject.clone(),
-        detail,
-        actions,
-        true,
-        go,
-    )
+    frame(app, rows, row, move || detail.clone(), actions, go)
 }
 
 /// Load older runs of the open item, while it has more.
@@ -810,11 +1141,11 @@ fn older(
             EventPropagation::Continue
         }
     })
-    .debug_name("agents-dropdown-older")
     .style(|s| {
         clickable(s)
             .width_full()
-            .padding_horiz(30.0)
+            .padding_horiz(48.0)
+            .border_radius(crate::ui::menu::ROW_RADIUS)
             .padding_vert(7.0)
             .font_size(theme::TEXT_BADGE)
             .color(theme::fg_muted())
@@ -822,7 +1153,7 @@ fn older(
             .keyboard_navigable()
             .hover(|s| s.background(theme::canvas_hover()))
     });
-    rows.add(view)
+    rows.add("agents-dropdown-older".into(), view)
 }
 
 #[cfg(test)]
@@ -944,9 +1275,9 @@ mod tests {
         );
         assert!(dropdown.y0 >= button.y1);
         for text in [
-            "\"AGENTS\"",
-            "other-branch · ",
-            "other-branch · Completed",
+            "\"Agents\"",
+            "other-branch · Running",
+            "Claude · 0s · other-branch",
             "Waiting on you",
         ] {
             assert!(
@@ -1010,7 +1341,7 @@ mod tests {
         }
         all(rect_id(&harness, "agents-dropdown"), &mut rows);
         assert_eq!(rows.len(), 1, "the pull request's run is listed twice");
-        assert!(named(harness.root_id(), "pull 812 · Completed").is_none());
+        assert!(named(harness.root_id(), "Claude · 0s · slatedb/slatedb #812").is_none());
     }
 
     fn rect_id(harness: &HeadlessHarness, name: &str) -> floem::ViewId {
@@ -1025,7 +1356,9 @@ mod tests {
         click(&mut harness, "close button");
         assert!(review.item.get().is_none());
         open(&mut harness);
-        for text in ["\"AGENTS\"", "pull 812 · Completed"] {
+        assert!(!shown(&harness, "agents-this-item"));
+        assert!(!shown(&harness, "agents-all-items"));
+        for text in ["\"Agents\"", "Claude · 0s · slatedb/slatedb #812"] {
             assert!(
                 named(harness.root_id(), text).is_some(),
                 "the dropdown has no {text}"
@@ -1040,6 +1373,66 @@ mod tests {
         let rows = ["c", "a", "d", "e"].map(|run| format!("agents-dropdown-run:{run}"));
         assert!(y(&harness, &rows[0]).max(y(&harness, &rows[1])) < y(&harness, &rows[2]));
         assert!(y(&harness, &rows[0]).max(y(&harness, &rows[1])) < y(&harness, &rows[3]));
+    }
+
+    #[test]
+    fn the_scope_switch_keeps_just_the_open_items_runs_and_reviews() {
+        let (mut harness, app, review, _) = window();
+        set_reviews(app, vec![review_summary(2, &[])]);
+        open(&mut harness);
+        assert!(named(rect_id(&harness, "agents-this-item"), "#812").is_some());
+        click(&mut harness, "agents-this-item");
+        for name in ["agents-dropdown-run:a", "agents-dropdown-run:e"] {
+            assert!(!shown(&harness, name));
+        }
+        assert!(shown(&harness, "agents-dropdown-review:group-2"));
+        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:c")));
+        harness.dispatch_event(key(Code::ArrowDown, Key::Named(NamedKey::ArrowDown)));
+        settle(&mut harness);
+        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:d")));
+        harness.dispatch_event(key(Code::ArrowLeft, Key::Named(NamedKey::ArrowLeft)));
+        settle(&mut harness);
+        assert!(shown(&harness, "agents-dropdown-run:a"));
+        assert!(shown(&harness, "agents-dropdown-run:e"));
+        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:c")));
+        harness.dispatch_event(key(Code::ArrowRight, Key::Named(NamedKey::ArrowRight)));
+        settle(&mut harness);
+        assert!(!shown(&harness, "agents-dropdown-run:a"));
+        harness.dispatch_event(key(Code::Escape, Key::Named(NamedKey::Escape)));
+        settle(&mut harness);
+        assert!(!review.agents_dropdown_open.get());
+        open(&mut harness);
+        assert!(shown(&harness, "agents-dropdown-run:a"));
+    }
+
+    #[test]
+    fn an_empty_scope_can_be_left_with_the_keyboard() {
+        let (mut harness, app, _, _) = window();
+        app.agent_runs.update(|runs| {
+            std::sync::Arc::make_mut(runs).retain(|r| r.item_id.as_deref() != Some("pr"));
+        });
+        app.item_runs.update(|pages| {
+            pages.insert("pr".into(), crate::state::HistoryPage::default());
+        });
+        open(&mut harness);
+        harness.dispatch_event(key(Code::ArrowRight, Key::Named(NamedKey::ArrowRight)));
+        settle(&mut harness);
+        assert!(shown(&harness, "No runs on this item yet"));
+        harness.dispatch_event(key(Code::ArrowLeft, Key::Named(NamedKey::ArrowLeft)));
+        settle(&mut harness);
+        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:a")));
+    }
+
+    #[test]
+    fn a_run_finishing_does_not_move_the_keyboard_to_another_run() {
+        let (mut harness, app, _, _) = window();
+        open(&mut harness);
+        harness.dispatch_event(key(Code::ArrowDown, Key::Named(NamedKey::ArrowDown)));
+        settle(&mut harness);
+        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:a")));
+        app.update_agent_run(&record("c", "pr", RunStatus::Completed, 2));
+        settle(&mut harness);
+        assert!(harness.is_focused(rect_id(&harness, "agents-dropdown-run:a")));
     }
 
     /// Under the pointer, a working run's row stops it and a failed
@@ -1432,6 +1825,65 @@ mod tests {
             named(harness.root_id(), "agents-dropdown-run:a"),
             Some(row_a)
         );
+        assert!(named(row_c, "Reading src/main.rs").is_some());
+    }
+
+    #[test]
+    fn long_prompts_and_locations_leave_the_clock_inside_the_row() {
+        use crate::ui::agents::test_support::at;
+        let (mut harness, app, review, _) = window();
+        let mut run = record("long", "pr", RunStatus::Running, 10);
+        run.original_request = format!("> A quoted answer\n\nWhy is {} missing?", "x".repeat(200));
+        let mut note = thread("t-long", "question", 42);
+        note.anchor.as_mut().unwrap().path = format!("src/{}/wal.rs", "a".repeat(180));
+        review.set_comment_threads(std::sync::Arc::new(vec![note]));
+        add(app, &[run]);
+        open(&mut harness);
+        app.agent_now.set(at("2026-09-19T10:11:25Z"));
+        settle(&mut harness);
+        let row = rect_id(&harness, "agents-dropdown-run:long");
+        let bounds = row.get_visual_rect_no_clip();
+        let clock = named(row, "agent time").unwrap().get_visual_rect_no_clip();
+        let prompt = named(row, "Why is").unwrap().get_visual_rect_no_clip();
+        let detail = named(row, "src/").unwrap().get_visual_rect_no_clip();
+        assert!(named(row, "1m 25s").is_some());
+        assert!(clock.width() > 0.0 && clock.x1 < bounds.x1);
+        assert!(detail.width() > 0.0 && detail.x1 < clock.x0);
+        assert!(prompt.x1 <= bounds.x1 && prompt.y1 <= detail.y0);
+        assert_eq!(
+            bounds.height(),
+            rect(&harness, "agents-dropdown-run:d").height()
+        );
+    }
+
+    #[test]
+    fn a_short_window_keeps_the_switch_and_keyboard_selection_in_view() {
+        let (mut harness, app, _, _) = window();
+        let runs = (10..30)
+            .map(|n| record(&format!("old-{n}"), "pr", RunStatus::Completed, n))
+            .collect::<Vec<_>>();
+        add(app, &runs);
+        harness.set_size(1200.0, 420.0);
+        settle(&mut harness);
+        open(&mut harness);
+        let bounds = rect(&harness, "agents-dropdown");
+        let header = rect(&harness, "agents-this-item");
+        assert!(bounds.y1 <= 420.0);
+        for _ in 0..12 {
+            harness.dispatch_event(key(Code::ArrowDown, Key::Named(NamedKey::ArrowDown)));
+            settle(&mut harness);
+        }
+        assert_eq!(header, rect(&harness, "agents-this-item"));
+        let selected = rect_id(&harness, "agents-dropdown-run:old-19");
+        assert!(harness.is_focused(selected));
+        let row = selected.get_visual_rect_no_clip();
+        assert!(
+            row.y0 >= header.y1 && row.y1 <= bounds.y1,
+            "{row:?} outside {bounds:?}"
+        );
+        click(&mut harness, "agents-this-item");
+        let first = rect(&harness, "agents-dropdown-run:c");
+        assert!(first.y0 >= header.y1 && first.y1 <= bounds.y1);
     }
 
     /// The bar's button matches the switch pills in height, corner radius,

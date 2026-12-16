@@ -450,6 +450,16 @@ fn activity_rows(run: &AgentRunSummary, events: &[RunEventRecord]) -> Vec<Activi
         .collect()
 }
 
+/// The most recent useful step, for the monitor and the Agents list.
+pub(super) fn latest_action(run: &AgentRunSummary) -> Option<String> {
+    run.latest_activity
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "Tool call completed")
+        .or_else(|| run.steps.last().map(|step| step.summary.as_str()))
+        .map(brief_action)
+        .filter(|s| !s.is_empty())
+}
+
 /// A review snapshot path can fill the entire status line. Omit that
 /// prefix for simple git invocations. The log keeps the command verbatim.
 pub(super) fn brief_action(text: &str) -> String {

@@ -1425,6 +1425,28 @@ pub fn tip_with<V: IntoView + 'static>(
     view.tooltip(move || within_window(tip_body(text.clone()).class(TooltipClass)))
 }
 
+/// Let a list row handle the pointer unless the label needs a tooltip
+/// to show the part that was cut off.
+pub(crate) fn tip_on_overflow(
+    label: Label,
+    text: impl Fn() -> String + Clone + 'static,
+) -> Tooltip {
+    use floem::text::TextOverflowChanged;
+    let cut_short = RwSignal::new(false);
+    let label = label.on_event_cont(
+        TextOverflowChanged::listener(),
+        move |_, change: &TextOverflowChanged| {
+            cut_short.set(change.is_overflowing);
+        },
+    );
+    tip_with(label, text).style(move |s| {
+        s.min_width(0.0)
+            .max_width_full()
+            .pointer_events_none()
+            .apply_if(cut_short.get(), |s| s.pointer_events_auto())
+    })
+}
+
 /// How far a tip can move left or up to stay in the window: more than
 /// any tip is wide or tall.
 const TIP_REACH: f64 = 1000.0;

@@ -1142,10 +1142,17 @@ picker on the bar to switch among concurrent or queued runs, and stop or cancel
 runs directly from the panel.
 
 Press `Cmd-Shift-A` or open the Agents button in the top bar to see runs across
-all items. A dot means a run needs your answer. Active runs appear first,
-followed by the 15 most recent completions. Use the arrows and Enter to open a
-run, or Escape to dismiss the list. Click the repository and number (or worktree
-name) in the window bar to open the item’s details popover on either tab.
+all items. An amber dot means a run needs your answer. Active runs appear first.
+The clock on the right shows how long a run has been active or how recently it
+finished. Hover over a shortened prompt to read the rest.
+
+Choose the open item's number or **This worktree** to see only its runs and
+reviews. **All items** also shows active runs and up to 15 recent completions
+elsewhere. Use Left and Right to switch scopes, Up and Down to select a run,
+Enter to open it, and Escape to dismiss the list.
+
+Click the repository and number (or worktree name) in the window bar to open
+the item’s details popover on either tab.
 **View** in a completion notice and **Full log** in Review also open a run.
 Switching items leaves it running.
 

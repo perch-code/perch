@@ -172,13 +172,26 @@ impl AgentRunSummary {
         self.started_at.unwrap_or(self.queued_at)
     }
 
+    /// A reply often starts with a passage quoted from the agent. Prefer
+    /// what the reader wrote, keeping the quote if that's all they sent.
     pub fn subject(&self) -> String {
-        let first = self.request.lines().next().unwrap_or("").trim();
-        if first.is_empty() {
-            self.purpose.label().to_string()
-        } else {
-            first.to_string()
+        let mut quote = None;
+        for line in self
+            .request
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if line == ">" {
+                continue;
+            }
+            if let Some(text) = line.strip_prefix("> ") {
+                quote.get_or_insert(text.trim_start());
+            } else {
+                return line.to_owned();
+            }
         }
+        quote.unwrap_or_else(|| self.purpose.label()).to_owned()
     }
 
     pub fn group_label(&self) -> String {
@@ -715,6 +728,20 @@ pub(crate) mod tests {
             source_available: true,
             last_event_sequence: 0,
         }
+    }
+
+    #[test]
+    fn a_follow_up_leads_with_the_question_after_a_quote() {
+        let mut reply = run("a", "pr", AgentRunStatus::Running, "2026-09-19T10:00:00Z");
+        reply.purpose = AgentRunPurpose::FollowUp;
+        reply.request = "  \n> The WAL was deleted.\n>\n> The reader failed.\n\n  Why did GC run?\nMore context".into();
+        assert_eq!(reply.subject(), "Why did GC run?");
+        reply.request = "> Only a quote".into();
+        assert_eq!(reply.subject(), "Only a quote");
+        reply.request = "  \n".into();
+        assert_eq!(reply.subject(), "Follow-up");
+        reply.request = ">= 11 or > 11?".into();
+        assert_eq!(reply.subject(), ">= 11 or > 11?");
     }
 
     #[test]
