@@ -42,7 +42,7 @@ pub fn header(app: AppState, state: ReviewState, backend: Rc<Backend>) -> impl I
                 let tab_space = if available >= tabs { tabs } else { 0.0 };
                 s.apply_if(available - tab_space < arrows + lane, without_shortcuts)
             }),
-            crate::review::switch::switch(app, state).style(move |s| {
+            crate::review::switch::switch(state).style(move |s| {
                 s.apply_if(spare() < key_widths.get().0, |s| {
                     s.class(ShortcutHint, |s| s.hide())
                 })

@@ -557,11 +557,6 @@ pub fn card_head(
     actions: floem::AnyView,
 ) -> impl IntoView {
     let author = Memo::new(move |_| github_data(app, state).author);
-    let narrow_churn = churn(state).debug_name("byline churn").style(move |s| {
-        let pane = app.window_width.get() - app.sidebar_shown_width();
-        let shown = !state.has_files() || pane < crate::review::switch::CHURN_MIN_PANE;
-        s.apply_if(!shown || churn_of(state).is_none(), |s| s.hide())
-    });
     Stack::vertical((
         Stack::horizontal((item_title(state),))
             .debug_name("title row")
@@ -580,7 +575,7 @@ pub fn card_head(
             }),
             non_open_state(state),
             status_group(state, backend),
-            narrow_churn,
+            churn(state).debug_name("byline churn"),
             Container::new(actions).style(|s| {
                 s.margin_left(LengthAuto::Auto)
                     .min_width(ACTIONS_WIDTH)
@@ -2915,7 +2910,7 @@ fn churn_of(state: ReviewState) -> Option<(u32, u32)> {
         })
 }
 
-pub(super) fn churn(state: ReviewState) -> impl IntoView {
+fn churn(state: ReviewState) -> impl IntoView {
     let has_churn = Memo::new(move |_| churn_of(state).is_some());
     dyn_container(
         move || has_churn.get(),
@@ -4306,7 +4301,7 @@ pub(crate) mod tests {
         let status = rect(&harness, "status group");
         assert!(within(author, byline) && within(status, byline) && author.x1 <= status.x0);
         assert!(named(harness.root_id(), "state pill").is_none());
-        assert!(within(rect(&harness, "churn"), rect(&harness, "Code pill")));
+        assert!(within(rect(&harness, "byline churn"), byline));
         open_details(&mut harness, state);
         assert_eq!(rows_shown(&harness), ["Branch", "Worktree"]);
         let details = rect(&harness, "item details");
@@ -4414,7 +4409,7 @@ pub(crate) mod tests {
         ));
         assert!(within(rect(&harness, "author"), byline));
         assert_eq!(rect(&harness, "status group").width(), 0.0);
-        assert_eq!(rect(&harness, "code churn").width(), 0.0);
+        assert_eq!(rect(&harness, "byline churn").width(), 0.0);
         // The details have no branch and no worktree: its page on
         // GitHub, and Start Work where the worktree would be.
         open_details(&mut harness, state);
@@ -6709,12 +6704,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_code_switch_carries_the_churn() {
+    fn line_counts_update_in_the_byline_without_resizing_the_code_tab() {
+        let (mut harness, _, state) = pull_request_harness();
+        let width = rect(&harness, "Code pill").width();
         let mut pull = pull_request(812);
-        (pull.additions, pull.deletions) = (190, 107);
-        let (harness, ..) = pull_request_harness_with(pull);
-        let churn = rect(&harness, "churn");
-        assert!(churn.width() > 0.0 && within(churn, rect(&harness, "Code pill")));
+        (pull.additions, pull.deletions) = (961, 121);
+        state.pull_request.set(Some(Arc::new(pull)));
+        harness.rebuild();
+        harness.paint();
+
+        assert_eq!(rect(&harness, "Code pill").width(), width);
+        let byline = named(harness.root_id(), "description byline").unwrap();
+        assert!(named(byline, "Label: \"+961\"").is_some());
+        assert!(named(byline, "Label: \"-121\"").is_some());
     }
 
     #[test]
@@ -7461,24 +7463,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn non_open_states_and_narrow_churn_stay_visible_in_the_byline() {
+    fn draft_state_and_line_counts_fit_the_byline_at_minimum_width() {
         use crate::ui::agents::test_support::settle;
 
         let mut draft = pull_request(812);
         draft.draft = true;
         let (mut harness, app, _state) = pull_request_harness_with(draft);
-        assert!(rect(&harness, "byline state").width() > 0.0);
-        assert!(named(harness.root_id(), "Label: \"Draft\"").is_some());
-
-        // At wide width churn sits in the Code pill; below CHURN_MIN_PANE it
-        // falls back to Conversation's byline instead of disappearing.
-        assert!(rect(&harness, "code churn").width() > 0.0);
-        assert_eq!(rect(&harness, "byline churn").width(), 0.0);
-        let narrow = theme::SIDEBAR_WIDTH + crate::review::switch::CHURN_MIN_PANE - 40.0;
+        let narrow = theme::SIDEBAR_WIDTH + theme::MAIN_MIN_WIDTH;
         harness.set_size(narrow, 800.0);
         app.window_width.set(narrow);
         settle(&mut harness);
-        assert_eq!(rect(&harness, "code churn").width(), 0.0);
-        assert!(rect(&harness, "byline churn").width() > 0.0);
+
+        assert!(named(harness.root_id(), "Label: \"Draft\"").is_some());
+        let byline = rect(&harness, "description byline");
+        for name in ["byline state", "byline churn"] {
+            let part = rect(&harness, name);
+            assert!(part.width() > 0.0 && within(part, byline));
+        }
     }
 }
