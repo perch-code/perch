@@ -446,6 +446,15 @@ pub fn working_shine() -> impl IntoView {
 /// glyph. The glyph returns to full strength as the sparkles trade off.
 pub fn working_glyph(svg: String, ink: impl theme::Ink) -> impl IntoView {
     let glyph = Drawing::parse(&svg).expect("item glyph");
+    sparkles(Some(glyph), ink)
+}
+
+/// The same animation in the Agents icon's own 16px box.
+pub fn working_sparkles() -> impl IntoView {
+    sparkles(None, theme::running)
+}
+
+fn sparkles(glyph: Option<Drawing>, ink: impl theme::Ink) -> impl IntoView {
     let star = Affine::translate((-7.0, -9.2))
         * BezPath::from_svg(icons::AGENT_SPARKLE).expect("Agents sparkle");
     let stroke = Stroke::new(icons::AGENT_STROKE);
@@ -456,18 +465,27 @@ pub fn working_glyph(svg: String, ink: impl theme::Ink) -> impl IntoView {
             return;
         }
         let pulse = (cycle(1.8) * TAU).cos();
-        cx.draw_svg(
-            glyph.as_svg(),
-            rect,
-            Some(ink().with_alpha(1.0 - 0.2 * pulse.powi(2) as f32)),
-        );
+        let stars = if let Some(glyph) = &glyph {
+            cx.draw_svg(
+                glyph.as_svg(),
+                rect,
+                Some(ink().with_alpha(1.0 - 0.2 * pulse.powi(2) as f32)),
+            );
+            // Give the larger lower-left sparkle room to clear the branch node.
+            [
+                (Vec2::new(7.75, -7.75), pulse, 1.0),
+                (Vec2::new(-8.5, 8.5), -pulse, 1.35),
+            ]
+        } else {
+            // Keep the larger star visible as the small one brightens.
+            [
+                (Vec2::new(4.2, -4.2), pulse, 0.65),
+                (Vec2::new(-1.0, 1.2), 0.4 - 0.6 * pulse, 1.25),
+            ]
+        };
         let center = rect.center().to_vec2();
         let color = theme::running();
-        // Give the larger lower-left sparkle room to clear the branch node.
-        for (offset, beat, size) in [
-            (Vec2::new(7.75, -7.75), pulse, 1.0),
-            (Vec2::new(-8.5, 8.5), -pulse, 1.35),
-        ] {
+        for (offset, beat, size) in stars {
             let strength = 0.5 + 0.5 * beat;
             let scale = size * (0.25 + 0.55 * strength);
             let placed = Affine::translate(center + offset) * Affine::scale(scale);

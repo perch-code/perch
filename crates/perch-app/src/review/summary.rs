@@ -554,7 +554,6 @@ pub fn card_head(
     app: AppState,
     state: ReviewState,
     backend: Rc<Backend>,
-    summary: floem::AnyView,
     actions: floem::AnyView,
 ) -> impl IntoView {
     let author = Memo::new(move |_| github_data(app, state).author);
@@ -582,7 +581,6 @@ pub fn card_head(
             non_open_state(state),
             status_group(state, backend),
             narrow_churn,
-            summary,
             Container::new(actions).style(|s| {
                 s.margin_left(LengthAuto::Auto)
                     .min_width(ACTIONS_WIDTH)
@@ -4408,6 +4406,8 @@ pub(crate) mod tests {
     fn an_issue_has_its_status_and_number_and_nothing_an_issue_cannot_have() {
         let (mut harness, _, state) = issue_harness();
         let byline = rect(&harness, "description byline");
+        assert!(rect(&harness, "description-original-tab").height() > 0.0);
+        assert!(rect(&harness, "description-summary-tab").height() > 0.0);
         assert!(within(
             rect(&harness, "item reference"),
             rect(&harness, "details-button")

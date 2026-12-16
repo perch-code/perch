@@ -2961,49 +2961,117 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_summary_enables_the_toggle_without_replacing_the_description() {
+    fn the_description_tabs_stay_in_place_while_a_summary_runs() {
         use floem::prelude::{Code, Modifiers, NamedKey};
 
         let (mut harness, app, _) = app_harness();
         let root = harness.root_id();
-        assert!(!shown(&harness, "description-rewriting"));
-        assert!(!shown(&harness, "description-summary-toggle"));
+        let original = find(root, "description-original-tab").unwrap();
+        let summary = find(root, "description-summary-tab").unwrap();
+        let description = find(root, "The description.").unwrap();
+        let before = summary.get_visual_rect_no_clip();
+        assert!(find(original, "Description").is_some());
+        assert!(find(summary, "Summary").is_some());
+        assert!(original.get_visual_rect_no_clip().x1 <= before.x0);
+        assert!(
+            find(root, "description byline")
+                .unwrap()
+                .get_visual_rect_no_clip()
+                .y1
+                <= before.y0
+        );
+        assert!(before.height() > 0.0 && before.y1 <= description.get_visual_rect_no_clip().y0);
+        assert!(find(summary, "working sparkles").is_none());
+        click_on(&mut harness, summary);
+        assert!(!app.summary_items.get_untracked().contains("wt"));
 
         start_summary(app);
         settle(&mut harness);
-        assert!(shown(&harness, "description-rewriting"));
-        assert!(!shown(&harness, "description-summary-toggle"));
-        let description = find(root, "The description.").unwrap();
+        let mark = find(summary, "working sparkles").expect("animated star in the Summary tab");
+        assert!(harness.paint_and_get_order().contains(&mark));
+        assert_eq!(summary.get_visual_rect_no_clip(), before);
+        click_on(&mut harness, summary);
+        assert!(!app.summary_items.get_untracked().contains("wt"));
+        assert_eq!(find(root, "The description."), Some(description));
 
         deliver_summary(app, "wt", "A short summary.", true);
         settle(&mut harness);
-        assert!(!shown(&harness, "description-rewriting"));
-        assert!(shown(&harness, "description-summary-toggle"));
+        assert!(find(summary, "working sparkles").is_none());
+        assert_eq!(summary.get_visual_rect_no_clip(), before);
         assert_eq!(find(root, "The description."), Some(description));
         assert!(find(root, "A short summary.").is_none());
         assert!(!shown(&harness, "description-summary-model"));
 
-        let toggle = find(root, "description-summary-toggle").unwrap();
-        assert!(find(toggle, "AI summary").is_some());
-        click_on(&mut harness, toggle);
+        click_on(&mut harness, original);
+        assert_eq!(find(root, "The description."), Some(description));
+
+        click_on(&mut harness, summary);
         assert!(find(root, "A short summary.").is_some());
         assert!(shown(&harness, "description-summary-model"));
         assert!(!shown(&harness, "description-more"));
-        assert!(find(toggle, "Show original").is_some());
 
-        toggle.request_focus();
+        summary.request_focus();
         harness.rebuild();
-        for (code, named, summary) in [
-            (Code::Enter, NamedKey::Enter, false),
-            (Code::Enter, NamedKey::Enter, true),
+        for (code, named, tab) in [
+            (Code::ArrowLeft, NamedKey::ArrowLeft, original),
+            (Code::ArrowRight, NamedKey::ArrowRight, summary),
         ] {
             harness.dispatch_event(key(code, named, Modifiers::empty(), false));
-            harness.dispatch_event(key(code, named, Modifiers::empty(), true));
             settle(&mut harness);
-            assert!(harness.is_focused(toggle));
-            assert_eq!(shown(&harness, "description-summary-model"), summary);
-            assert_eq!(app.summary_items.get_untracked().contains("wt"), summary);
+            assert!(harness.is_focused(tab));
+            assert_eq!(shown(&harness, "description-summary-model"), tab == summary);
+            assert_eq!(
+                app.summary_items.get_untracked().contains("wt"),
+                tab == summary
+            );
         }
+    }
+
+    #[test]
+    fn a_failed_summary_stops_the_stars_and_leaves_both_tabs_in_place() {
+        let (mut harness, app, _) = app_harness();
+        let root = harness.root_id();
+        start_summary(app);
+        settle(&mut harness);
+        let summary = find(root, "description-summary-tab").unwrap();
+        assert!(find(summary, "working sparkles").is_some());
+
+        app.apply(crate::backend::Event::DescriptionRewrite {
+            item_id: "wt".into(),
+            state: crate::backend::DescriptionRewrite::Failed {
+                message: "No response".into(),
+            },
+        });
+        settle(&mut harness);
+        assert!(shown(&harness, "description-original-tab"));
+        assert!(shown(&harness, "description-summary-tab"));
+        assert!(find(summary, "working sparkles").is_none());
+        click_on(&mut harness, summary);
+        assert!(!app.summary_items.get_untracked().contains("wt"));
+        assert!(shown(&harness, "The description."));
+    }
+
+    #[test]
+    fn editing_keeps_both_tabs_visible_and_the_draft_in_place() {
+        let mut discussion = discussion();
+        discussion.remote_id = Some(perch_core::RemoteId::new("PR_57"));
+        discussion.viewer_can_update = true;
+        let (mut harness, app, state) =
+            app_harness_on(crate::backend::Backend::detached(), discussion);
+        let card = find(harness.root_id(), "card:description").unwrap();
+        deliver_summary(app, "wt", "A short summary.", false);
+        settle(&mut harness);
+        crate::review::cards::more::pick(&mut harness, card, "Edit");
+        assert!(shown(&harness, "description-original-tab"));
+        assert!(shown(&harness, "description-summary-tab"));
+        click_on(&mut harness, find(card, "description-summary-tab").unwrap());
+        assert!(shown(&harness, "comment-editor"));
+        assert_eq!(state.composer_draft.get(), "The description.");
+        assert!(!app.summary_items.get_untracked().contains("wt"));
+        state.close_composer();
+        settle(&mut harness);
+        click_on(&mut harness, find(card, "description-summary-tab").unwrap());
+        assert!(shown(&harness, "A short summary."));
     }
 
     #[test]
@@ -3021,21 +3089,20 @@ mod tests {
         deliver_summary(app, "other", "Second summary.", false);
         settle(&mut harness);
         assert!(find(root, "The description.").is_some());
-        let toggle = || find(root, "description-summary-toggle").unwrap();
-        click_on(&mut harness, toggle());
+        click_on(&mut harness, find(root, "description-summary-tab").unwrap());
         assert!(find(root, "First summary.").is_some());
 
         open(&mut harness, "other");
         assert!(find(root, "The description.").is_some());
-        click_on(
-            &mut harness,
-            find(root, "description-summary-toggle").unwrap(),
-        );
+        click_on(&mut harness, find(root, "description-summary-tab").unwrap());
         assert!(find(root, "Second summary.").is_some());
 
         open(&mut harness, "wt");
         assert!(find(root, "First summary.").is_some());
-        click_on(&mut harness, toggle());
+        click_on(
+            &mut harness,
+            find(root, "description-original-tab").unwrap(),
+        );
         open(&mut harness, "other");
         assert!(find(root, "Second summary.").is_some());
         open(&mut harness, "wt");
@@ -3052,7 +3119,7 @@ mod tests {
         let (mut harness, app, _) = app_harness_on(backend, discussion());
         deliver_summary(app, "wt", "Cached summary.", false);
         settle(&mut harness);
-        let summary = find(harness.root_id(), "description-summary-toggle").unwrap();
+        let summary = find(harness.root_id(), "description-summary-tab").unwrap();
         click_on(&mut harness, summary);
         let saved = std::iter::from_fn(|| commands.try_recv().ok())
             .find_map(|command| match command {
@@ -3099,7 +3166,7 @@ mod tests {
             false,
         );
         settle(&mut harness);
-        let summary = find(harness.root_id(), "description-summary-toggle").unwrap();
+        let summary = find(harness.root_id(), "description-summary-tab").unwrap();
         click_on(&mut harness, summary);
         settle(&mut harness);
         let root = harness.root_id();

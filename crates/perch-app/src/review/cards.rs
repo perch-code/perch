@@ -41,7 +41,7 @@ use perch_core::{
 };
 use perch_git::{LineStatus, Row};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, DescriptionRewrite};
 use crate::icons::SidebarIcon;
 use crate::review::model::{
     AlternateReview, Destination, ItemTab, LoadedFile, ReviewFindingSummary, ReviewGroupSummary,
@@ -1618,10 +1618,8 @@ fn quote_reply(state: ReviewState, body: &str) {
 // GitHub's cards
 // ---------------------------------------------------------------------
 
-/// The pull request's or issue's own text, with the reactions on it under,
-/// headed by the item's title and the byline with its actions (see `summary::card_head`), then the text, set as a
-/// document (see `markdown::render_document`), and a hairline at its foot
-/// that ends it, over the composer and the timeline.
+/// The pull request or issue's title and byline, then the tabs over its
+/// description and automatic summary. Both share the item's reactions.
 pub fn description_card(
     app: AppState,
     state: ReviewState,
@@ -1631,8 +1629,6 @@ pub fn description_card(
     editable: bool,
     whole: RwSignal<bool>,
 ) -> impl IntoView {
-    use crate::backend::DescriptionRewrite;
-
     let hovered = RwSignal::new(false);
     let item_id = Memo::new(move |_| state.item.with(|i| i.as_ref().map(|i| i.id.clone())));
     let rewrite = Memo::new(move |_| {
@@ -1642,7 +1638,7 @@ pub fn description_card(
 
     // Restore the reader's tab on opening an item, including when its
     // cached summary arrives after the page. Finishing a run while the
-    // reader is here only makes the tab available.
+    // reader is here only enables the Summary tab.
     let show_summary = RwSignal::new(false);
     floem::reactive::Effect::new(move |previous| {
         let id = item_id.get();
@@ -1708,58 +1704,22 @@ pub fn description_card(
         ..More::default()
     };
 
-    #[derive(Clone, PartialEq, Eq)]
-    enum RewriteBar {
-        Hidden,
-        Running(String),
-        Ready(String),
-    }
-
-    let bar_state = Memo::new(move |_| match rewrite.get() {
-        Some(DescriptionRewrite::Running { model, .. }) => RewriteBar::Running(model),
-        Some(DescriptionRewrite::Ready { model, .. }) => RewriteBar::Ready(model),
-        Some(DescriptionRewrite::Failed { .. }) | None => RewriteBar::Hidden,
-    });
-
     let edit_target = target.clone();
-    let rewrite_bar = dyn_container(
-        move || bar_state.get(),
-        move |bar| match bar {
-            RewriteBar::Hidden => Empty::new().into_any(),
-            RewriteBar::Running(model) => {
-                let label = format!(
-                    "Summarizing with {}\u{2026}",
-                    crate::review::threads::model_label(&model)
-                );
-                Stack::horizontal((
-                    crate::review::run_view::spinner(theme::fg_subtle)
-                        .style(|s| s.width(12.0).height(12.0).flex_shrink(0.0_f32)),
-                    Label::derived(move || label.clone()).style(|s| {
-                        s.font_size(theme::TEXT_META)
-                            .color(theme::fg_subtle())
-                            .selectable(false)
-                    }),
-                ))
-                .debug_name("description-rewriting")
-                .style(|s| s.items_center().gap(6.0).min_height(22.0))
-                .into_any()
-            }
-            RewriteBar::Ready(_) => summary_toggle(show_summary, select).into_any(),
-        },
-    )
-    .style(move |s| {
-        let hidden = bar_state.get() == RewriteBar::Hidden
-            || state.composer.with(|composer| {
+    let can_switch = Memo::new(move |_| {
+        rewrite.with(|r| matches!(r, Some(DescriptionRewrite::Ready { .. })))
+            && !state.composer.with(|composer| {
                 composer
                     .as_ref()
                     .is_some_and(|c| c.editing.as_ref() == Some(&edit_target))
-            });
-        s.min_width(0.0).apply_if(hidden, |s| s.hide())
+            })
     });
-
-    let summary_model = move || match bar_state.get() {
-        RewriteBar::Ready(model) if show_summary.get() => Some(model),
-        _ => None,
+    let summary_model = move || {
+        rewrite.with(|r| match r {
+            Some(DescriptionRewrite::Ready { model, .. }) if show_summary.get() => {
+                Some(model.clone())
+            }
+            _ => None,
+        })
     };
 
     let react = reactable(&target);
@@ -1777,10 +1737,11 @@ pub fn description_card(
                 app,
                 state,
                 backend.clone(),
-                rewrite_bar.into_any(),
                 actions(state, backend, hovered, react, more),
             ),
-            Container::new(shown).style(|s| s.width_full().margin_top(theme::DESCRIPTION_BODY_GAP)),
+            description_tabs(rewrite, show_summary, can_switch, select)
+                .style(|s| s.margin_top(14.0).margin_bottom(10.0)),
+            shown,
             // Where the description ends: a hairline, not another box.
             Empty::new().debug_name("description foot").style(|s| {
                 s.width_full()
@@ -1794,42 +1755,143 @@ pub fn description_card(
     )
 }
 
-/// Change just the body, keeping the title and the control in place.
-fn summary_toggle(
+/// The selected tab opens onto the description below the rule.
+fn description_tabs(
+    rewrite: Memo<Option<DescriptionRewrite>>,
     show_summary: RwSignal<bool>,
+    can_switch: Memo<bool>,
     select: impl Fn(bool) + Copy + 'static,
 ) -> impl IntoView {
-    let toggle = move || select(!show_summary.get_untracked());
-    crate::ui::widgets::on_press(
-        Stack::horizontal((
-            crate::ui::widgets::sidebar_glyph(SidebarIcon::Agents, theme::fg_muted)
-                .style(|s| s.size(14.0, 14.0).pointer_events_none()),
-            Label::derived(move || {
-                if show_summary.get() {
-                    "Show original"
+    let original_id = floem::ViewId::new();
+    let summary_id = floem::ViewId::new();
+    let tab = move |summary: bool, id, other: floem::ViewId| {
+        let on = move || (can_switch.get() && show_summary.get()) == summary;
+        let name = if summary { "Summary" } else { "Description" };
+        let label = Label::new(name).style(move |s| {
+            let on = on();
+            s.font_size(theme::TEXT_META)
+                .font_weight(if on {
+                    theme::weight_emphasis()
                 } else {
-                    "AI summary"
+                    theme::weight_body()
+                })
+                .color(if on {
+                    theme::fg()
+                } else if can_switch.get() {
+                    theme::fg_muted()
+                } else {
+                    theme::fg_subtle()
+                })
+                .selectable(false)
+        });
+        let inner = if summary {
+            let ink = move || {
+                if on() {
+                    theme::fg_muted()
+                } else {
+                    theme::fg_subtle()
                 }
-                .to_string()
+            };
+            let star = dyn_container(
+                move || rewrite.with(|r| matches!(r, Some(DescriptionRewrite::Running { .. }))),
+                move |running| {
+                    if running {
+                        crate::review::run_view::working_sparkles()
+                            .debug_name("description-rewriting")
+                            .into_any()
+                    } else {
+                        sidebar_glyph(SidebarIcon::Agents, ink).into_any()
+                    }
+                },
+            );
+            Stack::horizontal((star, label))
+        } else {
+            Stack::horizontal((label,))
+        }
+        .style(move |s| {
+            // Inset the page by one pixel on three sides. Vger only
+            // rounds a border when all four sides are alike.
+            s.items_center()
+                .gap(5.0)
+                .padding_horiz(12.0)
+                .height(32.0)
+                .pointer_events_none()
+                .apply_if(on(), |s| {
+                    s.background(theme::canvas())
+                        .border_top_left_radius(theme::RADIUS - 1.0)
+                        .border_top_right_radius(theme::RADIUS - 1.0)
+                })
+        });
+        Container::with_id(id, inner)
+            .on_event_stop(el::Click, move |_, _| select(summary))
+            .on_event(el::KeyDown, move |_, ev: &KeyboardEvent| match ev.code {
+                Code::Enter | Code::Space => {
+                    select(summary);
+                    EventPropagation::Stop
+                }
+                // Either arrow moves to the other tab, as there are two.
+                Code::ArrowLeft | Code::ArrowRight if ev.modifiers.is_empty() => {
+                    select(!summary);
+                    other.request_focus();
+                    EventPropagation::Stop
+                }
+                _ => EventPropagation::Continue,
             })
-            .style(|s| {
-                s.font_size(theme::TEXT_META)
-                    .color(theme::fg_muted())
-                    .selectable(false)
-                    .pointer_events_none()
-            }),
-        ))
-        .debug_name("description-summary-toggle"),
-        toggle,
-    )
-    .style(|s| {
-        s.items_center()
-            .gap(5.0)
-            .height(26.0)
-            .padding_horiz(6.0)
-            .border_radius(theme::RADIUS)
-            .hover(|s| s.background(theme::canvas_hover()))
-    })
+            .debug_name(if summary {
+                "description-summary-tab"
+            } else {
+                "description-original-tab"
+            })
+            .style(move |s| {
+                let enabled = can_switch.get();
+                let s = s
+                    .set_disabled(!enabled)
+                    .apply_if(enabled, clickable)
+                    .padding_horiz(1.0)
+                    .padding_top(1.0)
+                    .flex_shrink(0.0_f32)
+                    .border_top_left_radius(theme::RADIUS)
+                    .border_top_right_radius(theme::RADIUS)
+                    .focus_visible(|s| s.outline(2.0).outline_color(theme::accent_ring()));
+                if on() {
+                    s.keyboard_navigable().background(theme::border())
+                } else {
+                    s.apply_if(enabled, |s| {
+                        s.focusable().hover(|s| s.background(theme::canvas_hover()))
+                    })
+                }
+            })
+    };
+    let summary = tip_with(tab(true, summary_id, original_id), move || {
+        rewrite.with(|r| match r {
+            Some(DescriptionRewrite::Running { model, .. }) => {
+                format!("Summarizing with {}…", threads::model_label(model))
+            }
+            Some(DescriptionRewrite::Ready { .. }) if !can_switch.get() => {
+                "Finish editing to view the summary".into()
+            }
+            Some(DescriptionRewrite::Ready { model, .. }) => {
+                format!("Summarized by {}", threads::model_label(model))
+            }
+            Some(DescriptionRewrite::Failed { .. }) => "Couldn’t generate a summary".into(),
+            None => "No summary available".into(),
+        })
+    });
+    Stack::horizontal((
+        // Paint the rule first so the selected tab opens onto the body.
+        Empty::new().style(|s| {
+            s.absolute()
+                .inset_bottom(0.0)
+                .width_full()
+                .height(1.0)
+                .background(theme::border())
+                .pointer_events_none()
+        }),
+        tab(false, original_id, summary_id),
+        summary,
+    ))
+    .debug_name("description-tabs")
+    .style(|s| s.items_center().gap(2.0).width_full())
 }
 
 /// How tall a description is drawn until the reader asks for the rest:
